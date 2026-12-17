@@ -596,9 +596,16 @@ html[data-keyboard-navigation] .agentAvatarGroupItem:focus-visible {
 }
 /* Paint 12px artwork at 14px (10.5pt), keeping the capsule's layout box. */
 .reactionGlyph [data-reaction-artwork],
-.reactionGlyph .reactionCustomEmoji,
 .reactionGlyph .reactionPlaceholder {
   scale: calc(7 / 6);
+}
+/* Custom emoji take a real 14px box instead, so their shrunk copy (see
+   useSharpImage) is drawn pixel for pixel rather than scaled up. */
+.reactionGlyph .reactionCustomEmoji {
+  width: 0.875rem;
+  max-width: none;
+  height: 0.875rem;
+  margin: calc(var(--space-half) / -2);
 }
 .reactionPreviewContent {
   display: grid;
@@ -1431,6 +1438,11 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   scrollbar-gutter: stable;
   scrollbar-width: thin;
 }
+/* Compact actions rise from the row's top edge, not the text, so the original
+   leaves room for them above it rather than under the header. */
+:where(html[data-message-density="compact"]) .threadHistory {
+  padding-top: calc(var(--size-control-sm) + var(--space-1));
+}
 /* Beside a docked workspace aside, as in .feed. */
 [data-aside-docked] .threadHistory {
   padding-inline-end: calc(var(--space-4) + var(--timeline-aside-width));
@@ -1496,6 +1508,23 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   from {
     opacity: 0;
   }
+}
+.threadRoot {
+  display: contents;
+}
+/* A held root takes one loading row; it stays laid out so its height is known. */
+.threadRootHeld {
+  position: relative;
+}
+.threadRootPlaceholder {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+.threadHistoryLimit {
+  margin: 0;
+  padding: var(--space-2);
 }
 .threadHistoryPageStatus {
   display: flex;
@@ -2651,10 +2680,8 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
   > .audienceAvatar:first-child {
   anchor-name: --reply-avatar, --reply-branch-avatar;
 }
-/* What a reply shows beside its avatar, which a hook from the other side
-   stops short of: a message's byline (since the avatar sits top-aligned beside
-   it), a bubble, link preview, or attachment when no byline is shown, or an
-   agents line. The outermost box counts, so agents lines inside a bubble leave
+/* A hook from the opposite side stops at the bubble, preview or attachment
+   beside the avatar. Compact rows use the byline. Nested agents lines leave
    the edge to the bubble. An agents line that is open, or shows its time, spans
    its whole entry.
    A relayed line has no avatar for the hook to turn at, so its open body is
@@ -2674,7 +2701,8 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
   max-width: 100%;
 }
 :where(
-  .replyItem
+  html[data-message-density="compact"]
+    .replyItem
     .messageContent:not(
       [data-message-activity] *,
       .messageBubble *,
@@ -2683,16 +2711,18 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
     )
     > .messageHeader
     > .byline,
-  .replyItem
-    .messageContent:not(:has(> .messageHeader > .byline))
+  html:not([data-message-density="compact"])
+    .replyItem
+    .messageContent
     > :is(.messagePayload, .messageBubble):not(
       [data-message-activity] *,
       .messageBubble *,
       .audienceRow *,
       .relayedRow *
     ),
-  .replyItem
-    .messageContent:not(:has(> .messageHeader > .byline))
+  html:not([data-message-density="compact"])
+    .replyItem
+    .messageContent
     > .messagePayload:not(
       [data-message-activity] *,
       .messageBubble *,
@@ -2700,8 +2730,9 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
       .relayedRow *
     )
     > .messageBubble,
-  .replyItem
-    .messageContent:not(:has(> .messageHeader > .byline))
+  html:not([data-message-density="compact"])
+    .replyItem
+    .messageContent
     > .messagePayload:not(
       [data-message-activity] *,
       .messageBubble *,
@@ -2711,8 +2742,9 @@ html[data-keyboard-navigation] .replyBranchCollapse:focus-visible {
     )
     > :is([data-link-previews], [data-large-rail], [data-message-attachments])
     > :first-child,
-  .replyItem
-    .messageContent:not(:has(> .messageHeader > .byline))
+  html:not([data-message-density="compact"])
+    .replyItem
+    .messageContent
     > .messagePayload:not(
       [data-message-activity] *,
       .messageBubble *,
@@ -3730,7 +3762,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   width: 100%;
 }
 
-/* Keep sent and received avatars top-aligned beside their byline. */
 .messageAvatar {
   -webkit-user-select: none;
   user-select: none;
@@ -3753,6 +3784,52 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
     calc(var(--text-message) * var(--text-message--line-height))
   );
   translate: 0 -50%;
+}
+/* The byline and optional thread attribution each get a row. The avatar
+   shares the last row with the payload, even when either heading wraps.
+   Working previews render their bubble directly, without a payload wrapper. */
+:where(
+  html:not([data-message-density="compact"])
+    .message:not([data-stack-previous])
+    > .messageBody
+) > .messageContent:where(:has(> .messageAvatar)) {
+  --avatar-inset: var(--space-1);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto [body] minmax(
+      calc(var(--size-message-avatar) + var(--avatar-inset)),
+      auto
+    );
+
+  /* Attachment-only messages start with the media or card rail's own gap. */
+  &:has(> .messagePayload > .messageAttachments:first-child) {
+    --avatar-inset: var(--space-half);
+  }
+  /* A large card can follow the empty small rail kept for focus recovery. */
+  &:has(
+      > .messagePayload > [data-sent][data-drawn]:first-child,
+      > .messagePayload
+        > [data-sent]:first-child:not([data-drawn])
+        + [data-large-rail][data-drawn]
+    ) {
+    --avatar-inset: var(--space-2);
+
+    /* The empty rail gains a visible focus target one gap tall. */
+    &:has(
+        > .messagePayload
+          > [data-sent]:first-child:not([data-drawn]):focus-visible
+      ) {
+      --avatar-inset: calc(var(--space-2) + var(--space-2));
+    }
+  }
+
+  & > :is(.messageAvatar, .messagePayload, .messageBubble) {
+    grid-row: body;
+  }
+
+  & > .messageAvatar {
+    top: var(--avatar-inset);
+  }
 }
 .continuationTime {
   @apply text-caption;

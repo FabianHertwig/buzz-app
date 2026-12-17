@@ -1,3 +1,4 @@
+import { MEMBERSHIP_AUTHORITY_EXTENSION } from "./membership-authority";
 import { verifiedProfileAuthority } from "./verified-profile";
 
 /** The transport features a relay's NIP-11 document advertises, shared by
@@ -13,6 +14,9 @@ export function relayCapabilities(info: Record<string, unknown>) {
     // NIP-CL: the relay keeps channel labels and answers label lookups.
     ...(extensions.includes("nip-cl")
       ? { channelIdentity: true as const }
+      : {}),
+    ...(extensions.includes(MEMBERSHIP_AUTHORITY_EXTENSION)
+      ? { membershipAuthority: true as const }
       : {}),
     ...(extensions.includes("buzz-search-sort")
       ? { searchSort: true as const }

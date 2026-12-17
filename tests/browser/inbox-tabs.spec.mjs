@@ -598,7 +598,18 @@ test.describe("reaction conversation targets", () => {
         },
         generateSecretKey(),
       );
-      app.histories.get(`primary/${channelId}`).push(message, reaction);
+      // Enough earlier history that the feed cannot scroll the target to its top.
+      const earlier = Array.from({ length: 40 }, (_, filler) =>
+        app.sign({
+          kind: 9,
+          content: `Earlier ${channelId} ${filler}`,
+          created_at: 1700000500 + filler,
+          tags: [["h", channelId]],
+        }),
+      );
+      app.histories
+        .get(`primary/${channelId}`)
+        .push(...earlier, message, reaction);
       for (const event of [message, reaction])
         app.relay.publish("primary", event, { requireSubscriber: false });
       return { channelId, message };
@@ -619,8 +630,13 @@ test.describe("reaction conversation targets", () => {
         name: "Channel message history",
       });
       await expect(history).toHaveAttribute("data-channel-timeline", channelId);
+      const target = history.locator(`[data-message-id="${message.id}"]`);
+      await expect(target).toBeInViewport();
+      // Focus follows the reveal's scroll. It scrolls the feed only, never the
+      // pane's header out of view.
+      await expect(target).toBeFocused();
       await expect(
-        history.locator(`[data-message-id="${message.id}"]`),
+        inbox.getByRole("tablist", { name: "Panel tabs" }),
       ).toBeInViewport();
       await expect(
         inbox.getByRole("region", { name: "Thread messages" }),

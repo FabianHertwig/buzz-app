@@ -125,6 +125,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     launcher,
     ctx.host.probeDirectory?.bind(ctx.host),
   );
+  setup.switched = () => runtime.recycleWhenIdle();
   // Failed turns' notices link to where Codex signs in.
   runtime.explain = (notice) =>
     explainTurn(

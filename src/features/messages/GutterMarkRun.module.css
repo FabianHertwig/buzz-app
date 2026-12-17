@@ -248,7 +248,11 @@
   flex-direction: column;
   gap: var(--space-half);
   width: max-content;
-  min-width: 15rem;
+  min-width: min(
+    15rem,
+    var(--available-width, 100vw),
+    calc(100vw - var(--space-4))
+  );
   max-width: min(
     27.5rem,
     var(--available-width, 100vw),

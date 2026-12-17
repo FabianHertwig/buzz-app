@@ -69,6 +69,12 @@ import { OpenPinnedMessagesContext } from "./use-pins";
 import { ReportMessageProvider } from "./ReportMessageDialog";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
+  MenuItem,
+  MenuSubmenu,
+  MenuSubmenuPopup,
+  MenuSubmenuTrigger,
+} from "../../shared/design-system/ui/Menu";
+import {
   openSelectedMessageThread,
   registerMessageList,
   selectMessage,
@@ -132,10 +138,16 @@ it("discloses an automatic failure reply while keeping its original text availab
   const content =
     "Sorry, I couldn’t complete this request. Please try again in a new thread, or try a different model.";
   const props = {
-    row: { ...row, content, notice: "execution-failure" as const },
+    row: {
+      ...row,
+      authorId: "d".repeat(64),
+      content,
+      notice: "execution-failure" as const,
+    },
     profile: { name: "Spongebob", isAgent: true as const },
     media: () => undefined,
     onOpenLink: () => false,
+    canOpenLink: () => true,
     day: false,
     retry: undefined,
   };
@@ -148,6 +160,9 @@ it("discloses an automatic failure reply while keeping its original text availab
     expect(screen.queryByText(content)).not.toBeInTheDocument();
     fireEvent.click(details);
     expect(screen.getByText(content)).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "View transcript" }),
+    ).toBeVisible();
     expect(details).toHaveAttribute("aria-expanded", "true");
     expect(details).toHaveAccessibleName(
       "Collapse activity history: Spongebob: Couldn’t finish",
@@ -2241,7 +2256,7 @@ it("renders proxy audio attachments with an inline player", () => {
   expect(html).not.toContain("Download file");
 });
 
-it("lets a plugin draw an image it claims, apart from the gallery", () => {
+it("lets a plugin draw an image it claims in the rail, apart from the gallery", () => {
   const card = {
     id: "card",
     title: "Card",
@@ -2284,7 +2299,7 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
   expect(html).toContain(
     "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   );
-  // The images around it stay pictures, each in its own group.
+  // The images around it stay pictures, above the rail.
   const container = document.createElement("div");
   container.innerHTML = html;
   expect(
@@ -2295,8 +2310,8 @@ it("lets a plugin draw an image it claims, apart from the gallery", () => {
     ),
   ).toEqual([
     "1 image",
-    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
     "1 image",
+    "card from /api/relay/media?url=https%3A%2F%2Fimage.test%2Fada.png",
   ]);
 });
 
@@ -4153,7 +4168,6 @@ it("puts photos first, then files, and link cards last", () => {
     pluginId: "frames",
     revision: "1",
     matches: (url: string) => url.startsWith("https://frames.example/"),
-    rail: true,
     component: () => <span>Frame card</span>,
   };
   const html = renderToStaticMarkup(
@@ -4208,7 +4222,6 @@ it("draws a plugin's large file card in the large rail, ahead of large link card
     pluginId: id,
     revision: "1",
     matches,
-    rail: true,
     sizes,
     component: ({ size }: { size?: string }) => (
       <span>
@@ -4267,6 +4280,78 @@ it("draws a plugin's large file card in the large rail, ahead of large link card
   ).toBe("skim small");
 });
 
+it("draws an image a renderer claims as a rail card, whether or not it sets rail, and any other image in the attachment list", () => {
+  const renderer = (
+    id: string,
+    matches: (attachment: Attachment) => boolean,
+    rail: boolean,
+  ) => ({
+    id,
+    title: id,
+    key: id,
+    pluginId: id,
+    revision: "1",
+    matches,
+    ...(rail ? { rail: true, sizes: () => ({ large: { aspect: 1.6 } }) } : {}),
+    component: ({ size }: { size?: string }) => (
+      <span>
+        {id} {size}
+      </span>
+    ),
+  });
+  const entries = [
+    renderer("card", ({ name }) => !!name?.endsWith(".agent.png"), true),
+    renderer("plain", ({ name }) => !!name?.endsWith(".wide.png"), false),
+  ];
+  const html = renderToStaticMarkup(
+    <MessageRow
+      row={{
+        ...row,
+        content: "Here",
+        attachments: [
+          {
+            kind: "image",
+            url: "https://image.test/a.png",
+            name: "a.agent.png",
+          },
+          {
+            kind: "image",
+            url: "https://image.test/b.png",
+            name: "b.wide.png",
+          },
+          { kind: "image", url: "https://image.test/c.png", name: "c.png" },
+        ],
+      }}
+      extensions={
+        {
+          linkPreviews: { snapshot: () => [], subscribe: () => () => {} },
+          attachments: { snapshot: () => entries, subscribe: () => () => {} },
+          inline: { snapshot: () => [], subscribe: () => () => {} },
+          links: { snapshot: () => [], subscribe: () => () => {} },
+        } as never
+      }
+      profile={undefined}
+      media={(url) => url}
+      onOpenLink={() => false}
+      onOpenMediaReview={() => {}}
+      day={false}
+      retry={undefined}
+    />,
+  );
+  const document = new DOMParser().parseFromString(html, "text/html");
+  expect(
+    document.querySelector('[aria-label="Large attachments"]')?.textContent,
+  ).toBe("card large");
+  expect(
+    document.querySelector('[aria-label="Attachments"]')?.textContent,
+  ).toBe("plain small");
+  const list = document.querySelector(
+    'div[data-message-attachments="true"]:not([role])',
+  );
+  expect(list?.textContent).not.toContain("plain");
+  expect(list?.querySelectorAll("img")).toHaveLength(1);
+});
+
 it("reveals message actions over a captionless message's only card when it draws large, and names the empty small rail for it", async () => {
   vi.stubGlobal(
     "ResizeObserver",
@@ -4290,7 +4375,6 @@ it("reveals message actions over a captionless message's only card when it draws
     pluginId: "reader",
     revision: "1",
     matches: () => true,
-    rail: true,
     sizes: () => ({ large: { aspect: 1 } }),
     component: ({ size }: { size?: string }) => <span>reader {size}</span>,
   };
@@ -4985,10 +5069,11 @@ it("keeps a mounted row unrendered while a plugin re-registers an action it does
   }
 });
 
-it("contains a throwing plugin action icon and opened component", async () => {
+it("contains a throwing plugin action icon and opened component, and closes a failed popover", async () => {
   const broken = () => {
     throw new Error("broken contribution");
   };
+  let popoverFails = true;
   const entry = (
     id: string,
     icon: () => React.ReactNode,
@@ -5006,6 +5091,30 @@ it("contains a throwing plugin action icon and opened component", async () => {
   const actions = [
     entry("Broken icon", broken, () => null),
     entry("Broken component", () => <span>ok icon</span>, broken),
+    {
+      ...entry(
+        "Note",
+        () => null,
+        () => null,
+      ),
+      placement: "menu" as const,
+      component: ({
+        openPopover,
+      }: {
+        openPopover?: ((from: Element) => void) | undefined;
+      }) => (
+        <MenuItem onClick={(event) => openPopover?.(event.currentTarget)}>
+          Add a note…
+        </MenuItem>
+      ),
+      popover: {
+        title: "Add a note",
+        component: () => {
+          if (popoverFails) throw new Error("broken popover");
+          return <input aria-label="Note" />;
+        },
+      },
+    },
   ];
   const none: never[] = [];
   const empty = { snapshot: () => none, subscribe: () => () => {} };
@@ -5053,6 +5162,23 @@ it("contains a throwing plugin action icon and opened component", async () => {
     fireEvent.click(screen.getByRole("menuitem", { name: /Broken component/ }));
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     expect(screen.getByText("Root")).toBeInTheDocument();
+
+    const more = screen.getByRole("button", { name: "More message actions" });
+    fireEvent.click(more);
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Add a note…" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(more).toHaveFocus());
+    popoverFails = false;
+    fireEvent.click(more);
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Add a note…" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Add a note" }),
+    ).toBeInTheDocument();
   } finally {
     error.mockRestore();
     cleanup();
@@ -5375,6 +5501,235 @@ it("lets a menu action in a list's shared menu open targets as its row", async (
     expect(onOpenLink).toHaveBeenCalledWith("buzz://target", {
       rootId: "thread",
     });
+  } finally {
+    cleanup();
+  }
+});
+
+/** A Translate menu action with an "Other language…" popover, a Flag menu
+ * action without one and a Pin toolbar action. */
+function popoverActions() {
+  type MenuProps = {
+    openPopover?: ((from: Element) => void) | undefined;
+  };
+  let retainedOpenPopover: MenuProps["openPopover"];
+  let closeFlag: (() => void) | undefined;
+  const entry = (id: string) => ({
+    id,
+    title: id,
+    key: `test.plugin/${id}`,
+    pluginId: "test.plugin",
+    revision: "one",
+    placement: "menu" as const,
+    matches: () => true,
+  });
+  const actions = [
+    {
+      ...entry("Translate"),
+      component: ({ openPopover }: MenuProps) => {
+        retainedOpenPopover = openPopover;
+        return (
+          <MenuSubmenu>
+            <MenuSubmenuTrigger>Translate</MenuSubmenuTrigger>
+            <MenuSubmenuPopup aria-label="Translate">
+              <MenuItem onClick={(event) => openPopover?.(event.currentTarget)}>
+                Other language…
+              </MenuItem>
+            </MenuSubmenuPopup>
+          </MenuSubmenu>
+        );
+      },
+      popover: {
+        title: "Other language",
+        component: ({ close }: { close(): void }) => (
+          <>
+            <input aria-label="Language" />
+            <button type="button" onClick={close}>
+              Done
+            </button>
+          </>
+        ),
+      },
+    },
+    {
+      ...entry("Flag"),
+      component: ({ openPopover, close }: MenuProps & { close(): void }) => {
+        closeFlag = close;
+        return (
+          <MenuItem>{openPopover ? "Flag with popover" : "Flag"}</MenuItem>
+        );
+      },
+    },
+    {
+      ...entry("Pin"),
+      placement: "toolbar" as const,
+      component: ({ close }: { close(): void }) => (
+        <button type="button" onClick={close}>
+          Close pin
+        </button>
+      ),
+    },
+  ];
+  return {
+    actions,
+    closeFlag: () => closeFlag?.(),
+    openPopoverFrom: (from: Element) => retainedOpenPopover?.(from),
+  };
+}
+
+/** A message with `popoverActions`, opened from the ⋯ button or the context
+ * menu. */
+function renderPopoverRow(path: "more button" | "context menu") {
+  const { actions, ...plugin } = popoverActions();
+  const none: never[] = [];
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const channelList = { channels: [], status: "ready" };
+  const session = {
+    viewer: "viewer",
+    presence: {
+      subscribe: () => () => {},
+      status: () => "unknown",
+      limited: () => false,
+    },
+    unread: {
+      subscribe: () => () => {},
+      subscribeSync: () => () => {},
+      snapshot: () => undefined,
+      following: () => false,
+    },
+    messages: { report: undefined },
+    channels: { subscribeList: () => () => {}, list: () => channelList },
+  } as unknown as RelaySession;
+  const message = (active = true) => (
+    <ConversationPresentation value={active}>
+      <MessageRow
+        row={{ ...row, replyCount: 0 }}
+        session={session}
+        profile={undefined}
+        media={() => undefined}
+        onOpenLink={() => false}
+        day={false}
+        retry={undefined}
+        extensions={{
+          tools: empty,
+          inline: empty,
+          actions: { snapshot: () => actions, subscribe: () => () => {} },
+        }}
+      />
+    </ConversationPresentation>
+  );
+  const tree = (active?: boolean) =>
+    path === "context menu" ? (
+      <MessageContextMenus>
+        <div>{message(active)}</div>
+      </MessageContextMenus>
+    ) : (
+      message(active)
+    );
+  const openMenu = () =>
+    path === "context menu"
+      ? fireEvent.contextMenu(screen.getByText("Root"))
+      : fireEvent.click(
+          screen.getByRole("button", { name: "More message actions" }),
+        );
+  const chooseOtherLanguage = async () => {
+    const trigger = await screen.findByRole("menuitem", {
+      name: "Translate",
+    });
+    act(() => trigger.focus());
+    fireEvent.keyDown(trigger, { key: "ArrowRight" });
+    fireEvent.click(
+      within(await screen.findByRole("menu", { name: "Translate" })).getByRole(
+        "menuitem",
+        { name: "Other language…" },
+      ),
+    );
+  };
+  const openPopover = async () => {
+    await chooseOtherLanguage();
+    return screen.findByRole("dialog", { name: "Other language" });
+  };
+  const view = renderDom(tree());
+  return {
+    hide: () => view.rerender(tree(false)),
+    openMenu,
+    chooseOtherLanguage,
+    openPopover,
+    ...plugin,
+  };
+}
+
+it.each(["more button", "context menu"] as const)(
+  "opens a menu action's popover from a submenu item of the %s, and closes it when the conversation is hidden",
+  async (path) => {
+    try {
+      const { hide, openMenu, openPopover } = renderPopoverRow(path);
+      openMenu();
+      expect(
+        await screen.findByRole("menuitem", { name: "Flag" }),
+      ).toBeInTheDocument();
+      const popover = await openPopover();
+      expect(screen.queryByRole("menu")).toBeNull();
+      await waitFor(() =>
+        expect(within(popover).getByLabelText("Language")).toHaveFocus(),
+      );
+      fireEvent.click(within(popover).getByRole("button", { name: "Done" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(
+        screen.getByRole("button", { name: "More message actions" }),
+      ).toHaveFocus();
+
+      openMenu();
+      await openPopover();
+      hide();
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    } finally {
+      cleanup();
+    }
+  },
+);
+
+it("keeps a menu action's popover and the row's other actions from closing or replacing each other, and ignores a call from off the page", async () => {
+  try {
+    const actions = renderPopoverRow("more button");
+    actions.openMenu();
+    const popover = await actions.openPopover();
+    act(() => actions.closeFlag());
+    expect(popover).toBeInTheDocument();
+    fireEvent.click(within(popover).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    actions.openMenu();
+    const flag = await screen.findByRole("menuitem", { name: "Flag" });
+    act(() => actions.openPopoverFrom(document.createElement("div")));
+    fireEvent.keyDown(flag, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Pin opens while the menu closes, holding its exit, before the popover.
+    actions.openMenu();
+    const menu = (await screen.findAllByRole("menu")).find(
+      (popup) => !popup.matches('[aria-label="Translate"]'),
+    );
+    let release!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const animations = vi.fn(() => [{ finished }]);
+    Object.defineProperty(menu, "getAnimations", { value: animations });
+    await actions.chooseOtherLanguage();
+    await waitFor(() => expect(animations).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: "Pin" }));
+    expect(
+      await screen.findByRole("button", { name: "Close pin" }),
+    ).toBeInTheDocument();
+    await act(async () => release());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Close pin" }),
+    ).toBeInTheDocument();
   } finally {
     cleanup();
   }

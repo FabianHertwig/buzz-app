@@ -66,6 +66,39 @@ test("a detail visit retains the exact source thread in the main pane", () => {
   ]);
 });
 
+test("a channel's workspace state ignores changes to another channel's", () => {
+  const session = {} as RelaySession;
+  let renders = 0;
+  const alpha = renderHook(() => {
+    renders++;
+    return useChannelTabState(session, "alpha");
+  });
+  const beta = renderHook(() => useChannelTabState(session, "beta"));
+  const before = renders;
+  act(() => {
+    beta.result.current.openThreadTab(
+      "beta",
+      "reply",
+      "root",
+      undefined,
+      "side",
+    );
+  });
+  expect(beta.result.current.tabs).toHaveLength(1);
+  expect(renders).toBe(before);
+  act(() => {
+    alpha.result.current.openThreadTab(
+      "alpha",
+      "reply",
+      "root",
+      undefined,
+      "side",
+    );
+  });
+  expect(alpha.result.current.tabs).toHaveLength(1);
+  expect(renders).toBeGreaterThan(before);
+});
+
 test("a layer's visit that names another thread selects the tab the layer is read over", () => {
   const session = { scope: crypto.randomUUID() } as RelaySession;
   const h = renderHook(() => useChannelTabState(session, "alpha"));
@@ -450,11 +483,17 @@ test.each(["main", "side"] as const)(
   },
 );
 
-test("an opening at a read time asks for its line instead of an earlier reveal", () => {
+test("an opening at a read time or another message drops an earlier reveal; the next reveal is still new", () => {
   const session = {} as RelaySession;
   const h = renderHook(() => useChannelTabState(session, "alpha"));
   act(() => h.result.current.openThreadTab("alpha", "reply", "root", "reveal"));
   expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 1 });
+  act(() => h.result.current.openThreadTab("alpha", "reply", "root", "focus"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 1 });
+  act(() => h.result.current.openThreadTab("alpha", "root", "root", "reply"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: undefined });
+  act(() => h.result.current.openThreadTab("alpha", "other", "root", "reveal"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 2 });
   act(() =>
     h.result.current.openThreadTab("alpha", "root", "root", "focus", "side", 5),
   );

@@ -22,12 +22,19 @@ import { teamBlocksSpace } from "./use-team-mentions";
 import { MENTION_RESOLVE_TIMEOUT_MS } from "../../features/conversation/completion";
 import { searchable } from "../../shared/search-debounce";
 import {
+  namesPending,
+  rememberVerified,
+  verifiedName,
+  withVerifiedNames,
+} from "../../features/profiles/useVerifiedNames";
+import {
   PROFILE_CACHE_BASE,
   profileRosterRoom,
 } from "../../features/relay/budget";
 import {
   fetchMentionDirectoryPage,
   type MentionDirectoryPage,
+  withCurrentHandles,
 } from "./useMentionDirectory";
 
 /** What the chooser knew about its destination when Space was typed. */
@@ -171,6 +178,19 @@ async function resolve(
   const missingNames = channel?.members?.some(
     (key) => !profiles.has(key) && !unnamed?.has(key),
   );
+  // Directory people named as the chooser names them: by the verified names
+  // the shared profiles or lookups hold now.
+  const named = (people: MentionDirectoryPage["people"]) =>
+    withVerifiedNames(
+      withCurrentHandles(session, people),
+      new Map(
+        people.flatMap(({ pubkey }) => {
+          const verified = verifiedName(session.profiles, pubkey);
+          return verified ? [[pubkey, verified] as const] : [];
+        }),
+      ),
+      session.profiles.snapshot(),
+    );
   const decide = (
     people: MentionDirectoryPage["people"],
     complete: boolean,
@@ -180,6 +200,9 @@ async function resolve(
       teamBlocksSpace(kit?.snapshot() ?? { entries: [] }, query, teamNames?.())
     )
       return null;
+    // Someone not yet named may be a namesake, as when a read failed or the
+    // authority changed since it.
+    if (namesPending(session, people)) return null;
     // Read when deciding, as the chooser does on each render: a library read
     // that lands during the directory lookup offers its agents here too.
     const offered = offeredElsewhere(session, elsewhere, query);
@@ -200,7 +223,7 @@ async function resolve(
       inviteAgents,
       roster,
       selected,
-      people,
+      named(people),
       offered,
       fixed,
     );
@@ -261,6 +284,23 @@ async function resolve(
   const page = await fetchMentionDirectoryPage(session, name, signal);
   // A truncated page may hide a namesake, as it does for Space in the chooser.
   if (signal.aborted || page.more) return null;
+  // Namesakes are checked under the verified names the chooser shows. The
+  // answers are kept where the chooser finds them, so a retry reads nothing.
+  if (namesPending(session, page.people)) {
+    const shared = session.profiles.snapshot();
+    const unverified = page.people.flatMap(({ pubkey, isAgent }) =>
+      isAgent ||
+      shared.get(pubkey)?.verified ||
+      session.profiles.verifiedHeld?.(pubkey)
+        ? []
+        : [pubkey],
+    );
+    const revision = session.profiles.verifiedRevision?.() ?? 0;
+    const lookup = await session.directMessages.verified?.(unverified, signal);
+    if (signal.aborted) return null;
+    if (lookup)
+      rememberVerified(session.profiles, lookup, unverified, revision);
+  }
   return decide(page.people, true, name);
 }
 

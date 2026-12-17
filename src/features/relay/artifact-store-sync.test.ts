@@ -4,6 +4,7 @@ import type {
   ArtifactStorageService,
   OpenArtifactCollection,
 } from "../artifact-storage/service";
+import type { ArtifactBatch } from "../artifact-storage/types";
 import { provideArtifactStoreSync } from "./artifact-store-sync";
 import {
   ArtifactIncrementalError,
@@ -16,6 +17,7 @@ import {
   reconcileArtifactCurrent,
 } from "./artifact-reconcile";
 import { keypair, signed, verifyTestSignatures } from "./testing";
+import * as yielding from "./yield";
 import {
   eventDto,
   SIGNATURE_CHECK_TIMEOUT_MS,
@@ -114,7 +116,7 @@ function setup(reader?: ArtifactIncrementalReader) {
     type = "test.task",
   ) => {
     const controller = new AbortController();
-    const collection = { ...storage, applyBatch: vi.fn(async () => {}) };
+    const collection = { applyBatch: vi.fn(async () => {}), ...storage };
     opened({
       viewer: "viewer",
       relay: "https://relay.test",
@@ -672,6 +674,219 @@ it("charges repeated cursor refusals to the collection retry budget", async () =
   await vi.advanceTimersByTimeAsync(10_000);
   expect(positions()).toHaveLength(8);
   expect(complete).not.toHaveBeenCalled();
+});
+
+it.each([
+  { name: "resumes committed full-capture pages", dirtyWhileQueued: false },
+  {
+    name: "restarts a queued capture after a current read",
+    dirtyWhileQueued: true,
+  },
+])("$name and revalidates every saved ID", async ({ dirtyWhileQueued }) => {
+  // Keep real signature checks and control the scheduling of page parsing.
+  vi.spyOn(yielding, "yieldToHost").mockResolvedValue(undefined);
+  const actual = await vi.importActual<typeof import("./artifact-reconcile")>(
+    "./artifact-reconcile",
+  );
+  vi.mocked(reconcileArtifactDelta).mockImplementation(
+    actual.reconcileArtifactDelta,
+  );
+  vi.mocked(reconcileArtifactCurrent).mockImplementation(
+    actual.reconcileArtifactCurrent,
+  );
+  const taskId = (i: number) =>
+    `11111111-1111-4111-8111-${String(i).padStart(12, "0")}`;
+  const ids = Array.from({ length: 250 }, (_, i) => taskId(i));
+  const missing = new Set([taskId(7), taskId(180)]);
+  const revoked = taskId(0);
+  const revised = taskId(1);
+  const author = keypair();
+  const changes = ids
+    .filter((id) => !missing.has(id))
+    .map((artifactId) => ({
+      type: "upsert",
+      artifactId,
+      event: signed(author, {
+        kind: 45010,
+        content: "{}",
+        tags: [
+          ["ar", "1"],
+          ["d", artifactId],
+          ["h", "22222222-2222-4222-8222-222222222222"],
+          ["type", "test.task"],
+          ["op", "create"],
+        ],
+      }),
+    }));
+  const original = changes.find((change) => change.artifactId === revised);
+  if (!original) throw new Error("Missing fixture row");
+  const replacement = signed(author, {
+    kind: 45010,
+    content: '{"updated":true}',
+    tags: [
+      ...original.event.tags.filter(([key]) => key !== "op"),
+      ["op", "update"],
+      ["prev", original.event.id],
+    ],
+  });
+  const available = new Map(ids.map((id) => [id, true]));
+  const revisions = new Map<string, string>();
+  const pages: string[] = [];
+  const revalidated: (readonly string[])[] = [];
+  let busy = 4;
+  const startedAt = "2026-10-21T22:00:01Z";
+  let finishOtherCapture = () => {};
+  const otherCapture = new Promise<void>((resolve) => {
+    finishOtherCapture = resolve;
+  });
+  const request = async (filter: ArtifactIncrementalRequest) => {
+    if (filter.query["#type"][0] === "test.other") {
+      await otherCapture;
+      return Response.json({
+        version: 1,
+        startedAt,
+        overlapSeconds: 120,
+        changes: [],
+        nextCursor: null,
+        checkpoint: "other",
+      });
+    }
+    if ("action" in filter) {
+      revalidated.push(filter.artifactIds);
+      return Response.json({
+        version: 1,
+        startedAt,
+        changes: filter.artifactIds.map((artifactId) => {
+          if (artifactId === revised)
+            return { type: "upsert", artifactId, event: replacement };
+          const current = changes.find(
+            (change) => change.artifactId === artifactId,
+          );
+          return (
+            (artifactId === revoked ? undefined : current) ?? {
+              type: "remove",
+              artifactId,
+            }
+          );
+        }),
+      });
+    }
+    if ("checkpoint" in filter) {
+      pages.push(filter.checkpoint);
+      return Response.json(
+        { code: "incremental_reset", reason: "policy_changed" },
+        { status: 409 },
+      );
+    }
+    const cursor = "cursor" in filter ? filter.cursor : "start";
+    pages.push(cursor);
+    if (cursor === "third" && busy-- > 0)
+      return Response.json(
+        { code: "incremental_unavailable" },
+        { status: 503 },
+      );
+    const offset = cursor === "start" ? 0 : cursor === "second" ? 100 : 200;
+    return Response.json({
+      version: 1,
+      startedAt,
+      overlapSeconds: 120,
+      changes: changes.slice(offset, offset + 100),
+      nextCursor:
+        cursor === "start" ? "second" : cursor === "second" ? "third" : null,
+      checkpoint: cursor === "third" ? "next" : null,
+    });
+  };
+  const h = setup(
+    createArtifactIncrementalReader(request, verifyTestSignatures),
+  );
+  let checkpoint = JSON.stringify({
+    protocol: "incremental-v1",
+    checkpoint: "old",
+  });
+  const initial = checkpoint;
+  let generation = 0;
+  h.add(1, {
+    checkpoint: async () => checkpoint,
+    beginRefresh: async (source: string) => ({
+      source,
+      generation: String(++generation),
+    }),
+    get: async (id: string) => ({
+      record: { current: { id: revisions.get(id) ?? "saved" } },
+    }),
+    knownIds: async ({ after }: { after?: string }) => {
+      const offset = after === undefined ? 0 : ids.indexOf(after) + 1;
+      return {
+        ids: ids.slice(offset, offset + 100),
+        next: ids[offset + 100] && ids[offset + 99],
+      };
+    },
+    applyBatch: async (batch: ArtifactBatch) => {
+      if (batch.refresh?.generation !== String(generation))
+        throw new Error("Artifact refresh changed");
+      for (const row of batch.records ?? [])
+        revisions.set(row.id, row.revision.id);
+      for (const update of batch.availability ?? []) {
+        expect(update.expectedRevision).toBe(
+          revisions.get(update.id) ?? "saved",
+        );
+        available.set(update.id, update.value.state === "available");
+      }
+    },
+    setRefreshError: async () => {},
+    completeRefresh: async (
+      _refresh: unknown,
+      write: { expected: string | null; next: string },
+    ) => {
+      expect(write.expected).toBe(checkpoint);
+      checkpoint = write.next;
+    },
+  });
+  if (dirtyWhileQueued) {
+    await vi.advanceTimersByTimeAsync(3_000);
+    h.add(
+      1,
+      {
+        checkpoint: async () => null,
+        beginRefresh: async (source: string) => ({
+          source,
+          generation: "other",
+        }),
+        knownIds: async () => ({ ids: [] }),
+        completeRefresh: async () => {},
+      },
+      "other",
+      "test.other",
+    );
+    h.confirmed(eventDto(original.event));
+    await vi.advanceTimersByTimeAsync(4_000);
+    finishOtherCapture();
+    expect(checkpoint).toBe(initial);
+    expect(revalidated.splice(0)).toEqual([[revised]]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(pages.slice(6)).toEqual(["start", "second", "third", "third"]);
+  } else {
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(checkpoint).toBe(initial);
+    expect(revalidated).toEqual([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(pages).toEqual([
+      "old",
+      "start",
+      "second",
+      ...Array<string>(5).fill("third"),
+    ]);
+  }
+  expect(ids.filter((id) => !available.get(id))).toEqual([revoked, ...missing]);
+  expect(revisions.get(revised)).toBe(replacement.id);
+  expect(revalidated).toEqual([
+    ids.slice(0, 100),
+    ids.slice(100, 200),
+    ids.slice(200),
+  ]);
+  expect(checkpoint).toBe(
+    JSON.stringify({ protocol: "incremental-v1", checkpoint: "next" }),
+  );
 });
 it("keeps a current handle when an older in-flight version fails", async () => {
   const h = setup();

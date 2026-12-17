@@ -3,7 +3,6 @@ import { ByteLru } from "../relay/budget";
 
 /** A link preview or attachment renderer, as far as its card's sizes go. */
 type SizedRenderer<T> = Readonly<{
-  rail?: true | undefined;
   sizes?: ((subject: T) => CardSizes | undefined) | undefined;
 }>;
 
@@ -51,16 +50,14 @@ const seen = new WeakMap<object, ByteLru<CardChoice>>();
 const SEEN_ENTRIES = 1000;
 const SEEN_BYTES = 256 * 1024;
 
-/** What the card a rail renderer draws for `subject`, a link's URL or an
+/** What the card a renderer draws for `subject`, a link's URL or an
  * attachment, can be; `key` names the subject, such as the attachment's URL.
- * A renderer without `rail` has no slot and gets undefined; one without a
- * usable `large` is small only. */
+ * A renderer without a usable `large` is small only. */
 export function cardChoice<T>(
   renderer: SizedRenderer<T>,
   subject: T,
   key: string,
-): CardChoice | undefined {
-  if (!renderer.rail) return undefined;
+): CardChoice {
   if (!renderer.sizes) return smallOnly;
   const byKey =
     seen.get(renderer) ?? new ByteLru<CardChoice>(SEEN_ENTRIES, SEEN_BYTES);

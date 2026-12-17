@@ -34,6 +34,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       `
 import { createElement } from "react";
 import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { NavigationToolbar } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -333,6 +334,15 @@ export function apply(ctx: Context) {
   };
   const backdrops: Backdrops | undefined = ctx.reflect.get("backdrops");
   backdrops?.register({ id: "glow", component: () => null });
+  const controls: NavigationToolbar | undefined = ctx.reflect.get("navigationToolbar");
+  controls?.register({
+    id: "history",
+    title: "Recently viewed",
+    icon: createElement("svg"),
+    content: ({ close }) => createElement("button", { onClick: close }, "Done"),
+  });
+  // @ts-expect-error The host can predate the toolbar contribution point.
+  ctx.navigationToolbar.register({ id: "history", title: "History", icon: createElement("svg"), content: () => null });
   // @ts-expect-error A backdrop must be a React component.
   backdrops?.register({ id: "bad-glow", component: "div" });
   const notices: Notices | undefined = ctx.reflect.get("notices");
@@ -628,6 +638,7 @@ import type {
   PluginInstallationArtifactHash,
   PluginInstaller,
   PluginUpdateBatchOutcome,
+  PluginUpdateBatchResult,
   UiContext,
   UiContextSnapshot,
   UrlPluginUpdateOffer,
@@ -639,7 +650,10 @@ type OptionalArtifactHash = {} extends Pick<
   ? true
   : false;
 const artifactHashRemainsOptional: OptionalArtifactHash = true;
-type OptionalUpdateBatch = {} extends Pick<PluginInstaller, "requestUpdateBatch">
+type OptionalUpdateBatch = {} extends Pick<
+  PluginInstaller,
+  "requestUpdateBatch" | "requestUpdateBatchWithResults"
+>
   ? true
   : false;
 const updateBatchRemainsOptional: OptionalUpdateBatch = true;
@@ -664,6 +678,15 @@ export function observePlugin(ctx: Context) {
     // @ts-expect-error The current installation's digest is required too.
     { id: updateOffer.id, url: updateOffer.url, sha256: updateOffer.sha256 },
   ]);
+  const reviewWithResults: Promise<PluginUpdateBatchResult> | undefined =
+    installer?.requestUpdateBatchWithResults?.([updateOffer]);
+  reviewWithResults?.then((result) => {
+    if (result.outcome !== "completed") return;
+    const confirmed: readonly string[] = result.updatedIds;
+    // @ts-expect-error Buzz supplies the confirmed IDs; plugins can't add to them.
+    result.updatedIds.push(updateOffer.id);
+    void confirmed;
+  });
   void [review, updateBatchRemainsOptional];
   if (hash?.status === "available") {
     const sha256: string = hash.sha256;

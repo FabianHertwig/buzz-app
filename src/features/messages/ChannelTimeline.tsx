@@ -110,6 +110,7 @@ import {
 } from "./history-prefetch";
 import { useMessageSelection } from "./use-message-selection";
 import { useMessageVisit } from "./MessageManagement";
+import { usePanelShown } from "../panels/pane-shown";
 import { useReplyHold } from "./reply-hold";
 
 // Native upward scrolling can start on a focused message link or button.
@@ -214,14 +215,25 @@ function afterIdle(callback: () => void) {
 
 /** Opens with Virtua's default overscan so switching paints visible rows
  * first, then raises the scroll buffer once idle without re-rendering
- * Timeline or its positioning effects. */
+ * Timeline or its positioning effects. Waits one animation frame before
+ * scheduling idle work so WebKit's timeout fallback cannot fire before the
+ * opening click paints. */
 function DeferredVirtualizer<T>(
   props: Omit<VirtualizerProps<T>, "bufferSize"> & {
     ref?: Ref<VirtualizerHandle>;
   },
 ) {
   const [buffered, setBuffered] = useState(false);
-  useEffect(() => afterIdle(() => setBuffered(true)), []);
+  useEffect(() => {
+    let cancelIdle: (() => void) | undefined;
+    const frame = requestAnimationFrame(() => {
+      cancelIdle = afterIdle(() => setBuffered(true));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      cancelIdle?.();
+    };
+  }, []);
   return (
     <Virtualizer
       {...props}
@@ -623,6 +635,16 @@ function Timeline({
   // page read meanwhile says nothing about the head still being read.
   const headPending = useHeadReadPending(queries.live, channelId);
   const awaitingHead = window.refreshing === true || headPending;
+  const pageVerified =
+    window.status === "ready" &&
+    window.freshness === "verified" &&
+    !awaitingHead;
+  // The channel's row sees what this timeline shows: loaded messages on
+  // screen, not on entry or behind another tab.
+  const panelShown = usePanelShown();
+  useEffect(() => {
+    if (pageVerified && panelShown) return messageVisit?.show();
+  }, [pageVerified, panelShown, messageVisit]);
   const boundaryBaseline = useRef<NewMessageBoundaryBaseline | undefined>(
     retainedVisit?.baseline,
   );
@@ -650,12 +672,7 @@ function Timeline({
   // is what the reader enters on, so those rows are its entry membership;
   // whatever arrives after that page is not. Entry history stays incomplete,
   // so the oldest-unread and read-row checks below still apply.
-  if (
-    !baseline.messageIds &&
-    window.status === "ready" &&
-    window.freshness === "verified" &&
-    !awaitingHead
-  )
+  if (!baseline.messageIds && pageVerified)
     baseline.messageIds = new Set(window.rows.map((row) => row.id));
   // Rows that can be unread, and so can define or witness a boundary.
   const classifiable = (row: ChannelMessage) =>
@@ -1400,13 +1417,9 @@ function Timeline({
     awaitingHead,
     loadingOlder: window.loadingOlder,
     detached: detached.current,
-    documentActive,
     scrollerRef: scroller,
-    isAtBottom: () =>
-      follow.current &&
-      !showJumpToLatest &&
-      !detached.current &&
-      (!scroller.current || nearBottom(scroller.current)),
+    // The list can grow before Virtua applies the pending bottom scroll.
+    isAtBottom: () => follow.current && !showJumpToLatest && !detached.current,
     viewer: viewer ?? queries.viewer,
     compact: messageDensity === "compact",
     expandedIds: expandedActivity,
@@ -2934,9 +2947,13 @@ function Timeline({
         savePosition();
       }}
       onFocus={(event) => {
+        // Focus in the body portal belongs to the mark. Keep its virtual row
+        // mounted through the focus handoff when scrolling dismisses the card.
         setFocusedActivityId(
-          event.target.closest<HTMLElement>("[data-activity-group-id]")?.dataset
-            .activityGroupId,
+          event.target.closest('[data-gutter-arrival="active"]')
+            ? gutterArrival.active?.runId
+            : event.target.closest<HTMLElement>("[data-activity-group-id]")
+                ?.dataset.activityGroupId,
         );
         setFocusedMessageId(
           event.target.closest<HTMLElement>("[data-message-id]")?.dataset

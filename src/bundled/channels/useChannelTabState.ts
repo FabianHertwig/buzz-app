@@ -42,6 +42,8 @@ export type ConversationTab =
       focusRequest?: number | undefined;
       /** Each new value reveals `messageId` again; set only by openings at it. */
       revealRequest?: number | undefined;
+      /** Counts the tab's reveals and never resets, so each one is new. */
+      revealSequence?: number | undefined;
       /** Transient visual cue when an opening reuses this tab. */
       attentionRequest?: number | undefined;
       /** Each opening that names a read time asks for its divider anew. */
@@ -241,6 +243,10 @@ function withThread(
       ? `${baseId}:${crypto.randomUUID()}`
       : baseId);
   const prior = existing?.kind === "thread" ? existing : undefined;
+  const revealSequence =
+    intent === "reveal"
+      ? Math.max(prior?.revealSequence ?? 0, prior?.revealRequest ?? 0) + 1
+      : prior?.revealSequence;
   const next: ConversationTab = {
     id,
     kind: "thread",
@@ -262,13 +268,15 @@ function withThread(
       intent === "focus" || (attention && intent === undefined)
         ? (prior?.focusRequest ?? 0) + 1
         : prior?.focusRequest,
-    // An opening at a read time asks for its line, not an earlier reveal.
+    // An earlier reveal belongs to its message: an opening at another message,
+    // or at a read time, does not carry it.
     revealRequest:
       intent === "reveal"
-        ? (prior?.revealRequest ?? 0) + 1
-        : unreadSince === undefined
+        ? revealSequence
+        : unreadSince === undefined && prior?.messageId === messageId
           ? prior?.revealRequest
           : undefined,
+    revealSequence,
     // Detail visits need the source thread in the other pane.
     pane: prior && !relocate ? tabPane(prior) : pane,
     rootId: prior?.rootId,
@@ -626,7 +634,13 @@ export function useChannelTabState(
   cached = false,
 ) {
   const store = storeOf(session);
-  const channels = useSyncExternalStore(store.subscribe, store.snapshot);
+  const key = keyOf(page, channelId ?? "");
+  // This workspace's own state only: another channel's tab or visit change, such
+  // as a prune after navigating, leaves it, and everything it renders, alone.
+  const state = useSyncExternalStore(
+    store.subscribe,
+    () => store.snapshot()[key] ?? empty,
+  );
   useLayoutEffect(() => {
     if (!navigation?.snapshot().retainedVisits) return;
     const prune = () => {
@@ -637,7 +651,6 @@ export function useChannelTabState(
     return navigation.subscribe(prune);
   }, [navigation, store]);
   const snapshot = store.snapshot;
-  const key = keyOf(page, channelId ?? "");
   const presented = useRef<{
     session: RelaySession;
     cached: boolean;
@@ -685,7 +698,6 @@ export function useChannelTabState(
   }, [session, store, key, cached]);
   // Retain descriptors across navigation, but protect only a mounted workspace.
   useLayoutEffect(() => store.mount(key), [key, store]);
-  const state = channels[key] ?? empty;
   const update = useCallback(
     (change: (previous: State) => State) => store.update(key, change),
     [key, store],
@@ -1184,6 +1196,7 @@ export function useChannelTabState(
   return useMemo(
     () => ({
       ...state,
+      storeKey: key,
       selection: selectionOf(state),
       // Synchronous actions need the selection before React rerenders.
       getSelected,
@@ -1213,6 +1226,7 @@ export function useChannelTabState(
     }),
     [
       state,
+      key,
       getSelected,
       getMainSelected,
       getSelection,

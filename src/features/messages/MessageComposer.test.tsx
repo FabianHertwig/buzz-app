@@ -69,7 +69,10 @@ import type {
   LinkPreviewRenderer,
 } from "../conversation/contracts";
 import { MENTION_RESOLVE_TIMEOUT_MS } from "../conversation/completion";
-import { bundledContribution } from "../../plugins/provenance";
+import {
+  bundledContribution,
+  issuedContribution,
+} from "../../plugins/provenance";
 import { mentionQuery } from "../../bundled/mentions/mention-query";
 import { MentionCompletion } from "../../bundled/mentions/MentionCompletion";
 import { MentionPicker } from "../../bundled/mentions/MentionPicker";
@@ -8111,10 +8114,20 @@ it("previews a draft's links for renderers that opt in and sends a removed one a
       linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
     },
   });
+  const old = "https://example.com/old";
   await h.user.type(
     h.input(),
-    "see https://example.com/a and https://approve.example/1 now",
+    `see https://example.com/a and https://approve.example/1 now ${old}`,
   );
+  // Pointing a link elsewhere keeps its text; its card follows the destination.
+  const at = h.input().value.indexOf(old);
+  act(() => h.input().setSelectionRange(at, at + old.length));
+  fireEvent.click(screen.getByRole("button", { name: "Toggle formatting" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Link/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "URL" }), {
+    target: { value: "https://example.com/new" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await h.user.click(
     await screen.findByRole("button", {
       name: "Remove https://example.com/a",
@@ -8124,14 +8137,25 @@ it("previews a draft's links for renderers that opt in and sends a removed one a
   // doesn't stand in for it.
   expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   expect(h.input()).toHaveValue(
-    "see <https://example.com/a> and https://approve.example/1 now",
+    `see <https://example.com/a> and https://approve.example/1 now ${old}`,
   );
   expect(h.input()).toHaveFocus();
+  expect(screen.queryByRole("button", { name: `Remove ${old}` })).toBeNull();
+  // Code typing mode at the caret stays there, not in the rewritten link.
+  act(() => {
+    h.input().setSelectionRange(0, 0);
+    h.input().toggleFormat("code");
+  });
+  await h.user.click(
+    screen.getByRole("button", { name: "Remove https://example.com/new" }),
+  );
+  const sent = `see <https://example.com/a> and https://approve.example/1 now [${old}](<https://example.com/new>)`;
+  expect(h.input()).toHaveValue(sent);
   expect(screen.queryByRole("button", { name: /^Remove/ })).toBeNull();
   await h.user.click(screen.getByRole("button", { name: "Send message" }));
   expect(h.messages.send).toHaveBeenCalledExactlyOnceWith(
     "channel",
-    "see <https://example.com/a> and https://approve.example/1 now",
+    sent,
     [],
     [],
   );
@@ -8683,6 +8707,17 @@ it.each([undefined, "root"])(
     ).toEqual([]);
   },
 );
+
+it("draws a mention chip's picture once its recipient's profile loads", () => {
+  const h = mount();
+  act(() => {
+    h.commands().insertMention(first);
+  });
+  const picture = "https://example.org/honey.png";
+  h.setProfiles(new Map([[first.pubkey, { name: "Honey", picture }]]));
+  const chips = screen.getByRole("region", { name: "Explicit mentions" });
+  expect(chips.querySelector("img")).toHaveAttribute("src", picture);
+});
 
 it("removes a mention from its own chip without leaving the draft", async () => {
   const h = mount();
@@ -11685,6 +11720,28 @@ it.each([["bold", "**Revised**"]] as const)(
   },
 );
 
+it("edits an own reply also sent to the channel from the channel composer", () => {
+  const h = mount({}, undefined, first.pubkey);
+  h.setRows([
+    editableMessage({ threadRootId: "root", channelBroadcast: true }),
+    editableMessage({
+      id: "d".repeat(64),
+      createdAt: 11,
+      content: "Thread-only reply",
+      threadRootId: "root",
+    }),
+  ]);
+  fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+  expect(h.input()).toHaveValue("Original message");
+  h.fill("Revised");
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledExactlyOnceWith(
+    "c".repeat(64),
+    "Revised",
+    "c".repeat(64),
+  );
+});
+
 it("continues a list while editing and saves through Save changes", async () => {
   const h = mount({}, undefined, first.pubkey);
   h.setRows([editableMessage()]);
@@ -12826,17 +12883,19 @@ it("gives an agent tagged in a DM a switch, never a person, and adds the agent o
   const add = vi.fn(async () => "channel");
   const person = { pubkey: "c".repeat(64), name: "Sam" };
   const h = mountGrowableDm(["d".repeat(64), second.pubkey], { add });
+  // Insert unflagged mentions before their profiles load so the switch must
+  // appear reactively when isAgent arrives, without another edit.
+  act(() => {
+    h.commands().insertMention(first);
+    h.commands().insertMention(person);
+    h.commands().insertMention(first);
+  });
   h.setProfiles(
     new Map([
       [first.pubkey, { name: "Honey", isAgent: true }],
       [person.pubkey, { name: "Sam" }],
     ]),
   );
-  act(() => {
-    h.commands().insertMention(first);
-    h.commands().insertMention(person);
-    h.commands().insertMention(first);
-  });
   // The agent's row decides; the person is only named, in the notice.
   expect(dmStrip()).toHaveTextContent(
     "Honey isn't in this DM and won't be notified.",
@@ -16198,10 +16257,11 @@ it("leads the attachments row with a draft's link cards, and a blank card alone 
     title: "Web",
     order: 100,
     drafts: true,
-    matches: (url: string) => url.startsWith("https://"),
+    matches: (url: string) => /^(https|buzz):\/\//.test(url),
     component: ({ url }) =>
       url.includes("blank") ? <span hidden /> : <a href={url}>Card {url}</a>,
   } as Contribution<LinkPreviewRenderer>;
+  issuedContribution(web);
   const previews = [web];
   const none: readonly never[] = [];
   const h = await mountUploadComposer({
@@ -16235,6 +16295,10 @@ it("leads the attachments row with a draft's link cards, and a blank card alone 
     "Card https://pages.example/1",
     expect.stringContaining("pending.txt"),
   ]);
+  // A draft whose only link is a plugin's gets that plugin's card too.
+  const plugin = "buzz://plugin?id=test&page=home";
+  h.fill(`open ${plugin}`);
+  await screen.findByRole("link", { name: `Card ${plugin}` });
 });
 
 it("drops the attachments mark while a row-requested edit holds pending items, and a cancel restores the draft's own link card at once", async () => {
@@ -18420,49 +18484,62 @@ it.each([
   },
 );
 
-it("withholds recording tools while a message edit cannot take attachments", async () => {
-  const empty: readonly never[] = [];
-  const tools: readonly Contribution<ComposerTool>[] = [
-    {
-      id: "capture",
-      key: "test/capture",
-      pluginId: "test",
-      revision: "1",
-      title: "Capture",
-      component: ({ capture }) =>
-        capture ? <button type="button">Start recording</button> : null,
-    },
-  ];
-  const extensions = {
-    tools: { snapshot: () => tools, subscribe: () => () => {} },
-    inline: { snapshot: () => empty, subscribe: () => () => {} },
-    completions: { snapshot: () => empty, subscribe: () => () => {} },
-  };
-  const h = await mountUploadComposer({ editable: true, extensions });
-  h.unmount();
-  const viewer = h.owner.session.viewer;
-  if (!viewer) throw new Error("Expected upload viewer");
-  const view = render(
-    <MessageComposer
-      session={h.owner.session}
-      scope={h.scope}
-      channelId="channel"
-      channelName="General"
-      extensions={extensions}
-      editMessages={[editableMessage({ authorId: viewer })]}
-    />,
-    { wrapper: ToastProvider },
-  );
-  const input = within(view.container).getByRole("textbox");
-  expect(screen.getByRole("button", { name: "Start recording" })).toBeVisible();
-  fireEvent.keyDown(input, { key: "ArrowUp" });
-  expect(input).toHaveAccessibleName("Edit message");
-  expect(screen.queryByRole("button", { name: "Start recording" })).toBeNull();
-  fireEvent.click(
-    within(view.container).getByRole("button", { name: "Cancel edit" }),
-  );
-  expect(screen.getByRole("button", { name: "Start recording" })).toBeVisible();
-});
+it.each([
+  ["in the tool row", undefined],
+  ["beside Send", "send" as const],
+])(
+  "withholds recording tools %s while a message edit cannot take attachments",
+  async (_where, placement) => {
+    const empty: readonly never[] = [];
+    const tools: readonly Contribution<ComposerTool>[] = [
+      {
+        id: "capture",
+        key: "test/capture",
+        pluginId: "test",
+        revision: "1",
+        title: "Capture",
+        ...(placement ? { placement } : {}),
+        component: ({ capture }) =>
+          capture ? <button type="button">Start recording</button> : null,
+      },
+    ];
+    const extensions = {
+      tools: { snapshot: () => tools, subscribe: () => () => {} },
+      inline: { snapshot: () => empty, subscribe: () => () => {} },
+      completions: { snapshot: () => empty, subscribe: () => () => {} },
+    };
+    const h = await mountUploadComposer({ editable: true, extensions });
+    h.unmount();
+    const viewer = h.owner.session.viewer;
+    if (!viewer) throw new Error("Expected upload viewer");
+    const view = render(
+      <MessageComposer
+        session={h.owner.session}
+        scope={h.scope}
+        channelId="channel"
+        channelName="General"
+        extensions={extensions}
+        editMessages={[editableMessage({ authorId: viewer })]}
+      />,
+      { wrapper: ToastProvider },
+    );
+    const input = within(view.container).getByRole("textbox");
+    expect(
+      screen.getByRole("button", { name: "Start recording" }),
+    ).toBeVisible();
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input).toHaveAccessibleName("Edit message");
+    expect(
+      screen.queryByRole("button", { name: "Start recording" }),
+    ).toBeNull();
+    fireEvent.click(
+      within(view.container).getByRole("button", { name: "Cancel edit" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Start recording" }),
+    ).toBeVisible();
+  },
+);
 
 it.each([true, false])(
   "Solo human addressing is explicit for owner=%s and only references outsiders",

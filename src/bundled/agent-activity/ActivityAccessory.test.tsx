@@ -3163,6 +3163,122 @@ it("hands live work to only the latest history for each agent and keeps Stop and
   }
 });
 
+/** One history group for a working, stoppable local request. */
+function stoppableGroup(stop: () => Promise<void> = async () => {}) {
+  const local = createLocalAgentActivity();
+  const f = fixture(local);
+  const work = local.begin({
+    scope: "test",
+    agent: A,
+    channelId: "c",
+    messageId: root,
+    threadRootId: root,
+    thread: true,
+  });
+  work.interruptible(stop);
+  work.step("Read", "files");
+  const group = activityPresentation(
+    [
+      {
+        ...f.props.message,
+        id: "step",
+        authorId: A,
+        threadRootId: root,
+        replyParentId: root,
+        audience: "agents" as const,
+        content: "Checking the files",
+      },
+    ],
+    f.props.session.agentActivity.snapshot(),
+    new Set([A]),
+    root,
+  ).groups[0];
+  if (!group) throw new Error("Missing activity group");
+  const ui = (expanded: boolean) => (
+    <ActivityIndicatorPresentation>
+      <ActivityGroupPreview
+        session={f.props.session}
+        group={group}
+        profiles={f.profiles}
+        media={() => undefined}
+        expanded={expanded}
+        onToggle={() => {}}
+        openActivity={f.props.open}
+        canOpenActivity={() => true}
+        renderHistory={(row: ChannelMessage) => (
+          <p>{`History: ${row.content}`}</p>
+        )}
+      />
+    </ActivityIndicatorPresentation>
+  );
+  return { f, work, ui };
+}
+
+it("keeps a group's pending Stop through collapse and finishes it while collapsed", async () => {
+  let finish = () => {};
+  const { f, ui } = stoppableGroup(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const view = render(ui(true));
+  const stop = () => screen.queryByRole("button", { name: "Stop Blossom" });
+  try {
+    fireEvent.click(stop() as HTMLElement);
+    await settle();
+    expect(stop()).toHaveAttribute("aria-disabled", "true");
+    view.rerender(ui(false));
+    view.rerender(ui(true));
+    expect(stop()).toHaveAttribute("aria-disabled", "true");
+    view.rerender(ui(false));
+    finish();
+    await settle();
+    expect(notify).toHaveBeenLastCalledWith("Stopped Blossom", "success");
+    view.rerender(ui(true));
+    expect(stop()).toBeNull();
+  } finally {
+    view.unmount();
+    f.dispose();
+  }
+});
+
+it("returns focus to the group's disclosure when its focused Stop retires", async () => {
+  const { f, work, ui } = stoppableGroup();
+  const view = render(ui(true));
+  try {
+    const stop = screen.getByRole("button", { name: "Stop Blossom" });
+    act(() => stop.focus());
+    act(() => work.finish({ ok: true }));
+    expect(stop.isConnected).toBe(false);
+    await act(async () => vi.runAllTicks());
+    expect(
+      screen.getByRole("button", { name: /^Collapse activity history/ }),
+    ).toHaveFocus();
+  } finally {
+    view.unmount();
+    f.dispose();
+  }
+});
+
+it("returns focus to the group's disclosure when the group collapses with Stop focused", async () => {
+  const { f, ui } = stoppableGroup();
+  const view = render(ui(true));
+  try {
+    const stop = screen.getByRole("button", { name: "Stop Blossom" });
+    act(() => stop.focus());
+    view.rerender(ui(false));
+    expect(stop.isConnected).toBe(false);
+    await act(async () => vi.runAllTicks());
+    expect(
+      screen.getByRole("button", { name: /^Show activity history/ }),
+    ).toHaveFocus();
+  } finally {
+    view.unmount();
+    f.dispose();
+  }
+});
+
 it("hands a follow-up's live work to the update its run published to the thread root, never to older root updates", () => {
   const local = createLocalAgentActivity();
   const f = fixture(local);

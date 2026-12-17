@@ -112,6 +112,12 @@ plain `--repeat-each` doesn't repeat them.
 
 CI runs one serial measurement job, the functional journeys sharded across
 Linux runners per engine, and the `@media-recorder` WebKit cases on macOS.
+`browser_bundles` prebuilds the shared `default` and `pluginFixtures` Vite
+bundles once per revision in parallel with `browser_fixture` and ships them to
+the sharded browser and flake-check runners with `revision` and `SHA256SUMS`
+verification (`BUZZ_BROWSER_BUNDLES_DIR`); tests that need other compile-time
+flags still build on demand. `BUZZ_BROWSER_BUNDLES_DIR` assumes a clean
+checkout of `HEAD`, so leave it unset while editing locally.
 Functional journeys use four workers on eight-core PR runners and two on
 standard runners. Measurements remain serial. To reproduce a denser functional
 run locally, use
