@@ -63,8 +63,8 @@ export interface ChannelDetailsCapability {
     signed?: (command: string) => void,
   ): Promise<string>;
   /** Who converted this channel from a group DM with the stored command
-   * `command`; undefined when that command proves nothing. One read per
-   * command, then remembered: a stored event never changes. */
+   * `command`; undefined when that command proves nothing. A proof is read
+   * once, then remembered: a stored event never changes. */
   conversionProof?(
     id: string,
     command: string,
@@ -363,8 +363,15 @@ export function createChannelDetails({
       id,
       async (signal) => {
         const events = await proving.read(
-          [{ kinds: [9002], ids: [command], limit: 1 }],
-          { signal },
+          [
+            {
+              kinds: [9002],
+              ids: [command],
+              limit: 1,
+              consistency: "strong" as const,
+            },
+          ],
+          { signal, fresh: true },
         );
         const event = events.find((item) => item.id === command);
         return event &&
@@ -376,8 +383,14 @@ export function createChannelDetails({
       caller,
     );
     proofs.set(key, proof);
-    // Only an answer is remembered; a failed read may be asked again.
-    proof.catch(() => proofs.delete(key));
+    // Only a proof is remembered. A failed read, or a command not stored yet,
+    // may be asked again.
+    proof.then(
+      (by) => {
+        if (!by) proofs.delete(key);
+      },
+      () => proofs.delete(key),
+    );
     return proof;
   }
   const capability: ChannelDetailsCapability = Object.freeze({

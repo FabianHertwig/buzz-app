@@ -28,7 +28,7 @@ afterEach(() => {
   for (const close of dispose.splice(0)) close();
 });
 
-function setup(supported = true) {
+function setup(supported = true, uncertain = false) {
   let type = "dm";
   let name = "Group DM (3)";
   const stored: RelayEvent[] = [];
@@ -62,6 +62,8 @@ function setup(supported = true) {
     stored.push(event);
     type = "stream";
     name = event.tags.find(([tag]) => tag === "name")?.[1] ?? name;
+    // The relay stored it, but this device never heard back.
+    if (uncertain) throw new Error("connection lost");
   });
   const details = createChannelDetails({
     reader: { read } as never,
@@ -75,14 +77,51 @@ function setup(supported = true) {
   const owner = createRelaySession(null);
   dispose.push(details.dispose, owner.dispose);
   const send = vi.fn((_input: EventTemplate | object) => "sent");
+  // A held send: queued now, published only once its hold resolves.
+  const held: { input: EventTemplate; published: boolean }[] = [];
+  const dismiss = vi.fn(async (_id: string) => {});
+  const outbox = {
+    supports: () => true,
+    ready: async () => {},
+    snapshot: () =>
+      held.map(({ input }, index) => ({
+        held: true as const,
+        delivery: "sending" as const,
+        event: { ...input, id: `held-${index}`, pubkey: viewer },
+      })),
+    send,
+    sendHeld: (input: EventTemplate, hold: (id: string) => Promise<void>) => {
+      const entry = { input, published: false };
+      const id = `held-${held.push(entry) - 1}`;
+      void hold(id).then(
+        () => {
+          entry.published = true;
+        },
+        () => {},
+      );
+      return id;
+    },
+    retry: vi.fn(),
+    dismiss,
+  };
   const session = {
     ...owner.session,
     viewer,
     relayAuthor,
     channelDetails: details.capability,
-    outbox: { supports: () => true, snapshot: () => [], send },
+    outbox,
   } as unknown as Parameters<typeof ConvertDirectMessage>[0]["session"];
-  return { session, publish, send, details: details.capability };
+  const prove = details.capability.conversionProof;
+  if (prove)
+    dispose.push(settleConversionNotices(outbox as never, viewer, prove).stop);
+  return {
+    session,
+    publish,
+    send,
+    held,
+    dismiss,
+    details: details.capability,
+  };
 }
 
 const dm = (members: readonly string[]): ChannelSummary =>
@@ -101,14 +140,14 @@ it("offers conversion for a group DM only where the relay supports it", () => {
 
 it("converts a group DM in place and posts the converter's notice", async () => {
   const user = userEvent.setup();
-  const { session, publish, send, details } = setup();
+  const { session, publish, held, details } = setup();
   const close = vi.fn();
   render(<ConvertDirectMessage session={session} id={id} close={close} />);
   const convert = screen.getByRole("button", { name: "Convert to channel" });
   expect(convert).toBeDisabled();
   await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
   await user.click(convert);
-  await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(held[0]?.published).toBe(true));
   const command = publish.mock.calls[0]?.[0];
   expect(command?.tags).toEqual([
     ["h", id],
@@ -116,7 +155,7 @@ it("converts a group DM in place and posts the converter's notice", async () => 
     ["about", ""],
     ["channel_type", "stream"],
   ]);
-  expect(send.mock.calls[0]?.[0]).toMatchObject({
+  expect(held[0]?.input).toMatchObject({
     kind: 9,
     tags: [
       ["h", id],
@@ -173,7 +212,24 @@ it("after a restart, sends a saved notice whose conversion landed and drops one 
     async (_channel, command) =>
       command === "c".repeat(64) ? viewer : undefined,
   );
-  expect(await settle()).toBe(true);
+  expect(await settle.again()).toBe(true);
   expect(retry.mock.calls.map(([sent]) => sent)).toEqual(["landed"]);
   expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual(["lost"]);
+});
+
+it("still posts the notice when the dialog closes on an uncertain conversion that landed", async () => {
+  const user = userEvent.setup();
+  const { session, held, dismiss } = setup(true, true);
+  render(<ConvertDirectMessage session={session} id={id} close={() => {}} />);
+  await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
+  await user.click(screen.getByRole("button", { name: "Convert to channel" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "may have gone through",
+  );
+  // Uncertain: saved and held, neither published nor dropped.
+  expect(held).toHaveLength(1);
+  expect(held[0]?.published).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(held[0]?.published).toBe(true));
+  expect(dismiss).not.toHaveBeenCalled();
 });

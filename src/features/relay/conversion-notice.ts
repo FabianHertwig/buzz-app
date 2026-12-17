@@ -23,51 +23,124 @@ export function conversionNoticeClaim(event: Pick<EventData, "kind" | "tags">) {
   return command && channelId ? { channelId, command } : undefined;
 }
 
-/** Notices this device saved before a conversion and never released, because
- * the app stopped in between. A notice whose conversion landed is sent; one
- * whose conversion did not is dropped. A relay that cannot answer yet leaves
- * it for `again`. Only notices restored at start: a live conversion releases
- * its own. */
+/** A notice held in this window, with the controls of its hold. */
+type HeldNotice = { id: string; release(): void; refuse(): void };
+/** Longer than a publication can stay in flight after its caller left. */
+const IN_FLIGHT_MS = 30_000;
+type Settler = { adopt(notice: HeldNotice): void };
+const settlers = new WeakMap<object, Settler>();
+
+/** Hand over a held notice whose conversion is uncertain. The stored
+ * conversion decides: the notice is sent if it landed and dropped if it did
+ * not, now or once the relay can answer. */
+export function adoptConversionNotice(
+  outbox: Pick<Outbox, "dismiss">,
+  notice: HeldNotice,
+) {
+  const settler = settlers.get(outbox);
+  if (settler) return settler.adopt(notice);
+  notice.refuse();
+  void outbox.dismiss(notice.id).catch(() => {});
+}
+
+/** Settles notices saved before a conversion whose result this device never
+ * learned: those restored after the app stopped in between, and those handed
+ * over with `adoptConversionNotice`. A notice whose conversion landed is sent;
+ * one whose conversion did not is dropped; only that definite answer drops
+ * one. A relay that cannot answer yet leaves it for the next `again`, and so
+ * does a missing conversion that could still be in flight. */
 export function settleConversionNotices(
   outbox: Pick<Outbox, "ready" | "snapshot" | "retry" | "dismiss">,
   viewer: string,
   prove: (channelId: string, command: string) => Promise<string | undefined>,
 ) {
-  let restored: Set<string> | undefined;
-  let running = false;
-  /** Resolves true once nothing restored is left undecided. */
-  return async function again(): Promise<boolean> {
-    if (running) return false;
-    running = true;
-    try {
-      await outbox.ready();
-      restored ??= new Set(
-        outbox
-          .snapshot()
-          .filter((item) => item.held && conversionNoticeClaim(item.event))
-          .map((item) => item.event.id),
-      );
-      for (const item of outbox.snapshot()) {
-        const { id } = item.event;
-        const claim = conversionNoticeClaim(item.event);
-        if (!restored.has(id) || !claim) continue;
-        if (item.delivery === "accepted" || item.delivery === "seen") {
-          restored.delete(id);
-          continue;
-        }
-        let by: string | undefined;
-        try {
-          by = await prove(claim.channelId, claim.command);
-        } catch {
-          continue;
-        }
-        restored.delete(id);
-        if (by === viewer) outbox.retry(id, undefined, async () => {});
-        else await outbox.dismiss(id).catch(() => {});
-      }
-      return restored.size === 0;
-    } finally {
-      running = false;
+  // Restored notices have no hold in this window; adopted ones bring theirs
+  // and the time they were handed over.
+  let undecided:
+    | Map<string, (HeldNotice & { since: number }) | undefined>
+    | undefined;
+  let recheck: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  let running: Promise<boolean> | undefined;
+  let asked = false;
+  async function settle() {
+    await outbox.ready();
+    undecided ??= new Map();
+    if (!asked) {
+      asked = true;
+      for (const item of outbox.snapshot())
+        if (
+          item.held &&
+          conversionNoticeClaim(item.event) &&
+          !undecided.has(item.event.id)
+        )
+          undecided.set(item.event.id, undefined);
     }
+    if (!undecided.size) return true;
+    const queued = new Map(
+      outbox.snapshot().map((item) => [item.event.id, item]),
+    );
+    for (const [id, live] of [...undecided]) {
+      const item = queued.get(id);
+      const claim = item && conversionNoticeClaim(item.event);
+      if (
+        !item ||
+        !claim ||
+        item.delivery === "accepted" ||
+        item.delivery === "seen"
+      ) {
+        undecided.delete(id);
+        continue;
+      }
+      let by: string | undefined;
+      try {
+        by = await prove(claim.channelId, claim.command);
+      } catch {
+        continue;
+      }
+      const wait = live && !by ? live.since + IN_FLIGHT_MS - Date.now() : 0;
+      if (wait > 0) {
+        recheck ??= setTimeout(() => {
+          recheck = undefined;
+          if (!stopped) void again().catch(() => {});
+        }, wait);
+        continue;
+      }
+      undecided.delete(id);
+      if (by === viewer) {
+        if (live) live.release();
+        else outbox.retry(id, undefined, async () => {});
+      } else {
+        live?.refuse();
+        await outbox.dismiss(id).catch(() => {});
+      }
+    }
+    return undecided.size === 0;
+  }
+  /** Resolves true once nothing is left undecided. */
+  function again(): Promise<boolean> {
+    running ??= settle().finally(() => {
+      running = undefined;
+    });
+    return running;
+  }
+  settlers.set(outbox, {
+    adopt(notice) {
+      undecided ??= new Map();
+      undecided.set(notice.id, { ...notice, since: Date.now() });
+      // A pass already running may have read the list before this joined it.
+      void (running ?? Promise.resolve())
+        .catch(() => {})
+        .then(again)
+        .catch(() => {});
+    },
+  });
+  return {
+    again,
+    stop() {
+      stopped = true;
+      clearTimeout(recheck);
+      settlers.delete(outbox);
+    },
   };
 }

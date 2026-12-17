@@ -1809,16 +1809,13 @@ export function createRelaySession(
       transport.viewer,
       prove,
     );
-    // The proof needs this channel listed; ask again as the list fills in.
-    let stop: (() => void) | undefined;
-    const attempt = () =>
-      void settle()
-        .then((done) => {
-          if (done) stop?.();
-        })
-        .catch(() => {});
-    stop = channels.queries.subscribeList(attempt, { traffic: false });
-    stopActivityQuiet.push(() => stop?.());
+    // The proof needs this channel listed and the relay reachable; ask again
+    // as the list fills in and after a reconnect. Nothing undecided is no read.
+    const attempt = () => void settle.again().catch(() => {});
+    stopActivityQuiet.push(
+      channels.queries.subscribeList(attempt, { traffic: false }),
+      settle.stop,
+    );
     attempt();
   }
   const lifecycle = createChannelLifecycle({

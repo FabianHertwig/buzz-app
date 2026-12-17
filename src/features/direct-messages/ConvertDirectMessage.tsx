@@ -7,6 +7,7 @@ import {
   detailsDraftErrors,
 } from "../relay/channel-details-protocol";
 import {
+  adoptConversionNotice,
   conversionNotice,
   conversionNoticeClaim,
 } from "../relay/conversion-notice";
@@ -76,7 +77,10 @@ export function ConvertDirectMessage({
   useEffect(() => {
     const controller = new AbortController();
     lifetime.current = controller;
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      leave.current();
+    };
   }, []);
 
   // The notice is saved before the conversion is published and held until the
@@ -86,6 +90,15 @@ export function ConvertDirectMessage({
     release(): void;
     refuse(): void;
   }>(undefined);
+  // Leaving with the result unknown: the stored conversion decides, not us.
+  const handOffNotice = () => {
+    const pending = notice.current;
+    notice.current = undefined;
+    if (pending && session.outbox)
+      adoptConversionNotice(session.outbox, pending);
+  };
+  const leave = useRef(handOffNotice);
+  leave.current = handOffNotice;
   const dropNotice = () => {
     const pending = notice.current;
     notice.current = undefined;
@@ -150,8 +163,9 @@ export function ConvertDirectMessage({
       completed.current = true;
       setOpen(false);
     } catch (reason) {
-      // A refusal means no conversion. An uncertain result keeps the notice
-      // held: converting again checks, then releases or replaces it.
+      // Only a refusal means no conversion. An uncertain result keeps the
+      // notice held: converting again checks, then releases or replaces it,
+      // and leaving hands it to the check against the stored conversion.
       if (reason instanceof PublishRejected) dropNotice();
       if (!active.aborted)
         setError(reason instanceof Error ? reason.message : String(reason));
@@ -164,12 +178,12 @@ export function ConvertDirectMessage({
     <Dialog
       open={open}
       onOpenChange={(open) => {
-        if (!open) setOpen(false);
+        if (open) return;
+        handOffNotice();
+        setOpen(false);
       }}
       onOpenChangeComplete={(open) => {
         if (open) return;
-        // Left unresolved: the notice must not outlive the attempt it names.
-        dropNotice();
         close();
         if (completed.current && !signal?.aborted) onConverted?.();
       }}
@@ -182,7 +196,13 @@ export function ConvertDirectMessage({
       description="Change this conversation to a private channel. It keeps its history and members. People added later can read the full history. This can’t be undone."
       actions={
         <>
-          <Button onClick={() => setOpen(false)} disabled={busy}>
+          <Button
+            onClick={() => {
+              handOffNotice();
+              setOpen(false);
+            }}
+            disabled={busy}
+          >
             Cancel
           </Button>
           <Button
