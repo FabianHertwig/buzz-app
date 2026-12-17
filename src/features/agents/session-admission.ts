@@ -260,13 +260,9 @@ export function createSessionAdmissions(
   // Ordinary nested mentions must not depend on a relay round trip.
   // The signed opener identifies the branch across harness changes. Only
   // reuse host quiet placement, never another harness's session or plugin route.
-  const routeRoots = storeMemo<Map<string, Set<string>>>(storage);
-  function quietBranches(
-    agent: AgentKey,
-    activeHarness: string,
-    channelId: string,
-    root: string,
-  ) {
+  type QuietThread = { branches: Set<string>; requests: Set<string> };
+  const routeRoots = storeMemo<Map<string, QuietThread>>(storage);
+  function quietBranches(agent: AgentKey, channelId: string, root: string) {
     const prefix =
       SESSION_ADMISSION_PREFIX +
       JSON.stringify(["route-conversation", agent]).slice(0, -1) +
@@ -275,24 +271,23 @@ export function createSessionAdmissions(
       SESSION_ADMISSION_PREFIX +
       JSON.stringify(["quiet-request", agent, channelId]).slice(0, -1) +
       ",";
-    return routeRoots(JSON.stringify([agent, activeHarness, channelId]), () => {
-      const roots = new Map<string, Set<string>>();
+    return routeRoots(JSON.stringify([agent, channelId]), () => {
+      const roots = new Map<string, QuietThread>();
+      const threadFor = (id: string) => {
+        let thread = roots.get(id);
+        if (!thread) {
+          thread = { branches: new Set(), requests: new Set() };
+          roots.set(id, thread);
+        }
+        return thread;
+      };
       for (const key of storage.keys()) {
         if (key.startsWith(requests)) {
           const [, , , thread, id] = parse<unknown[]>(
             key.slice(SESSION_ADMISSION_PREFIX.length),
           );
-          if (
-            typeof thread !== "string" ||
-            typeof id !== "string" ||
-            roots.has(thread)
-          )
-            continue;
-          const placement = storage.get(routeKey(agent, activeHarness, id));
-          // An unresolved request warrants an ancestry walk, but only a
-          // conversation receipt can authorize controls for a specific branch.
-          if (placement === null || quietRoute(placement, thread, id))
-            roots.set(thread, new Set());
+          if (typeof thread === "string" && typeof id === "string")
+            threadFor(thread).requests.add(id);
           continue;
         }
         if (!key.startsWith(prefix)) continue;
@@ -311,9 +306,7 @@ export function createSessionAdmissions(
         if (receipt?.quiet !== true) continue;
         const route = checkedRoute(receipt);
         if (route.parent !== parent) continue;
-        const branches = roots.get(route.root) ?? new Set<string>();
-        branches.add(parent);
-        roots.set(route.root, branches);
+        threadFor(route.root).branches.add(parent);
       }
       return roots;
     }).get(root);
@@ -326,14 +319,24 @@ export function createSessionAdmissions(
     if (!ancestor || !verifiedInvocation(input)) return;
     let parent = threadReference(event)?.parentId;
     if (!parent || parent === rootId) return;
-    const requested = (id: string) =>
-      storage.get(
-        requestKey(input.agent, input.source.channelId, rootId, id),
-      ) !== null;
-    if (
-      !quietBranches(input.agent, input.harness, input.source.channelId, rootId)
-    )
-      return;
+    const known = quietBranches(input.agent, input.source.channelId, rootId);
+    if (!known) return;
+    // Startup omits invocation receipts. Check disk before treating a plugin's
+    // completed request as a reason to fetch ancestry from the relay.
+    if (!known.branches.size) {
+      let pending = false;
+      for (const id of known.requests) {
+        const placement = await storage.read(
+          routeKey(input.agent, input.harness, id),
+        );
+        check(input.signal);
+        if (placement === null || quietRoute(placement, rootId, id)) {
+          pending = true;
+          break;
+        }
+      }
+      if (!pending) return;
+    }
     for (let depth = 0; parent && parent !== rootId && depth < 32; depth++) {
       const row = await ancestor(input.agent, parent, input.signal);
       check(input.signal);
@@ -377,17 +380,9 @@ export function createSessionAdmissions(
           }),
         );
         if (saved !== null) return quietRoute(saved, rootId, parent);
-        if (
-          quietBranches(
-            input.agent,
-            input.harness,
-            input.source.channelId,
-            rootId,
-          )?.has(parent)
-        )
-          return { root: rootId, parent };
+        if (known.branches.has(parent)) return { root: rootId, parent };
         // A plugin may have placed the opener under a different parent.
-        if (!requested(parent)) return;
+        if (!known.requests.has(parent)) return;
         const placement = await storage.read(
           routeKey(input.agent, input.harness, parent),
         );
@@ -457,10 +452,7 @@ export function createSessionAdmissions(
         (branch !== null &&
           branch.signer === owner &&
           branch.recipient === pubkeyOf(agent));
-      if (
-        !needsReceipt &&
-        !quietBranches(agent, harness, source.channelId, source.root)
-      )
+      if (!needsReceipt && !quietBranches(agent, source.channelId, source.root))
         return source;
       if (branch === null) return undefined;
       if (typeof branch !== "string") {
@@ -476,7 +468,7 @@ export function createSessionAdmissions(
       );
       if (
         receipt === null &&
-        quietBranches(agent, harness, source.channelId, source.root)?.has(
+        quietBranches(agent, source.channelId, source.root)?.branches.has(
           branch,
         )
       )

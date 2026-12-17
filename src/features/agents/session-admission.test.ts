@@ -11,7 +11,7 @@ import {
   type AgentSessionAdmission,
   type AgentSessionRouter,
 } from "./session-admission";
-import { loadAgentStorage, type AgentStore } from "./state";
+import { loadAgentStorage, UNCOPIED_PREFIXES, type AgentStore } from "./state";
 import { memoryStorage, sharedFiles } from "./test-fakes";
 
 const roots: Context[] = [];
@@ -680,6 +680,36 @@ it("keeps plugin placement separate from host quiet sessions", async () => {
   );
   expect(await routed.admissions.route(marked)).toEqual(task);
   expect(await host.admissions.route(turn(marked.event.id))).toBeUndefined();
+  // After restart the per-invocation decision lives only on disk. A plugin
+  // placement alone must not make ordinary follow-ups depend on the relay.
+  const disk = memoryStorage();
+  const pluginOnly = await setup(
+    { invocationIntent: () => true, route: async () => task },
+    disk,
+  );
+  await pluginOnly.admissions.rememberQuietRequest(
+    agent,
+    owner.pubkey,
+    source.channelId,
+    marked.event,
+  );
+  expect(await pluginOnly.admissions.route(marked)).toEqual(task);
+  const copied = (key: string) =>
+    !UNCOPIED_PREFIXES.some((prefix) => key.startsWith(prefix));
+  const restarted = await setup(
+    {},
+    {
+      ...disk,
+      keys: () => disk.keys().filter(copied),
+      get: (key) => (copied(key) ? disk.get(key) : null),
+    },
+    async () => {
+      throw new Error("Offline");
+    },
+  );
+  expect(
+    await restarted.admissions.route(turn(marked.event.id)),
+  ).toBeUndefined();
   expect(await host.admissions.route(turn(plugin.event.id))).toBeUndefined();
   expect(
     host.admissions.controlSource(agent, ask.harness, source, plugin.event.id),
