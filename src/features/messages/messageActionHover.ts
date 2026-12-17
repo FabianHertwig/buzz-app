@@ -1,3 +1,5 @@
+import { OVERLAPPING_CONTROL_REST_MS } from "../../shared/design-system/ui/hoverIntent";
+
 type Point = { x: number; y: number };
 type Hover = {
   row: HTMLElement;
@@ -26,23 +28,71 @@ export function messageActionScroller(row: HTMLElement): HTMLElement | null {
 
 // Travel may cross another message, but resting there must select that message.
 export const MESSAGE_ACTION_TRAVEL_IDLE_MS = 150;
+// A toolbar opens above its message, over the content the pointer is heading
+// for when it enters moving upward. That entry waits for the pointer to rest.
+const UPWARD_PX = 3;
+const UPWARD_WINDOW_MS = 60;
 const documents = new WeakMap<Document, ReturnType<typeof hoverOwner>>();
 const pointers = new WeakMap<
   Document,
-  { target: EventTarget | null; point: Point }
+  {
+    target: EventTarget | null;
+    point: Point;
+    /** The pointer's path, oldest first, from where it was a window ago. */
+    trail: { y: number; time: number }[];
+  }
 >();
+
+/**
+ * `time` is absent for a pointer with no path to here: one that left the
+ * page, or a touch. A press ends its approach, so the path restarts there and
+ * a toolbar that remounts under the press never waits.
+ */
+function remember(
+  document: Document,
+  target: EventTarget | null,
+  point: Point,
+  time: number | undefined,
+  pressed = false,
+) {
+  const trail =
+    (time !== undefined && !pressed && pointers.get(document)?.trail) || [];
+  if (time !== undefined) {
+    const last = trail.at(-1);
+    if (last?.time !== time || last.y !== point.y)
+      trail.push({ y: point.y, time });
+    // Keep one sample from before the window: the pointer was still there
+    // when the window began, however long ago that sample was taken.
+    const recent = trail.findIndex(
+      (sample) => sample.time > time - UPWARD_WINDOW_MS,
+    );
+    if (recent > 1) trail.splice(0, recent - 1);
+  }
+  pointers.set(document, { target, point, trail });
+}
+
+function movingUp(document: Document) {
+  const trail = pointers.get(document)?.trail;
+  const first = trail?.[0];
+  const last = trail?.at(-1);
+  return !!first && !!last && last.y - first.y <= -UPWARD_PX;
+}
 
 export function rememberMessagePointer(event: Event) {
   if (!("clientX" in event) || !(event.target instanceof Node)) return;
   const document = event.target.ownerDocument;
   if (!document) return;
-  pointers.set(document, {
-    target: event.target,
-    point: {
+  remember(
+    document,
+    event.target,
+    {
       x: Number(event.clientX),
       y: Number((event as PointerEvent).clientY),
     },
-  });
+    (event as PointerEvent).pointerType === "touch"
+      ? undefined
+      : event.timeStamp,
+  );
 }
 
 /** The convex route from the departure point to every edge of the toolbar. */
@@ -82,17 +132,39 @@ function hoverOwner(document: Document) {
   let previous: Point | undefined;
   let closest: Point | undefined;
   let timer: number | undefined;
+  // The current message is chosen, but its toolbar waits for the pointer to rest.
+  let waiting = false;
   const cancel = () => {
     view.clearTimeout(timer);
     timer = undefined;
   };
-  const select = (next: Hover | undefined) => {
+  const reveal = () => {
     cancel();
-    if (current === next) return;
-    current?.changed(false);
+    if (!waiting) return;
+    waiting = false;
+    current?.changed(true);
+  };
+  const rest = () => {
+    cancel();
+    timer = view.setTimeout(reveal, OVERLAPPING_CONTROL_REST_MS);
+  };
+  /** Keep the current message: movement restarts its wait and a press ends it. */
+  const stay = (point: Point, pressed: boolean) => {
+    if (!waiting || pressed) reveal();
+    else if (point.x !== previous?.x || point.y !== previous.y) rest();
+  };
+  const select = (next: Hover | undefined, rested = false) => {
+    if (current === next) {
+      if (!waiting) cancel();
+      return;
+    }
+    cancel();
+    if (!waiting) current?.changed(false);
     current = next;
     origin = previous = closest = pointers.get(document)?.point;
-    current?.changed(true);
+    waiting = !!next && !rested && movingUp(document);
+    if (waiting) rest();
+    else current?.changed(true);
   };
   const candidate = (target: EventTarget | null) => {
     for (
@@ -113,7 +185,7 @@ function hoverOwner(document: Document) {
         (current?.bar.contains(target) ||
           (current?.row.contains(target) && current.retain(target, point)))
       ) {
-        cancel();
+        reveal();
       } else {
         select(undefined);
       }
@@ -121,9 +193,15 @@ function hoverOwner(document: Document) {
     }
     const target =
       event.type === "pointerout" ? event.relatedTarget : event.target;
-    pointers.set(document, { target, point });
+    remember(
+      document,
+      target,
+      point,
+      target ? event.timeStamp : undefined,
+      immediate,
+    );
     if (current?.hit(target)) {
-      cancel();
+      stay(point, immediate);
       origin = previous = closest = point;
       return;
     }
@@ -132,7 +210,7 @@ function hoverOwner(document: Document) {
         (target instanceof Node && current?.row.contains(target))) &&
       current?.retain(target, point)
     ) {
-      cancel();
+      stay(point, immediate);
       previous = closest = point;
       return;
     }
@@ -143,6 +221,7 @@ function hoverOwner(document: Document) {
       current?.row.parentElement;
     if (
       !immediate &&
+      !waiting &&
       current &&
       origin &&
       previous &&
@@ -167,8 +246,10 @@ function hoverOwner(document: Document) {
           timer === undefined
         ) {
           cancel();
+          // The pause that ends travel is already longer than the rest.
           timer = view.setTimeout(
-            () => select(candidate(pointers.get(document)?.target ?? null)),
+            () =>
+              select(candidate(pointers.get(document)?.target ?? null), true),
             MESSAGE_ACTION_TRAVEL_IDLE_MS,
           );
         }
@@ -176,7 +257,7 @@ function hoverOwner(document: Document) {
         return;
       }
     }
-    select(candidate(target));
+    select(candidate(target), immediate);
   };
   const move = (event: PointerEvent) => update(event);
   const press = (event: PointerEvent) => update(event, true);
@@ -184,6 +265,7 @@ function hoverOwner(document: Document) {
   const scroll = ({ target }: Event) => {
     if (
       timer !== undefined &&
+      !waiting &&
       current &&
       target instanceof Node &&
       (target.contains(current.row) || target.contains(current.bar))
@@ -200,10 +282,7 @@ function hoverOwner(document: Document) {
   return {
     add(entry: Hover, initiallyHovered: boolean) {
       entries.set(entry.row, entry);
-      if (initiallyHovered) {
-        if (!current) select(entry);
-        else if (current !== entry) entry.changed(false);
-      }
+      if (initiallyHovered && !current) select(entry);
       return () => {
         entries.delete(entry.row);
         if (current === entry) clear();

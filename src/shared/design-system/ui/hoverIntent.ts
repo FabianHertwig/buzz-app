@@ -14,6 +14,9 @@ export const DOCK_LABEL_REST_MS = 0;
 export const PREVIEW_REST_MS = 300;
 /** Controls that expand in place under the pointer, such as video volume. */
 export const HOVER_CONTROL_REST_MS = 50;
+/** Controls that open over content the pointer is moving toward, such as a
+ * message's actions entered from below. Any other entry opens them at once. */
+export const OVERLAPPING_CONTROL_REST_MS = 100;
 
 /** A bucket for a popover or menu that opens on hover. */
 export type HoverOpen = "preview" | "control" | "gutter";

@@ -6,6 +6,7 @@ import {
   inToolbarRoute,
   MESSAGE_ACTION_TRAVEL_IDLE_MS,
 } from "./messageActionHover";
+import { OVERLAPPING_CONTROL_REST_MS } from "../../shared/design-system/ui/hoverIntent";
 afterEach(() => {
   vi.useRealTimers();
   document.body.replaceChildren();
@@ -86,10 +87,7 @@ it.each([
       vi.advanceTimersByTime(1);
       expect(b.changed).toHaveBeenLastCalledWith(true);
     }
-    if (action === "reverse") {
-      fireEvent.pointerMove(b.content, point(140, 170));
-      expect(b.changed).toHaveBeenLastCalledWith(true);
-    }
+    if (action === "reverse") fireEvent.pointerMove(b.content, point(140, 170));
     if (action === "press") {
       fireEvent.pointerDown(b.content, point(150, 160));
       expect(b.changed).toHaveBeenLastCalledWith(true);
@@ -114,6 +112,62 @@ it.each([
     close();
   }
 });
+// A toolbar opens above its message. A pointer that enters moving upward is
+// heading for the content it would cover, so that entry waits for a rest.
+it("waits for the pointer to rest on a message it entered moving upward", () => {
+  vi.useFakeTimers();
+  const { a, b, close } = setup();
+  try {
+    fireEvent.pointerMove(b.content, point(50, 190));
+    expect(a.changed).toHaveBeenLastCalledWith(false);
+    vi.advanceTimersByTime(OVERLAPPING_CONTROL_REST_MS - 1);
+    fireEvent.pointerMove(b.content, point(50, 188));
+    vi.advanceTimersByTime(OVERLAPPING_CONTROL_REST_MS - 1);
+    expect(b.changed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(b.changed).toHaveBeenLastCalledWith(true);
+  } finally {
+    close();
+  }
+});
+
+it("shows a message entered moving upward as soon as it is pressed", () => {
+  vi.useFakeTimers();
+  const { b, close } = setup();
+  try {
+    fireEvent.pointerMove(b.content, point(50, 190));
+    expect(b.changed).not.toHaveBeenCalled();
+    fireEvent.pointerDown(b.content, point(50, 190));
+    expect(b.changed).toHaveBeenLastCalledWith(true);
+  } finally {
+    close();
+  }
+});
+
+it("never shows a message the pointer crossed moving upward without resting", () => {
+  vi.useFakeTimers();
+  const { b, close } = setup();
+  try {
+    fireEvent.pointerMove(b.content, point(50, 190));
+    fireEvent.pointerMove(document.body, point(50, 180));
+    vi.advanceTimersByTime(OVERLAPPING_CONTROL_REST_MS);
+    expect(b.changed).not.toHaveBeenCalled();
+  } finally {
+    close();
+  }
+});
+
+it("shows a message entered moving downward at once", () => {
+  vi.useFakeTimers();
+  const { b, close } = setup();
+  try {
+    fireEvent.pointerMove(b.content, point(50, 210));
+    expect(b.changed).toHaveBeenLastCalledWith(true);
+  } finally {
+    close();
+  }
+});
+
 it("keeps travel active when another message pane scrolls", () => {
   vi.useFakeTimers();
   const { a, b, close } = setup();

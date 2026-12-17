@@ -240,8 +240,11 @@ A surface floating over the whole app, such as a tour, uses `shadow-overlay`
 Hover content opens only once the pointer rests on its trigger, and keyboard
 focus opens it at once. Each hover surface belongs to one bucket in
 `ui/hoverIntent.ts` (familiar hint, helpful hint, dock label, preview, hover
-control). Components accept a bucket, never a delay; to change a timing, change
-the bucket.
+control, overlapping control). Components accept a bucket, never a delay; to
+change a timing, change the bucket.
+
+A message's actions open over the message above. They wait for a rest only when
+the pointer enters the message moving upward, and open at once otherwise.
 
 ## Focus appearance
 

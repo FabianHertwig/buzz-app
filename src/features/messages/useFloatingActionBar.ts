@@ -92,16 +92,21 @@ export function useMessageActionBarReady(
     row.addEventListener("pointerenter", activate);
     row.addEventListener("focusin", activate);
     query.addEventListener("change", modalityChanged);
-    if (awaitingKeyboard.size === 0)
+    if (awaitingKeyboard.size === 0) {
       window.addEventListener("keydown", activateKeyboardActions, true);
+      // The first toolbar to mount needs the pointer's direction too.
+      window.addEventListener("pointermove", rememberMessagePointer, true);
+    }
     awaitingKeyboard.add(activate);
     return () => {
       row.removeEventListener("pointerenter", activate);
       row.removeEventListener("focusin", activate);
       query.removeEventListener("change", modalityChanged);
       awaitingKeyboard.delete(activate);
-      if (awaitingKeyboard.size === 0)
+      if (awaitingKeyboard.size === 0) {
         window.removeEventListener("keydown", activateKeyboardActions, true);
+        window.removeEventListener("pointermove", rememberMessagePointer, true);
+      }
     };
   }, [ready, rowRef]);
   return ready;
@@ -209,14 +214,16 @@ export function useFloatingActionBar(
     };
     // Compact activates across the row; Default uses painted message content.
     const initialContent = row.querySelector(`:is(${contentSelector}):hover`);
-    let hovered =
+    const initiallyHovered =
       ((compact ? row.matches(":hover") : !!initialContent) &&
         !row.querySelector(
           ":is([data-media-timecode], [data-message-reactions]):hover",
         )) ||
       bar.matches(":hover");
+    // The shared owner decides when a hover shows: a pointer that entered
+    // moving upward must rest first, on this first reveal too.
+    let hovered = false;
     row.setAttribute("data-actions-hover-tracked", "");
-    row.toggleAttribute("data-actions-hovered", hovered);
     // Read modality with focus on every update: pointer focus must not pin the
     // bar when hover leaves, including after keyboard-to-pointer transitions.
     const keyboardFocus = () =>
@@ -259,7 +266,7 @@ export function useFloatingActionBar(
           update();
         },
       },
-      hovered,
+      initiallyHovered,
     );
     const focusIn = () => update();
     const focusOut = (event: FocusEvent) => {

@@ -6,6 +6,7 @@ import {
 import { open, settle, virtuaIdle, wheel } from "./timeline.mjs";
 import { animationsSettled } from "./animations.mjs";
 import { chooseDefaultSkinTone } from "./skin-tone.mjs";
+import { pauseClock } from "./clock.mjs";
 
 test.use({
   productionBroker: true,
@@ -518,6 +519,81 @@ for (const own of [false, true]) {
     await shown(actions);
     await page.mouse.move(contentGap.x, contentGap.y + 1);
     await shown(actions);
+  });
+}
+
+// Browser-only: a toolbar paints in the top layer, over the message above its
+// own, so only real hit testing shows which of the two takes a press.
+for (const density of ["default", "compact"]) {
+  test(`${density}: a pointer crossing a message on its way up from the composer presses the one above it`, async ({
+    page,
+    app,
+  }) => {
+    await page.addInitScript(
+      (value) => localStorage.setItem("buzz-message-density.v1", value),
+      density,
+    );
+    await open(page, app);
+    const input = page.getByRole("textbox", {
+      name: "Message #Alpha",
+      exact: true,
+    });
+    // A press leaves keyboard modality, so no row mounts a toolbar until the
+    // pointer first reaches it.
+    await input.click();
+    const above = app.append(
+      "primary",
+      "alpha",
+      "Read https://example.org/guide",
+    );
+    const crossed = app.append("primary", "alpha", "Thanks, reading it now");
+    const timeline = page.locator("[data-channel-timeline]");
+    const upper = timeline.locator(`[data-message-id="${above.id}"]`);
+    const row = timeline.locator(`[data-message-id="${crossed.id}"]`);
+    await expect(row).toBeVisible();
+    await settle(page);
+    // Aim where the crossed message's toolbar opens: over the link ending a
+    // Default bubble, and over the trailing end of a Compact row's last line.
+    const aimed =
+      density === "compact"
+        ? upper.locator("[data-layout]")
+        : upper.getByRole("link");
+    await aimed.evaluate((node) =>
+      node.addEventListener("click", (event) => {
+        event.preventDefault();
+        node.dataset.pressed = "";
+      }),
+    );
+    const box = await aimed.boundingBox();
+    const line = await upper
+      .locator("[data-message-action-anchor] p")
+      .boundingBox();
+    const target = {
+      x: density === "compact" ? box.x + box.width - 70 : box.x + box.width / 2,
+      y: line.y + line.height / 2,
+    };
+    const content = await row
+      .locator("[data-message-action-anchor]")
+      .boundingBox();
+    const field = await input.boundingBox();
+    let pointer = { x: target.x, y: field.y + field.height / 2 };
+    await page.mouse.move(pointer.x, pointer.y);
+    // Only a rest opens the crossed message's toolbar. Hold the clock so a
+    // slow step is never taken for one.
+    await pauseClock(page);
+    for (const next of [
+      { x: target.x, y: content.y + content.height / 2 },
+      target,
+    ]) {
+      await page.mouse.move(next.x, next.y, {
+        steps: Math.ceil((pointer.y - next.y) / 6),
+      });
+      pointer = next;
+    }
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(aimed).toHaveAttribute("data-pressed", "");
+    await page.clock.resume();
   });
 }
 
