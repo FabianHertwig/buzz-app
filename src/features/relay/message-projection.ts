@@ -128,6 +128,9 @@ export class MessageProjection {
   hasRow(id: string) {
     return this.messages.has(id);
   }
+  hasHuddles() {
+    return this.huddleCount > 0;
+  }
   row(id: string) {
     return this.messages.get(id);
   }
@@ -655,7 +658,7 @@ export class MessageProjection {
     row: ChannelMessage,
     item: OutgoingEvent | undefined,
   ): ChannelMessage {
-    if (!item) {
+    if (!item && this.includeReplies) {
       if (
         row.delivery === undefined &&
         row.deliveryError === undefined &&
@@ -672,9 +675,9 @@ export class MessageProjection {
     }
     return Object.freeze({
       ...row,
-      delivery: item.delivery,
-      deliveryError: item.error,
-      deliveryNoticeOnError: item.held && item.waits,
+      delivery: item?.delivery,
+      deliveryError: item?.error,
+      deliveryNoticeOnError: item?.held && item.waits,
     });
   }
   private delivery(id: string, item: OutgoingEvent | undefined) {

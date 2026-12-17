@@ -2,6 +2,7 @@ import {
   createContext,
   forwardRef,
   isValidElement,
+  useCallback,
   useContext,
   useEffect,
   useMemo,
@@ -9,7 +10,6 @@ import {
   type ComponentPropsWithoutRef,
   type MutableRefObject,
   type Ref,
-  type RefCallback,
   type RefObject,
 } from "react";
 import {
@@ -96,20 +96,26 @@ function assignRef<T>(
   return undefined;
 }
 
-function mergeRefs<T>(
+function useMergedRef<T>(
   first: Ref<T> | undefined,
   second: Ref<T> | undefined,
-): RefCallback<T> {
-  return (node) => {
-    const cleanFirst = assignRef(first, node);
-    const cleanSecond = assignRef(second, node);
-    if (cleanFirst || cleanSecond) {
-      return () => {
-        cleanFirst?.();
-        cleanSecond?.();
-      };
-    }
-  };
+): Ref<T> | undefined {
+  const merged = useCallback(
+    (node: T | null) => {
+      const cleanFirst = assignRef(first, node);
+      const cleanSecond = assignRef(second, node);
+      if (cleanFirst || cleanSecond) {
+        return () => {
+          cleanFirst?.();
+          cleanSecond?.();
+        };
+      }
+    },
+    [first, second],
+  );
+  if (!first) return second;
+  if (!second) return first;
+  return merged;
 }
 
 type ThreadVirtualListContextValue = {
@@ -125,7 +131,7 @@ const ThreadVirtualList = forwardRef<
   CustomContainerComponentProps
 >(function ThreadVirtualList({ children, style }, ref) {
   const context = useContext(ThreadVirtualListContext);
-  const mergedRef = context ? mergeRefs(ref, context.listRef) : ref;
+  const mergedRef = useMergedRef(ref, context?.listRef);
   return (
     <ol ref={mergedRef} className={context?.className} style={style}>
       {children}
@@ -139,15 +145,16 @@ type ListItemElementProps = ComponentPropsWithoutRef<"li"> & {
 
 const ThreadVirtualItem = forwardRef<HTMLLIElement, CustomItemComponentProps>(
   function ThreadVirtualItem({ children, style }, ref) {
-    if (
-      isValidElement<ListItemElementProps>(children) &&
-      children.type === "li"
-    ) {
-      const { style: childStyle, ref: childRef, ...rest } = children.props;
+    const isListItem =
+      isValidElement<ListItemElementProps>(children) && children.type === "li";
+    const childRef = isListItem ? children.props.ref : undefined;
+    const mergedRef = useMergedRef(ref, childRef);
+    if (isListItem) {
+      const { style: childStyle, ref: _childRef, ...rest } = children.props;
       return (
         <li
           {...rest}
-          ref={childRef ? mergeRefs(ref, childRef) : ref}
+          ref={mergedRef}
           style={childStyle ? { ...childStyle, ...style } : style}
         />
       );

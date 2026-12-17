@@ -16,9 +16,10 @@ import type { RelaySession } from "../relay/session";
 import type { ThreadSnapshot, ThreadView } from "../relay/threads";
 import type { MessageComposerProps } from "./MessageComposer";
 import type { MessageRowProps } from "./MessageRow";
-import { replyTree } from "./reply-tree";
 import { ThreadPanel } from "./ThreadPanel";
-import { indexBranchUnreadCounts } from "./thread-virtual";
+import { DeferredThreadVirtualizer } from "./thread-virtual";
+
+let nextComposerSendId: string | undefined;
 
 vi.mock("./TypingIndicator", () => ({
   TypingIndicator: () => null,
@@ -33,15 +34,25 @@ vi.mock("./MessageRow", () => ({
     row,
     branchSummary,
   }: MessageRowProps & { branchSummary?: ReactNode }) => (
-    <article data-message-id={row.id}>
+    <article data-message-id={row.id} tabIndex={-1}>
       <span>{row.content}</span>
       {branchSummary}
     </article>
   ),
 }));
 vi.mock("./MessageComposer", () => ({
-  MessageComposer: ({ placeholder }: MessageComposerProps) => (
-    <textarea aria-label={placeholder ?? "Reply"} />
+  MessageComposer: ({ placeholder, onSend }: MessageComposerProps) => (
+    <div>
+      <textarea aria-label={placeholder ?? "Reply"} />
+      <button
+        type="button"
+        onClick={() => {
+          if (nextComposerSendId) onSend?.(nextComposerSendId);
+        }}
+      >
+        Send mock reply
+      </button>
+    </div>
   ),
 }));
 
@@ -106,6 +117,17 @@ function flushVirtuaResize(rowHeight = 60) {
 beforeEach(() => {
   vi.stubGlobal("scrollTo", () => {});
   Element.prototype.scrollTo = () => {};
+  Element.prototype.scrollBy = function (
+    this: Element,
+    xOrOptions?: number | ScrollToOptions,
+    y?: number,
+  ) {
+    if (typeof xOrOptions === "number") {
+      this.scrollTop += y ?? 0;
+    } else if (xOrOptions?.top) {
+      this.scrollTop += xOrOptions.top;
+    }
+  };
   HTMLElement.prototype.scrollIntoView = vi.fn();
   vi.spyOn(document, "hasFocus").mockReturnValue(false);
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
@@ -138,11 +160,13 @@ beforeEach(() => {
       }
     },
   );
+  nextComposerSendId = undefined;
 });
 
 afterEach(() => {
   cleanup();
   Reflect.deleteProperty(Element.prototype, "scrollTo");
+  Reflect.deleteProperty(Element.prototype, "scrollBy");
   observers.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -281,10 +305,16 @@ it("keeps unread divider, exact jump-to-reply target, and expandable nested bran
   }
   const nestedChild1 = makeMessage(601, "Nested reply 1", 1001, branchHead.id);
   const nestedChild2 = makeMessage(602, "Nested reply 2", 1002, branchHead.id);
-  const unreadIds = new Set([unreadReply.id, nestedChild2.id]);
+  const nestedChild3 = makeMessage(
+    603,
+    "Nested reply 3",
+    1003,
+    nestedChild2.id,
+  );
+  const unreadIds = new Set([unreadReply.id, nestedChild2.id, nestedChild3.id]);
   const harness = createHarness(
     root,
-    [...replies, nestedChild1, nestedChild2],
+    [...replies, nestedChild1, nestedChild2, nestedChild3],
     unreadIds,
   );
 
@@ -311,11 +341,12 @@ it("keeps unread divider, exact jump-to-reply target, and expandable nested bran
     firstRender.container.querySelector("[data-new-messages-boundary]"),
   ).not.toBeNull();
   const expandButton = screen.getByRole("button", {
-    name: /View 2 replies\. 1 new in available replies/i,
+    name: /View 3 replies\. 2 new in available replies/i,
   });
   fireEvent.click(expandButton);
   expect(screen.getByText("Nested reply 1")).toBeInTheDocument();
   expect(screen.getByText("Nested reply 2")).toBeInTheDocument();
+  expect(screen.getByText("Nested reply 3")).toBeInTheDocument();
   firstRender.unmount();
 
   const secondRender = render(
@@ -343,61 +374,246 @@ it("keeps unread divider, exact jump-to-reply target, and expandable nested bran
   ).not.toBeNull();
 });
 
-it("pre-indexes branch descendant unread attention identically to per-branch scans", () => {
-  const rootId = makeId(1);
-  const topA = makeMessage(2, "Top A", 10);
-  const topB = makeMessage(3, "Top B", 20);
-  const childA1 = makeMessage(4, "A1", 30, topA.id);
-  const childA2 = makeMessage(5, "A2", 40, topA.id);
-  const childA3 = makeMessage(6, "A3 (reply to A2)", 50, childA2.id);
-  const childB1 = makeMessage(7, "B1", 60, topB.id);
-  const replies = [topA, topB, childA1, childA2, childA3, childB1];
-  const unreadSet = new Set([childA1.id, childA3.id]);
+it("keeps merged container and item refs stable across re-renders in DeferredThreadVirtualizer", async () => {
+  const listSets: Array<HTMLOListElement | null> = [];
+  let currentList: HTMLOListElement | null = null;
+  const listRef = {
+    get current() {
+      return currentList;
+    },
+    set current(value: HTMLOListElement | null) {
+      listSets.push(value);
+      currentList = value;
+    },
+  };
+  const itemRef = vi.fn();
+  const data = ["a", "b", "c"];
+  const renderList = (label: string) => (
+    <div style={{ overflow: "auto", height: 400 }}>
+      <DeferredThreadVirtualizer
+        listRef={listRef}
+        listClassName="thread-list"
+        data={data}
+      >
+        {(id) => (
+          <li key={id} ref={id === "a" ? itemRef : undefined}>
+            {label}:{id}
+          </li>
+        )}
+      </DeferredThreadVirtualizer>
+    </div>
+  );
 
-  const tree = replyTree(replies, rootId);
-  const branchReplies = new Map<string, ChannelMessage[]>();
-  for (const reply of replies) {
-    for (const ancestor of tree.ancestors(reply.id)) {
-      const list = branchReplies.get(ancestor) ?? [];
-      list.push(reply);
-      branchReplies.set(ancestor, list);
-    }
-  }
+  const { rerender } = render(renderList("v1"));
+  await settleVirtualizer();
 
-  let calls = 0;
-  const indexed = indexBranchUnreadCounts(
-    replies,
-    tree,
-    branchReplies.size > 0,
-    (id) => {
-      calls++;
-      return unreadSet.has(id);
+  const setsBefore = listSets.length;
+  const itemCallsBefore = itemRef.mock.calls.length;
+  expect(setsBefore).toBeGreaterThan(0);
+  expect(itemCallsBefore).toBeGreaterThan(0);
+
+  rerender(renderList("v2"));
+  expect(listSets.length).toBe(setsBefore);
+  expect(itemRef.mock.calls.length).toBe(itemCallsBefore);
+});
+
+it("keeps mounted reply DOM identity and focus when a thread grows past the virtualization threshold", async () => {
+  const root = makeMessage(1, "Thread root", 1);
+  const initialReply = makeMessage(2, "Exact reply", 10);
+  const harness = createHarness(root, [initialReply]);
+
+  const { container } = render(
+    <ThreadPanel
+      active
+      session={harness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={initialReply.id}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+
+  const originalList = container.querySelector("ol");
+  const originalRow = container.querySelector<HTMLElement>(
+    `[data-message-id="${initialReply.id}"]`,
+  );
+  expect(originalList).not.toBeNull();
+  expect(originalRow).not.toBeNull();
+  originalRow?.focus();
+  expect(document.activeElement).toBe(originalRow);
+
+  const expandedReplies = [
+    initialReply,
+    ...Array.from({ length: 80 }, (_, index) =>
+      makeMessage(index + 3, `Loaded reply #${index + 1}`, 20 + index),
+    ),
+  ];
+  act(() => {
+    harness.publish(expandedReplies);
+  });
+
+  expect(container.querySelector("ol")).toBe(originalList);
+  expect(
+    container.querySelector(`[data-message-id="${initialReply.id}"]`),
+  ).toBe(originalRow);
+  expect(document.activeElement).toBe(originalRow);
+});
+
+it("waits for initial virtualized items before running initial positioning and unread-line placement", async () => {
+  const root = makeMessage(1, "Thread root", 1);
+  const replies = Array.from({ length: 200 }, (_, index) =>
+    makeMessage(index + 2, `Reply #${index + 1}`, 10 + index),
+  );
+  const harness = createHarness(root, replies);
+
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(
+    function (this: HTMLElement) {
+      return this.querySelector("[data-message-id]") ? 4000 : 600;
     },
   );
 
-  for (const reply of replies) {
-    const descendants = branchReplies.get(reply.id) ?? [];
-    const expected = descendants.filter((child) =>
-      unreadSet.has(child.id),
-    ).length;
-    expect(indexed.get(reply.id) ?? 0).toBe(expected);
-  }
-  expect(indexed.get(topA.id)).toBe(2);
-  expect(indexed.get(topB.id) ?? 0).toBe(0);
-  expect(calls).toBe(4);
+  const { container, unmount } = render(
+    <ThreadPanel
+      active
+      localOnly
+      session={harness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={root.id}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  await settleVirtualizer(40);
 
-  let flatCalls = 0;
-  const flatReplies = [topA, topB];
-  const flatTree = replyTree(flatReplies, rootId);
-  const flatIndexed = indexBranchUnreadCounts(
-    flatReplies,
-    flatTree,
-    false,
-    () => {
-      flatCalls++;
-      return true;
+  const scroller = container.querySelector<HTMLElement>(
+    '[aria-label="Thread messages"]',
+  );
+  expect(scroller).not.toBeNull();
+  expect(scroller?.scrollTop).toBe(4000);
+  unmount();
+
+  const unreadReply = replies[120];
+  if (!unreadReply) throw new Error("Expected fixture reply");
+  const unreadHarness = createHarness(root, replies, new Set([unreadReply.id]));
+  const originalGetRect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.hasAttribute("data-new-messages-boundary")) {
+        return {
+          x: 0,
+          y: 1200,
+          top: 1200,
+          bottom: 1224,
+          left: 0,
+          right: 800,
+          width: 800,
+          height: 24,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return originalGetRect.call(this);
     },
   );
-  expect(flatIndexed.size).toBe(0);
-  expect(flatCalls).toBe(0);
+
+  const second = render(
+    <ThreadPanel
+      active
+      session={unreadHarness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={root.id}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  await settleVirtualizer(40);
+
+  const unreadScroller = second.container.querySelector<HTMLElement>(
+    '[aria-label="Thread messages"]',
+  );
+  expect(
+    second.container.querySelector("[data-new-messages-boundary]"),
+  ).not.toBeNull();
+  expect(unreadScroller?.scrollTop).toBe(1200);
+});
+
+it("pins returning Back/Forward anchors and off-screen own-send replies in virtualized threads", async () => {
+  const root = makeMessage(1, "Thread root", 1);
+  const replies = Array.from({ length: 300 }, (_, index) =>
+    makeMessage(index + 2, `Reply #${index + 1}`, 10 + index),
+  );
+  const returningAnchor = replies[150];
+  const sentReply = makeMessage(901, "My off-screen reply", 1500);
+  if (!returningAnchor) throw new Error("Expected fixture reply");
+  const harness = createHarness(root, replies);
+
+  const controller = new AbortController();
+  const navigation = {
+    signal: controller.signal,
+    traversal: true,
+    target: {
+      kind: "conversation" as const,
+      channelId: "channel",
+      messageId: root.id,
+      threadRootId: root.id,
+    },
+    focus: "content" as const,
+    interrupted: false,
+    complete: vi.fn(),
+    position: (place: string) =>
+      place === "thread"
+        ? {
+            anchor: {
+              id: returningAnchor.id,
+              top: 40,
+              ancestors: [],
+            },
+          }
+        : undefined,
+    savePosition: vi.fn(),
+  };
+
+  const { container } = render(
+    <ThreadPanel
+      active
+      session={harness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={root.id}
+      navigation={navigation as never}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  await settleVirtualizer();
+
+  expect(
+    container.querySelector(`[data-message-id="${returningAnchor.id}"]`),
+  ).not.toBeNull();
+
+  const scrolledIds: Array<string | undefined> = [];
+  vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+    function (this: HTMLElement) {
+      scrolledIds.push(this.dataset.messageId);
+    },
+  );
+  const repliesWithSent = [
+    ...replies.slice(0, 140),
+    sentReply,
+    ...replies.slice(140),
+  ];
+  nextComposerSendId = sentReply.id;
+  fireEvent.click(screen.getByRole("button", { name: "Send mock reply" }));
+  act(() => {
+    harness.publish(repliesWithSent);
+  });
+  await settleVirtualizer();
+
+  expect(scrolledIds).toContain(sentReply.id);
 });

@@ -1201,6 +1201,23 @@ function ThreadMessages({
     width: 0,
     startMargin: 0,
   });
+  const replyListHost = useRef<"plain" | "virtual" | undefined>(undefined);
+  const topLevelReplyCount = (tree.children.get(undefined) ?? []).length;
+  const wantsVirtualizer =
+    isThreadVirtualizerSupported() &&
+    topLevelReplyCount > THREAD_VIRTUALIZE_THRESHOLD;
+  if (replyListHost.current === undefined && topLevelReplyCount > 0) {
+    if (!wantsVirtualizer) {
+      replyListHost.current = "plain";
+    } else if (virtualMetrics.measured) {
+      replyListHost.current = virtualMetrics.width > 0 ? "virtual" : "plain";
+    }
+  }
+  const deferInitialVirtualRender =
+    replyListHost.current === undefined &&
+    wantsVirtualizer &&
+    !virtualMetrics.measured;
+  const virtualizeReplies = replyListHost.current === "virtual";
   const unreadLineRef = useRef<HTMLDivElement>(null);
   const firstVisibleRow = useCallback(
     (element: HTMLElement, top: number, listOnly = false) => {
@@ -2012,6 +2029,7 @@ function ThreadMessages({
     messageId,
     signal: active ? revealSignal : undefined,
     ready:
+      !deferInitialVirtualRender &&
       !offeringLink &&
       snapshot.targetStatus === "ready" &&
       snapshot.target?.id === messageId,
@@ -2393,7 +2411,13 @@ function ThreadMessages({
   );
   const positionReading = (framed = false) => {
     const element = scroller.current;
-    if (!element || navigation?.signal.aborted || offeringLink) return;
+    if (
+      !element ||
+      navigation?.signal.aborted ||
+      offeringLink ||
+      deferInitialVirtualRender
+    )
+      return;
     // Restored background tabs and returning visits verify their target without
     // revealing it.
     if (
@@ -2763,6 +2787,8 @@ function ThreadMessages({
       expandedActivity,
       boundary,
       restSheet,
+      deferInitialVirtualRender,
+      virtualizeReplies,
     ],
   );
   // The rows last measured for a first older window that may not fill the
@@ -2885,7 +2911,7 @@ function ThreadMessages({
   // An own send can land in the middle of a branch, not at the list bottom.
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry DOM lookup after history or branch visibility changes.
   useLayoutEffect(() => {
-    if (!sent) return;
+    if (!sent || deferInitialVirtualRender) return;
     const row = [
       ...(scroller.current?.querySelectorAll<HTMLElement>(
         "[data-message-id]",
@@ -2896,7 +2922,14 @@ function ThreadMessages({
       captureResizePosition();
       setSent(undefined);
     }
-  }, [sent, snapshot.replies, expanded, captureResizePosition]);
+  }, [
+    sent,
+    snapshot.replies,
+    expanded,
+    captureResizePosition,
+    deferInitialVirtualRender,
+    virtualizeReplies,
+  ]);
   // Parent commits already position history, exact targets and own sends. Save
   // their result; only child-only reflow and viewport resizing need correction.
   useLayoutEffect(() => {
@@ -3489,12 +3522,6 @@ function ThreadMessages({
   const topLevelItemIds = topLevel.items.map((item) => item.row.id);
   const hasOlderPageStatus =
     showOlderPageStatus && !!(snapshot.error || snapshot.recovering);
-  const virtualizerCandidate =
-    isThreadVirtualizerSupported() &&
-    topLevel.items.length > THREAD_VIRTUALIZE_THRESHOLD;
-  const deferInitialVirtualRender =
-    virtualizerCandidate && !virtualMetrics.measured;
-  const virtualizeReplies = virtualizerCandidate && virtualMetrics.width > 0;
   const previousIds = previousTopLevelIds.current;
   const prependedReplies =
     previousIds.length > 0 &&
@@ -3517,6 +3544,15 @@ function ThreadMessages({
   pinId(messageId);
   pinId(replyParent);
   pinId(olderAnchor.current?.id);
+  pinId(sent);
+  pinId(remounted.current?.id);
+  if (navigation && returning) {
+    const place = navigation.position(THREAD_PLACE) as ThreadPlace | undefined;
+    if (place?.anchor) {
+      pinId(place.anchor.id);
+      for (const ancestor of place.anchor.ancestors) pinId(ancestor);
+    }
+  }
   const activeElement =
     typeof document !== "undefined" ? document.activeElement : null;
   if (

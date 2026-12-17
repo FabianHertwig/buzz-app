@@ -353,3 +353,127 @@ it("handles root arriving after replies and optimistic local send -> confirmatio
 
   thread.view.dispose();
 });
+
+it("updates snapshot.replies when retarget retains a new reply on an incrementally updated thread", async () => {
+  const root = message(alice, "a", "Root post", 10);
+  const firstReply = replyEvent(bob, root.id, "First reply", 20);
+  const targetReply = replyEvent(alice, root.id, "Retargeted reply", 30);
+  const targetEdit = editEvent(alice, targetReply.id, "Retargeted edited", 35);
+  const eventsById = new Map([
+    [root.id, root],
+    [firstReply.id, firstReply],
+    [targetReply.id, targetReply],
+  ]);
+
+  const thread = createThreadView({
+    channelId: "a",
+    messageId: root.id,
+    relayAuthor: relay.pubkey,
+    seed: root,
+    local: createFakeLocal().local,
+    reader: {
+      read: async (filters) => {
+        const result: RelayEvent[] = [];
+        for (const filter of filters) {
+          if (filter.ids) {
+            for (const id of filter.ids) {
+              const event = eventsById.get(id);
+              if (event) result.push(event);
+            }
+          } else if (filter["#e"]?.includes(targetReply.id)) {
+            if (filter.kinds?.includes(40003)) result.push(targetEdit);
+          } else if (filter["#e"]?.includes(root.id)) {
+            result.push(firstReply);
+          }
+        }
+        return result;
+      },
+    },
+    canAccess: () => true,
+    visible: (events) => events,
+    notify: (listener) => listener(),
+  });
+
+  thread.receive([root, firstReply]);
+  expect(thread.view.snapshot().replies.map((row) => row.id)).toEqual([
+    firstReply.id,
+  ]);
+
+  const outcome = await thread.view.retarget(
+    targetReply.id,
+    new AbortController().signal,
+  );
+  expect(outcome).toBe("selected");
+  expect(thread.view.snapshot().target?.id).toBe(targetReply.id);
+  expect(thread.view.snapshot().target?.content).toBe("Retargeted edited");
+  const expected = foldBaseline(
+    [root, firstReply, targetReply, targetEdit],
+    root.id,
+  );
+  expect(thread.view.snapshot().replies).toEqual(expected.replies);
+
+  thread.view.dispose();
+});
+
+it("collapses huddle lifecycle cards in incremental thread snapshots", async () => {
+  const root = message(alice, "a", "Root post", 10);
+  const room = "11111111-1111-1111-1111-111111111111";
+  const content = JSON.stringify({ ephemeral_channel_id: room });
+  const huddleStart = signed(alice, {
+    kind: 48100,
+    content,
+    tags: [
+      ["h", "a"],
+      ["e", root.id, "", "root"],
+      ["e", root.id, "", "reply"],
+    ],
+    created_at: 15,
+  });
+  const huddleEnd = signed(alice, {
+    kind: 48103,
+    content,
+    tags: [
+      ["h", "a"],
+      ["e", root.id, "", "root"],
+      ["e", root.id, "", "reply"],
+    ],
+    created_at: 25,
+  });
+
+  const thread = createThreadView({
+    channelId: "a",
+    messageId: root.id,
+    relayAuthor: relay.pubkey,
+    seed: root,
+    local: createFakeLocal().local,
+    reader: { read: async () => [] },
+    canAccess: () => true,
+    visible: (events) => events,
+    notify: (listener) => listener(),
+  });
+
+  thread.receive([root, huddleStart]);
+  expect(thread.view.snapshot().replies).toHaveLength(1);
+  expect(thread.view.snapshot().replies[0]?.huddle).toEqual({
+    room,
+    state: "started",
+  });
+
+  thread.receive([huddleEnd]);
+  const expectedRows = foldMessages(
+    "a",
+    relay.pubkey,
+    [root, huddleStart, huddleEnd],
+    { includeReplies: true },
+  );
+  expect(thread.view.snapshot().root).toEqual(
+    expectedRows.find((row) => row.id === root.id),
+  );
+  expect(thread.view.snapshot().replies).toEqual(
+    expectedRows.filter((row) => row.id !== root.id),
+  );
+  expect(thread.view.snapshot().replies).toHaveLength(1);
+  expect(thread.view.snapshot().replies[0]?.huddle?.endedAt).toBe(25);
+
+  thread.view.dispose();
+});

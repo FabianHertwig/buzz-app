@@ -471,17 +471,20 @@ export function createThreadView({
   function flushProjection(
     operations: ReturnType<LocalEvents["snapshot"]>,
     recheckOwners = false,
+    fromPublish = false,
   ) {
     const added = pendingAdded.size ? [...pendingAdded.values()] : [];
     const removed = pendingRemoved.size ? [...pendingRemoved] : [];
     pendingAdded.clear();
     pendingRemoved.clear();
-    return projection.applyDelta({
+    const result = projection.applyDelta({
       added,
       removed,
       operations,
       recheckOwners,
     });
+    if (!fromPublish) lastIncrementalReplies = false;
+    return result;
   }
   function publish(patch: Partial<ThreadSnapshot> = {}, recheckOwners = false) {
     if (disposed) return;
@@ -510,6 +513,7 @@ export function createThreadView({
     const { rows: projectedRows, changed } = flushProjection(
       operations,
       recheckOwners,
+      true,
     );
     const sourceRows = rootUnavailable && !exact ? [] : projectedRows;
     // A verified deletion folded away the root this thread was opened at, so
@@ -530,6 +534,7 @@ export function createThreadView({
       !subthreadId &&
       !rootUnavailable &&
       !shown &&
+      !projection.hasHuddles() &&
       (!exact || targetStatus === "ready");
     if (canIncrementallyUpdate) {
       const target =
