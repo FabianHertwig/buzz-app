@@ -772,20 +772,26 @@ it("also sends a reply to the channel only where the composer offers it", async 
   ]);
   const context = { channel: "chan", root };
   const reply = { audience: "everyone", text: "Shipped" };
-  await callTool(client, context, "send", { ...reply, broadcast: true });
+  await callTool(client, context, "send", {
+    ...reply,
+    also_send_to_channel: true,
+  });
   // A reply to a message inside the thread goes to its root.
   await callTool(client, context, "send", {
     ...reply,
     audience: "details",
     reply: nested,
-    broadcast: true,
+    also_send_to_channel: true,
   });
   await callTool(client, context, "send", {
     ...reply,
     reply: forumPost,
-    broadcast: true,
+    also_send_to_channel: true,
   });
-  await callTool(client, context, "send", { ...reply, broadcast: false });
+  await callTool(client, context, "send", {
+    ...reply,
+    also_send_to_channel: false,
+  });
   expect(published.map((posted) => posted.tags)).toEqual([
     [
       ["h", "chan"],
@@ -819,11 +825,18 @@ it("also sends a reply to the channel only where the composer offers it", async 
     [{ channel: "chan", root: nested, sourceRoot: root }, {}],
   ] as const)
     await expect(
-      callTool(client, at, "send", { ...reply, ...args, broadcast: true }),
+      callTool(client, at, "send", {
+        ...reply,
+        ...args,
+        also_send_to_channel: true,
+      }),
     ).rejects.toThrow("can also be sent to the channel");
   await expect(
-    callTool(client, context, "send", { ...reply, broadcast: "yes" }),
-  ).rejects.toThrow("broadcast must be true or false.");
+    callTool(client, context, "send", {
+      ...reply,
+      also_send_to_channel: "yes",
+    }),
+  ).rejects.toThrow("also_send_to_channel must be true or false.");
   expect(published).toEqual([]);
 });
 

@@ -289,7 +289,7 @@ export const TOOLS: readonly Tool[] = [
       request,
       final,
       title: threadTitle,
-      broadcast: channelBroadcast,
+      also_send_to_channel: channelBroadcast,
     },
     ["audience"],
   ),
@@ -2345,9 +2345,10 @@ async function broadcastOf(
   channel: string,
   thread: readonly string[][],
 ): Promise<string[][]> {
-  const { broadcast } = args;
+  const broadcast = args.also_send_to_channel;
   if (broadcast === undefined || broadcast === false) return [];
-  if (broadcast !== true) throw new Error("broadcast must be true or false.");
+  if (broadcast !== true)
+    throw new Error("also_send_to_channel must be true or false.");
   const refused = () =>
     new Error(
       "Only a reply in a thread itself, not a subthread, can also be sent to the channel: in a stream or forum, with audience everyone or details, when the thread's root has no audience. Nothing was posted.",
