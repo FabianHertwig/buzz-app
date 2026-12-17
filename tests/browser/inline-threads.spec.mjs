@@ -78,13 +78,16 @@ const expandsInPlace = async (page, scope, text, dialogs = 0) => {
       .getByText(filler.trim())
       .evaluate((element) => element.scrollHeight <= element.clientHeight + 1);
   await expect.poll(whole).toBe(false);
-  await row.getByRole("button", { name: "Show more", exact: true }).click();
+  // Virtua can suppress pointer events while the channel scrolls around the
+  // resized row. This checks disclosure behavior, not hit testing; use the
+  // keyboard path, as in details-latest.spec.mjs.
+  await row.getByRole("button", { name: "Show more", exact: true }).press("Enter");
   const less = row.getByRole("button", { name: "Show less", exact: true });
   await expect(less).toHaveAttribute("aria-expanded", "true");
   await expect.poll(whole).toBe(true);
   await expect(detailsSheet(page)).toHaveCount(0);
   await expect(page.getByRole("dialog")).toHaveCount(dialogs);
-  await less.click();
+  await less.press("Enter");
   await expect.poll(whole).toBe(false);
 };
 
