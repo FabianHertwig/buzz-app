@@ -1203,6 +1203,8 @@ export function ChannelInventory({
     channel: ChannelSummary;
     kind: "share" | "convert" | "settings";
     visit: AbortSignal;
+    /** Opened from a menu outside the sidebar, which takes focus back. */
+    returnFocus?: (() => void) | undefined;
   }>();
   const [renamingChat, setRenamingChat] = useState<string>();
   const renameFocus = useRef<{ id: string; from: Element | null } | undefined>(
@@ -1225,11 +1227,12 @@ export function ChannelInventory({
   const openChatTool = (
     channel: ChannelSummary,
     kind: NonNullable<typeof chatTool>["kind"],
+    returnFocus?: () => void,
   ) => {
     const visit = navigator.snapshot().attempt.signal;
     requestAnimationFrame(() => {
       if (mounted.current && !visit.aborted)
-        setChatTool({ channel, kind, visit });
+        setChatTool({ channel, kind, visit, returnFocus });
     });
   };
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
@@ -2128,7 +2131,7 @@ export function ChannelInventory({
           disabled={surface?.pending ?? readWrite?.pending ?? false}
           onClick={() => {
             surface?.close(() => false);
-            openChatTool(channel, "convert");
+            openChatTool(channel, "convert", surface?.focus);
           }}
         >
           <MenuIcon>
@@ -3726,7 +3729,12 @@ export function ChannelInventory({
             signal={chatTool.visit}
             onConverted={() => select(chatTool.channel.id)}
             close={() => setChatTool(undefined)}
-            finalFocus={() => rowMenuFinalFocus(chatTool.channel.id)}
+            finalFocus={() => {
+              if (!chatTool.returnFocus)
+                return rowMenuFinalFocus(chatTool.channel.id);
+              chatTool.returnFocus();
+              return false;
+            }}
           />
         )}
         {workspaceSettings && (
