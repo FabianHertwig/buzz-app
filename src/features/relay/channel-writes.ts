@@ -624,6 +624,7 @@ export function createChannelWrites(
       throw new Error("Too many channels to confirm. Retry later.");
     const ids = new Set(candidates);
     const outsiders = new Set<string>();
+    const promoting = new Set<string>();
     const names = (event: RelayEvent) =>
       event.kind === 39002 &&
       event.tags.some(([name, value]) => name === "p" && value === pubkey);
@@ -635,6 +636,21 @@ export function createChannelWrites(
         !roster.tags.some(([name, value]) => name === "p" && value === viewer)
       )
         outsiders.add(id);
+      // The relay makes the viewer owner when it removes the channel's last
+      // owner, if the viewer is a member or admin; never under NIP-MA. The
+      // roster's roles are hints, enough for saying so.
+      const role = (key?: string) =>
+        roster.tags.find(([name, value]) => name === "p" && value === key)?.[3];
+      const owners = roster.tags.filter(
+        (tag) => tag[0] === "p" && tag[3] === "owner",
+      );
+      if (
+        !membershipAuthority &&
+        owners.length === 1 &&
+        role(pubkey) === "owner" &&
+        ["member", "admin"].includes(role(viewer) ?? "")
+      )
+        promoting.add(id);
     };
     // Channels this read couldn't check: the owner can't read them, so can't
     // act in them (see below).
@@ -743,6 +759,7 @@ export function createChannelWrites(
         id,
         name: labels.get(id),
         viewerMember: !outsiders.has(id),
+        viewerPromoted: promoting.has(id),
       })),
       unchecked: [...unchecked],
     };

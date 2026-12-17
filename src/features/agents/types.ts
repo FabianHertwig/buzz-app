@@ -2263,8 +2263,11 @@ export type Agents = {
     connected: boolean;
     deleting?: true;
   }>[];
-  /** Deletes the agent from a community Delete cannot reach without leaving
-   * it there: it may stay in that community's channels. */
+  /** How many channels Delete makes the owner the owner of: those whose
+   * last owner the agent is, where the owner is a member or admin. */
+  promotions(pubkey: string): Promise<number>;
+  /** Deletes the agent from a community after its Delete started, without
+   * leaving it there: it may stay in that community's channels. */
   forget(agent: AgentKey): Promise<void>;
   /** Takes a hosted agent out of Buzz without its provider, as Delete does
    * after its provider removes it: unshared, its record deleted and its setup

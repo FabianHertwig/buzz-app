@@ -1,6 +1,6 @@
 // Owner actions on an agent that every surface showing it offers: the
 // Agents Build view and the profile panel.
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { TrashIcon } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
@@ -65,6 +65,23 @@ export function AgentDelete({
   const unreachable = memberships.filter(
     (membership) => membership.deleting && !membership.connected,
   );
+  // Channels whose last owner it is, where Delete makes the person owner.
+  const [promotions, setPromotions] = useState(0);
+  useEffect(() => {
+    if (!confirming || agent.place !== "here") return;
+    let current = true;
+    agents.promotions(agent.pubkey).then(
+      (count) => current && setPromotions(count),
+      // Only a hint: Delete reads the rosters again.
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [agents, agent.pubkey, agent.place, confirming]);
+  // A Delete that started but couldn't finish here can still give up.
+  const abandonable =
+    !!error && memberships.some((membership) => membership.deleting);
   const remove = async () => {
     setRemoving(true);
     setError("");
@@ -115,6 +132,27 @@ export function AgentDelete({
       setRemoving(false);
     }
   };
+  // Its own key's row goes last: its last key goes with it.
+  const removeAnyway = async () => {
+    setRemoving(true);
+    setError("");
+    try {
+      for (const membership of [...memberships].sort(
+        (a, b) =>
+          Number(a.key === agent.pubkey) - Number(b.key === agent.pubkey),
+      ))
+        if (membership.deleting) await agents.forget(membership.key);
+      setConfirming(false);
+      onRemoved();
+    } catch (reason) {
+      setError(message(reason));
+      setRemoving(false);
+    }
+  };
+  const promoted =
+    promotions > 0
+      ? ` You'll become the owner of ${promotions === 1 ? "1 channel" : `${promotions} channels`} it owns.`
+      : "";
   return (
     <>
       {trigger ? (
@@ -141,8 +179,8 @@ export function AgentDelete({
           agent.place === "hosted"
             ? `Permanently deletes ${agent.name} and removes it from all channels. This can't be undone.`
             : several
-              ? `Stops ${agent.name}, removes it from every community below and all their channels, and deletes it from this device. This can't be undone.`
-              : `Stops ${agent.name}, removes it from all channels, and deletes it from this device. This can't be undone.`
+              ? `Stops ${agent.name}, removes it from every community below and all their channels, and deletes it from this device.${promoted} This can't be undone.`
+              : `Stops ${agent.name}, removes it from all channels, and deletes it from this device.${promoted} This can't be undone.`
         }
         preventClose={busy}
         actions={
@@ -221,6 +259,25 @@ export function AgentDelete({
                     onClick={() => void removeFromBuzz()}
                   >
                     Remove from Buzz anyway
+                  </Button>
+                </div>
+              </>
+            )}
+            {abandonable && (
+              <>
+                <p className="m-0 text-body-sm text-secondary">
+                  Remove from this device anyway deletes its key here for good.
+                  It may still be a member of channels, and its records may
+                  remain in its communities.
+                </p>
+                <div>
+                  <Button
+                    size="compact"
+                    variant="destructive"
+                    disabled={busy}
+                    onClick={() => void removeAnyway()}
+                  >
+                    Remove from this device anyway
                   </Button>
                 </div>
               </>

@@ -489,6 +489,33 @@ it("has the agent leave by itself a channel its owner isn't in, naming the chann
   expect(Object.values(fixture.channels).flat()).not.toContain(agent.pubkey);
 });
 
+it("marks the channels where removing the agent, their last owner, makes the viewer owner", async () => {
+  const sole = `${"a".repeat(8)}-channel`,
+    shared = `${"b".repeat(8)}-channel`,
+    writer = `${"c".repeat(8)}-channel`,
+    foreign = `${"d".repeat(8)}-channel`;
+  const { fixture, instance } = setup(viewer, {
+    [sole]: [agent.pubkey, viewer.pubkey],
+    [shared]: [agent.pubkey, viewer.pubkey, stranger.pubkey],
+    [writer]: [agent.pubkey, viewer.pubkey],
+    [foreign]: [agent.pubkey],
+  });
+  Object.assign(fixture.channelRoles, {
+    [sole]: { [agent.pubkey]: "owner", [viewer.pubkey]: "member" },
+    [shared]: { [agent.pubkey]: "owner", [stranger.pubkey]: "owner" },
+    [writer]: { [agent.pubkey]: "owner", [viewer.pubkey]: "writer" },
+    [foreign]: { [agent.pubkey]: "owner" },
+  });
+  const { channels } = await instance.session.channelWrites.memberChannels(
+    agent.pubkey,
+    new AbortController().signal,
+    [],
+  );
+  expect(
+    channels.filter((channel) => channel.viewerPromoted).map(({ id }) => id),
+  ).toEqual([sole]);
+});
+
 it("settles every leave it started before failing, handling each refusal as it starts", async () => {
   const shared = `${"a".repeat(8)}-channel`,
     fast = `${"c".repeat(8)}-channel`,

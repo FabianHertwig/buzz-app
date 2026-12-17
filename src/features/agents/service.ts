@@ -7143,6 +7143,22 @@ export class AgentsService extends Service implements Agents {
       ...(member.deleting && { deleting: true as const }),
     }));
   }
+  /** How many channels Delete would make the owner the owner of, from the
+   * rosters Delete reads in each connected community. */
+  async promotions(pubkey: string) {
+    let count = 0;
+    for (const member of this.liveRows(pubkey)) {
+      const session = this.bindingOf(member)?.session;
+      if (!session) continue;
+      const { channels } = await session.channelWrites.memberChannels(
+        pubkey,
+        AbortSignal.timeout(CLEANUP_TIMEOUT_MS),
+        [],
+      );
+      count += channels.filter((channel) => channel.viewerPromoted).length;
+    }
+    return count;
+  }
   async forget(key: AgentKey) {
     const native = this.native;
     const member = this.liveMember(key);

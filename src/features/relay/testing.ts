@@ -463,13 +463,21 @@ export function archiveRelay(
   } = {
     apply: true,
   };
+  /** Role hints the 39002 roster gives a channel's members. */
+  const channelRoles: Record<string, Record<string, string>> = {};
   let time = 1;
   const roster = (id: string) =>
     signed(relay, {
       kind: 39002,
       created_at: time,
       content: "",
-      tags: [["d", id], ...(channels[id] ?? []).map((key) => ["p", key])],
+      tags: [
+        ["d", id],
+        ...(channels[id] ?? []).map((key) => {
+          const role = channelRoles[id]?.[key];
+          return role ? ["p", key, "", role] : ["p", key];
+        }),
+      ],
     });
   const snapshot = () =>
     signed(relay, {
@@ -619,6 +627,7 @@ export function archiveRelay(
     signedBy,
     script,
     channels,
+    channelRoles,
     archivedChannels,
     removal,
     deleted,
