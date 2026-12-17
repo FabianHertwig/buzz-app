@@ -23,17 +23,25 @@ export function profileTimeZone(value: unknown): string | undefined {
  * and then through the links it may have kept, so an alias such as US/Pacific
  * or Asia/Kolkata equals its zone in every engine. */
 export function sameTimeZone(a: string, b: string): boolean {
-  const canonical = (zone: string) => {
+  return canonicalTimeZone(a) === canonicalTimeZone(b);
+}
+
+// The comparison runs on every render that shows it; a name resolves once.
+const canonicalZones = new Map<string, string>();
+function canonicalTimeZone(zone: string): string {
+  let canonical = canonicalZones.get(zone);
+  if (canonical === undefined) {
     try {
       const resolved = new Intl.DateTimeFormat("en-US", {
         timeZone: zone,
       }).resolvedOptions().timeZone;
-      return timeZoneLinks.get(resolved) ?? resolved;
+      canonical = timeZoneLinks.get(resolved) ?? resolved;
     } catch {
       return zone;
     }
-  };
-  return canonical(a) === canonical(b);
+    canonicalZones.set(zone, canonical);
+  }
+  return canonical;
 }
 
 /** Minutes the zone is ahead of UTC at `at`, including daylight saving;

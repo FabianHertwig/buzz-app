@@ -7,19 +7,42 @@ export const NEEDS_YOU = "[data-channel-needs-you]";
 
 /** Whether a row needs you. Every scan over rendered rows asks this. */
 export function needsYou(row: Element) {
-  return row.querySelector(NEEDS_YOU) !== null;
+  return row.matches(NEEDS_YOU) || row.querySelector(NEEDS_YOU) !== null;
 }
 
-/** Team rows and Solo rows carry different id attributes; both are buttons. */
-const ROWS = "button[data-channel-id], button[data-solo-channel-id]";
+/** Host channel and Solo rows plus plugin region and card conversation rows. */
+const ROWS =
+  "button[data-channel-id], button[data-solo-channel-id], button[data-solo-destination-id], button[data-sidebar-row-id]";
 const rowId = (row: HTMLElement) =>
-  row.dataset.channelId ?? row.dataset.soloChannelId;
+  row.dataset.sidebarRowId ??
+  row.dataset.channelId ??
+  row.dataset.soloChannelId ??
+  row.dataset.soloDestinationId;
+/** Canonical activation target when a row deep-links to a thread or message;
+ * whole-channel rows without a deep link activate their channel's top level. */
+const activationTarget = (row: HTMLElement) =>
+  row.dataset.sidebarTarget ?? rowId(row);
+/** Rows that stay `aria-current="page"` while a more specific thread, message
+ * or plugin view inside their channel is open. */
+const isWholeChannelRow = (row: HTMLElement) =>
+  row.hasAttribute("data-channel-id") ||
+  row.hasAttribute("data-solo-channel-id") ||
+  row.hasAttribute("data-sidebar-channel-id");
 
 /** What a card makes inert past its edge (SidebarCardResize). */
 const CLIPPED = "[data-card-clipped]";
+/** A clipped row rendered as a lightweight stub past a card's edge. */
+const STUB = "[data-card-stub]";
 /** A row's copy fading out of the list: never a conversation to step to,
  * even past a card's edge. */
 const LEAVING = "[data-card-leaving]";
+
+let steppingRow: Element | null = null;
+
+/** Whether `stepConversation` is currently activating this row. */
+export function isSteppingConversation(target?: Element | null) {
+  return steppingRow !== null && (!target || steppingRow === target);
+}
 
 /**
  * Rendered sidebar conversations in document order. Sorting, sections, filters
@@ -37,20 +60,31 @@ export function conversationRows(root: ParentNode = document) {
   if (!list) return [];
   const blocked = (row: HTMLElement) => {
     for (
-      let node = row.closest("[hidden], [inert]");
+      let node = row.closest(
+        '[hidden], [inert], [aria-hidden="true"], [style*="display"]',
+      );
       node && list.contains(node);
-      node = node.parentElement?.closest("[hidden], [inert]") ?? null
+      node =
+        node.parentElement?.closest(
+          '[hidden], [inert], [aria-hidden="true"], [style*="display"]',
+        ) ?? null
     )
       if (
         node.hasAttribute("hidden") ||
-        node.matches(LEAVING) ||
-        !node.matches(CLIPPED)
+        (!node.matches(STUB) &&
+          (node.getAttribute("aria-hidden") === "true" ||
+            (node instanceof HTMLElement && node.style.display === "none"))) ||
+        (node.hasAttribute("inert") &&
+          (node.matches(LEAVING) || !node.matches(CLIPPED)))
       )
         return true;
     return false;
   };
   return [...list.querySelectorAll<HTMLButtonElement>(ROWS)].filter(
-    (row) => !row.disabled && !blocked(row),
+    (row) =>
+      !row.disabled &&
+      row.getAttribute("aria-disabled") !== "true" &&
+      !blocked(row),
   );
 }
 
@@ -70,8 +104,13 @@ export function adjacentConversation(
   const current = rows.filter(
     (row) => row.getAttribute("aria-current") === "page",
   );
-  const first = current[0];
-  const last = current[current.length - 1];
+  const specific = current.filter((row) => !isWholeChannelRow(row));
+  const active =
+    specific.length > 0 && new Set(current.map(rowId)).size > 1
+      ? specific
+      : current;
+  const first = active[0];
+  const last = active[active.length - 1];
   const currentId = first && rowId(first);
   const candidates =
     first && last
@@ -79,9 +118,20 @@ export function adjacentConversation(
         ? rows.slice(rows.indexOf(last) + 1)
         : rows.slice(0, rows.indexOf(first))
       : rows;
+  const activeTargets = new Set(
+    active
+      .map(activationTarget)
+      .filter((value): value is string => value !== undefined),
+  );
+  const sameAsCurrent = (row: HTMLButtonElement) => {
+    if (currentId !== undefined && rowId(row) === currentId) return true;
+    const target = activationTarget(row);
+    if (target !== undefined && activeTargets.has(target)) return true;
+    return active.includes(row);
+  };
   const nearest = (from: HTMLButtonElement[]) => {
     const eligible = from.filter(
-      (row) => rowId(row) !== currentId && (!unreadOnly || needsYou(row)),
+      (row) => !sameAsCurrent(row) && (!unreadOnly || needsYou(row)),
     );
     return direction === "next" ? eligible[0] : eligible[eligible.length - 1];
   };
@@ -118,7 +168,12 @@ export function stepConversation(
     if (box.top < frame.top) list.scrollTop -= frame.top - box.top;
     else if (box.bottom > bottom) list.scrollTop += box.bottom - bottom;
   }
-  row.click();
+  steppingRow = row;
+  try {
+    row.click();
+  } finally {
+    steppingRow = null;
+  }
 }
 
 /** What scrolls a row into view: the nearest scrolling box between it and the

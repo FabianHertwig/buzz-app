@@ -306,6 +306,49 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("delivers fragmented stdout lines once and resumes after invalid and empty lines", async () => {
+  const harness = fakeHarness();
+  const acp = await start(harness);
+  const delivered: unknown[] = [];
+  const send = harness.started[0]?.options.onStdout;
+  const line = (text: string) =>
+    JSON.stringify({ method: "message", params: { text } });
+  const last = line("last🍋");
+  const boundary = last.indexOf("🍋") + 1;
+  acp.onNotification((method, params) => {
+    delivered.push([method, params.text]);
+    if (params.text === "next") {
+      send?.(last.slice(boundary) + "\n");
+      throw new Error("notification failed");
+    }
+    if (params.text === "last🍋") send?.(line("nested") + "\n");
+  });
+  const text = "a".repeat(64000) + "🍋\nend";
+  const long = line(text);
+  const split = long.indexOf("🍋") + 1;
+  for (let i = 0; i < split; i += 211)
+    send?.(long.slice(i, Math.min(i + 211, split)));
+  send?.(long.slice(split) + "\r");
+  send?.("");
+  expect(delivered).toEqual([]);
+  send?.("\n  \ninvalid");
+  send?.(
+    " json\nnull\n" +
+      line("next") +
+      "\n" +
+      line("middle") +
+      "\n" +
+      last.slice(0, boundary),
+  );
+  expect(delivered).toEqual([
+    ["message", text],
+    ["message", "next"],
+    ["message", "middle"],
+    ["message", "last🍋"],
+    ["message", "nested"],
+  ]);
+});
+
 describe("starting a harness", () => {
   it("passes the plugin's argv unchanged, with the Buzz identity removed last", async () => {
     const harness = fakeHarness();
@@ -3171,5 +3214,71 @@ describe("a turn a final send ends", () => {
   it("commits nothing when the owner stops it after the send", async () => {
     const { commit } = await ended({ stop: true });
     expect(commit).not.toHaveBeenCalled();
+  });
+
+  it("ignores a delegated subagent's final send on a shared MCP session", async () => {
+    const fake = fakeGoose({ hold: true });
+    const acp = await AcpProcess.start(fake.spawn, GOOSE, {
+      cwd: "/work",
+      serve: fake.serve,
+    });
+    const tools = async (
+      _: string | undefined,
+      message: { id: string | number },
+    ) => ({ jsonrpc: "2.0", id: message.id, result: { content: [] } });
+    const session = await acp.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools,
+      subagents: true,
+    });
+    expect(fake.servers[0]?.sharedSession).toBe(true);
+    const process = fake.geese[0];
+    if (!process) throw new Error("Missing process");
+    let resolved = false;
+    const settled = session.send("hi").then((result) => {
+      resolved = true;
+      return result;
+    });
+    await vi.waitFor(() => expect(process.turns).toHaveLength(1));
+
+    // A delegated subagent calls `send` with `final: true` using its own
+    // session id: the parent's turn stays pending and isn't cancelled.
+    await process.mcp(session.id, "tools/call", {
+      name: "send",
+      arguments: { content: "from subagent", final: true },
+      _meta: {
+        "agent-session-id": "subagent-session",
+        "agent-tool-call-request-id": "sub-t1",
+      },
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    expect(process.cancelled).toHaveLength(0);
+
+    // If the parent's turn finishes without its own answer tool, it was not
+    // marked answered by the subagent's call.
+    process.turns[0]?.finish();
+    expect(await settled).toEqual({ ok: true });
+
+    // A call carrying the parent's own session id finishes the turn as usual.
+    const second = session.send("again");
+    await vi.waitFor(() => expect(process.turns).toHaveLength(2));
+    await process.mcp(session.id, "tools/call", {
+      name: "send",
+      arguments: { content: "from parent", final: true },
+      _meta: {
+        "agent-session-id": session.id,
+        "agent-tool-call-request-id": "parent-t1",
+      },
+    });
+    expect(await second).toEqual({ ok: true, answered: true });
+    process.update(session.id, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "parent-t1",
+      status: "completed",
+    });
+    await session.idle();
+    expect(process.cancelled).toHaveLength(1);
   });
 });

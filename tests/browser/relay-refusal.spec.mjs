@@ -20,7 +20,7 @@ const NO_ACCESS = "You don’t have access to this community";
 test("a community that refuses this key says so once, with no raw status", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   expectRefusals(page, app);
   app.relay.refuseSigned(403, "authorization denied\n");
   await page.goto(app.origin);
@@ -42,10 +42,9 @@ test("a community that refuses this key says so once, with no raw status", async
   await expect(
     page.getByText("Saved sidebar preferences couldn’t refresh"),
   ).toHaveCount(0);
-  await expect(
-    page.getByRole("dialog", { name: "Buzz is having trouble connecting" }),
-  ).toHaveCount(0);
-  await page.screenshot({ path: testInfo.outputPath("refused.png") });
+  await expect(page.getByText("Buzz is having trouble connecting")).toHaveCount(
+    0,
+  );
 
   // The notice follows the person to another page.
   await openPage(page, "Agents", { connected: false });
@@ -67,7 +66,7 @@ test("a community that refuses this key says so once, with no raw status", async
 test("a sign-in that ends mid-session is reported once", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   expectRefusals(page, app);
   await page.goto(app.origin);
   await openPage(page, "Messages");
@@ -88,7 +87,6 @@ test("a sign-in that ends mid-session is reported once", async ({
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   await expect(page.getByText(/Relay request failed|\(403\)/)).toHaveCount(0);
-  await page.screenshot({ path: testInfo.outputPath("sign-in-ended.png") });
 });
 
 // Browser-only: the broker's upload route answers with its own error code, so

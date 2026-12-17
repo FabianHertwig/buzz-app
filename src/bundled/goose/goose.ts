@@ -53,6 +53,20 @@ export type PlatformExtension = Readonly<{
 }>;
 
 const DEVELOPER: PlatformExtension = { type: "platform", name: "developer" };
+const SUMMON: PlatformExtension = { type: "platform", name: "summon" };
+const defaultPlatform = (
+  protectedProcess: boolean,
+  subagents?: boolean,
+): readonly PlatformExtension[] =>
+  !protectedProcess && subagents ? [DEVELOPER, SUMMON] : [DEVELOPER];
+const hasSummon = (platform: readonly unknown[]) =>
+  platform.some(
+    (entry) =>
+      typeof entry === "object" &&
+      entry !== null &&
+      (entry as { type?: unknown }).type === "platform" &&
+      (entry as { name?: unknown }).name === "summon",
+  );
 /** goose's provider id for the provider and model its config picks. */
 const CONFIGURED = "goose";
 
@@ -111,12 +125,14 @@ export const GOOSE_RESERVED = [
   "tom",
 ] as const;
 
-/** goose's own extensions an agent never gets turned on: `developer`
- * always runs, and `extensionmanager` could start any extension of goose's
- * config, whatever the agent's list says. */
+/** goose's own extensions an agent never gets turned on from goose's config:
+ * `developer` always runs, `extensionmanager` could start any extension of
+ * goose's config whatever the agent's list says, and `summon` is controlled by
+ * the device-level Goose subagents setting instead. */
 export const NOT_OFFERED: ReadonlySet<string> = new Set([
   "developer",
   "extensionmanager",
+  "summon",
 ]);
 
 /** The extensions in goose's own config, which `enabled` says it loads,
@@ -191,7 +207,7 @@ async function local(
   );
 }
 
-export const GOOSE: AcpHooks = {
+const gooseHooks = (protectedProcess: boolean): AcpHooks => ({
   label: "goose",
   program: "goose",
   missing: "goose-acp is missing from this Buzz build.",
@@ -228,19 +244,32 @@ export const GOOSE: AcpHooks = {
       ),
   newSessionMeta: (
     buzz,
-    { title, provider, platform, tags, strict, servers = [], inherited = [] },
+    {
+      title,
+      provider,
+      platform,
+      tags,
+      strict,
+      servers = [],
+      inherited = [],
+      subagents,
+    },
   ) => ({
-    // A strict session's whole tool set: goose's developer tools and the
-    // Buzz tools, so extensions in the owner's goose config and plugins never
-    // load into it. The pinned Goose persists this list, including the Buzz
-    // MCP token; aaif-goose/goose#12908 is not in v1.62.0. Keep the entry
-    // until upstream supports client MCP servers alongside this allowlist.
-    // The non-persistence acceptance test remains a known failure.
+    // A strict session's whole tool set: goose's developer tools (plus
+    // `summon` when subagents are enabled for unprotected Goose) and the Buzz
+    // tools, so extensions in the owner's goose config and plugins never load
+    // into it. The pinned Goose persists this list, including the Buzz MCP
+    // token; aaif-goose/goose#12908 is not in v1.62.0. Keep the entry until
+    // upstream supports client MCP servers alongside this allowlist. The
+    // non-persistence acceptance test remains a known failure.
     // Mesh sessions pass a narrower `platform` set (see mesh-compute).
     ...(strict || platform
       ? {
           enabledExtensions: buzz
-            ? [...(platform ?? [DEVELOPER]), { type: "mcp", server: buzz }]
+            ? [
+                ...(platform ?? defaultPlatform(protectedProcess, subagents)),
+                { type: "mcp", server: buzz },
+              ]
             : [],
         }
       : // Any other session's too, with the extensions of goose's config
@@ -251,7 +280,7 @@ export const GOOSE: AcpHooks = {
         selects(servers, inherited)
         ? {
             enabledExtensions: [
-              DEVELOPER,
+              ...defaultPlatform(protectedProcess, subagents),
               ...inherited
                 // A reserved name alone, without goose's entry, isn't loaded.
                 .filter((e) => e.extension && !NOT_OFFERED.has(e.name))
@@ -288,11 +317,12 @@ export const GOOSE: AcpHooks = {
   disableInherited: async (
     goose,
     sessionId,
-    { inherited, on, servers },
+    { inherited, on, servers, subagents },
     untimed,
   ) => {
     // A session `enabledExtensions` opened has only what it lists.
     if (selects(servers, on)) return;
+    const allowSummon = !protectedProcess && !!subagents;
     const kept = new Set(
       [
         ...on.map((i) => i.name),
@@ -303,6 +333,7 @@ export const GOOSE: AcpHooks = {
     // No server's name, however written, keeps one goose never offers.
     for (const name of NOT_OFFERED) kept.delete(name);
     kept.add("developer");
+    if (allowSummon) kept.add("summon");
     // The session's own list also has goose's plugin MCP servers, which its
     // config list doesn't.
     const { extensions = [] } = (await goose.request(
@@ -310,10 +341,8 @@ export const GOOSE: AcpHooks = {
       { sessionId },
       untimed ? undefined : REQUEST_TIMEOUT_MS,
     )) as { extensions?: { extensionKey: string }[] };
-    const loaded = new Set([
-      ...inherited,
-      ...extensions.map((e) => e.extensionKey),
-    ]);
+    const sessionKeys = new Set(extensions.map((e) => e.extensionKey));
+    const loaded = new Set([...inherited, ...sessionKeys]);
     for (const extensionKey of [...loaded].filter((n) => !kept.has(n)))
       await goose
         .request(
@@ -331,7 +360,19 @@ export const GOOSE: AcpHooks = {
           )
             throw error;
         });
+    if (allowSummon && !sessionKeys.has("summon"))
+      await goose.request(
+        "_goose/unstable/session/extensions/add",
+        { sessionId, extension: SUMMON },
+        untimed ? undefined : REQUEST_TIMEOUT_MS,
+      );
   },
+  // Delegated subagents spawned by `summon` inherit the session's Buzz MCP
+  // server and send their own `initialize`, which needs a shared MCP session.
+  // Protected Goose and sessions without `summon` keep single-claim on.
+  sharedMcpSession: ({ platform, subagents }) =>
+    !protectedProcess &&
+    hasSummon(platform ?? defaultPlatform(protectedProcess, subagents)),
   // Appended under goose's own prompt, which carries each extension's
   // instructions. `set` replaces that prompt and renders the text as a
   // template, so ours goes in raw.
@@ -414,7 +455,10 @@ export const GOOSE: AcpHooks = {
       session.chosen = { ...session.chosen, effort: want.effort };
     }
   },
-};
+});
+
+export const GOOSE: AcpHooks = gooseHooks(false);
+const PROTECTED_GOOSE: AcpHooks = gooseHooks(true);
 
 /** Starts `goose-acp` and checks it can reach the Buzz tools. */
 export const GooseProcess = {
@@ -435,18 +479,22 @@ export const GooseProcess = {
       secrets?: HostProcessOptions["secrets"];
     }>,
   ) => {
-    const goose = await AcpProcess.start(spawn, GOOSE, {
-      ...launch,
-      env: {
-        ...databricks(),
-        ...launch.env,
-        ...(launch.protected && { GOOSE_DISABLE_SESSION_NAMING: "true" }),
-        // goose compacts at the lower of this and its share of the window.
-        ...(launch.compactAt && {
-          GOOSE_AUTO_COMPACT_TOKEN_LIMIT: String(launch.compactAt),
-        }),
+    const goose = await AcpProcess.start(
+      spawn,
+      launch.protected ? PROTECTED_GOOSE : GOOSE,
+      {
+        ...launch,
+        env: {
+          ...databricks(),
+          ...launch.env,
+          ...(launch.protected && { GOOSE_DISABLE_SESSION_NAMING: "true" }),
+          // goose compacts at the lower of this and its share of the window.
+          ...(launch.compactAt && {
+            GOOSE_AUTO_COMPACT_TOKEN_LIMIT: String(launch.compactAt),
+          }),
+        },
       },
-    });
+    );
     const cancel = () => void goose.kill();
     launch.signal?.addEventListener("abort", cancel, { once: true });
     try {

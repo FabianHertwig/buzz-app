@@ -43,7 +43,11 @@ import {
   InfoIcon,
 } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
-import { parseBuzzLink } from "../../features/navigation/buzz-links";
+import {
+  canonicalBuzzLink,
+  parseBuzzLink,
+} from "../../features/navigation/buzz-links";
+import { splitPartition } from "../../features/relay/partition";
 import { useIdentityNames } from "../../features/identity-names/react";
 import {
   gfmPlainText,
@@ -213,6 +217,8 @@ export function useConversationTabs({
   onClosePanel,
   onCloseTabs,
   openInView,
+  inlinePanelKey,
+  closeInlinePanel,
 }: {
   state: ReturnType<typeof useChannelTabState>;
   relay: RelayData;
@@ -246,6 +252,8 @@ export function useConversationTabs({
         view: Readonly<{ channelId: string; rootId?: string | undefined }>,
       ) => boolean)
     | undefined;
+  inlinePanelKey?: string | undefined;
+  closeInlinePanel?: () => void;
   fallbackFocus?: RefObject<HTMLElement | null>;
   eligible?(entry: PanelOpening): boolean;
   threadId?: string | undefined;
@@ -329,8 +337,24 @@ export function useConversationTabs({
     else target?.focus({ preventScroll: true });
   });
   const panelTrigger = useRef<HTMLElement | null>(null);
+  const closingInlineTrigger = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (inlinePanelKey) return;
+    const trigger = closingInlineTrigger.current;
+    closingInlineTrigger.current = null;
+    if (
+      trigger &&
+      !trigger.isConnected &&
+      document.activeElement === document.body
+    )
+      fallbackFocus?.current?.focus({ preventScroll: true });
+  }, [inlinePanelKey, fallbackFocus]);
   const mounted = useRef(false);
-  const visit = useMemo(() => ({ queries, currentId }), [queries, currentId]);
+  const { storeKey } = tabState;
+  const visit = useMemo(
+    () => ({ queries, currentId, storeKey }),
+    [queries, currentId, storeKey],
+  );
   const liveVisit = useRef(visit);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -362,12 +386,10 @@ export function useConversationTabs({
   );
   const entryList = useRef<Opening[]>(entries);
   const opening = useRef<Opening | undefined>(opened);
-  const renderedChannel = useRef({ currentId, queries });
-  if (
-    renderedChannel.current.currentId !== currentId ||
-    renderedChannel.current.queries !== queries
-  ) {
-    renderedChannel.current = { currentId, queries };
+  // Page workspaces can switch tab stores without changing channels.
+  const renderedVisit = useRef(visit);
+  if (renderedVisit.current !== visit) {
+    renderedVisit.current = visit;
     entryList.current = entries;
     opening.current = opened;
   }
@@ -464,7 +486,7 @@ export function useConversationTabs({
   const panelContext = (entry: Opening) => ({
     channelId: entry.channelId,
     ...(entry.rootId && { rootId: entry.rootId }),
-    canOpen: (target: string) => !!panels.resolve(target),
+    canOpen: canOpenLink,
     open: (target: string) => {
       if (!panelActive(entry)) return false;
       const next = panels.resolve(target);
@@ -592,11 +614,24 @@ export function useConversationTabs({
     {
       paneOpen: tabState.paneOpen,
       pressed: (panel, context) => {
+        if (inlinePanelKey === panel.key) return true;
         const entry = channelTab(panel, context.channelId);
         return !!entry && tabState.paneOpen && selectedTab === tabId(entry);
       },
       toggle: (panel, context, target) => {
         if (!currentVisit()) return;
+        if (
+          context.channelId === current?.id &&
+          inlinePanelKey === panel.key &&
+          closeInlinePanel
+        ) {
+          closingInlineTrigger.current =
+            document.activeElement instanceof HTMLElement
+              ? document.activeElement
+              : null;
+          closeInlinePanel();
+          return;
+        }
         const entry = channelTab(panel, context.channelId);
         if (entry && tabState.paneOpen && selectedTab === tabId(entry)) {
           closeTab(entry);
@@ -606,13 +641,14 @@ export function useConversationTabs({
           document.activeElement instanceof HTMLElement
             ? document.activeElement
             : null;
-        tabState.setPaneOpen(true);
         const opening: Opening = {
           panel,
           channelId: context.channelId,
           target,
           channelContext: context,
         };
+        if (!entry && openInView?.(opening, opening)) return;
+        tabState.setPaneOpen(true);
         // One tab per channel: a new target replaces the launcher's tab in place.
         if (entry && entry.target !== target)
           entryList.current = entryList.current
@@ -819,7 +855,8 @@ export function useConversationTabs({
       connection.session !== queries
     )
       return false;
-    const parsed = parseBuzzLink(url);
+    const communityOrigin = splitPartition(scope)?.communityOrigin;
+    const parsed = parseBuzzLink(url, communityOrigin);
     if (
       parsed?.format === "legacy" &&
       !parsed.messageId &&
@@ -830,7 +867,14 @@ export function useConversationTabs({
         )
     )
       return openLink(url);
-    const next = panelOpening(panels, channelId, url, origin?.rootId);
+    // Panels see an HTTPS `/open/` link as its `buzz://` form, so one that
+    // claims web pages can't take over a link Buzz shows as its own.
+    const next = panelOpening(
+      panels,
+      channelId,
+      canonicalBuzzLink(url, communityOrigin) ?? url,
+      origin?.rootId,
+    );
     if (
       next &&
       origin?.view &&
@@ -995,7 +1039,15 @@ export function useConversationTabs({
         : undefined;
     const actions = [
       ...(moveInline ? [{ label: "Move inline", run: moveInline }] : []),
-      ...(openChannel ? [{ label: "Open in channel", run: openChannel }] : []),
+      ...(openChannel
+        ? [
+            {
+              label:
+                target?.channelType === "dm" ? "Open in DM" : "Open in channel",
+              run: openChannel,
+            },
+          ]
+        : []),
     ];
     return {
       id: tab.id,
@@ -1120,6 +1172,7 @@ export function useConversationTabs({
             pane={main ? "main" : "side"}
             panel={entry.panel}
             contentKey={panelContentTarget(entry)}
+            opening={entry}
             target={entry.target}
             context={panelContext(entry)}
             channelContext={entry.channelContext}
@@ -1196,6 +1249,7 @@ export function useConversationTabs({
             <PanelView
               panel={entry.panel}
               target={entry.target}
+              channelContext={entry.channelContext}
               context={{
                 channelId: entry.channelId,
                 ...(entry.rootId && { rootId: entry.rootId }),

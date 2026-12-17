@@ -2,7 +2,7 @@ import styles from "./SidebarFrame.module.css";
 
 type Candidate = HTMLElement | null | undefined;
 const destinationSelector =
-  "button[data-channel-id], button[data-solo-destination-id]";
+  "button[data-channel-id], button[data-solo-destination-id], button[data-sidebar-row-id]";
 
 export function captureSidebarDeparture(departing: HTMLElement) {
   // Composed Solo destinations can sit inside a second navigation landmark.

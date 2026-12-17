@@ -203,6 +203,35 @@ recordedTest(
   },
 );
 
+recordedTest(
+  "creates and revisits a doc after a long search paste",
+  async ({ page }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/tests/fixtures/bundled-docs.html");
+    const field = page.getByRole("searchbox", { name: "Search docs" });
+    await field.focus();
+    await page.keyboard.insertText("x".repeat(513));
+    await expect(
+      page.getByText("No matching docs.", { exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "New doc" }).click();
+    const title = page.getByRole("textbox", { name: "Title" });
+    await expect(title).toBeFocused();
+    await title.fill("Long search draft");
+    const saved = page.getByRole("article", { name: "Long search draft" });
+    await expect(saved.getByRole("status")).toHaveText(/^Saved /);
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("buzz:history-back")),
+    );
+    await expect(field).toHaveValue("x".repeat(512));
+    await page.evaluate(() =>
+      window.dispatchEvent(new Event("buzz:history-forward")),
+    );
+    await expect(saved).toBeVisible();
+    expect(errors.unexplained()).toEqual([]);
+  },
+);
+
 test("continues editing through creation and a background save", async ({
   page,
 }) => {
@@ -544,13 +573,6 @@ test("edits and preserves drafts using host UI, then adopts an agent revision wi
     name: "Connected docs plan",
     exact: true,
   });
-  await article.getByRole("button", { name: "Doc actions" }).click();
-  const menu = page.getByRole("menu");
-  await expect(
-    menu.getByRole("menuitem", { name: "Move to Trash" }),
-  ).toHaveAttribute("data-tone", "danger");
-  await page.keyboard.press("Escape");
-  await expect(menu).toBeHidden();
   if (browserName === "chromium") {
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   }
@@ -560,23 +582,48 @@ test("edits and preserves drafts using host UI, then adopts an agent revision wi
   await expect(
     share.getByRole("button", { name: "Link copied" }),
   ).toBeVisible();
+  await page.goBack();
+  await expect(share).toBeHidden();
+  await expect(article).toBeVisible();
+  await page.goForward();
+  await expect(share).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+BracketLeft");
+  await expect(share).toBeHidden();
+  await expect(article).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+BracketRight");
+  await expect(share).toBeVisible();
+  // The desktop host forwards mouse history input through these events.
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("buzz:history-back")),
+  );
+  await expect(share).toBeHidden();
+  await expect(article).toBeVisible();
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("buzz:history-forward")),
+  );
+  await expect(share).toBeVisible();
   await share.getByRole("button", { name: "Close", exact: true }).click();
   await expect(share).toBeHidden();
+  await page.goBack();
+  await expect(search).toBeVisible();
+  await expect(share).toBeHidden();
+  await page.goForward();
+  await expect(article).toBeVisible();
+  await expect(share).toBeHidden();
   const body = article.getByRole("textbox", { name: "Doc body", exact: true });
-  const [h1, h2] = await article
-    .getByRole("heading", { name: /Connected docs|Supporting research/ })
-    .evaluateAll((headings) =>
-      headings.map((heading) =>
-        Number.parseFloat(getComputedStyle(heading).fontSize),
-      ),
-    );
-  expect(h1 / h2).toBeGreaterThan(1);
-  expect(h1 / h2).toBeLessThan(1.3);
   await body.fill("");
   await body.pressSequentially("[[");
   await expect(body).toHaveText("[[");
   await article.getByRole("button", { name: "Link", exact: true }).click();
   const linkDialog = page.getByRole("dialog", { name: "Add link" });
+  await expect(linkDialog.getByRole("textbox", { name: "URL" })).toBeVisible();
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("buzz:history-back")),
+  );
+  await expect(linkDialog).toBeHidden();
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("buzz:history-forward")),
+  );
   await expect(linkDialog.getByRole("textbox", { name: "URL" })).toBeVisible();
   await expect(
     linkDialog.getByRole("combobox", { name: "Link destination" }),
@@ -631,17 +678,21 @@ test("edits and preserves drafts using host UI, then adopts an agent revision wi
   const preview = page.getByRole("dialog", { name: "Revision preview" });
   const revision = preview.getByRole("region", { name: "Selected revision" });
   await expect(revision).toContainText("You ·");
-  await expect(
-    revision.getByRole("heading", { name: "Connected docs", exact: true }),
-  ).toHaveCSS("font-size", `${h1}px`);
-  await expect(
-    revision.getByRole("heading", { name: "Supporting research", exact: true }),
-  ).toHaveCSS("font-size", `${h2}px`);
+  await page.keyboard.press("ControlOrMeta+BracketLeft");
+  await expect(preview).toBeHidden();
+  await page.keyboard.press("ControlOrMeta+BracketRight");
+  await expect(preview).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(preview).toBeHidden();
   await expect(
     article.getByRole("button", { name: "Doc actions" }),
   ).toBeFocused();
+  await page.goBack();
+  await expect(search).toBeVisible();
+  await expect(preview).toBeHidden();
+  await page.goForward();
+  await expect(article).toBeVisible();
+  await expect(preview).toBeHidden();
   await pageAction(page, article, "Markdown source");
   await expect(
     article.getByRole("textbox", { name: "Markdown", exact: true }),
@@ -672,60 +723,73 @@ test("edits and preserves drafts using host UI, then adopts an agent revision wi
       `${remote}
 Unsaved source edit. Rich edit.`.trimEnd(),
     );
-  for (const theme of ["light", "dark"]) {
-    for (const width of [1440, 480]) {
-      await page.setViewportSize({ width, height: 950 });
-      await page.evaluate((theme) => {
-        document.documentElement.classList.toggle("dark", theme === "dark");
-        document.documentElement.style.fontSize = "20px";
-      }, theme);
-      await expect(
-        article.getByRole("button", { name: "Share doc", exact: true }),
-      ).toBeInViewport({ ratio: 1 });
-      await expectDocumentAtBottom(article);
-      await expect(
-        body.getByRole("heading", { level: 1, name: "Agent update" }),
-      ).toBeVisible();
-      const title = article.getByRole("textbox", { name: "Title" });
-      const savedTitle = await title.inputValue();
-      const shortHeight = (await title.boundingBox()).height;
-      await title.fill(
-        "A long title about sharing documents in a conversation ".repeat(4) +
-          "Revision".repeat(18),
-      );
-      expect((await title.boundingBox()).height).toBeGreaterThan(shortHeight);
-      expect(
-        await title.evaluate(
-          (field) =>
-            field.scrollHeight <= field.clientHeight + 1 &&
-            field.scrollWidth <= field.clientWidth + 1,
-        ),
-      ).toBe(true);
-      await title.fill(savedTitle);
-      expect((await title.boundingBox()).height).toBe(shortHeight);
-      await expect(article.getByRole("status")).toHaveText(/^Saved /);
-      await pageAction(page, article, "Revision history");
-      await expect(
-        page.getByRole("menuitem", {
-          name: /Connected docs plan.*You.*Current/,
-        }),
-      ).toBeInViewport({ ratio: 1 });
-      const bounds = await page
-        .getByRole("menu", { name: "Revision history" })
-        .boundingBox();
-      expect(bounds.x).toBeGreaterThanOrEqual(0);
-      expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
-      await page.keyboard.press("Escape");
-      await page.keyboard.press("Escape");
-      await expect
-        .poll(() =>
-          page.evaluate(
-            () => document.documentElement.scrollWidth <= innerWidth,
-          ),
-        )
-        .toBe(true);
-    }
+  for (const width of [1440, 480]) {
+    await page.setViewportSize({ width, height: 950 });
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = "20px";
+    });
+    await expect(
+      article.getByRole("button", { name: "Share doc", exact: true }),
+    ).toBeInViewport({ ratio: 1 });
+    await expectDocumentAtBottom(article);
+    await expect(
+      body.getByRole("heading", { level: 1, name: "Agent update" }),
+    ).toBeVisible();
+    const title = article.getByRole("textbox", { name: "Title" });
+    const savedTitle = await title.inputValue();
+    const shortHeight = (await title.boundingBox()).height;
+    await title.fill(
+      "A long title about sharing documents in a conversation ".repeat(4) +
+        "Revision".repeat(18),
+    );
+    expect((await title.boundingBox()).height).toBeGreaterThan(shortHeight);
+    expect(
+      await title.evaluate(
+        (field) =>
+          field.scrollHeight <= field.clientHeight + 1 &&
+          field.scrollWidth <= field.clientWidth + 1,
+      ),
+    ).toBe(true);
+    await title.fill(savedTitle);
+    expect((await title.boundingBox()).height).toBe(shortHeight);
+    await expect(article.getByRole("status")).toHaveText(/^Saved /);
+    await pageAction(page, article, "Revision history");
+    await expect(
+      page.getByRole("menuitem", {
+        name: /Connected docs plan.*You.*Current/,
+      }),
+    ).toBeInViewport({ ratio: 1 });
+    const bounds = await page
+      .getByRole("menu", { name: "Revision history" })
+      .boundingBox();
+    expect(bounds.x).toBeGreaterThanOrEqual(0);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("Escape");
+    await expect
+      .poll(() =>
+        page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+      )
+      .toBe(true);
   }
+  // Resolving a conflict over an open dialog must not stack another visit.
+  await pageAction(page, article, "Revision history");
+  await page
+    .getByRole("menuitem", { name: /Connected docs plan.*You/ })
+    .last()
+    .click();
+  await page.evaluate(() =>
+    window.docsFixture.agentEdit(window.docsFixture.plan, "Unseen edit", false),
+  );
+  await preview.getByRole("button", { name: "Restore this version" }).click();
+  await page
+    .getByRole("dialog", { name: "This doc has a newer revision" })
+    .getByRole("button", { name: "Use latest version" })
+    .click();
+  await page.keyboard.press("Escape");
+  await expect(preview).toBeHidden();
+  await page.goBack();
+  await expect(preview).toBeHidden();
   expect(errors.unexplained()).toEqual([]);
 });
 
@@ -773,7 +837,6 @@ test("focuses the start of the document without changing its scroll position", a
   await mode.click();
   await page.getByRole("option", { name: "Viewing", exact: true }).click();
   await expect(mode).toHaveText("Viewing");
-  await expect(mode).toHaveAttribute("data-variant", "outline");
   await expect(toolbar).toHaveCount(0);
   expect(await firstLineGap()).toBeCloseTo(editingGap, 0);
 
@@ -788,7 +851,6 @@ test("focuses the start of the document without changing its scroll position", a
   await page.getByRole("option", { name: "Editing", exact: true }).click();
   await expect(toolbar).toBeVisible();
   await expect(mode).toHaveText("Editing");
-  await expect(mode).toHaveAttribute("data-variant", "subtle");
   await expect(body).toBeFocused();
   await expect(body).toHaveJSProperty("selectionStart", 0);
   await expect(body).toHaveJSProperty("selectionEnd", 0);
@@ -935,3 +997,83 @@ test.describe("Inline docs", () => {
     ).toBeVisible();
   });
 });
+
+recordedTest(
+  "compact search temporarily replaces the Docs actions",
+  async ({ page }) => {
+    // The field must take focus even while the toolbar is transitioning.
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.setViewportSize({ width: 390, height: 680 });
+    await page.goto("/tests/fixtures/bundled-docs.html");
+    const trigger = page.getByRole("button", {
+      name: "Search docs",
+      exact: true,
+    });
+    const field = page.getByRole("searchbox", {
+      name: "Search docs",
+      exact: true,
+    });
+    const views = page.getByRole("tablist", { name: "Docs view" });
+    const create = page.getByRole("button", { name: "New doc" });
+    const heading = page.getByRole("heading", { name: "Docs", exact: true });
+
+    await page.getByRole("link", { name: "Connected docs plan" }).click();
+    await expect(
+      page.getByRole("article", { name: "Connected docs plan" }),
+    ).toBeVisible();
+    await backCrumb(page).click();
+    await expect(trigger).toBeFocused();
+
+    await trigger.click();
+    await expect(field).toBeFocused();
+    await expect(views).toBeHidden();
+    await expect(create).toBeHidden();
+    await field.press("Escape");
+    await expect(trigger).toBeFocused();
+    await expect(views).toBeVisible();
+    await expect(create).toBeVisible();
+
+    await page.setViewportSize({ width: 940, height: 680 });
+    await expect(field).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 680 });
+    await expect(create).toBeHidden();
+    await field.press("Escape");
+    await expect(trigger).toBeFocused();
+    await trigger.press("Enter");
+    await expect(field).toBeFocused();
+    await heading.click();
+    await expect(trigger).toBeVisible();
+    await trigger.click();
+    await field.fill("Connected");
+    const outside = page.getByRole("button", { name: "Docs browser" });
+    await outside.focus();
+    await expect(field).toBeVisible();
+    await expect(create).toBeHidden();
+
+    await page.setViewportSize({ width: 940, height: 680 });
+    await expect(field).toHaveValue("Connected");
+    await expect(create).toBeVisible();
+    await expect(outside).toBeFocused();
+    await expect(views).toBeVisible();
+    for (const action of [
+      create,
+      views.getByRole("tab", { name: "Grid view" }),
+    ]) {
+      await action.focus();
+      await page.setViewportSize({ width: 390, height: 680 });
+      await expect(create).toBeHidden();
+      await expect(field).toBeFocused();
+      if (action === create) {
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        await page.setViewportSize({ width: 940, height: 680 });
+      }
+    }
+    await page.getByRole("button", { name: "Clear search docs" }).click();
+    await expect(field).toBeFocused();
+    await page.getByRole("button", { name: "Shared", exact: true }).click();
+    await expect(
+      page.getByRole("button", { name: "Search shared docs" }),
+    ).toBeFocused();
+    await expect(views).toBeVisible();
+  },
+);

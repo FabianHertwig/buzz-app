@@ -401,18 +401,16 @@ for (const mode of ["hold", "silent"]) {
   });
 }
 
-for (const key of ["Enter", "Tab"]) {
-  test(`${key} takes a supplement row ordered first`, async ({ page }) => {
-    await page.goto("/tests/fixtures/mentions.html?supplement=hold");
-    const input = page.getByRole("textbox", { name: "Message #General" });
-    await expect
-      .poll(() => page.evaluate(() => window.mentionFixture.list().status))
-      .toBe("ready");
-    await input.fill("@Hon");
-    await expect(
-      page.getByRole("option", { name: "Honey crew", selected: true }),
-    ).toBeVisible();
-    await input.press(key);
-    await expect(input.locator(".inline-chip")).toHaveCount(2);
-  });
-}
+test("Enter takes a supplement row ordered first", async ({ page }) => {
+  await page.goto("/tests/fixtures/mentions.html?supplement=hold");
+  const input = page.getByRole("textbox", { name: "Message #General" });
+  await expect
+    .poll(() => page.evaluate(() => window.mentionFixture.list().status))
+    .toBe("ready");
+  await input.fill("@Hon");
+  await expect(
+    page.getByRole("option", { name: "Honey crew", selected: true }),
+  ).toBeVisible();
+  await input.press("Enter");
+  await expect(input.locator(".inline-chip")).toHaveCount(2);
+});

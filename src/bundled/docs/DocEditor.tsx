@@ -1,15 +1,14 @@
-import type {
-  DocumentEditorHandle,
-  DocumentEditorProps,
-} from "../../plugins/author";
+import type { DocumentEditorHandle } from "../../plugins/author";
 import { DOCUMENT_DRAFT_LENGTH } from "../../features/markdown/document-profile";
-import { useDocsUi } from "./ui";
+import {
+  DocumentEditor,
+  type HostDocumentEditorProps,
+} from "../../features/messages/DocumentEditor";
 
 export type DocEditorHandle = DocumentEditorHandle;
-export function DocEditor(props: Omit<DocumentEditorProps, "maxLength">) {
-  const Editor = useDocsUi().conversation.DocumentEditor;
+export function DocEditor(props: Omit<HostDocumentEditorProps, "maxLength">) {
   return (
-    <Editor
+    <DocumentEditor
       {...props}
       maxLength={DOCUMENT_DRAFT_LENGTH}
       allowOversizedDraft

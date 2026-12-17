@@ -5,7 +5,8 @@ import styles from "../messages/Messages.module.css";
 import type { ChannelSummary } from "../relay/contracts";
 import { viewerMember } from "../relay/membership";
 import { rosterRecovering } from "../relay/live-recovery";
-import { useRecoveryOwns } from "../relay/RecoveryNotice";
+import { useRecovery, useRecoveryOwns } from "../relay/RecoveryNotice";
+import { ComposerRecoveryNotice } from "../messages/ComposerRecoveryNotice";
 import type { RelaySession } from "../relay/session";
 
 /** What is mounted on a channel: a thread, which only reads it, or the
@@ -93,7 +94,7 @@ export function ConfirmedChannel({
  *   kept through later refreshes, whose pages, failures and retries revoke
  *   nothing by omission. A missing channel stays gone throughout.
  * - A failed or interrupted read keeps the placeholders while recovery
- *   retries it, the recovery notice being the one report, as in the sidebar.
+ *   retries it, with the recovery line under them, as in the sidebar.
  * - A read that settled without deciding the channel (its cap was hit) is
  *   stated, so the placeholders end once the read does. */
 function Unavailable({
@@ -142,17 +143,21 @@ function Unavailable({
     return roster === "verified" ? DID_NOT_LOAD : undefined;
   };
   const text = reason();
+  const { shown } = useRecovery(session.recovery);
   // A settled notice is all a quick-opening sheet will show; a loading one is
-  // not settled.
-  useSheetReady(!!text);
+  // not settled, until the recovery line under it has something to say.
+  useSheetReady(!!text || (retrying && shown));
   return text ? (
     <p role="status" className={styles.empty}>
       {text}
     </p>
   ) : (
-    <MessageLoading
-      label={view === "thread" ? "Loading thread…" : "Loading conversation…"}
-      placeholders={view !== "thread"}
-    />
+    <>
+      <MessageLoading
+        label={view === "thread" ? "Loading thread…" : "Loading conversation…"}
+        placeholders={view !== "thread"}
+      />
+      {retrying && <ComposerRecoveryNotice recovery={session.recovery} />}
+    </>
   );
 }

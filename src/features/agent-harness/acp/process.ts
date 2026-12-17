@@ -88,6 +88,8 @@ type AcpLaunch = Readonly<{
   choice?: () => Choice;
   /** Built-ins beside the Buzz tools, for harnesses that take them. */
   platform?: PlatformTools;
+  /** Whether the session enables delegated subagents when supported. */
+  subagents?: boolean;
   /** Replaces the harness's own base prompt with `systemPrompt` instead
    * of appending it, for small models that a long prompt throws off. */
   replacePrompt?: boolean;
@@ -134,7 +136,9 @@ export class AcpProcess {
   private readonly loading = new Set<string>();
   private readonly calls = new Map<number, Pending>();
   private requests = 0;
-  private buffer = "";
+  private readonly parts: string[] = [];
+  private reading = false;
+  private nested: string[] | undefined;
   private stderr = "";
   private alive = true;
   private code: number | null | undefined;
@@ -368,7 +372,14 @@ export class AcpProcess {
     if (tools) {
       if (!this.serve)
         throw new Error(`This ${hooks.label} serves no Buzz tools`);
-      server = await this.serve((message) => this.mcp(tools, session, message));
+      server = hooks.sharedMcpSession?.({
+        ...(launch.platform ? { platform: launch.platform } : {}),
+        ...(launch.subagents ? { subagents: true } : {}),
+      })
+        ? await this.serve((message) => this.mcp(tools, session, message), {
+            sharedSession: true,
+          })
+        : await this.serve((message) => this.mcp(tools, session, message));
     }
     const buzz: McpServer | undefined = server && {
       type: "http",
@@ -494,6 +505,7 @@ export class AcpProcess {
                 provider,
                 ...(launch.platform ? { platform: launch.platform } : {}),
                 ...(launch.tags ? { tags: launch.tags } : {}),
+                ...(launch.subagents ? { subagents: true } : {}),
                 // Without a list, as before lists: only the Buzz tools.
                 ...(!launch.mcp || launch.mcp.strict
                   ? { strict: true }
@@ -552,6 +564,7 @@ export class AcpProcess {
             inherited: [...names],
             on,
             servers: own,
+            ...(launch.subagents ? { subagents: true } : {}),
           },
           launch.untimed,
         );
@@ -706,12 +719,45 @@ export class AcpProcess {
     this.stderr = (this.stderr + data).slice(-STDERR_LIMIT);
   }
   private read(data: string) {
-    this.buffer += data;
-    let newline = this.buffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
-      newline = this.buffer.indexOf("\n");
+    // A notification can synchronously produce more stdout. Finish the
+    // current chunk (including its partial line) before consuming it.
+    if (this.reading) {
+      this.nested ??= [];
+      this.nested.push(data);
+      return;
+    }
+    this.reading = true;
+    try {
+      this.readChunk(data);
+      if (this.nested) for (const chunk of this.nested) this.readChunk(chunk);
+    } finally {
+      this.reading = false;
+      this.nested = undefined;
+    }
+  }
+  private readChunk(data: string) {
+    // A history export can span hundreds of chunks. Keep the pieces until
+    // the newline so each search and copy covers only new input.
+    let start = 0;
+    while (start < data.length) {
+      const newline = data.indexOf("\n", start);
+      if (newline < 0) {
+        const tail = data.slice(start);
+        // A slice can keep a whole export alive. JSON copies just the tail
+        // and preserves a surrogate pair split across chunks.
+        this.parts.push(
+          start > tail.length ? JSON.parse(JSON.stringify(tail)) : tail,
+        );
+        return;
+      }
+      let line = data.slice(start, newline);
+      start = newline + 1;
+      if (this.parts.length) {
+        this.parts.push(line);
+        line = this.parts.join("");
+        this.parts.length = 0;
+      }
+      line = line.trim();
       if (!line) continue;
       let message: Wire;
       try {
@@ -719,7 +765,16 @@ export class AcpProcess {
       } catch {
         continue;
       }
-      this.handle(message);
+      if (message === null) continue;
+      try {
+        this.handle(message);
+      } catch (error) {
+        // A failed callback must not discard later replies in this chunk.
+        console.error(
+          `${this.hooks.label} could not handle an ACP message`,
+          error,
+        );
+      }
     }
   }
   private handle(message: Wire) {
@@ -813,11 +868,18 @@ export class AcpProcess {
       method === "tools/call" &&
       !response.error &&
       !(response.result as { isError?: unknown } | undefined)?.isError;
-    if (worked && ANSWERS.has(String(call.name))) session?.answered();
+    // On a shared MCP server, delegated subagents carry their own session id in
+    // `_meta["agent-session-id"]`; only calls from the parent session mark its
+    // turn answered or finished.
+    const caller = call._meta?.["agent-session-id"];
+    const fromParent =
+      session !== undefined && (caller === undefined || caller === session.id);
+    if (worked && fromParent && ANSWERS.has(String(call.name)))
+      session.answered();
     // goose names the ACP tool call behind an MCP call in its `_meta`.
     const toolCall = call._meta?.["agent-tool-call-request-id"];
-    if (worked && isFinalMessage(call.name, call.arguments))
-      session?.finished(typeof toolCall === "string" ? toolCall : undefined);
+    if (worked && fromParent && isFinalMessage(call.name, call.arguments))
+      session.finished(typeof toolCall === "string" ? toolCall : undefined);
     return response;
   }
 }

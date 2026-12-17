@@ -742,14 +742,14 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "icon-status-progress",
         variable: "--icon-status-progress",
         pointsAt: "amber-10 light / amber-10 dark",
-        use: "In-progress task icons, paired with a distinct shape and accessible status label. Not text.",
+        use: "In-progress status icons, paired with a distinct shape and accessible status label. Not text.",
         status: "core",
       },
       {
         token: "icon-status-complete",
         variable: "--icon-status-complete",
         pointsAt: "green-10 light / green-10 dark",
-        use: "Completed task icons, paired with a checkmark and accessible status label. Not text.",
+        use: "Completed status icons, paired with a checkmark and accessible status label. Not text.",
         status: "core",
       },
       {
@@ -916,6 +916,14 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "core",
       },
       {
+        token: "text-unread-divider",
+        variable: "--text-unread-divider",
+        pointsAt: "accent link",
+        use: "New messages divider label in conversations and threads.",
+        status: "core",
+      },
+
+      {
         token: "text-accent",
         variable: "--text-accent",
         pointsAt: "text-standard (neutral compatibility role)",
@@ -1052,6 +1060,13 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "core",
       },
       {
+        token: "border-unread-divider",
+        variable: "--border-unread-divider",
+        pointsAt: "accent 8",
+        use: "Decorative lines beside the New messages divider label.",
+        status: "core",
+      },
+      {
         token: "border-message-thread",
         variable: "--border-message-thread",
         pointsAt: "neutral-4 light / neutral-6 dark",
@@ -1141,6 +1156,38 @@ export const ROLE_GROUPS: RoleGroup[] = [
         pointsAt: "accent contrast",
         use: "Labels, icons and metadata on selected sidebar rows.",
         status: "core",
+      },
+      {
+        token: "bg-surface-sidebar-row-active",
+        variable: "--surface-sidebar-row-active",
+        pointsAt: "accent 3",
+        use: "Accent-tinted row chassis when an inline row control is active while the row itself is unselected.",
+        status: "proposed",
+        owner: "Channel sidebar",
+      },
+      {
+        token: "bg-affordance-sidebar-row-active-hover",
+        variable: "--affordance-sidebar-row-active-hover",
+        pointsAt: "accent 4",
+        use: "Hover fill on an unselected sidebar row whose inline row control is active.",
+        status: "proposed",
+        owner: "Channel sidebar",
+      },
+      {
+        token: "border-sidebar-row-active",
+        variable: "--border-sidebar-row-active",
+        pointsAt: "accent 8",
+        use: "Inset accent rim framing an unselected sidebar row whose inline row control is active.",
+        status: "proposed",
+        owner: "Channel sidebar",
+      },
+      {
+        token: "border-row-control-active",
+        variable: "--border-row-control-active",
+        pointsAt: "accent 11",
+        use: "High-contrast accent rim separating an active inline row control from its tinted row chassis.",
+        status: "proposed",
+        owner: "Channel sidebar",
       },
       {
         token: "affordance-sidebar-hover",
@@ -1262,7 +1309,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "--text-navigation-unread",
         variable: "--text-navigation-unread",
         pointsAt: "neutral-navigation-unread light / neutral-12 dark",
-        use: "Unread sidenav labels and notification numerals: neutral-800 and Semibold.",
+        use: "Unread sidenav labels and notification numerals: neutral-800; labels pair it with --type-weight-unread (bold).",
         status: "proposed",
       },
       {
@@ -1389,28 +1436,28 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "surface-status-success",
         variable: "--surface-status-success",
         pointsAt: "citrus step 9",
-        use: "Completed task fill, paired with text-on-status-success.",
+        use: "Completed status fill, paired with text-on-status-success.",
         status: "core",
       },
       {
         token: "surface-status-danger",
         variable: "--surface-status-danger",
         pointsAt: "red light step 11",
-        use: "Failed task fill, paired with text-on-status.",
+        use: "Failed status fill, paired with text-on-status.",
         status: "core",
       },
       {
         token: "text-on-status-success",
         variable: "--text-on-status-success",
         pointsAt: "citrus ink",
-        use: "Foreground on solid Citrus completed task status.",
+        use: "Foreground on solid Citrus completed status.",
         status: "core",
       },
       {
         token: "text-on-status",
         variable: "--text-on-status",
         pointsAt: "white",
-        use: "Foreground on solid failed task status.",
+        use: "Foreground on solid failed status.",
         status: "core",
       },
       {
@@ -1520,6 +1567,13 @@ export const ROLE_GROUPS: RoleGroup[] = [
         variable: "--affordance-mention-hover",
         pointsAt: "black 14% light / white 20% dark",
         use: "Mention chip under the pointer.",
+        status: "core",
+      },
+      {
+        token: "bg-affordance-mention-pressed",
+        variable: "--affordance-mention-pressed",
+        pointsAt: "black 18% light / white 24% dark",
+        use: "A control on a mention chip, such as its remove X, while pressed.",
         status: "core",
       },
       {
@@ -1689,6 +1743,13 @@ export const ROLE_GROUPS: RoleGroup[] = [
         variable: "--bg-media-glass",
         pointsAt: "black 35% + 24px blur + 150% saturation",
         use: "Floating video-preview controls in either app mode; static fill during hover and press.",
+        status: "core",
+      },
+      {
+        token: "media-caption",
+        variable: "--bg-media-caption",
+        pointsAt: "black 60%",
+        use: "Glass behind white captions, including over bright images.",
         status: "core",
       },
       {
@@ -2066,10 +2127,12 @@ export const TYPE_RAMPS = [
   {
     id: "weight",
     name: "Weight",
-    description: "400 for reading, 500 for labels and structure.",
+    description:
+      "400 for reading, 500 for labels and structure. 700 only for unread navigation labels.",
     steps: [
       { step: 400, job: "reading", value: "400" },
       { step: 500, job: "structure", value: "500" },
+      { step: 700, job: "unread navigation", value: "700" },
     ],
   },
 ];
@@ -2311,8 +2374,8 @@ export const BLUR = [
 /** The entire exception list. Everything else points at a ramp step. */
 export const EXCEPTIONS = [
   {
-    name: "--bg-media-glass, --border-media-glass, --text-on-media, --bg-media-track",
-    why: "Media preview glass remains black at 35% with a white 10% rim and white icons in either app mode; the unplayed track remains white at 16%. These paired values preserve the video beneath it.",
+    name: "--bg-media-glass, --bg-media-caption, --border-media-glass, --text-on-media, --bg-media-track",
+    why: "Media preview glass remains black at 35% with a white 10% rim and white icons in either app mode; the unplayed track remains white at 16%. Caption glass uses 60% black to keep white text readable over white images.",
   },
   {
     name: "text-on-accent, text-on-inverse, and the four status pairings",

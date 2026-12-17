@@ -161,7 +161,7 @@ test.describe("View only channel share", () => {
   test("shares View only links with accessible disclosure", async ({
     page,
     app,
-  }, info) => {
+  }) => {
     // Pre-existing grants have no device-local provenance. Keep the large fallback
     // collapsed, and prove real scrolling cannot push the fixed footer away.
     const legacyPeople = Array.from({ length: 14 }, (_, index) =>
@@ -186,7 +186,8 @@ test.describe("View only channel share", () => {
     });
     await expect(search).toBeFocused();
     // Access is grouped by role, like a channel: Bob and Carol are agents.
-    const agents = dialog.getByRole("region", { name: "Agents", exact: true });
+    await dialog.getByRole("tab", { name: "Agents · 2" }).click();
+    const agents = dialog.getByRole("tabpanel", { name: "Agents · 2" });
     await expect(
       agents.getByText("Bob Fixture", { exact: true }),
     ).toBeVisible();
@@ -194,8 +195,8 @@ test.describe("View only channel share", () => {
       agents.getByText("Carol Fixture", { exact: true }),
     ).toBeVisible();
     // People holds the owner, the 14 legacy humans and Alice.
-    const people = dialog.getByRole("region", { name: "People", exact: true });
-    await expect(people.getByRole("heading")).toHaveText("People · 16");
+    await dialog.getByRole("tab", { name: "People · 16" }).click();
+    const people = dialog.getByRole("tabpanel", { name: "People · 16" });
     await expect(
       people.getByText("Existing person 14", { exact: true }),
     ).toBeAttached();
@@ -371,10 +372,6 @@ test.describe("View only channel share", () => {
       await expect(
         dialog.getByRole("status").filter({ hasText: "Searching…" }),
       ).toHaveCount(0);
-      if (info.project.name === "chromium")
-        await dialog.screenshot({
-          path: info.outputPath(`SOLO_SHARE_RESULTS_${mode}_${width}.png`),
-        });
       await share.click();
       const cancel = confirmation.getByRole("button", {
         name: "Cancel",
@@ -387,10 +384,6 @@ test.describe("View only channel share", () => {
       });
       await reachable(confirmShare);
       await expect(confirmShare).toBeInViewport({ ratio: 1 });
-      if (info.project.name === "chromium")
-        await confirmation.screenshot({
-          path: info.outputPath(`SOLO_SHARE_CONFIRM_${mode}_${width}.png`),
-        });
       await page.keyboard.press("Escape");
       await expect(confirmation).not.toBeVisible();
       await expect(share).toBeFocused();
@@ -420,10 +413,6 @@ test.describe("View only channel share", () => {
       ),
     ).toBe(sharedChatId);
     await changedToast.hover();
-    if (info.project.name === "chromium")
-      await changedToast.screenshot({
-        path: info.outputPath("SHARE_ACCESS_CHANGED_TOAST_390.png"),
-      });
     expect(app.report.detailsPublications).toHaveLength(1);
     expect(app.report.detailsPublications[0].tags).toContainEqual([
       "visibility",
@@ -478,10 +467,6 @@ test.describe("View only channel share", () => {
     expect(
       app.report.publications.filter(({ event }) => event.kind === 9),
     ).toHaveLength(1);
-    if (info.project.name === "chromium")
-      await confirmation.screenshot({
-        path: info.outputPath("VIEW_ONLY_SHARE_CONFIRM_1280.png"),
-      });
     await confirmation
       .getByRole("button", { name: "Cancel", exact: true })
       .click();
@@ -516,7 +501,7 @@ test.describe("View only channel share", () => {
   test("pasted owned chats confirm Private and View only while preserving Public access", async ({
     page,
     app,
-  }, info) => {
+  }) => {
     await open(page, app);
     const input = page.getByRole("textbox", {
       name: "Message #Alpha",
@@ -577,10 +562,6 @@ test.describe("View only channel share", () => {
       await expect(primary).toBeFocused();
       await reachable(primary);
       await expect(primary).toBeInViewport({ ratio: 1 });
-      if (info.project.name === "chromium")
-        await confirmation.screenshot({
-          path: info.outputPath(`SOLO_PASTE_CONFIRM_${mode}_${width}.png`),
-        });
       await page.keyboard.press("Escape");
       await expect(confirmation).not.toBeVisible();
       await expect(input).toBeFocused();
@@ -627,10 +608,6 @@ test.describe("View only channel share", () => {
     expect(
       app.report.publications.filter(({ event }) => event.kind === 9),
     ).toHaveLength(1);
-    if (info.project.name === "chromium")
-      await viewOnlyConfirmation.screenshot({
-        path: info.outputPath("VIEW_ONLY_PASTE_CONFIRM_390.png"),
-      });
     await viewOnlyConfirmation
       .getByRole("button", { name: "Cancel", exact: true })
       .click();
@@ -672,10 +649,6 @@ test.describe("View only channel share", () => {
     expect(
       app.report.publications.filter(({ event }) => event.kind === 9),
     ).toHaveLength(2);
-    if (info.project.name === "chromium")
-      await confirmation.screenshot({
-        path: info.outputPath("RENEWED_PASTE_CONSENT_390.png"),
-      });
     await primary.click();
     await expect(confirmation).not.toBeVisible();
     await expect

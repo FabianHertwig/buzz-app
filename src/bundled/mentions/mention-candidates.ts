@@ -8,6 +8,8 @@ import {
 import { knownAgentPubkeys } from "../../features/agents/known";
 import type { Agent } from "../../features/agents/service";
 import { communityHost } from "../../features/messages/community-host";
+import { matchPerson, normalizeName } from "../../features/search/person-match";
+import { typedPublicKey } from "../../shared/identity/public-key";
 import {
   allowsOutsideMentions,
   directMessageAddsAgents,
@@ -84,6 +86,80 @@ type DirectoryPerson = MentionRecipient & {
 };
 type ElsewhereAgent = Pick<Agent, "pubkey" | "name" | "relay">;
 const none: readonly never[] = [];
+
+/**
+ * The owner's agents from their other communities that the chooser offers for
+ * `query` (README section 1): none named like one of the owner's unarchived
+ * agents here, which already has that name, except the one whose exact public
+ * key `query` is: a key names only its owner. Teams still reach them by key.
+ * None until a complete read lists the owner's agents here (`elsewhereMatches`):
+ * a failed or partial one may omit the agent here that has the name, or the
+ * key, which then takes its row here.
+ */
+export function offeredElsewhere(
+  session: ComposerSession,
+  elsewhere: readonly ElsewhereAgent[] | undefined,
+  query = "",
+) {
+  if (!elsewhere?.length) return elsewhere;
+  const agents = session.agentChoices.snapshot();
+  if (!agents.complete) return none;
+  const here = new Set(
+    agents.identities
+      .filter((agent) => !archivedMention(session, agent.pubkey))
+      .map((agent) => normalizeName(agent.name)),
+  );
+  const key = typedPublicKey(query);
+  return elsewhere.filter(
+    (agent) => agent.pubkey === key || !here.has(normalizeName(agent.name)),
+  );
+}
+
+/**
+ * Whether the chooser would offer here one of the owner's agents from other
+ * communities that `query` matches (any, for no query). Their name rule needs
+ * the owner's agents here, so the chooser loads those and holds such agents
+ * until they are known (README section 6). Meanwhile, for a query they match,
+ * the agent list is loading: Space waits as for invited agents. After a failed
+ * read only local choices here can take Space. An agent matches by the names
+ * its row has without the directory (`buildCandidates` aliases), such as the
+ * name cached here for one archived here, or by its exact public key
+ * (`matchingMentions`), which no name matches.
+ */
+export function elsewhereMatches(
+  session: ComposerSession,
+  channelId: string,
+  inviteAgents: boolean | undefined,
+  roster: readonly MentionRecipient[] | undefined,
+  elsewhere: readonly ElsewhereAgent[] | undefined,
+  /** The page's `FixedDirectMessage`, as `mentionCandidates` takes it. */
+  fixed: string | undefined,
+  query = "",
+) {
+  if (roster || inviteAgents || !elsewhere?.length) return false;
+  const channel = mentionChannel(session, channelId);
+  const profiles = session.profiles.snapshot();
+  const here = session.agentChoices.snapshot().identities;
+  const key = typedPublicKey(query);
+  // Where `mentionCandidates` offers them: a DM offers them when it adds agents.
+  return availableMentionAgents(
+    channel,
+    elsewhere,
+    session.outbox?.supports(9000),
+    directMessageAddsAgents(session, channel, fixed),
+  ).some((agent) => {
+    if (key !== undefined) return agent.pubkey === key;
+    const profile = profiles.get(agent.pubkey);
+    return [
+      agent.name,
+      profile?.name,
+      profile?.verified?.fullName,
+      profile?.verified?.username,
+      ...here.flatMap((a) => (a.pubkey === agent.pubkey ? [a.name] : [])),
+    ].some((name) => name !== undefined && !!matchPerson(name, query));
+  });
+}
+
 // Rows change only with their sources, not with each keystroke. Snapshots are
 // immutable, so identity is their revision; `joinable()` copies on each call.
 // Each directory array keeps its own rows: the chooser and its team rows pass
@@ -266,11 +342,14 @@ function buildCandidates(
   const listed = new Map<string, string>();
   const directoryAgents = new Set<string>();
   const verified = new Map<string, DirectoryPerson>();
+  // A directory row's own handle, for people the shared profiles don't hold.
+  const handles = new Map<string, string>();
   for (const person of directory) {
     if (!listed.has(person.pubkey)) listed.set(person.pubkey, person.name);
     if (person.isAgent) directoryAgents.add(person.pubkey);
     if (person.fullName || person.profileNames)
       verified.set(person.pubkey, person);
+    else if (person.username) handles.set(person.pubkey, person.username);
   }
   const rostered = new Map<string, string>();
   for (const person of roster ?? [])
@@ -294,10 +373,24 @@ function buildCandidates(
     .filter((p) => admits(p.pubkey))
     .map((recipient) => {
       const execution = executions.get(recipient.pubkey);
-      const shared = profiles.get(recipient.pubkey)?.verified;
+      const profile = profiles.get(recipient.pubkey);
+      const shared = profile?.verified;
       const searched = verified.get(recipient.pubkey);
       const fullName = shared?.fullName ?? searched?.fullName;
-      const username = shared?.username ?? searched?.username;
+      // Without a verified profile, kind:0's own names still find them: an
+      // outside person's directory row, which already holds the newer of its
+      // kind:0 and the shared one, else the shared profile's.
+      const row =
+        !shared &&
+        !searched &&
+        !memberKeys.has(recipient.pubkey) &&
+        listed.get(recipient.pubkey);
+      const username =
+        shared || searched
+          ? (shared?.username ?? searched?.username)
+          : row
+            ? handles.get(recipient.pubkey)
+            : profile?.username;
       // A searched person's name already is their verified label.
       const otherName = shared
         ? otherVerifiedName(verifiedLabel(shared), shared)
@@ -329,13 +422,15 @@ function buildCandidates(
         aliases: [
           ...new Set(
             [
-              profiles.get(recipient.pubkey)?.name ||
+              row ||
+                profile?.name ||
                 listed.get(recipient.pubkey) ||
                 rostered.get(recipient.pubkey),
               ...(agentNames.get(recipient.pubkey) ?? []),
               hosts.has(recipient.pubkey) ? recipient.name : undefined,
               fullName,
               username,
+              shared?.displayName,
               ...(searched?.profileNames ?? []),
             ].filter((name): name is string => !!name),
           ),

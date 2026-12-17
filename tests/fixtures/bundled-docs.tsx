@@ -9,6 +9,7 @@ import {
   useEffect,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { registerNavigationShortcuts } from "../../src/app/shortcuts";
 import * as docs from "../../src/bundled/docs";
 import * as links from "../../src/bundled/links";
 import { ConversationService } from "../../src/features/conversation/service";
@@ -16,6 +17,7 @@ import { provideNavigation } from "../../src/features/navigation/service";
 import { PagesService } from "../../src/features/pages/service";
 import { PanelsService } from "../../src/features/panels/service";
 import { SettingsCardsService } from "../../src/features/settings/service";
+import { ShortcutsService } from "../../src/features/shortcuts/service";
 import { docsFixture } from "../../src/bundled/docs/testing";
 import {
   docMarkdownLink,
@@ -145,6 +147,8 @@ ctx.provide("pluginStatus", {
 });
 const conversation = new ConversationService(ctx);
 const host = provideNavigation(ctx, undefined);
+const shortcuts = new ShortcutsService(ctx);
+ctx.effect(() => registerNavigationShortcuts(shortcuts, host.navigation));
 const pages = new PagesService(ctx),
   panels = new PanelsService(ctx);
 const settings = new SettingsCardsService(ctx);

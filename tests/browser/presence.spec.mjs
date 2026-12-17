@@ -1,3 +1,4 @@
+import { holdReadDeadlines } from "./held-deadlines.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open, settle } from "./timeline.mjs";
 test.use({ productionBroker: true, readState: true });
@@ -11,10 +12,12 @@ test("profile snapshot and same-socket renewal coexist with real chat while opti
   await expect.poll(() => app.relay.hasRoute("primary", "alpha")).toBe(true);
   await expect.poll(() => app.relay.hasRoute("primary", "beta")).toBe(true);
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await settle(page);
   try {
@@ -102,9 +105,6 @@ test("profile snapshot and same-socket renewal coexist with real chat while opti
         ),
       ),
     ).toBe(true);
-    await profile.screenshot({
-      path: test.info().outputPath("presence-profile.png"),
-    });
   } finally {
     app.relay.releasePresence();
   }
@@ -381,80 +381,117 @@ test("real same-origin windows queue one publisher and transfer its Web Lock on 
   }
 });
 
-test("presence becomes usable during held HTTP work and unfinished subscription setup", async ({
-  page,
-  app,
-}) => {
-  app.relay.holdEose("alpha");
-  app.relay.holdUnread();
-  const snapshotStart = Promise.withResolvers();
-  await page.route("**/presence-snapshot", async (route) => {
-    await snapshotStart.promise;
-    await route.fallback();
-  });
-  const receipts = [];
-  page.on("response", async (response) => {
-    if (response.url().endsWith("/stream-presence"))
-      receipts.push(await response.json());
-  });
-  try {
-    await open(page, app);
-    await expect
-      .poll(() => app.report.unreadHolds.some((hold) => hold.pending))
-      .toBe(true);
-    await expect.poll(() => app.relay.hasRoute("primary", "alpha")).toBe(true);
-    await page
-      .getByRole("button", { name: "View Alice Fixture profile", exact: true })
-      .first()
-      .click();
-    snapshotStart.resolve(); // Begin broker dispatch only after ordinary HTTP is held.
-    await expect
-      .poll(() => receipts.some(({ accepted }) => accepted === true))
-      .toBe(true);
-    await expect(
-      page
-        .getByRole("region", { name: "Profile details" })
-        .getByRole("img", { name: "Alice Fixture avatar, online" })
-        .first(),
-    ).toBeVisible();
-    expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
-    expect(
-      app.report.socketFrames.some(
-        ({ socket, frame: [kind, id] }) =>
-          kind === "EOSE" &&
-          app.relay.requests.some(
-            (req) =>
-              req.socket === socket &&
-              req.id === id &&
-              req.community === "primary" &&
-              req.routes.includes("alpha"),
-          ),
-      ),
-    ).toBe(false);
-    const composer = page.getByRole("textbox", {
-      name: "Message #Alpha",
-      exact: true,
-    });
-    await composer.fill("Presence and chat during startup");
-    await composer.press("Enter");
-    await expect
-      .poll(() =>
-        app.report.publications.some(
-          ({ event }) => event.content === "Presence and chat during startup",
+test.describe("intentionally unfinished startup", () => {
+  // Match the held-setup journeys in live-status: setup must remain pending
+  // for this whole test, not exercise the broker's normal 10s recovery.
+  test.use({ liveSetupTimeoutMs: 120_000 });
+
+  test("presence becomes usable during held HTTP work and unfinished subscription setup", async ({
+    page,
+    app,
+  }) => {
+    const deadlines = await holdReadDeadlines(page);
+    app.relay.holdEose("alpha");
+    app.relay.holdUnread();
+    const snapshotStart = Promise.withResolvers();
+    try {
+      await page.route("**/presence-snapshot", async (route) => {
+        await snapshotStart.promise;
+        await route.fallback();
+      });
+      const receipts = [];
+      page.on("response", async (response) => {
+        if (response.url().endsWith("/stream-presence"))
+          receipts.push(await response.json());
+      });
+      await open(page, app);
+      await expect
+        .poll(() => app.report.unreadHolds.some((hold) => hold.pending))
+        .toBe(true);
+      await expect
+        .poll(() => app.relay.hasRoute("primary", "alpha"))
+        .toBe(true);
+      await page
+        .getByRole("button", {
+          name: "View Alice Fixture profile",
+          exact: true,
+        })
+        .first()
+        .click();
+      snapshotStart.resolve(); // Begin broker dispatch only after ordinary HTTP is held.
+      await expect
+        .poll(() => receipts.some(({ accepted }) => accepted === true))
+        .toBe(true);
+      await expect(
+        page
+          .getByRole("region", { name: "Profile details" })
+          .getByRole("img", { name: "Alice Fixture avatar, online" })
+          .first(),
+      ).toBeVisible();
+      expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
+      expect(
+        app.report.socketFrames.some(
+          ({ socket, frame: [kind, id] }) =>
+            kind === "EOSE" &&
+            app.relay.requests.some(
+              (req) =>
+                req.socket === socket &&
+                req.id === id &&
+                req.community === "primary" &&
+                req.routes.includes("alpha"),
+            ),
         ),
-      )
-      .toBe(true);
-    expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
-    expect(
-      app.report.presencePublications.some(
-        ({ event }) => event.content === "online",
-      ),
-    ).toBe(true);
-  } finally {
-    snapshotStart.resolve();
-    app.relay.releaseUnread();
-    app.relay.releaseEose("alpha");
-  }
+      ).toBe(false);
+      const composer = page.getByRole("textbox", {
+        name: "Message #Alpha",
+        exact: true,
+      });
+      await composer.fill("Presence and chat during startup");
+      await composer.press("Enter");
+      await expect
+        .poll(() =>
+          app.report.publications.some(
+            ({ event }) => event.content === "Presence and chat during startup",
+          ),
+        )
+        .toBe(true);
+      const sent = app.report.publications.find(
+        ({ event }) => event.content === "Presence and chat during startup",
+      ).event;
+      await expect
+        .poll(() =>
+          app.report.socketFrames.some(
+            ({ frame: [kind, id, accepted] }) =>
+              kind === "OK" && id === sent.id && accepted === true,
+          ),
+        )
+        .toBe(true);
+      expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
+      expect(
+        app.report.socketFrames.some(
+          ({ socket, frame: [kind, id] }) =>
+            kind === "EOSE" &&
+            app.relay.requests.some(
+              (req) =>
+                req.socket === socket &&
+                req.id === id &&
+                req.community === "primary" &&
+                req.routes.includes("alpha"),
+            ),
+        ),
+      ).toBe(false);
+      expect(
+        app.report.presencePublications.some(
+          ({ event }) => event.content === "online",
+        ),
+      ).toBe(true);
+    } finally {
+      snapshotStart.resolve();
+      app.relay.releaseUnread();
+      app.relay.releaseEose("alpha");
+      await deadlines.restore();
+    }
+  });
 });
 
 // Real account controls -> shared activity -> retained session -> production
@@ -480,7 +517,6 @@ test("avatar choices publish through the existing socket and persist across relo
   await expect(ownRow).toBeVisible();
   const ownBadge = ownRow.locator(".buzz-avatar-status");
   const badge = avatar.locator(".buzz-avatar-status-dot");
-  const account = page.getByRole("menu", { name: "Fixture Reader" });
   const published = (status) =>
     app.report.presencePublications.filter(
       ({ event }) => event.content === status,
@@ -506,9 +542,6 @@ test("avatar choices publish through the existing socket and persist across relo
   await expect(badge).toHaveCSS("background-image", "none");
   await expect(badge).toHaveCSS("box-shadow", "none");
   await expect(badge).toHaveCSS("background-color", "rgb(33, 131, 88)");
-  await avatar.screenshot({
-    path: test.info().outputPath("avatar-online.png"),
-  });
   // Online UI can precede the socket's startup publication. Establish the
   // first send before measuring the explicit Away publication against it.
   await expect.poll(() => published("online")).toBeGreaterThan(0);
@@ -586,7 +619,6 @@ test("avatar choices publish through the existing socket and persist across relo
   ).toHaveCSS("color", "rgb(79, 52, 34)");
   await expect(badge).toHaveCSS("background-image", "none");
   await expect(badge).toHaveCSS("box-shadow", "none");
-  await avatar.screenshot({ path: test.info().outputPath("avatar-away.png") });
   await expect.poll(() => published("away")).toBeGreaterThan(0);
   const editor = page.getByRole("textbox", {
     name: "Message #Alpha",
@@ -611,9 +643,6 @@ test("avatar choices publish through the existing socket and persist across relo
   await expect(badge).toHaveCSS("background-color", "rgb(128, 128, 128)");
   await expect(badge).toHaveCSS("background-image", "none");
   await expect(badge).toHaveCSS("box-shadow", "none");
-  await avatar.screenshot({
-    path: test.info().outputPath("avatar-offline.png"),
-  });
   await avatar.click();
   await page.getByRole("button", { name: /^Availability:/ }).click();
   await expect(
@@ -627,7 +656,4 @@ test("avatar choices publish through the existing socket and persist across relo
     avatar.getByRole("img", { name: "Your status: Online" }),
   ).toBeVisible();
   await expect.poll(() => published("online")).toBeGreaterThan(before);
-  await account.screenshot({
-    path: test.info().outputPath("presence-controls.png"),
-  });
 });

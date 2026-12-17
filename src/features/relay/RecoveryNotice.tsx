@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
-import { ToastNotice } from "../../shared/design-system/ui/Toast";
+import { createPortal } from "react-dom";
 import { isSignInRefusal, type RelayRecovery } from "./recovery";
 import type { RelaySession } from "./session";
 import { headReadPending } from "./live-recovery";
@@ -101,12 +101,14 @@ export function useHeadReadPending(
   return useSyncExternalStore(live?.subscribe ?? subscribeNone, read, read);
 }
 
-export const RECOVERY_TITLE = "Buzz is having trouble connecting";
+export const RECOVERY_NOTICE =
+  "Buzz is having trouble connecting. Retrying automatically.";
 
-/** The one relay recovery notice, on every page. Recovery retries on its own,
- * so it offers no button. `detail` says what on this device may need
- * attention meanwhile, such as secure storage. */
-export function RecoveryNotice({
+/** Says the recovery notice once to assistive technology, however many
+ * places show its line. Mounted before the trouble so that it is announced,
+ * and in the body, so a closed sidebar that hides its owner does not hide it.
+ * `detail` says first what on this device may need attention meanwhile. */
+export function RecoveryAnnouncement({
   recovery,
   detail,
 }: {
@@ -114,14 +116,10 @@ export function RecoveryNotice({
   detail?: string | undefined;
 }) {
   const { shown } = useRecovery(recovery);
-  if (!shown) return null;
-  return (
-    <ToastNotice
-      title={RECOVERY_TITLE}
-      description={
-        detail ? `${detail} Retrying automatically.` : "Retrying automatically."
-      }
-      tone="info"
-    />
+  return createPortal(
+    <span role="status" className="sr-only">
+      {shown && (detail ? `${detail} ${RECOVERY_NOTICE}` : RECOVERY_NOTICE)}
+    </span>,
+    document.body,
   );
 }

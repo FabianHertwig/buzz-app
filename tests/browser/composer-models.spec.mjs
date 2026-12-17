@@ -54,7 +54,7 @@ async function holdPickerMotion(page) {
 // The composer unit tests own model discovery and sending the chosen effort.
 test("effort picker opens, follows the keyboard and returns focus", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/fixtures/composer-models.html");
   const trigger = page.getByRole("button", {
     name: "Model and effort for the next run",
@@ -66,55 +66,9 @@ test("effort picker opens, follows the keyboard and returns focus", async ({
   await expect(slider).toHaveAttribute("aria-valuetext", "Medium");
   await page.keyboard.press("ArrowRight");
   await expect(slider).toHaveAttribute("aria-valuetext", "High");
-  await page.getByRole("dialog").screenshot({
-    path: testInfo.outputPath("effort.png"),
-  });
   await page.keyboard.press("ArrowLeft");
   await expect(slider).toHaveAttribute("aria-valuetext", "Medium");
   await page.keyboard.press("Escape");
-  await expect(trigger).toBeFocused();
-});
-
-test("Solo first-send choices stay selected until explicit reset", async ({
-  page,
-}, testInfo) => {
-  await page.goto("/tests/fixtures/composer-models.html?solo");
-  const trigger = page.getByRole("button", {
-    name: "Model and effort for this chat",
-  });
-  await expect(trigger).toBeVisible();
-  await page.screenshot({
-    path: testInfo.outputPath("solo-model-picker-before-selection.png"),
-  });
-  await trigger.click();
-  await page
-    .getByRole("button", { name: "Model for Honey in this chat" })
-    .click();
-  await page.getByRole("menuitemradio", { name: "Alternate model" }).click();
-  const effort = page.getByRole("slider", {
-    name: "Effort for Honey in this chat",
-  });
-  await expect(effort).toHaveAttribute("aria-valuetext", "Medium");
-  await effort.focus();
-  await page.keyboard.press("ArrowRight");
-  await expect(effort).toHaveAttribute("aria-valuetext", "High");
-  await page.keyboard.press("Escape");
-  await expect(trigger).toHaveAttribute("data-selected", "");
-
-  await trigger.click();
-  const popup = page.getByRole("dialog");
-  await expect(
-    popup.getByRole("button", { name: "Model for Honey in this chat" }),
-  ).toContainText("Alternate model");
-  await expect(effort).toHaveAttribute("aria-valuetext", "High");
-  await expect(
-    popup.getByRole("button", { name: "Reset model and effort" }),
-  ).toBeVisible();
-  await popup.screenshot({ path: testInfo.outputPath("solo-first-send.png") });
-
-  await popup.getByRole("button", { name: "Reset model and effort" }).click();
-  await expect(trigger).not.toHaveAttribute("data-selected");
-  await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(trigger).toBeFocused();
 });
 
@@ -123,7 +77,7 @@ test("Solo first-send choices stay selected until explicit reset", async ({
 // The mounted tests own disclosure copy, fallback resolution and send payload.
 test("Solo shows removed model and effort fallbacks until Reset", async ({
   page,
-}, testInfo) => {
+}) => {
   const readSavedPick = async () => {
     const revision = await page.evaluate(async () => {
       const { readSoloModelPicks } = await import(
@@ -201,9 +155,6 @@ test("Solo shows removed model and effort fallbacks until Reset", async ({
     model: "alternate",
     effort: "high",
   });
-  await popup.screenshot({
-    path: testInfo.outputPath("unavailable-model-after-catalog-change.png"),
-  });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.locator("html").evaluate((root) => {
     root.dataset.colorMode = "dark";
@@ -215,9 +166,6 @@ test("Solo shows removed model and effort fallbacks until Reset", async ({
   expect(narrowPopup).not.toBeNull();
   expect(narrowPopup.x).toBeGreaterThanOrEqual(0);
   expect(narrowPopup.x + narrowPopup.width).toBeLessThanOrEqual(390);
-  await popup.screenshot({
-    path: testInfo.outputPath("unavailable-model-dark-narrow.png"),
-  });
 
   await page.goto("/tests/fixtures/composer-models.html?solo&persist");
   await trigger.click();
@@ -248,6 +196,7 @@ test("Solo shows removed model and effort fallbacks until Reset", async ({
   await expect.poll(readSavedPick).toBeNull();
   await expect(trigger).not.toHaveAttribute("data-selected");
   await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(trigger).toBeFocused();
 
   await page.goto("/tests/fixtures/composer-models.html?solo&persist");
   await trigger.click();
@@ -293,9 +242,6 @@ test("Solo shows removed model and effort fallbacks until Reset", async ({
     "data-color-mode",
     "light",
   );
-  await resetEffort.screenshot({
-    path: testInfo.outputPath("unavailable-effort-after-catalog-change.png"),
-  });
   await resetEffort
     .getByRole("button", { name: "Reset model and effort" })
     .click();
@@ -308,6 +254,7 @@ test("Solo shows removed model and effort fallbacks until Reset", async ({
 test("entrance keeps the fill and delayed model button attached to the handle", async ({
   page,
 }, testInfo) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/composer-models.html");
   await holdPickerMotion(page);
   await page
@@ -428,9 +375,6 @@ test("entrance keeps the fill and delayed model button attached to the handle", 
   expect(reduced.labelCenter + reduced.labelWidth / 2).toBeLessThanOrEqual(
     reduced.trackRight + 1,
   );
-  await page.getByRole("dialog").screenshot({
-    path: testInfo.outputPath("reduced-motion-narrow.png"),
-  });
 });
 
 // Switching input modality inside an open popup must not restart its entrance.

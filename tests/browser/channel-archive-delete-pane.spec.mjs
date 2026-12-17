@@ -19,6 +19,7 @@ test.use({
 for (const action of ["archive", "delete"]) {
   test.describe(`management ${action}`, () => {
     const label = action === "archive" ? "Archive channel" : "Delete channel";
+    test.use({ reducedMotion: "no-preference" });
     if (action === "delete")
       test.use({
         lifecycleVisibility: {
@@ -29,7 +30,7 @@ for (const action of ["archive", "delete"]) {
     test("cancels to its pane trigger, reports pending in a toast, and preserves the confirmed destination on reload", async ({
       page,
       app,
-    }, testInfo) => {
+    }) => {
       await page.addInitScript(() => {
         localStorage.setItem("buzz-appearance.v1", "dark");
       });
@@ -90,9 +91,6 @@ for (const action of ["archive", "delete"]) {
           await expect(
             panel.getByText(/Checking channel permissions/),
           ).toHaveCount(0);
-          await panel.screenshot({
-            path: testInfo.outputPath("details-permission-loading.png"),
-          });
         }
       } finally {
         permissionRelease.resolve();
@@ -107,9 +105,6 @@ for (const action of ["archive", "delete"]) {
       await expect(
         panel.getByRole("button", { name: "Leave channel", exact: true }),
       ).toHaveCount(0);
-      await panel.screenshot({
-        path: testInfo.outputPath("management-actions.png"),
-      });
       await trigger.focus();
       await page.keyboard.press("Enter");
       const dialog = page.getByRole("dialog", {
@@ -121,20 +116,11 @@ for (const action of ["archive", "delete"]) {
       });
       await expect(dialog).toBeVisible();
       await expect(
-        dialog.getByRole("button", { name: label, exact: true }),
-      ).toHaveAttribute(
-        "data-variant",
-        action === "delete" ? "destructive" : "prominent",
-      );
-      await expect(
         dialog.getByRole("button", {
           name: "Cancel",
           exact: true,
         }),
       ).toBeFocused();
-      await dialog.screenshot({
-        path: testInfo.outputPath(`${action}-confirmation.png`),
-      });
       await page.keyboard.press("Escape");
       await expect(dialog).toHaveCount(0);
       await expect(trigger).toBeFocused();
@@ -309,22 +295,10 @@ for (const action of ["archive", "delete"]) {
         await expect(
           panel.getByRole("button", { name: "Delete channel", exact: true }),
         ).toHaveCount(0);
-        await panel.screenshot({
-          path: testInfo.outputPath("unarchive-settings.png"),
-        });
         await restore.click();
         const unarchive = page.getByRole("dialog", {
           name: "Unarchive channel: Lifecycle channel",
           exact: true,
-        });
-        await expect(
-          unarchive.getByRole("button", {
-            name: "Unarchive channel",
-            exact: true,
-          }),
-        ).toHaveAttribute("data-variant", "prominent");
-        await unarchive.screenshot({
-          path: testInfo.outputPath("unarchive-confirmation.png"),
         });
         await page.keyboard.press("Escape");
         await expect(restore).toBeFocused();

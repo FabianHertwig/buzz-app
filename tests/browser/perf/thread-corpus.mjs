@@ -101,3 +101,28 @@ export function populateThread(app, { replies = THREAD_REPLIES } = {}) {
   }
   return root;
 }
+
+// What the relay was asked for is the harnesses' measure of loaded history: it
+// is the same for every build, however many rows that build mounts. `pages` is
+// the thread pages requested; `complete` is whether one of them reaches the
+// oldest reply. `from` counts only what was asked after that many queries.
+export function threadHistory(
+  app,
+  root,
+  replies = app.inboxWindow.replies,
+  from = 0,
+) {
+  const pages = app.report.queries
+    .slice(from)
+    .map(({ filter }) => filter)
+    .filter((filter) => filter.thread_window && filter["#e"]?.[0] === root.id);
+  return {
+    pages: pages.length,
+    complete: pages.some(
+      ({ until, limit }) =>
+        replies.filter(
+          (reply) => until === undefined || reply.created_at < until,
+        ).length <= limit,
+    ),
+  };
+}

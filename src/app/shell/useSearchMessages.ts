@@ -128,11 +128,27 @@ type Result = {
   messages: readonly SearchMessage[];
   error?: string;
   ambiguousAuthor?: boolean;
+  /** The one author a typed `from:` name resolved to. */
+  namedAuthor?: string;
   /** The resolved filter and the page that follows, while one may exist. */
   next?: { filter: ReadFilter; page: number };
   loadingMore?: boolean;
   moreError?: string;
 };
+
+/** Returns the single non-empty channel tag on a searchable message kind. */
+export function searchChannelId(
+  event: Pick<EventData, "kind" | "tags">,
+): string | undefined {
+  if (!SEARCH_KINDS.includes(event.kind)) return undefined;
+  let channelId: string | undefined;
+  for (const [name, value] of event.tags) {
+    if (name !== "h") continue;
+    if (channelId !== undefined || !value) return undefined;
+    channelId = value;
+  }
+  return channelId;
+}
 
 /** Converts a message event into a search row (`SearchMessage`): one of
  * `SEARCH_KINDS` in exactly one known, non-huddle channel, else undefined.
@@ -141,17 +157,10 @@ export function searchMessageFromEvent(
   session: RelaySession,
   event: EventData,
 ): SearchMessage | undefined {
-  const destinations = event.tags.filter(([name]) => name === "h");
-  const channelId = destinations[0]?.[1];
-  const channel = channelId && session.channels.get?.(channelId);
-  if (
-    !SEARCH_KINDS.includes(event.kind) ||
-    destinations.length !== 1 ||
-    !channelId ||
-    !channel ||
-    channel.huddle
-  )
-    return undefined;
+  const channelId = searchChannelId(event);
+  if (!channelId) return undefined;
+  const channel = session.channels.get?.(channelId);
+  if (!channel || channel.huddle) return undefined;
   // Search returns original indexed events, not an auxiliary edit fold.
   // Exact navigation owns current content/deletion checks when opened.
   const text = searchText(event);
@@ -416,8 +425,10 @@ export function useSearchMessages(
         messages: readonly SearchMessage[];
         next?: Result["next"];
         ambiguousAuthor?: boolean;
+        namedAuthor?: string;
       }> => {
         let author: string | undefined;
+        let namedAuthor: string | undefined;
         if (parsed.from && !authorKind) {
           if (isHexPubkey(parsed.from)) {
             author = parsed.from.toLowerCase();
@@ -559,6 +570,7 @@ export function useSearchMessages(
               author = found.author;
             }
             if (!author) return { messages: [] };
+            namedAuthor = author;
           }
         }
         const filter: ReadFilter = {
@@ -606,6 +618,7 @@ export function useSearchMessages(
         // next is page n + 1.
         return {
           messages: page.messages,
+          ...(namedAuthor ? { namedAuthor } : {}),
           ...(page.more
             ? {
                 next: {
@@ -616,13 +629,14 @@ export function useSearchMessages(
             : {}),
         };
       })()
-        .then(({ messages, next, ambiguousAuthor }) => {
+        .then(({ messages, next, ambiguousAuthor, namedAuthor }) => {
           if (controller.signal.aborted) return;
           replace({
             owner,
             messages,
             ...(next ? { next } : {}),
             ...(ambiguousAuthor ? { ambiguousAuthor } : {}),
+            ...(namedAuthor ? { namedAuthor } : {}),
           });
         })
         .catch((error: unknown) => {
@@ -699,6 +713,7 @@ export function useSearchMessages(
     needsText: !!authorKind && !parsed.text,
     error: current?.error,
     ambiguousAuthor: current?.ambiguousAuthor,
+    namedAuthor: current?.namedAuthor,
     newestFirst,
     hasMore: !!current?.next,
     loadingMore: !!current?.loadingMore,

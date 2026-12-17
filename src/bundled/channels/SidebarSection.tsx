@@ -2,13 +2,17 @@ import {
   SidebarViewMenuItems,
   type SidebarViewFilter,
   type SidebarViewSort,
+  type SidebarViewSortModifier,
 } from "./SidebarViewMenus";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { SidebarActiveDialog } from "./SidebarActiveDialog";
 import { FadingLabel } from "./FadingLabel";
 import {
+  createContext,
+  useContext,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type DOMAttributes,
@@ -54,6 +58,14 @@ import { SidebarCardFrame } from "./SidebarCardFrame";
 import { SidebarSectionSubnav, useSidebarSubnav } from "./SidebarSectionSubnav";
 import styles from "./Channels.module.css";
 
+// Keep the trigger stable and build the latest actions only inside a mounted popup.
+const RenderSectionActions = createContext<() => ReactNode>(() => null);
+
+function SectionMenuContents() {
+  const renderActions = useContext(RenderSectionActions);
+  return renderActions();
+}
+
 export function SidebarSection({
   sectionKey,
   title,
@@ -61,6 +73,8 @@ export function SidebarSection({
   session,
   open,
   onToggle,
+  collapsible = true,
+  headerMetadata,
   headerActions,
   headerNotice,
   hideMoreActions = false,
@@ -68,6 +82,7 @@ export function SidebarSection({
   createSection,
   newMessage,
   sort,
+  sortModifiers,
   filter,
   hiddenChannels,
   dropRef,
@@ -82,6 +97,7 @@ export function SidebarSection({
   removalFocus,
   heightScope,
   iconView = false,
+  unpadded = false,
   rename,
   children,
 }: {
@@ -91,6 +107,10 @@ export function SidebarSection({
   session?: RelaySession | undefined;
   open: boolean;
   onToggle: (open: boolean) => void;
+  /** False keeps the card permanently expanded with no disclosure control. */
+  collapsible?: boolean;
+  /** Quiet text shown in the heading's trailing slot at rest. */
+  headerMetadata?: string | undefined;
   headerActions?: ReactNode;
   headerNotice?: ReactNode;
   onRemove?: (() => unknown) | undefined;
@@ -108,6 +128,8 @@ export function SidebarSection({
   heightScope?: string | undefined;
   /** Offer showing the card's rows as identity tiles instead of names. */
   iconView?: boolean;
+  /** Let the card's body sit flush against the left, right and bottom edges. */
+  unpadded?: boolean;
   createChannel?:
     | { available: boolean; open: (trigger: HTMLButtonElement) => void }
     | undefined;
@@ -116,6 +138,7 @@ export function SidebarSection({
     | { available: boolean; open: (trigger: HTMLButtonElement) => void }
     | undefined;
   sort?: SidebarViewSort | undefined;
+  sortModifiers?: readonly SidebarViewSortModifier[] | undefined;
   /** Showing only conversations active within a window. */
   filter?: SidebarViewFilter | undefined;
   /** Conversations the filter hides, listed in its submenu to open. */
@@ -132,7 +155,7 @@ export function SidebarSection({
   dropEdge?: "before" | "after" | undefined;
   dragHandle?:
     | {
-        ref: Ref<HTMLElement>;
+        ref: (node: HTMLElement | null) => void;
         listeners?: DOMAttributes<HTMLElement> | undefined;
       }
     | undefined;
@@ -160,6 +183,7 @@ export function SidebarSection({
   const id = useId();
   const cancelRemove = useRef<HTMLButtonElement>(null);
   const actionsTrigger = useRef<HTMLButtonElement>(null);
+  const closedWithPointerToggle = useRef(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [customFilterOpen, setCustomFilterOpen] = useState(false);
   const [display, setDisplay] = useSidebarCardDisplay(
@@ -178,7 +202,13 @@ export function SidebarSection({
   const displayChoice =
     iconView && heightScope ? { value: display, set: setDisplay } : undefined;
   // View choices stay reachable when the card's own actions are hidden.
-  const viewChoices = !!(sort || unreadsFirstChoice || filter || displayChoice);
+  const viewChoices = !!(
+    sort ||
+    unreadsFirstChoice ||
+    sortModifiers?.length ||
+    filter ||
+    displayChoice
+  );
   const showMenu = !hideMoreActions || viewChoices;
   if (!showMenu && menuOpen) setMenuOpen(false);
   const [removeOpen, setRemoveOpen] = useState(false);
@@ -218,10 +248,27 @@ export function SidebarSection({
     <SectionNameEditor title={title} save={rename.save} stop={rename.stop} />
   );
   const workspace = sectionKey.startsWith("group:");
-  const headingActions = (
-    <>
-      {showMenu && (
-        <MenuRoot open={menuOpen} onOpenChange={setMenuOpen}>
+  const menu = useMemo(
+    () =>
+      showMenu && (
+        <MenuRoot
+          open={menuOpen}
+          onOpenChange={(next, { reason, event }) => {
+            closedWithPointerToggle.current =
+              !next &&
+              !inSubnav &&
+              reason === "trigger-press" &&
+              event instanceof MouseEvent &&
+              event.detail > 0 &&
+              window.matchMedia("(hover: hover)").matches;
+            if (closedWithPointerToggle.current) {
+              // The closing press would otherwise focus the hover-only button.
+              event.preventDefault();
+              actionsTrigger.current?.blur();
+            }
+            setMenuOpen(next);
+          }}
+        >
           <MenuTrigger
             ref={actionsTrigger}
             render={(props) => (
@@ -237,11 +284,24 @@ export function SidebarSection({
             side={workspace ? "right" : "bottom"}
             align={workspace ? "start" : "end"}
             aria-label={`More actions for ${title}`}
+            finalFocus={() => !closedWithPointerToggle.current}
           >
+            <SectionMenuContents />
+          </MenuPopup>
+        </MenuRoot>
+      ),
+    [inSubnav, menuOpen, showMenu, title, workspace],
+  );
+  const headingActions = (
+    <>
+      <RenderSectionActions
+        value={() => (
+          <>
             <SidebarViewMenuItems
               title={title}
               sort={sort}
               unreadsFirst={unreadsFirstChoice}
+              sortModifiers={sortModifiers}
               filter={filter}
               hidden={
                 hiddenChannels && {
@@ -328,9 +388,11 @@ export function SidebarSection({
                 </MenuItem>
               </>
             )}
-          </MenuPopup>
-        </MenuRoot>
-      )}
+          </>
+        )}
+      >
+        {menu}
+      </RenderSectionActions>
       {headerActions}
       {newMessage && (
         <IconButton
@@ -422,6 +484,13 @@ export function SidebarSection({
       )}
     </>
   );
+  const isOpen = collapsible ? open : true;
+  const headingMetadata =
+    !inSubnav && headerMetadata?.trim() ? (
+      <span className={styles.sectionMetadata} data-card-metadata="">
+        {headerMetadata}
+      </span>
+    ) : undefined;
   return (
     <SidebarCardFrame
       sectionKey={sectionKey}
@@ -430,16 +499,18 @@ export function SidebarSection({
       dropEdge={dropEdge}
       dragging={dragging}
       menuOpen={menuOpen && !inSubnav}
+      unpadded={unpadded}
     >
       <NavigationSectionHeading
         disclosure
         revealActions
         actions={inSubnav ? undefined : headingActions}
+        trailing={headingMetadata ? { metadata: headingMetadata } : undefined}
       >
         {nameEditor && !inSubnav ? (
           nameEditor
-        ) : (
-          <details open={open}>
+        ) : collapsible ? (
+          <details open={isOpen}>
             {/* biome-ignore lint/a11y/noStaticElementInteractions: summary has native keyboard activation. */}
             <summary
               ref={dragHandle?.ref}
@@ -451,10 +522,10 @@ export function SidebarSection({
                 event.preventDefault();
                 clearTimeout(pendingToggle.current);
                 // Keyboard activation has no click count and toggles at once.
-                if (!rename || event.detail === 0) onToggle(!open);
+                if (!rename || event.detail === 0) onToggle(!isOpen);
                 else if (event.detail === 1)
                   pendingToggle.current = setTimeout(
-                    () => onToggle(!open),
+                    () => onToggle(!isOpen),
                     DOUBLE_CLICK_MS,
                   );
               }}
@@ -476,14 +547,24 @@ export function SidebarSection({
               </span>
             </summary>
           </details>
+        ) : (
+          <div
+            ref={dragHandle?.ref}
+            {...dragHandle?.listeners}
+            data-static-heading=""
+            data-sidebar-static-heading=""
+            tabIndex={-1}
+          >
+            {titleLabel}
+          </div>
         )}
       </NavigationSectionHeading>
       {headerNotice}
       <div
         id={id}
         className={styles.sectionContent}
-        inert={!open}
-        hidden={!open}
+        inert={!isOpen}
+        hidden={!isOpen}
       >
         {display === "icons" ? (
           // Tiles keep the list's size, rounded up to fill their last row.
@@ -494,6 +575,7 @@ export function SidebarSection({
                   scope={heightScope}
                   card={sectionKey}
                   label={title}
+                  windowable={false}
                 >
                   {children}
                 </ResizableRows>
@@ -503,14 +585,19 @@ export function SidebarSection({
             </SidebarCardDisplayContext.Provider>
           </div>
         ) : heightScope ? (
-          <ResizableRows scope={heightScope} card={sectionKey} label={title}>
+          <ResizableRows
+            scope={heightScope}
+            card={sectionKey}
+            label={title}
+            windowable={sectionKey !== "solo"}
+          >
             {children}
           </ResizableRows>
         ) : (
           <div>{children}</div>
         )}
       </div>
-      {heightScope && open && (
+      {heightScope && isOpen && (
         <SidebarSectionSubnav
           card={sectionKey}
           title={title}
@@ -537,11 +624,13 @@ function ResizableRows({
   scope,
   card,
   label,
+  windowable = false,
   children,
 }: {
   scope: string;
   card: string;
   label: string;
+  windowable?: boolean;
   children: ReactNode;
 }) {
   const [size, resize, toggle, tidy] = useSidebarCardSize(scope, card);
@@ -555,6 +644,7 @@ function ResizableRows({
       tidy={tidy}
       onSeeMore={subnav && ((opener) => subnav.show(card, opener))}
       away={subnav?.card === card}
+      windowable={windowable}
     >
       {children}
     </SidebarCardResize>

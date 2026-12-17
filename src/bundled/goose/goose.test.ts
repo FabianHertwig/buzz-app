@@ -574,6 +574,7 @@ describe("GooseProcess", () => {
       headers: [{ name: "Authorization", value: "Bearer token-1" }],
     };
     expect(fake.servers).toHaveLength(1);
+    expect(fake.servers[0]?.sharedSession).toBe(false);
     expect(process.opened).toEqual([
       {
         cwd: "/work",
@@ -587,6 +588,128 @@ describe("GooseProcess", () => {
       },
     ]);
     expect(process.prompts.get(session.id)).toBe("Be Buzz");
+  });
+
+  it("enables summon and shared MCP only when subagents are requested on unprotected sessions", async () => {
+    const fake = fakeSpawn({ load: true });
+    const plainGoose = await GooseProcess.start(fake.spawn, {
+      cwd: "/work",
+      serve: fake.serve,
+    });
+    await plainGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+    });
+    const [plainProcess] = fake.geese;
+    expect(fake.servers[0]?.sharedSession).toBe(true);
+    expect(plainProcess?.opened[0]?._meta).toEqual({
+      enabledExtensions: [
+        { type: "platform", name: "developer" },
+        { type: "platform", name: "summon" },
+        {
+          type: "mcp",
+          server: {
+            type: "http",
+            name: "buzz",
+            url: "http://127.0.0.1:40001/mcp",
+            headers: [{ name: "Authorization", value: "Bearer token-1" }],
+          },
+        },
+      ],
+    });
+
+    // Narrower explicit platform sets without summon keep single-claim MCP.
+    await plainGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+      platform: [
+        { type: "platform", name: "developer", available_tools: ["shell"] },
+      ],
+    });
+    expect(fake.servers[1]?.sharedSession).toBe(false);
+
+    // Resuming a session without subagents keeps single-claim MCP.
+    await plainGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      load: "saved-1",
+    });
+    expect(fake.servers[2]?.sharedSession).toBe(false);
+
+    // Protected Goose always keeps summon off and single-claim MCP on.
+    const protectedGoose = await GooseProcess.start(fake.spawn, {
+      cwd: "/work",
+      serve: fake.serve,
+      protected: true,
+    });
+    await protectedGoose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+    });
+    const protectedProcess = fake.geese[1];
+    expect(fake.servers[3]?.sharedSession).toBe(false);
+    expect(protectedProcess?.opened[0]?._meta).toEqual({
+      enabledExtensions: [
+        { type: "platform", name: "developer" },
+        {
+          type: "mcp",
+          server: {
+            type: "http",
+            name: "buzz",
+            url: "http://127.0.0.1:40004/mcp",
+            headers: [{ name: "Authorization", value: "Bearer token-4" }],
+          },
+        },
+      ],
+    });
+  });
+
+  it("handles summon on the fallback stdio-env MCP path", async () => {
+    const fake = fakeSpawn({ extensions: ["extra"] });
+    const goose = await GooseProcess.start(fake.spawn, {
+      cwd: "/work",
+      serve: fake.serve,
+    });
+    const stdioWithEnv = {
+      name: "local",
+      command: "node",
+      args: ["server.js"],
+      env: [{ name: "TOKEN", value: "secret" }],
+    };
+
+    const withSubagents = await goose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      subagents: true,
+      mcp: { servers: [stdioWithEnv], enabledInherited: [] },
+    });
+    const [process] = fake.geese;
+    expect(fake.servers[0]?.sharedSession).toBe(true);
+    expect(process?.removed).toContain(`${withSubagents.id} extra`);
+    expect(process?.removed).not.toContain(`${withSubagents.id} summon`);
+    expect(process?.addedExtensions).toEqual([
+      {
+        sessionId: withSubagents.id,
+        extension: { type: "platform", name: "summon" },
+      },
+    ]);
+
+    const withoutSubagents = await goose.open({
+      cwd: "/work",
+      systemPrompt: "",
+      tools: ok,
+      mcp: { servers: [stdioWithEnv], enabledInherited: ["summon"] },
+    });
+    expect(fake.servers[1]?.sharedSession).toBe(false);
+    expect(process?.removed).toContain(`${withoutSubagents.id} summon`);
   });
 
   it("replaces goose's base prompt with ours, raw, when asked", async () => {

@@ -43,7 +43,6 @@ test("human avatar upload and scoped save", async ({ page }) => {
       .getByRole("img", { name: "Avatar preview", exact: true })
       .locator("img"),
   ).toHaveAttribute("data-loaded", "true");
-  await page.screenshot({ path: test.info().outputPath("human-avatar.png") });
   await page.getByRole("button", { name: "Done", exact: true }).click();
   await page.getByRole("button", { name: "Save", exact: true }).click();
   await page.getByText("Profile updated", { exact: true }).waitFor();
@@ -83,6 +82,7 @@ test("human avatar upload and scoped save", async ({ page }) => {
 test("avatar custom spectrum supports dragging, keyboard hue and return focus", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/profile-settings.html");
   await page
     .getByRole("button", { name: "Edit human profile", exact: true })
@@ -157,9 +157,6 @@ test("avatar custom spectrum supports dragging, keyboard hue and return focus", 
       .getByRole("slider", { name: "Emoji position" })
       .locator("[data-avatar-shape]"),
   ).toHaveCSS("background-color", color);
-  await page.screenshot({
-    path: test.info().outputPath("avatar-custom-color.png"),
-  });
   await page.getByRole("button", { name: "Use color", exact: true }).click();
   await expect(
     page.getByRole("tab", { name: "Background", exact: true }),
@@ -344,6 +341,7 @@ test("a wrapped avatar footer at enlarged text still clears focused controls", a
 test("avatar picker previews pointer selections and respects reduced motion", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/profile-settings.html");
   await page
     .getByRole("button", { name: "Edit human profile", exact: true })
@@ -394,9 +392,6 @@ test("avatar picker previews pointer selections and respects reduced motion", as
   ).toBeVisible();
   await page.getByRole("tab", { name: "Emoji", exact: true }).click();
   await search.fill("");
-  await page.screenshot({
-    path: test.info().outputPath("profile-avatar-picker.png"),
-  });
   await position.press("Escape");
   await expect(
     page.getByRole("tab", { name: "Emoji", exact: true }),

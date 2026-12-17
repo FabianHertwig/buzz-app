@@ -1,5 +1,6 @@
 // What the shared ACP client exchanges with the harness plugins built on it.
 import type {
+  HostMcpOptions,
   HostMcpServer,
   HostProcess,
   HostProcessOptions,
@@ -12,7 +13,10 @@ export type Spawn = (
   id: string,
   options?: HostProcessOptions,
 ) => Promise<HostProcess>;
-export type ServeMcp = (handler: McpHandler) => Promise<HostMcpServer>;
+export type ServeMcp = (
+  handler: McpHandler,
+  options?: HostMcpOptions,
+) => Promise<HostMcpServer>;
 /** The host's absolute path for a directory, resolving `~/…`. */
 export type ResolveDirectory = (path: string) => Promise<string>;
 
@@ -261,6 +265,8 @@ export type AcpHooks = Readonly<{
       servers?: AcpMcp["servers"];
       /** The servers of the harness's own config the list turns on. */
       inherited?: readonly InheritedServer[];
+      /** Whether the session enables delegated subagents when supported. */
+      subagents?: boolean;
     }>,
   ): Record<string, unknown>;
   /** The servers the harness's own config has, which win over an agent's
@@ -279,9 +285,18 @@ export type AcpHooks = Readonly<{
       inherited: readonly string[];
       on: readonly InheritedServer[];
       servers: AcpMcp["servers"];
+      subagents?: boolean;
     }>,
     untimed?: boolean,
   ): Promise<void>;
+  /** Whether a session's Buzz MCP server admits additional `initialize` calls
+   * with its token, e.g. for delegated subagents. */
+  sharedMcpSession?(
+    open: Readonly<{
+      platform?: PlatformTools;
+      subagents?: boolean;
+    }>,
+  ): boolean;
   /** Appends `text` to a new session's system prompt; a throw closes it.
    * Without it, ACP's `systemPrompt` carries it when advertised, else it
    * leads the session's first prompt. */

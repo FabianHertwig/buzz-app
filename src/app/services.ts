@@ -23,6 +23,7 @@ import {
   createCommunityUnreads,
   type UnreadGates,
 } from "../features/notifications/community-unread";
+import { NavigationToolbarService } from "../features/navigation/toolbar";
 import { provideNavigation } from "../features/navigation/service";
 import { openPluginsForRequest } from "./plugin-request-settings";
 import {
@@ -35,15 +36,21 @@ import {
   resolveCommunity,
 } from "../features/communities/destination";
 import { NotificationsService } from "../features/notifications/service";
+import { provideUnread } from "../features/relay/unread-service";
 import {
   bindMessageNotifications,
   notificationAuthorized,
 } from "../features/notifications/messages";
 import { AccountActionsService } from "../features/account-actions/service";
 import { ShortcutsService } from "../features/shortcuts/service";
+import { CommandsService } from "../features/commands/service";
+import { UiContextService } from "../features/commands/ui-context";
 import { DecisionsService } from "../features/decisions/service";
 import { SpeechService } from "../features/speech/service";
-import { AgentsService } from "../features/agents/service";
+import {
+  AgentsService,
+  agentRestartControls,
+} from "../features/agents/service";
 import { deviceSettings, provideDeviceSettings } from "./device-settings";
 import { createShortcutBindings } from "../features/shortcuts/preferences";
 import { ConversationService } from "../features/conversation/service";
@@ -68,6 +75,9 @@ import {
   verifyNativeStored,
 } from "../features/relay/native";
 import { createUpdates } from "../features/updates/updates";
+import { createInstallSchedule } from "../features/updates/schedule";
+import { createAutomaticInstalls } from "../features/updates/automatic";
+import type { HuddleStatus } from "../features/huddle/service";
 import { PanelsService } from "../features/panels/service";
 import { BackdropsService } from "../features/backdrops/service";
 import { NoticesService } from "../features/notices/service";
@@ -85,10 +95,18 @@ import { SidebarScopeService } from "../features/channel-navigation/sidebar-scop
 import { bundledPlugins } from "../bundled";
 import { bundledFederatedIdentity } from "../bundled/builderlab/oauth/first-run";
 import { nativeBuilderlab } from "../bundled/builderlab/session";
-import { builderlabPhone } from "../features/identity/builderlab-account";
 import { conversationFeatures } from "./conversation-features";
 import { PluginDevelopmentService } from "../features/plugin-development/service";
-import { createPluginManager } from "../plugins/manager";
+import { createPluginManager, pluginEnabled } from "../plugins/manager";
+import {
+  DRAFTS_AND_SENT,
+  hasUnsentDraft,
+} from "../features/messages/draft-places";
+import { hasUnsavedAttachment } from "../features/messages/attachment-draft";
+import { backgroundSendAtRisk } from "../features/messages/background-upload";
+import { voiceCaptureActive } from "../features/messages/useVoiceCapture";
+import { unsavedEditsHeld } from "../features/messages/unsaved-edits";
+import type { RelaySession } from "../features/relay/session";
 import {
   createPluginInstallCore,
   createPluginInstallRequests,
@@ -96,6 +114,23 @@ import {
 } from "../plugins/installer";
 import { withTimeout } from "../plugins/timeout";
 import { createExternalApps } from "../features/agents/external-connection";
+
+/** Work an automatic restart would lose even with Drafts & sent on: a voice
+ * note being captured, a composer's edits that only its editor holds, or, in
+ * any held community, a send in progress, an outbox operation not yet saved,
+ * or a draft's file held only in memory. */
+function unsavedWorkAtRisk(sessions: readonly RelaySession[]) {
+  return (
+    voiceCaptureActive() ||
+    unsavedEditsHeld() ||
+    sessions.some(
+      (session) =>
+        hasUnsavedAttachment(session) ||
+        backgroundSendAtRisk(session) ||
+        !!session.outbox?.unsaved?.(),
+    )
+  );
+}
 
 export function createServices() {
   const appearance = createAppearance();
@@ -120,8 +155,11 @@ export function createServices() {
   const localActivity = createLocalAgentActivity();
   const navigationHost = provideNavigation(ctx);
   const navigation = navigationHost.navigation;
+  const navigationToolbar = new NavigationToolbarService(ctx);
   const browser = new BrowserService(ctx);
   const shortcuts = new ShortcutsService(ctx, undefined, shortcutBindings);
+  const commands = new CommandsService(ctx);
+  const uiContext = new UiContextService(ctx);
   const decisions = new DecisionsService(ctx);
   const speech = new SpeechService(ctx);
   const pages = new PagesService(ctx);
@@ -146,6 +184,30 @@ export function createServices() {
   const settingsCards = new SettingsCardsService(ctx);
   const identityNames = new IdentityNamesService(ctx, localAgents.agents);
   const identity = nativeIdentityEnabled() ? createIdentity() : undefined;
+  const unread = provideUnread(ctx);
+  let notificationsRef: NotificationsService | undefined;
+  const pendingGateListeners = new Map<
+    () => void,
+    (stop: () => void) => void
+  >();
+  const unreadGates: UnreadGates = {
+    allows: (target) =>
+      notificationsRef ? notificationsRef.gated(target) : true,
+    subscribe: (listener) => {
+      if (notificationsRef) return notificationsRef.subscribeGates(listener);
+      let stopBound: (() => void) | undefined;
+      let cancelled = false;
+      pendingGateListeners.set(listener, (stop) => {
+        if (cancelled) stop();
+        else stopBound = stop;
+      });
+      return () => {
+        cancelled = true;
+        pendingGateListeners.delete(listener);
+        stopBound?.();
+      };
+    },
+  };
   const communities = createCommunities(
     ctx,
     import.meta.env.VITE_BUZZ_LIVE === "1",
@@ -157,6 +219,9 @@ export function createServices() {
     localActivity.reader,
     identity ? verifyNativeStored : undefined,
     identity ? askAgain : undefined,
+    unread.quietAgents,
+    unread.shadowReports,
+    unreadGates,
   );
   const seen = new SeenService(
     ctx,
@@ -177,12 +242,6 @@ export function createServices() {
     pending: communities.pendingSync,
     apply: communities.applySync,
   });
-  // The mobile card's one question of the Builderlab account, asked through
-  // app-owned code so the pairing plugin never calls as the Builderlab plugin.
-  ctx.provide(
-    "builderlabPhone",
-    builderlabPhone(firstRunFederatedIdentity, identity),
-  );
   const relay = communities.relay;
   // Views that read a community, such as `UserStatus`, use the host's session.
   ctx.provide(
@@ -211,6 +270,41 @@ export function createServices() {
     undefined,
     settings,
   );
+  // A scheduled install waits for agents' turns within its window, and skips
+  // the day rather than drop a call: the owner's Huddle, or a phone call whose
+  // agent voice runs here. Unsent drafts hold it the same way while Drafts &
+  // sent, which lists them after the restart, is off.
+  const installGuards = {
+    agentsWorking: agents.isWorking,
+    draftsAtRisk: () =>
+      !pluginEnabled(plugins.snapshot().configuration, DRAFTS_AND_SENT) &&
+      hasUnsentDraft(relay.snapshot().session),
+    inCall: () =>
+      agents.inVoiceCall() ||
+      ["connecting", "connected"].includes(
+        (
+          ctx.reflect.get("huddleStatus") as HuddleStatus | undefined
+        )?.phase() ?? "idle",
+      ),
+  };
+  const installSchedule = createInstallSchedule(updates, installGuards);
+  // An automatic install also waits for queued agent work, and holds new
+  // turns from starting between its last check and the restart.
+  const agentRestart = agentRestartControls(agents);
+  const automaticInstalls = createAutomaticInstalls(
+    updates,
+    {
+      ...installGuards,
+      agentsWorking: agentRestart.hasPendingWork,
+      unsavedWorkAtRisk: () =>
+        unsavedWorkAtRisk([
+          relay.snapshot().session,
+          ...communities.heldSessions(),
+        ]),
+    },
+    agentRestart,
+  );
+  ctx.effect(() => plugins.holdUpdates(agents.workingPlugins));
   ctx.effect(() =>
     plugins.protectRemoval({
       protects: (id) => agents.protectedBy(id),
@@ -231,6 +325,10 @@ export function createServices() {
     undefined,
     (target) => notificationAuthorized(communities, target),
   );
+  notificationsRef = notifications;
+  for (const [listener, bind] of pendingGateListeners)
+    bind(notifications.subscribeGates(listener));
+  pendingGateListeners.clear();
   ctx.effect(() =>
     bindMessageNotifications(notifications, communities, localActivity.reader),
   );
@@ -455,10 +553,6 @@ export function createServices() {
         : undefined;
     }),
   );
-  const unreadGates: UnreadGates = {
-    allows: (target) => notifications.gated(target),
-    subscribe: notifications.subscribeGates,
-  };
   if (notifications.indicator.available)
     ctx.effect(() =>
       bindUnreadIndicator(
@@ -478,7 +572,10 @@ export function createServices() {
     agentActivity: localActivity.reader,
     navigation,
     navigationHost,
+    navigationToolbar,
     shortcuts,
+    commands,
+    uiContext,
     decisions,
     speech,
     agents,
@@ -503,15 +600,19 @@ export function createServices() {
     relay,
     communities,
     communityUnreads,
+    shadowReports: unread.shadowReports,
     invites,
     rejectedLinks,
     deepLinks,
     externalApps,
     appearance,
     updates,
+    installSchedule,
     dispose() {
       identity?.dispose();
       appearance.dispose();
+      installSchedule.dispose();
+      automaticInstalls.dispose();
       updates.dispose();
       shortcutBindings.dispose();
       // Start root cancellation without waiting for plugin-owned cleanup. Cordis

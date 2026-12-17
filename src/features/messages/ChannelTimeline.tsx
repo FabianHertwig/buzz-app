@@ -1,4 +1,11 @@
 // biome-ignore-all lint/a11y/noNoninteractiveTabindex: The history region must support keyboard scrolling.
+import { findMessageRenderer } from "../conversation/MessageBody";
+import { TargetOpenerProvider } from "../conversation/opener";
+import { GutterMarkRun } from "./GutterMarkRun";
+import { useGutterArrivalPreview } from "./use-gutter-arrival-preview";
+import { useMessageDensity } from "../../shared/theme/message-density";
+import { isThreadTitleLine } from "./thread-title-line";
+import { useThreadTitlePresentation } from "./thread-title-preference";
 import type { DetailsState } from "./DetailsMessage";
 import { AgentConnectionSetup } from "../agents/AgentConnectionSetup";
 import { detailsSheetOverlap, useComposerScope } from "./composer-overlay";
@@ -20,12 +27,14 @@ import {
   withoutStartingAgents,
 } from "./membership-rows";
 import {
+  agentsPostingAfter,
   useActivityPresentation,
   useStableRowActivity,
 } from "./activity-presentation";
 import { DayDivider } from "./MessageTimestamp";
 import type {
   ConversationExtensions,
+  ConversationKind,
   ConversationWorkspaceProps,
 } from "../conversation/contracts";
 import type { RelaySession } from "../relay/session";
@@ -41,17 +50,27 @@ import {
   Fragment,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
 } from "react";
-import { Virtualizer, type VirtualizerHandle } from "virtua";
+import {
+  Virtualizer,
+  type VirtualizerHandle,
+  type VirtualizerProps,
+} from "virtua";
 import { MessageRow, type MessageLinkOrigin } from "./MessageRow";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
+  gutterRuns,
   continuesMessageGroup,
   newestRow,
+  latestConversationMessage,
+  liveAgentsStackWithPrevious,
   publicMessageNeighbor,
+  ownsSurface,
 } from "./message-grouping";
 import { calendarDay } from "../../shared/datetime";
 import { renderedOncePerRender } from "./rendered-once-per-render";
+import { threadExcerpt } from "../markdown/plain-text";
 import type {
   Attachment,
   ChannelMessage,
@@ -73,7 +92,10 @@ import {
 } from "./use-reading";
 import { useTrailingSheet } from "./use-trailing-sheet";
 import { useMessageReveal } from "./use-message-reveal";
+import { useArrivalAnnouncement } from "./ArrivalAnnouncement";
+import { useComposerWrites } from "./composer-writes";
 import { useMessageLinkOffer } from "./use-message-link-offer";
+import { glideTarget, useWheelSmoothing } from "./wheel-smoothing";
 import type { PageNavigation } from "../navigation/service";
 import { messageViewKey } from "./view-key";
 import { useKnownAgentPubkeys } from "../agents/use-known";
@@ -88,6 +110,7 @@ import {
 } from "./history-prefetch";
 import { useMessageSelection } from "./use-message-selection";
 import { useMessageVisit } from "./MessageManagement";
+import { usePanelShown } from "../panels/pane-shown";
 import { useReplyHold } from "./reply-hold";
 
 // Native upward scrolling can start on a focused message link or button.
@@ -174,6 +197,11 @@ function subscribeDocumentActive(listener: () => void) {
   };
 }
 const TIMELINE_PLACE = "timeline";
+// Rows Virtua keeps mounted beyond the viewport, in pixels. A visit first
+// mounts only Virtua's default margin, so opening a conversation renders the
+// rows in view; the scroll buffer follows once the main thread is idle.
+const OPEN_BUFFER_PX = 200;
+const SCROLL_BUFFER_PX = 1600;
 /** Run `callback` once the main thread is idle: within 500ms, or after 50ms
  * without idle callbacks. Returns a cancel. */
 function afterIdle(callback: () => void) {
@@ -184,10 +212,34 @@ function afterIdle(callback: () => void) {
   const id = setTimeout(callback, 50);
   return () => clearTimeout(id);
 }
+
+/** Opens with Virtua's default overscan so switching paints visible rows
+ * first, then raises the scroll buffer once idle without re-rendering
+ * Timeline or its positioning effects. */
+function DeferredVirtualizer<T>(
+  props: Omit<VirtualizerProps<T>, "bufferSize"> & {
+    ref?: Ref<VirtualizerHandle>;
+  },
+) {
+  const [buffered, setBuffered] = useState(false);
+  useEffect(() => afterIdle(() => setBuffered(true)), []);
+  return (
+    <Virtualizer
+      {...props}
+      bufferSize={buffered ? SCROLL_BUFFER_PX : OPEN_BUFFER_PX}
+    />
+  );
+}
 // Older pages a visit reads unasked, and the screens of history they keep
 // above the reader so a fling on open stays inside loaded rows.
 const FILL_PAGES = 5;
 const READ_AHEAD_SCREENS = 6;
+/** Within the reach of bottom follow. A mouse-wheel glide is judged where it
+ * will come to rest, as its native notch would have landed in one frame. */
+function nearBottom(element: HTMLElement) {
+  const top = glideTarget(element) ?? element.scrollTop;
+  return latestScrollTop(element) - top < 80;
+}
 // A row's content sits below its day divider and byline, and its virtual item
 // adds group spacing. All depend on the row before it, so older rows landing
 // above can remove them. Offsets of the content from the row and item tops.
@@ -225,6 +277,19 @@ function roomFollowOffset(element: HTMLElement, gap: number | undefined) {
     : Math.max(0, sheetScrollRoom(element) - Math.max(0, gap));
 }
 
+/** Keeps a following reader at the end when layout below the list moves it.
+ * Virtua reads a plain scroll as the reader's and unmounts the rows buffered
+ * behind it until idle mounts them again; announced, it keeps them. */
+function followLayout(element: HTMLElement, top: number) {
+  const before = element.scrollTop;
+  element.scrollTop = top;
+  // Announce only when the write actually moved the offset (not clamped to the
+  // same value): its queued scroll event runs asynchronously and ends the
+  // announcement at idle.
+  if (element.scrollTop !== before)
+    element.dispatchEvent(new Event("virtua-scroll-adjust"));
+}
+
 function positionAt(
   element: HTMLElement,
   restoredAnchor?: string,
@@ -258,7 +323,7 @@ function positionAt(
     }) ??
     mounted.find((candidate) => candidate.getBoundingClientRect().bottom > top);
   return {
-    bottom: latestScrollTop(element) - element.scrollTop < 80,
+    bottom: nearBottom(element),
     ...(row?.dataset.messageId
       ? {
           anchor: {
@@ -294,6 +359,8 @@ export type ChannelTimelineProps = {
   chatPresentation?: boolean | undefined;
   /** False: rows open existing threads but offer none to start; see MessageRow. */
   startsThreads?: boolean | undefined;
+  /** For details policies; see MessageRow. */
+  conversationKind?: ConversationKind | undefined;
   onOpenLink(url: string, origin?: MessageLinkOrigin): boolean;
   canOpenLink?: ((target: string) => boolean) | undefined;
   revealMessageId?: string | undefined;
@@ -362,6 +429,7 @@ function Timeline({
   onOpenMediaReview,
   chatPresentation = false,
   startsThreads = true,
+  conversationKind,
 }: ChannelTimelineProps) {
   // Links outside a message row, such as profiles in a membership notice or an
   // activity preview, open over this conversation's view, as a row's do.
@@ -374,9 +442,15 @@ function Timeline({
         url,
         rootId
           ? { rootId, ...(inView && { view: { rootId: viewRoot } }) }
-          : undefined,
+          : inView
+            ? { view: { rootId: viewRoot } }
+            : undefined,
       ),
     [onOpenLink, inView, viewRoot],
+  );
+  const openTrailingLink = useCallback(
+    (url: string) => openViewLink(url, undefined),
+    [openViewLink],
   );
   useMessageSelectionCopy();
   const shownIntro =
@@ -550,6 +624,16 @@ function Timeline({
   // page read meanwhile says nothing about the head still being read.
   const headPending = useHeadReadPending(queries.live, channelId);
   const awaitingHead = window.refreshing === true || headPending;
+  const pageVerified =
+    window.status === "ready" &&
+    window.freshness === "verified" &&
+    !awaitingHead;
+  // The channel's row sees what this timeline shows: loaded messages on
+  // screen, not on entry or behind another tab.
+  const panelShown = usePanelShown();
+  useEffect(() => {
+    if (pageVerified && panelShown) return messageVisit?.show();
+  }, [pageVerified, panelShown, messageVisit]);
   const boundaryBaseline = useRef<NewMessageBoundaryBaseline | undefined>(
     retainedVisit?.baseline,
   );
@@ -577,19 +661,17 @@ function Timeline({
   // is what the reader enters on, so those rows are its entry membership;
   // whatever arrives after that page is not. Entry history stays incomplete,
   // so the oldest-unread and read-row checks below still apply.
-  if (
-    !baseline.messageIds &&
-    window.status === "ready" &&
-    window.freshness === "verified" &&
-    !awaitingHead
-  )
+  if (!baseline.messageIds && pageVerified)
     baseline.messageIds = new Set(window.rows.map((row) => row.id));
   // Rows that can be unread, and so can define or witness a boundary.
   const classifiable = (row: ChannelMessage) =>
     !row.membership &&
     !row.huddle &&
     row.audience !== "agents" &&
-    row.authorId !== queries.viewer;
+    (row.authorId !== queries.viewer ||
+      // The viewer's relay of their agent can count as that agent's mention.
+      (!!row.relayedFrom?.verified &&
+        queries.unread.attention(channelId, row.id).status === "eligible"));
   const entryAttention =
     boundaryPending &&
     ownsMessageVisit &&
@@ -863,18 +945,53 @@ function Timeline({
         return next;
       });
   }, []);
+  const titlePresentation = useThreadTitlePresentation(scope, channelId);
+  const messageRenderers = useSyncExternalStore(
+    extensions?.messages?.subscribe ?? noSubscribe,
+    extensions?.messages?.snapshot ?? noContributions,
+    noContributions,
+  );
+  const relayed = useMemo(
+    () => relayedRuns(chronologicalRows, newMessageBoundaryId),
+    [chronologicalRows, newMessageBoundaryId],
+  );
+  const titleRuns = useMemo(() => {
+    if (titlePresentation !== "gutter" || !onOpenThread) return [];
+    const relayedIds = new Set(relayed.flatMap((run) => run.ids));
+    return gutterRuns(
+      chronologicalRows,
+      (row) =>
+        !relayedIds.has(row.id) &&
+        isThreadTitleLine(row, startsThreads) &&
+        !findMessageRenderer(messageRenderers, row),
+      newMessageBoundaryId,
+    );
+  }, [
+    titlePresentation,
+    onOpenThread,
+    chronologicalRows,
+    startsThreads,
+    messageRenderers,
+    newMessageBoundaryId,
+    relayed,
+  ]);
+  const gutterIds = useMemo(
+    () => new Set(titleRuns.flatMap((run) => run.ids)),
+    [titleRuns],
+  );
   const presentation = useActivityPresentation(
     chronologicalRows,
     queries.agentActivity,
     agentPubkeys,
   );
+  const followingAgents = useMemo(
+    () => agentsPostingAfter(chronologicalRows, agentPubkeys),
+    [chronologicalRows, agentPubkeys],
+  );
   // Relayed runs fold, focus and restore through the same disclosures as activity.
   const activity = useMemo(
-    () => [
-      ...presentation.groups,
-      ...relayedRuns(chronologicalRows, newMessageBoundaryId),
-    ],
-    [presentation.groups, chronologicalRows, newMessageBoundaryId],
+    () => [...titleRuns, ...presentation.groups, ...relayed],
+    [titleRuns, presentation.groups, relayed],
   );
   const stableActivity = useStableRowActivity(chronologicalRows);
   const rowById = useMemo(() => {
@@ -903,14 +1020,17 @@ function Timeline({
       : undefined);
   const rows = chronologicalRows;
   const lastPublicMessage = publicMessageNeighbor(rows, rows.length, -1);
+  // The working cue skips membership notes: one landing mid-turn, such as an
+  // agent's addition to a new chat, must not show the same work twice.
+  const cueMessageId = latestConversationMessage(rows)?.id;
   // The composer's working status follows the same latest message as the cue.
-  useLatestMessageName(queries, channelId, undefined, lastPublicMessage?.id);
+  useLatestMessageName(queries, channelId, undefined, cueMessageId);
   const liveAgents = useLiveConversationAgents(
     queries,
     channelId,
     undefined,
     false,
-    lastPublicMessage?.id,
+    cueMessageId,
   );
   const intent = useRef(0);
   // Keep expansion pending with scroll restoration until the saved row arrives.
@@ -941,7 +1061,10 @@ function Timeline({
   const containedOwnerCache = useRef(new Map<string, string | undefined>());
   const nextContainedOwners = new Map(
     activity
-      .filter((group) => group.ids.some((id) => expandedActivity.has(id)))
+      .filter(
+        (group) =>
+          "gutter" in group || group.ids.some((id) => expandedActivity.has(id)),
+      )
       .flatMap((group) => group.ids.map((id) => [id, group.ids[0]] as const)),
   );
   // Profile/status refreshes can rebuild the projection without moving rows.
@@ -987,30 +1110,9 @@ function Timeline({
   }, [rows, focusedActivityId]);
   // Only read at mount and unmount, so build it on demand.
   const signature = () =>
-    `${geometrySignature(visibleRows, profiles, resolveName)}:${JSON.stringify([...foldedActivity].sort())}`;
-  // Mount the saved boundary before restoration measures its divider inset.
-  const nothingKept =
-    !focusedMessageId &&
-    !focusedActivityId &&
-    !pinnedIds.size &&
-    !disclosures.size &&
-    !newMessageBoundaryId;
-  const keptIndices = (nothingKept ? [] : rows).flatMap((row, index) =>
-    row.id === focusedMessageId ||
-    row.id === focusedActivityId ||
-    (disclosures.get(row.id)?.ids[0] === focusedActivityId &&
-      !!focusedActivityId) ||
-    pinnedIds.has(row.id) ||
-    disclosures
-      .get(row.id)
-      ?.ids.some((id) => pinnedIds.has(id) || id === focusedMessageId) ||
-    (row.id === newMessageBoundaryId &&
-      !savedPosition.current?.bottom &&
-      row.id === savedPosition.current?.anchor?.id)
-      ? [index]
-      : [],
-  );
+    `${geometrySignature(visibleRows, profiles, resolveName)}:${titlePresentation}:${JSON.stringify([...foldedActivity].sort())}`;
   const scroller = useRef<HTMLElement>(null);
+  useWheelSmoothing(scroller, intent);
   const edge = useRef<HTMLDivElement>(null);
   const activityTail = useRef<HTMLDivElement>(null);
   // The trailing card scrolls in its own sheet over the history's end; rows
@@ -1034,8 +1136,10 @@ function Timeline({
     const observer = new ResizeObserver(() => {
       if (settled.current && follow.current) {
         layoutCorrection.current = true;
-        element.scrollTop =
-          latestScrollTop(element) + roomFollowOffset(element, roomGap.current);
+        followLayout(
+          element,
+          latestScrollTop(element) + roomFollowOffset(element, roomGap.current),
+        );
       }
     });
     observer.observe(tail);
@@ -1051,8 +1155,10 @@ function Timeline({
       room = next;
       if (settled.current && follow.current && roomGap.current !== undefined) {
         layoutCorrection.current = true;
-        element.scrollTop =
-          latestScrollTop(element) + roomFollowOffset(element, roomGap.current);
+        followLayout(
+          element,
+          latestScrollTop(element) + roomFollowOffset(element, roomGap.current),
+        );
       }
     });
     roomChange.observe(element, {
@@ -1064,7 +1170,16 @@ function Timeline({
       roomChange.disconnect();
     };
   }, [hasTrailing, trailingBox]);
-  useMessageSelection(scroller, rows, queries, channelId);
+  useMessageSelection(
+    scroller,
+    gutterIds.size
+      ? rows.filter(
+          (row) => !gutterIds.has(row.id) || !foldedActivity.has(row.id),
+        )
+      : rows,
+    queries,
+    channelId,
+  );
   // While the connection recovers, its notice is the one report, so the
   // history edge does not repeat the reason. Recovery does not retry older
   // history, and paging stops on a failed read, so Retry stays either way.
@@ -1156,41 +1271,87 @@ function Timeline({
   latestPublicId.current = lastPublicMessage?.id;
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  // Only the latest message is placed: an older row that opens on its own,
+  // such as one remounting during a scroll, must not take its place.
   const openedDetails = useCallback((id: string) => {
-    autoOpened.current = id;
+    if (id === latestPublicId.current) autoOpened.current = id;
   }, []);
   // Rows the list unmounts come back expanded or folded as they were left.
   const [detailsState] = useState(() => new Map<string, DetailsState>());
-  /** The row of the latest message when it is details that opened on their
-   * own taller than the view, which a follower reads from its start instead
-   * of its end; -1 otherwise. Once found, the reader stops following. */
-  const tallOpenedIndex = () => {
-    const id = autoOpened.current;
+  // A gutter tray a follower opened on the latest message, by its run's first
+  // and last ids, until measured or the reader's next input.
+  const openedTray = useRef<{ first: string; last: string } | undefined>(
+    undefined,
+  );
+  /** Where a follower reads the latest message from its start instead of its
+   * end: details that opened on their own, or a tray a follower opened, taller
+   * than the view. Once found, the reader stops following. */
+  const tallOpened = (): { index: number; offset?: number } | undefined => {
     const element = scroller.current;
-    if (!id || !element) return -1;
+    if (!element) return;
+    const view = element.clientHeight - size.edgeHeight;
+    const stopFollowing = (held?: string) => {
+      readFromStart.current = true;
+      heldTray.current = held;
+      follow.current = false;
+      userScrolled.current = true;
+      restoredAnchor.current = undefined;
+    };
+    const tray = openedTray.current;
+    openedTray.current = undefined;
+    // Only a tray that still ends the history; newer rows take the end.
+    const run =
+      tray && tray.last === rowsRef.current.at(-1)?.id
+        ? element.querySelector<HTMLElement>(
+            `[data-gutter-run="${CSS.escape(tray.first)}"][data-expanded]`,
+          )
+        : null;
+    const item = run?.closest("li");
+    if (tray && run && item) {
+      const index = rowsRef.current.findIndex((each) => each.id === tray.first);
+      const bounds = run.getBoundingClientRect();
+      // End alignment leaves the run the view above the history's tail.
+      const room =
+        element.clientHeight -
+        (activityTail.current?.getBoundingClientRect().height ?? 0) -
+        restSpaceHeight() -
+        roomFollowOffset(element, roomGap.current);
+      // Its marks straddle the seam above the tray.
+      const top = Math.min(
+        bounds.top,
+        ...[...run.querySelectorAll("[data-gutter-side]")].map(
+          (mark) => mark.getBoundingClientRect().top,
+        ),
+      );
+      if (index >= 0 && bounds.bottom - top > room) {
+        stopFollowing(tray.first);
+        return { index, offset: top - item.getBoundingClientRect().top };
+      }
+    }
+    const id = autoOpened.current;
+    if (!id) return;
     if (id !== latestPublicId.current) {
       autoOpened.current = undefined;
-      return -1;
+      return;
     }
     const row = element.querySelector<HTMLElement>(
       `[data-message-id="${CSS.escape(id)}"]`,
     );
-    if (
-      !row ||
-      row.getBoundingClientRect().height <=
-        element.clientHeight - size.edgeHeight
-    )
-      return -1;
+    if (!row || row.getBoundingClientRect().height <= view) return;
     const index = rowsRef.current.findIndex((each) => each.id === id);
-    if (index < 0) return -1;
+    if (index < 0) return;
     autoOpened.current = undefined;
-    follow.current = false;
-    userScrolled.current = true;
-    restoredAnchor.current = undefined;
-    return index;
+    stopFollowing();
+    return { index };
   };
-  const tallOpenedRef = useRef(tallOpenedIndex);
-  tallOpenedRef.current = tallOpenedIndex;
+  // Set while the timeline reads a tall latest message from its start: its end
+  // can sit within the near-bottom reach or a sheet's extra room, so only the
+  // reader's own scrolling follows again.
+  const readFromStart = useRef(false);
+  // The first id of the tall tray that holds the start in view, if one does.
+  const heldTray = useRef<string | undefined>(undefined);
+  const tallOpenedRef = useRef(tallOpened);
+  tallOpenedRef.current = tallOpened;
   // A following reader's distance from the end of a Show more sheet's extra
   // room, while they keep the latest messages above the sheet.
   const roomGap = useRef<number | undefined>(undefined);
@@ -1230,10 +1391,56 @@ function Timeline({
   const inputEnded = useRef<number | undefined>(undefined);
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const [newMessageCount, setNewMessageCount] = useState(0);
+  // Counts toggles of a tray on the latest message, which change no row.
+  const [endToggles, setEndToggles] = useState(0);
   // A detached window ends before the latest message: its end is not the
   // bottom a reader follows, until the head read that replaces it.
   const detached = useRef(false);
   detached.current = !!window.hasNewer && !window.refreshing;
+  const messageDensity = useMessageDensity();
+  const gutterArrival = useGutterArrivalPreview({
+    enabled: titlePresentation === "gutter" && !!onOpenThread,
+    runs: titleRuns,
+    rows,
+    windowStatus: window.status,
+    awaitingHead,
+    loadingOlder: window.loadingOlder,
+    detached: detached.current,
+    scrollerRef: scroller,
+    // The list can grow before Virtua applies the pending bottom scroll.
+    isAtBottom: () => follow.current && !showJumpToLatest && !detached.current,
+    viewer: viewer ?? queries.viewer,
+    compact: messageDensity === "compact",
+    expandedIds: expandedActivity,
+  });
+  const dismissGutterArrival = gutterArrival.dismiss;
+  // Mount the saved boundary before restoration measures its divider inset,
+  // and keep any active/settling arrival seam mounted while its callout lives.
+  const nothingKept =
+    !focusedMessageId &&
+    !focusedActivityId &&
+    !pinnedIds.size &&
+    !disclosures.size &&
+    !newMessageBoundaryId &&
+    !gutterArrival.active &&
+    !gutterArrival.exiting;
+  const keptIndices = (nothingKept ? [] : rows).flatMap((row, index) =>
+    row.id === focusedMessageId ||
+    row.id === focusedActivityId ||
+    row.id === gutterArrival.active?.runId ||
+    row.id === gutterArrival.exiting?.runId ||
+    (disclosures.get(row.id)?.ids[0] === focusedActivityId &&
+      !!focusedActivityId) ||
+    pinnedIds.has(row.id) ||
+    disclosures
+      .get(row.id)
+      ?.ids.some((id) => pinnedIds.has(id) || id === focusedMessageId) ||
+    (row.id === newMessageBoundaryId &&
+      !savedPosition.current?.bottom &&
+      row.id === savedPosition.current?.anchor?.id)
+      ? [index]
+      : [],
+  );
   const recordPosition = useCallback(
     (element: HTMLElement, layoutOwned = false) => {
       // A delayed membership event can replace a group's rendered representative.
@@ -1322,6 +1529,19 @@ function Timeline({
       }
       if (!room || !position.bottom || (!inRoom && !layoutOwned))
         roomGap.current = undefined;
+      // The timeline's own positioning, even into a sheet's extra room, keeps
+      // the start in view; the reader scrolling down, or at the very end,
+      // follows again.
+      if (readFromStart.current) {
+        const resumed =
+          follow.current ||
+          (!layoutOwned &&
+            ((!!previous && element.scrollTop > previous.offset + 1) ||
+              element.scrollHeight - element.clientHeight - element.scrollTop <=
+                1));
+        if (resumed) readFromStart.current = false;
+        else position.bottom = false;
+      }
       if (pendingRestore.current !== intent.current)
         savedPosition.current = position;
       follow.current = position.bottom;
@@ -1334,11 +1554,15 @@ function Timeline({
     },
     [rows],
   );
-  const updateJumpToLatest = useCallback((element: HTMLElement) => {
-    const bottom = latestScrollTop(element) - element.scrollTop < 80;
-    setShowJumpToLatest(!bottom);
-    if (bottom) setNewMessageCount(0);
-  }, []);
+  const updateJumpToLatest = useCallback(
+    (element: HTMLElement) => {
+      const bottom = nearBottom(element);
+      setShowJumpToLatest(!bottom);
+      if (bottom) setNewMessageCount(0);
+      else dismissGutterArrival();
+    },
+    [dismissGutterArrival],
+  );
   const jumpToLatest = useCallback(() => {
     if (!handle.current || !rows.length) return;
     // The latest rows replace a detached window, and the reader follows them.
@@ -1423,7 +1647,7 @@ function Timeline({
     const id = targetId ?? revealMessageId;
     const request = targetSignal ?? revealMessageId;
     if (!id || !request) return;
-    if (!rows.some((row) => row.id === id)) return;
+    if (!chronologicalRows.some((row) => row.id === id)) return;
     const older = activity.find((group) => group.ids.includes(id))?.ids;
     // A target that joins a group later, as a relay does once its owner
     // verifies, opens that group. One that stays in a group stays as the
@@ -1434,7 +1658,14 @@ function Timeline({
     activityReveal.current = visit;
     if (older && foldedActivity.has(id))
       setExpandedActivity((expanded) => new Set([...expanded, ...older]));
-  }, [activity, rows, targetId, targetSignal, revealMessageId, foldedActivity]);
+  }, [
+    activity,
+    chronologicalRows,
+    targetId,
+    targetSignal,
+    revealMessageId,
+    foldedActivity,
+  ]);
   // Positioning waits for the exact reveal, then must run again: a reveal that
   // leaves the reader at the bottom keeps following late row measurement.
   const [revealedSignal, setRevealedSignal] = useState<AbortSignal>();
@@ -1473,6 +1704,31 @@ function Timeline({
     navigation?.target.kind === "conversation" &&
     navigation.target.panel === "members"
   );
+  // A composer-focused opening leaves its own reveal's focus to the composer,
+  // when the conversation has one to take it, and reads the message out instead.
+  const { readingOnly } = useComposerWrites(
+    queries,
+    channelId,
+    chatPresentation,
+  );
+  const composerTakesFocus =
+    navigation?.focus === "composer" &&
+    targetSignal === navigation.signal &&
+    !composerless &&
+    !readingOnly;
+  const [announce, arrivalAnnouncement] = useArrivalAnnouncement(
+    useCallback(
+      (id: string) => rows.find((row) => row.id === id)?.content,
+      [rows],
+    ),
+  );
+  // Once the person moved focus themselves, the message is theirs to find.
+  const announceArrival = useCallback(
+    (row: HTMLElement) => {
+      if (!navigation?.interrupted) announce(row);
+    },
+    [navigation, announce],
+  );
   const linkMessage =
     navigation?.target.kind === "conversation"
       ? navigation.target.messageId
@@ -1504,8 +1760,10 @@ function Timeline({
   }, [navigation, offerMessageLinks, offeringLink, verifiedRoot]);
   useMessageReveal({
     scroller,
-    focus: focusesTarget && inlineTarget?.focus !== false,
+    focus:
+      focusesTarget && inlineTarget?.focus !== false && !composerTakesFocus,
     mark: focusesTarget,
+    arrived: composerTakesFocus ? announceArrival : undefined,
     settled,
     messageId: targetId,
     signal: targetSignal,
@@ -1702,8 +1960,11 @@ function Timeline({
       if (!follow.current || !settled.current || !handle.current) return;
       layoutCorrection.current = true;
       const tall = tallOpenedRef.current();
-      if (tall >= 0) {
-        handle.current.scrollToIndex(tall, { align: "start" });
+      if (tall) {
+        handle.current.scrollToIndex(tall.index, {
+          align: "start",
+          offset: tall.offset ?? 0,
+        });
         return;
       }
       const tailHeight =
@@ -1826,11 +2087,15 @@ function Timeline({
     let lastScrollTop = element.scrollTop;
     let readerMoved = false;
     const consumeMovement = (offset = element.scrollTop) => {
-      // Browser clamping after shrink is layout, not reader movement.
-      const baseline = Math.min(
-        lastScrollTop,
-        Math.max(0, element.scrollHeight - element.clientHeight, offset),
-      );
+      // Browser clamping after shrink is layout, not reader movement. Only an
+      // offset at the new maximum was clamped: a shrink in the same frame as a
+      // smooth scroll step can put the maximum between the last sample and the
+      // reader's new offset, and all of that step is still the reader's.
+      const maximum = Math.max(0, element.scrollHeight - element.clientHeight);
+      const baseline =
+        offset < maximum - 1
+          ? lastScrollTop
+          : Math.min(lastScrollTop, Math.max(maximum, offset));
       const delta = offset - baseline;
       if (delta) readerMoved = true;
       anchor.y -= delta;
@@ -1912,17 +2177,20 @@ function Timeline({
     measure();
     // Virtua committed sizes or offsets, or mounted rows.
     const listMutated = (rowsRestyled: boolean, rowsMounted = false) => {
-      consumeMovement();
-      // Ignore list-only pointer-events changes during input. A row's offsets
-      // can change even when the sum of its siblings' heights does not, and a
-      // held row the range had not mounted can mount at its index's size,
-      // changing neither.
+      // Ignore list-only pointer-events changes during input, and style
+      // changes inside a row. A row's offsets can change even when the sum of
+      // its siblings' heights does not, and a held row the range had not
+      // mounted can mount at its index's size, changing neither. A change that
+      // moves no row reads no geometry: reading scrollTop here would force a
+      // layout for each one. The next scroll event or correction takes up the
+      // reader's movement instead.
       if (
         list.style.height === height &&
         !rowsRestyled &&
         !(rowsMounted && !mounted)
       )
         return;
+      consumeMovement();
       height = list.style.height;
       measure();
       const row = top();
@@ -2069,6 +2337,7 @@ function Timeline({
     loadingOlder.current = window.loadingOlder;
     if (window.loadingOlder) edges.current.paging = true;
   }, [window.loadingOlder]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a tray toggled on the latest message moves its end.
   useLayoutEffect(() => {
     if (
       pendingReveal.current &&
@@ -2237,9 +2506,12 @@ function Timeline({
         follow.current = false;
       } else if (follow.current) {
         layoutCorrection.current = true;
-        const tall = revealIndex >= 0 ? -1 : tallOpenedRef.current();
-        if (tall >= 0) {
-          handle.current.scrollToIndex(tall, { align: "start" });
+        const tall = revealIndex >= 0 ? undefined : tallOpenedRef.current();
+        if (tall) {
+          handle.current.scrollToIndex(tall.index, {
+            align: "start",
+            offset: tall.offset ?? 0,
+          });
           return;
         }
         const tailHeight =
@@ -2372,6 +2644,7 @@ function Timeline({
     newMessageBoundaryId,
     restSheet,
     restSpaceHeight,
+    endToggles,
   ]);
   // After positioning reads it: a load that ends without rows lands no page.
   useLayoutEffect(() => {
@@ -2567,6 +2840,7 @@ function Timeline({
   const gesture = (upward = false) => {
     const restoring = pendingRestore.current === intent.current;
     restoredAnchor.current = undefined;
+    openedTray.current = undefined;
     layoutCorrection.current = false;
     intent.current++;
     userScrolled.current = true;
@@ -2662,9 +2936,13 @@ function Timeline({
         savePosition();
       }}
       onFocus={(event) => {
+        // Focus in the body portal belongs to the mark. Keep its virtual row
+        // mounted through the focus handoff when scrolling dismisses the card.
         setFocusedActivityId(
-          event.target.closest<HTMLElement>("[data-activity-group-id]")?.dataset
-            .activityGroupId,
+          event.target.closest('[data-gutter-arrival="active"]')
+            ? gutterArrival.active?.runId
+            : event.target.closest<HTMLElement>("[data-activity-group-id]")
+                ?.dataset.activityGroupId,
         );
         setFocusedMessageId(
           event.target.closest<HTMLElement>("[data-message-id]")?.dataset
@@ -2741,13 +3019,12 @@ function Timeline({
         onClick={jumpToLatest}
       />
       {width > 0 && (
-        <Virtualizer
+        <DeferredVirtualizer
           ref={handle}
           scrollRef={scroller}
           // Before Virtua measures its viewport there is no reading position
           // to preserve; shifting then can freeze its initial empty range.
           shift={prepend && !!handle.current?.viewportSize}
-          bufferSize={1600}
           // Reflow must not evict the focused control or a pinned row.
           keepMounted={keptIndices}
           onResize={() => {
@@ -2792,11 +3069,11 @@ function Timeline({
             const previousRow =
               row.audience === "agents"
                 ? rows[index - 1]
-                : publicMessageNeighbor(rows, index, -1);
+                : publicMessageNeighbor(rows, index, -1, gutterIds);
             const nextRow =
               row.audience === "agents"
                 ? rows[index + 1]
-                : publicMessageNeighbor(rows, index, 1);
+                : publicMessageNeighbor(rows, index, 1, gutterIds);
             const day =
               index === 0
                 ? true
@@ -2805,9 +3082,33 @@ function Timeline({
             const toggleDisclosure = () => {
               if (!disclosure) return;
               intent.current++;
-              follow.current = false;
-              userScrolled.current = true;
-              restoredAnchor.current = undefined;
+              // A tray on the latest message opens or closes at the end a
+              // following reader keeps: positioning aligns it again.
+              if (
+                "gutter" in disclosure &&
+                follow.current &&
+                disclosure.ids.at(-1) === rows.at(-1)?.id
+              ) {
+                const last = disclosure.ids.at(-1);
+                openedTray.current =
+                  disclosure.expanded || !last
+                    ? undefined
+                    : { first: row.id, last };
+                setEndToggles((count) => count + 1);
+              } else if (
+                disclosure.expanded &&
+                readFromStart.current &&
+                heldTray.current === row.id
+              ) {
+                // Closing the tall tray ends its hold: back at the bottom, the
+                // reader follows again.
+                readFromStart.current = false;
+                heldTray.current = undefined;
+              } else {
+                follow.current = false;
+                userScrolled.current = true;
+                restoredAnchor.current = undefined;
+              }
               const next = new Set(expandedActivity);
               for (const id of disclosure.ids) {
                 if (disclosure.expanded) next.delete(id);
@@ -2815,7 +3116,19 @@ function Timeline({
               }
               setExpandedActivity(next);
             };
-            const renderMessage = (row: ChannelMessage, inside = false) => {
+            const stacksUnderPrevious =
+              !!previousRow &&
+              !foldedActivity.has(previousRow.id) &&
+              continuesMessageGroup(previousRow, row);
+            const renderMessage = (
+              row: ChannelMessage,
+              inside = false,
+              onOpenTitle?: () => void,
+            ) => {
+              const broadcastRoot = row.channelBroadcast
+                ? row.threadRootId
+                : undefined;
+              const root = broadcastRoot ? rowById(broadcastRoot) : undefined;
               return (
                 <MessageRow
                   representedAgents={stableActivity.agents(
@@ -2826,17 +3139,27 @@ function Timeline({
                     `replied:${row.id}`,
                     presentation.repliedAgents.get(row.id),
                   )}
+                  followingAgents={stableActivity.agents(
+                    `following:${row.id}`,
+                    followingAgents.get(row.id),
+                  )}
                   stoppedRequest={stoppedRequest(row.id)}
                   recordedActivity={stableActivity.activity(
                     row.id,
                     presentation.byRow.get(row.id),
                     "history",
                   )}
-                  stackPrevious={
-                    inside ||
-                    (!!previousRow &&
-                      !foldedActivity.has(previousRow.id) &&
-                      continuesMessageGroup(previousRow, row))
+                  stackPrevious={inside || stacksUnderPrevious}
+                  previousOwnsSurface={
+                    // Only a directly adjacent row: activity or a title line
+                    // drawn in between keeps its own gap.
+                    !inside &&
+                    stacksUnderPrevious &&
+                    previousRow === rows[index - 1] &&
+                    ownsSurface(
+                      previousRow,
+                      findMessageRenderer(messageRenderers, previousRow),
+                    )
                   }
                   stackNext={
                     inside ||
@@ -2844,7 +3167,7 @@ function Timeline({
                     (row.id === lastPublicMessage?.id &&
                       row.audience !== "agents" &&
                       !row.membership &&
-                      row.authorId === liveAgents[0]) ||
+                      liveAgentsStackWithPrevious(liveAgents, row.authorId)) ||
                     (!!nextRow &&
                       !foldedActivity.has(nextRow.id) &&
                       continuesMessageGroup(row, nextRow))
@@ -2852,6 +3175,12 @@ function Timeline({
                   session={queries}
                   scope={scope}
                   row={row}
+                  broadcastRoot={broadcastRoot}
+                  broadcastExcerpt={
+                    root && !root.audience && !root.threadRootId
+                      ? threadExcerpt(root.content)
+                      : undefined
+                  }
                   threadOpen={row.id === openThreadRootId}
                   unread={queries.unread}
                   extensions={extensions}
@@ -2862,6 +3191,7 @@ function Timeline({
                   onOpenLink={onOpenLink}
                   canOpenLink={canOpenLink}
                   onOpenThread={onOpenThread}
+                  onOpenTitle={onOpenTitle}
                   startsThreads={startsThreads}
                   {...(onOpenMediaReview ? { onOpenMediaReview } : {})}
                   retry={queries.outbox?.retry}
@@ -2870,6 +3200,7 @@ function Timeline({
                   onAutoOpenDetails={openedDetails}
                   detailsState={detailsState}
                   latest={!inside && row.id === lastPublicMessage?.id}
+                  conversationKind={conversationKind}
                   day={!inside && day && !disclosure}
                 />
               );
@@ -2883,17 +3214,25 @@ function Timeline({
               </div>
             );
             // A relayed run starts at the first unread message, so the line goes above it.
-            const unreadRun = !!disclosure && "relayed" in disclosure;
+            const unreadRun =
+              !!disclosure &&
+              ("relayed" in disclosure || "gutter" in disclosure);
             return (
               <Fragment key={row.id}>
                 {unreadRun && newMessages}
                 {disclosure && (
                   <div
-                    className={styles.activityDisclosure}
+                    className={
+                      "gutter" in disclosure
+                        ? undefined
+                        : styles.activityDisclosure
+                    }
                     data-activity-group-id={disclosure.ids[0]}
                   >
                     {/* A relayed run lists its lines without their own dividers. */}
-                    {(!disclosure.expanded || "relayed" in disclosure) &&
+                    {(!disclosure.expanded ||
+                      "relayed" in disclosure ||
+                      "gutter" in disclosure) &&
                       (() => {
                         const first = rows.findIndex(
                           (item) => item.id === disclosure.ids[0],
@@ -2907,7 +3246,104 @@ function Timeline({
                           )
                         );
                       })()}
-                    {"relayed" in disclosure ? (
+                    {"gutter" in disclosure ? (
+                      <GutterMarkRun
+                        rows={disclosure.gutter}
+                        gutterMarks={extensions?.gutterMarks}
+                        arrival={
+                          gutterArrival.active?.runId === disclosure.ids[0] ||
+                          gutterArrival.exiting?.runId === disclosure.ids[0] ||
+                          gutterArrival.pulse?.runId === disclosure.ids[0]
+                            ? {
+                                active:
+                                  gutterArrival.active?.runId ===
+                                  disclosure.ids[0]
+                                    ? (gutterArrival.active ?? undefined)
+                                    : undefined,
+                                exiting:
+                                  gutterArrival.exiting?.runId ===
+                                  disclosure.ids[0]
+                                    ? (gutterArrival.exiting ?? undefined)
+                                    : undefined,
+                                pulseSide:
+                                  gutterArrival.pulse?.runId ===
+                                  disclosure.ids[0]
+                                    ? gutterArrival.pulse?.side
+                                    : undefined,
+                                reducedMotion: gutterArrival.reducedMotion,
+                                getProgress: gutterArrival.getProgress,
+                                subscribeProgress:
+                                  gutterArrival.subscribeProgress,
+                                onDismiss: () =>
+                                  gutterArrival.dismiss(disclosure.ids[0]),
+                                onPauseChange: gutterArrival.setPaused,
+                              }
+                            : undefined
+                        }
+                        session={queries}
+                        profiles={profiles}
+                        agentPubkeys={agentPubkeys}
+                        viewer={viewer ?? queries.viewer}
+                        expanded={disclosure.expanded}
+                        onToggle={toggleDisclosure}
+                        onReveal={(target) => {
+                          const list = handle.current;
+                          const element = scroller.current;
+                          const items = element?.querySelector("ol");
+                          if (!list || !element || !items) return true;
+                          const measured = rowsSettled(
+                            list,
+                            element,
+                            items,
+                            // Folded titles retain their own virtual items.
+                            // Include the actual neighbor that places the gap.
+                            nextRow ? rows.indexOf(nextRow) + 1 : index + 1,
+                          );
+                          const viewport = element.getBoundingClientRect();
+                          const bounds = target.getBoundingClientRect();
+                          if (
+                            bounds.top >= viewport.top &&
+                            bounds.bottom <= viewport.bottom
+                          )
+                            return measured;
+                          target.scrollIntoView({
+                            block: "nearest",
+                            behavior: "instant",
+                          });
+                          // WebKit truncates native offsets. Round only any
+                          // remaining clipped fraction away from the edge.
+                          const placed = target.getBoundingClientRect();
+                          correctScrollTop(
+                            element,
+                            Math.min(
+                              0,
+                              Math.floor(placed.top - viewport.top),
+                            ) ||
+                              Math.max(
+                                0,
+                                Math.ceil(placed.bottom - viewport.bottom),
+                              ),
+                          );
+                          // Keep the mark's native nearest placement through
+                          // any measurements still retained by Virtua's jump.
+                          list.scrollToIndex(index, {
+                            align: "start",
+                            offset:
+                              element.scrollTop -
+                              latest.current.edgeHeight -
+                              list.getItemOffset(index),
+                          });
+                          readingPositioned(element);
+                          return measured;
+                        }}
+                        renderHistory={(entry, openTitle) =>
+                          renderMessage(entry, true, openTitle)
+                        }
+                        onOpenThread={onOpenThread}
+                        previousId={previousRow?.id}
+                        nextId={nextRow?.id}
+                      />
+                    ) : "relayed" in disclosure ? (
                       <RelayedRunPreview
                         session={queries}
                         run={disclosure}
@@ -2967,7 +3403,7 @@ function Timeline({
               </Fragment>
             );
           })}
-        </Virtualizer>
+        </DeferredVirtualizer>
       )}
       {!rows.length &&
         !shownIntro &&
@@ -2997,7 +3433,7 @@ function Timeline({
           inFlow
           session={queries}
           channelId={channelId}
-          latestMessageId={lastPublicMessage?.id}
+          latestMessageId={cueMessageId}
           previousAuthor={
             lastPublicMessage && !lastPublicMessage.membership
               ? lastPublicMessage.authorId
@@ -3008,6 +3444,7 @@ function Timeline({
         />
         <div className={styles.timelineEnd} aria-hidden="true" />
       </div>
+      {arrivalAnnouncement}
       {restSpace}
     </section>
   );
@@ -3016,7 +3453,15 @@ function Timeline({
       <MessageContextMenus>{feed}</MessageContextMenus>
       {/* After the history, so keyboard order follows the card's place
           between the history and the composer. */}
-      {sheet}
+      {sheet && (
+        <TargetOpenerProvider canOpen={canOpenLink} open={openTrailingLink}>
+          {sheet}
+        </TargetOpenerProvider>
+      )}
     </>
   );
 }
+
+const noSubscribe = () => () => {};
+const emptyContributions: readonly never[] = [];
+const noContributions = () => emptyContributions;

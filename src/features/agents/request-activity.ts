@@ -1,5 +1,6 @@
 import { isStableArray } from "../../shared/freeze-array.ts";
-import type { ActivityTurn } from "./activity";
+import type { ActivitySnapshot, ActivityTurn } from "./activity";
+import type { LocalWork } from "./local-activity";
 import { activityRecords, type ActivityRecord } from "./activity-records";
 import { terminalOutcome } from "./observer";
 import { freshTurnTriggers, turnTriggerIds } from "./turn-triggers";
@@ -129,6 +130,131 @@ function anchoredTriggers(parsed: readonly Parsed[]) {
         ids.add(id);
   anchorTriggers.set(parsed, ids);
   return ids;
+}
+
+const isTerminal = (kind: string) =>
+  kind === "turn_completed" || kind === "turn_error" || kind === "agent_panic";
+
+type Records = ActivitySnapshot["records"];
+const noAnchors: Records = [];
+const requestEvidence = new WeakMap<
+  Records,
+  { channelId: string; records: Records }
+>();
+
+// Only anchors and terminal records determine request status, unless a
+// malformed or duplicate sequence makes a turn uncertain. In that case
+// compare all records. Inspect the same batch children as requestActivity.
+function statusRecords(records: Records, channelId: string): Records {
+  const cached = requestEvidence.get(records);
+  if (cached?.channelId === channelId) return cached.records;
+  // Once the raw starts have aged out, only the retained turns can
+  // associate a message. A batch may contain starts for several channels.
+  if (
+    !records.some(
+      ({ kind }) =>
+        kind === "turn_started" || kind === "turn_steered" || kind === "batch",
+    )
+  )
+    return noAnchors;
+  const status: Records[number][] = [];
+  const sequences = new Map<string, Set<number>>();
+  for (const record of records) {
+    const { agent } = record;
+    const parsed = parseRecord(
+      record,
+      agent,
+      channelId,
+      `${agent}\n${channelId}`,
+    );
+    let relevant = false;
+    for (const { value } of parsed) {
+      const { kind, turnId, seq } = value;
+      const key = `${agent}\n${turnId}`;
+      let seen = sequences.get(key);
+      if (!seen) {
+        seen = new Set();
+        sequences.set(key, seen);
+      }
+      if (!Number.isSafeInteger(seq) || seq < 0 || seen.has(seq))
+        return records;
+      seen.add(seq);
+      if (
+        kind === "turn_started" ||
+        kind === "turn_steered" ||
+        isTerminal(kind)
+      )
+        relevant = true;
+    }
+    if (relevant) status.push(record);
+  }
+  if (isStableArray(records))
+    requestEvidence.set(records, { channelId, records: status });
+  return status;
+}
+
+function sameEntries<T>(
+  before: readonly T[] = [],
+  after: readonly T[] = [],
+  matches?: (a: T, b: T) => boolean,
+) {
+  return (
+    before === after ||
+    (before.length === after.length &&
+      before.every((value, i) => {
+        const next = after[i];
+        return value === next || (next !== undefined && matches?.(value, next));
+      }))
+  );
+}
+
+// A heartbeat can advance a timestamp without changing request state.
+// The live preview and Stop controls still follow every step and route.
+const sameTurn = (a: ActivityTurn, b: ActivityTurn) =>
+  a.agent === b.agent &&
+  a.turnId === b.turnId &&
+  a.channelId === b.channelId &&
+  a.triggeringEventIds === b.triggeringEventIds &&
+  sameEntries(a.requests, b.requests) &&
+  a.ambiguous === b.ambiguous &&
+  a.state === b.state &&
+  a.outcome === b.outcome;
+
+// Local tool steps and action timestamps update the live preview. Publication
+// changes also affect which row owns a reply and when its transcript is ready.
+const sameLocalRequest = (a: LocalWork, b: LocalWork) =>
+  a.agent === b.agent &&
+  a.channelId === b.channelId &&
+  a.messageId === b.messageId &&
+  a.threadRootId === b.threadRootId &&
+  a.state === b.state &&
+  a.error === b.error &&
+  a.notice === b.notice &&
+  a.dismissed === b.dismissed &&
+  a.publishing === b.publishing &&
+  a.publishedMessageIds === b.publishedMessageIds;
+
+/** Only the evidence used by history groups and message-level request
+ * indicators. Readers of live steps, transcripts or controls need all changes. */
+export function sameRequestState(
+  before: ActivitySnapshot,
+  after: ActivitySnapshot,
+  channelId: string,
+) {
+  return (
+    before === after ||
+    (before.status === after.status &&
+      before.trimmed === after.trimmed &&
+      !!before.turnsTrimmed === !!after.turnsTrimmed &&
+      sameEntries(before.declined, after.declined) &&
+      sameEntries(before.local, after.local, sameLocalRequest) &&
+      sameEntries(before.turns, after.turns, sameTurn) &&
+      (before.records === after.records ||
+        sameEntries(
+          statusRecords(before.records, channelId),
+          statusRecords(after.records, channelId),
+        )))
+  );
 }
 
 // requestWork asks every agent about the same request, and never mutates it.
@@ -263,10 +389,7 @@ export function requestActivity(
     // The lifecycle owner latches the first admitted terminal frame in receipt
     // order, not the largest seq. A later error must not rewrite an earlier end.
     const end = turn.find(
-      (item) =>
-        ["turn_completed", "turn_error", "agent_panic"].includes(
-          item.value.kind,
-        ) && admitted(item),
+      (item) => isTerminal(item.value.kind) && admitted(item),
     );
     if (end && end.value.seq >= start.value.seq)
       terminal.set(

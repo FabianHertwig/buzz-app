@@ -3,7 +3,7 @@ import type { MessageLinkOrigin } from "./MessageRow";
 import { ActivityGroupActions } from "./ActivityGroupActions";
 import { useActivityTypingReplacement } from "../conversation/typing-presentation";
 import { useActivityFocusHandoff } from "./use-activity-focus-handoff";
-import { useRef, type ReactNode } from "react";
+import { memo, useRef, type ReactNode } from "react";
 import {
   ActivityDisclosure,
   ExpandedActivityGroupContext,
@@ -17,7 +17,11 @@ import {
   activityOutcomeReason,
 } from "./ActivityOutcome";
 import { AgentResponsePreview } from "./AgentResponsePreview";
-import { RemoteAgentHint, RemoteWorkIcon } from "./RemoteAgentHint";
+import {
+  AgentOwnerHint,
+  RemoteAgentHint,
+  RemoteWorkIcon,
+} from "./RemoteAgentHint";
 import { useActivityIndicator } from "./use-activity-indicator";
 import type { RelaySession } from "../relay/session";
 import { ShimmerText } from "../../shared/design-system/ui/ShimmerText";
@@ -26,9 +30,42 @@ import type { ActivityPresentation } from "./activity-presentation";
 import type { ChannelMessage, Profile } from "../relay/contracts";
 import { avatarMedia } from "../../shared/avatar-source";
 import { messagePreviewText } from "../conversation/message-preview-text";
+import type { MediaSize } from "../relay/transport";
+
+type ActivityGroupPreviewProps = {
+  openActivity?:
+    | ((target: string, origin?: MessageLinkOrigin) => boolean)
+    | undefined;
+  canOpenActivity?: ((target: string) => boolean) | undefined;
+  group: ActivityPresentation;
+  session?: RelaySession | undefined;
+  profiles: ReadonlyMap<string, Profile>;
+  media: (url: string, size?: MediaSize) => string | undefined;
+  expanded: boolean;
+  onToggle: () => void;
+  layout?: "timeline" | "thread";
+  renderHistory?: (row: ChannelMessage) => ReactNode;
+};
+
+/** Hosts rebuild `renderHistory` on every render, and a collapsed preview
+ * draws no history, so only an expanded one compares it. */
+function samePreviewProps(
+  before: ActivityGroupPreviewProps,
+  after: ActivityGroupPreviewProps,
+) {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...keys].every(
+    (key) =>
+      (key === "renderHistory" && !after.expanded) ||
+      Object.is(
+        before[key as keyof ActivityGroupPreviewProps],
+        after[key as keyof ActivityGroupPreviewProps],
+      ),
+  );
+}
 
 /** One stable disclosure for a run of activity, showing its latest speaker. */
-export function ActivityGroupPreview({
+export const ActivityGroupPreview = memo(function ActivityGroupPreview({
   group,
   session,
   profiles,
@@ -39,20 +76,7 @@ export function ActivityGroupPreview({
   renderHistory,
   openActivity,
   canOpenActivity,
-}: {
-  openActivity?:
-    | ((target: string, origin?: MessageLinkOrigin) => boolean)
-    | undefined;
-  canOpenActivity?: ((target: string) => boolean) | undefined;
-  group: ActivityPresentation;
-  session?: RelaySession | undefined;
-  profiles: ReadonlyMap<string, Profile>;
-  media: (url: string, size?: "small") => string | undefined;
-  expanded: boolean;
-  onToggle: () => void;
-  layout?: "timeline" | "thread";
-  renderHistory?: (row: ChannelMessage) => ReactNode;
-}) {
+}: ActivityGroupPreviewProps) {
   const container = useRef<HTMLDivElement>(null);
   const disclosure = useRef<HTMLButtonElement>(null);
   const resolveName = useChannelIdentityNames(session, group.latest.channelId);
@@ -151,12 +175,23 @@ export function ActivityGroupPreview({
   return (
     <AgentResponsePreview
       name={name}
+      pubkey={primary}
+      canOpenProfile={canOpenActivity}
+      openProfile={openActivity}
       bylineHint={
-        <RemoteAgentHint
-          session={session}
-          viewer={session?.viewer}
-          pubkey={primary}
-        />
+        <>
+          <RemoteAgentHint
+            session={session}
+            viewer={session?.viewer}
+            pubkey={primary}
+          />
+          <AgentOwnerHint
+            session={session}
+            viewer={session?.viewer}
+            pubkey={primary}
+            resolveName={resolveName}
+          />
+        </>
       }
       participants={participants.map((id) => ({
         id,
@@ -242,7 +277,8 @@ export function ActivityGroupPreview({
               {activityOutcomeReason(entry.state, entry.reason)}
             </p>
           ))}
-        {renderHistory &&
+        {expanded &&
+          renderHistory &&
           history.map((entry) => (
             <div key={entry.id}>
               <ExpandedActivityGroupContext.Provider
@@ -255,4 +291,4 @@ export function ActivityGroupPreview({
       </ActivityDisclosure>
     </AgentResponsePreview>
   );
-}
+}, samePreviewProps);

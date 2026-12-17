@@ -1,15 +1,30 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { LinkLabel } from "../../bundled/links/InlineLink";
 import { bindNames } from "../identity-names/service";
 import { createAgentDirectory } from "../identity-names/testing";
-import type { ChannelMessage, Profile } from "../relay/contracts";
+import type {
+  ChannelMessage,
+  ChannelReference,
+  Profile,
+} from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import type { ThreadSnapshot, ThreadView } from "../relay/threads";
+import { PREVIEW_REST_MS } from "../../shared/design-system/ui/hoverIntent";
 import { MessageLink } from "./MessageLink";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+});
 // Lookups start after the commit that mounted their links.
 const started = () => act(async () => {});
 
@@ -110,6 +125,7 @@ function fixture({
   const listListeners = new Set<() => void>();
   const liveListeners = new Set<() => void>();
   let list = { status: "ready", channels };
+  let reference: ChannelReference = { state: "unknown" };
   let live = { status: "connected" };
   const ensure = vi.fn(async () => {});
   let generation = 0;
@@ -138,6 +154,7 @@ function fixture({
     names,
     profiles: profileQueries,
     channels: {
+      describe: () => reference,
       list: () => list,
       subscribeList: subscriber(listListeners),
       window: (channelId: string) => ({
@@ -166,6 +183,11 @@ function fixture({
     },
     async setChannels(next: Channel[]) {
       list = { status: "ready", channels: next };
+      await changed(listListeners)();
+    },
+    async setReference(next: ChannelReference, status = "ready") {
+      reference = next;
+      list = { ...list, status };
       await changed(listListeners)();
     },
     async setLive(status: string) {
@@ -494,4 +516,219 @@ it("runs a few lookups at once, cancels unmounted ones and remembers found autho
   await started();
   expect(screen.getByRole("link", { name: "Alice in #design" })).toBeTruthy();
   expect(app.thread).toHaveBeenCalledTimes(5);
+});
+
+it("resolves same-community HTTPS /open/ message links to author in #channel and skips other origins", async () => {
+  const origin = "https://community.example";
+  const scope = `${origin}:${"f".repeat(64)}`;
+  const app = fixture();
+  (app.session as { scope?: string }).scope = scope;
+  const messageId = id(99);
+  const sameHref = `${origin}/open/message?channel=design&id=${messageId}`;
+  const otherHref = `https://other.example/open/message?channel=design&id=${messageId}`;
+  const view = render(
+    <>
+      {link(app.session, sameHref)}
+      {link(app.session, otherHref)}
+    </>,
+  );
+  await started();
+  expect(app.thread).toHaveBeenCalledTimes(1);
+  await app.views[0]?.publish(ready(message(messageId)));
+  const sameLink = screen.getByRole("link", { name: "Alice in #design" });
+  expect(sameLink.getAttribute("href")).toBe(sameHref);
+  expect(sameLink.querySelector('[data-link-kind="message"]')).toBeTruthy();
+  // The other community's link stayed a web link with no lookup.
+  expect(view.container.querySelector('[data-link-kind="web"]')).toBeTruthy();
+});
+
+function preview() {
+  vi.useFakeTimers();
+  HTMLElement.prototype.showPopover = function () {
+    this.style.display = "block";
+  };
+  const app = fixture();
+  const { container: panel } = render(
+    link(app.session, href(id(1)), { label: "Read this" }),
+  );
+  const anchor = screen.getByRole("link");
+  return {
+    app,
+    anchor,
+    panel,
+    hover() {
+      fireEvent.pointerEnter(anchor);
+      fireEvent.mouseEnter(anchor);
+      fireEvent.mouseMove(anchor);
+    },
+    card: () => screen.queryByLabelText("Message preview"),
+    advance: (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms)),
+  };
+}
+
+it("prefetches a quick result silently and waits for the pointer to rest", async () => {
+  const { app, anchor, hover, card, advance } = preview();
+  hover();
+  await advance(100);
+  expect(app.open()).toHaveLength(1);
+  await advance(PREVIEW_REST_MS - 100 - 1);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  expect(screen.queryByRole("status")).toBeNull();
+  await app.views[0]?.publish(ready(message(id(1))));
+  expect(card()).toBeNull();
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  await advance(1);
+  expect(card()?.textContent).toContain("Linked body");
+});
+
+it("keeps slow reads inline and discards a late result after pointer leave", async () => {
+  const { app, anchor, hover, card, advance } = preview();
+  hover();
+  await advance(50);
+  fireEvent.pointerLeave(anchor);
+  fireEvent.mouseLeave(anchor);
+  await advance(PREVIEW_REST_MS);
+  expect(app.views).toHaveLength(0);
+  hover();
+  await advance(100);
+  // The read has had 150 ms, but the pointer hasn't rested yet.
+  await advance(150);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  await advance(PREVIEW_REST_MS - 250);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  await advance(149);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  expect(screen.queryByRole("status")).toBeNull();
+  await advance(1);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(true);
+  await advance(449);
+  expect(screen.getByRole("status").textContent).toBe("");
+  await advance(1);
+  expect(screen.getByRole("status").textContent).toMatch(/loading/i);
+  expect(card()).toBeNull();
+  fireEvent.pointerLeave(anchor);
+  fireEvent.mouseLeave(anchor);
+  expect(app.open()).toHaveLength(0);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  await app.views[0]?.publish(ready(message(id(1))));
+  await advance(600);
+  expect(card()).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+it.each(["focus", "hover"])(
+  "Escape dismisses a pending %s preview before its panel",
+  async (mode) => {
+    const { app, anchor, panel, hover, card, advance } = preview();
+    if (mode === "hover") {
+      panel.tabIndex = -1;
+      panel.focus();
+      hover();
+      await advance(100);
+      expect(fireEvent.keyDown(panel, { key: "Escape" })).toBe(true);
+
+      await advance(PREVIEW_REST_MS - 100);
+    } else {
+      act(() => anchor.focus());
+    }
+    await advance(150);
+    expect(anchor.hasAttribute("data-preview-loading")).toBe(true);
+    const focused = mode === "hover" ? panel : anchor;
+    expect(fireEvent.keyDown(focused, { key: "Escape", shiftKey: true })).toBe(
+      true,
+    );
+    panel.addEventListener("keydown", () => {
+      panel.hidden = true;
+    });
+    expect(fireEvent.keyDown(focused, { key: "Escape" })).toBe(false);
+    expect(panel.hidden).toBe(false);
+    expect(document.activeElement).toBe(focused);
+    expect(app.open()).toHaveLength(0);
+    await app.views[0]?.publish(ready(message(id(1))));
+    await advance(600);
+    expect(card()).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    fireEvent.keyDown(focused, { key: "Escape" });
+    expect(panel.hidden).toBe(true);
+  },
+);
+
+it("keeps a focused failure card through a reconnect retry", async () => {
+  const { app, anchor, card, advance } = preview();
+  act(() => anchor.focus());
+  const read = app.views[0];
+  await read?.publish({
+    status: "error",
+    targetStatus: "error",
+    error: "Offline",
+  });
+  const destination = screen.getByRole("link", { name: "Message preview" });
+  act(() => destination.focus());
+  expect(document.activeElement).toBe(destination);
+  await read?.publish(loading);
+  await advance(600);
+  expect(document.activeElement).toBe(destination);
+  expect(card()).toBe(destination);
+  await read?.publish(ready(message(id(1))));
+  expect(destination.textContent).toContain("Linked body");
+  expect(document.activeElement).toBe(destination);
+});
+
+it("returns focus to the link when channel discovery hides a focused destination", async () => {
+  const { app, anchor, card, advance } = preview();
+  await app.setReference({ state: "looking" });
+  act(() => anchor.focus());
+  await app.views[0]?.publish({ status: "idle", error: "Access denied" });
+  expect(card()).toBeNull();
+  await app.setReference({ state: "unknown" });
+  const focusCard = () => {
+    const destination = screen.getByRole("link", { name: "Message preview" });
+    act(() => destination.focus());
+    expect(document.activeElement).toBe(destination);
+  };
+  focusCard();
+  // Only the channel lookup retries. The refused message read stays idle.
+  await app.setReference({ state: "looking" });
+  await advance(600);
+  expect(document.activeElement).toBe(anchor);
+  await app.setReference({ state: "unknown" });
+  focusCard();
+  await app.setReference({ state: "unknown" }, "loading");
+  await advance(600);
+  expect(document.activeElement).toBe(anchor);
+  await app.setReference({
+    state: "found",
+    name: "design",
+    private: false,
+    hidden: false,
+    archived: false,
+    joined: false,
+  });
+  await app.views[1]?.publish(ready(message(id(1))));
+  expect(card()?.textContent).toContain("Linked body");
+  focusCard();
+  await app.setReference({ state: "unknown" });
+  await advance(600);
+  expect(document.activeElement).toBe(anchor);
+  expect(card()).toBeNull();
+});
+
+it("reads on focus and announces only a sustained wait before opening the result", async () => {
+  const { app, anchor, card, advance } = preview();
+  act(() => anchor.focus());
+  expect(app.open()).toHaveLength(1);
+  await advance(149);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  await advance(1);
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(true);
+  await advance(449);
+  expect(screen.getByRole("status").textContent).toBe("");
+  await advance(1);
+  expect(screen.getByRole("status").textContent).toMatch(/loading/i);
+  expect(card()).toBeNull();
+  await app.views[0]?.publish(ready(message(id(1))));
+  expect(card()?.textContent).toContain("Linked body");
+  expect(anchor.hasAttribute("data-preview-loading")).toBe(false);
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(document.activeElement).toBe(anchor);
 });

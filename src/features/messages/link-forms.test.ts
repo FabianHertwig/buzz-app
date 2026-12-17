@@ -37,6 +37,26 @@ it("leaves code spans and blocks alone", () => {
   ).toBeUndefined();
 });
 
+it("keeps a labeled link's label", () => {
+  expect(
+    angleLink(`See [the **docs**](${url}) and [](${url}).`, {
+      url,
+      written: "labeled",
+      occurrence: 0,
+    }),
+  ).toBe(`See [the **docs**](<${url}>) and [](${url}).`);
+  expect(
+    angleLink(`[](${url})`, { url, written: "labeled", occurrence: 0 }),
+  ).toBe(`[](<${url}>)`);
+  expect(
+    angleLink(`[docs](\n  ${url} )`, {
+      url,
+      written: "labeled",
+      occurrence: 0,
+    }),
+  ).toBe(`[docs](\n  <${url}> )`);
+});
+
 it("writes a scheme-less address with its scheme", () => {
   expect(
     angleLink("see www.example.test.", {
@@ -49,7 +69,8 @@ it("writes a scheme-less address with its scheme", () => {
 
 it.each([
   ["a link already in angle brackets", `<${url}>`, "angle"],
-  ["a labeled link whose label differs", `[docs](${url})`, "labeled"],
+  ["a labeled link already in angle brackets", `[docs](<${url}>)`, "labeled"],
+  ["a labeled link with a title", `[docs](${url} "Docs")`, "labeled"],
   ["a different written form than the one asked", `[${url}](${url})`, "bare"],
   ["a link that is not there", "no link", "bare"],
 ] as const)("declines %s", (_name, source, written) => {

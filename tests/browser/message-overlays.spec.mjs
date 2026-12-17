@@ -456,6 +456,7 @@ test("a dialog opened from media review covers the viewer's controls", async ({
 test("comment actions revealed while the drawer slides realign when it settles", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/media-review.html?photo");
   const review = page.getByRole("dialog", {
     name: "Image viewer",

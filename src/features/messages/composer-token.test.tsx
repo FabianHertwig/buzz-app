@@ -18,6 +18,7 @@ import {
   type ComposerToken,
 } from "./composer-token";
 import { mentionDraft, type MentionDraft } from "./mention-draft";
+import { composerMarkdown } from "./composer-markdown";
 
 composerDOMFixture();
 afterEach(cleanup);
@@ -58,9 +59,9 @@ it("copies a bounded, frozen token of a known kind and nothing else", () => {
     { ...folder, label: "x".repeat(257) },
     { ...folder, label: "@\u202enotes" },
     { ...folder, extra: "界".repeat(3000) },
-    { ...folder, kind: "nexus.unknown" },
+    { ...folder, kind: "example.unknown" },
     // Kinds name what a chip is, not the product that made it.
-    { ...folder, kind: "nexus.folder" },
+    { ...folder, kind: "example.folder" },
     { kind: "skill", id: "s", label: "/s", target: "bad" },
     [folder],
   ])
@@ -240,7 +241,7 @@ it("restores a chip only from chip data its snapshot keeps", () => {
   const valid = mentionDraft(token({ source: folder.id, semantic: folder }));
   expect(chips(valid).map((span) => span.token)).toEqual([folder]);
   for (const attrs of [
-    { source: folder.id, semantic: { ...folder, kind: "nexus.unknown" } },
+    { source: folder.id, semantic: { ...folder, kind: "example.unknown" } },
     { source: "@other", semantic: folder },
     // The label is what the chip shows, not the text it stands for.
     { source: folder.label, semantic: folder },
@@ -262,6 +263,30 @@ it("restores a chip only from chip data its snapshot keeps", () => {
   ]) {
     expect(chips(mentionDraft(token(attrs)))).toEqual([]);
   }
+  // A chip of a kind a newer build writes stays as its text, and the chips
+  // this build knows still restore beside it.
+  const newer = mentionDraft(
+    token({ source: folder.id, semantic: folder }, [
+      { type: "text", text: " " },
+      {
+        type: "token",
+        attrs: {
+          source: "**Launch**",
+          semantic: {
+            kind: "plugin",
+            id: "plan",
+            label: "**Launch**",
+            owner: "example/plans",
+            context: "Ship it",
+          },
+        },
+      },
+    ]),
+  );
+  expect(newer.text).toBe(`${folder.id} **Launch**`);
+  expect(chips(newer).map((span) => span.token)).toEqual([folder]);
+  // It is still the literal text: the message doesn't make it bold.
+  expect(composerMarkdown(newer)).toBe(`${folder.id} \\*\\*Launch\\*\\*`);
   // A supported chip in a snapshot rejected for another reason.
   expect(
     chips(

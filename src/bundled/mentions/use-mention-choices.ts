@@ -1,5 +1,9 @@
 import { useNamePreference } from "../../features/profiles/name-preference";
-import { useMentionDirectory } from "./useMentionDirectory";
+import {
+  useMentionDirectory,
+  useProfileEvents,
+  withCurrentHandles,
+} from "./useMentionDirectory";
 import { useMentionArchives } from "../../features/messages/use-mention-archives";
 import {
   useCallback,
@@ -27,14 +31,18 @@ import {
 import { mentionHistory } from "../../features/messages/mention-history";
 import {
   directoryChanges,
+  elsewhereMatches,
   managedByDetail,
   mentionCandidates,
+  offeredElsewhere,
 } from "./mention-candidates";
 import { useListedChannel } from "../../features/relay/listed-channel";
 import { useProfileGeneration } from "../../features/relay/react";
+import { typedPublicKey } from "../../shared/identity/public-key";
 import { useNamesRevision } from "../../features/identity-names/react";
 import { splitChecked } from "../../features/search/checked-first";
 import {
+  namesPending,
   useVerifiedNames,
   withVerifiedNames,
   type VerifiedPerson,
@@ -42,6 +50,7 @@ import {
 import {
   exactMention,
   matchingMentions,
+  namesQuery,
   rankMentions,
   type MentionChoice,
 } from "./mention-ranking";
@@ -63,6 +72,7 @@ function sameMentionFields(a: ChannelSummary, b: ChannelSummary) {
   return true;
 }
 const none: readonly Person[] = [];
+const subscribeNone = () => () => {};
 // Derived once per cached candidate list (see mentionCandidates), so a
 // keystroke reuses labels and keys instead of renaming every member.
 const labeled = new WeakMap<
@@ -233,13 +243,16 @@ export type SpaceEvidence = {
    * list is still loading.
    */
   missingNames: boolean | undefined;
-  /** The directory search for this query settled with no more pages. */
+  /** The full choice set is known: the directory search for this query
+   * settled with no more pages, and no agents from other communities are held. */
   complete: boolean;
 };
 /**
  * Space (README section 5): once every member is named, an exact local name
  * selects at once. Any other exact name needs the full choice set: while the
  * directory search runs, failed, or has more pages, a namesake may be missing.
+ * For one name, a local choice here outranks the owner's agents from other
+ * communities, and they outrank directory results.
  */
 export function spaceMention(
   all: readonly MentionChoice[],
@@ -249,11 +262,20 @@ export function spaceMention(
 ) {
   if (pending) return undefined;
   const choices = matchingMentions(all, query);
+  const isLocal = (c: MentionChoice) => local.has(c.recipient.pubkey);
+  const named = choices.filter((c) => namesQuery(c, query));
+  const among: (c: MentionChoice) => boolean = named.some(
+    (c) => isLocal(c) && !c.elsewhere,
+  )
+    ? (c) => !c.elsewhere
+    : named.some((c) => c.elsewhere)
+      ? (c) => !!c.elsewhere
+      : () => true;
   return (
     (missingNames
       ? undefined
-      : exactMention(choices, query, (c) => local.has(c.recipient.pubkey))) ??
-    (complete ? exactMention(choices, query) : undefined)
+      : exactMention(choices, query, (c) => isLocal(c) && among(c))) ??
+    (complete ? exactMention(choices, query, among) : undefined)
   );
 }
 /**
@@ -276,18 +298,50 @@ export function useMentionChoices(
   const draft = useContext(DraftMentionRoster);
   const roster = draft?.recipients;
   const selected = useContext(SelectedMentionContext);
-  const agents = useAgentChoices(session, !!invite && open);
   // The owner's agents in their other communities; the snapshot is the revision.
   const community = useContext(AgentsContext);
   const fixed = useContext(FixedDirectMessage);
   const revision = useAgentsSnapshot(community);
+  // Offering them needs the owner's agents here for the name rule (README
+  // section 1): load those, as inviting agents does. A closed chooser loads
+  // them too: the composer's picker mounts with it, before the first `@`.
+  const includeLegacy =
+    (open && !!invite) ||
+    elsewhereMatches(
+      session,
+      channelId,
+      invite,
+      roster,
+      community?.joinable(),
+      fixed,
+    );
+  const agents = useAgentChoices(session, includeLegacy);
+  // Until a complete read lists those, they are held, and directory people
+  // with them, for a query one of them matches (README section 6). Only a read
+  // in progress is loading: after a failure, local choices stay usable and
+  // Retry reads again.
+  const held =
+    open &&
+    !agents.complete &&
+    elsewhereMatches(
+      session,
+      channelId,
+      invite,
+      roster,
+      community?.joinable(),
+      fixed,
+      query,
+    );
+  // A closed chooser shows no names, so it must not re-render for every
+  // profile the community loads; each render still reads the current ones.
+  const watchProfiles = open ? session.profiles.subscribe : subscribeNone;
   const profiles = useSyncExternalStore(
-    session.profiles.subscribe,
+    watchProfiles,
     session.profiles.snapshot,
     session.profiles.snapshot,
   );
   const unnamed = useSyncExternalStore(
-    session.profiles.subscribe,
+    watchProfiles,
     () => session.profiles.unnamed?.(),
     () => session.profiles.unnamed?.(),
   );
@@ -337,24 +391,39 @@ export function useMentionChoices(
   const key = JSON.stringify([channelId, invite, query, open, !!roster]);
   const same = installed?.session === session && installed.key === key;
   const carried = same ? installed.people : none;
+  // Shown rows stay while later pages load. They are kept as read and named
+  // again here, so a rename drops their old names from selection.
+  const events = useProfileEvents(
+    session,
+    carried.length ? [...directory.people, ...carried] : directory.people,
+    open,
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new profile event can change a name or handle.
+  const read = useMemo(() => {
+    const known = new Set(directory.people.map((person) => person.pubkey));
+    return withCurrentHandles(
+      session,
+      carried.length
+        ? [
+            ...directory.people,
+            ...carried.filter((person) => !known.has(person.pubkey)),
+          ]
+        : directory.people,
+    );
+  }, [session, directory.people, carried, events]);
   // Searched people the community verified carry their verified names.
-  const verified = useVerifiedNames(session, directory.people, {
+  const verified = useVerifiedNames(session, read, {
     key: query,
     settled: !directory.loading,
   });
   const preference = useNamePreference();
-  const searched = useMemo(
-    () => withVerifiedNames(directory.people, verified, profiles, preference),
-    [directory.people, verified, profiles, preference],
+  const people = useMemo(
+    () => withVerifiedNames(read, verified, profiles, preference),
+    [read, verified, profiles, preference],
   );
-  const people = useMemo(() => {
-    if (!carried.length) return searched;
-    const known = new Set(searched.map((person) => person.pubkey));
-    return [
-      ...searched,
-      ...carried.filter((person) => !known.has(person.pubkey)),
-    ];
-  }, [searched, carried]);
+  // Of the owner's agents from other communities, only an exact public key
+  // changes which are offered, so other keystrokes keep the choice set.
+  const typedKey = typedPublicKey(query);
   const current = useCallback(
     () =>
       namedCandidates(
@@ -364,10 +433,20 @@ export function useMentionChoices(
         roster,
         selected,
         people,
-        community?.joinable(),
+        offeredElsewhere(session, community?.joinable(), typedKey),
         fixed,
       ),
-    [session, channelId, invite, roster, selected, people, community, fixed],
+    [
+      session,
+      channelId,
+      invite,
+      roster,
+      selected,
+      people,
+      community,
+      typedKey,
+      fixed,
+    ],
   );
   // Keys known without the directory search: members and agent choices.
   const localKeys = useCallback(() => {
@@ -377,7 +456,7 @@ export function useMentionChoices(
       invite,
       roster,
       undefined,
-      community?.joinable(),
+      offeredElsewhere(session, community?.joinable(), typedKey),
       fixed,
     );
     const cached = keySets.get(local);
@@ -385,7 +464,7 @@ export function useMentionChoices(
     const keys = new Set(local.map((c) => c.recipient.pubkey));
     keySets.set(local, keys);
     return keys;
-  }, [session, channelId, invite, roster, community, fixed]);
+  }, [session, channelId, invite, roster, community, typedKey, fixed]);
   const { candidates, local } = useMemo(() => {
     // Source revisions invalidate the projection; selection reads them again synchronously.
     void profiles;
@@ -419,10 +498,17 @@ export function useMentionChoices(
     !roster &&
     (list.status === "idle" || list.status === "loading") &&
     !channel?.members;
+  // A read of the agent list that rows wait on: invited agents until the
+  // library lands, and held agents from other communities (README section 6).
+  // The combined agent status is ready once native inventory is, so it alone
+  // misses both. Not `pending`: with native inventory ready, inviting still
+  // lets Space tag a unique local name.
+  const agentsPending = agents.pending && (!!invite || held);
   const pending =
     membersPending ||
     !!draft?.pending ||
-    (!roster && !!invite && agents.pending && agents.status !== "ready");
+    (!roster && !!invite && agents.pending && agents.status !== "ready") ||
+    (held && agents.pending);
   let rows = same ? installed.rows : undefined;
   if (!same && installed) install(undefined);
   // Only choices the query can match; ranking reads no others.
@@ -548,12 +634,19 @@ export function useMentionChoices(
     );
     return [...normalRank(first), ...normalRank(rest)].slice(0, MENTION_ROWS);
   };
-  // Ranked only when read: a full set of installed rows never needs outside choices.
+  // Rows that may arrive after the list installs: the owner's agents from
+  // other communities once no longer held, then directory people, which wait
+  // with them so that local rows stay above (README section 6). Ranked only
+  // when read: a full set of installed rows never needs outside choices.
   let outsideRows: readonly MentionChoice[] | undefined;
   const outside = () =>
-    (outsideRows ??= open
-      ? rank(matches.filter((c) => !local.has(c.recipient.pubkey)))
-      : []);
+    (outsideRows ??=
+      open && !held
+        ? [
+            ...rank(matches.filter((c) => c.elsewhere)),
+            ...rank(matches.filter((c) => !local.has(c.recipient.pubkey))),
+          ]
+        : []);
   // A member a completed read found no profile for has no name to be a namesake.
   // While the member list loads, no member's name is known.
   const missingNames =
@@ -579,16 +672,22 @@ export function useMentionChoices(
     }
   }
   if (rows && rows.length < MENTION_ROWS) {
-    // Append-only: late invited or own agents and directory pages never move
-    // shown rows. Member-list changes keep their installed set until the query
-    // changes.
+    // Append-only: late invited or offered agents and `outside` rows never
+    // move shown rows. Offered agents here come first: they are local.
+    // Member-list changes keep their installed set until the query changes.
     const shown = new Set(rows.map((row) => row.recipient.pubkey));
-    const added = rank(
-      matches.filter((c) =>
-        invite
-          ? c.agent || !local.has(c.recipient.pubkey)
-          : !local.has(c.recipient.pubkey) || (c.agent && !c.member),
-      ),
+    const added = (
+      invite
+        ? rank(matches.filter((c) => c.agent || !local.has(c.recipient.pubkey)))
+        : [
+            ...rank(
+              matches.filter(
+                (c) =>
+                  !c.member && !c.elsewhere && local.has(c.recipient.pubkey),
+              ),
+            ),
+            ...outside(),
+          ]
     )
       .filter((c) => !shown.has(c.recipient.pubkey))
       .slice(0, MENTION_ROWS - rows.length);
@@ -601,7 +700,7 @@ export function useMentionChoices(
         rows,
         people: [
           ...carried,
-          ...people.filter(
+          ...read.filter(
             (person) =>
               addedKeys.has(person.pubkey) &&
               !carried.some((kept) => kept.pubkey === person.pubkey),
@@ -610,11 +709,15 @@ export function useMentionChoices(
       });
     }
   }
+  // Directory people still waiting for their verified names may be
+  // namesakes, so their page is not yet complete.
   const complete =
+    !held &&
     !directory.loading &&
     !directory.error &&
     !directory.more &&
-    !directory.tooShort;
+    !directory.tooShort &&
+    !namesPending(session, directory.people);
   return useMemo(() => {
     const evidence = { pending, missingNames, complete };
     const live = byKey(candidates);
@@ -627,8 +730,13 @@ export function useMentionChoices(
         : archivedMention(session, row.recipient.pubkey)
           ? "Archived"
           : "No longer available. Change your search to refresh choices.";
+      // Keep the claim mark the row was ranked with: withTeams reads the
+      // same keys rankMentions did, or a team jumps an attested agent.
+      const fresh = now ?? row;
+      const attested = !fresh.owned && row.attested;
       return {
-        ...(now ?? row),
+        ...fresh,
+        ...(attested ? { owned: true, attested } : {}),
         disabled: reason,
         member: now?.member ?? row.member,
       };
@@ -640,11 +748,14 @@ export function useMentionChoices(
       managedBy,
       list,
       agents,
+      /** Whether this chooser reads the legacy agent library; Retry rereads it. */
+      includeLegacy,
       channel,
       roster,
       candidates,
       pending,
       missingNames,
+      agentsPending,
       archives,
       spaceId: spaceMention(candidates, local, query, evidence),
       canSelect: (pubkey: string, space = false) => {
@@ -675,9 +786,11 @@ export function useMentionChoices(
     managedBy,
     list,
     agents,
+    includeLegacy,
     channel,
     roster,
     pending,
+    agentsPending,
     query,
     current,
     complete,

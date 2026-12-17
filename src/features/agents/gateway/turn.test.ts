@@ -42,6 +42,7 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: "c".repeat(64),
       thread_id: ROOT,
+      trigger: "mention",
     });
     expect(Object.isFrozen(turn)).toBe(true);
   });
@@ -67,6 +68,7 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: "c".repeat(64),
       thread_id: ROOT,
+      trigger: "mention",
     });
     expect(
       turnContextFor({ type: "watch", event: upper } as Trigger, {
@@ -77,10 +79,16 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: "c".repeat(64),
       thread_id: ROOT,
+      trigger: "watch",
     });
     expect(
       turnContextFor({ ...wake, root: ROOT.toUpperCase() }, { flat: NOT_FLAT }),
-    ).toEqual({ channel_id: CHANNEL, message_id: null, thread_id: ROOT });
+    ).toEqual({
+      channel_id: CHANNEL,
+      message_id: null,
+      thread_id: ROOT,
+      trigger: "attention",
+    });
   });
 
   it("roots a top-level mention's thread at itself, and a flat DM has none", () => {
@@ -97,6 +105,7 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: "c".repeat(64),
       thread_id: null,
+      trigger: "mention",
     });
   });
 
@@ -108,6 +117,7 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: "c".repeat(64),
       thread_id: ROOT,
+      trigger: "mention",
     });
     expect(
       turnContextFor(mention, {
@@ -145,9 +155,13 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: null,
       thread_id: ROOT,
+      trigger: "attention",
     });
     const handoff = { ...wake, type: "plugin", from: {} } as unknown as Trigger;
-    expect(turnContextFor(handoff, { flat: NOT_FLAT }).message_id).toBeNull();
+    expect(turnContextFor(handoff, { flat: NOT_FLAT })).toMatchObject({
+      message_id: null,
+      trigger: "plugin",
+    });
     const plugin = {
       ...wake,
       type: "plugin",
@@ -158,6 +172,7 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: null,
       thread_id: null,
+      trigger: "plugin",
     });
   });
 
@@ -166,10 +181,12 @@ describe("turnContextFor", () => {
       { type: "watch", event: event(), slug: "watch/w" } as unknown as Trigger,
       { wake, flat: NOT_FLAT },
     );
+    // Same message as a mention of that event: the trigger tells them apart.
     expect(turn).toEqual({
       channel_id: CHANNEL,
       message_id: "c".repeat(64),
       thread_id: ROOT,
+      trigger: "watch",
     });
   });
 
@@ -186,6 +203,7 @@ describe("turnContextFor", () => {
       channel_id: CHANNEL,
       message_id: "c".repeat(64),
       thread_id: null,
+      trigger: "watch",
     });
   });
 
@@ -201,6 +219,7 @@ describe("turnContextFor", () => {
         channel_id: CHANNEL,
         message_id: null,
         thread_id: ROOT,
+        trigger: trigger.type,
       });
   });
 
@@ -209,6 +228,7 @@ describe("turnContextFor", () => {
       channel_id: null,
       message_id: null,
       thread_id: null,
+      trigger: "timer",
     });
   });
 

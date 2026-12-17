@@ -34,6 +34,21 @@ describe("previewable", () => {
     ])
       expect(wantsCard(url), url).toBe(false);
   });
+  it("leaves links to files without a card, since they have no page", () => {
+    for (const url of [
+      "https://upload.wikimedia.org/wikipedia/commons/a/a9/Example.jpg",
+      "https://www.w3.org/WAI/dummy.PDF",
+      "https://example.com/release.zip?download=1",
+    ])
+      expect(wantsCard(url), url).toBe(false);
+    for (const url of [
+      "https://example.com/blog/v1.2-released",
+      "https://example.com/.well-known/",
+      "https://example.com/pdf",
+      "https://example.com/index.html",
+    ])
+      expect(wantsCard(url), url).toBe(true);
+  });
 });
 
 describe("createLoader", () => {

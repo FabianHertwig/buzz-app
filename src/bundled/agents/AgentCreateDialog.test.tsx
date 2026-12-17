@@ -328,12 +328,14 @@ it("cancels an in-flight Gloopy swap before switching to Emoji", async () => {
     cancel: ReturnType<typeof vi.fn>;
     finished: Promise<void>;
   }[] = [];
-  Element.prototype.animate = vi.fn(() => {
+  Element.prototype.animate = vi.fn((keyframes) => {
     const animation = {
       cancel: vi.fn(),
       finished: new Promise<void>(() => {}),
     };
-    animations.push(animation);
+    // Motion v15 starts WAAPI opacity animations for the backdrop crossfade
+    // synchronously; track only the swap's keyframe-array animations.
+    if (Array.isArray(keyframes)) animations.push(animation);
     return animation as unknown as Animation;
   });
   const { dialog, user } = setup([echo]);
@@ -1924,10 +1926,22 @@ it("shows a failed create's error in view, stays open, and lets it be tried agai
   const scrollIntoView = vi.fn();
   Element.prototype.scrollIntoView = scrollIntoView;
   let attempts = 0;
+  const failure = new Error("Credential store refused");
+  const recover = vi.fn();
   const { agents, onCreated, onClose, dialog, user } = setup(
-    [echo],
+    [
+      {
+        ...echo,
+        SetupErrorAction: ({ error }: { error: unknown }) =>
+          error === failure ? (
+            <button type="button" onClick={recover}>
+              Manage credentials
+            </button>
+          ) : null,
+      },
+    ],
     async () => {
-      if (++attempts === 1) throw new Error("Credential store refused");
+      if (++attempts === 1) throw failure;
       return made;
     },
   );
@@ -1945,11 +1959,41 @@ it("shows a failed create's error in view, stays open, and lets it be tried agai
   expect(within(dialog).getByLabelText("Name")).toHaveValue("Nova");
   expect(onCreated).not.toHaveBeenCalled();
   expect(onClose).not.toHaveBeenCalled();
+  await user.click(
+    within(alert).getByRole("button", { name: "Manage credentials" }),
+  );
+  expect(recover).toHaveBeenCalledOnce();
 
   await user.click(createButton());
   expect(agents.create).toHaveBeenCalledTimes(2);
   await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(made));
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("closes when a failed create's action asks, so it does not cover where that leads", async () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  const { onClose, dialog, user } = setup(
+    [
+      {
+        ...echo,
+        SetupErrorAction: ({ close }: { close?(): void }) => (
+          <button type="button" onClick={close}>
+            Open account settings
+          </button>
+        ),
+      },
+    ],
+    async () => {
+      throw new Error("Account refused");
+    },
+  );
+  await user.type(within(dialog).getByLabelText("Name"), "Nova");
+  await user.click(createButton());
+  await user.click(
+    await screen.findByRole("button", { name: "Open account settings" }),
+  );
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
 it("clears a shown error when the name changes", async () => {

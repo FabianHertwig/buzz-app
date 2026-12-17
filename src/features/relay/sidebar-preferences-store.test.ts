@@ -1437,3 +1437,76 @@ it("keeps authoritative reconciliation behind an admitted rename", async () => {
     store.dispose();
   }
 });
+
+it("skips a queued rename whose caller cancelled before it dispatched", async () => {
+  const held = deferred<SidebarPreferences>();
+  const renamed: SidebarPreferences = {
+    ...data,
+    sections: [{ id: "work", name: "Renamed", order: 0 }],
+  };
+  const rename = vi.fn().mockImplementationOnce(() => held.promise);
+  const store = createSidebarPreferencesStore({
+    available: true,
+    read: async () => data,
+    renameSection: rename,
+  });
+  try {
+    await store.queries.ensure();
+    const first = store.queries.renameSection("work", "Renamed");
+    await vi.waitFor(() => expect(rename).toHaveBeenCalledOnce());
+    const caller = new AbortController();
+    const second = store.queries.renameSection(
+      "work",
+      "Again",
+      undefined,
+      caller.signal,
+    );
+    caller.abort(new Error("cancelled"));
+    held.resolve(renamed);
+    await first;
+    await expect(second).rejects.toThrow("cancelled");
+    expect(rename).toHaveBeenCalledOnce();
+    expect(store.queries.snapshot().data?.sections[0]?.name).toBe("Renamed");
+  } finally {
+    held.resolve(data);
+    store.dispose();
+  }
+});
+
+it("skips a queued creation whose caller cancelled without marking it uncertain", async () => {
+  const held = deferred<SidebarPreferences>();
+  const create = vi.fn().mockImplementationOnce(() => held.promise);
+  const read = vi.fn(async () => data);
+  const store = createSidebarPreferencesStore({
+    available: true,
+    read,
+    write: async () => data,
+    writeStar: async () => [],
+    createSection: create,
+  });
+  try {
+    await store.queries.ensure();
+    const first = store.queries.createSection({ id: "one", name: "One" });
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const caller = new AbortController();
+    const second = store.queries.createSection(
+      { id: "two", name: "Two" },
+      caller.signal,
+    );
+    caller.abort(new Error("cancelled"));
+    held.resolve({
+      ...data,
+      sections: [...data.sections, { id: "one", name: "One", order: 1 }],
+    });
+    await first;
+    await expect(second).rejects.toThrow("cancelled");
+    expect(create).toHaveBeenCalledOnce();
+    const reads = read.mock.calls.length;
+    await flush();
+    expect(read.mock.calls.length).toBe(reads);
+    expect(store.queries.sectionCreationWritable).toBe(true);
+  } finally {
+    held.resolve(data);
+    store.dispose();
+  }
+});
