@@ -219,7 +219,9 @@ export type InlineRenderer = Readonly<{
 /** How a link appeared in the message source. */
 export type LinkWritten = "bare" | "angle" | "labeled";
 
-/** Link presentation only. The host retains the anchor, destination and activation. */
+/** Link presentation only. The host retains the anchor, destination and activation.
+ * A `buzz://plugin?id=<id>` link goes only to plugin `<id>`'s renderers, then
+ * the host's, whatever another plugin's `order`. */
 export type LinkRenderer = Readonly<{
   id: string;
   title: string;
@@ -314,7 +316,11 @@ export type LinkPreviewStatus = "checking" | "ready" | "needs-setup";
  *
  * With `drafts`, the card also previews the link while it is still in the
  * composer, so the author can remove it before sending. A card for a link
- * whose winning renderer doesn't set it waits until the message is sent. */
+ * whose winning renderer doesn't set it waits until the message is sent.
+ *
+ * Besides HTTPS links, a renderer is offered `buzz://plugin?id=<id>` links,
+ * the same way as a `LinkRenderer`: only plugin `<id>` may claim them. Hosts
+ * that predate this offer only HTTPS links. */
 export type LinkPreviewRenderer = Readonly<{
   id: string;
   title: string;
@@ -515,14 +521,47 @@ export type MessageAction = Readonly<{
   /** Sorts the action among the other plugin actions of its group, and among
    * toolbar actions; lower first, then by contribution key. Defaults to 0. */
   order?: number;
-  /** Mounted on activation, or inside the menu for `menu`; call close() to dismiss. */
+  /** Mounted on activation, or inside the menu for `menu`; call close() to
+   * dismiss. A `menu` component of an action with `popover` also gets
+   * `openPopover`. */
   component: ComponentType<
     TargetOpener & {
       message: ChannelMessage;
       session: RelaySession;
       close(): void;
+      /** Shows this action's `popover` beside `from`, the menu item that
+       * asked, once the menu has closed. Ignored once the menu is gone or
+       * when `from` isn't on the page. Absent on older hosts, outside the
+       * message menu, and on actions without `popover`. */
+      openPopover?: ((from: Element) => void) | undefined;
     }
   >;
+  /**
+   * A short form for the message, such as a custom value after a menu
+   * component's presets. Only a `menu` action can have one, and its
+   * component opens it by calling `openPopover(from)` from a menu item that
+   * closes the menu, with that item. The host reads where the item is at
+   * that call, then draws the popover beside that spot once the menu has
+   * closed, with `title` as its heading and accessible name. It moves with
+   * the message as the timeline scrolls. The host owns its dismissal (Escape
+   * or a press outside), focus and teardown: it closes when the component
+   * calls `close()`, the action stops matching, the row goes away, the
+   * conversation is hidden or another of the row's actions opens. The plugin
+   * owns the title and the content. Pure presentation: it grants no
+   * authority beyond what the component already holds. Hosts that support
+   * it set `conversation.messageActionPopovers`; older hosts ignore it and
+   * never pass `openPopover`.
+   */
+  popover?: Readonly<{
+    title: string;
+    component: ComponentType<
+      TargetOpener & {
+        message: ChannelMessage;
+        session: RelaySession;
+        close(): void;
+      }
+    >;
+  }>;
   /**
    * Optional presentation beside the message timestamp, such as a state mark.
    * Rendered only while `matches` passes: hiding the menu entry hides the mark.

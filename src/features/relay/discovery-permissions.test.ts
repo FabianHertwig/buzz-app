@@ -135,7 +135,7 @@ it.each(["guest", "member"])(
     const fresh = eventDto(publicMetadata);
     expect(fresh).not.toBe(publicMetadata);
     expect(fresh.id).toBe(publicMetadata.id);
-    state.resume(id, fresh);
+    state.resumeAccepted(id, [fresh]);
     expect(state.canAccess(id)).toBe(true);
     expect(state.canParticipate(id)).toBe(false);
     expect(state.canWrite(id)).toBe(false);
@@ -145,21 +145,20 @@ it.each(["guest", "member"])(
       metadata(relay, id, "Private", 20, [["private"], ["t", "stream"]]),
     );
     expect(state.canAccess(id)).toBe(false);
-    state.resume(id, publicMetadata); // An older public snapshot cannot reopen it.
+    state.resumeAccepted(id, [publicMetadata]); // An older public snapshot cannot reopen it.
     expect(state.canAccess(id)).toBe(false);
-    state.resume(
-      id,
+    state.resumeAccepted(id, [
       metadata(viewer, id, "Forged", 30, [["public"], ["t", "stream"]]),
-    );
+    ]);
     expect(state.canAccess(id)).toBe(false);
     const reopened = details("guest", 30);
     state.accept(reopened);
-    state.resume(id, reopened);
+    state.resumeAccepted(id, [reopened]);
     expect(state.canAccess(id)).toBe(true);
     expect(state.canParticipate(id)).toBe(false);
     state.deny(id);
     expect(state.canAccess(id)).toBe(false);
-    state.resume(id, reopened);
+    state.resumeAccepted(id, [reopened]);
     state.denyAll();
     expect(state.canAccess(id)).toBe(false);
     state.accept(roster("member", 40));

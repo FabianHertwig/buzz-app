@@ -357,6 +357,7 @@ import {
 import type {
   Agent,
   AgentAddedTab,
+  AgentRemoval,
   AgentAvatarSource,
   AgentChange,
   AgentCommunities,
@@ -1069,7 +1070,7 @@ export class AgentsService extends Service implements Agents {
    * the state. */
   private unarchiving: Set<AgentKey>;
   /** Each Delete running, by pubkey, so pressing it again joins it. */
-  private deleting = new Map<string, Promise<void>>();
+  private deleting = new Map<string, Promise<AgentRemoval>>();
   /** Why each hosted agent's provider couldn't remove it after its Delete
    * archived it, by session scope, then pubkey. */
   private stranded = new Map<string, Map<string, string>>();
@@ -6847,10 +6848,12 @@ export class AgentsService extends Service implements Agents {
     return this.retypePlan(identity, kinds.get(identity.type), kind).preview;
   }
 
-  async remove(key: AgentKey): Promise<void> {
+  async remove(key: AgentKey): Promise<AgentRemoval | undefined> {
     const pubkey = pubkeyOf(key);
-    if (!this.identities.some((identity) => identity.pubkey === pubkey))
-      return this.removeHosted(pubkey);
+    if (!this.identities.some((identity) => identity.pubkey === pubkey)) {
+      await this.removeHosted(pubkey);
+      return undefined;
+    }
     const running = this.deleting.get(pubkey);
     if (running) return running;
     const work = this.removeLocal(pubkey).finally(() =>
@@ -6916,13 +6919,14 @@ export class AgentsService extends Service implements Agents {
     const here = rows.filter((member) => originOf(member.relay) === shown);
     const left: Member[] = [];
     const reasons: string[] = [];
+    const unchecked: string[] = [];
     let offline = false;
     for (const member of [
       ...rows.filter((row) => !here.includes(row)),
       ...here,
     ]) {
       if (left.length && here.includes(member)) continue;
-      const departed = await this.depart(member, true);
+      const departed = await this.depart(member, true, unchecked);
       if (departed === "done") continue;
       left.push(member);
       if (departed === "offline") offline = true;
@@ -6959,6 +6963,7 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         `${identity.name} was deleted, but Buzz couldn't clear it as your Bestie in ${failed.join(", ")}. Open Bestie to choose another.`,
       );
+    return { unchecked };
   }
   /** Archives the config channel in the agent's home community, which it is
    * no longer a member of. Nothing to do when its config never synced. */
@@ -6987,6 +6992,8 @@ export class AgentsService extends Service implements Agents {
   private async depart(
     member: Member,
     deleting = false,
+    /** Collects channels Delete couldn't check, for its result. */
+    unchecked?: string[],
   ): Promise<"done" | "offline" | { failed: string }> {
     const native = this.native;
     const binding = this.bindingOf(member);
@@ -7002,7 +7009,7 @@ export class AgentsService extends Service implements Agents {
         ]);
         // Only an owner proves ownership with a proof issued now; its key,
         // still here, force-republishes its own profile naming that owner.
-        await leaveCommunity(
+        const skipped = await leaveCommunity(
           binding.session,
           pubkey,
           signal,
@@ -7023,6 +7030,7 @@ export class AgentsService extends Service implements Agents {
               }
             : undefined,
         );
+        unchecked?.push(...skipped);
         await unshare(binding.session, binding.viewer, pubkey, signal);
         await deleteAgentRecord(
           binding.session,
@@ -10146,7 +10154,8 @@ async function importedTeamId(team: OldTeam, scope: string) {
 
 /** As harness Delete does: leaves every channel, then archives the identity so
  * it drops out of member lists and mention suggestions. Rejects unless each is
- * confirmed. */
+ * confirmed. Resolves with the channels it couldn't check (see
+ * `removeAgentFromChannels`). */
 async function leaveCommunity(
   session: RelaySession,
   pubkey: string,
@@ -10154,8 +10163,9 @@ async function leaveCommunity(
   leave: (channelId: string) => Promise<unknown>,
   owner?: OwnerConsent,
 ) {
-  await removeAgentFromChannels(session, pubkey, signal, leave);
+  const result = await removeAgentFromChannels(session, pubkey, signal, leave);
   await archiveAgent(session, pubkey, signal, owner);
+  return result?.unchecked ?? [];
 }
 /** `text` ending as a sentence, to go inside a longer message. */
 function sentence(text: string) {

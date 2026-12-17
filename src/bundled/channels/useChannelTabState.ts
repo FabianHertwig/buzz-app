@@ -634,7 +634,13 @@ export function useChannelTabState(
   cached = false,
 ) {
   const store = storeOf(session);
-  const channels = useSyncExternalStore(store.subscribe, store.snapshot);
+  const key = keyOf(page, channelId ?? "");
+  // This workspace's own state only: another channel's tab or visit change, such
+  // as a prune after navigating, leaves it, and everything it renders, alone.
+  const state = useSyncExternalStore(
+    store.subscribe,
+    () => store.snapshot()[key] ?? empty,
+  );
   useLayoutEffect(() => {
     if (!navigation?.snapshot().retainedVisits) return;
     const prune = () => {
@@ -645,7 +651,6 @@ export function useChannelTabState(
     return navigation.subscribe(prune);
   }, [navigation, store]);
   const snapshot = store.snapshot;
-  const key = keyOf(page, channelId ?? "");
   const presented = useRef<{
     session: RelaySession;
     cached: boolean;
@@ -693,7 +698,6 @@ export function useChannelTabState(
   }, [session, store, key, cached]);
   // Retain descriptors across navigation, but protect only a mounted workspace.
   useLayoutEffect(() => store.mount(key), [key, store]);
-  const state = channels[key] ?? empty;
   const update = useCallback(
     (change: (previous: State) => State) => store.update(key, change),
     [key, store],

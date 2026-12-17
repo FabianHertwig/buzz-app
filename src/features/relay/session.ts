@@ -104,6 +104,7 @@ import {
 } from "./activity-storage";
 import { createActivityUnread } from "./activity-unread";
 import { bindRelayActivity } from "./activity-binding";
+import { nipRsSettled } from "./activity-carryover";
 import {
   createShadowComparer,
   emptyShadowSummary,
@@ -1713,6 +1714,8 @@ export function createRelaySession(
           relayAuthor: transport.relayAuthor,
           archiveAuthority: transport.archiveAuthority,
           channelIdentity: transport.channelIdentity,
+          membershipAuthority: transport.membershipAuthority,
+          relayCommunity: transport.readState?.communityId,
           ...(transport.liveLag !== undefined
             ? { liveLag: transport.liveLag }
             : {}),
@@ -2027,9 +2030,7 @@ export function createRelaySession(
       : undefined;
   if (relayActivity) {
     const syncNipRsSettled = () => {
-      const sync = reads.snapshot();
-      if (sync.capability === "unsupported" || sync.completeness !== "unknown")
-        relayActivity.setNipRsSettled(true);
+      if (nipRsSettled(reads.snapshot())) relayActivity.setNipRsSettled(true);
     };
     syncNipRsSettled();
     const stopNipRsSettled = reads.subscribe(syncNipRsSettled);
@@ -2492,8 +2493,9 @@ export function createRelaySession(
               ? error.message
               : "Mention rejected before dispatch",
           );
+    let verified: string | undefined;
     try {
-      await preflightMentions(event, signal, waits);
+      verified = await preflightMentions(event, signal, waits);
     } catch (error) {
       throw rejected(error);
     }
@@ -2504,6 +2506,18 @@ export function createRelaySession(
           generation !== liveGeneration ||
           epoch !== accessEpoch ||
           cleared !== cacheClearEpoch
+        )
+          throw new PublishDeferred(MEMBERSHIP_MOVED);
+        // The signer the preflight verified must still be the settled one:
+        // metadata naming another authority puts the channel in transition
+        // without revoking access, and the members held then are no answer.
+        const channelId = event.tags.find(([name]) => name === "h")?.[1];
+        const now = channelId
+          ? channels.queries.membership?.(channelId)
+          : undefined;
+        if (
+          verified !== undefined &&
+          (now?.signer !== verified || now.status !== "settled")
         )
           throw new PublishDeferred(MEMBERSHIP_MOVED);
         validateMentionEvent(event);
@@ -2520,7 +2534,7 @@ export function createRelaySession(
     event: EventData,
     signal?: AbortSignal,
     waits = false,
-  ) {
+  ): Promise<string | undefined> {
     validateMentionEvent(event);
     if (event.kind !== 9 || !event.tags.some(([name]) => name === "p")) return;
     if (!transport) throw new Error("Relay is unavailable");
@@ -2529,60 +2543,122 @@ export function createRelaySession(
     const epoch = accessEpoch;
     const generation = liveGeneration;
     const cleared = cacheClearEpoch;
-    const events = await requests
-      .readMentionRoster(
-        {
-          kinds: [39002],
-          consistency: "strong",
-          authors: [transport.relayAuthor],
-          "#d": [channelId],
-          limit: 1,
-        },
-        waits ? "background" : "foreground",
-        signal,
+    // NIP-MA: the roster is the signer's whose chain discovery reached, once it
+    // has caught up. A list applied below can move the chain (a handoff names
+    // the next authority), so the check repeats against the signer it moved
+    // to: the handoff list says who was a member before, not now.
+    for (let attempt = 0; ; attempt++) {
+      const signer = await settledSigner(channelId, signal, waits);
+      const events = await requests
+        .readMentionRoster(
+          {
+            kinds: [39002],
+            consistency: "strong",
+            authors: [signer],
+            "#d": [channelId],
+            limit: 1,
+          },
+          waits ? "background" : "foreground",
+          signal,
+        )
+        .catch((error: unknown) => {
+          if (!waits || closed || signal?.aborted || !isTransientFailure(error))
+            throw error;
+          throw new PublishDeferred(
+            error instanceof Error ? error.message : "Relay read failed",
+          );
+        });
+      signal?.throwIfAborted();
+      if (
+        closed ||
+        epoch !== accessEpoch ||
+        generation !== liveGeneration ||
+        cleared !== cacheClearEpoch
       )
-      .catch((error: unknown) => {
-        if (!waits || closed || signal?.aborted || !isTransientFailure(error))
-          throw error;
-        throw new PublishDeferred(
-          error instanceof Error ? error.message : "Relay read failed",
+        throw new PublishDeferred(MEMBERSHIP_MOVED);
+      // Transport verifies signatures. Require positive evidence at this exact
+      // authority/coordinate; an empty or failed read is unknown, never permission.
+      const roster = events[0];
+      const coordinates = roster?.tags.filter(([name]) => name === "d");
+      if (
+        events.length !== 1 ||
+        !roster ||
+        roster.kind !== 39002 ||
+        roster.pubkey !== signer ||
+        !hasTag(roster, "d", channelId) ||
+        coordinates?.length !== 1 ||
+        coordinates[0]?.length !== 2
+      )
+        throw new Error(
+          "Could not verify current channel membership; refresh and retry",
         );
-      });
-    signal?.throwIfAborted();
-    if (
-      closed ||
-      epoch !== accessEpoch ||
-      generation !== liveGeneration ||
-      cleared !== cacheClearEpoch
-    )
-      throw new PublishDeferred(MEMBERSHIP_MOVED);
-    // Transport verifies signatures. Require positive evidence at this exact
-    // authority/coordinate; an empty or failed read is unknown, never permission.
-    const roster = events[0];
-    const coordinates = roster?.tags.filter(([name]) => name === "d");
-    if (
-      events.length !== 1 ||
-      !roster ||
-      roster.kind !== 39002 ||
-      roster.pubkey !== transport.relayAuthor ||
-      !hasTag(roster, "d", channelId) ||
-      coordinates?.length !== 1 ||
-      coordinates[0]?.length !== 2
-    )
-      throw new Error(
-        "Could not verify current channel membership; refresh and retry",
-      );
-    accept([roster]);
-    validateMentionEvent(event); // A newer live removal beats an older read result.
-    if (
-      !hasTag(roster, "p", transport.viewer) ||
-      event.tags.some(
-        ([name, key]) => name === "p" && !hasTag(roster, "p", key ?? ""),
+      accept([roster]);
+      // The answer comes first: applying a handoff replaces the members held
+      // with a list that is no longer current, so recipients are not judged
+      // by it until the chain says whose list is.
+      const now = channels.queries.membership?.(channelId);
+      if (now && (now.signer !== signer || now.status !== "settled")) {
+        // The list moved the chain, or the signer's own list is still owed.
+        if (attempt >= MENTION_HOPS)
+          throw new PublishDeferred(MEMBERSHIP_MOVED);
+        continue;
+      }
+      validateMentionEvent(event); // A newer live removal beats an older read result.
+      // The recipients are judged by the roster discovery holds after applying
+      // this response, never the raw one: a list discovery refused already put
+      // the channel in transition above.
+      const held = channels.appliedRoster(channelId);
+      if (!held || held.pubkey !== signer)
+        throw new PublishDeferred(
+          "Could not verify current channel membership; refresh and retry",
+        );
+      if (
+        !hasTag(held, "p", transport.viewer) ||
+        event.tags.some(
+          ([name, key]) => name === "p" && !hasTag(held, "p", key ?? ""),
+        )
       )
-    )
-      throw new Error(
-        "A selected recipient is no longer a channel member; remove them or refresh membership",
+        throw new Error(
+          "A selected recipient is no longer a channel member; remove them or refresh membership",
+        );
+      return now ? signer : undefined;
+    }
+  }
+  const MENTION_HOPS = 4;
+  /** The key to ask for this channel's roster: the signer discovery's chain
+   * reached, after following the chain to what the relay says. A channel
+   * still in transition has no answer: the check defers. */
+  async function settledSigner(
+    channelId: string,
+    signal: AbortSignal | undefined,
+    waits: boolean,
+  ) {
+    const queries = channels.queries;
+    if (!queries.membership)
+      return (
+        queries.get?.(channelId)?.membershipAuthority ??
+        transport?.relayAuthor ??
+        ""
       );
+    if (queries.membership(channelId)?.status !== "settled")
+      await queries
+        .settleMembership?.([channelId], {
+          ...(signal ? { signal } : {}),
+          consistency: "strong",
+        })
+        .catch((error: unknown) => {
+          if (!waits || closed || signal?.aborted || !isTransientFailure(error))
+            throw error;
+          throw new PublishDeferred(
+            error instanceof Error ? error.message : "Relay read failed",
+          );
+        });
+    const answer = queries.membership(channelId);
+    if (answer?.status !== "settled")
+      throw new PublishDeferred(
+        "Channel membership is changing; refresh and retry",
+      );
+    return answer.signer;
   }
   const channelWrites = createChannelWrites(
     writes?.outbox,
@@ -2632,6 +2708,7 @@ export function createRelaySession(
     { read: (filters, settings) => readVerified(filters, settings, false) },
     transport?.channelIdentity === true,
     transport?.memberAdministration,
+    transport?.membershipAuthority === true,
   );
   startingChannel = (id) => channelWrites.starting(id);
   cancelPendingRosterReads = channelWrites.cancelPendingRosterReads;
@@ -3846,6 +3923,9 @@ export function createRelaySession(
       relayActivity && activityMode !== "off"
         ? {
             mode: activityMode,
+            get carried() {
+              return relayActivity.isCarried;
+            },
             snapshot: relayActivity.snapshot,
             subscribe: relayActivity.subscribe,
           }
@@ -5120,15 +5200,63 @@ export function createRelaySession(
     }
   };
   const stopWarmPreferences = sidebarPreferences.queries.subscribe(warmRoster);
+  const mutedPreference = () => {
+    const preferences = sidebarPreferences.queries.snapshot();
+    // A relay without sidebar preferences has no mutes to move.
+    if (preferences.status === "unsupported") return new Set<string>();
+    return preferences.status === "ready" && !preferences.cached
+      ? new Set(preferences.data?.muted ?? [])
+      : undefined;
+  };
+  const followerMutedPreference = () => {
+    const preferences = sidebarPreferences.queries.snapshot();
+    if (preferences.status === "unsupported") return new Set<string>();
+    // After an initial confirmed read, `setMute()` can still succeed while
+    // `status` stays `"error"` from a failed refresh (`!cached && data`).
+    return !preferences.cached && preferences.data
+      ? new Set(preferences.data.muted)
+      : undefined;
+  };
   relayBinding =
     relayActivity &&
     bindRelayActivity({
       store: relayActivity,
-      viewer: transport?.viewer ?? "",
-      channels: () =>
-        channels.queries.list().channels.map((channel) => channel.id),
+      followerMuted: followerMutedPreference,
+      source: {
+        viewer: transport?.viewer ?? "",
+        base: unread.capability,
+        planCarryover: unread.planCarryover,
+        subscribeEvidence: unread.subscribeEvidence,
+        muted: mutedPreference,
+        channels: () =>
+          channels.queries
+            .list()
+            .channels.filter(
+              (channel) =>
+                !channel.huddle &&
+                !channel.metadataPending &&
+                !channel.archived &&
+                (channel.channelType === "dm" || !channel.hidden) &&
+                viewerMember(channel, transport?.viewer ?? ""),
+            )
+            .map((channel) => ({
+              id: channel.id,
+              dm: channel.channelType === "dm",
+            })),
+        // Wait for a complete roster AND all channel metadata so archived/hidden
+        // status is known before carryover commits.
+        confirmed: () => {
+          const list = channels.queries.list();
+          return (
+            list.rosterAsOf !== undefined &&
+            !list.channels.some((channel) => channel.metadataPending)
+          );
+        },
+      },
       subscribeRoster: (listener) =>
         channels.queries.subscribeList(listener, { traffic: false }),
+      subscribeMuted: (listener) =>
+        sidebarPreferences.queries.subscribe(listener),
     });
   const shadowComparer =
     relayActivity && activityMode !== "off"
@@ -5165,6 +5293,7 @@ export function createRelaySession(
                       ? "solo"
                       : "channel",
                 muted: muted.has(channel.id),
+                name: channel.name,
               }));
           },
           subscribeMembers: (listener) =>
@@ -5206,6 +5335,14 @@ export function createRelaySession(
                 };
               })()
             : {}),
+          ...(quietAgents
+            ? {
+                quietAgents: (channelId: string, rootId?: string) =>
+                  Boolean(quietAgents.match(channelId, rootId)),
+              }
+            : {}),
+          otherDeviceRead: (channelId, rootId) =>
+            reads.hasRemoteOnlyFrontier(channelId, rootId),
         })
       : undefined;
   const stopShadowReport =
@@ -5218,20 +5355,26 @@ export function createRelaySession(
                   relay: relayActivity.relayStatus,
                   carryover: relayActivity.isCarried ? "done" : "held",
                   summary: shadowComparer.snapshot(),
+                  health: relayActivity.healthSnapshot(),
+                  recentMismatches: shadowComparer.recentMismatches(),
                 }),
                 subscribe: (listener) => {
                   let lastStatus = relayActivity.relayStatus;
                   let lastCarried = relayActivity.isCarried;
+                  let lastHealth = relayActivity.healthVersion;
                   const stopStore = relayActivity.subscribe(() => {
                     const nextStatus = relayActivity.relayStatus;
                     const nextCarried = relayActivity.isCarried;
+                    const nextHealth = relayActivity.healthVersion;
                     if (
                       nextStatus === lastStatus &&
-                      nextCarried === lastCarried
+                      nextCarried === lastCarried &&
+                      nextHealth === lastHealth
                     )
                       return;
                     lastStatus = nextStatus;
                     lastCarried = nextCarried;
+                    lastHealth = nextHealth;
                     listener();
                   });
                   const stopComparer = shadowComparer.subscribe(listener);

@@ -8723,6 +8723,31 @@ it.each([
   },
 );
 
+it("leaves no hook bridge open when thread setup fails", async () => {
+  const close = vi.fn(async () => {});
+  const serve = vi.fn(async () => ({
+    url: "http://127.0.0.1:1/mcp",
+    headers: [],
+    close,
+    closed: new Promise<void>(() => {}),
+  }));
+  const f = fixture([], undefined, false, {}, undefined, {
+    serve,
+    run: async () => ({}),
+  });
+  Object.assign(f.process, {
+    toolCredential: async () => {
+      throw new Error("No credential");
+    },
+  });
+  await f.runtime.run(f.delivery("@Codex hi"));
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Needs attention"),
+  );
+  // The host caps its MCP servers, so one left open is lost until reload.
+  expect(close).toHaveBeenCalledTimes(serve.mock.calls.length);
+});
+
 it("keeps interrupting an idle existing conversation a no-op", async () => {
   const f = fixture();
   const delivery = f.delivery("first");

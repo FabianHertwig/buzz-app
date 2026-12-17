@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { AgentArchiveRetry, AgentDelete, AgentRemoveHere } from "./AgentManage";
 import type { Agent, Agents } from "./service";
 
@@ -52,6 +53,31 @@ it("deletes after confirming, and keeps the dialog open with the error when Dele
   await user.click(screen.getByRole("button", { name: "Delete" }));
   await vi.waitFor(() => expect(onRemoved).toHaveBeenCalledOnce());
   expect(remove).toHaveBeenCalledWith(agent.key);
+});
+
+it("tells the owner when Delete left channels it could no longer open", async () => {
+  const user = userEvent.setup();
+  const remove = vi
+    .fn<Agents["remove"]>()
+    .mockResolvedValue({ unchecked: ["a", "b"] });
+  const onRemoved = vi.fn();
+  render(
+    <ToastProvider>
+      <AgentDelete
+        agents={{ remove, memberships: () => [] } as unknown as Agents}
+        agent={agent}
+        onRemoved={onRemoved}
+      />
+    </ToastProvider>,
+  );
+  await user.click(screen.getByRole("button", { name: "Delete agent" }));
+  await user.click(screen.getByRole("button", { name: "Delete" }));
+  await vi.waitFor(() => expect(onRemoved).toHaveBeenCalledOnce());
+  expect(
+    await screen.findByRole("dialog", {
+      name: "Ada was removed from all channels except 2 you can no longer open.",
+    }),
+  ).toBeInTheDocument();
 });
 
 it("offers Remove from Buzz anyway with the provider's error once its provider can't remove it", async () => {

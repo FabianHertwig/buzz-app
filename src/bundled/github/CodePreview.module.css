@@ -130,6 +130,48 @@
   overflow: hidden;
   pointer-events: none;
 }
+/* Up to three lines in the small slot, 3.5rem inside its edge: the bar and
+   the lines share it, centred, with no rule between them. */
+.railCard[data-size="small"] {
+  --small-line: 1rem;
+}
+.railCard[data-size="small"][data-lines="3"] {
+  --small-line: 0.875rem;
+}
+.railCard[data-size="small"] .railLink {
+  justify-content: center;
+}
+.railCard[data-size="small"] .railBar {
+  flex: none;
+  padding-block: 0;
+  border-bottom: none;
+  line-height: var(--small-line);
+}
+.railCard[data-size="small"] .railBar svg {
+  width: var(--small-line);
+  height: var(--small-line);
+}
+/* The code takes what the bar leaves, so a long notice or the plain text
+   shown before highlighting can't push the bar out of the card. */
+.railCard[data-size="small"] .railCode {
+  flex: 0 1 auto;
+  --diffs-font-size: var(--text-caption);
+  --diffs-line-height: var(--small-line);
+  --diffs-gap-block: 0px;
+  line-height: var(--small-line);
+}
+.railCard[data-size="small"] .railCode pre {
+  font-size: var(--text-caption);
+  line-height: var(--small-line);
+}
+/* Two lines always fit under the bar; the panel has the whole notice. */
+.railCard[data-size="small"] .notice {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: var(--small-line);
+}
 .railRemove {
   position: absolute;
   top: 2px;

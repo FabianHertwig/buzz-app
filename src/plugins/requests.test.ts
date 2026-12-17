@@ -248,6 +248,7 @@ describe("install requests", () => {
           reference: "",
           path: "tasks",
           commit: COMMIT,
+          pin: true,
         },
         reason: "Tracks the sprint board",
       },
@@ -361,7 +362,7 @@ describe("install requests", () => {
     ],
     [
       { repository: "/src/plugins", reference: "main" },
-      "reference and commit apply only to Git repositories",
+      "reference, commit and pin apply only to Git repositories",
     ],
   ])("refuse folder %o", async (extra, message) => {
     const { requests, agent, checkPath } = harness();
@@ -410,7 +411,7 @@ describe("update, enable and remove requests", () => {
   );
   const reason = "Needed for the board";
 
-  it("pin an update to the plugin's recorded source", async () => {
+  it("read an update from the plugin's recorded source, still unpinned", async () => {
     const { requests, agent, checkGit } = harness(disabled);
     const { requestId } = await agent.request({
       action: "update",
@@ -433,6 +434,7 @@ describe("update, enable and remove requests", () => {
         reference: "main",
         path: "notes",
         commit: COMMIT,
+        pin: false,
       },
     });
     expect(await agent.list()).toMatchObject({
@@ -445,6 +447,46 @@ describe("update, enable and remove requests", () => {
         {},
       ],
     });
+  });
+
+  it("keep a saved commit unless the request removes it", async () => {
+    const saved = "b".repeat(40);
+    const pinned = catalog(
+      plugin("example.notes", {
+        updateSource: {
+          repository: "https://example.com/plugins.git",
+          reference: "main",
+          path: "notes",
+          commit: saved,
+        },
+      }),
+    );
+    const same = preview({
+      path: "notes",
+      id: "example.notes",
+      revision: "example.notes-1",
+    });
+    const { agent, requests, checkGit } = harness(pinned, same);
+    await expect(
+      agent.request({ action: "update", id: "example.notes", reason }),
+    ).rejects.toThrow("example.notes is already at main's version");
+    await agent.request({
+      action: "update",
+      id: "example.notes",
+      commit: COMMIT,
+      pin: false,
+      reason,
+    });
+    // The reference must still be at the commit the agent names.
+    expect(checkGit).toHaveBeenLastCalledWith(
+      "https://example.com/plugins.git",
+      "main",
+      undefined,
+      { commit: COMMIT, path: "notes", follow: true },
+    );
+    expect(requests.pending()).toMatchObject([
+      { source: { reference: "main", commit: COMMIT, pin: false } },
+    ]);
   });
 
   it("queue enable and remove without reading a repository", async () => {
@@ -486,7 +528,7 @@ describe("update, enable and remove requests", () => {
   it.each([
     [
       { action: "update", id: "example.local", reference: "main" },
-      "reference and commit apply only to Git repositories",
+      "reference, commit and pin apply only to Git repositories",
     ],
     [
       { action: "update", id: "buzz.channels" },
