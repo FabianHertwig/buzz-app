@@ -3680,6 +3680,10 @@ export function createRelaySession(
     presence,
     viewer: transport?.viewer,
     relayAuthor: transport?.relayAuthor,
+    /** It advertises NIP-MA: a channel's roster may come from its membership
+     * authority. */
+    membershipAuthority: transport?.membershipAuthority === true,
+    relayCommunity: transport?.readState?.communityId,
     /** NIP-AP config artifacts: the relay's own verified answer, never merged
      * with live or local outgoing events or fed to any projection, and a
      * kind-45010 writer when the host has one. Each read starts fresh. */

@@ -278,6 +278,7 @@ export function fakeRelay(origin = "https://relay.example.test") {
   const connected_ = snapshot;
   let communityId: string | undefined;
   let relayAuthor: string | undefined;
+  let membershipAuthority = false;
   return {
     relay: {
       snapshot: () => snapshot,
@@ -295,6 +296,8 @@ export function fakeRelay(origin = "https://relay.example.test") {
             session: {
               ...session,
               ...(relayAuthor ? { relayAuthor } : {}),
+              ...(membershipAuthority ? { membershipAuthority } : {}),
+              ...(communityId ? { relayCommunity: communityId } : {}),
             } as RelaySession,
             ...(communityId ? { communityId } : {}),
           }
@@ -343,6 +346,10 @@ export function fakeRelay(origin = "https://relay.example.test") {
     /** The relay key the next connected session's transport reads. */
     readsRelayAuthor(key: string | undefined) {
       relayAuthor = key;
+    },
+    /** Whether the next connected session's relay advertises NIP-MA. */
+    readsMembershipAuthority(supported: boolean) {
+      membershipAuthority = supported;
     },
     /** Sets the live socket's state, as a probe answer, a check that timed
      * out or a reconnect does. */

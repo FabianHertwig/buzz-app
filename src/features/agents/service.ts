@@ -2,7 +2,7 @@ import { createAgentWorkspaces } from "./agent-workspaces";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
 import { hasMember } from "../relay/membership";
-import { unreadable } from "./elsewhere";
+import { ROSTER_LIMIT, unreadable } from "./elsewhere";
 import { wakeGap } from "../relay/wake-gap";
 import { followUpQueue } from "../messages/follow-up-queue";
 import type {
@@ -4086,10 +4086,17 @@ export class AgentsService extends Service implements Agents {
           const gap = unreadable(
             await query([
               { kinds: [39000], "#d": [channel], limit: 1 },
-              { kinds: [39002], "#d": [channel], limit: 1 },
+              // A membership authority's roster and a handoff to it can
+              // stand beside the relay's.
+              { kinds: [39002], "#d": [channel], limit: ROSTER_LIMIT },
             ]),
-            binding.session.relayAuthor,
+            {
+              relayAuthor: binding.session.relayAuthor,
+              membershipAuthority: binding.session.membershipAuthority,
+              relayCommunity: binding.session.relayCommunity,
+            },
             agent.pubkey,
+            channel,
           );
           if (gap)
             throw new Error(
