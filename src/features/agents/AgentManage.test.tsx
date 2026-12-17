@@ -56,7 +56,7 @@ it("deletes after confirming, and keeps the dialog open with the error when Dele
     "Credential store refused",
   );
   expect(onRemoved).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("button", { name: "Delete" }));
+  await user.click(screen.getByRole("button", { name: "Retry" }));
   await vi.waitFor(() => expect(onRemoved).toHaveBeenCalledOnce());
   expect(remove).toHaveBeenCalledWith(agent.key);
 });

@@ -199,7 +199,7 @@ export function AgentDelete({
               disabled={dropping}
               onClick={() => void remove()}
             >
-              Delete
+              {error ? "Retry" : "Delete"}
             </Button>
           </>
         }
