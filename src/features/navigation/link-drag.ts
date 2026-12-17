@@ -1,3 +1,4 @@
+import { entityHref } from "../repos/routes";
 import { parseBuzzLink } from "./buzz-links";
 
 const buzzLinkType = "application/x-buzz-link";
@@ -29,6 +30,7 @@ export function readLinkDrag(data: DataTransfer) {
 export function canonicalDroppedLink(link: string) {
   if (/[\s\p{Cc}\p{Cf}]/u.test(link)) return;
   const target = parseBuzzLink(link);
+  if (target?.format === "entity") return entityHref(target.route);
   if (target?.format !== "legacy") return;
   const { channelId, messageId, threadRootId } = target;
   if (!messageId) return `buzz://channel/${channelId}`;

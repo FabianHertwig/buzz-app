@@ -504,11 +504,6 @@ if that desktop app is up and running.
   keeps its chats and does not change the recipient of your current draft.
   Write follow-ups in the compact composer below the messages. Each new
   question moves into view, with the answer underneath.
-  In private Ask chats with your own agents, questions include the channel
-  and visible thread you are viewing,
-  so your agent can understand “this channel” or “this thread” without a link.
-  This does not share the conversation’s messages or give the agent access.
-  Explicit names and links take precedence; answers stay in your agent chat.
   Ask shows unarchived chats for the selected agent in one scrolling list.
   A dot beside a recent chat means it has unread responses. Reading them in
   Ask clears their unread state, which is shared with Activity.
@@ -517,7 +512,7 @@ if that desktop app is up and running.
   while that chat is open and follows your notification settings.
   Arrow keys move within your question. At the end of the draft, Down selects
   the first recent chat; Up from that row returns to the question.
-  New Ask chats archive after seven days without messages.
+  New Ask chats archive after seven days without messages, or sooner if you chose a shorter default lifetime.
   Archived chats disappear from the list.
   To keep a chat, choose **Chat actions → Move to workspace**. This turns off
   automatic archiving before filing it in an existing or new workspace.

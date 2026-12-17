@@ -57,7 +57,6 @@ import type { OpenTarget } from "../navigation/targets";
 import { MessageAttachments, useAttachmentGroups } from "./MessageAttachments";
 import { TypingIndicator } from "./TypingIndicator";
 import { MessageComposer } from "./MessageComposer";
-import { askViewContext } from "../solo/ask-view-context";
 import { MessageMarkdown } from "./MessageMarkdown";
 import { DeliveryNotice } from "./DeliveryNotice";
 import { hostComposerProvenance } from "./mention-draft";
@@ -512,7 +511,6 @@ export function AskConversation({
         </div>
         <div className="shrink-0" data-attachment-drop-zone="">
           <MessageComposer
-            getViewContext={() => askViewContext(session, channel.id)}
             evidenceOwner={hostComposerProvenance}
             session={session}
             scope={session.scope}
