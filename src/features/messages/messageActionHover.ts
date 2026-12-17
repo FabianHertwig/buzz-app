@@ -294,8 +294,10 @@ function hoverOwner(document: Document) {
     add(entry: Hover, initiallyHovered: boolean) {
       entries.set(entry.row, entry);
       // A row registers again under a still pointer when its state changes,
-      // as when Copy link's check clears. That pointer has not entered it.
-      if (initiallyHovered && !current) select(entry, resting(document));
+      // as when Copy link's check clears. That pointer has not entered it, and
+      // a pointer already on the shown toolbar is past the content it covers.
+      if (initiallyHovered && !current)
+        select(entry, resting(document) || entry.bar.matches(":hover"));
       return () => {
         entries.delete(entry.row);
         if (current === entry) clear();

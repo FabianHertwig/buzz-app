@@ -185,6 +185,23 @@ it("waits on a row registered under upward movement, not under a pointer at rest
   }
 });
 
+it("keeps a toolbar the pointer moved up within when its row registers again", () => {
+  vi.useFakeTimers();
+  const { b, close } = setup();
+  try {
+    fireEvent.pointerDown(b.bar, point(200, 130));
+    fireEvent.pointerMove(b.bar, point(200, 124));
+    vi.mocked(b.bar.matches).mockImplementation(
+      (selector: string) =>
+        selector === ":popover-open" || selector === ":hover",
+    );
+    b.reregister();
+    expect(b.changed).toHaveBeenLastCalledWith(true);
+  } finally {
+    close();
+  }
+});
+
 it("shows a message entered moving downward at once", () => {
   vi.useFakeTimers();
   const { b, close } = setup();

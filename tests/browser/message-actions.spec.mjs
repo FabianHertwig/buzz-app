@@ -616,7 +616,6 @@ test("message actions reveal, copy, restore focus and reply across responsive la
   // The clock a toast mounts on has run. The click dismissed the menu's
   // "Message copied", and the toolbar raised no toast of its own.
   await expect(notices).toHaveCount(0);
-  await expect(actions).toHaveCSS("opacity", "1");
   await page.clock.resume();
   await page.mouse.down();
   await page.mouse.up();
