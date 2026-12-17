@@ -4015,8 +4015,11 @@ export function createChannelStore(
       metadataRead = true;
       if (heldGroups && !disposed && generation === epoch) {
         // The list's own read is done and says so now: only the groups it
-        // held are still waiting on their scan.
-        rosterRefresh = Object.freeze({ state: "verified" });
+        // held are still waiting on their scan. A reconcile that gives up
+        // skips only the group step.
+        outcome = { state: "verified" };
+        metadataOwed = false;
+        rosterRefresh = Object.freeze(outcome);
         transport.rosterChanged?.();
       }
       if (!(await reconcileGroups(complete))) return;
