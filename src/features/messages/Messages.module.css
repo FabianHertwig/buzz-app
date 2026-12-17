@@ -304,8 +304,7 @@
   flex: 1;
   min-width: 0;
 }
-.message,
-.askMessage {
+.message {
   /* Leave 32px before the opposite avatar, with a readable floor. */
   --message-bubble-max-width: max(
     60%,
@@ -1189,15 +1188,6 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .composerCompactSend {
   grid-column: 2;
 }
-[data-ask-chat-prompt] {
-  border-radius: var(--radius-panel);
-  background: color-mix(in srgb, var(--surface-panel) 78%, transparent);
-  -webkit-backdrop-filter: blur(var(--blur-md));
-  backdrop-filter: blur(var(--blur-md));
-}
-[data-ask-chat-prompt] .composerContent[data-prompt-accessory] {
-  align-items: center;
-}
 .composer[data-query-presentation] .composerContent {
   padding-block-start: 0;
 }
@@ -1214,13 +1204,6 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
     calc((var(--palette-control-size, var(--size-control)) - 1lh) / 2)
   );
   padding-block: var(--query-input-padding);
-}
-[data-ask-chat-prompt] .composer[data-query-presentation] .composerContent,
-[data-ask-chat-prompt] .composer[data-query-presentation] .composerInput {
-  padding-inline-start: 0;
-}
-[data-ask-chat-prompt] .composerInput [data-composer-input] {
-  padding-inline-start: var(--space-4);
 }
 .composer .composerInput [data-placeholder]::before {
   color: var(--text-metadata);
@@ -3946,17 +3929,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 }
 .messageBubble > :is(.text, .plainText) {
   margin: 0;
-}
-.askMessage {
-  --message-side-space: calc(var(--size-control-sm) + var(--space-2));
-}
-.messageBubble[data-ask-message] {
-  max-width: var(--message-bubble-max-width);
-  --message-radius: var(--radius-panel);
-  padding: var(--space-2) var(--space-3);
-}
-.messageBubble[data-ask-message] > :is(.text, .plainText) {
-  @apply text-message;
 }
 /* Links take the bubble's paired link ink; mentions keep their own tint. */
 .messageBubble .text a {

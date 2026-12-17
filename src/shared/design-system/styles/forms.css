@@ -395,7 +395,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  /* The value and caret identify row choices; their boundary stays quiet. */
   .buzz-artwork-picker-trigger {
     display: inline-flex;
     align-items: center;
@@ -421,6 +420,7 @@
       scale: 1.08;
     }
   }
+  /* The value and caret identify row choices; their boundary stays quiet. */
   .buzz-select[data-variant="compact"] {
     display: grid;
     min-width: 0;

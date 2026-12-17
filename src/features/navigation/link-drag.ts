@@ -23,5 +23,14 @@ export function readLinkDrag(data: DataTransfer) {
     data.getData("text/uri-list") ||
     data.getData("text/plain")
   ).trim();
-  return !/\s/.test(link) && parseBuzzLink(link) ? link : undefined;
+  return canonicalDroppedLink(link);
+}
+
+export function canonicalDroppedLink(link: string) {
+  if (/[\s\p{Cc}\p{Cf}]/u.test(link)) return;
+  const target = parseBuzzLink(link);
+  if (target?.format !== "legacy") return;
+  const { channelId, messageId, threadRootId } = target;
+  if (!messageId) return `buzz://channel/${channelId}`;
+  return `buzz://message?channel=${channelId}&id=${messageId}${threadRootId ? `&thread=${threadRootId}` : ""}`;
 }

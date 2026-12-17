@@ -204,7 +204,11 @@ import { normalizeName } from "../search/person-match";
 import { ComposerAccessories } from "../conversation/ComposerAccessories";
 import { ComposerTools } from "../conversation/ComposerTools";
 import { ComposerLinkDialog } from "./ComposerLinkDialog";
-import { carriesLinkDrag, readLinkDrag } from "../navigation/link-drag";
+import {
+  canonicalDroppedLink,
+  carriesLinkDrag,
+  readLinkDrag,
+} from "../navigation/link-drag";
 import { ComposerLinkMenu } from "./ComposerLinkMenu";
 import { ComposerFormattingTools } from "./ComposerFormattingTools";
 import { useMarkdownAsTypedPreference } from "./markdown-input-preference";
@@ -448,7 +452,6 @@ export type MessageComposerProps = {
   queryPresentation?: boolean | undefined;
   /** A compact follow-up field with an inline send control. */
   compactPresentation?: boolean | undefined;
-  externalAudiencePicker?: boolean | undefined;
   onSend?: (id: string) => void;
   /** A plain slash command with no recipients or attachments may be consumed by
    * its conversation owner. Return false to send it as an ordinary message. */
@@ -779,7 +782,6 @@ function Composer({
   droppedLink,
   queryPresentation = false,
   compactPresentation = false,
-  externalAudiencePicker = false,
   inviteAgents = false,
   trailingTool,
   workspace,
@@ -2783,30 +2785,38 @@ function Composer({
     !!input.current?.isConnected &&
     !input.current.disabled &&
     !input.current.readOnly;
-  function appendDroppedLink(url: string, label?: string) {
+  function appendDroppedLink(raw: string, label?: string) {
+    if (!editable()) return false;
+    const url = canonicalDroppedLink(raw);
+    if (!url) return false;
     const text = input.current?.value ?? "";
     const end = text.length;
     if (label && input.current) {
       input.current.setSelectionRange(end, end);
+      if (text && !/\s$/.test(text) && !insert("\n")) return false;
       const result = insertResource({ uri: url, label });
       if (result !== true) setError(result);
-      return;
+      return result === true;
     }
-    insert(`${text && !/\s$/.test(text) ? "\n" : ""}${url} `, undefined, {
-      start: end,
-      end,
-      query: "",
-    });
+    return insert(
+      `${text && !/\s$/.test(text) ? "\n" : ""}${url} `,
+      undefined,
+      {
+        start: end,
+        end,
+        query: "",
+      },
+    );
   }
 
   const consumeDroppedLink = useEffectEvent(appendDroppedLink);
   const handledDrop = useRef<typeof droppedLink>(undefined);
   useEffect(() => {
     if (!droppedLink || handledDrop.current === droppedLink) return;
+    if (!consumeDroppedLink(droppedLink.url, droppedLink.label)) return;
     handledDrop.current = droppedLink;
-    consumeDroppedLink(droppedLink.url, droppedLink.label);
     droppedLink.onHandled();
-  }, [droppedLink]);
+  });
 
   /** Like `insertTerminated`, counting a typed terminator alone as inserted. */
   function insert(...args: Parameters<typeof insertTerminated>) {
@@ -5985,7 +5995,7 @@ function Composer({
                         disabled={editingDisabled}
                         inviteAgents={agentChoices && !editing.target}
                         recipients={recipients}
-                        audience={externalAudiencePicker ? undefined : audience}
+                        audience={audience}
                         {...toolCommands}
                       />
                     ) : (

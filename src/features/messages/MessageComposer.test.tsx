@@ -6862,6 +6862,15 @@ it("sends and restores model and effort per Solo chat and agent, including compa
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(4));
 
   h.unmount();
+  const normal = mountChat();
+  await normal.user.type(normal.input(), "normal");
+  await normal.user.click(screen.getByRole("button", { name: "First Honey" }));
+  await openPicker(normal);
+  await waitFor(() => expect(modelButton()).toHaveTextContent("Deep"));
+  expect(
+    screen.getByLabelText("Effort for Honey in this chat"),
+  ).toHaveAttribute("aria-valuetext", "High");
+  normal.unmount();
   const reopened = mountChat("channel", {
     compactPresentation: true,
     defaultMention: first,

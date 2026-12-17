@@ -2811,7 +2811,7 @@ it("a routed first send leaves the chat's follow-up draft empty", async () => {
   });
 });
 
-it("a compact draft starts a seven-day chat for its selected agent and files it only after confirmation", async () => {
+it("a compact draft respects a shorter lifetime for its selected agent and files it only after confirmation", async () => {
   const { session, channelWrites, messages } = setup();
   let confirm!: () => void;
   channelWrites.ready = new Promise<void>((resolve) => {
@@ -2842,7 +2842,8 @@ it("a compact draft starts a seven-day chat for its selected agent and files it 
   fireEvent.drop(prompt, {
     dataTransfer: {
       types: ["text/uri-list"],
-      getData: (type: string) => (type === "text/uri-list" ? link : ""),
+      getData: (type: string) =>
+        type === "text/uri-list" ? link + "&ignored=untrusted" : "",
     },
   });
   expect(prompt).toHaveTextContent(link);
@@ -2853,7 +2854,7 @@ it("a compact draft starts a seven-day chat for its selected agent and files it 
   expect(channelWrites.create.mock.calls[0]).toEqual([
     id,
     expect.stringContaining("Start here"),
-    604_800,
+    86_400,
     false,
     [recipient.pubkey],
   ]);
@@ -2865,6 +2866,36 @@ it("a compact draft starts a seven-day chat for its selected agent and files it 
   expect(onConfirmed).not.toHaveBeenCalled();
   confirm();
   await waitFor(() => expect(onConfirmed).toHaveBeenCalledWith(id));
+});
+
+it("starts a fresh chat on a compact recipient change and confirms each after starting", async () => {
+  const { session, channelWrites } = setup();
+  const events: string[] = [];
+  const composer = (pubkey: string) => (
+    <SoloDraft
+      session={session}
+      scope="compact-switch"
+      extensions={withPill}
+      compact={{
+        draftKey: "shared",
+        recipient: { pubkey, name: "Agent" },
+        onBusyChange: () => {},
+        onConfirmed: (id) => events.push("confirmed " + id),
+      }}
+      onStarted={(id) => events.push("started " + id)}
+    />
+  );
+  const view = render(composer("b".repeat(64)));
+  await userEvent.type(screen.getByRole("textbox"), "First{Enter}");
+  await waitFor(() => expect(events).toHaveLength(2));
+  view.rerender(composer("a".repeat(64)));
+  await userEvent.type(screen.getByRole("textbox"), "Second{Enter}");
+  await waitFor(() => expect(events).toHaveLength(4));
+  const ids = channelWrites.create.mock.calls.map((call) => call[0]);
+  expect(new Set(ids).size).toBe(2);
+  expect(events).toEqual(
+    ids.flatMap((id) => ["started " + id, "confirmed " + id]),
+  );
 });
 
 it("inserts a link dropped on the Ask avatar into a restored draft", async () => {

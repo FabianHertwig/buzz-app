@@ -272,7 +272,13 @@ export function SoloDraft(props: SoloDraftProps) {
           : starred
             ? "solo:starred"
             : "solo");
-  const editor = <SoloDraftEditor {...props} draftKey={draftKey} />;
+  const editor = (
+    <SoloDraftEditor
+      key={JSON.stringify([props.scope, draftKey, compact?.recipient.pubkey])}
+      {...props}
+      draftKey={draftKey}
+    />
+  );
   if (region || linkedId || compact) return editor;
   const slot = JSON.stringify([props.scope, draftKey]);
   return (
@@ -492,9 +498,10 @@ function SoloDraftEditor({
         ? canonicalDetailsName(draftSettings.name) ||
           startingChatTitle(draft, splitPartition(scope)?.communityOrigin)
         : draftSettings.name;
+    const lifetime = draftLifetime(scope, draftSettings);
     const ttlSeconds = compact
-      ? DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS
-      : draftLifetime(scope, draftSettings);
+      ? Math.min(lifetime ?? Infinity, DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS)
+      : lifetime;
     const project = selectedProject;
     const canvas = draftCanvas;
     const draftModelPicksKey = soloModelPicksKey(`${draftKey}:new-draft`);
@@ -508,11 +515,6 @@ function SoloDraftEditor({
       null,
     );
     try {
-      if (
-        fixedRecipient &&
-        (tagged.length !== 1 || tagged[0] !== fixedRecipient)
-      )
-        throw new Error("Address this chat to the selected agent.");
       if (typeof name !== "string")
         throw new Error("The chat name could not be verified.");
       const errors = detailsDraftErrors({
@@ -568,6 +570,11 @@ function SoloDraftEditor({
       if (!recipients.length) throw new Error("Tag an agent to send.");
       // The workspace's agents join in the create with the tagged ones.
       const members = [...new Set([...recipients, ...(setup?.agents ?? [])])];
+      if (
+        fixedRecipient &&
+        (members.length !== 1 || members[0] !== fixedRecipient)
+      )
+        throw new Error("Address this chat to the selected agent.");
       // The agents already listed decide at once; only an unknown one waits
       // for a fresh list.
       const selectable = () =>
@@ -819,7 +826,14 @@ function SoloDraftEditor({
         // Delivery retains its frozen choices; neither shared map is changed unlocked.
       }
       draftEdited(undefined);
-      if (mounted.current) onStarted(channelId);
+      if (mounted.current) {
+        onStarted(channelId);
+        if (compact)
+          void ready.then(
+            () => compact.onConfirmed(channelId),
+            () => {},
+          );
+      }
       onAdmitted?.(channelId, project || undefined, ready);
       if (clearedPicks === "failed")
         notify(
@@ -1053,7 +1067,6 @@ function SoloDraftEditor({
         queryPresentation={!!compact}
         promptAccessory={compact?.promptAccessory}
         droppedLink={compact?.droppedLink}
-        externalAudiencePicker={!!compact}
         agentFilter={fixedRecipient || draftAgent ? agentFilter : undefined}
         defaultMention={compact?.recipient ?? defaultAgent}
         requireMention
