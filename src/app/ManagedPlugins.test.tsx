@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -1201,4 +1202,154 @@ it("offers a manual URL entry's Git-to-URL move as a review in place", async () 
     ),
   ).toBeVisible();
   expect(manager.change).not.toHaveBeenCalled();
+});
+
+it("shows added agentEnv access instead of no-op copy when reviewing a same-revision managed pin", async () => {
+  const withAgentEnv = (agentEnv: boolean) => ({
+    ...manifest,
+    host: {
+      processes: [{ id: "agent", program: "example-agent", agentEnv }],
+    },
+  });
+  const installedCalls: Array<readonly [string, string]> = [];
+  const manager = {
+    imports: {
+      url: async () =>
+        preview({
+          commit: null,
+          candidates: [
+            {
+              path: ".",
+              revision: artifact.sha256,
+              manifest: withAgentEnv(true),
+            },
+          ],
+        }),
+      discard: async () => {},
+    },
+    installImport: async (token: string, path: string) => {
+      installedCalls.push([token, path]);
+      return true;
+    },
+    change: async () => true,
+    refreshManaged: async () => true,
+    snapshot: () => ({
+      error: null as string | null,
+      configuration: {
+        status: "ready" as const,
+        catalog: catalog(),
+        externalPluginsPaused: false,
+      },
+    }),
+  };
+  show(manager, ready([{ ...artifact, state: "outdated" }]), [
+    {
+      ...installed,
+      revision: artifact.sha256,
+      manifest: withAgentEnv(false),
+      updateSource: { url: artifact.url, sha256: artifact.sha256 },
+    },
+  ]);
+  expect(screen.getByText(/Access review required\./)).toBeVisible();
+  expect(screen.queryByText(/Update recommended\./)).toBeNull();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Review update example.managed" }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  expect(
+    await within(dialog).findByText(/Start example-agent\s*\(changed\)/i),
+  ).toBeVisible();
+  expect(within(dialog).queryByText(/keeps the plugin as it is/i)).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Update" }));
+  await waitFor(() => expect(installedCalls).toEqual([["preview", "."]]));
+});
+
+it("keeps Update disabled on desktop until device-wide variable names load when an update grants agentEnv to a new process", async () => {
+  const baseProcesses = (helperAgentEnv: boolean) => ({
+    ...manifest,
+    host: {
+      processes: [
+        { id: "agent", program: "example-agent", agentEnv: true },
+        { id: "helper", program: "example-helper", agentEnv: helperAgentEnv },
+      ],
+    },
+  });
+  const manager = {
+    imports: {
+      url: async () =>
+        preview({
+          commit: null,
+          candidates: [
+            {
+              path: ".",
+              revision: artifact.sha256,
+              manifest: baseProcesses(true),
+            },
+          ],
+        }),
+      discard: async () => {},
+    },
+    installImport: async () => true,
+    change: async () => true,
+    refreshManaged: async () => true,
+    snapshot: () => ({
+      error: null as string | null,
+      configuration: {
+        status: "ready" as const,
+        catalog: catalog(),
+        externalPluginsPaused: false,
+      },
+    }),
+  };
+  type TauriGlobal = typeof globalThis & {
+    isTauri?: boolean;
+    __TAURI_INTERNALS__?: {
+      invoke: (command: string, args?: unknown) => Promise<unknown>;
+    };
+  };
+  let resolveEnv!: (value: unknown) => void;
+  let rejectEnv!: (reason: unknown) => void;
+  const host = globalThis as TauriGlobal;
+  host.isTauri = true;
+  host.__TAURI_INTERNALS__ = {
+    invoke: (command: string) =>
+      command === "agent_env_status"
+        ? new Promise((resolve, reject) => {
+            resolveEnv = resolve;
+            rejectEnv = reject;
+          })
+        : Promise.resolve(null),
+  };
+  try {
+    show(manager, ready([{ ...artifact, state: "outdated" }]), [
+      {
+        ...installed,
+        revision: artifact.sha256,
+        manifest: baseProcesses(false),
+        updateSource: { url: artifact.url, sha256: artifact.sha256 },
+      },
+    ]);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Review update example.managed" }),
+    );
+    const gatedDialog = await screen.findByRole("dialog");
+    const updateButton = within(gatedDialog).getByRole("button", {
+      name: "Update",
+    });
+    expect(updateButton).toBeDisabled();
+    await act(async () => {
+      rejectEnv(new Error("Credential store locked"));
+    });
+    const alert = await within(gatedDialog).findByRole("alert");
+    expect(updateButton).toBeDisabled();
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await act(async () => {
+      resolveEnv({ names: ["SHARED_KEY"] });
+    });
+    await waitFor(() => expect(updateButton).toBeEnabled());
+    expect(gatedDialog).toHaveTextContent(/\(device-wide: SHARED_KEY\)/);
+  } finally {
+    delete host.isTauri;
+    delete host.__TAURI_INTERNALS__;
+  }
 });

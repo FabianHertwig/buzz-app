@@ -1656,6 +1656,59 @@ it("refuses fallback arrays and corrupted frames before returning any bytes", as
   }
 });
 
+it("retrieves a file only on desktop, validating limits before IPC and both reply shapes", async () => {
+  const { fiber, host } = await oncePlugin();
+  const retrieve = host.retrieveFile;
+  if (!retrieve) throw new Error("Expected file retrieval on desktop");
+  const input = { url: "https://example.test/report.pdf", maxBytes: 3 };
+  const fifty = 50 * 1024 * 1024;
+  try {
+    for (const bad of [
+      { ...input, maxBytes: 0 },
+      { ...input, maxBytes: fifty + 1 },
+      { ...input, maxBytes: 1.5 },
+      { ...input, timeoutMs: 0 },
+      { ...input, timeoutMs: 120_001 },
+      { ...input, headers: {} },
+    ])
+      await expect(retrieve(bad)).rejects.toThrow("Invalid file request");
+    expect(invoke).not.toHaveBeenCalled();
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ status: 200, file: byteSaved, type: "a/b" })
+      .mockResolvedValueOnce({
+        status: 302,
+        location: "https://example.test/next",
+      })
+      .mockResolvedValueOnce({ status: 200, file: { ...byteSaved, size: 4 } })
+      .mockResolvedValueOnce({
+        status: 200,
+        file: { ...byteSaved, releaseAfterSend: true },
+      })
+      .mockResolvedValueOnce({ status: 404, file: byteSaved });
+    await expect(retrieve({ ...input, maxBytes: fifty })).resolves.toEqual({
+      status: 200,
+      file: byteSaved,
+      type: "a/b",
+    });
+    expect(invoke).toHaveBeenCalledWith("plugin_host_retrieve_file", {
+      id: "example.plugin",
+      revision: "abc",
+      request: { ...input, maxBytes: fifty },
+    });
+    await expect(retrieve(input)).resolves.toEqual({
+      status: 302,
+      location: "https://example.test/next",
+    });
+    for (let i = 0; i < 3; i++)
+      await expect(retrieve(input)).rejects.toThrow("outcome unknown");
+  } finally {
+    await fiber.dispose();
+  }
+  expect(pluginContext().root.host.retrieveFile).toBeUndefined();
+  vi.mocked(isTauri).mockReturnValue(false);
+  expect((await oncePlugin()).host.retrieveFile).toBeUndefined();
+});
+
 it("validates byte limits before IPC and uses only raw top-level save bytes with bounded metadata", async () => {
   const { fiber, host } = await oncePlugin();
   const bytes = new Uint8Array([0, 159, 255]);

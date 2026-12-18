@@ -2283,8 +2283,14 @@ export class AgentsService extends Service implements Agents {
           this.ownModels.delete(key);
       });
     }
+    const owner = this.ctx.pluginOwner;
+    const { agentEnv: _ignored, ...declared } = type as AgentType<Config> & {
+      agentEnv?: unknown;
+    };
+    const agentEnv = isIssuedOwner(owner) && owner?.agentEnv === true;
     this.contributions.register(this.ctx, {
-      ...type,
+      ...declared,
+      ...(agentEnv && { agentEnv: true as const }),
       ...(skillFolders && { skillFolders }),
       ...(own && {
         models: async (agent: Agent<Config>) => {

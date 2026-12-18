@@ -164,6 +164,7 @@
     "allow-plugin-host-read-page",
     "allow-plugin-host-upload-bytes-once",
     "allow-plugin-host-save-bytes",
+    "allow-plugin-host-retrieve-file",
     "allow-plugin-host-delete-managed-file",
     "allow-plugin-host-upload",
     "allow-plugin-host-process-spawn",

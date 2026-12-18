@@ -1121,6 +1121,7 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 - `await ctx.host.writeClipboardText?.(text)` copies plain text the way Buzz does. It needs no grant; check it exists.
 - `ctx.host.spawn?.(id, { args?, onStdout? })` starts a declared process (desktop only). The host runs at most 64 processes across all plugins, and a start at that limit fails with "Too many processes are running". Pass `makeRoom: { signal }` only for a process someone is waiting on now, such as the one a mention's turn runs in: at the limit the start then asks plugins that registered `onProcessLimit` to stop an idle process and tries again. `signal` says when that wait ends (the turn is cancelled, the work is no longer wanted), and the start then stops asking. Never pass it for a process started ahead of need or in the background.
 - `ctx.host.onProcessLimit?.(stopIdle)` registers how your plugin stops one of its idle processes when another plugin's start hits the limit. Resolve `true` once one has stopped, or `false` when none is idle; never stop one that is working. The host asks the next plugin after 10 seconds. One start takes at most 3 answers that may have stopped a process (`true`, a throw or a timeout) and waits at most 30 seconds in all. It returns a function that removes it, and is removed when your plugin unloads. An older host lacks it, and starts there just fail at the limit.
+- Setting `"agentEnv": true` on an entry in `host.processes` lets `ctx.host.spawn` pass `secrets: ["agent-env"]` on unprotected launches for the device-wide agent environment variables and, with `envAgent: agent.pubkey`, the saved variables of an unprotected local agent of the plugin's own type. Buzz derives the per-agent **Environment variables** editor automatically from that manifest grant (no separate `AgentType` flag). Each agent's saved per-agent list is tagged with the plugin it was saved for (and legacy untagged lists stay bundled-only): switching between bundled harnesses continues to share the list, while switching to, from, or between external harness plugins keeps keys saved without sharing them until the person shares or clears the list in **Environment variables** (or switches back to restore it). `mcpSlots` and including saved agent variables in `envPresence`/`proxyEnvironment` (`spawn_environment`) remain bundled-only. As with other host grants, plugins run full-trust: Buzz passes values into the child environment rather than returning a JavaScript map, but a plugin granted `agentEnv` can read those values through the processes it spawns, and an unsandboxed plugin can call native host commands with another plugin's id. Older hosts refuse `agent-env` for non-bundled plugins and hide the per-agent editor for non-bundled types.
 - `files: true` enables `ctx.host.readFile`, `ctx.host.resolveDirectory`, and `ctx.host.probeDirectory` (which resolves an existing directory to a canonical path, returns `null` only for confirmed absence, and rejects on any other check failure).
 - `webhookGateway: true` enables `ctx.host.webhookGateway` (desktop only). `relay` is one of the user's communities, by its `wss://` or `https://` origin; `ctx.host` refuses any other before a request, but the native command doesn't, so an unsandboxed plugin can reach the gateway another relay names. The host discovers the community’s gateway with `discover(relay)` and signs calls as the user. `createIntegration(relay, body)` returns the gateway-assigned ID and delivery URL. `putIntegration(relay, integrationId, body)` updates an existing webhook's settings. `putIntegrationSecret(relay, integrationId, body)` sets or rotates its provider signing secret, with the gateway's `operation_id`, next `revision` and `secret`. `listIntegrations(relay, after?)` lists the user’s webhooks. `deleteIntegration(relay, integrationId)` deletes one. Each call rejects on a non-2xx answer, a 2xx that isn't a JSON object, a redirect, a sign-in or proxy page, or a local failure. A rejection carries `status`, the gateway's error `code` and, for a `stale_revision` conflict, the gateway's `current` revision. A write was refused only when `status` is a 4xx and `code` is set. Any other rejection, with or without a `status`, may have been applied, so retry it with the same `operation_id` and revision. A delete has no `operation_id` and a repeat delete returns 404, so after an uncertain delete, a 404 or the webhook's absence from `listIntegrations` means it's gone. The grant names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
 - `agentInstructionReads: true` enables `ctx.agents.instructionBlocks` and `subscribeInstructions` (see [Read an agent's instruction blocks](#read-an-agents-instruction-blocks)). The blocks hold the agent's `core` memory, the owner's Canvas and other plugins' instructions, so the install review lists the grant. Without it both refuse.
@@ -1185,9 +1186,13 @@ All of them refuse an undeclared slot and work only while your plugin is running
 
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
 
+### Downloading a file
+
+With `host.managedFiles`, `await ctx.host.retrieveFile?.({ url, maxBytes, timeoutMs })` makes one GET to one of your `networkOrigins` and saves a complete `200` body of up to 50 MiB as a managed file. It returns `{ status: 200, file, type }`, where `file` is `{ path, size, sha256, expiresAt }` and `type` is the response's media type, if any. Any other status comes back alone, with a redirect's `location` to check before asking again; nothing is followed or retried, and no cookies or headers of yours are sent. `timeoutMs` (up to 120000) counts from the call, waiting and saving included. A timeout, Stop or lost reply leaves the outcome unknown: a file may have been saved, and it stays until it expires. Hand `file.path` to an agent to send as an ordinary attachment. The method is missing in older Buzz versions and where the host can't download, such as in a browser, so check for it.
+
 ### Handing files to agents
 
-A plugin tool returns a file; the agent posts it. Fetch up to 16 MiB with `ctx.host.requestBytes` from a declared origin, save it with `ctx.host.saveBytes` (`host.managedFiles`), and return `{ path, name, type }`. The agent passes that object in `send`'s `files`. `name` is the file name people see and `type` a MIME hint; the path alone decides what is read, and recognized bytes beat the hint. [The test consumer](../tests/fixtures/file-handoff-consumer/plugin.ts) does this.
+A plugin tool returns a file; the agent posts it. This works only in an installed desktop plugin with `host.managedFiles`, from a declared origin; a browser has no route for it, so report that the handoff is unavailable there. Prefer `ctx.host.retrieveFile`, which downloads up to 50 MiB straight into a managed file ([Downloading a file](#downloading-a-file)); only an older desktop host that lacks it but has both `ctx.host.requestBytes` and `ctx.host.saveBytes` can fetch up to 16 MiB and save it instead. Pick the route before calling: never retry a failed or uncertain `retrieveFile` through the other one. Only a successful save gives a path (`result.file.path` from a `200` `retrieveFile`, or `path` from `saveBytes`); a status-only result has none. Return `{ path, name, type }`. The agent passes that object in `send`'s `files`. `name` is the file name people see and `type` a MIME hint; the path alone decides what is read, and recognized bytes beat the hint. [The test consumer](../tests/fixtures/file-handoff-consumer/plugin.ts) shows the `requestBytes` and `saveBytes` path.
 
 For a provider job that finishes later, return its job ID at once and keep a small entry per unfinished job (ID, conversation, expiry) in `ctx.artifactStorage.open(...).preferences`. Prune finished and expired entries. A guarded `ctx.agents.wake` can tell the agent when the job is done; without a wake, the agent can ask again. Keep these facts apart: finished at the provider, saved and available, wake delivered, sent. Only the agent's send receipt says it was sent. If a saved file, path or wake is lost, fetch the same job's result again, which may save another temporary file. Never start a new job, post or retry an uncertain send on the agent's behalf. Saved files are temporary: expiry, quota sweeps or the owner can remove them. Stored job IDs grant no authority to act later.
 
@@ -1640,6 +1645,27 @@ content "tasks", and so does this host when `contentLabel` is missing; that
 fallback is deprecated.
 
 ## Sidebar row menu items
+
+To open the same menu from a channel in a page, such as a search result or a
+list of saved conversations, use the optional method on `sidebarRows`:
+
+```tsx
+const rows = ctx.reflect.get("sidebarRows");
+// Keep the session that supplied the row. In its context menu handler:
+if (rows?.openChannelMenu?.({ session, channelId }, event.currentTarget, {
+  clientX: event.clientX,
+  clientY: event.clientY,
+})) event.preventDefault();
+```
+
+Use a focusable trigger. For the Context Menu key or Shift+F10, omit the last
+argument to anchor to the trigger. Buzz resolves the channel and its section
+from the current session, even when the row is collapsed or filtered out.
+The host owns the menu and its actions. Opening it neither selects the channel
+nor performs an action. The method returns false for an unavailable menu,
+an inactive caller, a stale session or a channel outside the viewer's live
+Team channels and direct messages. Older hosts omit the method. In both cases
+keep the usual fallback.
 
 Use `sidebarRows.register({ version: 1, id, menuItems })` to add actions to
 the sidebar row and channel header `⋯` menus. Buzz calls `menuItems(row)` on

@@ -263,8 +263,8 @@ if that desktop app is up and running.
   identity. Never paste a private key into a chat.
 - **More communities.** Use **Join a community** in the community picker with an
   invite link or address. To bring people in, use **Invite to community** there
-  or in **Membership**. An invite's expiry can be **Never expires** on relays
-  that support it.
+  or in **Membership**; a channel's **Share access** links there too. An
+  invite's expiry can be **Never expires** on relays that support it.
 - **Phone.** **Settings → Mobile app** signs the phone in with the same account,
   or pairs it with a QR code.
 
@@ -545,13 +545,28 @@ if that desktop app is up and running.
 - **Harness** in an agent's settings moves a local agent to another harness
   when you save. Saving stops whatever it is working on, in every community,
   and Buzz asks whether to resume the requests it stopped: **Resume** gives each
-  one to the new harness again in its conversation.
+  one to the new harness again in its conversation. Switching between built-in
+  harnesses (Claude Code, Codex, Goose and Pi) continues to share an agent's own
+  saved environment variables; switching to, from, or between external harness
+  plugins keeps them saved for their previous harness without sharing them with
+  the new harness until you share or clear them in **Environment variables**
+  (switching back restores them).
   If settings change elsewhere while you’re reviewing a switch, choose
   **Reload settings**, then pick the harness again to review the updated preview.
 - **Settings → Agent details → Environment variables** sets variables one local
-  Claude Code, Codex, Goose or Pi agent starts with, such as API keys. They're
-  kept in the OS credential store on this computer, never synced, and values
-  aren't shown again after saving. Protected agents don't get them, and a
+  Claude Code, Codex, Goose, Pi or approved external agent plugin starts with,
+  such as API keys. They're kept in the OS credential store on this computer,
+  never synced, and values aren't shown again after saving. External agent
+  plugins declare `agentEnv` on a process: installs and updates from **Settings**
+  show the grant (along with the names of saved device-wide variables it can
+  receive) for you to review, while a signed managed policy that installs and
+  enables a plugin automatically or an operator's CLI live reload authorizes it
+  under administrator or operator authority. A plugin installed before Buzz
+  disclosed this grant needs an update review in **Settings** (or reinstalling
+  from its install link for a standalone URL install, or an operator's CLI live
+  reload) before the editor and variables turn on, and an approved plugin can
+  read those variables through its spawned process. Protected agents don't get
+  them, and a
   harness's own variables win, except that a saved `ANTHROPIC_API_KEY` wins over
   the shared Claude key. Names that choose a model, provider or endpoint,
   `PATH`, and `BUZZ_*`/`NOSTR_*` are refused. A save applies to agent processes
@@ -560,15 +575,19 @@ if that desktop app is up and running.
   starts them with the saved list. It asks first, and it's refused while the
   agent is answering or in a call. A Codex or Pi agent with its own list runs in
   its own process. Removing the agent from its last community on this computer
-  deletes its list.
+  deletes its list; switching between built-in harnesses continues to share the
+  list, while switching to, from, or between external harness plugins keeps the
+  list saved for its previous harness without sharing it until you explicitly
+  share or clear it here.
 - **Delete** on a hosted agent archives it, then asks its provider to remove
   it. If the provider can't (for example, it's signed in elsewhere) or an
   unfinished setup's provider isn't installed, Delete shows the provider's
   error and offers **Remove from Buzz anyway**. That takes the agent out of
   Buzz only, so its provider may still hold it.
 - **Settings → Agent setup → Environment variables**, below **Harness
-  defaults**, is one list every local agent on this device except custom ACP
-  agents starts with. An
+  defaults**, is one list every local bundled agent (except custom ACP agents)
+  and every approved external agent plugin with `agentEnv` on this device starts
+  with. An
   agent's own list wins over it for a variable with the same name. **Restart
   agents** asks first, then reloads Buzz, which ends calls and turns in
   progress, so every local agent's next message starts it with the saved list.

@@ -33,13 +33,14 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 import type { NavigationToolbar } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
     commands: [{ id: "status", program: "example-cli", args: ["status"], maxOutputBytes: 65536 }],
     networkOrigins: ["https://api.example.com"],
+    processes: [{ id: "agent", program: "example-agent", agentEnv: true }],
     managedFiles: true,
     publicImages: true,
     publicPages: true,
@@ -259,6 +260,12 @@ export function apply(ctx: Context) {
       void [saved.path, saved.size, saved.sha256, saved.expiresAt, acknowledged];
     });
   });
+  const retrieval: HostRetrieveFileRequest = { url: "https://api.example.com/report.pdf", maxBytes: 50 * 1024 * 1024, timeoutMs: 120_000 };
+  void host.retrieveFile?.(retrieval).then((result: HostRetrievedFile) => {
+    void [result.status, result.file?.path, result.file?.sha256, result.type, result.location];
+  });
+  // @ts-expect-error File retrieval has no caller headers.
+  host.retrieveFile?.({ ...retrieval, headers: {} });
   void host.webhookGateway?.putIntegration("https://example.com", "id", { provider: "x" }).catch((error: WebhookGatewayError) => {
     void [error.status, error.code];
   });
@@ -398,7 +405,11 @@ export function apply(ctx: Context) {
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
   const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
   const supportsMenuGroups: true | undefined = hostRows?.menuGroups;
-  void [supportsSortModifiers, supportsMenuGroups];
+  const opened: boolean | undefined = hostRows?.openChannelMenu?.(
+    { session: relaySession, channelId: "record" }, document.createElement("button"),
+    { clientX: 24, clientY: 36 },
+  );
+  void [supportsSortModifiers, supportsMenuGroups, opened];
   const exportGroup: readonly SidebarRowMenuGroup[] = [
     { id: "example.export", label: "Export" },
     { id: "formats", label: "Formats" },

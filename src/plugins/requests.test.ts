@@ -602,6 +602,91 @@ describe("update, enable and remove requests", () => {
       agent.request({ action: "update", id: "example.notes", reason }),
     ).rejects.toThrow("main has no example.notes at notes");
   });
+
+  it("queue a same-revision update when process agentEnv is unreviewed", async () => {
+    const pluginManifest = (id: string, agentEnv: boolean) =>
+      manifest(id, {
+        host: {
+          processes: [{ id: "agent", program: "example-agent", agentEnv }],
+        },
+      });
+    const folderPlugin = (agentEnv: boolean) =>
+      plugin("example.local", {
+        manifest: pluginManifest("example.local", agentEnv),
+        revision: "example.local-1",
+        updateSource: { root: "/src", path: "." },
+      });
+    const gitPlugin = (agentEnv: boolean) =>
+      plugin("example.notes", {
+        manifest: pluginManifest("example.notes", agentEnv),
+        revision: "example.notes-1",
+        updateSource: {
+          repository: "https://example.com/plugins.git",
+          reference: "main",
+          path: "notes",
+        },
+      });
+    const folderCandidate = {
+      path: ".",
+      manifest: pluginManifest("example.local", true),
+      revision: "example.local-1",
+    };
+    const gitCandidate = {
+      path: "notes",
+      manifest: pluginManifest("example.notes", true),
+      revision: "example.notes-1",
+    };
+    let current = catalog(folderPlugin(false), gitPlugin(false));
+    const requests = createPluginRequests({
+      catalog: () => current,
+      imports: {
+        checkFolder: async () => folderCandidate,
+        checkGit: async () => ({
+          ...preview(),
+          candidates: [gitCandidate],
+        }),
+      } as unknown as PluginImports,
+      change: async () => true,
+      error: () => null,
+    });
+    const agent = requests.forAgent(AGENT);
+
+    const folderReq = await agent.request({
+      action: "update",
+      id: "example.local",
+      reason,
+    });
+    const gitReq = await agent.request({
+      action: "update",
+      id: "example.notes",
+      reason,
+    });
+    expect(requests.pending()).toMatchObject([
+      {
+        id: folderReq.requestId,
+        action: "update",
+        pluginId: "example.local",
+        source: { folder: "/src", path: "." },
+      },
+      {
+        id: gitReq.requestId,
+        action: "update",
+        pluginId: "example.notes",
+        source: { reference: "main", commit: COMMIT, path: "notes" },
+      },
+    ]);
+
+    requests.settle(folderReq.requestId, "approved");
+    requests.settle(gitReq.requestId, "approved");
+    current = catalog(folderPlugin(true), gitPlugin(true));
+
+    await expect(
+      agent.request({ action: "update", id: "example.local", reason }),
+    ).rejects.toThrow("example.local is already at its folder's version");
+    await expect(
+      agent.request({ action: "update", id: "example.notes", reason }),
+    ).rejects.toThrow("example.notes is already at main's version");
+  });
 });
 
 describe("owner-held boundaries", () => {

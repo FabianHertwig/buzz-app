@@ -158,6 +158,7 @@ import {
 import { PRODUCT_FEEDBACK_KIND } from "./product-feedback";
 import { attemptEnded } from "./withdraw";
 import type { MediaSize, ReadTransport } from "./transport";
+import { createTimingSamples } from "./timing-samples";
 import type {
   LiveGlobal,
   LiveProvenance,
@@ -369,6 +370,17 @@ export function createRelaySession(
   let closed = false;
   // Thread views share the store's clock; thread() shadows `options`.
   const storeNow = options.now;
+  const activityMode = options.activityMode ?? activityV1Mode();
+  // Shadow timing reads clocks only when this session reports it.
+  const sampleTiming =
+    !!transport && activityMode !== "off" && !!options.shadowReports;
+  const foldTiming = createTimingSamples(sampleTiming, (listener) =>
+    notify(listener),
+  );
+  const publishTiming = createTimingSamples(sampleTiming, (listener) =>
+    notify(listener),
+  );
+  const sessionStartedAt = foldTiming.start();
   const storeCachedOnly = !!options.cachedOnly;
   const lifetime = new AbortController();
   let uploadLifetime = new AbortController();
@@ -2172,6 +2184,7 @@ export function createRelaySession(
     broadcastName: transport?.readState
       ? `buzz-read-state:${readScope}`
       : undefined,
+    publishTiming,
   });
   // Synced follow choices share the read-state journal and publisher lock;
   // the device-local store is only the one-time legacy import.
@@ -2205,6 +2218,7 @@ export function createRelaySession(
       : {}),
     notify,
     follows: threadFollows,
+    foldTiming,
   });
   threadRoot = unread.threadRoot;
   retainedQuiet = unread.agentQuiet;
@@ -2236,7 +2250,6 @@ export function createRelaySession(
   // The relay's read state, when this build enables it (`activityV1Mode`) and
   // the relay serves `/buzz/v1`. Marks stay held until the NIP-RS carryover
   // settles. Otherwise unchanged.
-  const activityMode = options.activityMode ?? activityV1Mode();
   const relayActivity =
     transport?.activityApi && activityMode !== "off"
       ? createActivityStore({
@@ -5467,6 +5480,63 @@ export function createRelaySession(
       subscribeMuted: (listener) =>
         sidebarPreferences.queries.subscribe(listener),
     });
+  const isBadgeReady = () => {
+    const list = channels.queries.list();
+    if (
+      list.status !== "ready" ||
+      list.coverage === "partial" ||
+      list.rosterAsOf === undefined
+    )
+      return false;
+    if (list.channels.some((channel) => channel.metadataPending)) return false;
+    const pref = sidebarPreferences.queries.snapshot();
+    return (
+      (pref.status === "ready" && !pref.cached) || pref.status === "unsupported"
+    );
+  };
+  /** Session-clock ms until each source synced and the badge's member list
+   * and preferences loaded; set once. */
+  let relayReadyMs: number | undefined;
+  let nipRsReadyMs: number | undefined;
+  const latchReady = () => {
+    const pending =
+      nipRsReadyMs === undefined ||
+      (relayActivity !== undefined && relayReadyMs === undefined);
+    if (!pending || !isBadgeReady()) return false;
+    const now = foldTiming.since(sessionStartedAt);
+    const rs = reads.snapshot();
+    const before = [relayReadyMs, nipRsReadyMs];
+    if (rs.capability === "unsupported" || rs.completeness !== "unknown")
+      nipRsReadyMs ??= now;
+    if (relayActivity?.healthSnapshot().firstReadyKind) relayReadyMs ??= now;
+    return before[0] !== relayReadyMs || before[1] !== nipRsReadyMs;
+  };
+  const shadowTiming = () => {
+    latchReady();
+    return {
+      ...(relayReadyMs !== undefined ? { relayReadyMs } : {}),
+      ...(nipRsReadyMs !== undefined ? { nipRsReadyMs } : {}),
+      nipRsCalcSamples: foldTiming.samples(),
+      nipRsPublishSamples: publishTiming.samples(),
+    };
+  };
+  /** Readiness tells at once; samples arrive later, coalesced. */
+  const subscribeShadowTiming = (listener: () => void) => {
+    const ready = () => {
+      if (latchReady()) listener();
+    };
+    const stops = [
+      foldTiming.subscribe(listener),
+      publishTiming.subscribe(listener),
+      reads.subscribe(ready),
+      ...(relayActivity ? [relayActivity.subscribe(ready)] : []),
+      channels.queries.subscribeList(ready, { traffic: false }),
+      sidebarPreferences.queries.subscribe(ready),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  };
   const shadowComparer =
     relayActivity && activityMode !== "off"
       ? createShadowComparer({
@@ -5509,22 +5579,7 @@ export function createRelaySession(
             channels.queries.subscribeList(listener, { traffic: false }),
           subscribePreferences: (listener) =>
             sidebarPreferences.queries.subscribe(listener),
-          badgeReady: () => {
-            const list = channels.queries.list();
-            if (
-              list.status !== "ready" ||
-              list.coverage === "partial" ||
-              list.rosterAsOf === undefined
-            )
-              return false;
-            if (list.channels.some((channel) => channel.metadataPending))
-              return false;
-            const pref = sidebarPreferences.queries.snapshot();
-            return (
-              (pref.status === "ready" && !pref.cached) ||
-              pref.status === "unsupported"
-            );
-          },
+          badgeReady: isBadgeReady,
           ...(options.badgeGates && transport?.viewer && transport.scope
             ? (() => {
                 const gates = options.badgeGates;
@@ -5560,11 +5615,15 @@ export function createRelaySession(
           relayActivity && shadowComparer
             ? {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: relayActivity.relayStatus,
                   carryover: relayActivity.isCarried ? "done" : "held",
                   summary: shadowComparer.snapshot(),
                   health: relayActivity.healthSnapshot(),
+                  timing: shadowTiming(),
                   recentMismatches: shadowComparer.recentMismatches(),
                 }),
                 subscribe: (listener) => {
@@ -5587,20 +5646,26 @@ export function createRelaySession(
                     listener();
                   });
                   const stopComparer = shadowComparer.subscribe(listener);
+                  const stopTiming = subscribeShadowTiming(listener);
                   return () => {
                     stopStore();
                     stopComparer();
+                    stopTiming();
                   };
                 },
               }
             : {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: "unsupported",
                   carryover: "held",
                   summary: emptyShadowSummary(),
+                  timing: shadowTiming(),
                 }),
-                subscribe: () => () => {},
+                subscribe: subscribeShadowTiming,
               },
         )
       : undefined;
@@ -5608,6 +5673,8 @@ export function createRelaySession(
     "abort",
     () => {
       stopShadowReport?.();
+      foldTiming.dispose();
+      publishTiming.dispose();
       shadowComparer?.dispose();
       relayBinding?.dispose();
     },
