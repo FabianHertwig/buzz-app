@@ -308,22 +308,44 @@ export function createDeviceSettings<const K extends string>(
         joined.clear();
         for (const stop of stops) stopSafely(stop);
       };
-      try {
-        join();
-      } catch (error) {
-        live = false;
-        stopAll();
-        throw error;
-      }
+      // Added settings can change while a join runs, when a source's
+      // listener registers one: never join inside a join, join again after.
+      let joining = false;
+      let stale = false;
+      const refresh = () => {
+        if (joining) {
+          stale = true;
+          return;
+        }
+        joining = true;
+        try {
+          do {
+            stale = false;
+            join();
+          } while (stale && live);
+        } finally {
+          joining = false;
+        }
+      };
+      // Watch for added settings before the first join, so one added
+      // during it is joined too.
       const stopAdded = added?.subscribe(() => {
         if (!live) return;
         try {
-          join();
+          refresh();
         } catch (error) {
           report(error);
         }
         call();
       });
+      try {
+        refresh();
+      } catch (error) {
+        live = false;
+        stopSafely(stopAdded);
+        stopAll();
+        throw error;
+      }
       return () => {
         if (!live) return;
         live = false;

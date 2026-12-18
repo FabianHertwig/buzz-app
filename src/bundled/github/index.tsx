@@ -77,16 +77,8 @@ import { createPanelMemory, type PanelMemory } from "./panel-memory";
 import { PullFiles } from "./PullFiles";
 import { PullConversation } from "./PullConversation";
 import { GitHubSettings } from "./GitHubSettings";
-import {
-  setShowGitHubCards,
-  showGitHubCards,
-  subscribeGitHubCards,
-} from "./card-preference";
-import {
-  openGitHubLinksInBuzz,
-  setOpenGitHubLinksInBuzz,
-  subscribeGitHubLinks,
-} from "./link-preference";
+import { showGitHubCards, subscribeGitHubCards } from "./card-preference";
+import { openGitHubLinksInBuzz } from "./link-preference";
 import { openLinksInBrowser } from "../../features/browser/link-preference";
 import { CodeRailCard, CodePanel, codeCardSizes } from "./CodePreview";
 import { createCodeReader, parseCodeLink } from "./code";
@@ -326,31 +318,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
       isManual: manualChecks.has,
     }),
   );
-  // Agents read and change the link preferences with the settings tools.
-  ctx.inject(["deviceSettings"], (scope) => {
-    // Older hosts have no register. Call it on the service, which reads the
-    // calling plugin from `this`.
-    const settings = scope.deviceSettings;
-    if (typeof settings?.register !== "function") return;
-    settings.register({
-      id: "show_cards",
-      description:
-        "Show preview cards below messages with GitHub links, in every community on this device.",
-      schema: { type: "boolean" },
-      read: () => ({ value: showGitHubCards() }),
-      write: (value) => setShowGitHubCards(value === true),
-      subscribe: subscribeGitHubCards,
-    });
-    settings.register({
-      id: "open_links_in_buzz",
-      description:
-        "Open supported GitHub links in a Buzz side panel instead of the browser, on this device. No effect while Open links in your browser is on in Appearance.",
-      schema: { type: "boolean" },
-      read: () => ({ value: openGitHubLinksInBuzz() }),
-      write: (value) => setOpenGitHubLinksInBuzz(value === true),
-      subscribe: subscribeGitHubLinks,
-    });
-  });
   // One settings destination for the plugin, retaining its existing deep link.
   ctx.inject(["settingsCards"], (scope) => {
     scope.settingsCards.register({

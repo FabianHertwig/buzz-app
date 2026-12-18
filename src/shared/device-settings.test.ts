@@ -274,3 +274,51 @@ it("follows added settings, stops each source once, and keeps throwing for its o
   expect(() => deaf.subscribe(() => {})).toThrow("deaf");
   expect(changes.size).toBe(0);
 });
+
+it("hears a setting added while it joins its sources", () => {
+  const added = new Set<DeviceSetting>();
+  const changes = new Set<() => void>();
+  const source = {
+    entries: () => [...added],
+    subscribe: (listener: () => void) => {
+      changes.add(listener);
+      return () => void changes.delete(listener);
+    },
+  };
+  const announce = () => {
+    for (const listener of changes) listener();
+  };
+  const listeners = new Map<string, Set<() => void>>();
+  const setting = (key: string, eager = false) => {
+    const own = new Set<() => void>();
+    listeners.set(key, own);
+    return addedSetting(key, {
+      ...fake().setting,
+      subscribe: (listener) => {
+        own.add(listener);
+        if (eager) listener();
+        return () => void own.delete(listener);
+      },
+    });
+  };
+  // A calls back as it is joined; that callback adds B.
+  added.add(setting("example.a", true));
+  const settings = createDeviceSettings([size], source);
+  let first = true;
+  const heard = vi.fn(() => {
+    if (!first) return;
+    first = false;
+    added.add(setting("example.b"));
+    announce();
+  });
+  const stop = settings.subscribe(heard);
+  expect(listeners.get("example.a")?.size).toBe(1);
+  expect(listeners.get("example.b")?.size).toBe(1);
+  const before = heard.mock.calls.length;
+  for (const listener of listeners.get("example.b") ?? []) listener();
+  expect(heard).toHaveBeenCalledTimes(before + 1);
+  stop();
+  expect(listeners.get("example.a")?.size).toBe(0);
+  expect(listeners.get("example.b")?.size).toBe(0);
+  expect(changes.size).toBe(0);
+});

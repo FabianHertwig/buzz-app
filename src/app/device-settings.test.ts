@@ -480,7 +480,12 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
   );
   const { settings } = provideDeviceSettings(root, appearance);
   const plugin = (id: string, revision = "one") => ({
-    manifest: { id, name: id, apiVersion: 1 as const },
+    manifest: {
+      id,
+      name: id,
+      apiVersion: 1 as const,
+      ...(id === "example.writer" && { host: { deviceSettingWrites: true } }),
+    },
     source: "external" as const,
     enabled: true,
     revision,
@@ -488,9 +493,14 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
     reloadable: true,
     error: null,
   });
-  const ids = ["example.rows-plus", "example.2fa", "appearance"];
+  const ids = [
+    "example.rows-plus",
+    "example.2fa",
+    "appearance",
+    "example.writer",
+  ];
   runtime.reconcile(ids.map((id) => plugin(id)));
-  await vi.waitFor(() => expect(scopes.size).toBe(3));
+  await vi.waitFor(() => expect(scopes.size).toBe(4));
   const service = (id: string) => scopes.get(id)?.reflect.get("deviceSettings");
   const rows = service("example.rows-plus");
 
@@ -535,6 +545,25 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
     "Storage is full",
   );
   localStorage.removeItem("full");
+
+  // Plugins see and change only Buzz's own settings, never another plugin's,
+  // even with the write grant.
+  const writer = service("example.writer");
+  for (const other of [writer, rows])
+    expect(
+      other.list().map((state: { key: string }) => state.key),
+    ).not.toContain("example.rows_plus.compact");
+  expect(() => writer.get("example.rows_plus.compact")).toThrow(
+    "No Buzz setting",
+  );
+  expect(() => writer.set("example.rows_plus.compact", false)).toThrow(
+    "No Buzz setting",
+  );
+  expect(() => rows.set("example.rows_plus.compact", false)).toThrow(
+    "Declare host.deviceSettingWrites",
+  );
+  expect(settings.get("example.rows_plus.compact").value).toBe(true);
+  expect(writer.set("appearance.mode", "dark").value).toBe("dark");
 
   // Every plugin ID makes a key, digits leading a segment included.
   service("example.2fa").register({ ...own, id: "enabled" });

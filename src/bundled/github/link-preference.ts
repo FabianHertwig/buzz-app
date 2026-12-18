@@ -18,8 +18,7 @@ export function setOpenGitHubLinksInBuzz(enabled: boolean): void {
   if (typeof window !== "undefined") window.dispatchEvent(new Event(changed));
 }
 
-export function subscribeGitHubLinks(listener: () => void) {
-  if (typeof window === "undefined") return () => {};
+function subscribe(listener: () => void) {
   const storage = (event: StorageEvent) => {
     if (event.key === key || event.key === null) listener();
   };
@@ -32,5 +31,5 @@ export function subscribeGitHubLinks(listener: () => void) {
 }
 
 export function useOpenGitHubLinksInBuzz() {
-  return useSyncExternalStore(subscribeGitHubLinks, openGitHubLinksInBuzz);
+  return useSyncExternalStore(subscribe, openGitHubLinksInBuzz);
 }
