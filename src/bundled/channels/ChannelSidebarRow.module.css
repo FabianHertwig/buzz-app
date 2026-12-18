@@ -425,23 +425,3 @@
 [data-thread-see-all] {
   --text-navigation: var(--text-subtle);
 }
-/* The full list's heading stays put while its rows scroll under it. */
-.threadsHeading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-1) var(--space-2);
-}
-.threadsHeading > :first-child {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.threadsUnreadOnly {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--space-2);
-}

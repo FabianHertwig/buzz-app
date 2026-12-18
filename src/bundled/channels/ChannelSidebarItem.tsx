@@ -11,6 +11,7 @@ import {
   type ReactElement,
   type ReactNode,
   type RefObject,
+  cloneElement,
 } from "react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import {
@@ -513,6 +514,25 @@ function ChannelSidebarItemCore({
   // group: the disclosure takes the icon's place and the threads sit beneath.
   // Arrow keys on the row open and close them.
   const threadsId = `threads-${channel.id}`;
+  // The same row heads its popped-out thread list, with the nav's look and
+  // state but none of its menus, previews or rename: picking it opens the
+  // conversation and closes the pop-out.
+  const headRow = (close: () => void) =>
+    cloneElement(plainRow, {
+      menuAction: undefined,
+      rowActionKind: undefined,
+      actionMenuOpen: false,
+      sharedAction: undefined,
+      wrapSelect: undefined,
+      held: false,
+      onRename: undefined,
+      onHideDm: undefined,
+      pendingClick: undefined,
+      onSelect: (id: string) => {
+        close();
+        onSelect(id);
+      },
+    });
   const headedRow =
     threads && expandable ? (
       // biome-ignore lint/a11y/noStaticElementInteractions: Arrow keys bubble from the row button, which keeps focus and its role.
@@ -551,6 +571,7 @@ function ChannelSidebarItemCore({
               channelId={channel.id}
               channelName={channel.name}
               threads={threads.threads}
+              head={headRow}
               onOpenThread={onOpenThread}
             />
           )}
