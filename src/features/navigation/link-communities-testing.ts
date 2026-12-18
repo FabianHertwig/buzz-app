@@ -21,9 +21,9 @@ export type LinkCommunityFixture = {
   /** The held session can't be read: its socket is down, or the community
    * refused this account because its sign-in ended. */
   session?: "disconnected" | "signed-out";
-  /** What looking up a channel the roster omits finds: a public channel
-   * the viewer can open, or a failed lookup. */
-  lookup?: "public" | "fails" | "held";
+  /** What looking up a channel the roster omits finds: a channel the
+   * viewer can open, nothing, or a failed lookup. */
+  lookup?: "public" | "none" | "fails" | "held";
   /** No badge has room to start this community's session. */
   noRoom?: true;
   name?: string;
@@ -72,7 +72,8 @@ export function linkWorld(
             if (community().lookup === "fails")
               throw new Error("Lookup failed");
             if (community().lookup === "held") await lookupHeld;
-            for (const id of ids) opened.add(id);
+            if (community().lookup !== "none")
+              for (const id of ids) opened.add(id);
           },
           get: (id: string) =>
             opened.has(id) || community().channels?.includes(id)

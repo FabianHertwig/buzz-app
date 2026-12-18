@@ -66,11 +66,19 @@ const usable = (relay: RelaySnapshot | undefined) =>
     : undefined;
 
 /** What a community's session says about the linked channel without reading
- * the relay: it lists it, verifiably doesn't, may yet, or can't say. */
+ * the relay: it lists it, verifiably doesn't, may yet, can't say, or holds a
+ * finished roster too short to say (`unconfirmed`), so only looking the
+ * channel up can. */
 function listing(
   relay: RelaySnapshot | undefined,
   channelId: string,
-): "listed" | "unlisted" | "waiting" | "unreachable" | "refused" {
+):
+  | "listed"
+  | "unlisted"
+  | "unconfirmed"
+  | "waiting"
+  | "unreachable"
+  | "refused" {
   if (!relay) return "waiting";
   // A refused session is never read; it says nothing about the channel.
   if (relay.denied) return "refused";
@@ -94,7 +102,7 @@ function listing(
   const roster = session.live?.snapshot().roster.state;
   return roster === undefined || roster === "idle" || roster === "pending"
     ? "waiting"
-    : "unreachable";
+    : "unconfirmed";
 }
 
 /** One exact read of the linked message, under the session's own access
@@ -261,9 +269,13 @@ export function lookUpLink(
           read(session, (answer) => {
             here = answer;
           });
-        } else if (state === "unlisted" && session?.channels.resolve) {
+        } else if (
+          (state === "unlisted" || state === "unconfirmed") &&
+          session?.channels.resolve
+        ) {
           // The joined roster omits public channels the viewer can still
-          // open: look the channel up, as opening it does, before missing.
+          // open, and a capped one may omit joined ones: look the channel
+          // up, as opening it does, before missing.
           here = "reading";
           // The answer, or the failure, belongs to the session the lookup
           // ran in. One since replaced is asked afresh; with none left this
@@ -283,7 +295,12 @@ export function lookUpLink(
               return read(session, (answer) => {
                 here = answer;
               });
-            here = state === "unlisted" ? "absent" : "incomplete";
+            // The lookup itself is exact: a channel it didn't find is
+            // missing, however short the roster.
+            here =
+              state === "unlisted" || state === "unconfirmed"
+                ? "absent"
+                : "incomplete";
             evaluate();
           };
           session.channels
@@ -293,7 +310,11 @@ export function lookUpLink(
               () => answered(true),
             );
         } else if (state === "unlisted") here = "absent";
-        else if (state === "unreachable" || state === "refused") {
+        else if (
+          state === "unreachable" ||
+          state === "unconfirmed" ||
+          state === "refused"
+        ) {
           here = "incomplete";
           unreachableHere = state === "unreachable";
           signInHere = state === "refused" && relay?.refusal === "sign-in";

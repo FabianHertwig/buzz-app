@@ -857,3 +857,51 @@ it("finishes when a pending roster reaches its cap without changing the channel 
   );
   expect(fixture.reads).toEqual([here]);
 });
+
+it.each([
+  ["opens it here", "public", at(here)],
+  ["opens it where another community holds it", "none", at(there)],
+] as const)(
+  "looks up a channel this community's capped roster omits once the roster stops, and %s",
+  async (_case, lookup, opened) => {
+    const setup: Record<string, Community> = {
+      [here]: {
+        channels: ["other"],
+        coverage: "partial",
+        roster: "pending",
+        lookup,
+        answer: "found",
+      },
+      [there]: { channels: ["general"], answer: "found" },
+    };
+    const r = routing(setup);
+    r.links.route(href, scope, r.local);
+    await Promise.resolve();
+    // Still paging: no lookup yet.
+    expect(r.lookups).toEqual([]);
+    // The roster stops at its cap without changing the list.
+    setup[here] = { ...setup[here], roster: "verified" };
+    r.rosterChanged(here);
+    await vi.waitFor(() => expect(r.shown()).toMatchObject(opened));
+    expect(r.lookups).toEqual([here]);
+  },
+);
+
+it("never looks up a channel another community's capped roster omits", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: {
+      channels: ["other"],
+      coverage: "partial",
+      roster: "verified",
+      lookup: "public",
+      answer: "found",
+    },
+  });
+  r.links.route(href, scope, r.local);
+  await vi.waitFor(() =>
+    expect(r.notices.snapshot()).toMatchObject({ kind: "unchecked" }),
+  );
+  expect(r.lookups).toEqual([]);
+  expect(r.reads).toEqual([here]);
+});
