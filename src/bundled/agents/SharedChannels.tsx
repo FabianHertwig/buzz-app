@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { SettingsRevision } from "../../features/agents/tabs";
 import type { Agent, Agents } from "../../features/agents/service";
 import type { SharedChannels } from "../../features/agents/agent-config";
 import { InlineHeader } from "../../shared/design-system/ui/Header";
@@ -15,6 +16,7 @@ export function AgentSharedChannels({
   agent: Agent;
   agents: Agents;
 }) {
+  const onRevision = useContext(SettingsRevision);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string>();
   const { minimizeMentions = false, keepExpandedForOwner = false } =
@@ -24,7 +26,7 @@ export function AgentSharedChannels({
     setSaving(true);
     setError(undefined);
     try {
-      await agents.setSharedChannels(agent.key, value);
+      await agents.setSharedChannels(agent.key, value, onRevision);
     } catch (cause) {
       setError(
         cause instanceof Error

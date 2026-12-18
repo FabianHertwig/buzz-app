@@ -5255,16 +5255,18 @@ export class AgentsService extends Service implements Agents {
       onRevision,
     );
   }
-  async setSharedChannels(key: AgentKey, value: SharedChannels) {
+  async setSharedChannels(
+    key: AgentKey,
+    value: SharedChannels,
+    onRevision?: (previous: string, next: string) => void,
+  ) {
     const identity = this.liveMember(key);
     const agent = this.liveAgent(key);
     const type = this.types().find((entry) => entry.key === identity?.type);
     if (!identity || !agent || !type || identity.protection)
       throw new Error("This agent's settings aren't available here");
     this.refuseUnfinishedRemoval(key);
-    const settings = this.configBinding(identity).settings;
-    if (!type.syncedSettings || !isSynced(this.configStore, settings)) {
-      this.refuseWhileMoving(identity, (side) => side === "settings");
+    if (!type.syncedSettings) {
       // Local harnesses share the home record across membership keys.
       await this.change(identity.pubkey, (saved) => {
         const record = saved ?? this.settingsOf(identity);
@@ -5287,6 +5289,7 @@ export class AgentsService extends Service implements Agents {
         "These settings changed elsewhere. Check the new values and try again.",
       );
     if (result.status !== "saved") throw new Error(saveProblem(result));
+    onRevision?.(base, result.head.id);
   }
 
   async setMcp(key: AgentKey, list: McpList) {
@@ -9243,12 +9246,8 @@ export class AgentsService extends Service implements Agents {
     const type = this.types().find((entry) => entry.key === identity.type);
     if (!type || identity.protection) return;
     const settings = this.configBinding(identity).settings;
-    if (
-      !type.syncedSettings ||
-      !settings ||
-      !isSynced(this.configStore, settings)
-    )
-      return sharedChannelsOf(record.config);
+    if (!type.syncedSettings) return sharedChannelsOf(record.config);
+    if (!settings || !isSynced(this.configStore, settings)) return;
     const { state, head } = this.configStore.state(settings.subject);
     if (state === "present" && head?.pubkey === identity.owner)
       return sharedChannelsOf(headFields(head));

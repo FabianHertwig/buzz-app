@@ -469,16 +469,25 @@ describe("revert", () => {
     ).toEqual({ notes: note("old"), tags: [["note", "org.example", "old"]] });
   });
 
-  it("brings back MCP servers only from a revision the owner published", () => {
+  it("brings back MCP servers and shared channel settings only from an owner revision", () => {
     const settingsExpected = {
       ...expected,
       type: "buzz.agent.settings" as const,
     };
     const mcpServers = { servers: [], enabledInherited: ["github"] };
+    const sharedChannels = {
+      minimizeMentions: true,
+      keepExpandedForOwner: false,
+    };
     const target = (pubkey: string) => ({
       ...rev("r0", undefined, {
         type: "buzz.agent.settings",
-        content: JSON.stringify({ version: 1, settings: {}, mcpServers }),
+        content: JSON.stringify({
+          version: 1,
+          settings: {},
+          mcpServers,
+          sharedChannels,
+        }),
       }),
       pubkey,
     });
@@ -491,9 +500,11 @@ describe("revert", () => {
     const reverted = (pubkey: string) =>
       JSON.parse(
         revertTemplate(settingsExpected, head, target(pubkey), check).content,
-      ).mcpServers;
-    expect(reverted(owner)).toEqual(mcpServers);
-    expect(reverted("a".repeat(64))).toBeUndefined();
+      );
+    expect(reverted(owner)).toMatchObject({ mcpServers, sharedChannels });
+    const foreign = reverted("a".repeat(64));
+    expect(foreign).not.toHaveProperty("mcpServers");
+    expect(foreign).not.toHaveProperty("sharedChannels");
   });
 
   it("checks settings against the plugin schema before reverting", () => {

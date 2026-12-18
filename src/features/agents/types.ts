@@ -2226,7 +2226,11 @@ export type Agents = {
   /** Saves the owner's change. Its name and config change in every
    * community the agent is in; its picture and attention only in this one. */
   save(agent: AgentKey, change: AgentChange): Promise<void>;
-  setSharedChannels?(agent: AgentKey, value: SharedChannels): Promise<void>;
+  setSharedChannels?(
+    agent: AgentKey,
+    value: SharedChannels,
+    onRevision?: (previous: string, next: string) => void,
+  ): Promise<void>;
   /** Saves `list` as the agent's MCP servers with its settings, which sync
    * it. */
   setMcp?(agent: AgentKey, list: McpList): Promise<void>;
