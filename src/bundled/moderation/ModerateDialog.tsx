@@ -60,7 +60,7 @@ export function ModerateDialog({
       title={remove ? "Remove message" : "Time out member"}
       description={
         remove
-          ? "Everyone in this community stops seeing this message. The removal is recorded with your name."
+          ? "Only this copy is hidden for everyone in the community. The removal is recorded with your name."
           : "They can still read, but can't post until the timeout ends. The timeout is recorded with your name."
       }
       actions={

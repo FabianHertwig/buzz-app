@@ -341,6 +341,11 @@ it("removes a message and times out its author through the community", async () 
   };
 
   const removal = open("Remove message");
+  expect(
+    description(screen.getByRole("dialog", { name: "Remove message" })),
+  ).toBe(
+    "Only this copy is hidden for everyone in the community. The removal is recorded with your name.",
+  );
   const publicReason = screen.getByRole("textbox", { name: /Public reason/ });
   expect(description(publicReason)).toBe(
     "Anyone who can read this channel can see this reason.",
