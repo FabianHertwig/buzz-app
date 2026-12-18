@@ -9,7 +9,9 @@ import {
   linkWorld as world,
   type LinkCommunityFixture as Community,
 } from "./link-communities-testing";
-import type { OpenTarget } from "./targets";
+import { buzzLinkTarget } from "./buzz-links";
+import { createNavigationController } from "./controller";
+import { createMemoryHistory } from "./history";
 
 afterEach(() => vi.useRealTimers());
 
@@ -243,64 +245,48 @@ it("names a joined community with no session as unchecked once the wait ends", a
 
 function routing(setup: Record<string, Community>) {
   const t = world(setup);
-  let attempt = 0;
-  let entry = 0;
-  let retried = false;
-  const listeners = new Set<() => void>();
-  const navigation = {
-    open: vi.fn(async (_target: OpenTarget) => {
-      attempt++;
-      entry++;
-      retried = false;
-      for (const listener of listeners) listener();
-      return { status: "opened" } as const;
-    }),
-    /** Someone opens the visit on screen again. */
-    reopen() {
-      attempt++;
-      retried = false;
-      for (const listener of listeners) listener();
-    },
-    /** The visit on screen opens again, as its recovery does. */
-    retry() {
-      attempt++;
-      retried = true;
-      for (const listener of listeners) listener();
-    },
-    snapshot: () => ({
-      attempt: {
-        id: String(attempt),
-        entry: { id: String(entry) },
-        ...(retried && { retry: true }),
-      },
-    }),
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-  };
+  const { navigation } = createNavigationController(createMemoryHistory());
   const notices = createLinkNotices();
   const inputs = new Set<() => void>();
-  const links = createMessageLinkRouting(
-    navigation as never,
-    t.communities,
-    notices,
-    {
-      waitMs: 1_000,
-      readMs: 500,
-      input(listener) {
-        inputs.add(listener);
-        return () => inputs.delete(listener);
-      },
+  const links = createMessageLinkRouting(navigation, t.communities, notices, {
+    waitMs: 1_000,
+    readMs: 500,
+    input(listener) {
+      inputs.add(listener);
+      return () => inputs.delete(listener);
     },
-  );
-  const local = vi.fn(() => true);
+  });
+  /** The host's own placement of `url` in this community. */
+  const here = (url: string) => () => {
+    const target = buzzLinkTarget(url, scope);
+    if (!target) return false;
+    void navigation.open(target);
+    return true;
+  };
   /** The person clicks or presses a key. */
   const interact = () => {
     for (const listener of [...inputs]) listener();
   };
-  return { ...t, navigation, notices, links, local, interact };
+  return {
+    ...t,
+    navigation,
+    notices,
+    links,
+    here,
+    local: here(href),
+    interact,
+    /** The visit on screen. */
+    shown: () => navigation.snapshot().entry.target,
+  };
 }
+/** The linked message, open in `communityOrigin`. */
+const at = (communityOrigin: string) => ({
+  kind: "conversation",
+  channelId: "general",
+  messageId: id,
+  scope: { viewer, communityOrigin },
+});
+const home = { version: 1, kind: "home" } as const;
 
 it("opens a link found only in another community there, with its thread", async () => {
   const r = routing({
@@ -308,9 +294,10 @@ it("opens a link found only in another community there, with its thread", async 
     [there]: { channels: ["general"], answer: "found" },
   });
   const root = "d".repeat(64);
-  expect(r.links.route(`${href}&thread=${root}`, scope, r.local)).toBe(true);
+  const url = `${href}&thread=${root}`;
+  expect(r.links.route(url, scope, r.here(url))).toBe(true);
   await vi.waitFor(() =>
-    expect(r.navigation.open).toHaveBeenCalledWith({
+    expect(r.shown()).toEqual({
       version: 1,
       kind: "conversation",
       scope: { viewer, communityOrigin: there },
@@ -320,7 +307,6 @@ it("opens a link found only in another community there, with its thread", async 
       messageLink: true,
     }),
   );
-  expect(r.local).not.toHaveBeenCalled();
 });
 
 it("leaves the page as it is for a verified miss", async () => {
@@ -333,8 +319,8 @@ it("leaves the page as it is for a verified miss", async () => {
     expect(r.notices.snapshot()).toMatchObject({ kind: "missing" }),
   );
   expect(r.notices.snapshot()?.retry).toBeUndefined();
-  expect(r.navigation.open).not.toHaveBeenCalled();
-  expect(r.local).not.toHaveBeenCalled();
+  expect(r.shown()).toEqual(home);
+  expect(r.shown()).toEqual(home);
 });
 
 it("offers a choice that tells same-named communities apart", async () => {
@@ -350,11 +336,9 @@ it("offers a choice that tells same-named communities apart", async () => {
     "Team (there.example)",
     "Other",
   ]);
-  expect(r.navigation.open).not.toHaveBeenCalled();
+  expect(r.shown()).toEqual(home);
   choice?.open[1]?.open();
-  expect(r.navigation.open).toHaveBeenCalledWith(
-    expect.objectContaining({ scope: { viewer, communityOrigin: third } }),
-  );
+  expect(r.shown()).toMatchObject(at(third));
   expect(r.notices.snapshot()).toBeUndefined();
 });
 
@@ -368,11 +352,7 @@ it("offers Try again while a community couldn't answer, then finds it", async ()
   await vi.waitFor(() => expect(r.notices.snapshot()?.kind).toBe("unchecked"));
   setup[there] = { channels: ["general"], answer: "found" };
   r.notices.snapshot()?.retry?.();
-  await vi.waitFor(() =>
-    expect(r.navigation.open).toHaveBeenCalledWith(
-      expect.objectContaining({ scope: { viewer, communityOrigin: there } }),
-    ),
-  );
+  await vi.waitFor(() => expect(r.shown()).toMatchObject(at(there)));
 });
 
 it("drops a lookup that a newer navigation overtakes", async () => {
@@ -382,9 +362,10 @@ it("drops a lookup that a newer navigation overtakes", async () => {
     [there]: { channels: ["general"], answer: "hang" },
   });
   r.links.route(href, scope, r.local);
-  await r.navigation.open({ version: 1, kind: "home" } as OpenTarget);
+  // The person opens the visit on screen again.
+  void r.navigation.open(home);
   await vi.advanceTimersByTimeAsync(1_000);
-  expect(r.navigation.open).toHaveBeenCalledOnce();
+  expect(r.shown()).toEqual(home);
   expect(r.notices.snapshot()).toBeUndefined();
 });
 
@@ -397,8 +378,7 @@ it("never presents a link late over what the person did next", async () => {
   r.links.route(href, scope, r.local);
   r.interact();
   await vi.advanceTimersByTimeAsync(1_000);
-  expect(r.local).not.toHaveBeenCalled();
-  expect(r.navigation.open).not.toHaveBeenCalled();
+  expect(r.shown()).toEqual(home);
   expect(r.notices.snapshot()).toBeUndefined();
 });
 
@@ -481,7 +461,7 @@ it("opens an incoming link here when this community can't answer yet, so it can 
     [there]: { channels: ["general"], answer: "absent" },
   });
   expect(r.links.route(href, scope, r.local, { recover: true })).toBe(true);
-  await vi.waitFor(() => expect(r.local).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(r.shown()).toMatchObject(at(here)));
   expect(r.notices.snapshot()).toBeUndefined();
   expect(r.reads).toEqual([there]);
 });
@@ -499,7 +479,7 @@ it("keeps an incoming link's sign-in guidance when this community signed the vie
     }),
   );
   expect(r.notices.snapshot()?.retry).toBeUndefined();
-  expect(r.local).not.toHaveBeenCalled();
+  expect(r.shown()).toEqual(home);
 });
 
 it("clears its notice when a newer incoming link cancels it", async () => {
@@ -519,7 +499,7 @@ it("presents a link no joined community holds here when its host shows it missin
     [there]: { channels: ["general"], answer: "absent" },
   });
   r.links.route(href, scope, r.local, { missingHere: true });
-  await vi.waitFor(() => expect(r.local).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(r.shown()).toMatchObject(at(here)));
   expect(r.notices.snapshot()).toBeUndefined();
 });
 
@@ -528,11 +508,13 @@ it("leaves a link to its host's own opener while placing it here", async () => {
     [here]: { channels: ["general"], answer: "found" },
     [there]: { channels: ["general"], answer: "found" },
   });
-  const again = vi.fn(() => r.links.route(href, scope, r.local));
+  // The host's opener routes the link again, as Open link's click does, and
+  // places it itself when routing leaves it.
+  const again = () => r.links.route(href, scope, r.local) || r.local();
   r.links.route(href, scope, again);
-  await vi.waitFor(() => expect(again).toHaveBeenCalledOnce());
-  expect(again).toHaveReturnedWith(false);
-  expect(r.reads.filter((origin) => origin === here)).toHaveLength(1);
+  await vi.waitFor(() => expect(r.shown()).toMatchObject(at(here)));
+  await Promise.resolve();
+  expect(r.reads).toEqual([here]);
 });
 
 it("keeps looking up a link while the visit on screen recovers by itself", async () => {
@@ -543,16 +525,10 @@ it("keeps looking up a link while the visit on screen recovers by itself", async
   const r = routing(setup);
   r.links.route(href, scope, r.local);
   await vi.waitFor(() => expect(r.reads).toEqual([here]));
-  r.navigation.retry();
+  void r.navigation.retry();
   setup[there] = { channels: ["general"], answer: "found" };
   r.listed(there);
-  await vi.waitFor(() =>
-    expect(r.navigation.open).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scope: { viewer, communityOrigin: there },
-      }),
-    ),
-  );
+  await vi.waitFor(() => expect(r.shown()).toMatchObject(at(there)));
 });
 
 it("drops a lookup when the visit on screen is opened again rather than recovered", async () => {
@@ -563,12 +539,12 @@ it("drops a lookup when the visit on screen is opened again rather than recovere
   const r = routing(setup);
   r.links.route(href, scope, r.local);
   await vi.waitFor(() => expect(r.reads).toEqual([here]));
-  r.navigation.reopen();
+  void r.navigation.open(home);
   setup[there] = { channels: ["general"], answer: "found" };
   r.listed(there);
   await Promise.resolve();
   expect(r.reads).toEqual([here]);
-  expect(r.navigation.open).not.toHaveBeenCalled();
+  expect(r.shown()).toEqual(home);
 });
 
 it("places nothing once a newer intent cancels the lookup", async () => {
@@ -580,8 +556,7 @@ it("places nothing once a newer intent cancels the lookup", async () => {
   r.links.route(href, scope, r.local);
   r.links.cancel();
   await vi.advanceTimersByTimeAsync(1_000);
-  expect(r.local).not.toHaveBeenCalled();
-  expect(r.navigation.open).not.toHaveBeenCalled();
+  expect(r.shown()).toEqual(home);
   expect(r.notices.snapshot()).toBeUndefined();
 });
 
@@ -715,7 +690,7 @@ it("keeps an incoming link retryable when a held community times out", async () 
   fixture.links.route(href, scope, fixture.local, { recover: true });
   await vi.advanceTimersByTimeAsync(1_000);
   expect(fixture.reads).toEqual([there]);
-  expect(fixture.local).not.toHaveBeenCalled();
+  expect(fixture.shown()).toEqual(home);
   expect(fixture.notices.snapshot()).toMatchObject({
     kind: "unchecked",
     retry: expect.any(Function),
@@ -757,7 +732,7 @@ it.each<[string, Community]>([
     });
     r.links.route(href, scope, r.local, { recover: true });
     await vi.advanceTimersByTimeAsync(0);
-    expect(r.local).toHaveBeenCalledOnce();
+    expect(r.shown()).toMatchObject(at(here));
     expect(r.reads).toEqual([]);
     expect(r.notices.snapshot()).toBeUndefined();
   },
@@ -773,7 +748,7 @@ it("keeps an incoming link retryable when a held community's roster is still loa
     fixture.links.route(href, scope, fixture.local, { recover: true }),
   ).toBe(true);
   await vi.advanceTimersByTimeAsync(999);
-  expect(fixture.local).not.toHaveBeenCalled();
+  expect(fixture.shown()).toEqual(home);
   expect(fixture.notices.snapshot()).toBeUndefined();
   await vi.advanceTimersByTimeAsync(1);
   expect(fixture.reads).toEqual([]);
@@ -781,7 +756,7 @@ it("keeps an incoming link retryable when a held community's roster is still loa
     kind: "unchecked",
     retry: expect.any(Function),
   });
-  expect(fixture.local).not.toHaveBeenCalled();
+  expect(fixture.shown()).toEqual(home);
 });
 
 it("keeps an incoming link retryable when the selected roster delays a reachable community", async () => {
@@ -799,7 +774,7 @@ it("keeps an incoming link retryable when the selected roster delays a reachable
     kind: "unchecked",
     retry: expect.any(Function),
   });
-  expect(fixture.local).not.toHaveBeenCalled();
+  expect(fixture.shown()).toEqual(home);
 });
 
 it.each(["local-miss", "offline"] as const)(
@@ -825,7 +800,7 @@ it.each(["local-miss", "offline"] as const)(
     };
     fixture.listed(there);
     await vi.advanceTimersByTimeAsync(1);
-    expect(fixture.local).not.toHaveBeenCalled();
+    expect(fixture.shown()).toEqual(home);
     expect(fixture.notices.snapshot()).toBeUndefined();
     setup[there] = { channels: ["other", "general"], answer: "found" };
     fixture.listed(there);
@@ -837,11 +812,7 @@ it.each(["local-miss", "offline"] as const)(
         open: [{ name: "there.example" }],
       });
     } else {
-      expect(fixture.navigation.open).toHaveBeenCalledWith(
-        expect.objectContaining({
-          scope: { viewer, communityOrigin: there },
-        }),
-      );
+      expect(fixture.shown()).toMatchObject(at(there));
     }
   },
 );
