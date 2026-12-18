@@ -42,7 +42,8 @@ import { MessageEditScope, useMessageEditScope } from "./MessageEditScope";
 import { useAfterMessageMenuClose } from "./MessageActionBar";
 import { lastEditableMessage, useCloseAfterPaint } from "./useMessageEdit";
 import { readingDocumentActive } from "./use-reading";
-import { canClaimThreadTitle } from "./thread-title-line";
+import { isVerifiedRelay } from "./activity-groups";
+import { canClaimThreadTitle, isThreadTitleLine } from "./thread-title-line";
 import styles from "./Messages.module.css";
 
 // A channel tab and its thread can coexist, but unread state owns one visit.
@@ -777,7 +778,10 @@ function EditMessageItems({
     channelType !== "dm" &&
     channelType !== "solo" &&
     session.outbox?.supports(40003) &&
-    (row.threadTitle ? !row.messageData : canClaimThreadTitle(row));
+    !isVerifiedRelay(row) &&
+    (row.threadTitle
+      ? !row.messageData && isThreadTitleLine(row)
+      : canClaimThreadTitle(row));
   const TitleIcon = row.threadTitle ? ArrowsOutIcon : ArrowsInIcon;
   const canEdit =
     writable && own && editor?.current && lastEditableMessage(session, [row]);

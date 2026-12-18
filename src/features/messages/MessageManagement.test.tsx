@@ -528,6 +528,8 @@ it("omits title actions on ineligible messages and conversations", async () => {
   await screen.findByRole("menuitem", { name: "Minimize" });
   for (const change of [
     { threadRootId: "root" },
+    { relayedFrom: { agent: h.peer.pubkey, verified: true } },
+    { threadTitle: true, content: "Two\nlines" },
     { audience: "details" },
     { messageData: "{}" },
     { messageData: "{}", threadTitle: true },
