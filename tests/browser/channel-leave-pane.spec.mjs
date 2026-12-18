@@ -40,7 +40,7 @@ test.use({
 test("management Leave restores focus on cancel, holds pending, and completes through the shared sidebar owner", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -58,9 +58,6 @@ test("management Leave restores focus on cancel, holds pending, and completes th
   await expect(
     dialog.getByRole("button", { name: "Cancel", exact: true }),
   ).toBeFocused();
-  await dialog.screenshot({
-    path: testInfo.outputPath("leave-confirmation.png"),
-  });
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(panel).toBeVisible();

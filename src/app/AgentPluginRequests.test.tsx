@@ -264,7 +264,7 @@ const installed = (extra: Partial<PluginInfo> = {}): PluginInfo => ({
 });
 const reason = "Tracks the sprint board";
 
-it("updates at the pinned commit and keeps the plugin's enabled state", async () => {
+it("updates an unpinned plugin at the verified commit, still following its branch, and keeps its enabled state", async () => {
   const { manager, imports, agent } = await harness([installed()]);
   const { requestId } = await agent.request({
     action: "update",
@@ -279,14 +279,80 @@ it("updates at the pinned commit and keeps the plugin's enabled state", async ()
     "https://example.com/plugins",
     "main",
     undefined,
-    { commit, path: "tasks" },
+    { commit, path: "tasks", follow: true },
   );
+  expect(
+    within(dialog).getByText("Later updates come from main."),
+  ).toBeVisible();
   expect(within(dialog).getByText(`Builder: ${reason}`)).toBeVisible();
   fireEvent.click(within(dialog).getByRole("button", { name: "Update" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(manager.installImport).toHaveBeenCalledWith("preview", "tasks");
   expect(manager.change).not.toHaveBeenCalled();
   expect(agent.status(requestId).state).toBe("approved");
+});
+
+it("tells the owner when an update pins or unpins the plugin", async () => {
+  const saved = "b".repeat(40);
+  const pinned = installed({
+    revision: "new",
+    updateSource: {
+      repository: "https://example.com/plugins",
+      reference: "main",
+      path: "tasks",
+      commit: saved,
+    },
+  });
+  const { imports, agent, manager } = await harness([pinned]);
+  await agent.request({
+    action: "update",
+    id: "example.tasks",
+    reference: "next",
+    reason,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Review Tasks" }));
+  let dialog = await screen.findByRole("dialog", { name: "Update Tasks" });
+  expect(
+    await within(dialog).findByText(
+      "Pins the plugin to this commit. Later changes on next are not installed automatically.",
+    ),
+  ).toBeVisible();
+  expect(imports.git).toHaveBeenLastCalledWith(
+    "https://example.com/plugins",
+    "next",
+    undefined,
+    { commit, path: "tasks" },
+  );
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Decline Tasks" }));
+
+  // The same code with the saved commit removed needs no new revision.
+  await agent.request({
+    action: "update",
+    id: "example.tasks",
+    pin: false,
+    reason,
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Review Tasks" }));
+  dialog = await screen.findByRole("dialog", { name: "Update Tasks" });
+  expect(
+    await within(dialog).findByText(
+      `Unpins the plugin from commit ${saved.slice(0, 12)}. Later updates come from main.`,
+    ),
+  ).toBeVisible();
+  expect(
+    within(dialog).getByText(/already matches this revision/),
+  ).toBeVisible();
+  expect(imports.git).toHaveBeenLastCalledWith(
+    "https://example.com/plugins",
+    "main",
+    undefined,
+    { commit, path: "tasks", follow: true },
+  );
+  fireEvent.click(within(dialog).getByRole("button", { name: "Update" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(manager.installImport).toHaveBeenLastCalledWith("preview", "tasks");
 });
 
 it("shows a plugin's access before enabling it", async () => {

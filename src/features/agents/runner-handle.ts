@@ -24,7 +24,11 @@ import {
   watchSummaries,
   type WriteOptions,
 } from "./attention-objects";
-import type { AttentionSpend } from "./attention-spend";
+import type {
+  AttentionActivity,
+  AttentionSpend,
+  RemovalSource,
+} from "./attention-spend";
 import type { LocalAgentActivity } from "./local-activity";
 import type { AgentKey } from "./membership";
 import {
@@ -94,6 +98,7 @@ export type RunnerHandleHost = {
     apply: (record: AgentRecord) => AgentRecord | Promise<AgentRecord>,
     checked?: boolean,
     revision?: Revision,
+    removal?: RemovalSource,
   ): Promise<AgentRecord>;
   protection?(agent: Agent): AgentHandle["protection"];
   agentTypes(): ReturnType<NonNullable<AgentHandle["agentTypes"]>>;
@@ -150,15 +155,15 @@ export type RunnerHandleHost = {
   ): ReturnType<NonNullable<AgentHandle["promptSections"]>>;
   /** The owner's channel templates as the agent's handle offers them. */
   templates(agent: Agent): ReturnType<AgentHandle["templates"]>;
-  workspaces?(agent: Agent): Workspaces | undefined;
+  workspaces?(agent: Agent, channel: string | undefined): Workspaces;
   /** The owner's thread tabs as the agent's handle offers them. */
   tabs(agent: Agent): ReturnType<AgentHandle["tabs"]>;
   /** Buzz settings on this device, where there are any. */
   settings?(): DeviceSettings | undefined;
   /** The owner's Bestie as the agent's run handle offers it. */
   bestie(agent: Agent): ReturnType<NonNullable<AgentHandle["bestie"]>>;
-  /** Whether watch classifiers can run here. */
-  classifier(): ClassifierAvailability;
+  /** Whether watch classifiers can run in `community`, the agent's. */
+  classifier(community: string): ClassifierAvailability;
   /** Signs and reads as each agent; absent where agents cannot run. */
   custody:
     | Pick<
@@ -183,12 +188,18 @@ export type RunnerHandleHost = {
   remembered(key: AgentKey, slug: string, body: string | null): void;
   /** What each of the agent's watches spent over the last week. */
   spend?(key: AgentKey, signal: AbortSignal): Promise<AttentionSpend>;
+  recentAttention?(key: AgentKey): Promise<readonly AttentionActivity[]>;
 };
 
 /** Runner wake-queue inspection and cancellation exposed through AgentAttention. */
 export type RunnerWakeControls = Readonly<{
   wakes(key: AgentKey, filter?: WakeFilter): WakeList;
   cancelWake(key: AgentKey, id: string, interest?: string): WakeSummary;
+  cancelWakeSaved(
+    key: AgentKey,
+    id: string,
+    interest?: string,
+  ): Promise<WakeSummary>;
 }>;
 
 /** Minimal runner slice needed to synthesize an AgentHandle. */
@@ -262,7 +273,11 @@ function createRunnerAttention(
   return guarded(
     {
       enabled: () => host.attentionShown(),
-      classifier: () => host.classifier(),
+      // The community its classifiers run in, so the answer matches them.
+      classifier: () => {
+        const agent = host.agent(key);
+        return agent ? host.classifier(agent.relay) : "unavailable";
+      },
       show: async (slug: string, interest?: string) => {
         const result = await show(record(), slug, seconds(), interest);
         const object = result.object;
@@ -320,6 +335,13 @@ function createRunnerAttention(
       interests: (search?: string) => interestIds(record(), search),
       watches: (filter: WatchFilter = {}) =>
         watchSummaries(record(), filter, seconds()),
+      ...(host.recentAttention && {
+        recentActivity: async () => {
+          const result = (await host.recentAttention?.(key)) ?? [];
+          lifetime.throwIfAborted();
+          return result;
+        },
+      }),
       ...(host.spend && {
         spend: () =>
           (host.spend as NonNullable<RunnerHandleHost["spend"]>)(key, lifetime),
@@ -327,6 +349,8 @@ function createRunnerAttention(
       wakes: (filter?: WakeFilter) => wakeControls.wakes(key, filter),
       cancelWake: (id: string, interest?: string) =>
         wakeControls.cancelWake(key, id, interest),
+      cancelWakeSaved: (id: string, interest?: string) =>
+        wakeControls.cancelWakeSaved(key, id, interest),
       write: async (
         slug: string,
         value: AttentionValue | null,
@@ -402,6 +426,8 @@ function createRunnerAttention(
             return next;
           },
           true,
+          undefined,
+          value === null ? { ...options.removal, actor: "agent" } : undefined,
         );
         return { ...(await show(after, slug, seconds())), existed };
       },
@@ -423,7 +449,7 @@ export function createRunnerHandle(
 ): AgentHandle {
   const protection = host.protection?.(agent);
   const settings = run ? host.settings?.() : undefined;
-  const workspaces = run ? host.workspaces?.(agent) : undefined;
+  const workspaceAccess = run && host.workspaces;
   const creations = new Map<string, (event: RelayEvent) => void>();
   const isRoutedSubthread = (channelId: string, root: string) => {
     lifetime.throwIfAborted();
@@ -476,7 +502,7 @@ export function createRunnerHandle(
             options,
           );
           confirmed = true;
-          if (workspaces && event.kind === 9007) {
+          if (event.kind === 9007 && creations.size) {
             const id = published.tags.find(([key]) => key === "h")?.[1];
             if (id) {
               creations.get(id)?.(published);
@@ -624,98 +650,109 @@ export function createRunnerHandle(
           );
         },
       }),
-      ...(workspaces && {
-        workspaces: {
-          list: (signal?: AbortSignal) =>
-            workspaces.list(
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          conversations: (
-            workspace: string,
-            includeArchived: boolean,
-            signal?: AbortSignal,
-          ) =>
-            workspaces.conversations(
-              workspace,
-              includeArchived,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          locate: (channel: string, signal?: AbortSignal) =>
-            workspaces.locate(
-              channel,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          defaults: (
-            workspace: string,
-            chat: WorkspaceChat,
-            signal?: AbortSignal,
-          ) =>
-            workspaces.defaults(
-              workspace,
-              chat,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          move: (
-            id: string,
-            workspace: string | undefined,
-            signal?: AbortSignal,
-          ) =>
-            workspaces.move(
-              id,
-              workspace,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          create: (name: string, signal?: AbortSignal) =>
-            workspaces.create(
-              name,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          rename: (workspace: string, name: string, signal?: AbortSignal) =>
-            workspaces.rename(
-              workspace,
-              name,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          remove: (workspace: string, signal?: AbortSignal) =>
-            workspaces.remove(
-              workspace,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          order: (keys: readonly string[] | undefined, signal?: AbortSignal) =>
-            workspaces.order(
-              keys,
-              AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
-            ),
-          prepare: async (
-            workspace: string,
-            audience: WorkspaceAudience,
-            channelId: string,
-            signal?: AbortSignal,
-          ) => {
-            const active = AbortSignal.any([
-              lifetime,
-              ...(signal ? [signal] : []),
-            ]);
-            const file = await workspaces.prepare(workspace, audience, active);
-            // Each overlapping call owns one exact future create, consumed once.
-            let created: RelayEvent | undefined;
-            if (creations.has(channelId))
-              throw new Error("Chat creation already prepared");
-            creations.set(channelId, (event) => {
-              created = event;
-            });
-            let attempted = false;
-            return async (id: string) => {
-              active.throwIfAborted();
-              if (attempted)
-                throw new Error("Workspace placement was already attempted");
-              const event = created;
-              if (id !== channelId || !event)
-                throw new Error("No new chat from this run to file");
-              attempted = true;
-              return file(event);
-            };
-          },
+      ...(workspaceAccess && {
+        workspaces: (channel: string | undefined) => {
+          lifetime.throwIfAborted();
+          const workspaces = workspaceAccess(agent, channel);
+          return {
+            list: (signal?: AbortSignal) =>
+              workspaces.list(
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            conversations: (
+              workspace: string,
+              includeArchived: boolean,
+              signal?: AbortSignal,
+            ) =>
+              workspaces.conversations(
+                workspace,
+                includeArchived,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            locate: (channel: string, signal?: AbortSignal) =>
+              workspaces.locate(
+                channel,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            defaults: (
+              workspace: string,
+              chat: WorkspaceChat,
+              signal?: AbortSignal,
+            ) =>
+              workspaces.defaults(
+                workspace,
+                chat,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            move: (
+              id: string,
+              workspace: string | undefined,
+              signal?: AbortSignal,
+            ) =>
+              workspaces.move(
+                id,
+                workspace,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            create: (name: string, signal?: AbortSignal) =>
+              workspaces.create(
+                name,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            rename: (workspace: string, name: string, signal?: AbortSignal) =>
+              workspaces.rename(
+                workspace,
+                name,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            remove: (workspace: string, signal?: AbortSignal) =>
+              workspaces.remove(
+                workspace,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            order: (
+              keys: readonly string[] | undefined,
+              signal?: AbortSignal,
+            ) =>
+              workspaces.order(
+                keys,
+                AbortSignal.any([lifetime, ...(signal ? [signal] : [])]),
+              ),
+            prepare: async (
+              workspace: string,
+              audience: WorkspaceAudience,
+              channelId: string,
+              signal?: AbortSignal,
+            ) => {
+              const active = AbortSignal.any([
+                lifetime,
+                ...(signal ? [signal] : []),
+              ]);
+              const file = await workspaces.prepare(
+                workspace,
+                audience,
+                active,
+              );
+              // Each overlapping call owns one exact future create, consumed once.
+              let created: RelayEvent | undefined;
+              if (creations.has(channelId))
+                throw new Error("Chat creation already prepared");
+              creations.set(channelId, (event) => {
+                created = event;
+              });
+              let attempted = false;
+              return async (id: string) => {
+                active.throwIfAborted();
+                if (attempted)
+                  throw new Error("Workspace placement was already attempted");
+                const event = created;
+                if (id !== channelId || !event)
+                  throw new Error("No new chat from this run to file");
+                attempted = true;
+                return file(event);
+              };
+            },
+          };
         },
       }),
       templates: () => host.templates(agent),

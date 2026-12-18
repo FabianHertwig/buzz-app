@@ -186,7 +186,6 @@ function DraftSlide(props: Parameters<typeof DraftMedia>[0]) {
   return (
     <div
       className={styles.draftMediaContent}
-      inert={!present}
       aria-hidden={!present || undefined}
     >
       <DraftMedia

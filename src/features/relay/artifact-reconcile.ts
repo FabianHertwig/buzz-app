@@ -55,6 +55,41 @@ const queryFor = (type: string) => ({
   "#type": [type],
 });
 const sourceFor = (type: string) => JSON.stringify(queryFor(type));
+const MAX_CURSOR_RETRIES = 2;
+// Keep the full loop check when resuming. If the history exceeds this bound,
+// restart the full capture after a failure.
+const MAX_RETAINED_CURSORS = 64;
+
+export type ArtifactFullCaptureProgress = {
+  continuation?:
+    | {
+        refresh: ArtifactRefresh;
+        expected: string | null;
+        startedAt: string;
+        cursor: string;
+        cursors: Set<string>;
+      }
+    | undefined;
+};
+
+function waitForCursorRetry(delay: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(
+      () => {
+        signal.removeEventListener("abort", abort);
+        resolve();
+      },
+      delay * (1 + Math.random() / 2),
+    );
+    signal.addEventListener("abort", abort, { once: true });
+  });
+}
+
 function savedCheckpoint(value: string | null): string | undefined {
   if (!value) return;
   try {
@@ -257,33 +292,110 @@ export async function reconcileArtifactDelta(
   collection: HostArtifactCollection,
   type: string,
   signal: AbortSignal,
-  options: { reportFailure?: boolean } = {},
+  options: {
+    reportFailure?: boolean;
+    cursorRetryDelay?: () => number | undefined;
+    fullCapture?: ArtifactFullCaptureProgress;
+    recovery?: {
+      state: { rejectedCheckpoint?: string | undefined };
+      admit: (rejected: boolean) => (() => void) | undefined;
+    };
+  } = {},
 ) {
-  const expected = await collection.checkpoint();
+  const progress = options.fullCapture;
+  const previous = progress?.continuation;
+  if (progress) progress.continuation = undefined;
+  const source = sourceFor(type);
+  const resume =
+    previous?.refresh.source === source &&
+    previous.expected === (await collection.checkpoint())
+      ? previous
+      : undefined;
+  // Reuse the refresh generation so a competing refresh invalidates the
+  // resumed commits. A fresh source binding can drop an old checkpoint.
+  const refresh = resume?.refresh ?? (await collection.beginRefresh(source));
+  const expected = resume ? resume.expected : await collection.checkpoint();
   signal.throwIfAborted();
-  const refresh = await collection.beginRefresh(sourceFor(type));
   let checkpoint = savedCheckpoint(expected);
+  const reset = options.recovery;
+  if (reset && reset.state.rejectedCheckpoint !== checkpoint)
+    reset.state.rejectedCheckpoint = undefined;
+  if (reset?.state.rejectedCheckpoint !== undefined) checkpoint = undefined;
   let recovery = checkpoint === undefined;
+  let release: (() => void) | undefined;
+  const admitFullCapture = () => {
+    if (!reset) return true;
+    signal.throwIfAborted();
+    release = reset.admit(reset.state.rejectedCheckpoint !== undefined);
+    return release !== undefined;
+  };
   try {
+    if (recovery && !admitFullCapture()) {
+      if (progress) progress.continuation = resume;
+      return "deferred";
+    }
     let next: string;
     while (true) {
-      let cursor: string | undefined;
+      let cursor = recovery ? resume?.cursor : undefined;
       try {
-        let startedAt: string | undefined;
-        const cursors = new Set<string>();
+        let startedAt = recovery ? resume?.startedAt : undefined;
+        let retries = 0;
+        const cursors =
+          (recovery ? resume?.cursors : undefined) ?? new Set<string>();
         while (true) {
-          const page = await reader.delta(
-            queryFor(type),
-            cursor !== undefined
-              ? { cursor }
-              : checkpoint !== undefined
-                ? { checkpoint }
-                : {},
-            signal,
-          );
+          signal.throwIfAborted();
+          let page: Awaited<ReturnType<ArtifactIncrementalReader["delta"]>>;
+          try {
+            page = await reader.delta(
+              queryFor(type),
+              cursor !== undefined
+                ? { cursor }
+                : checkpoint !== undefined
+                  ? { checkpoint }
+                  : {},
+              signal,
+            );
+          } catch (error) {
+            if (
+              cursor === undefined ||
+              !(error instanceof ArtifactIncrementalError) ||
+              error.code !== "incremental_unavailable" ||
+              error.status !== 503
+            )
+              throw error;
+            signal.throwIfAborted();
+            // The same 503 can mean a busy relay or a failed read. Only
+            // retry in place while the collection has a short retry left.
+            const delay =
+              retries < MAX_CURSOR_RETRIES
+                ? options.cursorRetryDelay?.()
+                : undefined;
+            if (delay === undefined) {
+              if (
+                recovery &&
+                progress &&
+                startedAt !== undefined &&
+                cursors.size <= MAX_RETAINED_CURSORS
+              ) {
+                progress.continuation = {
+                  refresh,
+                  expected,
+                  startedAt,
+                  cursor,
+                  cursors,
+                };
+              }
+              throw error;
+            }
+            retries++;
+            await waitForCursorRetry(delay, signal);
+            continue;
+          }
           signal.throwIfAborted();
           if (startedAt !== undefined && page.startedAt !== startedAt)
             throw new Error("Artifact sync capture changes between pages");
+          if (page.nextCursor !== null && cursors.has(page.nextCursor))
+            throw new Error("Artifact sync page cursor repeats");
           startedAt = page.startedAt;
           await applyChanges(collection, refresh, page.changes, type, signal);
           if (page.nextCursor === null) {
@@ -292,8 +404,6 @@ export async function reconcileArtifactDelta(
             next = page.checkpoint;
             break;
           }
-          if (cursors.has(page.nextCursor))
-            throw new Error("Artifact sync page cursor repeats");
           cursors.add(page.nextCursor);
           cursor = page.nextCursor;
         }
@@ -311,6 +421,11 @@ export async function reconcileArtifactDelta(
           recovery
         )
           throw error;
+        signal.throwIfAborted();
+        // Keep the saved checkpoint for the final compare-and-set. Remember
+        // its refusal before asking for a turn, which can be deferred.
+        if (reset) reset.state.rejectedCheckpoint = checkpoint;
+        if (!admitFullCapture()) return "deferred";
         checkpoint = undefined;
         recovery = true;
       }
@@ -326,6 +441,8 @@ export async function reconcileArtifactDelta(
       },
       signal,
     );
+    if (reset) reset.state.rejectedCheckpoint = undefined;
+    if (recovery) return "full";
   } catch (error) {
     await reportFailure(
       collection,
@@ -335,5 +452,7 @@ export async function reconcileArtifactDelta(
       options.reportFailure === true,
     );
     throw error;
+  } finally {
+    release?.();
   }
 }

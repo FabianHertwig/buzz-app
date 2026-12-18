@@ -8,6 +8,22 @@
   .buzz-dialog {
     @apply interaction-floating;
     --dialog-padding: var(--space-8);
+    --dialog-radius: var(--radius-panel);
+    /* Room a scrollport keeps inside its edge for a 2px ring at a 2px offset. */
+    --dialog-ring-room: max(var(--space-1), 4px);
+    /* A scrollport flush with a rounded edge stops this far short of it. */
+    --dialog-scroll-inset: min(
+      var(--dialog-radius),
+      var(--dialog-padding) -
+      var(--dialog-ring-room)
+    );
+    /* The block padding that keeps the content box in place inside that inset. */
+    --dialog-scroll-padding: calc(
+      var(--dialog-padding) +
+      1px -
+      var(--dialog-scroll-inset)
+    );
+    --scroll-inset: var(--dialog-scroll-inset);
     --dialog-top: 8rem;
     --dialog-available-height: calc(100dvh - var(--dialog-top) - 1rem);
     position: fixed;
@@ -26,7 +42,7 @@
   .buzz-dialog,
   .buzz-dialog-step {
     border: 1px solid var(--border-standard);
-    border-radius: var(--radius-panel);
+    border-radius: var(--dialog-radius);
     padding: var(--dialog-padding);
     color: var(--text-standard);
     box-shadow: var(--shadow-sm);
@@ -36,6 +52,29 @@
   .buzz-dialog-step {
     /* Opaque modal fill keeps inset fields distinct from the dimmed page. */
     background: var(--surface-popover);
+  }
+  /* A popup that scrolls itself keeps its scrollbar inside the rounded corners;
+     the outline draws the 1px edge its transparent borders give up. Alert, stepped
+     and stable-height dialogs scroll only when their chrome overflows, which
+     the full padding hides, and expanded dialogs never scroll, so they keep it. */
+  .buzz-dialog:not(
+    [data-stepped],
+    [data-navigation],
+    [data-presentation="search"],
+    [data-placement="right"],
+    [data-height^="stable"],
+    [data-size="expanded"],
+    [role="alertdialog"]
+  ) {
+    --scroll-edge: calc(var(--dialog-padding) + 1px);
+    @apply scroll-inset;
+    border-inline-color: transparent;
+    outline: 1px solid var(--border-standard);
+    outline-offset: -1px;
+
+    @media (forced-colors: active) {
+      border-inline-color: Canvas;
+    }
   }
   /* Steps share one centered popup/backdrop; overlap only for the crossfade. */
   .buzz-dialog[data-stepped] {
@@ -75,6 +114,10 @@
   /* The width of the first-run cards (IdentitySetup.module.css .step .content). */
   .buzz-dialog[data-size="compact"][data-width="onboarding"] {
     width: min(490px, calc(100% - 2rem));
+  }
+  .buzz-dialog[data-size="medium"] {
+    max-width: 48rem;
+    width: min(48rem, calc(100% - 2rem));
   }
   .buzz-dialog[data-size="wide"] {
     width: min(55rem, calc(100% - 2rem));
@@ -233,6 +276,7 @@
   :is(.buzz-dialog, .buzz-dialog-step):has(
     > .buzz-dialog-content[data-footer-gap="none"]:last-child
   ) {
+    border-bottom-width: 1px;
     padding-bottom: 0;
   }
   .buzz-dialog-content[data-footer-gap="none"]:last-child {
@@ -365,6 +409,25 @@
     height: 100%;
     max-height: none;
   }
+  .buzz-dialog-backdrop[data-contained][data-placement="inline"] {
+    background: transparent;
+    position: absolute;
+  }
+  .buzz-dialog[data-contained][data-placement="inline"] {
+    --dialog-padding: var(--space-6);
+    --dialog-available-height: calc(100% - 2 * var(--space-4));
+    inset: auto var(--space-2) var(--space-2);
+    width: min(55rem, calc(100% - 2 * var(--space-2)));
+    height: auto;
+    max-height: var(--dialog-available-height);
+    translate: none;
+  }
+  /* A sticky footer inside the scrollport already provides its own inset. */
+  .buzz-dialog[data-placement="inline"]:has(
+    > .buzz-dialog-content [data-dialog-sticky-footer]
+  ) {
+    padding-block-end: var(--space-3);
+  }
   /* Sectioned settings need a bounded workspace, even inside a large host. */
   .buzz-dialog[data-contained][data-navigation][data-placement="center"] {
     inset: var(--space-4) 0;
@@ -420,6 +483,9 @@
   }
   .buzz-dialog-navigation-detail {
     padding: var(--dialog-padding);
+    /* Keep the scrollbar above the popup's rounded bottom corner. */
+    --scroll-edge: var(--dialog-padding);
+    @apply scroll-inset-bottom;
     overflow-wrap: anywhere;
   }
   @container (max-width: 36rem) {
@@ -427,6 +493,12 @@
       display: block;
       overflow-y: auto;
       scroll-padding-block: var(--dialog-padding);
+      /* No padding of its own: the detail inside keeps the reduced one. */
+      --scroll-edge: var(--scroll-inset);
+      @apply scroll-inset-bottom;
+    }
+    .buzz-dialog-navigation-detail {
+      border-bottom-width: 0;
     }
     .buzz-dialog-navigation,
     .buzz-dialog-navigation-detail {
@@ -565,6 +637,8 @@
   @media (max-width: 30rem) {
     .buzz-dialog {
       --dialog-padding: var(--space-4);
+      /* Corners stay within the padding, so the scrollbar inset clears them. */
+      --dialog-radius: var(--dialog-padding);
     }
     :is(.buzz-dialog-actions, .buzz-dialog-action-row) > .buzz-button {
       flex: 1 0 auto;
@@ -877,7 +951,7 @@ html[data-keyboard-navigation]
     overflow-x: hidden;
     overflow-y: auto;
     /* Focus scrolling now belongs to the popup, not its unbounded body. */
-    scroll-padding-block: var(--dialog-padding);
+    scroll-padding-block: var(--dialog-scroll-padding);
     /* Clip composited scrolling/blur layers to the rounded popup, retaining
        its outer shadow and the sticky chrome inside the scrollport. */
     contain: paint;
@@ -933,8 +1007,9 @@ html[data-keyboard-navigation]
       display: block;
       pointer-events: none;
       padding-inline: 0;
-      bottom: calc(-1 * var(--dialog-padding));
-      margin-bottom: calc(-1 * var(--dialog-padding));
+      /* End at the scrollport edge: anything lower would add scroll range. */
+      bottom: calc(-1 * var(--dialog-scroll-padding));
+      margin-bottom: calc(-1 * var(--dialog-scroll-padding));
       padding-bottom: 0;
 
       @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
@@ -952,7 +1027,8 @@ html[data-keyboard-navigation]
         /* Keep ring space, the opaque bottom band and overflow input in this row. */
         overflow-x: auto;
         margin-top: calc(-1 * var(--space-1));
-        padding: var(--space-1) var(--dialog-padding) var(--dialog-padding);
+        padding: var(--space-1) var(--dialog-padding)
+          var(--dialog-scroll-padding);
       }
     }
   }

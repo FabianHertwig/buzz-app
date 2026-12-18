@@ -339,10 +339,12 @@ export function TeamRowControlMenuItems({
 function TeamRowControl({
   channelId,
   control,
+  activeSibling = false,
   onActivate,
 }: {
   channelId: string;
   control: SoloRowControl;
+  activeSibling?: boolean;
   onActivate(): void;
 }) {
   const ref = useRef<HTMLButtonElement>(null);
@@ -382,7 +384,7 @@ function TeamRowControl({
   const button = (
     <Button
       ref={ref}
-      variant="subtle"
+      variant="row-control"
       size="xs"
       data-team-row-control=""
       data-icon={hasIcon(control.icon) ? "" : undefined}
@@ -405,7 +407,14 @@ function TeamRowControl({
     </Button>
   );
   // Like SoloHeaderLeading, wrapControls gets a container of the button.
-  const wrapped = <span className={styles.controlWrap}>{button}</span>;
+  const wrapped = (
+    <span
+      className={styles.controlWrap}
+      data-row-control-active={activeSibling ? "" : undefined}
+    >
+      {button}
+    </span>
+  );
   return control.wrapControls?.(wrapped) ?? wrapped;
 }
 
@@ -694,6 +703,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
       rowControls.length && teamRow?.controls?.length
         ? teamRow.controlSlot
         : undefined;
+    const hasActiveControl = rowControls.some((control) => control.selected);
     return (
       <>
         {controlSlot &&
@@ -703,6 +713,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
                 key={control.id}
                 channelId={props.channelId}
                 control={control}
+                activeSibling={hasActiveControl && !control.selected}
                 onActivate={() => activateControl(control.id)}
               />
             )),

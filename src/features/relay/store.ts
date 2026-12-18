@@ -1,4 +1,5 @@
 import { retryRead } from "./read-retry";
+import { reactionTarget } from "./reaction-target";
 import {
   channelRowKind,
   rowProfileIds,
@@ -8,7 +9,12 @@ import {
 import type { Outbox } from "./outbox";
 import { MessageProjection } from "./message-projection";
 import { createRelayProfiler, type RelayProfiler } from "./profiling";
-import { isTransientFailure, ReadError, readErrorKind } from "./errors";
+import {
+  isTransientFailure,
+  ReadError,
+  readErrorKind,
+  RelayReadTooLarge,
+} from "./errors";
 import { refusalOfError } from "./http-admission";
 import type {
   ChannelReference,
@@ -26,6 +32,7 @@ import {
   openMetadata,
   soloChannelMetadata,
 } from "./discovery";
+import { firstListCounts, rosterSigner } from "./membership-authority";
 import {
   channelIdentity,
   channelIdentityUnsupported,
@@ -238,7 +245,73 @@ const sameKeys = (a?: readonly string[], b?: readonly string[]) =>
   (a?.length === b?.length &&
     (a ?? []).every((key, index) => key === b?.[index]));
 /** Relay page size, separate from discovery's retained-entry budget. */
+/** Kinds that act on the rows they name with `e` tags: edits, deletions,
+ * reactions and moderation. */
+const TARGETING_KINDS = new Set([40003, 5, 9005, 7, 39005]);
+const channelTagged = (event: RelayEvent) =>
+  event.tags.some(([name]) => name === "h");
 const DISCOVERY_LIMIT = 500;
+/** The most a filter's `limit` may ask: the browser broker refuses more
+ * (browser-host/relay-broker.mjs `MAX_LIMIT`) with an HTTP 400. */
+const FILTER_LIMIT = 500;
+/** Reads of `authors x ids` lists, each within `FILTER_LIMIT`: groups of
+ * channels with the union of their authors, and a channel with more authors
+ * than one filter allows has its authors split too. */
+type PairBatch = { ids: string[]; authors: string[] };
+function pairBatches(
+  ids: readonly string[],
+  authorsOf: (id: string) => readonly string[],
+): PairBatch[] {
+  const room = FILTER_LIMIT - 1;
+  const batches: PairBatch[] = [];
+  let current: { ids: string[]; authors: Set<string> } | undefined;
+  const close = () => {
+    if (current)
+      batches.push({ ids: current.ids, authors: [...current.authors] });
+    current = undefined;
+  };
+  for (const id of ids) {
+    const authors = [...new Set(authorsOf(id))];
+    if (authors.length > room) {
+      close();
+      for (let offset = 0; offset < authors.length; offset += room)
+        batches.push({
+          ids: [id],
+          authors: authors.slice(offset, offset + room),
+        });
+      continue;
+    }
+    if (current) {
+      const union = new Set([...current.authors, ...authors]);
+      if (union.size * (current.ids.length + 1) > room) close();
+    }
+    current ??= { ids: [], authors: new Set() };
+    current.ids.push(id);
+    for (const author of authors) current.authors.add(author);
+  }
+  close();
+  return batches;
+}
+/** Splits `ids` into groups whose read, `capacity(group)` events plus the one
+ * that proves overflow, stays within `FILTER_LIMIT`. A read of every author's
+ * list for every channel grows with channels times signers, so a batch of
+ * channels that each have their own authority crosses it quickly. */
+function withinBudget(
+  ids: readonly string[],
+  capacity: (group: readonly string[]) => number,
+): string[][] {
+  const groups: string[][] = [];
+  let current: string[] = [];
+  for (const id of ids) {
+    if (current.length && capacity([...current, id]) + 1 > FILTER_LIMIT) {
+      groups.push(current);
+      current = [];
+    }
+    current.push(id);
+  }
+  if (current.length) groups.push(current);
+  return groups;
+}
 /** Channels one creator-proof filter names. Each has one creation, so a limit
  * of twice this, the relay's maximum, leaves room for strays; a filter that
  * reaches it proves only the channels whose creation arrived. */
@@ -354,6 +427,10 @@ const rowIds = (state: WindowState) => {
 
 /** Session-owned read model. Broad byte-bounded heads are separate from the small history LRU.
  * Preparing a head never mounts a timeline or evicts a subscribed history window. */
+/** NIP-MA: lists a read may return for a channel whose authority isn't
+ * known yet: its current list plus the handoffs of authorities before. */
+const UNNAMED_ROSTERS_PER_CHANNEL = 4;
+
 export function createChannelStore(
   transport:
     | (RelayReader & {
@@ -392,6 +469,12 @@ export function createChannelStore(
         rosterChanged?(strong?: boolean): void;
         /** The relay advertises NIP-CL; label lookups are refused without it. */
         channelIdentity?: true | undefined;
+        /** The relay advertises NIP-MA: rosters may be signed by a channel's
+         * membership authority. */
+        membershipAuthority?: true | undefined;
+        /** The relay's community from NIP-11, for NIP-MA lists whose
+         * channel metadata carries no `community`. */
+        relayCommunity?: string | undefined;
         /** A `viewerLookup` read these channels' metadata, or a mounted
          * link named a channel already known. */
         resolved?(ids: readonly string[]): void;
@@ -527,6 +610,9 @@ export function createChannelStore(
   let revokedEpoch = 0;
   let strongListAgain = false;
   let listRetryAt = 0;
+  // Keep a smaller page size across refreshes so a large community doesn't
+  // download the same oversized response on every roster change.
+  const rosterLimits = { system: DISCOVERY_LIMIT, ordinary: DISCOVERY_LIMIT };
   type RosterRefresh = Readonly<{
     state: "idle" | "pending" | "verified" | "deferred" | "error";
     error?: string;
@@ -546,6 +632,8 @@ export function createChannelStore(
         transport.viewer,
         transport.relayAuthor,
         options.maxDiscoveryBytes,
+        transport.membershipAuthority === true,
+        transport.relayCommunity,
       )
     : null;
   let publishedDiscoveryRevision = discovery?.revision ?? 0;
@@ -623,6 +711,8 @@ export function createChannelStore(
   let savedVerified: readonly RelayEvent[] = [];
   // The authority last saved for cached sessions; undefined when unknown.
   let savedAuthority: string | undefined;
+  /** The NIP-MA capability this session last saved for a cached restore. */
+  let savedMembershipAuthority: boolean | undefined;
   let preparing = false;
   let warming = false;
   const notify = (listeners: Iterable<Listener> | undefined) => {
@@ -2325,6 +2415,22 @@ export function createChannelStore(
           savedAuthority = undefined;
         });
     }
+    const advertised = transport?.membershipAuthority === true;
+    // A cached-only restore only echoes what was saved; the relay's own
+    // advertisement is the one that is saved.
+    if (
+      transport &&
+      !options.cachedOnly &&
+      advertised !== savedMembershipAuthority &&
+      persistence.writeStartup
+    ) {
+      savedMembershipAuthority = advertised;
+      void persistence
+        .writeStartup({ membershipAuthority: advertised })
+        .catch(() => {
+          savedMembershipAuthority = undefined;
+        });
+    }
     if (!persistence.writeProfiles || !profilesRestored) return;
     const held = directory.verifiedHeads(PROFILE_CACHE_BASE);
     if (authority) savedVerified = held;
@@ -2598,14 +2704,25 @@ export function createChannelStore(
       deferPreviewAccessRestored = false,
       observedAt = now(),
       scanObservations,
+      listing,
+      follow,
     }: {
       complete?: ReadonlySet<string> | undefined;
       started?: ReadonlyMap<string, RelayEvent>;
+      /** Viewer-scoped roster reads the scan paged through: whichever of them
+       * discovery takes or holds as its channel's roster is added to `ids`,
+       * the set a complete read proves membership from. A roster discovery
+       * rejects is only a pagination candidate. */
+      listing?: { events: readonly RelayEvent[]; ids: Set<string> };
       cached?: boolean;
       readProof?: boolean;
       deferPreviewAccessRestored?: boolean;
       observedAt?: number;
       scanObservations?: Set<string>;
+      /** NIP-MA: whether to follow chains in transition after applying:
+       * `false` when the caller is the follow itself, `"retry"` when it is a
+       * read someone asked for, which ignores an earlier stalled follow. */
+      follow?: false | "retry";
     } = {},
   ) {
     if (disposed || !transport || !discovery) return;
@@ -2617,8 +2734,9 @@ export function createChannelStore(
     )
       for (const event of events) {
         if (
-          event.pubkey !== transport.relayAuthor ||
-          (event.kind !== 39000 && event.kind !== 39002)
+          event.kind === 39000
+            ? event.pubkey !== transport.relayAuthor
+            : !discovery.rosterSignedBy(event)
         )
           continue;
         const id = tag(event, "d");
@@ -2636,26 +2754,20 @@ export function createChannelStore(
     const receivedAt = now();
     const removals = new Map<string, RosterRemoval>();
     for (const event of events) {
+      // A signed removal reaches the disk only once discovery has taken the
+      // list (or, failing closed, couldn't hold it and so denied access): one
+      // it rejected, such as for the wrong community, removes nothing.
+      let removal: { id: string; overflowed: number } | undefined;
       if (
         persistence?.roster &&
         !cached &&
-        event.kind === 39002 &&
-        event.pubkey === transport.relayAuthor &&
+        discovery.rosterSignedBy(event) &&
         !hasTag(event, "p", transport.viewer)
       ) {
         const id = tag(event, "d");
         const previous = id ? discovery.rosterVersion(id) : undefined;
-        if (
-          id &&
-          previous?.id !== event.id &&
-          newer(previous, event) === event
-        ) {
-          const { id: eventId, created_at } = event;
-          removals.set(id, {
-            observedAt,
-            version: { id: eventId, created_at },
-          });
-        }
+        if (id && previous?.id !== event.id && newer(previous, event) === event)
+          removal = { id, overflowed: discovery.overflowRevision };
       }
       discoveryChanged =
         discovery.accept(
@@ -2665,6 +2777,17 @@ export function createChannelStore(
           receivedAt,
           scanObservations,
         ) || discoveryChanged;
+      if (removal) {
+        const taken = discovery.rosterVersion(removal.id)?.id === event.id;
+        const unheld =
+          discovery.overflowRevision !== removal.overflowed &&
+          !discovery.authorized(removal.id);
+        if (taken || unheld)
+          removals.set(removal.id, {
+            observedAt,
+            version: { id: event.id, created_at: event.created_at },
+          });
+      }
       if (event.kind === 39000) {
         const id = tag(event, "d");
         if (id && discovery.metadataVersion(id)?.id === event.id) {
@@ -2673,6 +2796,14 @@ export function createChannelStore(
         }
       }
     }
+    if (listing)
+      for (const event of listing.events) {
+        const id = tag(event, "d");
+        // NIP-MA: a served handoff that names the viewer doesn't list them
+        // once a newer list from the next key is held.
+        if (id && discovery.listed(event) && !discovery.superseded(event))
+          listing.ids.add(id);
+      }
     if (discovery.overflowRevision !== overflowRevision) {
       coverage = "partial";
       complete = undefined;
@@ -2761,7 +2892,12 @@ export function createChannelStore(
       if (persistence?.roster) {
         if (complete) {
           completeRosterRevision++;
-          pendingCompleteRoster = { ids: complete, startedAt: observedAt };
+          // A channel in transition that the scan left out is undecided, not
+          // absent: its saved row stays, or a restart would lose the signer.
+          pendingCompleteRoster = {
+            ids: new Set([...complete, ...discovery.undecidedMembership()]),
+            startedAt: observedAt,
+          };
         }
         for (const [id, removal] of removals) queueRosterRemoval(id, removal);
         if (revoked) {
@@ -2781,6 +2917,14 @@ export function createChannelStore(
     }
     if (!cached && !disposed && readProof)
       void readCreations(events).catch(() => {});
+    if (!cached && !disposed && follow !== false)
+      followAuthorities(
+        events,
+        follow === "retry",
+        // A complete scan's omissions that are still in transition have no
+        // event to schedule them by.
+        complete ? discovery.undecidedMembership() : [],
+      );
     if (!disposed && appliedEpoch === epoch) {
       for (const id of unreadable) {
         if (!authorized(id)) continue;
@@ -2790,6 +2934,277 @@ export function createChannelStore(
     }
     return !disposed && appliedEpoch === epoch;
   }
+  /** NIP-MA: channels with a follow read in flight, each with that read, so a
+   * caller that needs the answer waits for it instead of asking again. The
+   * entry ends with the read, whether it landed, failed or was cancelled: what
+   * a follow still owes lives in discovery (`membership`), so a later refresh
+   * that finds the channel in transition asks again. */
+  const followReads = new Map<
+    string,
+    { run: Promise<void>; strong: boolean }
+  >();
+  /** NIP-MA: when a follow last ended with a channel no further along, so a
+   * relay that doesn't serve the step isn't asked again by every event. A
+   * refresh that asks for it on purpose ignores this. */
+  const stalledFollows = new Map<string, number>();
+  const FOLLOW_HOPS = 8;
+  const FOLLOW_STALL_MS = 30_000;
+  /** NIP-MA: starts a read in the background for each of the events' channels
+   * that is in transition: its chain's next signed step may be out, since the
+   * metadata names another authority or a list moved the chain, and the relay
+   * keeps serving each handoff. Each read that moves a chain comes back for
+   * the next step (`settle`). */
+  function followAuthorities(
+    events: readonly RelayEvent[],
+    retry: boolean,
+    undecided: readonly string[] = [],
+  ) {
+    if (!discovery?.membershipAuthority || options.cachedOnly) return;
+    const at = performance.now();
+    const ids = [
+      ...new Set([
+        ...undecided,
+        ...events.flatMap((event) => {
+          const id = tag(event, "d");
+          return (event.kind === 39000 || event.kind === 39002) && id
+            ? [id]
+            : [];
+        }),
+      ]),
+    ].filter((id) => {
+      if (discovery?.membership(id).status !== "transition") {
+        stalledFollows.delete(id);
+        return false;
+      }
+      const stalled = stalledFollows.get(id);
+      return retry || stalled === undefined || at - stalled > FOLLOW_STALL_MS;
+    });
+    for (let offset = 0; offset < ids.length; offset += 128)
+      void settle(ids.slice(offset, offset + 128), {
+        priority: "background",
+      }).catch(() => {});
+  }
+  /** NIP-MA: follows these channels' chains until each is settled, or no
+   * further read can move it. Reads the lists of each channel's roster
+   * authors without `#p`, since a handoff that removed the viewer stays
+   * readable to them and still moves the chain, and the metadata of a channel
+   * whose is unknown or may be stale. Rejects when a read fails or is
+   * cancelled; the channel stays in transition, and the next refresh asks
+   * again. A channel still not settled afterwards has no answer yet.
+   * Resolves with, for each channel a read covered at strong (writer)
+   * consistency, whether that read succeeded: its own or one it joined, whose
+   * failure is not swallowed but reported for the channels it covered. A
+   * channel with no entry had no such read. */
+  async function settle(
+    ids: readonly string[],
+    settings: {
+      signal?: AbortSignal | undefined;
+      consistency?: "strong" | undefined;
+      priority?: "foreground" | "background";
+      /** The caller acts on the answer itself; nobody else is told. */
+      quiet?: boolean;
+    } = {},
+  ): Promise<Map<string, "confirmed" | "failed">> {
+    const outcome = new Map<string, "confirmed" | "failed">();
+    if (disposed || !transport || !discovery?.membershipAuthority)
+      return outcome;
+    if (options.cachedOnly) return outcome;
+    const owner = discovery;
+    const progress = (id: string) => {
+      const { signer, status } = owner.membership(id);
+      return `${status}:${signer}:${owner.needsMetadata(id)}`;
+    };
+    const started = ids.filter(
+      (id) => owner.membership(id).status !== "settled",
+    );
+    for (let hop = 0; hop < FOLLOW_HOPS; hop++) {
+      settings.signal?.throwIfAborted();
+      if (disposed) return outcome;
+      const open = ids.filter(
+        (id) => owner.membership(id).status !== "settled",
+      );
+      if (!open.length) break;
+      // A caller that needs the writer's answer doesn't wait on a read that
+      // isn't one (a background follow at replica consistency): it asks
+      // itself.
+      const wantsStrong = settings.consistency === "strong";
+      const waitsOn = (id: string) => {
+        const held = followReads.get(id);
+        return !!held && (held.strong || !wantsStrong);
+      };
+      const running = open.filter(waitsOn);
+      const idle = open.filter((id) => !waitsOn(id));
+      const before = new Map(open.map((id) => [id, progress(id)]));
+      const reads: Promise<void>[] = [];
+      for (const group of withinBudget(idle, (ids) =>
+        owner.rosterCapacity(ids),
+      ))
+        reads.push(follow(group, settings));
+      // Another caller's strong read for these channels: its failure doesn't
+      // fail this caller, but it is reported for each channel it covered, so
+      // a channel it never read isn't taken for one that came back empty.
+      const joined = running.map((id) => {
+        const run = followReads.get(id)?.run;
+        return run?.then(
+          () => {
+            if (wantsStrong && outcome.get(id) !== "failed")
+              outcome.set(id, "confirmed");
+          },
+          () => {
+            if (wantsStrong) outcome.set(id, "failed");
+          },
+        );
+      });
+      await until(Promise.all([...reads, ...joined]), settings.signal);
+      // Its own reads resolved (a rejection ended this call).
+      if (wantsStrong)
+        for (const id of idle)
+          if (outcome.get(id) !== "failed") outcome.set(id, "confirmed");
+      if (idle.length && open.every((id) => progress(id) === before.get(id))) {
+        for (const id of open) stalledFollows.set(id, performance.now());
+        break;
+      }
+    }
+    for (const id of started)
+      if (owner.membership(id).status === "settled") stalledFollows.delete(id);
+    // Channels a read kept through the transition, and the failed sends
+    // waiting on it, can be decided now.
+    if (started.some((id) => owner.membership(id).status === "settled")) {
+      if (owner.takeKept().length) void discover(true);
+      if (!settings.quiet) transport.rosterComplete?.();
+    }
+    return outcome;
+  }
+  /** `read`, or its rejection once `signal` aborts, whichever comes first. */
+  function until<T>(read: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return read;
+    return new Promise<T>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      read
+        .then(resolve, reject)
+        .finally(() => signal.removeEventListener("abort", abort));
+    });
+  }
+  function follow(
+    ids: readonly string[],
+    settings: {
+      signal?: AbortSignal | undefined;
+      consistency?: "strong" | undefined;
+      priority?: "foreground" | "background";
+    },
+  ) {
+    const run: Promise<void> = readChains(ids, settings).finally(() => {
+      for (const id of ids)
+        if (followReads.get(id)?.run === run) followReads.delete(id);
+    });
+    const strong = settings.consistency === "strong";
+    for (const id of ids) followReads.set(id, { run, strong });
+    return run;
+  }
+  /** One step along these channels' chains. */
+  async function readChains(
+    ids: readonly string[],
+    settings: {
+      signal?: AbortSignal | undefined;
+      consistency?: "strong" | undefined;
+      priority?: "foreground" | "background";
+    },
+  ) {
+    if (disposed || !transport || !discovery) return;
+    const generation = epoch;
+    const metadataIds = ids.filter((id) => discovery?.needsMetadata(id));
+    const owner = discovery;
+    // What this read starts with: it clears nothing owed after this point
+    // (the parts of a split read share it).
+    const since = owner.snapshot();
+    const batches = pairBatches(ids, (id) => owner.rosterAuthors(id));
+    const observedAt = now();
+    const strong = settings.consistency
+      ? { consistency: settings.consistency }
+      : {};
+    const events: RelayEvent[] = [];
+    let first = true;
+    for (const batch of batches) {
+      const batchEvents = await transport.read(
+        [
+          ...(first && metadataIds.length
+            ? [
+                {
+                  kinds: [39000],
+                  authors: [transport.relayAuthor],
+                  "#d": metadataIds,
+                  limit: metadataIds.length + 1,
+                  ...strong,
+                },
+              ]
+            : []),
+          {
+            kinds: [39002],
+            authors: batch.authors,
+            "#d": batch.ids,
+            limit: batch.authors.length * batch.ids.length + 1,
+            ...strong,
+          },
+        ],
+        {
+          priority: settings.priority ?? "foreground",
+          fresh: true,
+          ...(settings.signal ? { signal: settings.signal } : {}),
+        },
+      );
+      if (disposed || generation !== epoch) return;
+      if (
+        batchEvents.filter((event) => event.kind === 39002).length >
+          batch.authors.length * batch.ids.length ||
+        (first &&
+          batchEvents.filter((event) => event.kind === 39000).length >
+            metadataIds.length)
+      )
+        throw new ReadError(
+          "invalid-response",
+          "Channel chain follow exceeded its read budget",
+        );
+      events.push(...batchEvents);
+      first = false;
+    }
+    const rosters = events.filter((event) => event.kind === 39002);
+    const named = events.filter((event) => event.kind === 39000);
+    // The authors each channel's batches sent.
+    const sent = new Map<string, string[]>();
+    for (const batch of batches)
+      for (const id of batch.ids)
+        sent.set(id, [...(sent.get(id) ?? []), ...batch.authors]);
+    // Apply what came back first: what a read clears is judged against what
+    // discovery took, and a list it rejected (the byte budget, the chain)
+    // answers nothing. What the apply itself owes is stamped after `since`.
+    applyDiscovery(
+      [
+        ...named.filter(
+          (event) =>
+            event.pubkey === transport?.relayAuthor &&
+            metadataIds.includes(tag(event, "d") ?? ""),
+        ),
+        ...rosters.filter(
+          (event) =>
+            ids.includes(tag(event, "d") ?? "") &&
+            discovery?.rosterSignedBy(event),
+        ),
+      ],
+      { observedAt, follow: false },
+    );
+    // What the read asked, as sent: a step a live list took while it was in
+    // flight owes a signer it never asked, and stays owed.
+    for (const id of ids)
+      discovery.followed(
+        id,
+        sent.get(id) ?? [],
+        metadataIds.includes(id),
+        settings.consistency === "strong",
+        since,
+        rosters.filter((event) => tag(event, "d") === id),
+      );
+  }
   /** The viewer's signed rosters among `batch`, at most DISCOVERY_CONFIRM_LIMIT
    * ids, by one exact viewer-scoped read. */
   async function readListed(
@@ -2797,27 +3212,47 @@ export function createChannelStore(
     strong: boolean,
     signal: AbortSignal,
   ) {
-    if (!transport) throw new Error("Relay is unavailable");
+    if (!transport || !discovery) throw new Error("Relay is unavailable");
+    const owner = discovery;
+    const lists: RelayEvent[] = [];
+    for (const group of pairBatches(batch, (id) => owner.rosterAuthors(id)))
+      lists.push(
+        ...(await readListedGroup(group.ids, group.authors, strong, signal)),
+      );
+    return lists;
+  }
+  async function readListedGroup(
+    batch: readonly string[],
+    authors: readonly string[],
+    strong: boolean,
+    signal: AbortSignal,
+  ) {
+    if (!transport || !discovery) throw new Error("Relay is unavailable");
+    const capacity = authors.length * batch.length;
     const events = await transport.read(
       [
         {
           kinds: [39002],
           ...(strong ? { consistency: "strong" as const } : {}),
-          authors: [transport.relayAuthor],
+          authors,
           "#d": batch,
           "#p": [transport.viewer],
-          limit: batch.length + 1,
+          limit: capacity + 1,
         },
       ],
       // Up to DISCOVERY_CONFIRM_LIMIT full rosters: a large read too.
       { signal, fresh: true, deadlineMs: LARGE_READ_DEADLINE_MS },
     );
+    // A shared author's list for another channel in the batch isn't this
+    // channel's; it doesn't count.
+    const lists = events.filter(
+      (event) =>
+        discovery.rosterSignedBy(event) && !discovery.superseded(event),
+    );
     if (
-      events.length > batch.length ||
-      events.some(
+      events.length > capacity ||
+      lists.some(
         (event) =>
-          event.kind !== 39002 ||
-          event.pubkey !== transport.relayAuthor ||
           !hasTag(event, "p", transport.viewer) ||
           !batch.includes(tag(event, "d") ?? ""),
       )
@@ -2826,21 +3261,108 @@ export function createChannelStore(
         "invalid-response",
         "Channel discovery confirmation exceeded its read budget",
       );
-    return events;
+    return lists;
   }
   /** Of `ids`, those the writer's signed rosters do not list the viewer in.
-   * Reads only: it confirms an omission before irreversible cleanup. */
+   * Reads only: it confirms an omission before irreversible cleanup. A channel
+   * whose signer isn't known, or is in transition, is first followed to its
+   * current signer (`settle`); one that stays in transition has no answer, and
+   * is never unlisted: a read would ask a key that may no longer sign its
+   * roster. */
   async function unlisted(ids: readonly string[], signal: AbortSignal) {
-    if (disposed || options.cachedOnly) throw new Error("Relay is unavailable");
+    if (disposed || options.cachedOnly || !discovery)
+      throw new Error("Relay is unavailable");
+    const owner = discovery;
+    // Each judgment holds the writer's requirement on a channel from here to
+    // its `finally`, so a check that throws first can't release a count that
+    // belongs to another holder.
+    for (const id of ids) owner.recheck(id, true);
+    try {
+      return await judgeUnlisted(ids, signal);
+    } finally {
+      for (const id of ids) owner.endRecheck(id);
+    }
+  }
+  async function judgeUnlisted(ids: readonly string[], signal: AbortSignal) {
+    if (disposed || options.cachedOnly || !discovery)
+      throw new Error("Relay is unavailable");
+    // "Settled" is what this session has read. Judging a channel's omission
+    // asks the writer, so each channel's signer is confirmed there first,
+    // from the held signer without `#p`: a lagging replica can leave a settled
+    // chain on a handoff, and the writer holds the list that restored the viewer.
+    const read = await settle(
+      ids.filter((id) => discovery?.membership(id).status !== "settled"),
+      { signal, consistency: "strong", quiet: true },
+    );
+    // A channel still `unknown` after the strong metadata read, which came
+    // back empty (a viewer removed from a private channel can't read it), with
+    // no other key's list held for it, has no authority anyone can show: the
+    // relay is its signer, as before NIP-MA. A list in `rosters` before the
+    // metadata is the relay's own. "Came back empty" is the outcome of a
+    // strong read that covered the channel and succeeded, its own or one it
+    // joined: a read that failed, or never covered it, says nothing, so the
+    // send is kept.
+    const answerable = (id: string) => {
+      const answer = discovery?.membership(id);
+      return (
+        !discovery?.holds(id) &&
+        (answer?.status === "settled" ||
+          (answer?.status === "unknown" &&
+            (!discovery?.membershipAuthority || read.get(id) === "confirmed")))
+      );
+    };
+    const settled = ids.filter(answerable);
+    const signers = new Map(
+      settled.map((id) => [id, discovery?.membership(id).signer]),
+    );
+    // The strong, unfiltered read that settled a channel took its signer's
+    // latest list: that response both resolves the chain and judges the
+    // viewer, so no second read asks a signer that may have handed off since.
+    // Only a channel the relay signs for, with no list held, is asked with
+    // `#p`, as before. (Off NIP-MA there is no chain to follow, so no such
+    // read happened: the writer's `#p` read below is the answer.) One whose
+    // signer is a key, and that no list is held for even after that read, has
+    // no answer: asking that key with `#p` could miss a handoff, so it is kept.
+    const judged = settled.filter(
+      (id) =>
+        discovery?.membershipAuthority &&
+        discovery.membership(id).status === "settled" &&
+        discovery.rosterVersion(id),
+    );
+    const unread = settled.filter(
+      (id) =>
+        !judged.includes(id) &&
+        (!discovery?.membershipAuthority ||
+          discovery.membership(id).signer === transport?.relayAuthor),
+    );
+    const undecided = settled.filter(
+      (id) => !judged.includes(id) && !unread.includes(id),
+    );
     const listed = new Set<string>();
-    for (let offset = 0; offset < ids.length; offset += DISCOVERY_CONFIRM_LIMIT)
+    for (const id of judged) {
+      const roster = discovery?.rosterVersion(id);
+      if (roster && hasTag(roster, "p", transport?.viewer ?? ""))
+        listed.add(id);
+    }
+    for (
+      let offset = 0;
+      offset < unread.length;
+      offset += DISCOVERY_CONFIRM_LIMIT
+    )
       for (const event of await readListed(
-        ids.slice(offset, offset + DISCOVERY_CONFIRM_LIMIT),
+        unread.slice(offset, offset + DISCOVERY_CONFIRM_LIMIT),
         true,
         signal,
       ))
         listed.add(tag(event, "d") ?? "");
-    return ids.filter((id) => !listed.has(id));
+    // What a read omitted says nothing once its signer moved meanwhile.
+    return settled.filter(
+      (id) =>
+        !undecided.includes(id) &&
+        !listed.has(id) &&
+        answerable(id) &&
+        discovery?.membership(id).signer === signers.get(id),
+    );
   }
   /** Apply roster authority as soon as it succeeds; names are a separate,
    * optional read and cannot delay revocation or overwrite newer live grants. */
@@ -2916,6 +3438,44 @@ export function createChannelStore(
       let complete: Set<string> | undefined;
       let retainedComplete = false;
       let paged = false;
+      const readRosterPage = async (
+        group: keyof typeof rosterLimits,
+        after: RelayEvent | undefined,
+      ) => {
+        let limit = rosterLimits[group];
+        for (;;) {
+          try {
+            const rosters = await transport.read(
+              [
+                {
+                  kinds: [39002],
+                  ...consistency,
+                  "#p": [transport.viewer],
+                  ...(group === "system" ? { "#t": ["system"] } : {}),
+                  limit,
+                  ...(after
+                    ? { until: after.created_at, before_id: after.id }
+                    : {}),
+                },
+              ],
+              { signal: controller.signal, deadlineMs: LARGE_READ_DEADLINE_MS },
+            );
+            rosterLimits[group] = limit;
+            // A full reduced page is still partial evidence of membership.
+            return { rosters, short: rosters.length < limit };
+          } catch (error) {
+            if (
+              !(error instanceof RelayReadTooLarge) ||
+              limit === 1 ||
+              disposed ||
+              generation !== epoch ||
+              controller.signal.aborted
+            )
+              throw error;
+            limit = Math.floor(limit / 2);
+          }
+        }
+      };
       // NIP-CL: the relay leaves system channels out of the `#p` roster read
       // below, so a NIP-CL pass also reads them through their opt-in filter.
       // Their ids join the same complete set, which proves their loss like any
@@ -2930,23 +3490,9 @@ export function createChannelStore(
               "invalid-response",
               "System channel discovery exceeded its read budget",
             );
-          const rosters = await transport.read(
-            [
-              {
-                kinds: [39002],
-                ...consistency,
-                "#p": [transport.viewer],
-                "#t": ["system"],
-                limit: DISCOVERY_LIMIT,
-                ...(systemCursor
-                  ? {
-                      until: systemCursor.created_at,
-                      before_id: systemCursor.id,
-                    }
-                  : {}),
-              },
-            ],
-            { signal: controller.signal, deadlineMs: LARGE_READ_DEADLINE_MS },
+          const { rosters, short } = await readRosterPage(
+            "system",
+            systemCursor,
           );
           if (disposed || generation !== epoch) return;
           scannedBytes += listByteSize(rosters);
@@ -2971,7 +3517,7 @@ export function createChannelStore(
                 (event.created_at === systemCursor.created_at &&
                   event.id > systemCursor.id),
             ) ||
-            (rosters.length >= DISCOVERY_LIMIT && !last)
+            (!short && !last)
           )
             throw new ReadError(
               "invalid-response",
@@ -2982,7 +3528,7 @@ export function createChannelStore(
             if (id) ids.add(id);
           }
           system.push(...members);
-          if (rosters.length < DISCOVERY_LIMIT) break;
+          if (short) break;
           systemCursor = last;
           // A roster can move ahead of this cursor mid-scan, as below, so a
           // paged system read needs the same omission confirmation.
@@ -2991,38 +3537,23 @@ export function createChannelStore(
       }
       // Bound scanned bytes as well as retained evidence, including repeated versions.
       for (;;) {
-        const rosters = await transport.read(
-          [
-            {
-              kinds: [39002],
-              ...consistency,
-              "#p": [transport.viewer],
-              limit: DISCOVERY_LIMIT,
-              ...(cursor
-                ? { until: cursor.created_at, before_id: cursor.id }
-                : {}),
-            },
-          ],
-          // A page of full rosters can approach the read budget.
-          { signal: controller.signal, deadlineMs: LARGE_READ_DEADLINE_MS },
-        );
+        const { rosters, short } = await readRosterPage("ordinary", cursor);
         if (disposed || generation !== epoch) return;
         scannedBytes += listByteSize(rosters);
         const members = rosters
           .filter(
             (event) =>
               event.kind === 39002 &&
-              event.pubkey === transport.relayAuthor &&
+              // NIP-MA: another key's roster may be its channel's authority's;
+              // discovery holds it until the channel's metadata says.
+              (event.pubkey === transport.relayAuthor ||
+                discovery.membershipAuthority) &&
               hasTag(event, "p", transport.viewer) &&
               tag(event, "d"),
           )
           .sort(
             (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
           );
-        for (const event of members) {
-          const id = tag(event, "d");
-          if (id) ids.add(id);
-        }
         for (const event of rosters)
           if (event.kind === 39000 && event.pubkey === transport.relayAuthor)
             named.add(tag(event, "d"));
@@ -3034,8 +3565,8 @@ export function createChannelStore(
               event.created_at < cursor.created_at ||
               (event.created_at === cursor.created_at && event.id > cursor.id),
           ) &&
-          (rosters.length < DISCOVERY_LIMIT || !!last);
-        const shortPage = advances && rosters.length < DISCOVERY_LIMIT;
+          (short || !!last);
+        const shortPage = advances && short;
         const pageComplete = shortPage ? ids : undefined;
         const evidence = system.length ? [...system, ...rosters] : rosters;
         system = [];
@@ -3045,6 +3576,8 @@ export function createChannelStore(
             started,
             observedAt,
             scanObservations,
+            listing: { events: members, ids },
+            follow: "retry",
           })
         )
           return;
@@ -3093,7 +3626,11 @@ export function createChannelStore(
             const id = tag(event, "d");
             if (id) complete.add(id);
           }
-          applyDiscovery(confirmations, { observedAt, scanObservations });
+          applyDiscovery(confirmations, {
+            observedAt,
+            scanObservations,
+            follow: "retry",
+          });
           if (disposed || generation !== epoch) return;
         }
         if (discovery.overflowRevision !== overflowRevision)
@@ -3113,7 +3650,7 @@ export function createChannelStore(
       const wanted = [
         ...[...ids].filter(
           (id) =>
-            discovery.authorized(id) &&
+            (discovery.authorized(id) || discovery.holds(id)) &&
             !named.has(id) &&
             (force || pendingMetadata.has(id) || !discovery.named(id)),
         ),
@@ -3194,6 +3731,7 @@ export function createChannelStore(
           // The kept directory is saved again after the clear.
           mirrored = undefined;
           savedAuthority = undefined;
+          savedMembershipAuthority = undefined;
           profileSave ??= setTimeout(saveProfiles, 1000);
           void persistence?.clear().catch(() => {});
           void options.channelMedia?.retain([]).catch(() => {});
@@ -3294,12 +3832,43 @@ export function createChannelStore(
     );
     if (!ids.length) return;
     if (ids.length > 128) throw new Error("Too many search result channels");
+    // The broker refuses a filter whose `limit` is over its budget. With
+    // channels of their own authorities (or unknown ones, which allow several
+    // lists each and a second read by authority) that comes quickly: read in
+    // groups.
+    const owner = discovery;
+    const groups = withinBudget(ids, (group) =>
+      owner.membershipAuthority && group.some((id) => !owner.named(id))
+        ? Math.max(
+            group.length * UNNAMED_ROSTERS_PER_CHANNEL,
+            group.length * group.length,
+          )
+        : owner.rosterCapacity(group),
+    );
+    if (groups.length > 1) {
+      for (const group of groups) await resolve(group, settings, unnamed);
+      return;
+    }
     const generation = epoch;
     const started = new Map(
       ids.map((id) => [id, discovery.metadataVersion(id)]),
     );
     const cachedRosters = discovery.rosterVersions();
     const observedAt = now();
+    // NIP-MA: every handoff stays served, so a channel's read can return the
+    // lists of its past authorities too. Asking each channel's own authors
+    // bounds that; a channel whose authority isn't known yet gets headroom.
+    const unnamedLists =
+      discovery.membershipAuthority && ids.some((id) => !discovery.named(id));
+    const rosterCapacity = unnamedLists
+      ? ids.length * UNNAMED_ROSTERS_PER_CHANNEL
+      : discovery.rosterCapacity(ids);
+    // One channel can have more candidate authors than a filter may ask for;
+    // only its first part rides in this read, the rest are read after it.
+    const authorParts = unnamedLists
+      ? []
+      : pairBatches(ids, (id) => discovery?.rosterAuthors(id) ?? []);
+    const [firstPart] = authorParts;
     let events: readonly RelayEvent[];
     try {
       events = await transport.read(
@@ -3318,14 +3887,38 @@ export function createChannelStore(
             ...(settings?.consistency
               ? { consistency: settings.consistency }
               : {}),
-            authors: [transport.relayAuthor],
+            // NIP-MA: a roster may be its channel's authority's. With every
+            // channel's metadata known, ask its signer; otherwise the metadata
+            // this same read returns names it, and the signer is checked below.
+            ...(firstPart ? { authors: firstPart.authors } : {}),
             "#d": ids,
             "#p": [transport.viewer],
-            limit: ids.length + 1,
+            limit: firstPart
+              ? firstPart.authors.length * ids.length + 1
+              : rosterCapacity + 1,
           },
         ],
         { ...settings, fresh: true },
       );
+      for (const part of authorParts.slice(1))
+        events = [
+          ...events,
+          ...(await transport.read(
+            [
+              {
+                kinds: [39002],
+                ...(settings?.consistency
+                  ? { consistency: settings.consistency }
+                  : {}),
+                authors: part.authors,
+                "#d": ids,
+                "#p": [transport.viewer],
+                limit: part.authors.length * ids.length + 1,
+              },
+            ],
+            { ...settings, fresh: true },
+          )),
+        ];
     } catch (error) {
       const [id] = ids;
       if (
@@ -3343,43 +3936,83 @@ export function createChannelStore(
     settings?.signal?.throwIfAborted();
     if (disposed || generation !== epoch)
       throw new DOMException("Stale channel resolution", "AbortError");
+    if (events.filter((event) => event.kind === 39000).length > ids.length)
+      throw new Error("Channel discovery exceeded its read budget");
+    // NIP-MA: a channel with many past handoffs can overflow the unnamed
+    // read. Its metadata has arrived now, so ask each channel's authority.
     if (
-      [39000, 39002].some(
-        (kind) =>
-          events.filter((event) => event.kind === kind).length > ids.length,
-      )
+      unnamedLists &&
+      events.filter((event) => event.kind === 39002).length > rosterCapacity
+    ) {
+      const authors = new Set<string>();
+      for (const id of ids) {
+        const metadata = events.reduce<RelayEvent | undefined>(
+          (current, candidate) =>
+            candidate.kind === 39000 &&
+            candidate.pubkey === transport.relayAuthor &&
+            tag(candidate, "d") === id
+              ? newer(current, candidate)
+              : current,
+          undefined,
+        );
+        authors.add(
+          discovery.named(id)
+            ? discovery.rosterSigner(id)
+            : rosterSigner(metadata, transport.relayAuthor, true),
+        );
+      }
+      const lists = await transport.read(
+        [
+          {
+            kinds: [39002],
+            ...(settings?.consistency
+              ? { consistency: settings.consistency }
+              : {}),
+            authors: [...authors],
+            "#d": ids,
+            "#p": [transport.viewer],
+            limit: authors.size * ids.length + 1,
+          },
+        ],
+        { ...settings, fresh: true },
+      );
+      settings?.signal?.throwIfAborted();
+      if (disposed || generation !== epoch)
+        throw new DOMException("Stale channel resolution", "AbortError");
+      if (lists.length > authors.size * ids.length)
+        throw new Error("Channel discovery exceeded its read budget");
+      events = [...events.filter((event) => event.kind !== 39002), ...lists];
+    } else if (
+      events.filter((event) => event.kind === 39002).length > rosterCapacity
     )
       throw new Error("Channel discovery exceeded its read budget");
+    // A roster counts only from its channel's signer: as discovery knows it,
+    // or else as the metadata this read returned names it.
+    const rosterFrom = (event: RelayEvent, id: string) => {
+      if (event.kind !== 39002 || tag(event, "d") !== id) return false;
+      if (discovery.superseded(event)) return false;
+      if (discovery.named(id)) return discovery.rosterSignedBy(event);
+      const metadata = events.reduce<RelayEvent | undefined>(
+        (current, candidate) =>
+          candidate.kind === 39000 &&
+          candidate.pubkey === transport.relayAuthor &&
+          tag(candidate, "d") === id
+            ? newer(current, candidate)
+            : current,
+        undefined,
+      );
+      return firstListCounts(
+        metadata,
+        event,
+        transport.relayAuthor,
+        discovery.membershipAuthority,
+        discovery.relayCommunity,
+      );
+    };
     // Capture access immediately before applying the response. A preview can
     // become readable again through new metadata as well as a CLOSED recovery.
     const unreadable = ids.filter((id) => !authorized(id));
-    // Successful verified lookup may restore the same public version after CLOSED.
-    // Missing/failed evidence leaves a suspension recoverable rather than granting access.
     const resumed: string[] = [];
-    for (const id of ids) {
-      if (
-        events.some(
-          (event) =>
-            event.pubkey === transport.relayAuthor &&
-            tag(event, "d") === id &&
-            (event.kind === 39000 ||
-              (event.kind === 39002 && hasTag(event, "p", transport.viewer))),
-        )
-      ) {
-        if (
-          discovery.resume(
-            id,
-            events.find(
-              (event) =>
-                event.kind === 39000 &&
-                event.pubkey === transport.relayAuthor &&
-                tag(event, "d") === id,
-            ),
-          )
-        )
-          resumed.push(id);
-      }
-    }
     for (const id of ids) checkedMetadata.add(id);
     // A bounded exact roster fills omissions from capped discovery. Apply grants
     // before private metadata so a newly resolved member never transiently loses access.
@@ -3393,21 +4026,26 @@ export function createChannelStore(
         // Exact-read omissions can deny access below.
         deferPreviewAccessRestored: true,
         observedAt,
+        follow: "retry",
       },
     );
+    // Successful verified lookup may restore the same public version after
+    // CLOSED, but only from what discovery took from it, read after applying:
+    // a refused or older answer leaves the suspension recoverable instead.
+    for (const id of ids)
+      if (discovery.resumeAccepted(id, events)) resumed.push(id);
     if (resumed.length) setList(list, true);
     // Exact viewer-scoped omission is complete for this ID, unlike a capped
     // global roster. Cached membership cannot fall back to public metadata.
     for (const id of ids) {
       if (
         discovery.get(id)?.cached &&
+        // A saved roster the chain hasn't caught up with isn't omitted.
+        discovery.membership(id).status !== "transition" &&
         discovery.rosterVersions().get(id) === cachedRosters.get(id) &&
         !events.some(
           (event) =>
-            event.kind === 39002 &&
-            event.pubkey === transport.relayAuthor &&
-            tag(event, "d") === id &&
-            hasTag(event, "p", transport.viewer),
+            rosterFrom(event, id) && hasTag(event, "p", transport.viewer),
         )
       )
         denyChannel(id, new Error("Conversation is unavailable"), observedAt);
@@ -3419,7 +4057,11 @@ export function createChannelStore(
             tag(event, "d") === id,
         )
       ) {
-        if (omittedPreview(id, events, started))
+        // An omission is no denial while discovery refused newer evidence.
+        if (
+          discovery.membership(id).status !== "transition" &&
+          omittedPreview(id, events, started)
+        )
           denyChannel(id, new Error("Conversation is unavailable"), observedAt);
       } else if (!discovery.named(id))
         throw new Error("Channel metadata capacity unavailable");
@@ -3819,33 +4461,60 @@ export function createChannelStore(
     const chunks: string[][] = [];
     for (let start = 0; start < missing.length; start += MEMBER_COUNT_CHUNK)
       chunks.push(missing.slice(start, start + MEMBER_COUNT_CHUNK));
+    // A directory channel's metadata lives in the directory, not discovery:
+    // its relay-signed kind:39000 names the roster's signer there.
+    const directory =
+      publicDirectory?.generation === generation
+        ? latestPublicMetadata(publicDirectory.events, publicDirectory.previous)
+        : undefined;
+    // A known channel's list may come from any key its chain allows (the
+    // current signer, or the handoff it holds); a directory channel's from
+    // the signer its metadata names.
+    const signersOf = (id: string): readonly string[] => {
+      if (discovery.named(id)) return discovery.rosterSigners([id]);
+      const metadata = directory?.get(id);
+      return [
+        rosterSigner(
+          metadata?.pubkey === relay.relayAuthor ? metadata : undefined,
+          relay.relayAuthor,
+          discovery.membershipAuthority,
+        ),
+      ];
+    };
+    const countsFor = (event: RelayEvent, id: string) =>
+      discovery.named(id)
+        ? discovery.rosterSignedBy(event)
+        : signersOf(id).includes(event.pubkey);
     const read = async (ids: string[]) => {
-      const events = await relay.read(
-        [
-          {
-            kinds: [39002],
-            authors: [relay.relayAuthor],
-            "#d": ids,
-            limit: ids.length,
-          },
-        ],
-        {
-          ...(settings?.signal ? { signal: settings.signal } : {}),
-          // On screen now, so it doesn't queue behind background lookups.
-          priority: "foreground",
-          fresh: true,
-        },
-      );
+      // While a channel follows an upgrade its candidate signers can include
+      // every owner: the reads stay within the filter limit by channels and by
+      // authors.
+      const events: RelayEvent[] = [];
+      for (const batch of pairBatches(ids, signersOf))
+        events.push(
+          ...(await relay.read(
+            [
+              {
+                kinds: [39002],
+                authors: batch.authors,
+                "#d": batch.ids,
+                // Served handoffs: every author's list for every channel fits.
+                limit: batch.authors.length * batch.ids.length,
+              },
+            ],
+            {
+              ...(settings?.signal ? { signal: settings.signal } : {}),
+              // On screen now, so it doesn't queue behind background lookups.
+              priority: "foreground",
+              fresh: true,
+            },
+          )),
+        );
       if (settings?.signal?.aborted || disposed || generation !== epoch) return;
       const latest = new Map<string, RelayEvent>();
       for (const event of events) {
         const id = tag(event, "d");
-        if (
-          event.kind === 39002 &&
-          event.pubkey === relay.relayAuthor &&
-          id &&
-          ids.includes(id)
-        )
+        if (id && ids.includes(id) && countsFor(event, id))
           latest.set(id, newer(latest.get(id), event));
       }
       for (const [id, event] of latest) {
@@ -4201,32 +4870,47 @@ export function createChannelStore(
     if (!discovery.authorized(channelId)) return false;
     const generation = epoch;
     const observedAt = now();
-    const events = await transport.read(
-      [
-        {
-          kinds: [39002],
-          ...(settings?.consistency
-            ? { consistency: settings.consistency }
-            : {}),
-          authors: [transport.relayAuthor],
-          "#d": [channelId],
-          "#p": [transport.viewer],
-          limit: 2,
-        },
-      ],
-      { ...settings, fresh: true },
-    );
+    // One channel can have more candidate authors than one filter may ask
+    // for (every owner, while it follows an upgrade): read them in parts.
+    const events: RelayEvent[] = [];
+    let capacity = 0;
+    const asked = new Set<string>();
+    for (const batch of pairBatches([channelId], (id) =>
+      discovery ? discovery.rosterAuthors(id) : [],
+    )) {
+      capacity += batch.authors.length;
+      for (const author of batch.authors) asked.add(author);
+      events.push(
+        ...(await transport.read(
+          [
+            {
+              kinds: [39002],
+              ...(settings?.consistency
+                ? { consistency: settings.consistency }
+                : {}),
+              authors: batch.authors,
+              "#d": [channelId],
+              "#p": [transport.viewer],
+              limit: batch.authors.length + 1,
+            },
+          ],
+          { ...settings, fresh: true },
+        )),
+      );
+    }
     settings?.signal?.throwIfAborted();
     // A list that stopped being ready in flight needs the full pass to become
     // ready again; committing this roster now would hide that from the user.
     if (disposed || generation !== epoch || list.status !== "ready")
       throw new DOMException("Stale roster refresh", "AbortError");
     if (
-      events.length > 1 ||
+      events.length > capacity ||
       events.some(
         (event) =>
-          event.kind !== 39002 ||
-          event.pubkey !== transport.relayAuthor ||
+          // Parts are read one after another: a list from an author asked of
+          // may no longer be one the chain takes, which is no fault of the
+          // relay's.
+          !asked.has(event.pubkey) ||
           tag(event, "d") !== channelId ||
           !hasTag(event, "p", transport.viewer),
       )
@@ -4235,11 +4919,15 @@ export function createChannelStore(
         "invalid-response",
         "Channel roster refresh exceeded its read budget",
       );
-    if (events.length) applyDiscovery(events, { observedAt });
-    const roster = events[0];
+    const current = events.filter((event) => discovery?.rosterSignedBy(event));
+    if (current.length)
+      applyDiscovery(current, { observedAt, follow: "retry" });
+    // Any part may have supplied the roster this ended with: an earlier one
+    // can return a list from before it.
+    const held = discovery.rosterVersions().get(channelId);
     return (
-      !!roster &&
-      discovery.rosterVersions().get(channelId)?.id === roster.id &&
+      !!held &&
+      current.some((event) => event.id === held.id) &&
       discovery.authorized(channelId) &&
       !discovery.get(channelId)?.cached
     );
@@ -4306,6 +4994,7 @@ export function createChannelStore(
     mirrored = undefined;
     savedVerified = [];
     savedAuthority = undefined;
+    savedMembershipAuthority = undefined;
     await persistence?.clear();
   }
   /** One background head read at a time; warm never competes with demand reads
@@ -4631,6 +5320,20 @@ export function createChannelStore(
       ? { cachedOnly: true as const }
       : { refer: referChannel }),
     refreshRoster,
+    membership: (channelId: string) => discovery?.membership(channelId),
+    appliedRoster: (channelId: string) => discovery?.rosterVersion(channelId),
+    acceptDiscovery: (events: readonly RelayEvent[]) => {
+      applyDiscovery(events);
+    },
+    superseded: (event: RelayEvent) => discovery?.superseded(event) ?? false,
+    settleMembership: (
+      channelIds: readonly string[],
+      options?: ChannelReadOptions,
+    ) =>
+      settle(channelIds, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(options?.consistency ? { consistency: options.consistency } : {}),
+      }),
     subscribeList: (listener: Listener, options?: { traffic?: boolean }) =>
       subscribe(listListeners, listener, options?.traffic === false),
     window: (channelId: string) =>
@@ -5012,24 +5715,92 @@ export function createChannelStore(
     }
   });
   /** Verified traffic shares the same fold as reads and local intent. Window bounds remain read-owned. */
+  function heldChannelOf(id: string) {
+    const holds = (events: readonly RelayEvent[]) =>
+      events.some((event) => event.id === id);
+    for (const [channelId, state] of windows)
+      if (holds(state.events) || state.traffic.has(id)) return channelId;
+    for (const [channelId, head] of heads.entries())
+      if (holds(head.events)) return channelId;
+    for (const [channelId, tail] of tails.entries())
+      if (holds(tail.events)) return channelId;
+  }
+  /** A reaction acts on its last valid `e` target alone; the others act on
+   * every row they name. */
+  function targetIds(event: RelayEvent): string[] {
+    if (event.kind !== 7)
+      return event.tags.flatMap(([name, value]) =>
+        name === "e" && value ? [value] : [],
+      );
+    const target = reactionTarget(event);
+    return target ? [target] : [];
+  }
+  /** Whether a live event belongs in a channel's window: a row or targeting
+   * event tagged for it, or a targeting event acting on a row the window
+   * holds. A row's `e` tags (replies, mentions) never move it across channels. */
+  function reaches(
+    event: RelayEvent,
+    channelId: string,
+    held: (id: string) => boolean,
+  ) {
+    const targeting = TARGETING_KINDS.has(event.kind);
+    if (!targeting && !channelRowKind(event.kind)) return false;
+    if (event.tags.some(([name, value]) => name === "h" && value === channelId))
+      return true;
+    return targeting && targetIds(event).some(held);
+  }
+  /** Each targeting event without an `h` tag, mapped to the channel that holds
+   * its target. A target can be another event of the same batch, in any order. */
+  function targetedChannels(events: readonly RelayEvent[]) {
+    const found = new Map<RelayEvent, string>();
+    let unplaced = events.filter(
+      (event) => TARGETING_KINDS.has(event.kind) && !channelTagged(event),
+    );
+    if (!unplaced.length) return found;
+    const batch = new Map(
+      events.flatMap((event) => {
+        const channelId = event.tags.find(([name]) => name === "h")?.[1];
+        return channelId ? [[event.id, channelId] as const] : [];
+      }),
+    );
+    const place = (event: RelayEvent) => {
+      const channelId = targetIds(event)
+        .map((id) => batch.get(id) ?? heldChannelOf(id))
+        .find((id) => id !== undefined);
+      if (!channelId) return false;
+      found.set(event, channelId);
+      batch.set(event.id, channelId);
+      return true;
+    };
+    for (let placed = true; placed; ) {
+      const left = unplaced.filter((event) => !place(event));
+      placed = left.length < unplaced.length;
+      unplaced = left;
+    }
+    return found;
+  }
   function accept(events: readonly RelayEvent[], liveDelivered = false) {
     if (disposed || !transport) return;
     const generation = epoch;
-    const changedChannels = new Set(
-      events.flatMap((event) =>
+    const targeted = targetedChannels(events);
+    const changedChannels = new Set([
+      ...events.flatMap((event) =>
         event.tags.flatMap(([name, value]) =>
           name === "h" && value !== undefined ? [value] : [],
         ),
       ),
-    );
+      ...targeted.values(),
+    ]);
+    const inChannel = (event: RelayEvent, channelId: string) =>
+      targeted.get(event) === channelId ||
+      event.tags.some((tag) => tag[0] === "h" && tag[1] === channelId);
     for (const channelId of changedChannels) {
       if (!authorized(channelId)) continue;
       const merged = new Map(
         (tails.peek(channelId)?.events ?? []).map((event) => [event.id, event]),
       );
       for (const event of events)
-        if (event.tags.some((tag) => tag[0] === "h" && tag[1] === channelId))
-          merged.set(event.id, event);
+        if (inChannel(event, channelId)) merged.set(event.id, event);
       const retained = [...merged.values()]
         .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id))
         .slice(0, 256);
@@ -5063,28 +5834,14 @@ export function createChannelStore(
       if (!authorized(state.channelId)) continue;
       const ids = new Set(state.events.map((event) => event.id));
       const incomingIds = new Set<string>();
+      const held = (id: string) => ids.has(id) || incomingIds.has(id);
+      const shown = (id: string) => held(id) || state.traffic.has(id);
       const incoming: RelayEvent[] = [];
       let changed = true;
       while (changed && incomingIds.size < events.length) {
         changed = false;
         for (const event of events) {
-          if (
-            ids.has(event.id) ||
-            incomingIds.has(event.id) ||
-            !(
-              channelRowKind(event.kind) ||
-              [40003, 5, 9005, 7, 39005].includes(event.kind)
-            )
-          )
-            continue;
-          if (
-            !event.tags.some(
-              (tag) =>
-                (tag[0] === "h" && tag[1] === state.channelId) ||
-                (tag[0] === "e" &&
-                  (ids.has(tag[1] ?? "") || incomingIds.has(tag[1] ?? ""))),
-            )
-          )
+          if (held(event.id) || !reaches(event, state.channelId, shown))
             continue;
           // Rows above a detached segment would show past its gap.
           if (
@@ -5299,6 +6056,7 @@ export function createChannelStore(
     },
     restore,
     canAccess: authorized,
+    accessVersion: () => discovery?.revision ?? 0,
     canParticipate: (id: string) => discovery?.canParticipate(id) ?? false,
     canWrite: (id: string) => discovery?.canWrite(id) ?? false,
     /** Applied signed roster; callers still check the channel's access state. */
@@ -5700,6 +6458,14 @@ export function createChannelStore(
       return [...windows.values()].flatMap((state) =>
         authorized(state.channelId) ? [...state.events] : [],
       );
+    },
+    /** Verified local history, including an unopened saved head. */
+    localHistory(channelId: string) {
+      if (!authorized(channelId)) return [];
+      return [
+        ...(heads.peek(channelId)?.events ?? []),
+        ...(windows.get(channelId)?.events ?? []),
+      ];
     },
     demandedChannels: () => [
       ...new Set([

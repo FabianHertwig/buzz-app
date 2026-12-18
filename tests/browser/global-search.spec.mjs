@@ -133,7 +133,78 @@ test("search arrows traverse the conversation action and recent activity, Enter 
   await expect(dialog).toHaveCount(0);
   await expect(
     page.getByRole("textbox", { name: "Message #Alpha", exact: true }),
-  ).toBeVisible();
+  ).toBeFocused();
+});
+
+test.describe("conversation search focus", () => {
+  test.use({
+    productionBroker: true,
+    dmLabels: true,
+    historyCounts: { alpha: 1, beta: 1 },
+    threadPlacement: "main",
+    viewport: { width: 1200, height: 600 },
+  });
+
+  test("Enter focuses the destination composer and keeps the selected message in view", async ({
+    page,
+    app,
+  }) => {
+    const [root] = app.histories.get("primary/alpha");
+    const message = app.append("primary", "alpha", "Lighthouse", false);
+    const reply = app.append(
+      "primary",
+      "alpha",
+      "Observatory",
+      false,
+      false,
+      root.id,
+    );
+    // Use multiline rows so both hits fit in the initial history but scroll
+    // out of view at the bottom of the channel and thread.
+    for (let i = 0; i < 8; i++) {
+      const text = `Later update ${i}\nSecond line\nThird line`;
+      app.append("primary", "alpha", text, false);
+      app.append("primary", "alpha", text, false, true, root.id);
+    }
+    await page.goto(app.origin);
+    await expect(button(page, "Alice Fixture")).toBeVisible();
+    const dialog = page.getByRole("dialog", { name: "Search Buzz" });
+    const input = dialog.getByRole("combobox", { name: "Search Buzz" });
+    const pick = async (text) => {
+      await page.keyboard.press("ControlOrMeta+k");
+      await expect(input).toBeFocused();
+      await input.fill(text);
+      await expect(
+        dialog.locator('[data-search-result][aria-selected="true"]'),
+      ).toContainText(text);
+      await page.keyboard.press("Enter");
+      await expect(dialog).toHaveCount(0);
+    };
+
+    await pick("Alice Fixture");
+    await expect(
+      page
+        .getByRole("form", { name: "Send a message to Alice Fixture" })
+        .getByRole("textbox"),
+    ).toBeFocused();
+
+    await pick(message.content);
+    await expect(
+      page.getByRole("textbox", { name: "Message #Alpha" }),
+    ).toBeFocused();
+    await expect(
+      page.locator(`[data-message-id="${message.id}"]`),
+    ).toBeInViewport();
+
+    await pick(reply.content);
+    const main = page.locator("[data-main-workspace]");
+    await expect(
+      main.getByRole("textbox", { name: "Reply to thread" }),
+    ).toBeFocused();
+    await expect(
+      main.locator(`[data-message-id="${reply.id}"]`),
+    ).toBeInViewport();
+  });
 });
 
 test("changing search scope returns focus to the input without clearing the query", async ({
@@ -852,7 +923,6 @@ test("search result keys follow a saved rebind alongside the arrows and update t
       await result.getAttribute("id"),
     );
   }
-  await page.screenshot({ path: test.info().outputPath("rebound.png") });
   // Unmatched keys still edit: Left moves the caret.
   await input.fill("alpa");
   await input.press("ArrowLeft");

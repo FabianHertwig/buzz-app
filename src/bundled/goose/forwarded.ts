@@ -39,10 +39,12 @@ export type ForwardedTurn = Readonly<{
    * can't. */
   open(signal: AbortSignal): Promise<Generation>;
   /** Starts the turn's own goose with `env`, handing it to `onProcess` as
-   * soon as it runs, so one whose start fails is retired too. */
+   * soon as it runs, so one whose start fails is retired too. `signal`
+   * aborts once the turn no longer wants it. */
   start(
     env: Readonly<Record<string, string>>,
     onProcess: (goose: GooseProcess) => void,
+    signal: AbortSignal,
   ): Promise<GooseProcess>;
   launch(): Promise<
     Readonly<{
@@ -104,7 +106,7 @@ export async function forwardedTurn(
   }
   // Interrupted, or the route moved on, which revokes it natively.
   const halt = new AbortController();
-  const stop = () => halt.abort(new Error(changed));
+  const stop = () => halt.abort(new Error("The turn has ended"));
   if (signal.aborted) stop();
   signal.addEventListener("abort", stop, { once: true });
   void generation.revoked.then(stop);
@@ -118,17 +120,21 @@ export async function forwardedTurn(
   let outcome: Settled;
   try {
     halt.signal.throwIfAborted();
-    starting = turn.start(forwardedEnv(generation, turn), (goose) => {
-      process = goose;
-      exited = false;
-      exit = goose.exited.then(() => {
-        exited = true;
-      });
-      // Ended while it starts, or before: it is stopped at once. Once
-      // started, it is retired in order instead.
-      if (halt.signal.aborted) void goose.kill();
-      else halt.signal.addEventListener("abort", kill, { once: true });
-    });
+    starting = turn.start(
+      forwardedEnv(generation, turn),
+      (goose) => {
+        process = goose;
+        exited = false;
+        exit = goose.exited.then(() => {
+          exited = true;
+        });
+        // Ended while it starts, or before: it is stopped at once. Once
+        // started, it is retired in order instead.
+        if (halt.signal.aborted) void goose.kill();
+        else halt.signal.addEventListener("abort", kill, { once: true });
+      },
+      halt.signal,
+    );
     // Never abandoned: retirement waits for whatever it started.
     void starting.catch(() => undefined);
     const goose = await abortable(starting, halt.signal).finally(() =>
@@ -157,7 +163,18 @@ export async function forwardedTurn(
         systemPrompt,
         ...(mcp ? { mcp } : {}),
         ...(subagents ? { subagents: true } : {}),
-        tools: turn.tools,
+        tools: (conversation, message, workSignal, context, pinned, reason) =>
+          turn.tools(
+            conversation,
+            message,
+            AbortSignal.any([
+              workSignal ?? AbortSignal.abort(new Error("The turn has ended")),
+              halt.signal,
+            ]),
+            context,
+            pinned,
+            reason,
+          ),
         choice: turn.choice,
         ...(load === undefined
           ? {

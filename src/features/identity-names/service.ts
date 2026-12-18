@@ -4,7 +4,10 @@ import type { LocalAgents } from "../agents/local";
 import { Service, type Context } from "@deepseek-ai/cordis";
 import type { ProfileQueries } from "../relay/profile-directory";
 import type { AgentLibrary } from "../agents/library";
-import { createContributions } from "../../plugins/contributions";
+import {
+  createContributions,
+  createReservations,
+} from "../../plugins/contributions";
 
 export type NamingPolicy = {
   id: string;
@@ -81,7 +84,7 @@ declare module "@deepseek-ai/cordis" {
 /** Stable injected service; provider replacement never replaces consumers' handle. */
 export class IdentityNamesService extends Service implements IdentityNames {
   private readonly entries;
-  private readonly registrations = new Set<object>();
+  private readonly registrations = createReservations();
 
   constructor(
     ctx: Context,
@@ -91,16 +94,9 @@ export class IdentityNamesService extends Service implements IdentityNames {
     this.entries = createContributions<NameProvider>(ctx);
   }
   register(policy: NamingPolicy) {
-    if (this.registrations.size)
+    if (this.registrations.held(this.ctx, "provider"))
       throw new Error("An identity name provider is already registered");
-    const token = {};
-    const registrations = this.registrations;
-    this.ctx.effect(() => {
-      registrations.add(token);
-      return () => {
-        registrations.delete(token);
-      };
-    });
+    this.registrations.reserve(this.ctx, "provider");
     this.entries.register(this.ctx, createNameProvider(policy, this.control));
   }
   bind(source: NameSource) {

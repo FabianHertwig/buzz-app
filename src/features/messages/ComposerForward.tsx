@@ -66,7 +66,9 @@ export function useComposerForward(
     !!reference && sameCommunity,
     true,
   );
-  const directory = useReferenceDirectory(session);
+  // Only a pasted forward reads names and mentions. Without one, an idle
+  // composer must not re-render for every profile the community loads.
+  const directory = useReferenceDirectory(reference ? session : undefined);
   const resolve = useChannelIdentityNames(session, reference?.channelId);
   const row = host ? source.row : resolved?.source?.row;
   const author = row?.workflowOwnerId ?? row?.authorId;

@@ -7,6 +7,13 @@ import { writeClipboardText } from "../../shared/clipboard";
 import { nativeIdentityEnabled } from "../identity/service";
 import type { SoloRegionBinding } from "../channel-navigation/solo-navigation-contract";
 import { repositoryFolders } from "../communities/repositories";
+import { createElement, type ReactElement } from "react";
+import {
+  declaredCredential,
+  savedCredentials,
+  type SecretStatus,
+} from "./secrets";
+import { PluginSecretEntryButton } from "./CredentialEntryButton";
 import { communityDestination } from "../communities/destination";
 import type { CommunityReader } from "../communities/service";
 import { isBundledOwner } from "../../plugins/provenance";
@@ -17,6 +24,11 @@ export type HostFileStat = Readonly<{
   mtimeMs: number;
   ctimeMs: number;
   fileId: string;
+}>;
+export type HostFilePage = Readonly<{
+  bytes: Uint8Array;
+  size: number;
+  prefixSha256?: string;
 }>;
 export type HostCopyOptions = Readonly<{
   keepMtime?: boolean;
@@ -61,6 +73,9 @@ export type HostRequest = Readonly<{
   body?: string;
   /** Native deadline in milliseconds, 1–180000. Defaults to 30000. */
   timeoutMs?: number;
+  /** A credential slot this plugin declares. Buzz adds the saved value to the
+   * request natively and removes its echoes from the response. */
+  secretSlot?: string;
 }>;
 /** A multipart POST of one local `.tar.gz` file in the home directory, with
  * text fields beside it, to an origin the plugin declares. */
@@ -90,6 +105,35 @@ export type HostByteUpload = Readonly<{
   /** At most 16 text fields, safe names, each value at most 8192 UTF-8 bytes. */
   fields?: Readonly<Record<string, string>>;
 }>;
+/** A credential the manifest declares: whether one is saved, and ways for
+ * the user to enter or remove it. A plugin never reads or sets the value. */
+export type HostSecrets = Readonly<{
+  /** A failure to find out rejects; it never reports "missing". */
+  status(slot: string): Promise<SecretStatus>;
+  /** Shows the slot in this plugin's Settings, where the user can set it. */
+  openSettings(slot: string): Promise<void>;
+  /** A host button that opens Buzz's own form for this slot when the user
+   * activates it, then reports how that form ended. */
+  entryButton(
+    slot: string,
+    options: HostSecretEntryButtonOptions,
+  ): ReactElement;
+  /** Removes the saved credential for this slot only. */
+  clear(slot: string): Promise<void>;
+}>;
+/** "saved" means stored, not that the provider accepts it. An error is
+ * never a cancellation, and may follow a save. */
+export type HostSecretEntryResult =
+  | Readonly<{ outcome: "saved" | "cancelled" }>
+  | Readonly<{ outcome: "error"; error: Error }>;
+export type HostSecretEntryButtonOptions = Readonly<{
+  label: string;
+  disabled?: boolean;
+  /** Called once per form the button opens, while the plugin and this
+   * button still stand for its slot. */
+  onResult(result: HostSecretEntryResult): void;
+}>;
+export type { SecretStatus };
 export type HostResponse = Readonly<{
   status: number;
   headers: Readonly<Record<string, string>>;
@@ -196,9 +240,98 @@ export type HostProcessOptions = Readonly<{
   /** The MCP slots of `envAgent` whose values `agent-env` adds: those of the
    * servers the process starts itself, as 16 upper-case hex digits. */
   mcpSlots?: readonly string[];
+  /** At the host's process limit a start fails with {@link PROCESS_LIMIT}.
+   * With `makeRoom` it first asks the plugins that registered
+   * `onProcessLimit` to stop one of their idle processes, and tries again
+   * while one does: only for a process someone is waiting on now, such as
+   * one a mention needs, never for one started ahead of need or in the
+   * background. Its `signal` says when that work is cancelled: once aborted,
+   * the start stops waiting, even on a plugin's answer, asks for no more and
+   * fails with the signal's reason, as it does when its plugin unloads. A
+   * process already started is not killed. */
+  makeRoom?: Readonly<{ signal: AbortSignal }>;
   onStdout?(data: string): void;
   onStderr?(data: string): void;
 }>;
+/** How the host refuses a process when it already runs all it allows, which
+ * every plugin's processes share (`MAX_PROCESSES` in `host_process.rs`). */
+export const PROCESS_LIMIT = "Too many processes are running";
+/** How long one plugin may take to stop an idle process before the next is
+ * asked; longer than Claude's own wait for an exit. */
+export const PROCESS_ROOM_WAIT_MS = 10_000;
+/** How many answers that may have stopped a process (a stop, a throw or a
+ * timeout) one start takes, and so the most it can stop: a concurrent start
+ * may take a freed place first, so more than one. A plugin with nothing idle
+ * costs nothing, so it can't keep a later plugin from being asked. */
+export const PROCESS_ROOM_ASKS = 3;
+/** The longest one start waits for room in all, however many plugins it
+ * asks. */
+export const PROCESS_ROOM_DEADLINE_MS = 30_000;
+type ProcessRoomWait = {
+  readonly cancelled: AbortSignal;
+  /** Plugins this start no longer asks: they failed or took too long. */
+  readonly failed: Set<() => Promise<boolean>>;
+  /** When this start stops waiting for room (`Date.now()`). */
+  readonly deadline: number;
+  asks: number;
+};
+/** Asks each registered plugin in turn to stop an idle process; false when
+ * none had one, the start was cancelled, or it ran out of asks or time. */
+async function makeProcessRoom(
+  processRoom: ReadonlySet<() => Promise<boolean>>,
+  wait: ProcessRoomWait,
+) {
+  for (const stopIdle of [...processRoom]) {
+    const left = wait.deadline - Date.now();
+    if (wait.cancelled.aborted || wait.asks <= 0 || left <= 0) return false;
+    // One unloaded while an earlier one was asked is no longer asked, nor is
+    // one that already failed or took too long for this start.
+    if (!processRoom.has(stopIdle) || wait.failed.has(stopIdle)) continue;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancel: (() => void) | undefined;
+    const answer = await Promise.race([
+      // One plugin's failure doesn't fail another's start. Called at once, so
+      // it is still registered and the start still wanted.
+      (async () => stopIdle())().then(
+        (stopped) => (stopped ? "stopped" : "none"),
+        (error: unknown) => {
+          console.error("A plugin could not stop an idle process", error);
+          wait.failed.add(stopIdle);
+          // It may have stopped one before it failed.
+          return "failed" as const;
+        },
+      ),
+      new Promise<"late" | "deadline">((done) => {
+        const late = left > PROCESS_ROOM_WAIT_MS;
+        timer = setTimeout(
+          () => {
+            if (!late) return done("deadline");
+            console.error("A plugin took too long to stop an idle process");
+            wait.failed.add(stopIdle);
+            done("late");
+          },
+          Math.min(left, PROCESS_ROOM_WAIT_MS),
+        );
+      }),
+      // A cancelled start fails now, not once this plugin answers, even when
+      // the plugin cancelled it as it was asked.
+      new Promise<"cancelled">((done) => {
+        cancel = () => done("cancelled");
+        if (wait.cancelled.aborted) cancel();
+        else wait.cancelled.addEventListener("abort", cancel, { once: true });
+      }),
+    ]);
+    clearTimeout(timer);
+    if (cancel) wait.cancelled.removeEventListener("abort", cancel);
+    if (answer === "stopped") {
+      wait.asks--;
+      return true;
+    }
+    if (answer === "cancelled" || answer === "deadline") return false;
+    if (answer !== "none") wait.asks--;
+  }
+  return false;
+}
 export type HostProcess = Readonly<{
   write(data: string): Promise<void>;
   /** Queue one complete streamed message without interleaving other writes. */
@@ -328,6 +461,19 @@ export interface Host {
   /** Starts a process the manifest declares in `host.processes`. It lives until
    * it exits, is killed, or the plugin unloads. Desktop only. */
   spawn?: (id: string, options?: HostProcessOptions) => Promise<HostProcess>;
+  /** Registers how this plugin stops one of its idle processes when the host
+   * already runs all the processes it allows, so another plugin's process can
+   * start. `stopIdle` resolves true once it has stopped one (and waited for it
+   * to exit, or for long enough), false when it has none idle; the host then
+   * asks the next plugin, in registration order. One that throws, rejects or
+   * takes longer than {@link PROCESS_ROOM_WAIT_MS} isn't asked again by that
+   * start. A start takes at most {@link PROCESS_ROOM_ASKS} answers that may
+   * have stopped a process and waits {@link PROCESS_ROOM_DEADLINE_MS} in all.
+   * It is asked only by a start that hit the limit with `makeRoom`,
+   * never to stop a process that is working. Removed by
+   * the returned function or when the plugin unloads. Desktop only; an older
+   * host lacks it, and starts there fail at the limit. */
+  onProcessLimit?: (stopIdle: () => Promise<boolean>) => () => void;
   /** Starts a loopback MCP server whose messages `handler` answers, for a
    * plugin whose manifest declares `host.mcp`. Desktop only. */
   serveMcp?: (
@@ -352,12 +498,15 @@ export interface Host {
    * replaced). `host.files`. */
   stat?: (path: string) => Promise<HostFileStat>;
   /** Bytes `start` to `end` of a file, at most 32 MiB, with its size measured
-   * after the read. `host.files`. */
+   * after the read. With `verifiedPrefix`, checks the SHA-256 of `0..start`
+   * and returns a new prefix hash through the last complete line in the page.
+   * Verified reads are limited to files up to 50 MiB. `host.files`. */
   readFilePage?: (
     path: string,
     start: number,
     end: number,
-  ) => Promise<Readonly<{ bytes: Uint8Array; size: number }>>;
+    verifiedPrefix?: string,
+  ) => Promise<HostFilePage>;
   /** The names directly in the folder `dir`, which must not be a link.
    * `host.files`. */
   listEntries?: (dir: string) => Promise<readonly string[]>;
@@ -398,7 +547,9 @@ export interface Host {
     path: string,
     options?: Readonly<{ create?: boolean }>,
   ) => Promise<string>;
-  /** Bundled desktop harnesses can distinguish absence from a failed check. */
+  /** `path`, absolute or `~/…`, as an absolute directory without symbolic
+   * links, or `null` when confirmed absent, for a plugin whose manifest
+   * declares `host.files`. All other failures reject. Desktop only. */
   probeDirectory?: (path: string) => Promise<string | null>;
   /** The immediate folders, sorted by name, of the repositories folder that
    * `binding`'s community and account configured, for a plugin whose manifest
@@ -409,6 +560,8 @@ export interface Host {
     signal: AbortSignal,
   ) => Promise<readonly HostRepositoryFolder[]>;
   request(input: HostRequest): Promise<HostResponse>;
+  /** Saved credentials for the slots in `host.secrets`. Desktop only. */
+  secrets?: HostSecrets;
   /** POST-only, desktop and compatible native host required. A repeated call
    * authority rejects with unknown outcome, never resubmits or caches success.
    * Blocks IPC-fallback resends only, not fresh calls or upstream retries.
@@ -580,6 +733,8 @@ const callContexts = new WeakMap<
 >();
 
 export class HostService extends Service implements Host, HostFileWrites {
+  /** Each plugin's way to stop one of its idle processes at the limit. */
+  private readonly processRoom = new Set<() => Promise<boolean>>();
   constructor(context: Context) {
     super(context, "host");
   }
@@ -666,7 +821,7 @@ export class HostService extends Service implements Host, HostFileWrites {
   // A method, not a field: `this.ctx` is then the calling plugin's scope.
   async spawn(
     id: string,
-    { onStdout, onStderr, ...options }: HostProcessOptions = {},
+    { onStdout, onStderr, makeRoom, ...options }: HostProcessOptions = {},
   ): Promise<HostProcess> {
     const owner = this.ctx.pluginOwner;
     if (!owner || !isTauri())
@@ -675,7 +830,7 @@ export class HostService extends Service implements Host, HostFileWrites {
     const exited = new Promise<number | null>((resolve) => {
       exit = resolve;
     });
-    const onEvent = new Channel<ProcessEvent>((event) => {
+    const onProcessEvent = (event: ProcessEvent) => {
       if (event.type === "exit") return exit(event.code);
       // A throw here would stall the channel, so no later output or exit
       // would arrive.
@@ -685,24 +840,63 @@ export class HostService extends Service implements Host, HostFileWrites {
       } catch (error) {
         console.error(`Process ${id} output handler failed`, error);
       }
-    });
-    const handle = await invoke<number>("plugin_host_process_spawn", {
-      id: owner.id,
-      revision: owner.revision,
-      processId: id,
-      args: options.args ?? [],
-      cwd: options.cwd ?? null,
-      env: options.env ?? null,
-      mcp: options.mcp ?? null,
-      protection: options.protection ?? null,
-      agentCredential: options.agentCredential ?? false,
-      protectedAgent: options.protectedAgent ?? null,
-      ...(options.secrets?.length && { secrets: options.secrets }),
-      ...(options.envAgent && { envAgent: options.envAgent }),
-      ...(options.version && { version: options.version }),
-      ...(options.mcpSlots?.length && { mcpSlots: options.mcpSlots }),
-      onEvent,
-    });
+    };
+    // A fresh channel for each attempt: a refused start drops the one it was
+    // given, which then delivers nothing.
+    const start = () =>
+      invoke<number>("plugin_host_process_spawn", {
+        id: owner.id,
+        revision: owner.revision,
+        processId: id,
+        args: options.args ?? [],
+        cwd: options.cwd ?? null,
+        env: options.env ?? null,
+        mcp: options.mcp ?? null,
+        protection: options.protection ?? null,
+        agentCredential: options.agentCredential ?? false,
+        protectedAgent: options.protectedAgent ?? null,
+        ...(options.secrets?.length && { secrets: options.secrets }),
+        ...(options.envAgent && { envAgent: options.envAgent }),
+        ...(options.version && { version: options.version }),
+        ...(options.mcpSlots?.length && { mcpSlots: options.mcpSlots }),
+        onEvent: new Channel<ProcessEvent>(onProcessEvent),
+      });
+    let handle: number;
+    // Set at the first refusal: a start stops asking for room once its caller
+    // cancels it or its plugin unloads.
+    let waiting: (ProcessRoomWait & { release(): void }) | undefined;
+    makeRoom?.signal.throwIfAborted();
+    try {
+      for (;;)
+        try {
+          waiting?.cancelled.throwIfAborted();
+          handle = await start();
+          break;
+        } catch (error) {
+          if (error !== PROCESS_LIMIT || !makeRoom) throw error;
+          if (!waiting) {
+            const unloaded = new AbortController();
+            const release = this.ctx.effect(
+              () => () =>
+                unloaded.abort(new Error(`Plugin unloaded starting ${id}`)),
+              `process ${id} start`,
+            );
+            waiting = {
+              cancelled: AbortSignal.any([makeRoom.signal, unloaded.signal]),
+              failed: new Set(),
+              deadline: Date.now() + PROCESS_ROOM_DEADLINE_MS,
+              asks: PROCESS_ROOM_ASKS,
+              release: () => void release(),
+            };
+          }
+          if (!(await makeProcessRoom(this.processRoom, waiting))) {
+            waiting.cancelled.throwIfAborted();
+            throw error;
+          }
+        }
+    } finally {
+      waiting?.release();
+    }
     // The host takes at most 1 MiB a write, so a longer one goes in pieces,
     // queued so no other write lands between them.
     let queue: Promise<unknown> = Promise.resolve();
@@ -788,6 +982,23 @@ export class HostService extends Service implements Host, HostFileWrites {
         })) ?? undefined,
       exited,
     });
+  }
+
+  // A method, not a field: `this.ctx` is then the calling plugin's scope.
+  onProcessLimit(stopIdle: () => Promise<boolean>): () => void {
+    // Its own entry, so a plugin registering one function twice removes each.
+    const entry = () => stopIdle();
+    this.processRoom.add(entry);
+    try {
+      const release = this.ctx.effect(
+        () => () => void this.processRoom.delete(entry),
+        "process room",
+      );
+      return () => void release();
+    } catch (error) {
+      this.processRoom.delete(entry);
+      throw error;
+    }
   }
 
   // A method, not a field: `this.ctx` is then the calling plugin's scope.
@@ -962,12 +1173,18 @@ export class HostService extends Service implements Host, HostFileWrites {
     return this.files<HostFileStat>("plugin_host_stat", { path });
   }
 
-  async readFilePage(path: string, start: number, end: number) {
+  async readFilePage(
+    path: string,
+    start: number,
+    end: number,
+    verifiedPrefix?: string,
+  ): Promise<HostFilePage> {
     const data = new Uint8Array(
       await this.files<ArrayBuffer>("plugin_host_read_file_page", {
         path,
         start,
         end,
+        verifiedPrefix,
       }),
     );
     // The host puts the size after the bytes, as 8 little-endian bytes.
@@ -975,7 +1192,17 @@ export class HostService extends Service implements Host, HostFileWrites {
     const size = Number(
       new DataView(data.buffer, data.byteOffset + at, 8).getBigUint64(0, true),
     );
-    return { bytes: data.subarray(0, at), size };
+    if (verifiedPrefix === undefined)
+      return { bytes: data.subarray(0, at), size };
+    const hashAt = at - 32;
+    if (hashAt < 0) throw new Error("Missing transcript prefix hash");
+    return {
+      bytes: data.subarray(0, hashAt),
+      size,
+      prefixSha256: Array.from(data.subarray(hashAt, at), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+      ).join(""),
+    };
   }
 
   privateFolder(name: string) {
@@ -1117,7 +1344,7 @@ export class HostService extends Service implements Host, HostFileWrites {
   /** A canonical directory or null for confirmed absence. All other failures reject. */
   async probeDirectory(path: string): Promise<string | null> {
     const owner = this.ctx.pluginOwner;
-    if (!owner || !isBundledOwner(owner) || !isTauri())
+    if (!owner || !isTauri())
       throw new Error("Files require an installed desktop plugin");
     return invoke<string | null>("plugin_host_resolve_directory", {
       id: owner.id,
@@ -1146,15 +1373,85 @@ export class HostService extends Service implements Host, HostFileWrites {
     );
   }
 
+  // A getter, not a field: `this.ctx` is then the calling plugin's scope.
+  get secrets(): HostSecrets {
+    const ctx = this.ctx;
+    const uid = ctx.fiber.uid;
+    const current = () => {
+      if (uid === null || ctx.fiber.uid !== uid)
+        throw new Error("This plugin isn’t running");
+    };
+    const declared = (slot: string) => {
+      current();
+      return declaredCredential(ctx, slot);
+    };
+    return Object.freeze({
+      async status(slot: string) {
+        const { id, revision } = declared(slot);
+        const status = await savedCredentials
+          .status({ id, revision, slot })
+          .catch(rethrow);
+        current();
+        return status;
+      },
+      async openSettings(slot: string) {
+        const { id } = declared(slot);
+        const navigation = ctx.reflect.get("navigation");
+        if (!navigation) throw new Error("Settings are unavailable");
+        const opened = await navigation.open({
+          version: 1,
+          kind: "settings",
+          section: "plugins",
+          pluginId: id,
+          secretSlot: slot,
+        });
+        current();
+        if (opened.status === "failed")
+          throw new Error("Settings couldn’t be opened");
+        if (opened.status !== "opened")
+          throw new Error("Settings weren’t opened");
+      },
+      entryButton(slot: string, options: HostSecretEntryButtonOptions) {
+        const { id, revision } = declared(slot);
+        const { label, disabled, onResult } = options ?? {};
+        if (typeof label !== "string" || !label)
+          throw new TypeError("entryButton needs a label");
+        if (typeof onResult !== "function")
+          throw new TypeError("entryButton needs onResult");
+        // An element of one stable type, so a fresh `secrets` each render
+        // keeps the same button. It opens only for this caller and slot.
+        return createElement(PluginSecretEntryButton, {
+          caller: ctx,
+          uid: ctx.fiber.uid,
+          target: Object.freeze({ id, revision, slot }),
+          label,
+          disabled: disabled === true,
+          onResult,
+        });
+      },
+      async clear(slot: string) {
+        const { id, revision } = declared(slot);
+        await savedCredentials.clear({ id, revision, slot }).catch(rethrow);
+        current();
+      },
+    });
+  }
+
   async request(input: HostRequest): Promise<HostResponse> {
-    const owner = this.ctx.pluginOwner;
+    const ctx = this.ctx;
+    const owner = ctx.pluginOwner;
     if (!owner || !isTauri())
       throw new Error("Host requests require an installed desktop plugin");
-    return invoke<HostResponse>("plugin_host_request", {
+    const uid = ctx.fiber.uid;
+    const request = snapshotRequest(ctx, input);
+    const response = await invoke<HostResponse>("plugin_host_request", {
       id: owner.id,
       revision: owner.revision,
-      request: input,
+      request,
     }).catch(rethrow);
+    if (request.secretSlot !== undefined && ctx.fiber.uid !== uid)
+      throw new Error("This plugin isn’t running; outcome unknown");
+    return response;
   }
 
   async requestOnce(
@@ -1164,7 +1461,8 @@ export class HostService extends Service implements Host, HostFileWrites {
     const owner = this.ctx.pluginOwner;
     if (!owner || !isTauri())
       throw new Error("Protected requests require an installed desktop plugin");
-    if (input.method !== "POST" || !UUID.test(callId))
+    const request = snapshotRequest(this.ctx, input);
+    if (request.method !== "POST" || !UUID.test(callId))
       throw new Error(
         "Protected requests require POST and a canonical UUID callId",
       );
@@ -1172,7 +1470,7 @@ export class HostService extends Service implements Host, HostFileWrites {
       invoke<HostResponse>("plugin_host_request", {
         id: owner.id,
         revision: owner.revision,
-        request: input,
+        request,
         once,
       }),
     );
@@ -1553,6 +1851,37 @@ function decodeByteFrame(frame: unknown, maxBytes: number): HostByteResponse {
     status,
     headers: headers as Record<string, string>,
     body: new Uint8Array(frame, 4 + length),
+  };
+}
+
+/** Copy the request's fields as primitives, the slot's absence included,
+ * before waiting for POST authority, so no getter or `toJSON` can change
+ * what is sent after it was checked. */
+function snapshotRequest(ctx: Context, input: HostRequest): HostRequest {
+  const { url, method, headers, body, timeoutMs, secretSlot } = input;
+  if (secretSlot !== undefined) declaredCredential(ctx, secretSlot);
+  const optional = (value: unknown, type: string) =>
+    value === undefined || typeof value === type;
+  if (
+    typeof url !== "string" ||
+    !optional(method, "string") ||
+    !optional(body, "string") ||
+    !optional(timeoutMs, "number") ||
+    !optional(headers, "object") ||
+    headers === null ||
+    Array.isArray(headers)
+  )
+    throw new Error("Invalid host request");
+  const fields = headers && Object.entries(headers);
+  if (fields?.some(([, value]) => typeof value !== "string"))
+    throw new Error("Request header values must be strings");
+  return {
+    url,
+    ...(method !== undefined && { method }),
+    ...(fields && { headers: Object.fromEntries(fields) }),
+    ...(body !== undefined && { body }),
+    ...(timeoutMs !== undefined && { timeoutMs }),
+    ...(secretSlot !== undefined && { secretSlot }),
   };
 }
 

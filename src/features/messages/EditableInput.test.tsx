@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef, useState } from "react";
+import { createRef, type RefObject, useState } from "react";
 import {
   afterEach,
   beforeEach,
@@ -105,11 +105,15 @@ function mount(
   let draft: MentionDraft = mentionDraft(initial);
   let formats: readonly ComposerFormat[] = [];
   const text = draft.text;
-  function Editor() {
+  function Editor({
+    inputRef,
+  }: {
+    inputRef: RefObject<ComposerInputElement | null>;
+  }) {
     const [value, setValue] = useState(draft);
     return (
       <EditableInput
-        ref={ref}
+        ref={inputRef}
         draft={value}
         value={value.text}
         disabled={false}
@@ -144,7 +148,7 @@ function mount(
       />
     );
   }
-  render(<Editor />, { reactStrictMode: true });
+  const rendered = render(<Editor inputRef={ref} />, { reactStrictMode: true });
   const input = ref.current;
   if (!input) throw new Error("Editor did not mount");
   act(() => {
@@ -159,6 +163,12 @@ function mount(
   });
   return {
     input,
+    unmount: rendered.unmount,
+    replaceInputRef() {
+      const next = createRef<ComposerInputElement>();
+      rendered.rerender(<Editor inputRef={next} />);
+      return next.current;
+    },
     user: userEvent.setup(),
     markdown: () => composerMarkdown(draft),
     draft: () => draft,
@@ -4057,6 +4067,57 @@ it("holds a settle that lands during a composition until the composition ends", 
   expect(h.draft().recipients).toEqual([{ ...example, start: 3, end: 17 }]);
   expect(pendingChip(h)).toBeNull();
 });
+it("rejects pending edits when it releases a focused editor", async () => {
+  const h = mount("@example");
+  let id = "";
+  act(() => {
+    id = h.input.insertPendingMention("example", { start: 0, end: 8 }) || "";
+  });
+  expect(id).toBeTruthy();
+  fireEvent.compositionStart(h.input);
+  const held = h.input.settlePendingMention(id, example);
+  expect(held).toBeInstanceOf(Promise);
+  h.unmount();
+  expect(h.input).not.toBeInTheDocument();
+  expect(h.input).toHaveAttribute("contenteditable", "true");
+  expect(h.input.settlePendingMention(id, example)).toBe(false);
+  await expect(held).resolves.toBe(false);
+  expect(h.input).not.toHaveAttribute("contenteditable");
+  expect(h.draft().recipients).toEqual([]);
+});
+
+it("keeps the replacement editor editable when it reuses the same node", async () => {
+  const h = mount("@example");
+  let id = "";
+  act(() => {
+    id = h.input.insertPendingMention("example", { start: 0, end: 8 }) || "";
+  });
+  expect(id).toBeTruthy();
+  fireEvent.compositionStart(h.input);
+  const held = h.input.settlePendingMention(id, example);
+  expect(held).toBeInstanceOf(Promise);
+  const replacement = h.replaceInputRef();
+  expect(replacement).toBe(h.input);
+  await expect(held).resolves.toBe(false);
+  expect(h.input.settlePendingMention(id, example)).toBe(false);
+  expect(h.input).toHaveValue("@example ");
+  act(() => {
+    h.input.focus();
+    h.input.setSelectionRange(h.input.value.length, h.input.value.length);
+  });
+  await h.user.type(h.input, "@example", { skipClick: true });
+  act(() => {
+    const fresh = h.input.insertPendingMention("example", {
+      start: 9,
+      end: 17,
+    });
+    if (!fresh)
+      throw new Error("The replacement editor did not accept a mention");
+    expect(h.input.settlePendingMention(fresh, example)).toBe(true);
+  });
+  expect(h.input).toHaveValue("@example @Example Agent ");
+});
+
 it("applies a held settle after the composition's final text has been read", async () => {
   const h = mount("hi @example");
   let id = "";
@@ -5320,6 +5381,149 @@ it("falls back to plain text when external HTML has no supported link", () => {
   const h = mount();
   paste(h.input, "original text", '<a href="/relative">different text</a>');
   expect(h.markdown()).toBe("original text");
+});
+
+it("pastes an external table as a GFM table, and as copied text in code", () => {
+  const html =
+    "<table><tr><th>Run</th><th>Time</th></tr><tr><td><b>Fast</b></td><td>2:30</td></tr></table>";
+  const plain = "Run\tTime\nFast\t2:30";
+  const h = mount();
+  paste(h.input, plain, html);
+  expect(h.markdown()).toBe(
+    "| **Run** | **Time** |\n| --- | --- |\n| **Fast** | 2:30 |",
+  );
+  const code = mount();
+  act(() => code.input.toggleFormat("code_block"));
+  paste(code.input, plain, html);
+  expect(code.markdown()).toBe(`\`\`\`\n${plain}\n\`\`\``);
+});
+
+it("pastes an external table as its own block beside text, without the caret's marks", async () => {
+  const html =
+    "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
+  const plain = "A\tB\n1\t2";
+  const table = "| **A** | **B** |\n| --- | --- |\n| 1 | 2 |";
+  const h = mount("Results: after");
+  act(() => h.input.setSelectionRange(9, 9));
+  paste(h.input, plain, html);
+  expect(h.markdown()).toBe(`Results: \n\n${table}\n\nafter`);
+  for (const format of ["code", "bold", "italic", "strike"] as const) {
+    const marked = mount();
+    act(() => marked.input.toggleFormat(format));
+    paste(marked.input, plain, html);
+    expect(marked.markdown()).toBe(table);
+  }
+  const inside = mount("Results after");
+  act(() => {
+    inside.input.setSelectionRange(0, 13);
+    inside.input.toggleFormat("code");
+    inside.input.setSelectionRange(8, 8);
+  });
+  paste(inside.input, plain, html);
+  expect(inside.markdown()).toBe(`\`Results \`\n\n${table}\n\n\`after\``);
+  const replaced = mount("Results now after");
+  act(() => {
+    replaced.input.setSelectionRange(0, 17);
+    replaced.input.toggleFormat("code");
+    replaced.input.setSelectionRange(8, 11);
+  });
+  paste(replaced.input, plain, html);
+  expect(replaced.markdown()).toBe(`\`Results \`\n\n${table}\n\n\` after\``);
+});
+
+it("gives the caret back its marks when an unmarked table paste is declined", () => {
+  const html =
+    "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
+  const h = mount("", { maxLength: 20 });
+  act(() => h.input.toggleFormat("bold"));
+  paste(h.input, "A\tB\n1\t2", html);
+  expect(h.markdown()).toBe("**A\tB\n1\t2**");
+});
+
+it("pastes a table cell whose handles differ from its copied text as that text, with its recipients", () => {
+  const table = (cell: string) =>
+    `<table><tr><td>Owner</td><td>Task</td></tr><tr><td>${cell}</td><td>Ship</td></tr></table>`;
+  const converted = (cell: string) =>
+    `| **Owner** | **Task** |\n| --- | --- |\n| ${cell} | Ship |`;
+  const onPastedMentions = vi.fn();
+  const h = mount("", { onPastedMentions });
+  paste(h.input, "Owner\tTask\n@ Robin\tShip", table("@Robin"));
+  expect(h.markdown()).toBe(converted("@ Robin"));
+  expect(h.draft().pending).toBeUndefined();
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // A cell's line break leaves no per-cell field, so the whole table is checked.
+  const multiline = mount("", { onPastedMentions });
+  const spread = "Owner\tTask\n@ Robin\tShip\nsoon";
+  paste(
+    multiline.input,
+    spread,
+    "<table><tr><td>Owner</td><td>Task</td></tr><tr><td>@Robin</td><td>Ship<br>soon</td></tr></table>",
+  );
+  expect(multiline.markdown()).toBe(spread);
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // Literal quotes keep the handle from mentioning anyone, as copied.
+  const quoted = mount("", { onPastedMentions });
+  paste(quoted.input, 'Owner\tTask\n"@Robin"\tShip', table('"@Robin"'));
+  expect(quoted.markdown()).toBe(converted('"@Robin"'));
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // Nor when the cells can't be matched, so the plain paste is kept.
+  const spanning = mount("", { onPastedMentions });
+  const across = 'Owner\tTask\n"@Robin\tShip"';
+  paste(
+    spanning.input,
+    across,
+    '<table><tr><td>Owner</td><td>Task</td></tr><tr><td>"@Robin</td><td>Ship"</td></tr></table>',
+  );
+  expect(spanning.markdown()).toBe(across);
+  const hidden = mount("", { onPastedMentions });
+  const shown = 'Owner\tTask\n"@Robin"\tShip';
+  paste(hidden.input, shown, table('"@Robin"<span class="sr-only">x</span>'));
+  expect(hidden.markdown()).toBe(shown);
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // A handle in code or a quote mentions no one, so it can't vouch for one.
+  const coded = mount("", { onPastedMentions });
+  const inCode = '`Ask @Robin`\tTask\n"@Robin\tShip"';
+  paste(
+    coded.input,
+    inCode,
+    '<table><tr><td>`Ask @Robin`</td><td>Task</td></tr><tr><td>"@Robin</td><td>Ship"</td></tr></table>',
+  );
+  expect(coded.markdown()).toBe(inCode);
+  const quote = mount("", { onPastedMentions });
+  const inQuote = "Owner\tTask\n> @Robin\tShip";
+  paste(
+    quote.input,
+    inQuote,
+    table('&gt; @Robin<span class="sr-only">x</span>'),
+  );
+  expect(quote.markdown()).toBe(inQuote);
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // Bold splitting @Robinson must not offer @Robin for it.
+  const chips = vi.fn();
+  const split = mount("", { onPastedMentions: chips });
+  paste(
+    split.input,
+    "Owner\tTask\n@Robinson @Robin\tShip",
+    table("@Robin<b>son</b> <b>@Robin</b>"),
+  );
+  expect(split.markdown()).toBe(converted("@Robinson @Robin"));
+  expect(chips.mock.calls.flat(2)).toEqual([
+    expect.objectContaining({ name: "Robinson" }),
+    expect.objectContaining({ name: "Robin" }),
+  ]);
+  // Italics would write `_Ask @Robin_` and offer `Robin_` for the first name.
+  const italic = vi.fn();
+  const asked = mount("", { onPastedMentions: italic });
+  paste(
+    asked.input,
+    "Owner\tTask\nAsk @Robin and @Robin_\tShip",
+    table("<em>Ask @Robin</em> and <b>@Robin_</b>"),
+  );
+  expect(asked.markdown()).toBe(converted("Ask @Robin and @Robin_"));
+  expect(italic.mock.calls.flat(2)).toEqual([
+    expect.objectContaining({ name: "Robin" }),
+    expect.objectContaining({ name: "Robin_" }),
+  ]);
 });
 
 it("keeps external linked text literal in code blocks and enforces the paste limit", () => {

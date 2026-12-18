@@ -1,7 +1,14 @@
 import { Context } from "@deepseek-ai/cordis";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { bundledFileWrites, HostService, type Host } from "./service";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import {
+  bundledFileWrites,
+  HostService,
+  PROCESS_ROOM_ASKS,
+  PROCESS_ROOM_DEADLINE_MS,
+  PROCESS_ROOM_WAIT_MS,
+  type Host,
+} from "./service";
 import { bundledOwner } from "../../plugins/provenance";
 import { runtimePerformance } from "../developer/runtime-performance";
 
@@ -233,6 +240,18 @@ it("routes HTTPS requests with plugin identity and rejects browser requests", as
     revision: "abc",
     request,
   });
+  await expect(
+    plugin.host.request({
+      ...request,
+      headers: Object.assign({}, request.headers, {
+        toJSON: () => ({ Accept: "text/plain" }),
+      }) as never,
+    }),
+  ).rejects.toThrow(/header/i);
+  // A mutable URL would serialize only at dispatch.
+  await expect(
+    plugin.host.request({ ...request, url: new URL(request.url) as never }),
+  ).rejects.toThrow("Invalid host request");
   vi.mocked(isTauri).mockReturnValue(false);
   await expect(plugin.host.request(request)).rejects.toThrow(/desktop plugin/);
 });
@@ -266,8 +285,11 @@ it.each(["request", "upload"] as const)(
   },
 );
 
-it("reads files and resolves directories as the calling plugin", async () => {
-  const { plugin } = pluginContext();
+it("reads files and resolves or probes directories as the calling plugin", async () => {
+  const { root, plugin } = pluginContext();
+  const second = root.extend({
+    pluginOwner: { id: "example.other", revision: "def" },
+  });
   vi.mocked(invoke)
     .mockResolvedValueOnce(new Uint8Array([0, 255]).buffer)
     .mockResolvedValueOnce("/home/me/.buzz")
@@ -293,7 +315,11 @@ it("reads files and resolves directories as the calling plugin", async () => {
   await expect(plugin.host.readFile?.("/notes.md")).rejects.toThrow(
     /No such file/,
   );
-  vi.mocked(invoke).mockResolvedValueOnce("/home/me/work");
+  vi.mocked(invoke)
+    .mockResolvedValueOnce("/home/me/work")
+    .mockResolvedValueOnce("/home/me/work")
+    .mockResolvedValueOnce(null)
+    .mockRejectedValueOnce("Could not verify the directory");
   await expect(
     plugin.host.resolveDirectory?.("~/work", { create: false }),
   ).resolves.toBe("/home/me/work");
@@ -303,10 +329,37 @@ it("reads files and resolves directories as the calling plugin", async () => {
     path: "~/work",
     create: false,
   });
+  await expect(plugin.host.probeDirectory?.("~/work")).resolves.toBe(
+    "/home/me/work",
+  );
+  expect(invoke).toHaveBeenLastCalledWith("plugin_host_resolve_directory", {
+    id: "example.plugin",
+    revision: "abc",
+    path: "~/work",
+    probe: true,
+  });
+  await expect(second.host.probeDirectory?.("/repos/gone")).resolves.toBeNull();
+  expect(invoke).toHaveBeenLastCalledWith("plugin_host_resolve_directory", {
+    id: "example.other",
+    revision: "def",
+    path: "/repos/gone",
+    probe: true,
+  });
+  await expect(plugin.host.probeDirectory?.("/repos/blocked")).rejects.toThrow(
+    /Could not verify the directory/,
+  );
+  vi.mocked(invoke).mockClear();
+  await expect(root.host.probeDirectory?.("/repos/work")).rejects.toThrow(
+    /desktop plugin/,
+  );
   vi.mocked(isTauri).mockReturnValue(false);
   await expect(plugin.host.readFile?.("/notes.md")).rejects.toThrow(
     /desktop plugin/,
   );
+  await expect(plugin.host.probeDirectory?.("/repos/work")).rejects.toThrow(
+    /desktop plugin/,
+  );
+  expect(invoke).not.toHaveBeenCalled();
 });
 
 it("lists the binding's configured repositories folder as the calling plugin, never a path it names", async () => {
@@ -534,6 +587,397 @@ it("kills a process that started as its plugin unloaded", async () => {
     id: "example.plugin",
     handle: 4,
   });
+});
+
+// Each test's plugins unload, so a failed test leaves no room callback.
+const processLimitFibers: { dispose(): unknown }[] = [];
+afterEach(async () => {
+  for (const fiber of processLimitFibers.splice(0)) await fiber.dispose();
+});
+const processLimitPlugins = () => {
+  const root = new Context();
+  new HostService(root);
+  return async (id: string) => {
+    let host!: Host;
+    const fiber = root.extend({ pluginOwner: { id, revision: "abc" } }).plugin({
+      inject: ["host"],
+      apply: (ctx: Context) => {
+        host = ctx.host;
+      },
+    });
+    await fiber;
+    processLimitFibers.push(fiber);
+    return { host, fiber };
+  };
+};
+/** A start someone waits on, which may make room. */
+const room = (signal = new AbortController().signal) => ({
+  makeRoom: { signal },
+});
+
+it("at the process limit, asks another plugin to stop an idle process", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const holder = await load("example.holder");
+  // The holder has one idle process to give up.
+  let idle = 1;
+  let running = 64;
+  holder.host.onProcessLimit?.(async () => {
+    if (!idle) return false;
+    idle--;
+    running--;
+    return true;
+  });
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    if (running >= 64) throw "Too many processes are running";
+    running++;
+    return running;
+  });
+
+  // Without `makeRoom` it fails at once, as before.
+  await expect(starter.host.spawn?.("agent")).rejects.toBe(
+    "Too many processes are running",
+  );
+  expect(idle).toBe(1);
+  await expect(starter.host.spawn?.("agent", room())).resolves.toBeDefined();
+  expect(idle).toBe(0);
+  // Nothing idle is left to stop.
+  await expect(starter.host.spawn?.("agent", room())).rejects.toBe(
+    "Too many processes are running",
+  );
+
+  // An unloaded plugin is no longer asked.
+  idle = 1;
+  await holder.fiber.dispose();
+  await expect(starter.host.spawn?.("agent", room())).rejects.toBe(
+    "Too many processes are running",
+  );
+  expect(idle).toBe(1);
+});
+
+it("gives a start retried after making room a channel of its own", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const holder = await load("example.holder");
+  let full = true;
+  holder.host.onProcessLimit?.(async () => {
+    full = false;
+    return true;
+  });
+  type Attempt = { onEvent: { onmessage(event: unknown): void } };
+  const attempts: Attempt[] = [];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    const attempt = args as Attempt;
+    attempts.push(attempt);
+    if (!full) return 7;
+    // Native drops a refused start's channel: Tauri sends its end frame and
+    // the callback is unregistered, so it delivers nothing after this.
+    attempt.onEvent.onmessage = () => {};
+    throw "Too many processes are running";
+  });
+  const onStdout = vi.fn();
+
+  const process = await starter.host.spawn?.("agent", {
+    onStdout,
+    ...room(),
+  });
+
+  // The refused start's channel is dropped by native, so it can't be reused.
+  expect(attempts).toHaveLength(2);
+  const [refused, accepted] = attempts;
+  expect(accepted?.onEvent).not.toBe(refused?.onEvent);
+  accepted?.onEvent.onmessage({ type: "stdout", data: "ready" });
+  accepted?.onEvent.onmessage({ type: "exit", code: 0 });
+  expect(onStdout).toHaveBeenCalledWith("ready");
+  await expect(process?.exited).resolves.toBe(0);
+});
+
+it("asks for no more room once a waiting start is aborted", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const holder = await load("example.holder");
+  const controller = new AbortController();
+  // Reports a stopped process, but the place is still held.
+  const stopIdle = vi.fn(async () => {
+    controller.abort(new Error("Interest paused"));
+    return true;
+  });
+  holder.host.onProcessLimit?.(stopIdle);
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    throw "Too many processes are running";
+  });
+
+  await expect(
+    starter.host.spawn?.("agent", room(controller.signal)),
+  ).rejects.toThrow("Interest paused");
+  expect(stopIdle).toHaveBeenCalledTimes(1);
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(
+        ([command]) => command === "plugin_host_process_spawn",
+      ),
+  ).toHaveLength(1);
+});
+
+it("fails a start aborted while a plugin is still stopping a process", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const holder = await load("example.holder");
+  const controller = new AbortController();
+  let asked!: () => void;
+  const stopping = new Promise<void>((done) => {
+    asked = done;
+  });
+  holder.host.onProcessLimit?.(() => {
+    asked();
+    return new Promise<boolean>(() => {});
+  });
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    throw "Too many processes are running";
+  });
+
+  const started = starter.host.spawn?.("agent", room(controller.signal));
+  await stopping;
+  controller.abort(new Error("Interest paused"));
+  await expect(started).rejects.toThrow("Interest paused");
+});
+
+it("stops asking for room once the starting plugin unloads", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const holder = await load("example.holder");
+  // Reports a stopped process, but the place is still held.
+  const stopIdle = vi.fn(async () => {
+    await starter.fiber.dispose();
+    return true;
+  });
+  holder.host.onProcessLimit?.(stopIdle);
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    throw "Too many processes are running";
+  });
+
+  await expect(starter.host.spawn?.("agent", room())).rejects.toThrow(
+    "unloaded",
+  );
+  expect(stopIdle).toHaveBeenCalledTimes(1);
+});
+
+it("asks the next plugin when one fails or takes too long", async () => {
+  vi.useFakeTimers();
+  try {
+    const load = processLimitPlugins();
+    const starter = await load("example.starter");
+    const throwing = await load("example.throwing");
+    const stuck = await load("example.stuck");
+    const willing = await load("example.willing");
+    let running = 64;
+    const offThrowing = throwing.host.onProcessLimit?.((() => {
+      throw new Error("not a promise");
+    }) as () => Promise<boolean>);
+    // Waits for an exit that never arrives.
+    const stuckStop = vi.fn(() => new Promise<boolean>(() => {}));
+    stuck.host.onProcessLimit?.(stuckStop);
+    const willingStop = vi.fn(async () => {
+      running--;
+      return true;
+    });
+    willing.host.onProcessLimit?.(willingStop);
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command !== "plugin_host_process_spawn") return undefined;
+      if (running >= 64) throw "Too many processes are running";
+      return ++running;
+    });
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    onTestFinished(() => error.mockRestore());
+
+    const started = starter.host.spawn?.("agent", room());
+    await vi.advanceTimersByTimeAsync(PROCESS_ROOM_WAIT_MS);
+
+    await expect(started).resolves.toBeDefined();
+    expect(willingStop).toHaveBeenCalledTimes(1);
+
+    // Another start asks the stuck one again, but not twice: it already
+    // failed that start.
+    offThrowing?.();
+    running = 64;
+    willingStop.mockImplementation(async () => {
+      running = 63;
+      return true;
+    });
+    let taken = false;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command !== "plugin_host_process_spawn") return undefined;
+      // The first place freed for this start goes to another start.
+      if (running < 64 && !taken) {
+        taken = true;
+        running = 64;
+      }
+      if (running >= 64) throw "Too many processes are running";
+      return ++running;
+    });
+    stuckStop.mockClear();
+    const again = starter.host.spawn?.("agent", room());
+    await vi.advanceTimersByTimeAsync(PROCESS_ROOM_WAIT_MS);
+    await expect(again).resolves.toBeDefined();
+    expect(stuckStop).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("stops asking a plugin that reports stops but frees no place", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const holder = await load("example.holder");
+  const stopIdle = vi.fn(async () => true);
+  holder.host.onProcessLimit?.(stopIdle);
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    throw "Too many processes are running";
+  });
+
+  await expect(starter.host.spawn?.("agent", room())).rejects.toBe(
+    "Too many processes are running",
+  );
+  expect(stopIdle).toHaveBeenCalledTimes(PROCESS_ROOM_ASKS);
+});
+
+it("asks no more plugins once a start has used its asks", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  onTestFinished(() => error.mockRestore());
+  // Each may have stopped a process before it failed.
+  const stops = await Promise.all(
+    ["one", "two", "three", "four"].map(async (name) => {
+      const stopIdle = vi.fn(async (): Promise<boolean> => {
+        throw new Error("exit not confirmed");
+      });
+      (await load(`example.${name}`)).host.onProcessLimit?.(stopIdle);
+      return stopIdle;
+    }),
+  );
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    throw "Too many processes are running";
+  });
+
+  await expect(starter.host.spawn?.("agent", room())).rejects.toBe(
+    "Too many processes are running",
+  );
+  expect(stops.map((stopIdle) => stopIdle.mock.calls.length)).toEqual([
+    1, 1, 1, 0,
+  ]);
+});
+
+it("spends no ask on a plugin with nothing idle", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  let running = 64;
+  for (const name of ["one", "two", "three"])
+    (await load(`example.${name}`)).host.onProcessLimit?.(async () => false);
+  const willing = await load("example.willing");
+  const willingStop = vi.fn(async () => {
+    running--;
+    return true;
+  });
+  willing.host.onProcessLimit?.(willingStop);
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    if (running >= 64) throw "Too many processes are running";
+    return ++running;
+  });
+
+  await expect(starter.host.spawn?.("agent", room())).resolves.toBeDefined();
+  expect(willingStop).toHaveBeenCalledTimes(1);
+});
+
+it("waits for room no longer than its deadline in all", async () => {
+  vi.useFakeTimers();
+  try {
+    const load = processLimitPlugins();
+    const starter = await load("example.starter");
+    // Each takes a while to find it has nothing idle.
+    const slow = PROCESS_ROOM_WAIT_MS - 1000;
+    const stops = await Promise.all(
+      ["one", "two", "three", "four", "five"].map(async (name) => {
+        const stopIdle = vi.fn(
+          () =>
+            new Promise<boolean>((done) => setTimeout(() => done(false), slow)),
+        );
+        (await load(`example.${name}`)).host.onProcessLimit?.(stopIdle);
+        return stopIdle;
+      }),
+    );
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command !== "plugin_host_process_spawn") return undefined;
+      throw "Too many processes are running";
+    });
+    let failed = false;
+    const started = starter.host.spawn?.("agent", room()).catch((error) => {
+      failed = true;
+      return error;
+    });
+
+    await vi.advanceTimersByTimeAsync(PROCESS_ROOM_DEADLINE_MS - 1);
+    expect(failed).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(failed).toBe(true);
+    await expect(started).resolves.toBe("Too many processes are running");
+    expect(stops.map((stopIdle) => stopIdle.mock.calls.length)).toEqual([
+      1, 1, 1, 1, 0,
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("fails at once when a plugin cancels the start as it is asked", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const holder = await load("example.holder");
+  const controller = new AbortController();
+  // Cancels the start before its first await, then never answers.
+  holder.host.onProcessLimit?.(() => {
+    controller.abort(new Error("Interest paused"));
+    return new Promise<boolean>(() => {});
+  });
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    throw "Too many processes are running";
+  });
+
+  await expect(
+    starter.host.spawn?.("agent", room(controller.signal)),
+  ).rejects.toThrow("Interest paused");
+});
+
+it("doesn't ask a plugin that unloaded while another was asked", async () => {
+  const load = processLimitPlugins();
+  const starter = await load("example.starter");
+  const first = await load("example.first");
+  const second = await load("example.second");
+  first.host.onProcessLimit?.(async () => {
+    await second.fiber.dispose();
+    return false;
+  });
+  const secondStop = vi.fn(async () => true);
+  second.host.onProcessLimit?.(secondStop);
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command !== "plugin_host_process_spawn") return undefined;
+    throw "Too many processes are running";
+  });
+
+  await expect(starter.host.spawn?.("agent", room())).rejects.toBe(
+    "Too many processes are running",
+  );
+  expect(secondStop).not.toHaveBeenCalled();
 });
 
 it("refuses processes outside the desktop app", async () => {
@@ -824,7 +1268,7 @@ it("passes recorded POST identity unchanged, shares context only within its call
           once: { activation: string; callId: string };
         },
     );
-    expect(payloads[0]?.request).toBe(onceInput);
+    expect(payloads[0]?.request).toEqual(onceInput);
     expect(payloads[0]?.once).toEqual({
       ...onceContext,
       activation: expect.any(String),
@@ -1330,19 +1774,28 @@ it("final eligibility checks once after deferred context before one exact POST",
   const isEligible = vi.fn(() => true);
   try {
     const options = { callId, isEligible };
-    const request = host.requestOnce?.(onceInput, options);
+    const input = {
+      ...onceInput,
+      headers: { Accept: "application/json" },
+      toJSON: () => ({ ...onceInput, secretSlot: "api" }),
+    };
+    const request = host.requestOnce?.(input, options);
+    // While context is pending a caller can reuse its plain POST object.
+    Object.assign(input, { secretSlot: "api", body: "changed" });
+    input.headers.Accept = "text/plain";
     expect(isEligible).not.toHaveBeenCalled();
     expect(protectedInvokes()).toHaveLength(0);
     held.resolve(onceContext);
     await expect(request).resolves.toEqual(onceReply);
     expect(isEligible).toHaveBeenCalledExactlyOnceWith();
-    expect(protectedInvokes()).toEqual([
+    // Tauri serializes the request only at dispatch.
+    expect(JSON.parse(JSON.stringify(protectedInvokes()))).toEqual([
       [
         "plugin_host_request",
         {
           id: "example.plugin",
           revision: "abc",
-          request: onceInput,
+          request: { ...onceInput, headers: { Accept: "application/json" } },
           once: { ...onceContext, activation: expect.any(String), callId },
         },
       ],
@@ -1920,6 +2373,240 @@ it("renderer disposal suppresses an opted-in acknowledgement without claiming na
     expect.any(Uint8Array),
     expect.anything(),
   );
+});
+
+it("sends credential requests only for the calling plugin's declared slot, pinned and never retried without it", async () => {
+  const root = new Context();
+  new HostService(root);
+  const start = async (id: string, secretSlots?: readonly string[]) => {
+    let host!: Host;
+    const fiber = root
+      .extend({ pluginOwner: { id, revision: `${id}-rev`, secretSlots } })
+      .plugin({
+        inject: ["host"],
+        apply: (ctx: Context) => {
+          host = ctx.host;
+        },
+      });
+    await fiber;
+    return { host, fiber };
+  };
+  const first = await start("example.one", ["api"]);
+  const undeclared = await start("example.none");
+  const response = { status: 200, headers: {}, body: "{}" };
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const input = {
+    url: "https://api.example.com/v1/items",
+    headers,
+    secretSlot: "api",
+  };
+  vi.mocked(invoke).mockResolvedValueOnce(response);
+  // A non-enumerable slot must survive the snapshot sent to native.
+  const pending = first.host.request(
+    Object.defineProperty({ url: input.url, headers }, "secretSlot", {
+      value: input.secretSlot,
+    }),
+  );
+  headers.Accept = "text/plain";
+  await expect(pending).resolves.toEqual(response);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("plugin_host_request", {
+    id: "example.one",
+    revision: "example.one-rev",
+    request: { ...input, headers: { Accept: "application/json" } },
+  });
+
+  // A native host that predates credentials refuses the field; no fallback.
+  vi.mocked(invoke).mockRejectedValueOnce("unknown field `secretSlot`");
+  await expect(first.host.request(input)).rejects.toThrow("secretSlot");
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  await expect(
+    first.host.request({ ...input, secretSlot: "other" }),
+  ).rejects.toThrow("declare");
+  await expect(
+    first.host.request({ ...input, secretSlot: "" }),
+  ).rejects.toThrow("declare");
+  await expect(undeclared.host.request(input)).rejects.toThrow("declare");
+  await expect(
+    undeclared.host.requestOnce?.(
+      { ...input, method: "POST" },
+      { callId: crypto.randomUUID() },
+    ),
+  ).rejects.toThrow("declare");
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const running = first.host.request(input);
+  await first.fiber.dispose();
+  finish(response);
+  await expect(running).rejects.toThrow("outcome unknown");
+  await expect(first.host.request(input)).rejects.toThrow("running");
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
+it("answers credential status and opens Settings only for the calling plugin's declared slot", async () => {
+  const root = new Context();
+  new HostService(root);
+  const opened: Array<{ status: string }> = [];
+  const open = vi.fn(async () => opened.shift() ?? { status: "opened" });
+  root.provide("navigation", { open } as never);
+  const start = async (id: string, secretSlots?: readonly string[]) => {
+    let host!: Host;
+    const fiber = root
+      .extend({ pluginOwner: { id, revision: `${id}-rev`, secretSlots } })
+      .plugin({
+        inject: ["host"],
+        apply: (ctx: Context) => {
+          host = ctx.host;
+        },
+      });
+    await fiber;
+    if (!host.secrets) throw new Error("No secrets API");
+    return { secrets: host.secrets, fiber };
+  };
+  const first = await start("example.one", ["api"]);
+  const second = await start("example.two", ["api"]);
+  const undeclared = await start("example.none");
+  vi.mocked(invoke).mockResolvedValueOnce("saved");
+  vi.mocked(invoke).mockRejectedValueOnce("Identity is busy");
+
+  await expect(second.secrets.status("api")).resolves.toBe("saved");
+  await expect(first.secrets.status("api")).rejects.toThrow("Identity is busy");
+  expect(vi.mocked(invoke).mock.calls).toEqual([
+    [
+      "plugin_host_secret_status",
+      { id: "example.two", revision: "example.two-rev", slot: "api" },
+    ],
+    [
+      "plugin_host_secret_status",
+      { id: "example.one", revision: "example.one-rev", slot: "api" },
+    ],
+  ]);
+  await first.secrets.openSettings("api");
+  expect(open).toHaveBeenCalledExactlyOnceWith({
+    version: 1,
+    kind: "settings",
+    section: "plugins",
+    pluginId: "example.one",
+    secretSlot: "api",
+  });
+  // Settings that didn't open never look opened to the plugin.
+  opened.push({ status: "failed" }, { status: "superseded" });
+  await expect(first.secrets.openSettings("api")).rejects.toThrow(
+    "couldn’t be opened",
+  );
+  await expect(first.secrets.openSettings("api")).rejects.toThrow(
+    "weren’t opened",
+  );
+
+  await expect(first.secrets.status("other")).rejects.toThrow("declare");
+  await expect(undeclared.secrets.openSettings("api")).rejects.toThrow(
+    "declare",
+  );
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const checking = first.secrets.status("api");
+  await first.fiber.dispose();
+  finish("saved");
+  await expect(checking).rejects.toThrow("running");
+  await expect(first.secrets.status("api")).rejects.toThrow("running");
+  vi.mocked(isTauri).mockReturnValue(false);
+  await expect(second.secrets.status("api")).rejects.toThrow("desktop");
+  expect(invoke).toHaveBeenCalledTimes(3);
+  expect(open).toHaveBeenCalledTimes(3);
+});
+
+it("makes entry buttons and clears only for the calling plugin's declared credential, and a stopped plugin gets neither", async () => {
+  const root = new Context();
+  new HostService(root);
+  const open = vi.fn(async () => {});
+  root.provide("navigation", { open } as never);
+  const start = async (id: string, secretSlots?: readonly string[]) => {
+    let host!: Host;
+    const fiber = root
+      .extend({ pluginOwner: { id, revision: `${id}-rev`, secretSlots } })
+      .plugin({
+        inject: ["host"],
+        apply: (ctx: Context) => {
+          host = ctx.host;
+        },
+      });
+    await fiber;
+    if (!host.secrets) throw new Error("No secrets API");
+    return { host, secrets: host.secrets, fiber };
+  };
+  const first = await start("example.one", ["api"]);
+  const undeclared = await start("example.none");
+  const target = {
+    id: "example.one",
+    revision: "example.one-rev",
+    slot: "api",
+  };
+  const onResult = () => {};
+
+  // Making a button, or reading `secrets` again, opens nothing; each read
+  // makes the same kind of element, so a render keeps the same button.
+  const button = first.secrets.entryButton("api", {
+    label: "Connect",
+    onResult,
+  });
+  const again = first.host.secrets?.entryButton("api", {
+    label: "Connect",
+    onResult,
+  });
+  expect(again?.type).toBe(button.type);
+  expect(button.props).toMatchObject({ target, label: "Connect" });
+  expect(() =>
+    first.secrets.entryButton("other", { label: "Connect", onResult }),
+  ).toThrow("declare");
+  expect(() =>
+    undeclared.secrets.entryButton("api", { label: "Connect", onResult }),
+  ).toThrow("declare");
+  for (const options of [
+    { label: "", onResult },
+    { label: "Connect" },
+    undefined,
+  ])
+    expect(() => first.secrets.entryButton("api", options as never)).toThrow(
+      TypeError,
+    );
+
+  vi.mocked(invoke).mockResolvedValueOnce(undefined);
+  await expect(first.secrets.clear("api")).resolves.toBeUndefined();
+  await expect(undeclared.secrets.clear("api")).rejects.toThrow("declare");
+  expect(vi.mocked(invoke).mock.calls).toEqual([
+    ["plugin_host_secret_clear", target],
+  ]);
+  expect(open).not.toHaveBeenCalled();
+
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const clearing = first.secrets.clear("api");
+  await first.fiber.dispose();
+  finish(undefined);
+  await expect(clearing).rejects.toThrow("running");
+  expect(() =>
+    first.secrets.entryButton("api", { label: "Connect", onResult }),
+  ).toThrow("running");
+  vi.mocked(isTauri).mockReturnValue(false);
+  const other = await start("example.two", ["api"]);
+  expect(() =>
+    other.secrets.entryButton("api", { label: "Connect", onResult }),
+  ).toThrow("desktop");
+  expect(invoke).toHaveBeenCalledTimes(2);
 });
 
 function gatewayContext(

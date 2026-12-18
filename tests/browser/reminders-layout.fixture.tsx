@@ -167,6 +167,12 @@ const reminders: Reminders = {
     ]);
     return id;
   },
+  edit: async (id, change) =>
+    update(id, {
+      status: "pending",
+      notBefore: change.notBefore,
+      note: change.note?.trim() || undefined,
+    }),
   relabel: async (id, label) => update(id, { label }),
   suggest: async (id, _revision, { label, notBefore }) =>
     update(id, { label, notBefore }),

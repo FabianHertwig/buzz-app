@@ -106,9 +106,6 @@ test("reaction plus opens a visible emoji-only picker, restores focus and publis
     .filter({ has: page.locator('img[src*="1.png"]') })
     .first();
   await expect(custom).toBeVisible();
-  await page.screenshot({
-    path: test.info().outputPath("reaction-picker.png"),
-  });
   await custom.click();
   await expect(search).toHaveCount(0);
   await expect

@@ -26,7 +26,7 @@ const MAX_LINE = 0x7fffffff;
 
 const anchor = /^#L(\d+)(?:C\d+)?(?:-L(\d+)(?:C\d+)?)?$/;
 
-function lineRange(start: string, end = start): Lines | undefined {
+export function lineRange(start: string, end = start): Lines | undefined {
   const [a, b] = [Number(start), Number(end)];
   if (!(a >= 1 && b >= 1 && a <= MAX_LINE && b <= MAX_LINE)) return;
   return { start: Math.min(a, b), end: Math.max(a, b) };

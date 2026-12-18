@@ -99,7 +99,7 @@ function setup({
     dispose: ReturnType<typeof vi.fn>;
     manual: number;
   }[] = [];
-  let observe = async () => {};
+  let observe = async (): Promise<undefined> => undefined;
   // The real lease fences on the manual-unread revision current at creation.
   let manual = 0;
   const leave = vi.fn();
@@ -108,7 +108,7 @@ function setup({
       manual,
       view: vi.fn(),
       observe: vi.fn(() => observe()),
-      catchUp: vi.fn(async () => {}),
+      catchUp: vi.fn(async () => undefined),
       dispose: vi.fn(),
     };
     leases.push(lease);
@@ -524,8 +524,8 @@ it("active content reflow cannot revoke dwell already queued for durability", as
   let release: (() => void) | undefined;
   h.setObserve(
     () =>
-      new Promise<void>((resolve) => {
-        release = resolve;
+      new Promise<undefined>((resolve) => {
+        release = () => resolve(undefined);
       }),
   );
   try {

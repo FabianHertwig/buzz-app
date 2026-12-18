@@ -21,6 +21,11 @@ import type {
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import { MessageMarkdown } from "../../features/messages/MessageMarkdown";
 import { setThreadPlacementPreference } from "../../features/messages/thread-preferences";
+import {
+  setReplyTarget,
+  replyTarget,
+  threadDraftKey,
+} from "../../features/messages/reply-target";
 import { PanelsService } from "../../features/panels/service";
 import type { ChannelMessage } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
@@ -33,11 +38,12 @@ import {
 } from "./PageTabs";
 
 const panelTarget = "example-plugin://task/123";
+const tabOnlyUrl = "https://example.org/app";
 const panelLinkMessage: ChannelMessage = {
   id: "panel-link-message",
   channelId: "alpha",
   authorId: "author",
-  content: `[Open task](${panelTarget})`,
+  content: `[Open task](${panelTarget}) [Visit app](${tabOnlyUrl}) [App panel](example-plugin://app) [Settings](buzz://settings)`,
   createdAt: 1,
   mentions: [],
   participants: [],
@@ -49,6 +55,10 @@ const panelLinkMessage: ChannelMessage = {
 
 // The tab's own conversation has its mounted suite; this owner places it.
 vi.mock("./ConversationTab", async () => {
+  const { LayerReader } = await import("../../features/messages/LayerReader");
+  const { ComposerScopeProvider } = await import(
+    "../../features/messages/composer-overlay"
+  );
   const hold = await import("../../features/messages/reply-hold");
   // What the tab's own composer reads, as the real tab claims it.
   const Composer = () => {
@@ -68,6 +78,7 @@ vi.mock("./ConversationTab", async () => {
       trailing,
       canOpenLink,
       openLink,
+      openThread,
       sheet,
     }: {
       intro?: import("react").ReactNode;
@@ -79,6 +90,7 @@ vi.mock("./ConversationTab", async () => {
       parent?: { label: string; open(): void };
       canOpenLink(target: string): boolean;
       openLink(target: string): boolean;
+      openThread(id: string, root: string, intent?: "reply"): void;
       sheet?: import("react").ReactNode;
     }) => (
       <div
@@ -90,6 +102,19 @@ vi.mock("./ConversationTab", async () => {
         data-reply={tab.kind === "thread" ? tab.replyRequest : undefined}
       >
         {intro}
+        {tab.kind === "conversation" && (
+          <>
+            <button type="button" onClick={() => openThread("root", "root")}>
+              View replies
+            </button>
+            <button
+              type="button"
+              onClick={() => openThread("root", "root", "reply")}
+            >
+              Reply to root
+            </button>
+          </>
+        )}
         {tab.kind} in {channel.name}
         {trailing?.content({ expanded: false, toggle() {} })}
         {tab.messageId === panelLinkMessage.id && (
@@ -117,6 +142,9 @@ vi.mock("./ConversationTab", async () => {
           </hold.MainComposer>
         </hold.ClaimMainDraft>
         {sheet}
+        <ComposerScopeProvider>
+          <LayerReader channelId={tab.channelId} />
+        </ComposerScopeProvider>
       </div>
     ),
   };
@@ -179,7 +207,8 @@ function fixture(visits?: boolean) {
       participants: ["a", "b", "e", "z"].map((c) => c.repeat(64)),
     },
   ];
-  const list = { channels };
+  let list = { channels };
+  const listeners = new Set<() => void>();
   const rows = { rows: [{ id: "root", content: "Root text" }] };
   const profiles = new Map([
     ["a".repeat(64), { name: "Ann" }],
@@ -189,10 +218,17 @@ function fixture(visits?: boolean) {
   const available: never[] = [];
   const session = {
     viewer: "viewer",
+    live: {
+      subscribe: () => () => {},
+      snapshot: () => ({ roster: { state: "loading" } }),
+    },
     outbox: { supports: () => true },
     channels: {
       ensureList: () => () => {},
-      subscribeList: () => () => {},
+      subscribeList: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
       list: () => list,
       window: () => rows,
     },
@@ -202,9 +238,15 @@ function fixture(visits?: boolean) {
       ensure: () => Promise.resolve(),
     },
   } as unknown as RelaySession;
-  const connection = { status: "ready", session, scope: "origin:viewer" };
+  const connection = {
+    status: "ready",
+    session,
+    scope: "origin:viewer",
+    viewer: "viewer",
+    origin: "origin",
+  };
   const host = {
-    relay: { snapshot: () => connection },
+    relay: { snapshot: () => connection, subscribe: () => () => {} },
     panels: {
       snapshot: () => available,
       subscribe: () => () => {},
@@ -253,6 +295,14 @@ function fixture(visits?: boolean) {
     host,
     session,
     openers,
+    confirmPending() {
+      list = {
+        channels: channels.map((c) => (c.cached ? { ...c, cached: false } : c)),
+      };
+      act(() => {
+        for (const notify of listeners) notify();
+      });
+    },
     navigation: host.navigation,
     open(target: PageTabTarget, options?: PageTabOptions) {
       let opened = false;
@@ -409,10 +459,10 @@ it("opens a thread at one of its messages", () => {
   // Each open at a message asks the reader to show it again.
   page.open({ channelId: "alpha", threadId: "root", messageId: "reply" });
   expect(thread()).toHaveAttribute("data-reveal", "2");
-  // Opening the thread itself asks for no reveal.
+  // Opening the thread itself asks for no reveal, and drops the reply's.
   page.open({ channelId: "alpha", threadId: "root" });
   expect(thread()).toHaveAttribute("data-message", "root");
-  expect(thread()).toHaveAttribute("data-reveal", "2");
+  expect(thread()).not.toHaveAttribute("data-reveal");
 });
 
 it("reopens a thread opened at a reply in its tab once its root resolves", () => {
@@ -633,51 +683,87 @@ it("a workspace gives its composerDefault to its main reader's composer", () => 
   expect(screen.queryByText(/Composer addressed to/)).toBeNull();
 });
 
-it("updates links in the main reader when a panel is added or removed", async () => {
-  const f = fixture();
-  cleanup();
-  const root = new Context();
-  root.provide("pluginStatus", {
-    isActive: () => true,
-    subscribe: () => () => {},
-  });
-  const panels = new PanelsService(root);
-  try {
-    render(
-      <ConversationWorkspace
-        id="panel-links"
-        session={f.session}
-        scope="origin:viewer"
-        target={{ channelId: "alpha", messageId: panelLinkMessage.id }}
-        label="Task"
-        host={{ ...f.host, panels }}
-      />,
-    );
-    expect(screen.getByText("Open task")).toBeVisible();
-    expect(screen.queryByRole("link", { name: "Open task" })).toBeNull();
-    const plugin = root.extend({
-      pluginOwner: { id: "tasks", revision: "one" },
-    });
-    const fiber = plugin.plugin((ctx) => {
-      ctx.panels.register({
-        id: "task",
-        title: "Task details",
-        matches: (target) => target === panelTarget,
-        component: () => <p>Task details panel</p>,
-      });
-    });
-    await act(() => fiber.await());
-    fireEvent.click(screen.getByRole("link", { name: "Open task" }));
-    expect(await screen.findByText("Task details panel")).toBeVisible();
-    await act(() => fiber.dispose());
-    expect(screen.queryByText("Task details panel")).toBeNull();
-    expect(screen.getByText("Open task")).toBeVisible();
-    expect(screen.queryByRole("link", { name: "Open task" })).toBeNull();
-  } finally {
+it.each([false, true])(
+  "updates message links when a panel is added or removed (embedded=%s)",
+  async (embedded) => {
+    const f = fixture();
     cleanup();
-    await root.fiber.dispose();
-  }
-});
+    const root = new Context();
+    root.provide("pluginStatus", {
+      isActive: () => true,
+      subscribe: () => () => {},
+    });
+    const panels = new PanelsService(root);
+    try {
+      render(
+        <ConversationWorkspace
+          embedded={embedded}
+          id="panel-links"
+          session={f.session}
+          scope="origin:viewer"
+          target={{ channelId: "alpha", messageId: panelLinkMessage.id }}
+          label="Task"
+          host={{ ...f.host, panels }}
+        />,
+      );
+      expect(screen.getByText("Open task")).toBeVisible();
+      expect(screen.queryByRole("link", { name: "Open task" })).toBeNull();
+      const plugin = root.extend({
+        pluginOwner: { id: "tasks", revision: "one" },
+      });
+      const fiber = plugin.plugin((ctx) => {
+        ctx.panels.register({
+          id: "app",
+          title: "App",
+          inline: false,
+          matches: (target) =>
+            target === tabOnlyUrl ||
+            target === "example-plugin://app" ||
+            target === "buzz://settings",
+          component: () => <p>App content</p>,
+        });
+        ctx.panels.register({
+          id: "task",
+          title: "Task details",
+          matches: (target) => target === panelTarget,
+          component: () => <p>Task details panel</p>,
+        });
+      });
+      await act(() => fiber.await());
+      if (embedded) {
+        const link = screen.getByRole("link", { name: "Visit app" });
+        expect(link).toHaveAttribute("href", tabOnlyUrl);
+        // Observe the browser fallback after React handles the click, then stop jsdom navigation.
+        let prevented: boolean | undefined;
+        document.addEventListener(
+          "click",
+          (event) => {
+            prevented = event.defaultPrevented;
+            event.preventDefault();
+          },
+          { once: true },
+        );
+        fireEvent.click(link);
+        expect(prevented).toBe(false);
+        expect(screen.queryByRole("dialog")).toBeNull();
+        expect(screen.queryByRole("link", { name: "App panel" })).toBeNull();
+        fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+        expect(f.host.navigation.open).toHaveBeenCalledWith(
+          expect.objectContaining({ kind: "settings" }),
+        );
+      }
+      fireEvent.click(screen.getByRole("link", { name: "Open task" }));
+      expect(await screen.findByText("Task details panel")).toBeVisible();
+      await act(() => fiber.dispose());
+      expect(screen.queryByText("Task details panel")).toBeNull();
+      expect(screen.getByText("Open task")).toBeVisible();
+      expect(screen.queryByRole("link", { name: "Open task" })).toBeNull();
+    } finally {
+      cleanup();
+      await root.fiber.dispose();
+    }
+  },
+);
 
 it.each([
   ["channel", { channelId: "alpha" }, "conversation in alpha"],
@@ -711,8 +797,9 @@ it.each([
 );
 
 it.each([false, true])(
-  "a workspace shows its header actions before the actions menu (menu=%s)",
-  (menu) => {
+  "a workspace shows its header actions before the actions menu, including when no custom actions are supplied (menu=%s)",
+  async (menu) => {
+    localStorage.clear();
     const f = fixture();
     cleanup();
     render(
@@ -737,7 +824,47 @@ it.each([false, true])(
         .filter(
           (name) => name === "Dashboard" || name === "Conversation actions",
         ),
-    ).toEqual(menu ? ["Dashboard", "Conversation actions"] : ["Dashboard"]);
+    ).toEqual(["Dashboard", "Conversation actions"]);
+
+    const user = userEvent.setup();
+    await user.click(
+      within(header).getByRole("button", { name: "Conversation actions" }),
+    );
+    if (menu) {
+      expect(
+        await screen.findByRole("menuitem", { name: "Archive" }),
+      ).toBeVisible();
+    } else {
+      expect(screen.queryByRole("menuitem", { name: "Archive" })).toBeNull();
+    }
+    expect(
+      await screen.findByText("Thread titles and agent relays"),
+    ).toBeVisible();
+    const compact = screen.getByRole("menuitemradio", { name: "Compact rows" });
+    const gutter = screen.getByRole("menuitemradio", { name: "Gutter marks" });
+    expect(compact).toHaveAttribute("aria-checked", "true");
+    await user.click(gutter);
+    // Stored under PageTabs's scope + primaryChannel.id.
+    expect(gutter).toHaveAttribute("aria-checked", "true");
+    // Re-render a fresh workspace with the same scope to confirm persistence.
+    cleanup();
+    render(
+      <ConversationWorkspace
+        id="task"
+        session={f.session}
+        scope="origin:viewer"
+        target={{ channelId: "alpha" }}
+        label="Task"
+        host={f.host}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Conversation actions" }),
+    );
+    expect(
+      await screen.findByRole("menuitemradio", { name: "Gutter marks" }),
+    ).toHaveAttribute("aria-checked", "true");
+    localStorage.clear();
   },
 );
 
@@ -853,3 +980,255 @@ it.each(["inline", "side"] as const)(
     }
   },
 );
+
+it("opens a registered panel inline, dismisses it on return to chat and respects Main and Side", async () => {
+  const f = fixture();
+  cleanup();
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const panels = new PanelsService(root);
+  const workspace = createRef<ConversationWorkspaceHandle>();
+  const view = (alternate: boolean, id = "outline", detail?: string) => (
+    <ConversationWorkspace
+      ref={workspace}
+      id={id}
+      {...(detail && { detail: { target: detail } })}
+      body={alternate ? () => <p>Outline</p> : undefined}
+      session={f.session}
+      scope="origin:viewer"
+      target={{ channelId: "alpha" }}
+      label="Discussion"
+      host={{ ...f.host, panels }}
+    />
+  );
+  try {
+    const register = () =>
+      root
+        .extend({
+          pluginOwner: { id: "items", revision: "one" },
+        })
+        .plugin((ctx) => {
+          ctx.panels.register({
+            id: "item",
+            title: "Item",
+            matches: (target) => target === panelTarget,
+            component: () => <p>Item details</p>,
+          });
+          ctx.panels.register({
+            id: "second",
+            title: "Second",
+            matches: (target) => target === "example-plugin://second",
+            component: () => <p>Second details</p>,
+          });
+        });
+    const fiber = register();
+    await act(() => fiber.await());
+    const page = render(view(true, "detail"));
+    const open = () => workspace.current?.openPanel?.(panelTarget);
+    setThreadPlacementPreference("main");
+    expect(open()).toBe(false);
+    setThreadPlacementPreference("inline");
+    act(() => {
+      expect(open()).toBe(true);
+    });
+    expect(
+      within(await screen.findByRole("dialog")).getByText("Item details"),
+    ).toBeVisible();
+    const fallback = root
+      .extend({ pluginOwner: { id: "fallback", revision: "one" } })
+      .plugin((ctx) => {
+        ctx.panels.register({
+          id: "fallback",
+          title: "Fallback",
+          order: 10,
+          inline: false,
+          matches: (target) => target === panelTarget,
+          component: () => <p>Fallback content</p>,
+        });
+      });
+    await act(() => fallback.await());
+    expect(screen.getByText("Item details")).toBeVisible();
+    await act(() => fiber.dispose());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const restored = register();
+    await act(() => restored.await());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => {
+      expect(open()).toBe(true);
+    });
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    page.rerender(view(true, "detail", "example-plugin://second"));
+    expect(screen.getByRole("dialog")).toBeVisible();
+    page.rerender(view(true, "detail", panelTarget));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getAllByText("Item details")).toHaveLength(1);
+    expect(screen.getByRole("tab", { name: /Item/ })).toBeVisible();
+
+    page.rerender(view(true, "request"));
+    act(() => {
+      expect(open()).toBe(true);
+    });
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    act(() => {
+      expect(
+        panels.requestOpen({ channelId: "alpha", target: panelTarget }),
+      ).toBe(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getAllByText("Item details")).toHaveLength(1);
+    expect(screen.getByRole("tab", { name: /Item/ })).toBeVisible();
+
+    page.rerender(view(true));
+    act(() => {
+      expect(open()).toBe(true);
+    });
+    expect(await screen.findByRole("dialog")).toBeVisible();
+    page.rerender(view(true, "another"));
+    expect(screen.queryByText("Item details")).toBeNull();
+    page.rerender(view(true));
+    expect(screen.queryByText("Item details")).toBeNull();
+    act(() => {
+      open();
+    });
+    expect(await screen.findByText("Item details")).toBeVisible();
+    act(() => {
+      workspace.current?.openMessage({ channelId: "beta", messageId: "root" });
+    });
+    expect(screen.getByRole("region", { name: "Inline thread" })).toBeVisible();
+    expect(screen.queryByText("Item details")).toBeNull();
+    act(() => {
+      workspace.current?.closeMessage();
+    });
+    act(() => {
+      open();
+    });
+    expect(await screen.findByText("Item details")).toBeVisible();
+    page.rerender(view(false));
+    expect(screen.queryByText("Item details")).toBeNull();
+    setThreadPlacementPreference("side");
+    act(() => {
+      expect(open()).toBe(true);
+    });
+    expect(await screen.findByText("Item details")).toBeVisible();
+    expect(screen.getByRole("tab", { name: /Item/ })).toBeVisible();
+    page.rerender(view(false, "another"));
+    act(() => {
+      expect(workspace.current?.openPanel?.("example-plugin://second")).toBe(
+        true,
+      );
+    });
+    expect(await screen.findByText("Second details")).toBeVisible();
+    expect(screen.queryByRole("tab", { name: /Item/ })).toBeNull();
+    page.rerender(view(false));
+    expect(await screen.findByText("Item details")).toBeVisible();
+    expect(screen.queryByRole("tab", { name: /Second/ })).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  } finally {
+    cleanup();
+    await root.fiber.dispose();
+  }
+});
+
+it("an embedded reader waits for confirmation and explains restricted conversations", () => {
+  const f = fixture();
+  cleanup();
+  const view = (channelId: string) => (
+    <ConversationWorkspace
+      id="embedded"
+      embedded
+      session={f.session}
+      scope="origin:viewer"
+      target={{ channelId }}
+      label="Review"
+      host={f.host}
+    />
+  );
+  const page = render(view("pending"));
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByText(/conversation in pending/)).toBeNull();
+  f.confirmPending();
+  expect(screen.getByText(/conversation in pending/)).toBeVisible();
+  page.rerender(view("archive"));
+  expect(screen.getByRole("status")).toHaveTextContent(/archived/i);
+  page.rerender(view("guest"));
+  expect(screen.getByRole("status")).toHaveTextContent(/read-only/i);
+  expect(screen.queryByRole("button", { name: "Reply to root" })).toBeNull();
+});
+
+it("an embedded reader keeps its own recipient without a workspace tab strip", () => {
+  const f = fixture();
+  cleanup();
+  render(
+    <ConversationWorkspace
+      id="embedded"
+      embedded
+      composerDefault="editor"
+      session={f.session}
+      scope="origin:viewer"
+      target={{ channelId: "alpha", threadId: "root" }}
+      label="Review"
+      host={f.host}
+    />,
+  );
+  expect(screen.getByText("Composer addressed to editor")).toBeVisible();
+  expect(screen.queryByRole("tablist")).toBeNull();
+});
+
+it("an ordinary embedded thread shows its loading status while connecting", () => {
+  const f = fixture();
+  cleanup();
+  const connection = {
+    ...f.host.relay.snapshot(),
+    status: "connecting" as const,
+  };
+  const host = {
+    ...f.host,
+    relay: { ...f.host.relay, snapshot: () => connection },
+  };
+  vi.useFakeTimers();
+  try {
+    render(
+      <ConversationWorkspace
+        id="embedded"
+        embedded
+        session={f.session}
+        scope="origin:viewer"
+        target={{ channelId: "pending", threadId: "root" }}
+        label="Review"
+        host={host}
+      />,
+    );
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("status")).toHaveTextContent(/loading thread/i);
+    f.confirmPending();
+    expect(screen.getByText(/thread in pending/)).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("an embedded channel preserves a child target on view and clears it on explicit Reply", () => {
+  const f = fixture();
+  cleanup();
+  const scope = "origin:viewer";
+  const key = threadDraftKey("alpha", "root");
+  setReplyTarget(f.session, scope, key, "child");
+  render(
+    <ConversationWorkspace
+      embedded
+      id="related"
+      session={f.session}
+      scope={scope}
+      target={{ channelId: "alpha" }}
+      label="Related"
+      host={f.host}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "View replies" }));
+  expect(replyTarget(f.session, scope, key)).toBe("child");
+  fireEvent.click(screen.getByRole("button", { name: "Reply to root" }));
+  expect(replyTarget(f.session, scope, key)).toBeUndefined();
+});
