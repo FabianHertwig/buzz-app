@@ -8,7 +8,9 @@ import { Dialog } from "../shared/design-system/ui/Dialog";
 import {
   PluginAccessReview,
   pluginAccessIncreases,
+  useAgentEnvReview,
 } from "./PluginAccessReview";
+import type { EnvNamesState } from "../bundled/agents/agent-env";
 
 type Batch = PluginInstallRequests["urlUpdates"];
 type Review = Extract<
@@ -17,7 +19,15 @@ type Review = Extract<
 >;
 type ReadyRow = Extract<Review["rows"][number], { candidate: unknown }>;
 
-function Access({ row }: { row: ReadyRow }) {
+function Access({
+  row,
+  deviceEnv,
+  onRetryDeviceEnv,
+}: {
+  row: ReadyRow;
+  deviceEnv: EnvNamesState;
+  onRetryDeviceEnv: () => void;
+}) {
   const [unchanged, showUnchanged] = useState(false);
   return (
     <>
@@ -29,12 +39,16 @@ function Access({ row }: { row: ReadyRow }) {
         manifest={row.candidate.manifest}
         previousManifest={row.installed.manifest}
         onShowUnchanged={() => showUnchanged(!unchanged)}
+        deviceEnv={deviceEnv}
+        onRetryDeviceEnv={onRetryDeviceEnv}
       />
       {unchanged && (
         <PluginAccessReview
           manifest={row.candidate.manifest}
           previousManifest={row.installed.manifest}
           unchangedOnly
+          deviceEnv={deviceEnv}
+          onRetryDeviceEnv={onRetryDeviceEnv}
         />
       )}
     </>
@@ -64,8 +78,25 @@ export function PluginUpdateBatchReview({
     if (current.origin !== view?.origin) setSelected([]);
     setView(current);
   }
+  const reviewRows = view?.stage === "review" ? view.rows : [];
+  const reviewPairs = reviewRows.flatMap((row) =>
+    "candidate" in row
+      ? ([[row.candidate.manifest, row.installed.manifest]] as const)
+      : [],
+  );
+  const selectedPairs = reviewRows.flatMap((row) =>
+    "candidate" in row && selected.includes(row.offer.id)
+      ? ([[row.candidate.manifest, row.installed.manifest]] as const)
+      : [],
+  );
+  const { deviceEnv, onRetryDeviceEnv, awaitingDeviceEnv } = useAgentEnvReview(
+    view?.stage === "review",
+    reviewPairs,
+    selectedPairs,
+  );
   if (!view) return null;
-  const rows = view.stage === "review" ? view.rows : [];
+  const container = view.container?.isConnected ? view.container : undefined;
+  const rows = reviewRows;
   const choices = rows.map((row) => {
     if (!("candidate" in row)) return { row, routine: false };
     const newAccess = pluginAccessIncreases(
@@ -113,14 +144,16 @@ export function PluginUpdateBatchReview({
       description={
         view.stage === "done"
           ? "Unchecked updates were not applied."
-          : `Requested by ${view.origin.name}. Choose which updates to apply together. On/off settings are kept.${
+          : `Choose which updates from ${view.origin.name} to apply together. On/off settings are kept.${
               view.stage === "review"
                 ? " Save unfinished forms and stop active plugin workers before you update. Updating an enabled plugin reloads it immediately."
                 : ""
             }`
       }
       preventClose={updating}
-      size="wide"
+      container={container}
+      placement={container ? "inline" : undefined}
+      size={container ? "medium" : "wide"}
       initialFocus={finish}
       finalFocus={() => (view.focus?.isConnected ? view.focus : null)}
       actions={
@@ -134,7 +167,7 @@ export function PluginUpdateBatchReview({
             rows.some((row) => "candidate" in row) && (
               <Button
                 variant="prominent"
-                disabled={!selected.length || state.busy}
+                disabled={!selected.length || state.busy || awaitingDeviceEnv}
                 onClick={() => batch.confirm(selected)}
               >
                 Update {selected.length}{" "}
@@ -217,7 +250,11 @@ export function PluginUpdateBatchReview({
                   />
                   <div className="mt-2 pl-8">
                     {newAccess ? (
-                      <Access row={row} />
+                      <Access
+                        row={row}
+                        deviceEnv={deviceEnv}
+                        onRetryDeviceEnv={onRetryDeviceEnv}
+                      />
                     ) : (
                       <Accordion
                         items={[
@@ -225,7 +262,13 @@ export function PluginUpdateBatchReview({
                             value: id,
                             title: "Download and access details",
                             triggerLabel: `Download and access details for ${row.installed.manifest.name}`,
-                            content: <Access row={row} />,
+                            content: (
+                              <Access
+                                row={row}
+                                deviceEnv={deviceEnv}
+                                onRetryDeviceEnv={onRetryDeviceEnv}
+                              />
+                            ),
                           },
                         ]}
                       />

@@ -36,7 +36,7 @@ import type { ShortcutBindingsSnapshot } from "../../features/shortcuts/preferen
 import type { AppServices } from "../services";
 import { HOST_SHORTCUT_ORDER } from "../shortcuts";
 import { conversationFocusTarget } from "../focus-navigation";
-import { orderPages, shellPresentation } from "./presentation";
+import { orderSearchablePages, shellPresentation } from "./presentation";
 import { matchName } from "../../features/search/match";
 import {
   DEFAULT_SEARCH_STEPS,
@@ -317,7 +317,7 @@ export function PageSearch({
   const needle = query.trim().toLowerCase();
   const searchPages: (Omit<SearchDestination, "run"> & { open: () => void })[] =
     [
-      ...orderPages(pages).map((page) => ({
+      ...orderSearchablePages(pages).map((page) => ({
         key: page.key,
         ...pagePresentation(page),
         open: () => onSelect(page.key),
@@ -653,7 +653,7 @@ function CommunitySearch({
   ) => {
     if (!current() || !connection.session.channels.get?.(channelId)) return;
     close(messageId ? undefined : channelId);
-    void services.navigation.open({
+    const target = {
       version: 1,
       kind: "conversation",
       scope,
@@ -663,7 +663,9 @@ function CommunitySearch({
       ...(messageId && threadRootId
         ? { threadRootId, messageLink: "thread" as const }
         : {}),
-    });
+    } as const;
+    if (messageId) void services.navigation.open(target, { focus: "composer" });
+    else void services.navigation.open(target);
   };
   const views =
     !scopedChannelId && !saved && connection.session.channels.readDirectory

@@ -245,6 +245,37 @@ it("does not override a scroll made before the list's rows arrive", async () => 
   expect(scroller()?.scrollTop).toBe(40);
 });
 
+it("says a preview's name wasn't notified only when its message didn't notify them, not in a thread reply's channel copy", async () => {
+  const h = fixture({ withDm: true });
+  render(h.view);
+  await waitFor(() => expect(rows()).toHaveLength(3));
+  const rowWith = (text: string) =>
+    rows().find((row) => row.textContent?.includes(text));
+  const notNotified = (text: string) => {
+    const row = rowWith(text);
+    return row && within(row).queryByTitle("Alice wasn't notified");
+  };
+  // A thread reply's channel copy keeps every name as a reference, including
+  // the people the reply notified.
+  const copy = message(h.alice, "dm-room", "@Alice is getting copied", 30, [
+    ["buzz:sent-from-thread", "d".repeat(64)],
+    ["mention", h.alice.pubkey],
+  ]);
+  h.addEvent(copy);
+  act(() => h.emit([copy]));
+  await waitFor(() => expect(rowWith("is getting copied")).toBeDefined());
+  expect(rowWith("is getting copied")).toHaveTextContent("Alice");
+  expect(notNotified("is getting copied")).toBeNull();
+  const quiet = message(h.alice, "dm-room", "@Alice is named quietly", 31, [
+    ["mention", h.alice.pubkey],
+  ]);
+  h.addEvent(quiet);
+  act(() => h.emit([quiet]));
+  await waitFor(() =>
+    expect(notNotified("is named quietly")).toHaveTextContent("Alice"),
+  );
+});
+
 it("keeps a saved offset off a list the user refilters", async () => {
   const h = fixture();
   const view = render(h.view);

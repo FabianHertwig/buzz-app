@@ -7,6 +7,7 @@ import {
   VERIFIED_PROFILE_MAX_SYNCS,
   verifiedProfileFilter,
   type VerifiedProfileFilter,
+  type VerifiedProfileResume,
   type VerifiedProfileSink,
 } from "./verified-profile.ts";
 import { getLogger } from "../developer/logging.ts";
@@ -49,6 +50,7 @@ import {
   type ArtifactSyncSink,
 } from "./artifact-sync-filter.ts";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import { isReminderDeletion } from "./reminders.ts";
 import {
   SCHEDULED_SEND_EXTENSION,
   SCHEDULE_MAX_RELEASE_WINDOW_SECS,
@@ -406,11 +408,13 @@ export type LiveSubscription = {
     filter: ArtifactSyncFilter,
     sink: ArtifactSyncSink,
   ): () => void;
-  /** Bounded NIP-FI projection REQ on this community socket. */
+  /** Bounded NIP-FI projection REQ of one or two filters on this community
+   * socket. Releasing a sync that reached EOSE returns where a replacement
+   * may resume without missing a head. */
   syncVerifiedProfiles?(
-    filter: VerifiedProfileFilter,
+    filters: readonly VerifiedProfileFilter[],
     sink: VerifiedProfileSink,
-  ): () => void;
+  ): () => VerifiedProfileResume | undefined;
   /** A live-only REQ for the viewer's own records, such as NIP-SL schedules:
    * every filter names the viewer as its only author or `#p` and asks for no
    * stored events. A lost socket ends it with `disconnected:`. */
@@ -711,10 +715,11 @@ export function subscribeRelayTraffic(
   type SyncWire = (
     | { filter: ArtifactSyncFilter; sink: ArtifactSyncSink; resumable?: never }
     | {
-        filter: VerifiedProfileFilter;
+        filters: readonly VerifiedProfileFilter[];
         sink: VerifiedProfileSink;
         /** An ordinary REQ (NIP-FI), not a NIP-AR sync, which has no resume. */
         resumable: true;
+        filter?: never;
       }
     | {
         filters: readonly OwnFilter[];
@@ -1635,6 +1640,19 @@ export function subscribeRelayTraffic(
                 since: route.since,
                 limit: LIVE_REPLAY_LIMIT,
               },
+              // Deletions from another device (NIP-ER's hard delete). The
+              // relay matches `#k` after its query, so the replay limit counts
+              // all of the viewer's deletions since the cursor, and past it the
+              // oldest reminder deletions are missed whether or not the route
+              // is marked limited. The reminders store reads them again, by
+              // kind and author alone, after each reconnect.
+              {
+                kinds: [5],
+                authors: [viewer],
+                "#k": ["30300"],
+                since: route.since,
+                limit: LIVE_REPLAY_LIMIT,
+              },
             ]
           : []),
         ...(route.id === "profiles"
@@ -1656,11 +1674,15 @@ export function subscribeRelayTraffic(
       ]);
     }
   }
-  function clearSocket() {
-    // Receiving a frame is not delivery while its native check is pending.
-    const liveUntil = authenticated
+  /** The last second whose frames were all delivered, if authenticated.
+   * Receiving a frame is not delivery while its native check is pending. */
+  function deliveredUntil() {
+    return authenticated
       ? Math.floor(Math.min(heardAt, pendingSince ?? heardAt) / 1000)
       : undefined;
+  }
+  function clearSocket() {
+    const liveUntil = deliveredUntil();
     if (liveUntil !== undefined) {
       // EOSE on this connection is the only evidence a route was live. A
       // renewal, pending or failed, still streams through the established wire
@@ -2306,8 +2328,10 @@ export function subscribeRelayTraffic(
           // never stores, so no replay carries it.
           // A pin list (30623) names pins, not replies; its store reads it
           // again on catch-up.
+          // A reminder deletion changes no channel; the reminders apply it.
           else if (
             incoming.kind !== 30623 &&
+            !isReminderDeletion(incoming) &&
             (targets.length || incoming.kind === 5 || incoming.kind === 9005)
           )
             owesRepair(route, owners);
@@ -2606,36 +2630,47 @@ export function subscribeRelayTraffic(
         syncInterests();
       };
     },
-    syncVerifiedProfiles(filter, sink) {
-      const checked = verifiedProfileFilter(
-        filter.authors[0],
-        filter["#d"],
-        filter.since,
+    syncVerifiedProfiles(filters, sink) {
+      const authority = filters[0]?.authors[0];
+      if (
+        !authority ||
+        filters.length > 2 ||
+        filters.some((filter) => filter.authors[0] !== authority)
+      )
+        throw new Error("Invalid verified-profile subscription");
+      const checked = filters.map((filter) =>
+        verifiedProfileFilter(authority, filter["#d"], filter.since),
       );
-      const sync: SyncWire = { filter: checked, sink, resumable: true };
+      const sync: SyncWire = { filters: checked, sink, resumable: true };
       if (closed) {
         queueMicrotask(() =>
           sink.closed("unsupported: relay session disposed"),
         );
-        return () => {};
+        return () => undefined;
       }
       if (profileSyncs.size >= VERIFIED_PROFILE_MAX_SYNCS) {
         queueMicrotask(() =>
           sink.closed("error: profile sync capacity reached"),
         );
-        return () => {};
+        return () => undefined;
       }
       syncs.add(sync);
       profileSyncs.add(sync);
       syncInterests();
       return () => {
         profileSyncs.delete(sync);
-        if (!syncs.delete(sync)) return;
+        if (!syncs.delete(sync)) return undefined;
+        // A sync live on this socket delivered every head until the last
+        // delivered frame; the overlap covers clock drift and late releases.
+        const until = sync.wire && sync.eose ? deliveredUntil() : undefined;
         if (sync.wire) {
           syncWires.delete(sync.wire);
           send(["CLOSE", sync.wire]);
         }
         syncInterests();
+        return until === undefined
+          ? undefined
+          : { since: Math.max(0, until - lag) };
       };
     },
     followOwn(filters, sink) {

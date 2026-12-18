@@ -213,6 +213,12 @@ function fixture(
   const delayedInterruptCompletions = new Set<string>();
   /** Methods the server answers only once their promise settles. */
   const held = new Map<string, Promise<void>>();
+  /** Native subagent threads, by the thread that spawned them. */
+  const subagents = new Map<string, string[]>();
+  /** Background terminals of particular threads; others report `terminals`. */
+  const shells = new Map<string, unknown[]>();
+  /** Subagent threads Codex reports as running a turn. */
+  const activeSubagents = new Set<string>();
   const toolCalls = new Map<
     number | string,
     { threadId: string | undefined; turnId: string; callId: string }
@@ -320,6 +326,18 @@ function fixture(
       if (request.method === "turn/start")
         result = { turn: { id: `turn-${starts().indexOf(request) + 1}` } };
       if (request.method === "thread/unsubscribe") result = { ...release };
+      if (request.method === "thread/list")
+        result = {
+          data: (subagents.get(params.parentThreadId as string) ?? []).map(
+            (id) => ({
+              id,
+              path: null,
+              updatedAt: 0,
+              status: { type: activeSubagents.has(id) ? "active" : "idle" },
+            }),
+          ),
+          nextCursor: null,
+        };
       if (
         request.method === "turn/interrupt" &&
         !delayedInterruptCompletions.has(String(params.turnId))
@@ -332,7 +350,10 @@ function fixture(
           },
         });
       if (request.method === "thread/backgroundTerminals/list")
-        result = { data: terminals, nextCursor: null };
+        result = {
+          data: shells.get(params.threadId as string) ?? terminals,
+          nextCursor: null,
+        };
       if (
         request.method === "thread/backgroundTerminals/terminate" &&
         termination
@@ -859,6 +880,9 @@ function fixture(
     mcpStartup,
     delayedInterruptCompletions,
     held,
+    subagents,
+    shells,
+    activeSubagents,
     emit,
     emitBatch,
     publish,
@@ -891,7 +915,7 @@ function fixture(
     release,
   };
 }
-it("keeps resumed Codex idle until a marked reply can route in the runner's community", async () => {
+it("starts resumed Codex once when a marked reply routes across a plugin update", async () => {
   const f = fixture();
   const signer = keypair();
   const communityOrigin = "https://background.example.org";
@@ -915,11 +939,9 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
   const admissions = createSessionAdmissions(ctx, memoryStorage());
   let reachableOrigin = "https://selected.example.org";
   const startedRouting = deferred<void>();
+  const closed = deferred<void>();
+  const replacementStarted = deferred<void>();
   const confirmedBinding = deferred<{ root: string; parent: string }>();
-  const route = vi.fn(() => {
-    startedRouting.resolve();
-    return confirmedBinding.promise;
-  });
   const routeResult = { root, parent: "d".repeat(64) };
   const base = f.delivery(event.content);
   const delivery: Delivery = {
@@ -942,9 +964,12 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
         true, // Native placement recorded before the signed intent was recognized.
       ),
   };
-  try {
-    await ctx
-      .extend({ pluginOwner: { id: "example", revision: "one" } })
+  const install = (
+    revision: string,
+    route: () => Promise<{ root: string; parent: string }>,
+  ) =>
+    ctx
+      .extend({ pluginOwner: { id: "example", revision } })
       .plugin((plugin) => {
         admissions.register(plugin, {
           id: "tasks",
@@ -954,25 +979,44 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
           route,
           prepare: async () => undefined,
         });
-      })
-      .await();
+      });
+  try {
+    const old = install("one", async () => {
+      startedRouting.resolve();
+      await closed.promise;
+      throw new Error("Artifact collection closed");
+    });
+    await old.await();
     await expect(f.runtime.run(delivery)).rejects.toThrow(
       "invocation router is unavailable",
     );
     expect(f.starts()).toHaveLength(0);
 
     reachableOrigin = communityOrigin;
-    const retry = f.runtime.run(delivery);
-    const admitted = expect(retry).resolves.toBeUndefined();
+    const running = f.runtime.run(delivery);
+    const admitted = expect(running).resolves.toBeUndefined();
     try {
       await Promise.race([
         startedRouting.promise,
-        retry.then(() => {
-          throw new Error("The retry skipped invocation routing");
+        running.then(() => {
+          throw new Error("Codex skipped invocation routing");
+        }),
+      ]);
+      await old.dispose();
+      closed.resolve();
+      await install("two", () => {
+        replacementStarted.resolve();
+        return confirmedBinding.promise;
+      }).await();
+      await Promise.race([
+        replacementStarted.promise,
+        running.then(() => {
+          throw new Error("Codex skipped the replacement router");
         }),
       ]);
       expect(f.starts()).toHaveLength(0);
     } finally {
+      closed.resolve();
       confirmedBinding.resolve(routeResult);
     }
     await admitted;
@@ -981,6 +1025,7 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
       { key: JSON.stringify(["channel", routeResult.parent]) },
     ]);
     await f.complete();
+    expect(f.starts()).toHaveLength(1);
   } finally {
     await ctx.fiber.dispose();
   }
@@ -1115,7 +1160,9 @@ it("hands over promptly and runs conversations independently on one server", asy
     approvalPolicy: "never",
   });
   expect(started.baseInstructions).toBeUndefined();
-  expect(started.developerInstructions).toContain("coding agent in Buzz");
+  expect(started.config).not.toHaveProperty([
+    "shell_environment_policy.set.BUZZ_CREDENTIAL_PROVIDER",
+  ]);
   expect(started.developerInstructions).toContain(
     "Never publish a bare acknowledgement.",
   );
@@ -1129,6 +1176,13 @@ it("hands over promptly and runs conversations independently on one server", asy
     additionalContext: {
       "buzz.instructions": {
         kind: "application",
+        value: expect.stringContaining(`You are Codex (pubkey ${pubkey}).\n`),
+      },
+    },
+  });
+  expect(f.starts()[0]?.params).toMatchObject({
+    additionalContext: {
+      "buzz.instructions": {
         value: expect.stringContaining("TEST_INSTRUCTIONS"),
       },
     },
@@ -1481,9 +1535,91 @@ it("warms the server before a mention, which then reuses it", async () => {
   f.runtime.warm();
   f.runtime.warm();
   expect(servers(f)).toHaveLength(1);
+  // Started ahead of need, so it stops no other process for room.
+  expect(servers(f)[0]?.[1]?.makeRoom).toBeUndefined();
   await f.runtime.run(f.delivery("@Codex first"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
   expect(servers(f)).toHaveLength(1);
+});
+/** Refuses the warm-up's app-server start at the process limit once
+ * `refuse` resolves. `retried` gives the next start's options; with `hold`,
+ * that start never finishes, as one still waiting for room. */
+const refuseWarmUp = (f: ReturnType<typeof fixture>, hold = false) => {
+  const spawn = f.spawn.getMockImplementation();
+  const refuse = deferred<void>();
+  let retry: ((options?: HostProcessOptions) => void) | undefined;
+  const retried = new Promise<HostProcessOptions | undefined>((done) => {
+    retry = done;
+  });
+  let starts = 0;
+  f.spawn.mockImplementation(async (id, options) => {
+    if (id !== "app-server") return spawn?.(id, options) as never;
+    if (starts++ === 0) {
+      await refuse.promise;
+      throw "Too many processes are running";
+    }
+    retry?.(options);
+    if (hold) return new Promise<never>(() => {});
+    return spawn?.(id, options) as never;
+  });
+  // Lets a delivered mention reach the warm-up's server before the host
+  // answers its start.
+  const joined = () => new Promise((done) => setTimeout(done, 0));
+  return { refuse, retried, joined };
+};
+it("lets a mention that joined a warm-up refused at the process limit make room", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    warmUp.refuse.resolve();
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    // The warm-up asked for no room; the mention's retry does.
+    const [warm, retry] = servers(f).map(([, options]) => options?.makeRoom);
+    expect(warm).toBeUndefined();
+    expect(retry?.signal.aborted).toBe(false);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("doesn't make room for a warm-up whose agents all stopped before the host refused it", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    f.runtime.sync([]);
+    warmUp.refuse.resolve();
+    await new Promise((done) => setTimeout(done, 0));
+    expect(servers(f)).toHaveLength(1);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("stops waiting for room once the last agent stops after a mention joined the warm-up", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f, true);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    warmUp.refuse.resolve();
+    const retry = await warmUp.retried;
+    expect(retry?.makeRoom?.signal.aborted).toBe(false);
+    f.runtime.sync([]);
+    expect(retry?.makeRoom?.signal.aborted).toBe(true);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("lets the server a mention starts make room", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  expect(servers(f)[0]?.[1]?.makeRoom?.signal.aborted).toBe(false);
 });
 it("stops a removed agent's turn without ending the server the others share", async () => {
   const f = fixture();
@@ -1674,6 +1810,200 @@ it("retires an agent whose idle thread Codex closed and resumes that thread on i
   await vi.waitFor(() => expect(b.agent.publish).toHaveBeenCalledTimes(2));
   expect(contents(b.agent.publish as never)).toEqual(["ANSWERED", "BACK"]);
   expect(f.process.end).not.toHaveBeenCalled();
+});
+it("moves the shared server to a new release once its running turn ends", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("work"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  vi.useFakeTimers();
+  try {
+    f.runtime.recycleWhenIdle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.process.end).not.toHaveBeenCalled();
+    await f.complete(0, "DONE");
+    await vi.waitFor(() =>
+      expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.process.end).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+  await f.runtime.run(f.delivery("again"));
+  await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
+});
+it("reads model previews again once the shared server moves to a new release", async () => {
+  const f = fixture();
+  const agent = {
+    key: pubkey,
+    pubkey,
+    config: { workspace: "/tmp/codex-test" },
+  } as Agent;
+  const replacement = fixture();
+  replacement.modelIds[0] = "new-release-default";
+  try {
+    await expect(f.runtime.preview(agent)).resolves.toMatchObject({
+      current: "test-model",
+    });
+    f.runtime.recycleWhenIdle();
+    await vi.waitFor(() => expect(f.process.end).toHaveBeenCalledTimes(1));
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    await expect(f.runtime.preview(agent)).resolves.toMatchObject({
+      current: "new-release-default",
+      models: expect.arrayContaining([
+        expect.objectContaining({ id: "new-release-default" }),
+      ]),
+    });
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("keeps the shared server until a Solo chat's title turn ends", async () => {
+  const f = fixture();
+  asSoloChat(f);
+  const named = vi.fn();
+  await f.runtime.run({ ...f.delivery("@Codex fix the login bug"), named });
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+  await f.complete(0, "FIRST");
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+  );
+  vi.useFakeTimers();
+  try {
+    f.runtime.recycleWhenIdle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.process.end).not.toHaveBeenCalled();
+    f.emit({
+      method: "item/completed",
+      params: {
+        threadId: "thread-2",
+        item: { type: "agentMessage", text: '{"title":"Fix login bug"}' },
+      },
+    });
+    f.emit({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-2",
+        turn: { id: "turn-2", status: "completed" },
+      },
+    });
+    await vi.waitFor(() => expect(named).toHaveBeenCalledWith("Fix login bug"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.process.end).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("leaves a shared server started after the switch on the release in use", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("work"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  vi.useFakeTimers();
+  try {
+    f.runtime.recycleWhenIdle();
+    await vi.advanceTimersByTimeAsync(0);
+    f.runtime.sync([]);
+    const replacement = fixture();
+    f.spawn.mockImplementationOnce(replacement.spawn);
+    f.runtime.sync([{ key: pubkey, pubkey } as Agent]);
+    f.runtime.warm();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(replacement.spawn).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(replacement.process.end).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    f.runtime.dispose();
+  }
+});
+it("keeps the shared server when a turn runs while it looks for shells", async () => {
+  const f = fixture();
+  const b = second(f);
+  await f.runtime.run(f.delivery("work"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.complete(0, "DONE");
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+  );
+  const probe = deferred<void>();
+  f.held.set("thread/backgroundTerminals/list", probe.promise);
+  f.runtime.recycleWhenIdle();
+  await vi.waitFor(() =>
+    expect(
+      f.sent.some((wire) => wire.method === "thread/backgroundTerminals/list"),
+    ).toBe(true),
+  );
+  await f.runtime.run(b.delivery("start a dev server"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+  await f.complete(1, "SERVER RUNNING");
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions("9".repeat(64))[0]?.status).toBe("Idle"),
+  );
+  f.held.delete("thread/backgroundTerminals/list");
+  probe.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(f.process.end).not.toHaveBeenCalled();
+  f.runtime.dispose();
+});
+it("keeps the shared server on its release while a subagent's shell runs", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("delegate a dev server"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.complete(0, "DELEGATED");
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+  );
+  f.subagents.set("thread-1", ["child-1"]);
+  f.shells.set("child-1", [{ processId: "dev-server" }]);
+  vi.useFakeTimers();
+  try {
+    f.runtime.recycleWhenIdle();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(f.process.end).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    f.runtime.dispose();
+  }
+});
+it("keeps the shared server on its release while a subagent's turn runs", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("delegate a review"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.complete(0, "DELEGATED");
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+  );
+  f.subagents.set("thread-1", ["child-1"]);
+  f.activeSubagents.add("child-1");
+  vi.useFakeTimers();
+  try {
+    f.runtime.recycleWhenIdle();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.process.end).not.toHaveBeenCalled();
+    f.activeSubagents.delete("child-1");
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.process.end).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("keeps the shared server on its release while a finished turn's shell runs", async () => {
+  const f = fixture([{ processId: "dev-server" }]);
+  await f.runtime.run(f.delivery("start a dev server"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.complete(0, "SERVER RUNNING");
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+  );
+  vi.useFakeTimers();
+  try {
+    f.runtime.recycleWhenIdle();
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(f.process.end).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+    f.runtime.dispose();
+  }
 });
 it("does not clean or log a cleanup error after the last agent closes the server", async () => {
   const f = fixture([{ processId: "dev-server" }]);
@@ -2768,6 +3098,63 @@ it.each([
   );
 });
 
+it("keeps a remote Codex session open across a provider update until its turn ends", async () => {
+  const lifetime = new AbortController();
+  let f!: ReturnType<typeof fixture>;
+  // As the host does on a provider update, the draining execution closes
+  // once the work handed to its `workingUntil` has ended.
+  let working = 0;
+  let draining = false;
+  const closeIfIdle = () => {
+    if (draining && !working && !lifetime.signal.aborted) void target.dispose();
+  };
+  const target: AgentExecution = {
+    workspace: "/guest/project",
+    signal: lifetime.signal,
+    spawn: vi.fn(async (_program, options) => {
+      options?.onStdout?.(
+        `${JSON.stringify({ buzzCodexHook: "ready", url: "http://127.0.0.1:1234" })}\n`,
+      );
+      return f.spawn("app-server", options);
+    }),
+    resolveDirectory: vi.fn(async (path) => path),
+    readFile: vi.fn(async () => new Uint8Array()),
+    workingUntil: (done) => {
+      if (lifetime.signal.aborted) return;
+      working++;
+      const settled = () => {
+        working--;
+        closeIfIdle();
+      };
+      Promise.resolve(done).then(settled, settled);
+    },
+    dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
+  };
+  f = fixture(
+    [],
+    undefined,
+    false,
+    {},
+    undefined,
+    undefined,
+    async () => target,
+  );
+  try {
+    await f.runtime.run(f.delivery("first"));
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    draining = true;
+    closeIfIdle();
+    // The reply settles the delivery's work, but Codex's turn goes on.
+    await f.tool("send", { audience: "everyone", text: "answer", final: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(target.dispose).not.toHaveBeenCalled();
+    failFirstTurn(f, "stopped");
+    await vi.waitFor(() => expect(target.dispose).toHaveBeenCalledOnce());
+  } finally {
+    await target.dispose();
+  }
+});
+
 it("starts a remote Codex thread fresh after the provider's invalid request, without asking for a new session", async () => {
   const lifetime = new AbortController();
   let f!: ReturnType<typeof fixture>;
@@ -2782,6 +3169,7 @@ it("starts a remote Codex thread fresh after the provider's invalid request, wit
     }),
     resolveDirectory: vi.fn(async (path) => path),
     readFile: vi.fn(async () => new Uint8Array()),
+    workingUntil: () => {},
     dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
   };
   f = fixture(
@@ -3380,6 +3768,11 @@ it("starts and resumes a thread with the owner's MCP servers through the saved s
     const d = f.delivery(text);
     return { ...d, config: { ...(d.config as object), mcpServers } };
   };
+  const provider = "shell_environment_policy.set.BUZZ_CREDENTIAL_PROVIDER";
+  Object.assign(f.process, {
+    toolCredential: async (agent: { pubkey: string }) =>
+      agent.pubkey === pubkey ? "test-provider" : undefined,
+  });
   const expected = {
     "company.tools": { command: "secret-tool", enabled: true },
     docs: { url: "https://docs.test/mcp", http_headers: { TOKEN: "t0ken" } },
@@ -3389,6 +3782,7 @@ it("starts and resumes a thread with the owner's MCP servers through the saved s
   const start = f.sent.find((wire) => wire.method === "thread/start")
     ?.params as { config: { mcp_servers: unknown } };
   expect(start.config.mcp_servers).toMatchObject(expected);
+  expect(start.config).toHaveProperty([provider], "test-provider");
   expect(start.config.mcp_servers).not.toHaveProperty("idle");
   await f.complete(0, "FIRST");
   await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
@@ -3397,6 +3791,7 @@ it("starts and resumes a thread with the owner's MCP servers through the saved s
   const resume = f.sent.find((wire) => wire.method === "thread/resume")
     ?.params as { config: { mcp_servers: unknown } };
   expect(resume.config.mcp_servers).toMatchObject(expected);
+  expect(resume.config).toHaveProperty([provider], "test-provider");
   // The values go in the thread's config, never in the process env.
   expect(f.spawn.mock.calls.some(([, options]) => options?.mcpSlots)).toBe(
     false,
@@ -3574,6 +3969,37 @@ it("starts a turn on the model its owner picked, at an effort that model support
     { model: "test-model", effort: "low" },
   ]);
 });
+function workspaceAgent(agent: Delivery["agent"]) {
+  return {
+    ...agent,
+    workspaces: (channel: string | undefined) => {
+      if (channel !== "channel") throw new Error("Private chat required");
+      return { list: async () => [{ id: "work", name: "Filing Example" }] };
+    },
+  } as unknown as Delivery["agent"];
+}
+
+it.each(["channel", "community"] as const)(
+  "uses the calling Codex session's scope for workspace tools: %s",
+  async (scope) => {
+    const f = fixture();
+    const delivery = f.delivery("Look up my workspaces");
+    const { config } = scoped(delivery, scope);
+    const agent = workspaceAgent(delivery.agent);
+    try {
+      await f.runtime.run({ ...delivery, config, agent });
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+      const result = JSON.stringify(await f.tool("workspace_list", {}, 0));
+      expect(result).toContain(
+        scope === "channel" ? "Filing Example" : "Private chat required",
+      );
+      await f.complete(0);
+    } finally {
+      f.runtime.dispose();
+    }
+  },
+);
+
 it("starts a routed turn on its route's choice, and nothing when it was stopped", async () => {
   const f = fixture();
   const route = vi.fn(async () => ({ model: "deep-model", effort: "xhigh" }));
@@ -5217,7 +5643,7 @@ it("restores a persisted binding after reload and starts fresh in a different wo
   // and its first turn's context.
   const [[thread, parts] = []] = savedPrompts(f.storage);
   expect(parts).toEqual([
-    ["base", expect.stringContaining("a coding agent in Buzz")],
+    ["base", expect.stringContaining("## Buzz Tools")],
     ["each-turn", expect.stringContaining("<agent-instructions>")],
   ]);
   const restored = fixture();
@@ -6389,7 +6815,11 @@ it.each(["stream", "dm"])(
     };
     const delivery = (text: string, threadRoot: string) => {
       const d = f.delivery(text, threadRoot);
-      return { ...d, config: { ...(d.config as object), scope: "channel" } };
+      return {
+        ...d,
+        agent: workspaceAgent(d.agent),
+        config: { ...(d.config as object), scope: "channel" },
+      };
     };
     await f.runtime.run({ ...delivery("first thread", root), ...first });
     await vi.waitFor(() => expect(first.acknowledged).toHaveBeenCalledOnce());
@@ -6399,6 +6829,11 @@ it.each(["stream", "dm"])(
     });
     await vi.waitFor(() => expect(second.acknowledged).toHaveBeenCalledOnce());
     expect(first.superseded).not.toHaveBeenCalled();
+    if (channelType === "dm") {
+      expect(JSON.stringify(await f.tool("workspace_list", {}, 0))).toContain(
+        "Filing Example",
+      );
+    }
     const watch = delivery("watched message", root);
     if (watch.trigger.type !== "mention") throw new Error("Expected mention");
     const watched = {
@@ -8489,6 +8924,31 @@ it.each([
   },
 );
 
+it("leaves no hook bridge open when thread setup fails", async () => {
+  const close = vi.fn(async () => {});
+  const serve = vi.fn(async () => ({
+    url: "http://127.0.0.1:1/mcp",
+    headers: [],
+    close,
+    closed: new Promise<void>(() => {}),
+  }));
+  const f = fixture([], undefined, false, {}, undefined, {
+    serve,
+    run: async () => ({}),
+  });
+  Object.assign(f.process, {
+    toolCredential: async () => {
+      throw new Error("No credential");
+    },
+  });
+  await f.runtime.run(f.delivery("@Codex hi"));
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Needs attention"),
+  );
+  // The host caps its MCP servers, so one left open is lost until reload.
+  expect(close).toHaveBeenCalledTimes(serve.mock.calls.length);
+});
+
 it("keeps interrupting an idle existing conversation a no-op", async () => {
   const f = fixture();
   const delivery = f.delivery("first");
@@ -9333,6 +9793,7 @@ it("rejects an execution open that completes after the agent retires", async () 
     spawn: f.spawn,
     resolveDirectory: async (path) => path,
     readFile: async () => new Uint8Array(),
+    workingUntil: () => {},
     dispose: vi.fn(async () => {
       lifetime.abort();
       cleaning.resolve();
@@ -9375,6 +9836,7 @@ it("runs bound Codex tools in the guest workspace, resumes, and stops on provide
       }),
       resolveDirectory: vi.fn(async (path) => path),
       readFile: vi.fn(async () => new TextEncoder().encode("GUEST FILE")),
+      workingUntil: () => {},
       dispose: vi.fn(async () => {
         lifetime.abort(new Error("Provider unloaded"));
       }),
@@ -9495,6 +9957,7 @@ function guestTarget(guest: ReturnType<typeof fixture>): AgentExecution {
     },
     readFile: async () => new Uint8Array(),
     resolveDirectory: async (path) => path,
+    workingUntil: () => {},
     dispose: async () => {
       lifetime.abort();
     },
@@ -14080,7 +14543,7 @@ it("retains a deferred remote community handoff until admission finishes", async
   });
   const order: string[] = [];
   const remote = {
-    target: { signal: new AbortController().signal },
+    target: { signal: new AbortController().signal, workingUntil: () => {} },
     run: vi.fn(async () => {
       order.push("addressed");
     }),
@@ -15042,6 +15505,7 @@ describe("gateway turns", () => {
       }),
       resolveDirectory: vi.fn(async (path) => path),
       readFile: vi.fn(async () => new TextEncoder().encode("")),
+      workingUntil: () => {},
       dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
     };
     const routing = routed(undefined, async () => target);

@@ -77,24 +77,31 @@ export function AttachmentImage({
   }>({ source, session });
   if (decoded.source !== source || decoded.session !== session)
     setDecoded({ source, session });
-  const onDecoded = useCallback(
-    (dimensions: NonNullable<Attachment["dimensions"]>) => {
-      if (source) {
-        rememberImageDimensions(session, source, dimensions);
-        setDecoded({ source, session, dimensions });
-      }
-    },
-    [source, session],
-  );
   // A timeline copy that fails to load falls back to the original.
   const [failedPreview, setFailedPreview] = useState<string>();
   const pixels = preview && preview !== failedPreview ? preview : source;
   const previewFailed = useCallback(() => setFailedPreview(preview), [preview]);
+  const onDecoded = useCallback(
+    (dimensions: NonNullable<Attachment["dimensions"]>) => {
+      if (!pixels) return;
+      // Keyed by the file decoded, so a timeline copy's size isn't taken for
+      // the original's.
+      rememberImageDimensions(session, pixels, dimensions);
+      setDecoded({ source, session, dimensions });
+    },
+    [source, session, pixels],
+  );
   const decodedDimensions =
     decoded.source === source && decoded.session === session
       ? decoded.dimensions
       : undefined;
-  const knownDimensions = decodedDimensions ?? imageDimensions(session, source);
+  // Either file's remembered size keeps the row's shape while the other is
+  // tried after a remount; writes stay keyed by the file decoded.
+  const knownDimensions =
+    decodedDimensions ??
+    imageDimensions(session, pixels) ??
+    imageDimensions(session, source) ??
+    imageDimensions(session, preview);
   const dimensions = knownDimensions ?? attachment.dimensions;
   const width = dimensions
     ? Math.min(

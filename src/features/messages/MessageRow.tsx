@@ -103,6 +103,7 @@ import type { UnreadCapability } from "../relay/unread";
 import type { MediaPlayback } from "./MediaAttachment";
 import { parseMediaTimeReply } from "./media-timecode";
 import {
+  profileKey,
   profileTarget,
   profileActivityViewTarget,
   openProfileTranscript,
@@ -146,6 +147,7 @@ import { useComposerScope } from "./composer-overlay";
 import { projectForward } from "../relay/fold";
 import styles from "./Messages.module.css";
 import { isAttachmentOnly, ownsSurface } from "./message-grouping";
+import { effectiveMessageAuthor, isVerifiedRelay } from "./activity-groups";
 import { LinkPreviews } from "./LinkPreviews";
 import { useAttachmentRenderers } from "../conversation/AttachmentView";
 import { LinkDismissalScope } from "./LinkDismissalScope";
@@ -158,7 +160,12 @@ import {
   MessageManagementItems,
   MessageReadStateItem,
 } from "./MessageManagement";
-import { MessageActionBar } from "./MessageActionBar";
+import { MessageActionBar, useAfterMessageMenuClose } from "./MessageActionBar";
+import {
+  PopoverPopup,
+  PopoverRoot,
+  PopoverTitle,
+} from "../../shared/design-system/ui/Popover";
 import { useForwardMessage } from "./ForwardMessage";
 import { useReplyHold } from "./reply-hold";
 import {
@@ -181,6 +188,9 @@ import { avatarMedia, identityPicture } from "../../shared/avatar-source";
 import { useSavedThreadDraft, useThreadDraft } from "./draft-places";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import type { MediaSize } from "../relay/transport";
+import { rowProfileIds } from "../relay/membership";
+import { holdersOf } from "./ReferenceText";
+import { checkedHandle } from "./profile-mentions";
 import {
   channelTyping,
   useChannelTypingSubscription,
@@ -253,6 +263,11 @@ export type MessageRowProps = {
   /** A one-line thread title's own tap, in place of opening its thread.
    * Reply, the reply count and accessories still use `onOpenThread`. */
   onOpenTitle?: (() => void) | undefined;
+  /** Controlled expanded state for a verified relayed row so host transitions
+   * preserve manual open state across remounts. */
+  relayOpen?: boolean | undefined;
+  /** Notifies the host when a verified relayed row toggles open or closed. */
+  onRelayOpenChange?: ((messageId: string, open: boolean) => void) | undefined;
   onReply?: ((messageId: string) => void) | undefined;
   /** False: existing threads open, but the row offers none to start or reply in. */
   startsThreads?: boolean;
@@ -290,6 +305,7 @@ export type MessageRowProps = {
 
 // A thread keeps its request across row remounts. Plugins pass numbers.
 type InternalMessageRowProps = MessageRowProps & {
+  localOnly?: boolean | undefined;
   mediaSeek?: MediaSeek | undefined;
   /** The summary of the row's reply branch, from the host that draws the
    * branch, only while the branch shows one. It follows the message, above
@@ -304,7 +320,7 @@ type MessageContentProps = InternalMessageRowProps & {
   /** The thread summary's avatars leave out the message's author. */
   summaryWithoutAuthor?: boolean;
   renderMessage?: (
-    message: ReactNode,
+    messageContent: () => ReactElement,
     trigger: RefObject<HTMLButtonElement | null>,
     parts: Readonly<{
       /** The row's thread summary control, as accessories decorate it, or
@@ -464,6 +480,7 @@ function PresenceAvatarButton({
 }
 
 function MessageRowContent({
+  localOnly,
   row,
   broadcastRoot,
   broadcastExcerpt,
@@ -593,7 +610,15 @@ function MessageRowContent({
   const flat = useMessageDensity() === "compact";
   const pictureSize = useMessageAvatarSize();
   const resolveName = useChannelIdentityNames(references, row.channelId);
-  const directory = useReferenceDirectory(references, participantProfiles);
+  // A forward's parts are projected, so it follows every channel; any other
+  // row renders only the text it holds, and ignores channels that text can't name.
+  const directory = useReferenceDirectory(
+    references,
+    participantProfiles,
+    row.forward
+      ? undefined
+      : [row.content, ...(shownRow ? [shownRow.content] : [])],
+  );
   const attachmentRenderers = useAttachmentRenderers(extensions?.attachments);
   const reactions = row.reactions;
   const interactiveReactionContext =
@@ -921,7 +946,14 @@ function MessageRowContent({
     action: RowAction;
     session: RelaySession;
     messageId: string;
+    /** Where the menu item that opened the action's popover was, relative
+     * to the row, so the popover moves with it; without it, the action's
+     * component mounts. */
+    popoverAt?: DOMRect;
   }>();
+  /** Counts actions opened, so a popover waiting on its menu's close can
+   * tell that another action opened first. */
+  const activations = useRef(0);
   const openedAction = openAction?.action;
   const [stillOpen] = useRowActions(
     openedAction && extensions?.actions,
@@ -929,7 +961,10 @@ function MessageRowContent({
     session,
     (action) => action === openedAction,
   );
+  // Hidden, such as after moving to another view, the row retires the
+  // action's dialog or popover with it.
   const opened =
+    active &&
     openAction &&
     openAction.session === session &&
     openAction.messageId === row.id &&
@@ -1020,7 +1055,7 @@ function MessageRowContent({
     </MenuItem>
   );
   /** False when the action is gone or no longer matches this row. */
-  const activateAction = (action: RowAction) => {
+  const activateAction = (action: RowAction, popoverAt?: DOMRect) => {
     if (
       !session ||
       !active ||
@@ -1032,7 +1067,13 @@ function MessageRowContent({
     } catch {
       return false; // A failed matcher makes this action unavailable.
     }
-    setOpenAction({ action, session, messageId: row.id });
+    activations.current += 1;
+    setOpenAction({
+      action,
+      session,
+      messageId: row.id,
+      ...(popoverAt ? { popoverAt } : {}),
+    });
     return true;
   };
   // Each part that shows actions reads them itself, so a plugin that
@@ -1057,15 +1098,31 @@ function MessageRowContent({
           <ContributionBoundary key={contributionKey(action)} fallback={null}>
             {/* A list's shared menu renders this outside the row's provider. */}
             <TargetOpenerProvider canOpen={canOpenLink} open={openLink}>
-              <WithTargetOpener
-                component={action.component}
+              <MenuActionMount
+                action={action}
+                registry={extensions.actions}
                 props={{
                   message: row,
                   session,
-                  close: () => setOpenAction(undefined),
+                  // Leaves another action's dialog or popover open.
+                  close: () =>
+                    setOpenAction((current) =>
+                      current?.action === action ? undefined : current,
+                    ),
                 }}
-                registry={extensions.actions}
-                entry={action}
+                row={rowRef}
+                openPopover={
+                  action.popover
+                    ? (at) => {
+                        const seen = activations.current;
+                        // An action opened while the menu closes stays open.
+                        return () => {
+                          if (activations.current === seen)
+                            activateAction(action, at);
+                        };
+                      }
+                    : undefined
+                }
               />
             </TargetOpenerProvider>
           </ContributionBoundary>
@@ -1202,7 +1259,9 @@ function MessageRowContent({
     attachmentCards({
       ...attachmentList,
       renderers: attachmentRenderers,
-      attachments: copiedGroups(copied).filter(inRail).flat(),
+      attachments: copiedGroups(copied)
+        .filter((group) => inRail(group, attachmentRenderers))
+        .flat(),
       onLent: trackLent,
     });
   const railProps = {
@@ -1215,10 +1274,14 @@ function MessageRowContent({
   const copiedCards = railCards(true);
   const cards = railCards();
   const attachmentContent = (copied = false) =>
-    copiedGroups(copied).some((group) => !inRail(group)) && (
+    copiedGroups(copied).some(
+      (group) => !inRail(group, attachmentRenderers),
+    ) && (
       <MessageAttachments
         {...attachmentList}
-        groups={copiedGroups(copied).filter((group) => !inRail(group))}
+        groups={copiedGroups(copied).filter(
+          (group) => !inRail(group, attachmentRenderers),
+        )}
         forwarded={copied}
         // A forward keeps its list.
         masonry={!copied}
@@ -1437,7 +1500,7 @@ function MessageRowContent({
     session && overflowItems === undefined ? (
       <MessageManagementItems row={row} session={session} group={group} />
     ) : undefined;
-  const messageActions = (target?: ReactElement, withToolbar?: boolean) => (
+  const renderActions = (target?: ReactElement, withToolbar?: boolean) => (
     <MessageActionBar
       withToolbar={withToolbar}
       rowRef={rowRef}
@@ -1542,25 +1605,81 @@ function MessageRowContent({
       {target}
     </MessageActionBar>
   );
+  // A late close from an action the user has since replaced leaves the newer
+  // one open.
+  const closeOpened = () =>
+    setOpenAction((current) =>
+      current?.action === opened ? undefined : current,
+    );
+  // The menu that opened a popover is gone; its ⋯ button stays, unless the
+  // row's controls never mounted, as on a right-click without a hover. The
+  // message then takes focus, as a revealed message does.
+  const returnFocus = () => {
+    if (menuTrigger.current) return menuTrigger.current;
+    const message =
+      rowRef.current?.closest<HTMLElement>("[data-message-id]") ??
+      rowRef.current;
+    if (message && !message.hasAttribute("tabindex")) message.tabIndex = -1;
+    return message;
+  };
+  const popoverAt = openAction?.popoverAt;
+  const openedPopover = popoverAt ? opened?.popover : undefined;
+  const messageActions = localOnly
+    ? (target?: ReactElement) => target ?? null
+    : renderActions;
   const overlays = (
     <>
       {opened && session && extensions?.actions && (
-        <ContributionBoundary key={contributionKey(opened)} fallback={null}>
-          <WithTargetOpener
-            component={opened.component}
-            props={{
-              message: row,
-              session,
-              // A late close from an action the user has since replaced
-              // leaves the newer one open.
-              close: () =>
-                setOpenAction((current) =>
-                  current?.action === opened ? undefined : current,
-                ),
-            }}
-            registry={extensions.actions}
-            entry={opened}
-          />
+        <ContributionBoundary
+          key={contributionKey(opened)}
+          fallback={null}
+          // A component that fails closes its action, so the row can open it
+          // again, and takes back focus that went with it.
+          onFailedChange={(failed) => {
+            if (!failed) return;
+            closeOpened();
+            if (
+              !document.activeElement ||
+              document.activeElement === document.body
+            )
+              menuTrigger.current?.focus({ preventScroll: true });
+          }}
+        >
+          {openedPopover && popoverAt ? (
+            <PopoverRoot
+              open
+              onOpenChange={(open) => {
+                if (!open) closeOpened();
+              }}
+            >
+              <PopoverPopup
+                // Left of where the chosen menu item was: submenus open
+                // rightward, so the menus it came from, now closed, were there.
+                // It moves with the row as the timeline scrolls.
+                anchor={besideRow(rowRef, popoverAt)}
+                side="left"
+                align="start"
+                finalFocus={returnFocus}
+              >
+                <div className="flex flex-col gap-3">
+                  <PopoverTitle>{openedPopover.title}</PopoverTitle>
+                  <WithTargetOpener
+                    component={openedPopover.component}
+                    props={{ message: row, session, close: closeOpened }}
+                    registry={extensions.actions}
+                    entry={opened}
+                  />
+                </div>
+              </PopoverPopup>
+            </PopoverRoot>
+          ) : (
+            <WithTargetOpener
+              component={opened.component}
+              props={{ message: row, session, close: closeOpened }}
+              registry={extensions.actions}
+              entry={opened}
+            />
+          )}
         </ContributionBoundary>
       )}
     </>
@@ -1856,7 +1975,9 @@ function MessageRowContent({
       </div>
     )
   );
-  const message = (
+  // A title line uses the summary, actions and reactions alone. Build the
+  // full message and its own summary only when the renderer includes it.
+  const messageContent = () => (
     <div
       data-message-id={renderMessage ? undefined : row.id}
       aria-current={!renderMessage && threadOpen ? true : undefined}
@@ -1889,7 +2010,6 @@ function MessageRowContent({
             }
           >
             {/* A live append must not remove the reader's current focus target. */}
-            {/* Every group starts with its avatar beside the byline. */}
             {!renderMessage && (!stackPrevious || avatarFocused) && (
               // biome-ignore lint/a11y/noStaticElementInteractions: observes focus in the avatar and its preview; the avatar's button is the control.
               <div
@@ -2167,7 +2287,7 @@ function MessageRowContent({
   return renderMessage ? (
     <>
       {messageActions(
-        renderMessage(message, menuTrigger, {
+        renderMessage(messageContent, menuTrigger, {
           summary: summaryThread ? summaryContent(false) : null,
           response: responseContent(),
           reactions: withoutReactions ? null : reactionContent,
@@ -2183,9 +2303,9 @@ function MessageRowContent({
       {overlays}
     </>
   ) : row.membership || row.huddle ? (
-    message
+    messageContent()
   ) : (
-    messageActions(message, true)
+    messageActions(messageContent(), true)
   );
 }
 // A mounted row can distinguish a new numeric request from its initial props.
@@ -2275,7 +2395,7 @@ export const MessageRow = memo(function AudienceMessageRow(
             {branchSummary}
           </>
         )
-      ) : row.relayedFrom?.verified ? (
+      ) : isVerifiedRelay(row) ? (
         <>
           <RelayedMessageRow {...line} />
           {branchSummary}
@@ -2295,7 +2415,91 @@ export const MessageRow = memo(function AudienceMessageRow(
       )}
     </TargetOpenerProvider>
   );
-});
+}, sameRowProps);
+
+const explicitProfileLinks = /nostr:npub1[023456789acdefghjklmnpqrstuvwxyz]+/g;
+const rowStaticProfileIds = new WeakMap<ChannelMessage, readonly string[]>();
+
+/** Every profile key a message row can render from its own immutable payload:
+ * signed profile ids, forwarded mention labels, and explicit nostr:npub links. */
+function staticProfileIds(row: ChannelMessage): readonly string[] {
+  let ids = rowStaticProfileIds.get(row);
+  if (!ids) {
+    const unique = new Set<string>(rowProfileIds(row));
+    for (const label of row.forward?.snapshot.mentionLabels ?? []) {
+      unique.add(label.id);
+    }
+    for (const text of [row.content, row.forward?.snapshot.content]) {
+      if (!text?.includes("nostr:npub1")) continue;
+      for (const match of text.matchAll(explicitProfileLinks)) {
+        const key = profileKey(match[0]);
+        if (key) unique.add(key);
+      }
+    }
+    ids = [...unique];
+    rowStaticProfileIds.set(row, ids);
+  }
+  return ids;
+}
+
+/** Hosts pass every row the profiles and agent keys of the whole list, which
+ * change whenever anyone's profile loads. A row redraws only when the people
+ * it renders (or a one-to-one DM peer for View activity, or the uniqueness of
+ * a verified handle it shows) change, so one new author does not redraw every
+ * row. */
+function sameRowProps(
+  previous: InternalMessageRowProps,
+  next: InternalMessageRowProps,
+) {
+  const keys = Object.keys(next) as (keyof InternalMessageRowProps)[];
+  if (keys.length !== Object.keys(previous).length) return false;
+  let people: readonly string[] | undefined;
+  const named = () => {
+    if (people) return people;
+    const base = staticProfileIds(next.row);
+    const channel = (next.references ?? next.session)?.channels
+      ?.list()
+      .channels.find((item) => item.id === next.row.channelId);
+    if (channel?.channelType === "dm" && channel.members?.length === 2) {
+      const unique = new Set(base);
+      for (const member of channel.members) unique.add(member);
+      people = [...unique];
+    } else {
+      people = base;
+    }
+    return people;
+  };
+  return keys.every((key) => {
+    if (!Object.hasOwn(previous, key)) return false;
+    const before = previous[key];
+    const after = next[key];
+    if (Object.is(before, after)) return true;
+    if (key === "participantProfiles") {
+      const prevProfiles = previous.participantProfiles;
+      const nextProfiles = next.participantProfiles;
+      if (!prevProfiles || !nextProfiles) return false;
+      return named().every((id) => {
+        const prevProfile = prevProfiles.get(id);
+        if (prevProfile !== nextProfiles.get(id)) return false;
+        const handle = checkedHandle(prevProfile);
+        if (!handle) return true;
+        return (
+          (holdersOf(prevProfiles).get(handle) ?? 0) <= 1 ===
+          (holdersOf(nextProfiles).get(handle) ?? 0) <= 1
+        );
+      });
+    }
+    if (key === "agentPubkeys")
+      return (
+        !!before &&
+        !!after &&
+        named().every(
+          (id) => next.agentPubkeys?.has(id) === previous.agentPubkeys?.has(id),
+        )
+      );
+    return false;
+  });
+}
 
 // What can hold focus in an activity entry. Its line is the first.
 const focusStops =
@@ -2324,11 +2528,13 @@ function AgentsMessageRow(
     failure ||
     activity?.container === "bubble" ||
     activity?.container === "standalone";
+  const authorId = effectiveMessageAuthor(row);
+  const liveParticipants = useMemo(() => [authorId], [authorId]);
   const live = useActivityIndicator(
     session,
     row,
     activity?.ownsLive ?? false,
-    undefined,
+    liveParticipants,
     activity?.requestId,
   );
   const active = live || (activity?.active ?? false);
@@ -2340,7 +2546,7 @@ function AgentsMessageRow(
           session,
           channelId: row.channelId,
           threadRootId: row.threadRootId,
-          pubkey: row.authorId,
+          pubkey: authorId,
           requestId: activity.requestId,
           presence: true,
         }
@@ -2371,15 +2577,20 @@ function AgentsMessageRow(
     });
   }, [bubble]);
   const resolveName = useChannelIdentityNames(references, row.channelId);
-  const directory = useReferenceDirectory(references, participantProfiles);
-  const { recipients, body } = useMemo(
+  // This row names people and agents only.
+  const directory = useReferenceDirectory(references, participantProfiles, []);
+  const shown = useMemo(() => withoutRelayNoticeRow(row), [row]);
+  const { recipients: addressedRecipients, body } = useMemo(
     () =>
       addressedMessage(
-        row,
-        profileMentionParts(row, directory.profiles, directory.agents),
+        shown,
+        profileMentionParts(shown, directory.profiles, directory.agents),
       ),
-    [row, directory.profiles, directory.agents],
+    [shown, directory.profiles, directory.agents],
   );
+  const recipients = row.relayedFrom?.verified
+    ? addressedRecipients.filter((pubkey) => pubkey !== authorId)
+    : addressedRecipients;
   const person = (pubkey: string, profile: Profile | undefined) => {
     const name = resolveName(pubkey, profile?.name ?? pubkey.slice(0, 10));
     const agent =
@@ -2393,7 +2604,12 @@ function AgentsMessageRow(
       shape: agent ? ("squircle" as const) : ("circle" as const),
     };
   };
-  const author = person(row.authorId, props.profile);
+  const author = person(
+    authorId,
+    authorId === row.authorId
+      ? props.profile
+      : directory.profiles.get(authorId),
+  );
   const to = recipients.map((pubkey) =>
     person(pubkey, directory.profiles.get(pubkey)),
   );
@@ -2428,13 +2644,13 @@ function AgentsMessageRow(
   const content = (
     <FullMessageRow
       {...props}
-      shownRow={row}
+      shownRow={shown}
       alignViewer={false}
       day={false}
       layout="continuation"
       stackPrevious
       stackNext
-      renderMessage={(message, trigger) =>
+      renderMessage={(messageContent, trigger) =>
         failure ? (
           <div data-message-id={row.id} data-message-notice="execution-failure">
             <ActivityDisclosure
@@ -2445,6 +2661,7 @@ function AgentsMessageRow(
               summary={<ActivityOutcome state="error" />}
               expandedSummary={<ActivityOutcome state="error" />}
               actions={
+                open &&
                 props.canOpenLink?.(
                   profileActivityViewTarget(author.pubkey) ?? "",
                 ) && (
@@ -2462,7 +2679,7 @@ function AgentsMessageRow(
                 )
               }
             >
-              {message}
+              {messageContent()}
             </ActivityDisclosure>
           </div>
         ) : (
@@ -2476,6 +2693,7 @@ function AgentsMessageRow(
             data-viewer-message={
               !flat &&
               (props.alignViewer ?? true) &&
+              !row.relayedFrom?.verified &&
               !row.workflowOwnerId &&
               row.authorId === (props.viewer ?? session?.viewer)
                 ? ""
@@ -2532,7 +2750,7 @@ function AgentsMessageRow(
                   <RemoteWorkIcon
                     session={session}
                     viewer={props.viewer ?? session?.viewer}
-                    pubkey={row.authorId}
+                    pubkey={authorId}
                     active={active}
                   />
                 )}
@@ -2562,7 +2780,9 @@ function AgentsMessageRow(
                 aria-hidden={!open || undefined}
               >
                 <div className={styles.activityExpansionContent}>
-                  <div className={styles.audienceContent}>{message}</div>
+                  <div className={styles.audienceContent}>
+                    {messageContent()}
+                  </div>
                 </div>
               </Collapsible.Panel>
             </Collapsible.Root>
@@ -2618,6 +2838,24 @@ function AgentsMessageRow(
   );
 }
 
+/** Returns a copy of a verified relayed row with its relay notice stripped and
+ * attachment seams shifted to match the stripped content. */
+function withoutRelayNoticeRow(row: ChannelMessage): ChannelMessage {
+  if (!row.relayedFrom?.verified) return row;
+  const content = withoutRelayNotice(row.content, row.relayedFrom.notice);
+  if (content === row.content) return row;
+  const removed = row.content.length - content.length;
+  // Attachment seams are offsets into the content, so they move with it.
+  const attachmentSeams = row.attachmentSeams?.flatMap((seam) =>
+    seam >= removed ? [seam - removed] : [],
+  );
+  return {
+    ...row,
+    content,
+    ...(attachmentSeams ? { attachmentSeams } : {}),
+  };
+}
+
 /** Another agent's message that its owner relayed here from another chat. It
  * reads as that agent's quiet line, never as the signer's own message, and
  * opens to the text without the notice older clients show in its place. */
@@ -2625,29 +2863,23 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
   const { row, session, media, participantProfiles, agentPubkeys } = props;
   const source = row.relayedFrom;
   const references = props.references ?? session;
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const controlled = props.relayOpen !== undefined;
+  const open = controlled ? props.relayOpen : localOpen;
   const keepMounted = props.keepMounted;
   useEffect(() => {
     if (open) return keepMounted?.(row.id);
   }, [open, keepMounted, row.id]);
   const resolveName = useChannelIdentityNames(references, row.channelId);
-  const directory = useReferenceDirectory(references, participantProfiles);
+  // It reads only the chat the agent relayed from.
+  const directory = useReferenceDirectory(references, participantProfiles, {
+    texts: [],
+    channelIds: source?.channelId === undefined ? [] : [source.channelId],
+  });
   const showTime = useMessageTimeVisible(references?.channels, row.channelId);
   // The button's name carries the full date, so it follows time zone changes.
   useLocalDay();
-  const shown = useMemo(() => {
-    const content = withoutRelayNotice(row.content, row.relayedFrom?.notice);
-    const removed = row.content.length - content.length;
-    // Attachment seams are offsets into the content, so they move with it.
-    const attachmentSeams = row.attachmentSeams?.flatMap((seam) =>
-      seam >= removed ? [seam - removed] : [],
-    );
-    return {
-      ...row,
-      content,
-      ...(attachmentSeams ? { attachmentSeams } : {}),
-    };
-  }, [row]);
+  const shown = useMemo(() => withoutRelayNoticeRow(row), [row]);
   if (!source) return null;
   const name = (pubkey: string) =>
     resolveName(
@@ -2683,7 +2915,7 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
       layout="continuation"
       stackPrevious
       stackNext
-      renderMessage={(message, trigger) => (
+      renderMessage={(messageContent, trigger) => (
         <div
           className={styles.relayedRow}
           data-relayed=""
@@ -2693,7 +2925,10 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
           {props.day && <DayDivider createdAt={row.createdAt} />}
           <Collapsible.Root
             open={open}
-            onOpenChange={setOpen}
+            onOpenChange={(next) => {
+              if (!controlled) setLocalOpen(next);
+              props.onRelayOpenChange?.(row.id, next);
+            }}
             className={styles.relayedEntry}
             data-highlight-surface=""
             data-thread-open={props.threadOpen || undefined}
@@ -2783,7 +3018,7 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
               aria-hidden={!open || undefined}
             >
               <div className={styles.relayedBody}>
-                {message}
+                {messageContent()}
                 <p className={styles.relayedFooter}>
                   Sent as{" "}
                   {row.authorId === (props.viewer ?? session?.viewer)
@@ -2827,15 +3062,28 @@ function ThreadTitleRow(props: MessageRowProps) {
   const { row, session, media, agentPubkeys, onOpenThread } = props;
   const references = props.references ?? session;
   const resolveName = useChannelIdentityNames(references, row.channelId);
+  // This row reads only author profiles, never channel mentions.
+  const directory = useReferenceDirectory(
+    references,
+    props.participantProfiles,
+    [],
+  );
   const showTime = useMessageTimeVisible(references?.channels, row.channelId);
   // The button's name carries the full date, so it follows time zone changes.
   useLocalDay();
+  const authorId = effectiveMessageAuthor(row);
+  const authorProfile =
+    authorId === row.authorId
+      ? props.profile
+      : (directory.profiles.get(authorId) ??
+        session?.profiles.snapshot().get(authorId));
   const name = resolveName(
-    row.authorId,
-    props.profile?.name ?? row.authorId.slice(0, 10),
+    authorId,
+    authorProfile?.name ?? authorId.slice(0, 10),
   );
-  const bodyTitle = threadTitleText(row.content);
-  const title = bodyTitle || threadTitleText(row.content, row.attachments);
+  const shown = useMemo(() => withoutRelayNoticeRow(row), [row]);
+  const bodyTitle = threadTitleText(shown.content);
+  const title = bodyTitle || threadTitleText(shown.content, row.attachments);
   // The line shows the kind badge its gutter mark and hover row show.
   const mark = matchingGutterMark(
     useGutterMarks(props.extensions?.gutterMarks),
@@ -2851,7 +3099,7 @@ function ThreadTitleRow(props: MessageRowProps) {
   return (
     <FullMessageRow
       {...props}
-      shownRow={row}
+      shownRow={shown}
       withToolbar
       opensRow
       summaryWithoutAuthor
@@ -2861,7 +3109,7 @@ function ThreadTitleRow(props: MessageRowProps) {
       stackPrevious
       stackNext
       renderMessage={(
-        _message,
+        _messageContent,
         trigger,
         { summary, response, reactions, toolbar, rowRef, open },
       ) => (
@@ -2896,14 +3144,16 @@ function ThreadTitleRow(props: MessageRowProps) {
               <span className={styles.relayedAvatar} aria-hidden="true">
                 <AgentAvatar
                   session={session}
-                  agentPubkey={row.authorId}
+                  agentPubkey={authorId}
                   channelId={row.channelId}
-                  src={avatarMedia(props.profile?.picture, media)}
+                  src={avatarMedia(authorProfile?.picture, media)}
                   alt=""
                   fallback={name}
                   size="fill"
                   shape={
-                    agentPubkeys?.has(row.authorId) || props.profile?.isAgent
+                    row.relayedFrom?.verified ||
+                    agentPubkeys?.has(authorId) ||
+                    authorProfile?.isAgent
                       ? "squircle"
                       : "circle"
                   }
@@ -2919,7 +3169,7 @@ function ThreadTitleRow(props: MessageRowProps) {
                 {props.extensions && bodyTitle ? (
                   <InlineText
                     registry={props.extensions.inline}
-                    content={{ text: title, message: row }}
+                    content={{ text: title, message: shown }}
                     media={media}
                   />
                 ) : (
@@ -3164,6 +3414,84 @@ function ToggleMenuItem({
       {action.title}
     </MenuCheckboxItem>
   );
+}
+/** A `menu` action's component inside the message menu. `openPopover` reads
+ * where the item that called it is, then waits for the menu to close, so the
+ * menu doesn't take focus back from the popover. */
+function MenuActionMount({
+  action,
+  registry,
+  props,
+  row,
+  openPopover,
+}: {
+  action: RowAction;
+  registry: NonNullable<ConversationExtensions["actions"]>;
+  props: { message: ChannelMessage; session: RelaySession; close(): void };
+  row: RefObject<HTMLElement | null>;
+  /** Takes where the chosen item is, relative to `row`, and returns what
+   * opens the popover once the menu has closed. */
+  openPopover: ((at: DOMRect) => () => void) | undefined;
+}) {
+  const afterClose = useAfterMessageMenuClose();
+  const live = useRef(false);
+  useLayoutEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  return (
+    <WithTargetOpener
+      component={action.component}
+      props={{
+        ...props,
+        openPopover:
+          openPopover &&
+          ((from: Element) => {
+            // Only an item of the open menu has a place to show it beside.
+            if (
+              !live.current ||
+              !(from instanceof Element) ||
+              !from.isConnected
+            )
+              return;
+            const item = from.getBoundingClientRect();
+            const origin = row.current?.getBoundingClientRect();
+            const at = new DOMRect(
+              item.x - (origin?.x ?? 0),
+              item.y - (origin?.y ?? 0),
+              item.width,
+              item.height,
+            );
+            const open = openPopover(at);
+            if (afterClose) afterClose(open);
+            else open();
+          }),
+      }}
+      registry={registry}
+      entry={action}
+    />
+  );
+}
+/** A popover anchor at `at`, relative to `row`, that follows the row. */
+function besideRow(row: RefObject<HTMLElement | null>, at: DOMRect) {
+  return {
+    getBoundingClientRect: () => {
+      const origin = row.current?.getBoundingClientRect();
+      // Kept within the window's width, which can shrink below where the
+      // item was, so the popover stays on screen.
+      const right = document.documentElement.clientWidth - at.width;
+      return new DOMRect(
+        Math.max(0, Math.min(at.x + (origin?.x ?? 0), right)),
+        at.y + (origin?.y ?? 0),
+        at.width,
+        at.height,
+      );
+    },
+    // Repositions on its scroll containers' scrolls.
+    contextElement: row.current ?? undefined,
+  };
 }
 function RowActions({
   registry,

@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { withRevision } from "../../features/agents/session-usage";
 import type { HostProcessOptions } from "../../features/host/service";
 import manifest from "./manifest.json";
 import type { Wire } from "./rpc";
@@ -138,6 +140,16 @@ it("titles a thread by its event's content when the turn has no Request line", (
 
 it("keeps only threads Buzz started for this agent", () => {
   const work = record(1000, 1, 0, 1);
+  for (const header of ["", "[Buzz turn context abc, part 1 of 2]\n"]) {
+    const context = message(
+      0,
+      "developer",
+      `<buzz.instructions>${header}You are Sol (pubkey ${agent}).\n</buzz.instructions>`,
+    );
+    expect(
+      rolloutUsage("t", [context, prompt, work].join("\n"), [], sol),
+    ).toBeDefined();
+  }
   // A teammate's thread names the agent only in its team section.
   expect(
     rolloutUsage(
@@ -393,6 +405,581 @@ it("remembers settled threads across restarts in the usage cache", async () => {
   const sessions = await run(second);
   expect(second).toEqual([]);
   expect(sessions[0]?.observations).toHaveLength(1);
+});
+
+it("reads a growing rollout on from where it stopped, and whole again once rewritten", async () => {
+  home = mkdtempSync(join(tmpdir(), "codex-usage-"));
+  const path = join(home, "mine.jsonl");
+  const thread = {
+    id: "mine",
+    name: "Buzz #dev · Sol",
+    path,
+    updatedAt: Date.now() / 1000,
+  };
+  const spawn = processes((params) => ({
+    data: params.parentThreadId ? [] : [thread],
+    nextCursor: null,
+  }));
+  const whole: string[] = [];
+  const host = {
+    spawn,
+    readFile: async (file: string) => {
+      whole.push(basename(file));
+      return new Uint8Array(await readFile(file));
+    },
+    readFilePage: async (
+      file: string,
+      start: number,
+      end: number,
+      prefix?: string,
+    ) => {
+      const contents = await readFile(file);
+      const hash = createHash("sha256").update(contents.subarray(0, start));
+      if (hash.copy().digest("hex") !== prefix)
+        throw new Error("Transcript prefix changed");
+      const bytes = contents.subarray(start, end);
+      return {
+        bytes,
+        size: contents.length,
+        prefixSha256: hash
+          .update(bytes.subarray(0, bytes.lastIndexOf(10) + 1))
+          .digest("hex"),
+      };
+    },
+  };
+  // Each write moves the thread's update time, as Codex reports a change.
+  const write = (change: () => void) => {
+    change();
+    thread.updatedAt += 60;
+  };
+  const read = async (fileHost: Parameters<typeof readUsage>[0] = host) => {
+    const [session] = await readUsage(
+      fileHost,
+      { ...sol, name: "Sol" },
+      hour - HOUR,
+      new AbortController().signal,
+    );
+    const expected = rolloutUsage(
+      "mine",
+      await readFile(path, "utf8"),
+      [],
+      sol,
+    );
+    // The same as a read of the whole file, revision included.
+    expect(session).toEqual(expected && (await withRevision(expected)));
+    return session;
+  };
+  write(() =>
+    writeFileSync(
+      path,
+      [
+        instructions(),
+        model(2, "gpt-6.1-sol"),
+        prompt,
+        record(1000, 4, 0, 2),
+        '{"partial',
+      ].join("\n"),
+    ),
+  );
+  await read();
+  // Its partial line finished, a response under the model already set, a
+  // model change, a line that is not JSON, and a partial line again.
+  write(() =>
+    appendFileSync(
+      path,
+      `":1}\n${record(2000, 5, 0, 1)}\n${model(3000, "gpt-6-luna")}\n${record(4000, 9, 3, 1)}\n{oops\n${record(5000, 1, 0, 1).slice(0, 20)}`,
+    ),
+  );
+  const grown = await read();
+  expect(whole).toEqual(["mine.jsonl"]);
+  expect(grown?.observations.map((entry) => entry.model)).toEqual([
+    "gpt-6.1-sol",
+    "gpt-6.1-sol",
+    "gpt-6-luna",
+  ]);
+  expect(grown?.gaps).toEqual(["1 rollout line unreadable"]);
+  expect(await read()).toBe(grown);
+  // Rewritten: read whole.
+  write(() =>
+    writeFileSync(
+      path,
+      [instructions(), prompt, record(1000, 7, 0, 7)].join("\n"),
+    ),
+  );
+  expect((await read())?.observations).toHaveLength(1);
+  expect(whole).toEqual(["mine.jsonl", "mine.jsonl"]);
+
+  const pad = `${JSON.stringify({ text: "x".repeat(8192) })}\n`;
+  const middle = record(2000, 6, 0, 2);
+  const history = `${instructions()}\n${prompt}\n${pad}${middle}\n${pad}`;
+  write(() => writeFileSync(path, history));
+  await read();
+  const beforeRewrite = whole.length;
+  write(() =>
+    writeFileSync(path, history.replace(middle, record(2000, 6, 0, 8))),
+  );
+  expect((await read())?.observations[0]?.tokens.output).toBe(8);
+  expect(whole).toHaveLength(beforeRewrite + 1);
+
+  write(() => appendFileSync(path, `${record(3000, 9, 0, 7)}\n`));
+  expect(
+    (await read({ spawn, readFile: host.readFile }))?.observations,
+  ).toHaveLength(2);
+  expect(whole).toHaveLength(beforeRewrite + 2);
+});
+
+it("counts records across pages of a large rollout, including a split UTF-8 model name, and rescans when changed", async () => {
+  const size = 51 << 20;
+  const thread = { id: "large", path: "/large.jsonl", updatedAt: hour / 1000 };
+  const spawn = processes(({ parentThreadId }) => ({
+    data: parentThreadId ? [] : [thread],
+    nextCursor: null,
+  }));
+  const encoder = new TextEncoder();
+  let file = new Uint8Array(size).fill(32);
+  let fileId = "large";
+  // Leave one long record spanning the first page, split inside the name.
+  const turn = encoder.encode(model(2, "🌐"));
+  file.set(
+    encoder.encode(
+      [instructions(), prompt, record(1, 12, 0, 1), ""].join("\n"),
+    ),
+  );
+  file.set(turn, (4 << 20) - turn.indexOf(0xf0) - 1);
+  for (let i = 6; i < 51; i++) file[i << 20] = 10;
+  const tail = encoder.encode(`\n${record(3, 8, 0, 2)}`);
+  file.set(tail, size - tail.length);
+  let mtimeMs = 100;
+  let wholeReads = 0;
+  const pageRanges: [number, number][] = [];
+  const host = {
+    spawn,
+    readFile: async (path: string) => {
+      wholeReads += 1;
+      throw new Error(`${path} is larger than 50 MB`);
+    },
+    stat: async () => ({
+      fileId,
+      size: file.length,
+      mtimeMs,
+      ctimeMs: mtimeMs,
+    }),
+    readFilePage: async (_path: string, start: number, end: number) => {
+      if (end - start > 32 << 20) throw new Error("A page is at most 32 MiB");
+      pageRanges.push([start, end]);
+      return { bytes: file.subarray(start, end), size: file.length };
+    },
+  };
+  const read = () =>
+    readUsage(
+      host,
+      { ...sol, name: "Sol" },
+      hour - HOUR,
+      new AbortController().signal,
+    );
+  const [first] = await read();
+  expect(first?.gaps).toEqual([]);
+  expect(
+    first?.observations.map(({ model, tokens }) => [model, tokens.input]),
+  ).toEqual([
+    ["codex", 12],
+    ["🌐", 8],
+  ]);
+  expect(wholeReads).toBe(1);
+  expect(pageRanges[0]?.[0]).toBe(0);
+
+  // Refreshing an unchanged file reuses the snapshot without reading pages or readFile.
+  pageRanges.length = 0;
+  thread.updatedAt += 60;
+  const [again] = await read();
+  expect(again).toBe(first);
+  expect(wholeReads).toBe(1);
+  expect(pageRanges).toEqual([]);
+
+  // Appending rescans from byte 0 without hitting readFile again.
+  const appended = encoder.encode(`\n${record(4, 15, 0, 3)}\n`);
+  const grown = new Uint8Array(file.length + appended.length);
+  grown.set(file);
+  grown.set(appended, file.length);
+  file = grown;
+  mtimeMs += 1000;
+  pageRanges.length = 0;
+  thread.updatedAt += 60;
+  const [continued] = await read();
+  expect(continued?.gaps).toEqual([]);
+  expect(
+    continued?.observations.map(({ model, tokens }) => [model, tokens.input]),
+  ).toEqual([
+    ["codex", 12],
+    ["🌐", 8],
+    ["🌐", 15],
+  ]);
+  expect(wholeReads).toBe(1);
+  expect(pageRanges[0]?.[0]).toBe(0);
+  expect(pageRanges.at(-1)?.[1]).toBe(file.length);
+
+  // A same-inode, same-size rewrite invalidates the cached snapshot via timestamps.
+  const rewrittenSameSize = new Uint8Array(file.length).fill(32);
+  rewrittenSameSize.set(
+    encoder.encode(
+      [instructions(), prompt, record(5, 19, 0, 4), ""].join("\n"),
+    ),
+  );
+  for (let i = 1; i < 51; i++) rewrittenSameSize[i << 20] = 10;
+  file = rewrittenSameSize;
+  mtimeMs += 1000;
+  pageRanges.length = 0;
+  thread.updatedAt += 60;
+  const [sameSize] = await read();
+  expect(sameSize?.observations.map(({ tokens }) => tokens.input)).toEqual([
+    19,
+  ]);
+  expect(pageRanges[0]?.[0]).toBe(0);
+
+  // Rewriting a middle record to the same width while leaving the opening and closing
+  // 4 KiB windows and fileId intact, then appending, matches a cold read on every refresh.
+  const midOffset = 25 << 20;
+  const midInitial = encoder.encode(`\n${record(6, 1200, 0, 5)}\n`);
+  const midUpdated = encoder.encode(`\n${record(6, 9900, 0, 5)}\n`);
+  expect(midUpdated.length).toBe(midInitial.length);
+  const withMiddle = new Uint8Array(file.length);
+  withMiddle.set(file);
+  withMiddle.set(midInitial, midOffset);
+  const closing = encoder.encode(`\n${record(7, 2000, 0, 6)}\n`);
+  withMiddle.set(closing, withMiddle.length - closing.length);
+  file = withMiddle;
+  mtimeMs += 1000;
+  thread.updatedAt += 60;
+  const [beforeMiddleRewrite] = await read();
+  expect(
+    beforeMiddleRewrite?.observations.map(({ tokens }) => tokens.input),
+  ).toEqual([19, 1200, 2000]);
+
+  const appendOne = encoder.encode(`${record(8, 3000, 0, 7)}\n`);
+  const middleRewritten = new Uint8Array(file.length + appendOne.length);
+  middleRewritten.set(file);
+  middleRewritten.set(midUpdated, midOffset);
+  middleRewritten.set(appendOne, file.length);
+  file = middleRewritten;
+  mtimeMs += 1000;
+  pageRanges.length = 0;
+  thread.updatedAt += 60;
+  const [afterMiddleRewrite] = await read();
+  const coldRead = async () => {
+    const coldSpawn = processes(({ parentThreadId }) => ({
+      data: parentThreadId ? [] : [{ ...thread }],
+      nextCursor: null,
+    }));
+    const [cold] = await readUsage(
+      { ...host, spawn: coldSpawn },
+      { ...sol, name: "Sol" },
+      hour - HOUR,
+      new AbortController().signal,
+    );
+    return cold?.observations.map(({ tokens }) => tokens.input);
+  };
+  expect(
+    afterMiddleRewrite?.observations.map(({ tokens }) => tokens.input),
+  ).toEqual([19, 9900, 2000, 3000]);
+  expect(
+    afterMiddleRewrite?.observations.map(({ tokens }) => tokens.input),
+  ).toEqual(await coldRead());
+  expect(pageRanges[0]?.[0]).toBe(0);
+
+  const appendTwo = encoder.encode(`${record(9, 4000, 0, 8)}\n`);
+  const secondRefreshFile = new Uint8Array(file.length + appendTwo.length);
+  secondRefreshFile.set(file);
+  secondRefreshFile.set(appendTwo, file.length);
+  file = secondRefreshFile;
+  mtimeMs += 1000;
+  pageRanges.length = 0;
+  thread.updatedAt += 60;
+  const [secondRefresh] = await read();
+  expect(secondRefresh?.observations.map(({ tokens }) => tokens.input)).toEqual(
+    [19, 9900, 2000, 3000, 4000],
+  );
+  expect(secondRefresh?.observations.map(({ tokens }) => tokens.input)).toEqual(
+    await coldRead(),
+  );
+  expect(pageRanges[0]?.[0]).toBe(0);
+
+  // Replacing the file with the same size and timestamps resets the paged snapshot via fileId alone.
+  const replacement = new Uint8Array(file.length).fill(32);
+  replacement.set(
+    encoder.encode(
+      [instructions(), prompt, record(10, 21, 0, 9), ""].join("\n"),
+    ),
+  );
+  for (let i = 1; i < 51; i++) replacement[i << 20] = 10;
+  file = replacement;
+  fileId = "large-v2";
+  pageRanges.length = 0;
+  thread.updatedAt += 60;
+  const [replaced] = await read();
+  expect(
+    replaced?.observations.map(({ model, tokens }) => [model, tokens.input]),
+  ).toEqual([["codex", 21]]);
+  expect(pageRanges[0]?.[0]).toBe(0);
+});
+
+it("switches between warm and paged checkpoints across 50 MiB, preserving unrelated errors", async () => {
+  const limit = 50 << 20;
+  const encoder = new TextEncoder();
+  let file = encoder.encode(
+    [instructions(), prompt, record(1000, 4, 0, 1), record(2000, 5, 0, 1)].join(
+      "\n",
+    ),
+  );
+  const thread = {
+    id: "crossing",
+    path: "/crossing.jsonl",
+    updatedAt: hour / 1000,
+  };
+  const spawn = processes(({ parentThreadId }) => ({
+    data: parentThreadId ? [] : [thread],
+    nextCursor: null,
+  }));
+  let wholeReads = 0;
+  let statCalls = 0;
+  let unverifiedPages = 0;
+  let readError: Error | undefined;
+  let statError: Error | undefined;
+  const host = {
+    spawn,
+    readFile: async (path: string) => {
+      wholeReads += 1;
+      if (readError) throw readError;
+      if (file.length > limit) throw new Error(`${path} is larger than 50 MB`);
+      return file;
+    },
+    stat: async () => {
+      statCalls += 1;
+      if (statError) throw statError;
+      return { fileId: "crossing", size: file.length, mtimeMs: 0, ctimeMs: 0 };
+    },
+    readFilePage: async (
+      _path: string,
+      start: number,
+      end: number,
+      prefix?: string,
+    ) => {
+      if (prefix !== undefined) {
+        if (start > file.length || file.length > limit)
+          throw new Error("Transcript size changed");
+        const hash = createHash("sha256").update(file.subarray(0, start));
+        if (hash.copy().digest("hex") !== prefix)
+          throw new Error("Transcript prefix changed");
+        const bytes = file.subarray(start, end);
+        return {
+          bytes,
+          size: file.length,
+          prefixSha256: hash
+            .update(bytes.subarray(0, bytes.lastIndexOf(10) + 1))
+            .digest("hex"),
+        };
+      }
+      unverifiedPages += 1;
+      return { bytes: file.subarray(start, end), size: file.length };
+    },
+  };
+  const read = () =>
+    readUsage(
+      host,
+      { ...sol, name: "Sol" },
+      hour - HOUR,
+      new AbortController().signal,
+    );
+  const [initial] = await read();
+  expect(initial?.observations.map(({ tokens }) => tokens.input)).toEqual([
+    4, 5,
+  ]);
+  expect(wholeReads).toBe(1);
+
+  // Small append stays on the verified incremental path without a whole read.
+  const smallAppend = encoder.encode(`\n${record(3000, 6, 0, 1)}\n`);
+  const grownSmall = new Uint8Array(file.length + smallAppend.length);
+  grownSmall.set(file);
+  grownSmall.set(smallAppend, file.length);
+  file = grownSmall;
+  thread.updatedAt += 60;
+  const [incremental] = await read();
+  expect(incremental?.observations.map(({ tokens }) => tokens.input)).toEqual([
+    4, 5, 6,
+  ]);
+  expect(wholeReads).toBe(1);
+
+  // Crossing 50 MiB from the live warm checkpoint falls back to pages and counts an unterminated final record once.
+  const oversized = new Uint8Array(51 << 20).fill(32);
+  oversized.set(file);
+  for (let i = 1; i < 51; i++) oversized[i << 20] = 10;
+  const tail = encoder.encode(`\n${record(4000, 9, 0, 2)}`);
+  oversized.set(tail, oversized.length - tail.length);
+  file = oversized;
+  thread.updatedAt += 60;
+  const [crossed] = await read();
+  expect(crossed?.gaps).toEqual([]);
+  expect(crossed?.observations.map(({ tokens }) => tokens.input)).toEqual([
+    4, 5, 6, 9,
+  ]);
+  const wholeAfterCross = wholeReads;
+  const pagesAfterCross = unverifiedPages;
+  thread.updatedAt += 60;
+  const [refreshed] = await read();
+  expect(refreshed).toBe(crossed);
+  expect(wholeReads).toBe(wholeAfterCross);
+  expect(unverifiedPages).toBe(pagesAfterCross);
+
+  // Unrelated stat errors on a paged checkpoint propagate and clear the checkpoint.
+  statError = new Error("Could not stat /crossing.jsonl: Permission denied");
+  thread.updatedAt += 60;
+  await expect(read()).rejects.toThrow("Permission denied");
+  statError = undefined;
+
+  // Rewriting back below 50 MiB returns to the verified whole/incremental path.
+  thread.updatedAt += 60;
+  await read();
+  file = encoder.encode(
+    [instructions(), prompt, record(5000, 11, 0, 1)].join("\n"),
+  );
+  const wholeBeforeShrink = wholeReads;
+  thread.updatedAt += 60;
+  const [shrunk] = await read();
+  expect(shrunk?.observations.map(({ tokens }) => tokens.input)).toEqual([11]);
+  expect(wholeReads).toBe(wholeBeforeShrink + 1);
+
+  // Unrelated readFile errors propagate without falling back to unverified pages.
+  file = encoder.encode("rewritten\n");
+  const statBeforeReadError = statCalls;
+  const pagesBeforeReadError = unverifiedPages;
+  readError = new Error("Could not read /crossing.jsonl: Permission denied");
+  thread.updatedAt += 60;
+  await expect(read()).rejects.toThrow("Permission denied");
+  expect(statCalls).toBe(statBeforeReadError);
+  expect(unverifiedPages).toBe(pagesBeforeReadError);
+  readError = undefined;
+});
+
+it("does not cache a partial oversized rollout or combine pages from different files", async () => {
+  const size = 51 << 20;
+  const thread = {
+    id: "growing",
+    path: "/growing.jsonl",
+    updatedAt: hour / 1000,
+  };
+  const spawn = processes(({ parentThreadId }) => ({
+    data: parentThreadId ? [] : [thread],
+    nextCursor: null,
+  }));
+  const encoder = new TextEncoder();
+  const build = (tokens: number) => {
+    const buf = new Uint8Array(size).fill(32);
+    buf.set(
+      encoder.encode(
+        [instructions(), prompt, record(1, 12, 0, 1), ""].join("\n"),
+      ),
+    );
+    for (let i = 1; i < 51; i++) buf[i << 20] = 10;
+    const tail = encoder.encode(`\n${record(2, tokens, 0, 2)}\n`);
+    buf.set(tail, size - tail.length);
+    return buf;
+  };
+  const original = build(8);
+  const replacement = build(80);
+  let fileId = "original";
+  let mtimeMs = 100;
+  let failure = "abort";
+  const controller = new AbortController();
+  const host = {
+    spawn,
+    readFile: async (path: string) => {
+      throw new Error(`${path} is larger than 50 MB`);
+    },
+    stat: async () => ({ fileId, size, mtimeMs, ctimeMs: mtimeMs }),
+    readFilePage: async (_path: string, start: number, end: number) => {
+      if (end - start > 32 << 20) throw new Error("A page is at most 32 MiB");
+      if (!start) {
+        if (failure === "abort") controller.abort();
+        return { bytes: original.subarray(start, end), size };
+      }
+      if (failure === "short")
+        return { bytes: original.subarray(start, end - 1), size };
+      if (failure === "replace") {
+        fileId = "replacement";
+        return { bytes: replacement.subarray(start, end), size };
+      }
+      if (failure === "rewrite") {
+        mtimeMs += 1000;
+        return { bytes: replacement.subarray(start, end), size };
+      }
+      return { bytes: original.subarray(start, end), size };
+    },
+  };
+  const read = (signal = new AbortController().signal) =>
+    readUsage(host, { ...sol, name: "Sol" }, hour - HOUR, signal);
+  await expect(read(controller.signal)).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  failure = "short";
+  await expect(read()).rejects.toThrow(/shrank/);
+  failure = "replace";
+  await expect(read()).rejects.toThrow(/changed/);
+  failure = "rewrite";
+  await expect(read()).rejects.toThrow(/changed/);
+  failure = "";
+  const [session] = await read();
+  expect(session?.observations.map(({ tokens }) => tokens.input)).toEqual([
+    12, 8,
+  ]);
+});
+
+it("skips a single JSONL line over 50 MiB as unreadable while keeping later records", async () => {
+  const encoder = new TextEncoder();
+  const header = encoder.encode(
+    [instructions(), prompt, record(1, 12, 0, 1), ""].join("\n"),
+  );
+  const oversizedRecord = encoder.encode(record(2, 99, 0, 2));
+  const trailer = encoder.encode(`\n${record(3, 17, 0, 3)}\n`);
+  const hugeLineBytes = (50 << 20) + 1024;
+  const file = new Uint8Array(header.length + hugeLineBytes + trailer.length);
+  file.set(header);
+  file.fill(32, header.length, header.length + hugeLineBytes);
+  file.set(oversizedRecord, header.length);
+  file.set(trailer, header.length + hugeLineBytes);
+  const thread = {
+    id: "huge-line",
+    path: "/huge-line.jsonl",
+    updatedAt: hour / 1000,
+  };
+  const spawn = processes(({ parentThreadId }) => ({
+    data: parentThreadId ? [] : [thread],
+    nextCursor: null,
+  }));
+  const host = {
+    spawn,
+    readFile: async (path: string) => {
+      throw new Error(`${path} is larger than 50 MB`);
+    },
+    stat: async () => ({
+      fileId: "huge-line",
+      size: file.length,
+      mtimeMs: 100,
+      ctimeMs: 100,
+    }),
+    readFilePage: async (_path: string, start: number, end: number) => ({
+      bytes: file.subarray(start, end),
+      size: file.length,
+    }),
+  };
+  const [session] = await readUsage(
+    host,
+    { ...sol, name: "Sol" },
+    hour - HOUR,
+    new AbortController().signal,
+  );
+  expect(session?.gaps).toEqual(["1 rollout line unreadable"]);
+  expect(session?.observations.map(({ tokens }) => tokens.input)).toEqual([
+    12, 17,
+  ]);
 });
 
 it("lists the agent's threads by update, stopping at the first page past the period", async () => {

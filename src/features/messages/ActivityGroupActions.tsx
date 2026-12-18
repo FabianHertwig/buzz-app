@@ -37,7 +37,8 @@ export function ActivityGroupActions({
   active,
 }: {
   returnFocus: RefObject<HTMLButtonElement | null>;
-  /** False while the history is collapsed; a pending stop keeps tracking. */
+  /** False while the history is collapsed: nothing renders, but a pending
+   * stop keeps tracking. */
   active: boolean;
   session: RelaySession;
   group: ActivityPresentation;
@@ -116,6 +117,9 @@ export function ActivityGroupActions({
   });
   const { pending, stop } = useWorkStops(controls.map((row) => row.control));
   stopping.current = pending.size > 0;
+  // The hooks above stay mounted so a pending stop resolves while collapsed;
+  // the hidden controls themselves would only cost each render.
+  if (!active) return null;
   return (
     <div className="flex flex-wrap items-center gap-2">
       {participants.map((agent) => {

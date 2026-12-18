@@ -613,6 +613,7 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
             env_agent.as_deref(),
             mcp_slots.as_deref().unwrap_or_default(),
             &declared,
+            &plugin,
             &revision,
             protected,
         )
@@ -694,6 +695,18 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
     }
     #[cfg(unix)]
     command.as_std_mut().process_group(0);
+
+    // Authoritative ownership and eligibility check under the cross-process
+    // agent identity lock, held synchronously across command.spawn().
+    let _agent_lock = if secrets.iter().any(|s| s == crate::agent_env::SECRET) {
+        if let Some(agent) = env_agent.as_deref() {
+            Some(crate::agent_env::lock_eligible_owner(&app.state(), agent, &plugin).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     processes.start_guarded(
         page,
@@ -1206,6 +1219,7 @@ pub(crate) async fn plugin_host_env_present<R: tauri::Runtime>(
     name: String,
     env_agent: Option<String>,
 ) -> Result<bool, String> {
+    let plugin = id.clone();
     let lookup = revision.clone();
     let declared = with_manager(manager, move |manager| {
         declared_process(&manager, &id, &lookup, &process_id)
@@ -1218,7 +1232,8 @@ pub(crate) async fn plugin_host_env_present<R: tauri::Runtime>(
     {
         return Err("The variable is not declared".into());
     }
-    let command = spawn_environment(&app, &declared, &revision, env_agent.as_deref()).await?;
+    let command =
+        spawn_environment(&app, &declared, &plugin, &revision, env_agent.as_deref()).await?;
     Ok(env_present(&command, &name))
 }
 
@@ -1239,6 +1254,7 @@ pub(crate) async fn plugin_host_env_folder<R: tauri::Runtime>(
     process_id: String,
     name: String,
 ) -> Result<Option<String>, String> {
+    let plugin = id.clone();
     let lookup = revision.clone();
     let declared = with_manager(manager, move |manager| {
         declared_process(&manager, &id, &lookup, &process_id)
@@ -1247,7 +1263,7 @@ pub(crate) async fn plugin_host_env_folder<R: tauri::Runtime>(
     if !folder_declared(&declared, &name) {
         return Err("The variable is not declared".into());
     }
-    let command = spawn_environment(&app, &declared, &revision, None).await?;
+    let command = spawn_environment(&app, &declared, &plugin, &revision, None).await?;
     Ok(inherited(&command, &name)
         .and_then(|value| value.into_string().ok())
         .filter(|value| std::path::Path::new(value).is_absolute()))
@@ -1273,12 +1289,14 @@ pub(crate) async fn plugin_host_proxy_environment<R: tauri::Runtime>(
     process_id: String,
     env_agent: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let plugin = id.clone();
     let lookup = revision.clone();
     let declared = with_manager(manager, move |manager| {
         declared_process(&manager, &id, &lookup, &process_id)
     })
     .await?;
-    let command = spawn_environment(&app, &declared, &revision, env_agent.as_deref()).await?;
+    let command =
+        spawn_environment(&app, &declared, &plugin, &revision, env_agent.as_deref()).await?;
     Ok(proxy_environment(&command))
 }
 
@@ -1328,15 +1346,15 @@ fn inherited(command: &Command, name: &str) -> Option<std::ffi::OsString> {
 pub(crate) async fn spawn_environment<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     declared: &HostProcess,
+    plugin: &str,
     revision: &str,
     env_agent: Option<&str>,
 ) -> Result<Command, String> {
     load_login_shell_environment().await;
-    // Only a bundled process that gets the agent lists checks them, as a
-    // spawn passes them to no other.
+    // Checking saved agent variables (envPresence, proxyEnvironment) remains bundled-only.
     let secrets = [crate::agent_env::SECRET.to_owned()];
     let agent_env = if declared.agent_env && revision == "bundled" {
-        crate::agent_env::for_spawn(
+        let lists = crate::agent_env::for_spawn(
             &app.state(),
             &app.state(),
             &secrets,
@@ -1344,10 +1362,15 @@ pub(crate) async fn spawn_environment<R: tauri::Runtime>(
             // Its MCP values are named only for the harness that starts the servers.
             &[],
             declared,
+            plugin,
             revision,
             false,
         )
-        .await?
+        .await?;
+        if let Some(agent) = env_agent {
+            let _lock = crate::agent_env::lock_eligible_owner(&app.state(), agent, plugin).await?;
+        }
+        lists
     } else {
         Default::default()
     };
@@ -1458,7 +1481,12 @@ pub(crate) fn expand_home(directory: &str) -> Result<PathBuf, String> {
     } else {
         PathBuf::from(directory)
     };
+    if directory.is_empty() {
+        return Err("No process directory was given".into());
+    }
     if !path.is_absolute() {
+        // Agents post this error in the conversation, so the path stays local.
+        eprintln!("Rejected process directory {directory:?}");
         return Err("The process directory must be absolute".into());
     }
     Ok(path)

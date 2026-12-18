@@ -13,7 +13,10 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { useState } from "react";
 import type { SoloRegionProps } from "../../features/channel-navigation/solo-navigation-contract";
-import type { SidebarRows } from "../../features/channel-navigation/sidebar-rows-service";
+import {
+  SidebarRowsService,
+  type SidebarRows,
+} from "../../features/channel-navigation/sidebar-rows-service";
 import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
 import { readView, writeView } from "../../shared/view-state";
 import {
@@ -405,6 +408,77 @@ it("mounts one action menu for each home section", async () => {
     expect(more("Channels")).toBeNull();
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("limits a page's menu to the active caller and the current joined channel", async () => {
+  const host = new Context();
+  let active = true;
+  const listeners = new Set<() => void>();
+  host.provide("pluginStatus", {
+    isActive: () => active,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  new SidebarRowsService(host);
+  const plugin = host.extend({
+    pluginOwner: { id: "example.saved", revision: "one" },
+  });
+  const rows = plugin.reflect.get("sidebarRows");
+  const f = fixture(true);
+  const trigger = document.createElement("button");
+  document.body.append(trigger);
+  const channel = {
+    id: "place",
+    name: "Place",
+    channelType: "stream" as const,
+    members: [viewer],
+  };
+  const open = (session = f.session) => {
+    let accepted: boolean | undefined;
+    act(() => {
+      accepted = rows?.openChannelMenu?.(
+        { session, channelId: channel.id },
+        trigger,
+      );
+    });
+    return accepted;
+  };
+  const menu = () => screen.queryByRole("menu", { name: "Actions for Place" });
+  try {
+    f.roster(() => [{ ...channel, cached: true }]);
+    expect(open()).toBe(false);
+    f.roster(() => [channel]);
+    expect(open({ ...f.session })).toBe(false);
+    expect(open()).toBe(true);
+    await waitFor(() => expect(menu()).toBeVisible());
+    f.roster(() => [
+      { ...channel, viewerMembership: { pubkey: viewer, joined: false } },
+    ]);
+    expect(menu()).toBeNull();
+    expect(open()).toBe(false);
+    f.roster(() => [channel]);
+    expect(menu()).toBeNull();
+    expect(open()).toBe(true);
+    act(() => {
+      active = false;
+      for (const notify of listeners) notify();
+    });
+    expect(menu()).toBeNull();
+    expect(open()).toBe(false);
+    active = true;
+    f.roster(() => [{ ...channel, readOnly: true }]);
+    expect(open()).toBe(false);
+    f.roster(() => [{ ...channel, readOnly: true, viewerRole: "guest" }]);
+    expect(open()).toBe(true);
+    trigger.remove();
+    await waitFor(() => expect(menu()).toBeNull());
+    expect(open()).toBe(false);
+  } finally {
+    trigger.remove();
+    await host.fiber.dispose();
   }
 });
 
@@ -1204,6 +1278,37 @@ it("shows a channel group's row controls after its Team row's name, in order", a
     await act(() => setControls?.("open"));
     expect(status()).toHaveAttribute("aria-current", "page");
     expect(notes()).not.toHaveAttribute("aria-current");
+    expect(row()).not.toHaveAttribute("aria-current");
+
+    // Selecting the channel row itself marks only the row as current while its
+    // controls stay unselected.
+    await act(() => setControls?.("rest"));
+    view.rerender(
+      <ToastProvider>
+        <PrimarySidebar
+          relay={h.relay}
+          navigator={h.navigator}
+          target={conversationTarget(h.scope, "source")}
+        >
+          {null}
+        </PrimarySidebar>
+      </ToastProvider>,
+    );
+    expect(row()).toHaveAttribute("aria-current", "page");
+    expect(status()).not.toHaveAttribute("aria-current");
+    view.rerender(
+      <ToastProvider>
+        <PrimarySidebar
+          relay={h.relay}
+          navigator={h.navigator}
+          target={conversationTarget(h.scope, "chat")}
+        >
+          {null}
+        </PrimarySidebar>
+      </ToastProvider>,
+    );
+    expect(row()).not.toHaveAttribute("aria-current");
+    await act(() => setControls?.("open"));
 
     // The row's Actions menu leads with the menu items the controls give.
     await openActions();

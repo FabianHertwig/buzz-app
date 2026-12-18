@@ -17,16 +17,18 @@ export type TurnPlace = Readonly<{
   placement?: MentionPlacement | undefined;
 }>;
 
-/** Where this turn happened and the signed event that caused it, frozen at
- * dispatch under the Buzz context contract. A mention, or a signed event a watch
- * delivered, is the turn's message; a wake, timer, catch-up or source has no
- * single signed event, so its message is null, never a fabricated or
- * selected one. Throws when the delivery cannot be described exactly. */
+/** Where this turn happened, the signed event that caused it and what
+ * started it, frozen at dispatch under the Buzz context contract. A mention,
+ * or a signed event a watch delivered, is the turn's message; a wake, timer,
+ * catch-up or source has no single signed event, so its message is null,
+ * never a fabricated or selected one. The trigger's type tells a watch from
+ * a mention, which share a message. Throws when the delivery cannot be
+ * described exactly. */
 export function turnContextFor(
   trigger: Trigger,
   place: TurnPlace,
 ): TurnContext {
-  const context = describe(trigger, place);
+  const context = { ...describe(trigger, place), trigger: trigger.type };
   const invalid = turnErrors(context);
   if (invalid) throw new Error(`Gateway context unavailable: ${invalid}`);
   return Object.freeze(context);

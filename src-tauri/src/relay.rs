@@ -40,7 +40,9 @@ pub(crate) use media_cache::DIR as MEDIA_CACHE_DIR;
 pub(crate) mod media_preparation;
 mod media_spool;
 mod reminders;
-pub(crate) use reminders::{relay_decode_reminders, relay_sign_reminder};
+pub(crate) use reminders::{
+    relay_decode_reminders, relay_sign_reminder, relay_sign_reminder_deletion,
+};
 mod scheduled;
 mod upload_spool;
 pub(crate) use upload_spool::Spools;
@@ -1391,9 +1393,14 @@ async fn process_spool(
             Err(error) => {
                 return Ok(RelayResponse {
                     status: error.status(),
-                    headers: BTreeMap::new(),
+                    // read_response only forwards allowlisted relay headers, so this
+                    // marker can only come from local preparation.
+                    headers: BTreeMap::from([(
+                        "x-buzz-preparation-error".into(),
+                        error.code().into(),
+                    )]),
                     body: serde_json::json!({"code": error.code()}).to_string(),
-                })
+                });
             }
         }
     } else {

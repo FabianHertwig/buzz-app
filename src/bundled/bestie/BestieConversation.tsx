@@ -37,7 +37,10 @@ import {
 } from "../../features/conversation/Conversation";
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import type { ConversationExtensions } from "../../features/conversation/contracts";
-import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
+import type {
+  ConversationHostServices,
+  ConversationInteractions,
+} from "../../features/conversation/ConversationHost";
 import { FixedDirectMessage } from "../../features/messages/mention-admission";
 import { useComposerWrites } from "../../features/messages/composer-writes";
 import { LayerReader } from "../../features/messages/LayerReader";
@@ -354,6 +357,24 @@ export function BestieConversation({
     },
     onCloseTabs: (tabs, entries) => dismissContent(tabs, entries, "main"),
   });
+  const { openConversationLink } = secondary;
+  // The inline thread shares these handlers with the main conversation.
+  const latestLink = useRef({ openConversationLink, channelId: channel.id });
+  useLayoutEffect(() => {
+    latestLink.current = { openConversationLink, channelId: channel.id };
+  });
+  const onOpenLink = useCallback<ConversationInteractions["onOpenLink"]>(
+    (url, origin) => {
+      const { openConversationLink, channelId } = latestLink.current;
+      return openConversationLink(channelId, url, origin);
+    },
+    [],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: panel availability follows the subscribed list.
+  const canOpenLink = useCallback(
+    (url: string) => !!host.panels.resolve(url),
+    [host, availablePanels],
+  );
   const { readingOnly } = useComposerWrites(session, channel.id, false);
   const composes = composesIn(channel, readingOnly);
   const appliedVisit = useRef<string>(undefined);
@@ -647,9 +668,8 @@ export function BestieConversation({
           active
           navigation={host.navigation}
           interactions={{
-            onOpenLink: (url, origin) =>
-              secondary.openConversationLink(channel.id, url, origin),
-            canOpenLink: (url) => !!host.panels.resolve(url),
+            onOpenLink,
+            canOpenLink,
             onOpenMediaReview: media.open,
           }}
           mediaReview={media.review}

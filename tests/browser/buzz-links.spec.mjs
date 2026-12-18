@@ -1,3 +1,4 @@
+import { holdRead } from "./message-link-read.mjs";
 import { setPluginEnabled } from "./plugin-settings.mjs";
 import {
   closeSettings,
@@ -294,18 +295,14 @@ test("a hovered message preview survives scroll anchoring and closes when its li
   const message = app.append(
     "primary",
     "alpha",
-    `Open <buzz://message?channel=alpha&id=${target.id}>.`,
+    `Open [the reply](buzz://message?channel=alpha&id=${target.id}).`,
   );
   const link = page
     .locator(`[data-channel-timeline] [data-message-id="${message.id}"]`)
-    .getByRole("link", { name: "Alice Fixture in #Alpha", exact: true });
+    .getByRole("link", { name: "the reply", exact: true });
   await expect(link).toBeInViewport();
   await virtuaIdle(page);
   const preview = page.getByLabel("Message preview", { exact: true });
-  await hoverRow(page, link);
-  await expect(
-    preview.getByText("Broadcast reply", { exact: true }),
-  ).toBeVisible();
   const scroller = page.locator('[data-channel-timeline="alpha"]');
   // Each change ends with its real scroll event and the next frame.
   const scroll = (change) =>
@@ -326,6 +323,52 @@ test("a hovered message preview survives scroll anchoring and closes when its li
         }),
       change,
     );
+  // A pending hover has no popup yet to observe the scroll.
+  const read = await holdRead(page, (filter) =>
+    filter.ids?.includes(target.id),
+  );
+  try {
+    await hoverRow(page, link);
+    await read.started;
+    await expect(link).toHaveAttribute("data-preview-loading", "");
+    // Some engines synthesize a leave during scroll. Exercise the case
+    // where the still pointer sends no boundary event to the link.
+    const restore = await link.evaluateHandle((link) => {
+      const controller = new AbortController();
+      for (const type of [
+        "pointerout",
+        "pointerleave",
+        "mouseout",
+        "mouseleave",
+      ])
+        document.addEventListener(
+          type,
+          (event) => {
+            if (link.contains(event.target)) event.stopPropagation();
+          },
+          { capture: true, signal: controller.signal },
+        );
+      return () => controller.abort();
+    });
+    try {
+      await scroll("away");
+      // The scroll frame can precede React's commit. Keep the read held
+      // until the link itself shows that the pending hover was canceled.
+      await expect(link).not.toHaveAttribute("data-preview-loading");
+      await expect(preview).toHaveCount(0);
+    } finally {
+      await restore.evaluate((restore) => restore());
+    }
+  } finally {
+    read.release();
+  }
+  await virtuaIdle(page);
+  await expect(link).toBeInViewport();
+  await expect(preview).toHaveCount(0);
+  await hoverRow(page, link);
+  await expect(
+    preview.getByText("Broadcast reply", { exact: true }),
+  ).toBeVisible();
   // Record any dismissal: a browser can reopen the preview from its own
   // pointer update after the scroll, which would hide a close here.
   const closed = await preview.evaluateHandle((popup) => {
@@ -858,5 +901,30 @@ test.describe("links to channels the reader hasn't joined", () => {
     // A trial click fails while the preview covers the action.
     for (const control of await actions.getByRole("button").all())
       await control.click({ trial: true });
+
+    // A link far down a long message opens its preview above it, over its own
+    // message rather than the messages before it.
+    await page.mouse.move(0, 0);
+    await expect(card).toHaveCount(0);
+    const lines = Array.from({ length: 12 }, (_, i) => `Line ${i + 1}`);
+    const long = app.append(
+      "primary",
+      "alpha",
+      `${lines.join("\n")}\nsee <buzz://channel/${app.openChannelId}>`,
+    );
+    const longRow = page.locator(
+      `[data-channel-timeline] [data-message-id="${long.id}"]`,
+    );
+    const far = longRow.getByRole("link", { name: "#open", exact: true });
+    await expect(far).toBeVisible();
+    await virtuaIdle(page);
+    await far.hover();
+    await expect(card).toContainText("Public channel · Not joined");
+    const linkBox = await far.boundingBox();
+    const rowBox = await longRow.boundingBox();
+    const cardBox = await card.boundingBox();
+    const cardBottom = cardBox.y + cardBox.height;
+    expect(cardBottom).toBeLessThanOrEqual(linkBox.y);
+    expect(cardBottom).toBeGreaterThan(rowBox.y);
   });
 });

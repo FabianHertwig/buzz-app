@@ -38,7 +38,7 @@ qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 # Not "unstable": it builds the main webview as a child, and Wry then sends
 # Cmd shortcuts straight to the menu, so the page never sees Cmd+Z (tauri#9426).
-tauri = { version = "=2.13.0", features = [] }
+tauri = { version = "=2.13.1", features = [] }
 wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }
 buzzodz-plugins = { path = "../crates/plugin-manager", features = ["app"] }
 buzz-credential-store = { path = "../crates/credential-store" }
@@ -87,7 +87,7 @@ rusqlite = { version = "0.41", features = ["bundled"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 secp256k1 = { version = "0.33", features = ["std"] }
-tauri = { version = "=2.13.0", features = ["test"] }
+tauri = { version = "=2.13.1", features = ["test"] }
 rcgen = "0.14"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false }

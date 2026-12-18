@@ -17,6 +17,7 @@ import {
   verifiedProfileDiscovery,
 } from "./verified-profile";
 import { nativeSocket } from "./native-socket";
+import { RelayReadTooLarge } from "./errors";
 import { nativeIdentityEnabled } from "../identity/service";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -53,6 +54,7 @@ import {
   type PrivateRecord,
 } from "../channel-templates/model";
 import { parseEvents, type RelayWriter } from "./transport";
+import { MEMBERSHIP_AUTHORITY_EXTENSION } from "./membership-authority";
 import type { ChannelMedia } from "./store";
 import { communityGitRepository } from "../repos/git";
 import { validateLifecycleTemplate } from "./channel-lifecycle-protocol";
@@ -198,6 +200,11 @@ export async function nativeRelayRequest(
     if (signed && (response.status === 401 || response.status === 403))
       await announceRefusal(community, response);
     return response;
+  } catch (error) {
+    bounded.throwIfAborted();
+    if (path === "/query" && error === "Relay response is too large")
+      throw new RelayReadTooLarge();
+    throw error;
   } finally {
     if (id) bounded.removeEventListener("abort", cancel);
   }
@@ -331,6 +338,14 @@ async function nativeUpload(
       );
     };
     const result = await Promise.race([send(), aborted]);
+    // Only the native host can set this marker. Relay bodies cannot request software changes.
+    const localError = result.headers["x-buzz-preparation-error"];
+    if (
+      preparation &&
+      result.status === 503 &&
+      (localError === "broken_ffmpeg" || localError === "ffmpeg")
+    )
+      throw new UploadError(localError);
     return new Response(result.body, {
       status: result.status,
       headers: result.headers,
@@ -530,6 +545,9 @@ export async function connectNativeTransport(
   const channelIdentity =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("nip-cl");
+  const membershipAuthority =
+    Array.isArray(info.supported_extensions) &&
+    info.supported_extensions.includes(MEMBERSHIP_AUTHORITY_EXTENSION);
   const soloMemberRoleUpdates =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("buzz-solo-member-role");
@@ -1062,6 +1080,24 @@ export async function connectNativeTransport(
           throw new Error("Invalid reminder event");
         return event;
       },
+      async signDeletion(intent, signal) {
+        signal.throwIfAborted();
+        const event = eventDto(
+          await invoke<unknown>("relay_sign_reminder_deletion", { intent }),
+        );
+        signal.throwIfAborted();
+        const coordinate = `30300:${transport.viewer}:${intent.d}`;
+        const tagged = (name: string, value: string) =>
+          event.tags.some(([key, tag]) => key === name && tag === value);
+        if (
+          event.pubkey !== transport.viewer ||
+          event.kind !== 5 ||
+          !tagged("a", coordinate) ||
+          !tagged("k", "30300")
+        )
+          throw new Error("Invalid reminder deletion");
+        return event;
+      },
     },
     readState: {
       ...(readCommunity ? { communityId: readCommunity } : {}),
@@ -1207,6 +1243,7 @@ export async function connectNativeTransport(
     uploadAttachment: (file, signal, progress, usage) =>
       nativeAttachmentUpload(origin, file, signal, progress, usage),
     ...(channelIdentity ? { channelIdentity: true as const } : {}),
+    ...(membershipAuthority ? { membershipAuthority: true as const } : {}),
     ...(searchSort ? { searchSort: true as const } : {}),
     ...(directMessageAgents ? { directMessageAgents: true as const } : {}),
     ...(searchFrom ? { searchFrom: true as const } : {}),

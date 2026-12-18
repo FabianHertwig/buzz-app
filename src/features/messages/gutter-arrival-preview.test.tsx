@@ -30,6 +30,7 @@ import type {
 import type { ChannelMessage, ChannelWindow } from "../relay/contracts";
 import { createRelaySession } from "../relay/session";
 import { ChannelTimeline } from "./ChannelTimeline";
+import { ComposerSheet } from "./ComposerSheet";
 import {
   ARRIVAL_HOLD_BOUNDED_MS,
   ARRIVAL_HOLD_FULL_MS,
@@ -725,7 +726,7 @@ it("silently pauses on hover or mid-exit with zero extra UI, resumes with floor,
   expect(mark).toHaveAttribute("aria-expanded", "true");
 });
 
-it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams, and respects unfocused windows and reduced motion", () => {
+it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams, and respects document visibility and reduced motion", () => {
   const h = createHarness();
 
   // 3 consecutive arrivals on the same seam coalesce into one callout with newest 2 + "+1 earlier".
@@ -835,20 +836,21 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     within(activeAfterNewSeam[0] as HTMLElement).getByText("Fresh seam below"),
   ).toBeVisible();
 
-  // Dismiss via focused Escape, then verify unfocused window settles silently without replaying on focus return.
-  const activeItem = within(
-    requireElement<HTMLElement>('[data-gutter-arrival="active"]'),
-  ).getByRole("button");
-  activeItem.focus();
-  fireEvent.keyDown(activeItem, { key: "Escape" });
+  // A window switch leaves activeElement on the mark. The preview should
+  // keep counting down and the next arrival should still appear.
+  const mark = requireElement<HTMLButtonElement>(
+    '[data-preview-message-id="newer-seam"]',
+  );
+  mark.focus();
+  expect(mark).toHaveFocus();
   vi.spyOn(document, "hasFocus").mockReturnValue(false);
   fireEvent(window, new Event("blur"));
-  const whileBlurred = makeMessage("blurred-arrival", {
-    createdAt: 1792152040,
-    content: "Arrived while unfocused",
-    threadTitle: true,
+  expect(activeAfterNewSeam[0]).toBeVisible();
+  act(() => {
+    vi.advanceTimersByTime(5000);
   });
-  h.update([
+  expect(activeAfterNewSeam[0]).not.toBeInTheDocument();
+  const rows = [
     ...h.initialRows,
     b1,
     b2,
@@ -857,14 +859,56 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     b4,
     dividerChat,
     newerSeam,
-    whileBlurred,
-  ]);
-  expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
-  act(() => {
-    vi.advanceTimersByTime(2000);
+    makeMessage("blurred-arrival", {
+      createdAt: 1792152040,
+      content: "Arrived while unfocused",
+      threadTitle: true,
+    }),
+  ];
+  h.update(rows);
+  const blurredItem = screen.getByRole("button", {
+    name: /Open thread: Arrived while unfocused/,
   });
+  expect(blurredItem).toBeVisible();
+  act(() => {
+    vi.advanceTimersByTime(5000);
+  });
+  expect(blurredItem).not.toBeInTheDocument();
+
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
   fireEvent(window, new Event("focus"));
+  const visibleRows = [
+    ...rows,
+    makeMessage("visible-arrival", {
+      createdAt: 1792152045,
+      content: "Visible arrival",
+      threadTitle: true,
+    }),
+  ];
+  h.update(visibleRows);
+  const item = screen.getByRole("button", {
+    name: /Open thread: Visible arrival/,
+  });
+  item.focus();
+  expect(item).toHaveFocus();
+
+  // Hiding the document unmounts the focused card directly. The mark must
+  // receive focus before closing the native popover can reset it.
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(item).not.toBeInTheDocument();
+  expect(mark).toHaveFocus();
+  h.update([
+    ...visibleRows,
+    makeMessage("hidden-arrival", {
+      createdAt: 1792152050,
+      threadTitle: true,
+    }),
+  ]);
+  expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
   expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
 
   // Reduced motion omits the SVG rim sweep while still showing and auto-fading the callout.
@@ -880,6 +924,65 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     '[data-gutter-arrival="active"]',
   );
   expect(rmCallout.querySelector("[data-gutter-arrival-rim]")).toBeNull();
+});
+
+it("keeps previews beside a sibling sheet but dismisses them under a local scrim or a modal", async () => {
+  const h = createHarness();
+  const pane = h.view.container;
+  pane.setAttribute("data-overlay-boundary", "");
+  const sibling = render(<div />).container;
+  sibling.setAttribute("data-overlay-boundary", "");
+  const dock = sibling.appendChild(document.createElement("div"));
+  const composer = dock.appendChild(document.createElement("div"));
+  const sheet = (scrollBehind = false) => (
+    <ComposerSheet
+      open
+      onOpenChange={() => {}}
+      host={{ dock, composer }}
+      title="Details"
+      scrollBehind={scrollBehind}
+    >
+      Message details
+    </ComposerSheet>
+  );
+  const rows = [...h.initialRows];
+  const arrive = () => {
+    rows.push(
+      makeMessage(`arrival-${rows.length}`, {
+        threadTitle: true,
+        createdAt: 1792152020 + rows.length,
+      }),
+    );
+    h.update([...rows]);
+  };
+  const card = () => document.querySelector('[data-gutter-arrival="active"]');
+  arrive();
+  const reader = render(sheet());
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(card()).toBeVisible();
+  arrive();
+  expect(
+    within(
+      requireElement<HTMLElement>('[data-gutter-arrival="active"]'),
+    ).getAllByRole("button"),
+  ).toHaveLength(2);
+
+  await act(async () => {
+    pane.append(dock);
+  });
+  expect(card()).toBeNull();
+  arrive();
+  expect(card()).toBeNull();
+
+  reader.rerender(sheet(true));
+  arrive();
+  expect(card()).toBeVisible();
+  await act(async () => {
+    render(<div role="dialog" aria-modal="true" aria-label="Media viewer" />);
+  });
+  expect(card()).toBeNull();
+  arrive();
+  expect(card()).toBeNull();
 });
 
 it("baselines after refresh and presentation enablement and dismisses when pane is concealed", async () => {
@@ -939,17 +1042,21 @@ it("baselines after refresh and presentation enablement and dismisses when pane 
     content: "Live title after returning to tab",
     threadTitle: true,
   });
-  h.update([
+  const revealedRows = [
     ...h.initialRows,
     refreshed,
     liveAfterRefresh,
     whileConcealed,
     afterReveal,
-  ]);
+  ];
+  h.update(revealedRows);
   const callout = requireElement<HTMLElement>('[data-gutter-arrival="active"]');
   expect(
     within(callout).getByText("Live title after returning to tab"),
   ).toBeVisible();
+
+  h.update(revealedRows, { hasNewer: true });
+  expect(callout).not.toBeInTheDocument();
 
   // 3. Disabled presentation skips tracking and establishes a clean baseline when enabled.
   cleanup();
@@ -1235,4 +1342,403 @@ it("scopes Tab handoff to each timeline's own callout and preserves focused card
       name: /^Open thread: Pane B live arrival by /,
     }),
   );
+});
+
+it("coalesces a mixed viewer-title and verified-relay arrival onto the unified Bubbles mark and reveals the relay inline on click", () => {
+  setThreadTitlePresentation(SCOPE, CHANNEL, "gutter");
+  const owner = createRelaySession(null);
+  owners.push(owner);
+  const seed = [
+    makeMessage("mixed-seed", {
+      createdAt: 1792152000,
+      content: "Deployment status thread",
+    }),
+  ];
+  const view = render(<HarnessView session={owner.session} rows={seed} />);
+  // 1. Viewer-authored title arrives first.
+  const viewerTitle = makeMessage("mixed-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Release checklist",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView session={owner.session} rows={[...seed, viewerTitle]} />,
+  );
+  const singleCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(
+    within(singleCallout).getByRole("button", {
+      name: /^Open thread: Release checklist by /,
+    }),
+  ).toBeVisible();
+  // 2. A verified agent relay signed by the viewer joins the same run, shifting
+  //    the run onto the unified left mark and coalescing both arrivals together.
+  const relayRow = makeMessage("mixed-relay", {
+    authorId: VIEWER,
+    createdAt: 1792152012,
+    content: "Relayed for Nova\n\nStaging checks green\nAll 42 suites passed.",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...seed, viewerTitle, relayRow]}
+    />,
+  );
+  const burstCallout = screen.getByRole("group", { name: "2 new messages" });
+  expect(
+    within(burstCallout).getByRole("button", {
+      name: /^Open thread: Release checklist by /,
+    }),
+  ).toBeVisible();
+  const relayButton = within(burstCallout).getByRole("button", {
+    name: /^Show message: .*: Staging checks green$/,
+  });
+  expect(relayButton).toBeVisible();
+  expect(within(burstCallout).queryByText("Relayed for Nova")).toBeNull();
+  // 3. Clicking the relay arrival item dismisses the callout and reveals the
+  //    relay body inline inside the expanded gutter tray.
+  fireEvent.click(relayButton);
+  expect(screen.queryByRole("group", { name: "2 new messages" })).toBeNull();
+  const tray = screen.getByRole("region", { name: "2 updates" });
+  expect(within(tray).getByText(/All 42 suites passed\./)).toBeVisible();
+  // 4. Close the tray, then deliver a new viewer-authored title into the now
+  //    mixed run: it still surfaces a live arrival callout on the unified mark.
+  fireEvent.click(screen.getByRole("button", { name: "2 updates" }));
+  const followUpTitle = makeMessage("mixed-viewer-followup", {
+    authorId: VIEWER,
+    createdAt: 1792152020,
+    content: "Production sign-off",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...seed, viewerTitle, relayRow, followUpTitle]}
+    />,
+  );
+  const followUpCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(
+    within(followUpCallout).getByRole("button", {
+      name: /^Open thread: Production sign-off by /,
+    }),
+  ).toBeVisible();
+});
+
+it("keeps keyboard focus across side changes when a verified relay joins an active viewer title, coalesces same-batch mixed arrivals, and keeps unverified relay notices intact", () => {
+  setThreadTitlePresentation(SCOPE, CHANNEL, "gutter");
+  const owner = createRelaySession(null);
+  owners.push(owner);
+  const seed = [
+    makeMessage("focus-seed", {
+      createdAt: 1792152000,
+      content: "Launch coordination",
+    }),
+  ];
+  const view = render(<HarnessView session={owner.session} rows={seed} />);
+  // 0. An unverified relayed title keeps its notice intact in the live arrival callout.
+  const unverifiedTitle = makeMessage("unverified-notice", {
+    authorId: PEER,
+    createdAt: 1792152005,
+    content: "Relayed for Nova\n\nUnverified title headline",
+    threadTitle: true,
+    threadTitleFromEdit: true,
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: false,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView session={owner.session} rows={[...seed, unverifiedTitle]} />,
+  );
+  const unverifiedCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(
+    within(unverifiedCallout).getByRole("button", {
+      name: /^Open thread: Relayed for Nova by /,
+    }),
+  ).toBeVisible();
+  expect(
+    within(unverifiedCallout).getByText("Unverified title headline"),
+  ).toBeVisible();
+  const focusSeparator = makeMessage("focus-separator", {
+    createdAt: 1792152008,
+    content: "Moving to release cut",
+  });
+  const baseRows = [...seed, unverifiedTitle, focusSeparator];
+  view.rerender(<HarnessView session={owner.session} rows={baseRows} />);
+  // 1. Viewer's title arrives, user focuses its mark and Tabs into the callout.
+  const viewerTitle = makeMessage("focus-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Cut release branch",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView session={owner.session} rows={[...baseRows, viewerTitle]} />,
+  );
+  const initialMark = screen.getByRole("button", {
+    name: /thread: Cut release branch$/,
+  });
+  initialMark.focus();
+  expect(initialMark).toHaveFocus();
+  fireEvent.keyDown(initialMark, { key: "Tab" });
+  const titleCalloutButton = within(
+    screen.getByRole("group", { name: /^New message from / }),
+  ).getByRole("button", {
+    name: /^Open thread: Cut release branch by /,
+  });
+  expect(titleCalloutButton).toHaveFocus();
+  // 2. A verified relay joins the run, shifting the run to the unified left
+  //    mark: keyboard focus remains on the callout item and Escape returns
+  //    focus to the surviving unified mark button.
+  const relayRow = makeMessage("focus-relay", {
+    authorId: VIEWER,
+    createdAt: 1792152012,
+    content: "Relayed for Nova\n\nArtifact build uploaded",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...baseRows, viewerTitle, relayRow]}
+    />,
+  );
+  const burstCallout = screen.getByRole("group", { name: "2 new messages" });
+  expect(
+    within(burstCallout).getByRole("button", {
+      name: /^Open thread: Cut release branch by /,
+    }),
+  ).toHaveFocus();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByRole("group", { name: "2 new messages" })).toBeNull();
+  const unifiedMark = screen.getByRole("button", { name: "2 updates" });
+  expect(unifiedMark).toHaveFocus();
+
+  // 3. Focusing the viewer mark directly, then having a verified relay join
+  //    transfers focus cleanly to the surviving unified mark button.
+  const divider = makeMessage("focus-divider", {
+    createdAt: 1792152020,
+    content: "Break run",
+  });
+  const secondViewerTitle = makeMessage("focus-viewer-2", {
+    authorId: VIEWER,
+    createdAt: 1792152030,
+    content: "Tag v1.2",
+    threadTitle: true,
+  });
+  const baseWithDivider = [...baseRows, viewerTitle, relayRow, divider];
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...baseWithDivider, secondViewerTitle]}
+    />,
+  );
+  const viewerMark = screen.getByRole("button", { name: /thread: Tag v1\.2$/ });
+  viewerMark.focus();
+  expect(viewerMark).toHaveFocus();
+  const secondRelay = makeMessage("focus-relay-2", {
+    authorId: VIEWER,
+    createdAt: 1792152032,
+    content: "Relayed for Nova\n\nChecksums published",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...baseWithDivider, secondViewerTitle, secondRelay]}
+    />,
+  );
+  const survivingMarks = screen.getAllByRole("button", { name: "2 updates" });
+  expect(survivingMarks.at(-1)).toHaveFocus();
+
+  // 4. Same-batch mixed arrival [relay, viewerTitle] ending in the viewer's
+  //    title shows both items together in the unified live callout.
+  const divider2 = makeMessage("batch-divider", {
+    createdAt: 1792152040,
+    content: "Next stage",
+  });
+  const beforeBatch = [
+    ...baseWithDivider,
+    secondViewerTitle,
+    secondRelay,
+    divider2,
+  ];
+  view.rerender(<HarnessView session={owner.session} rows={beforeBatch} />);
+  const batchRelay = makeMessage("batch-relay", {
+    authorId: VIEWER,
+    createdAt: 1792152050,
+    content: "Relayed for Nova\n\nCanary verified",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  const batchViewerTitle = makeMessage("batch-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152051,
+    content: "Promote canary",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...beforeBatch, batchRelay, batchViewerTitle]}
+    />,
+  );
+  const batchCallout = screen.getByRole("group", { name: "2 new messages" });
+  expect(
+    within(batchCallout).getByRole("button", {
+      name: /^Show message: .*: Canary verified$/,
+    }),
+  ).toBeVisible();
+  expect(
+    within(batchCallout).getByRole("button", {
+      name: /^Open thread: Promote canary by /,
+    }),
+  ).toBeVisible();
+
+  // 5. Reverse split: an older peer title shares a unified left mark with a
+  //    live [viewerTitle, relay] arrival; when the relay receives a reply and
+  //    moves inline, the remaining run splits into left + right marks while
+  //    keeping the live callout open, focused on the viewer's title, and
+  //    returning Escape focus to the viewer's right mark.
+  const splitOwner = createRelaySession(null);
+  owners.push(splitOwner);
+  const splitSeed = [
+    makeMessage("split-peer-title", {
+      authorId: PEER,
+      createdAt: 1792152000,
+      content: "Earlier peer thread",
+      threadTitle: true,
+    }),
+  ];
+  view.unmount();
+  const splitView = render(
+    <HarnessView session={splitOwner.session} rows={splitSeed} />,
+  );
+  const splitViewerTitle = makeMessage("split-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Hotfix checklist",
+    threadTitle: true,
+  });
+  const splitRelay = makeMessage("a".repeat(64), {
+    authorId: VIEWER,
+    createdAt: 1792152012,
+    content: "Relayed for Nova\n\nHotfix verified",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  splitView.rerender(
+    <HarnessView
+      session={splitOwner.session}
+      rows={[...splitSeed, splitViewerTitle, splitRelay]}
+    />,
+  );
+  const splitUnifiedMark = screen.getByRole("button", { name: "3 updates" });
+  splitUnifiedMark.focus();
+  fireEvent.keyDown(splitUnifiedMark, { key: "Tab" });
+  const splitViewerItem = within(
+    screen.getByRole("group", { name: "2 new messages" }),
+  ).getByRole("button", {
+    name: /^Open thread: Hotfix checklist by /,
+  });
+  expect(splitViewerItem).toHaveFocus();
+  // Relay gets its first reply and moves inline, splitting the run into two marks.
+  splitView.rerender(
+    <HarnessView
+      session={splitOwner.session}
+      rows={[...splitSeed, splitViewerTitle, { ...splitRelay, replyCount: 1 }]}
+    />,
+  );
+  const splitCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(splitCallout).toBeVisible();
+  expect(
+    within(splitCallout).getByRole("button", {
+      name: /^Open thread: Hotfix checklist by /,
+    }),
+  ).toHaveFocus();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(
+    screen.queryByRole("group", { name: /^New message from / }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: /thread: Hotfix checklist$/ }),
+  ).toHaveFocus();
+
+  // 6. Lone live relay leaving a settled mark restores focus to the surviving
+  //    mark when the relay gets its first reply and moves inline.
+  const loneOwner = createRelaySession(null);
+  owners.push(loneOwner);
+  const loneSeed = [
+    makeMessage("lone-settled-title", {
+      authorId: PEER,
+      createdAt: 1792152000,
+      content: "Settled release notes",
+      threadTitle: true,
+    }),
+  ];
+  splitView.unmount();
+  const loneView = render(
+    <HarnessView session={loneOwner.session} rows={loneSeed} />,
+  );
+  const loneRelay = makeMessage("b".repeat(64), {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Relayed for Nova\n\nLone relay status",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  loneView.rerender(
+    <HarnessView session={loneOwner.session} rows={[...loneSeed, loneRelay]} />,
+  );
+  const loneMark = screen.getByRole("button", { name: "2 updates" });
+  loneMark.focus();
+  fireEvent.keyDown(loneMark, { key: "Tab" });
+  expect(
+    within(screen.getByRole("group", { name: /^New message from / })).getByRole(
+      "button",
+      { name: /^Show message: .*: Lone relay status$/ },
+    ),
+  ).toHaveFocus();
+  loneView.rerender(
+    <HarnessView
+      session={loneOwner.session}
+      rows={[...loneSeed, { ...loneRelay, replyCount: 1 }]}
+    />,
+  );
+  expect(
+    screen.queryByRole("group", { name: /^New message from / }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: /thread: Settled release notes$/ }),
+  ).toHaveFocus();
 });

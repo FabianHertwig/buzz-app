@@ -71,6 +71,15 @@ const answer = (pick: string, probabilities: Record<string, number>) => ({
 
 const defaultPages: RegisteredPage[] = [
   {
+    key: "example.archive/detail",
+    pluginId: "example.archive",
+    id: "detail",
+    title: "Archived Detail",
+    revision: "one",
+    searchable: false,
+    component: () => null,
+  },
+  {
     key: "buzz.reminders/reminders",
     pluginId: "buzz.reminders",
     revision: "bundled",
@@ -506,7 +515,7 @@ test("without a community, hosted invalid_request falls back to local page match
   await vi.waitFor(() => expect(listens).toHaveLength(1));
 
   const field = screen.getByRole("searchbox", { name: "Where to" });
-  fireEvent.change(field, { target: { value: "design" } });
+  fireEvent.change(field, { target: { value: "Archived Detail" } });
   fireEvent.keyDown(field, { key: "Enter" });
   expect(
     await screen.findByText(

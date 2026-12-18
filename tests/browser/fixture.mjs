@@ -114,6 +114,8 @@ export const test = base.extend({
   threadUnreadMentions: [false, { option: true }],
   threadUnreadJoined: [false, { option: true }],
   threadUnreadOwnedRoot: [true, { option: true }],
+  // Without it, the nested reply counts only in the viewer's own thread.
+  threadUnreadDescendantMention: [true, { option: true }],
   // Newer top-level alpha rows put the threadUnread roots beyond the head page.
   threadUnreadNewerRows: [0, { option: true }],
   exactMessages: [false, { option: true }],
@@ -206,6 +208,7 @@ export const test = base.extend({
   companionFixture: [false, { option: true, scope: "worker" }],
   // Off builds the production channel settings, without Diagnostics.
   diagnostics: [true, { option: true, scope: "worker" }],
+  publisherCatalog: [null, { option: true, scope: "worker" }],
   compiledApp: [buildApp, { scope: "worker" }],
   app: async (
     {
@@ -238,6 +241,7 @@ export const test = base.extend({
       threadUnreadMentions,
       threadUnreadJoined,
       threadUnreadOwnedRoot,
+      threadUnreadDescendantMention,
       threadUnreadNewerRows,
       exactMessages,
       openSearch,
@@ -1099,8 +1103,9 @@ export const test = base.extend({
             ["h", "alpha"],
             ["e", root.id.toUpperCase(), "", "root"],
             ["e", broadcast.id.toUpperCase(), "", "reply"],
-            // Nested under the peer's reply, so only the mention makes it count.
-            ["p", viewer],
+            // Nested under the peer's reply, so only the mention makes it
+            // count, outside the viewer's own thread.
+            ...(threadUnreadDescendantMention ? [["p", viewer]] : []),
           ],
           "Broadcast descendant",
           peerKey,
@@ -2992,22 +2997,25 @@ export const test = base.extend({
         preview: { host: "127.0.0.1", port: 0, strictPort: true },
       });
       const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
-      // Intercept only other origins. A same-origin passthrough here would race
-      // page.unroute(): Playwright continues a removed page route's in-flight
-      // request itself, so a later continue() reports "Route is already handled!".
-      await context.route(
-        (url) => url.origin !== origin,
-        (route) => {
-          report.unexpected.push(
-            `Blocked external request: ${route.request().url()}`,
-          );
-          return route.abort();
-        },
-      );
-      await context.routeWebSocket("**/*", (socket) => {
-        report.unexpected.push(`Blocked WebSocket: ${socket.url()}`);
-        socket.close();
-      });
+      const isolate = async (target) => {
+        // Intercept only other origins. A same-origin passthrough here would race
+        // page.unroute(): Playwright continues a removed page route's in-flight
+        // request itself, so a later continue() reports "Route is already handled!".
+        await target.route(
+          (url) => url.origin !== origin,
+          (route) => {
+            report.unexpected.push(
+              `Blocked external request: ${route.request().url()}`,
+            );
+            return route.abort();
+          },
+        );
+        await target.routeWebSocket("**/*", (socket) => {
+          report.unexpected.push(`Blocked WebSocket: ${socket.url()}`);
+          socket.close();
+        });
+      };
+      await isolate(context);
       watchedPages.push(watchPageErrors(page));
       report.errors = watchedPages[0].errors;
       const unexplainedPageErrors = () =>
@@ -3046,111 +3054,117 @@ export const test = base.extend({
           });
         }
       });
-      // General feature journeys can hold startup data indefinitely. Keep the
-      // launch view in dedicated startup journeys so those fixtures can still
-      // exercise the feature under test.
-      if (!launchAnimation)
-        await page.addInitScript(() => {
-          const observer = new MutationObserver(() => {
-            const launch = document.getElementById("buzz-launch");
-            if (!launch) return;
-            launch.remove();
-            const root = document.getElementById("root");
-            root?.removeAttribute("inert");
-            root?.removeAttribute("aria-hidden");
-            const toastRoot = document.getElementById("buzz-toast-root");
-            toastRoot?.removeAttribute("inert");
-            toastRoot?.removeAttribute("aria-hidden");
-            observer.disconnect();
+      const seedPage = async (target) => {
+        // General feature journeys can hold startup data indefinitely. Keep the
+        // launch view in dedicated startup journeys so those fixtures can still
+        // exercise the feature under test.
+        if (!launchAnimation)
+          await target.addInitScript(() => {
+            const observer = new MutationObserver(() => {
+              const launch = document.getElementById("buzz-launch");
+              if (!launch) return;
+              launch.remove();
+              const root = document.getElementById("root");
+              root?.removeAttribute("inert");
+              root?.removeAttribute("aria-hidden");
+              const toastRoot = document.getElementById("buzz-toast-root");
+              toastRoot?.removeAttribute("inert");
+              toastRoot?.removeAttribute("aria-hidden");
+              observer.disconnect();
+            });
+            observer.observe(document, { childList: true, subtree: true });
           });
-          observer.observe(document, { childList: true, subtree: true });
-        });
-      if (threadPlacement !== "inline")
-        await seedThreadPlacement(page, threadPlacement);
-      if (!threadIntro)
-        await page.addInitScript((viewer) => {
-          localStorage.setItem(
-            `buzz.seen.v1:${viewer}:buzz.channels/inline-thread-intro`,
-            "1",
+        if (threadPlacement !== "inline")
+          await seedThreadPlacement(target, threadPlacement);
+        if (!threadIntro)
+          await target.addInitScript((viewer) => {
+            localStorage.setItem(
+              `buzz.seen.v1:${viewer}:buzz.channels/inline-thread-intro`,
+              "1",
+            );
+          }, viewer);
+        if (!missedAlertReminder)
+          await target.addInitScript(() => {
+            // Shown in the far future, so even a journey's moved clock is within its week.
+            localStorage.setItem(
+              "buzz-notification-reminder.v1",
+              "8640000000000000",
+            );
+          });
+        // The sidebar tour and grip tip stay away unless a journey opts in, so
+        // test viewers see the new sidebar as a new account does. Only the
+        // fixture's page: journeys that open their own check untouched storage.
+        if (!sidebarTour)
+          await target.addInitScript(
+            ({ viewer, keys }) => {
+              for (const key of keys)
+                localStorage.setItem(`buzz.seen.v1:${viewer}:${key}`, "1");
+            },
+            { viewer, keys: [sidebarTourKey, gripTipKey] },
           );
-        }, viewer);
-      if (!missedAlertReminder)
-        await page.addInitScript(() => {
-          // Shown in the far future, so even a journey's moved clock is within its week.
-          localStorage.setItem(
-            "buzz-notification-reminder.v1",
-            "8640000000000000",
-          );
-        });
-      // The sidebar tour and grip tip stay away unless a journey opts in, so
-      // test viewers see the new sidebar as a new account does. Only the
-      // fixture's page: journeys that open their own check untouched storage.
-      if (!sidebarTour)
-        await page.addInitScript(
-          ({ viewer, keys }) => {
-            for (const key of keys)
-              localStorage.setItem(`buzz.seen.v1:${viewer}:${key}`, "1");
+        await target.addInitScript(
+          ({
+            viewer,
+            profilePicture,
+            iconCongestion,
+            savedCommunities,
+            enabledPlugins,
+          }) => {
+            // Model fresh plugin choices before seeding an existing community.
+            // Feature journeys opt in once; reloads retain later user choices.
+            if (!localStorage.getItem("buzzodz.plugins.v1"))
+              localStorage.setItem(
+                "buzzodz.plugins.v1",
+                JSON.stringify({
+                  version: 3,
+                  enabled: {
+                    "buzz.reminders": false,
+                    "buzz.workflows": false,
+                    ...Object.fromEntries(
+                      enabledPlugins.map((id) => [id, true]),
+                    ),
+                  },
+                }),
+              );
+            const key = `buzz-client.v1:${viewer}`;
+            if (!localStorage.getItem(key))
+              localStorage.setItem(
+                key,
+                JSON.stringify({
+                  profile: { name: "Browser Fixture", picture: profilePicture },
+                  memberships: iconCongestion
+                    ? [
+                        { id: "primary", name: "Primary" },
+                        { id: "secondary", name: "Secondary" },
+                        ...Array.from(
+                          {
+                            length:
+                              iconCongestion === true ? 6 : iconCongestion,
+                          },
+                          (_, index) => ({
+                            id: `https://saved-${index}.example`,
+                            name: `Saved ${index}`,
+                          }),
+                        ),
+                      ]
+                    : [
+                        { id: "primary", name: "Primary" },
+                        { id: "secondary", name: "Secondary" },
+                      ].filter(({ id }) => savedCommunities.includes(id)),
+                  selected: "primary",
+                }),
+              );
           },
-          { viewer, keys: [sidebarTourKey, gripTipKey] },
+          {
+            viewer,
+            profilePicture,
+            iconCongestion,
+            savedCommunities,
+            enabledPlugins,
+          },
         );
-      await page.addInitScript(
-        ({
-          viewer,
-          profilePicture,
-          iconCongestion,
-          savedCommunities,
-          enabledPlugins,
-        }) => {
-          // Model fresh plugin choices before seeding an existing community.
-          // Feature journeys opt in once; reloads retain later user choices.
-          if (!localStorage.getItem("buzzodz.plugins.v1"))
-            localStorage.setItem(
-              "buzzodz.plugins.v1",
-              JSON.stringify({
-                version: 3,
-                enabled: {
-                  "buzz.reminders": false,
-                  "buzz.workflows": false,
-                  ...Object.fromEntries(enabledPlugins.map((id) => [id, true])),
-                },
-              }),
-            );
-          const key = `buzz-client.v1:${viewer}`;
-          if (!localStorage.getItem(key))
-            localStorage.setItem(
-              key,
-              JSON.stringify({
-                profile: { name: "Browser Fixture", picture: profilePicture },
-                memberships: iconCongestion
-                  ? [
-                      { id: "primary", name: "Primary" },
-                      { id: "secondary", name: "Secondary" },
-                      ...Array.from(
-                        {
-                          length: iconCongestion === true ? 6 : iconCongestion,
-                        },
-                        (_, index) => ({
-                          id: `https://saved-${index}.example`,
-                          name: `Saved ${index}`,
-                        }),
-                      ),
-                    ]
-                  : [
-                      { id: "primary", name: "Primary" },
-                      { id: "secondary", name: "Secondary" },
-                    ].filter(({ id }) => savedCommunities.includes(id)),
-                selected: "primary",
-              }),
-            );
-        },
-        {
-          viewer,
-          profilePicture,
-          iconCongestion,
-          savedCommunities,
-          enabledPlugins,
-        },
-      );
+      };
+      await seedPage(page);
       await use({
         mediaFiles,
         sign: (template) => finalizeEvent(template, userKey),
@@ -3188,6 +3202,13 @@ export const test = base.extend({
         membershipSnapshot(role) {
           expect(["owner", "admin", "member"]).toContain(role);
           return sign(13534, [["member", viewer, role]], "", relayKey);
+        },
+        // A new browser process needs the same relay, viewer and network fence,
+        // but gets its view data from the profile, never from this setup.
+        async preparePage(target) {
+          await isolate(target.context());
+          await seedPage(target);
+          watchedPages.push(watchPageErrors(target));
         },
         origin,
         report,

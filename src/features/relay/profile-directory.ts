@@ -9,6 +9,7 @@ import {
   verifiedProfileSubject,
   type VerifiedProfileAuthority,
   type VerifiedProfileFilter,
+  type VerifiedProfileResume,
   type VerifiedProfileSink,
 } from "./verified-profile";
 import { retryRead } from "./read-retry";
@@ -105,6 +106,12 @@ export interface ProfileQueries {
 /** Authors per profile read, the reader's largest page. A page that fills it
  * may have left out authors who do have a profile. */
 const PROFILE_PAGE = 500;
+const PUBKEY = /^[0-9a-f]{64}$/;
+/** The distinct asked-for identities that can have a profile. The relay
+ * refuses a whole read for one author it cannot parse, which would leave every
+ * other name on that page unread. */
+const profileIds = (ids: readonly string[]) =>
+  [...new Set(ids)].filter((id) => typeof id === "string" && PUBKEY.test(id));
 /** The longest a live-delivered want waits before its first read. */
 export const LIVE_READ_JITTER_MS = 2000;
 /** How long a released reservation holds the limit up. */
@@ -126,9 +133,9 @@ export function createProfileDirectory(
       | ((signal: AbortSignal) => Promise<VerifiedProfileAuthority | null>)
       | undefined;
     subscribe(
-      filter: VerifiedProfileFilter,
+      filters: readonly VerifiedProfileFilter[],
       sink: VerifiedProfileSink,
-    ): (() => void) | undefined;
+    ): (() => VerifiedProfileResume | undefined) | undefined;
   },
   archives?: Pick<IdentityArchives, "snapshot" | "subscribe" | "ensure">,
   statuses?: {
@@ -533,7 +540,7 @@ export function createProfileDirectory(
   }
   async function ensureLive(ids: readonly string[], withStatuses: boolean) {
     if (closed) throw new DOMException("Session closed", "AbortError");
-    const unique = [...new Set(ids)];
+    const unique = profileIds(ids);
     if (unique.length > limit)
       throw new Error("Profile request exceeds the directory budget");
     const claim = withStatuses ? statuses?.prefetch(unique) : undefined;
@@ -586,7 +593,7 @@ export function createProfileDirectory(
     promote = true,
   ) {
     if (closed) throw new DOMException("Session closed", "AbortError");
-    const unique = [...new Set(ids)];
+    const unique = profileIds(ids);
     // Someone asks for a waiting identity outside the delay: read now.
     if (promote && liveWait && unique.some((id) => liveWait?.ids.has(id)))
       startLive();

@@ -31,6 +31,9 @@ token or other secret in one**. Open-source builds leave them all unset.
 | `BUZZ_BUILDERLAB_APPS_DOMAIN` | The Apps cookie domain for in-app SSO, for Builderlab deployments other than the public one. Empty disables SSO. |
 | `BUZZ_BUILDERLAB_APPS_CONTROL_PLANE` | The Apps control plane origin, for deployments the built-in table doesn't list. |
 | `BUZZ_BUILD_MANAGED_PLUGINS_URL` | An `https` URL of a version 1 [managed plugin policy](managed-plugins.md#packaged-policy), used when no `managed-plugins.json` exists. |
+| `BUZZ_BUILD_PLUGIN_CATALOG_URL` | Optional [HTTPS publisher manifest](#marketplace-publisher-manifest) for the desktop Marketplace catalog and optional install counts. Desktop distributions with video demos must allow their media path in `app.security.csp` using a Tauri `--config` override. |
+| `BUZZ_BUILD_PLUGIN_CATALOG_NAME` | Optional heading for the configured Marketplace catalog. Defaults to **Publisher Plugins**. |
+| `BUZZ_BUILD_PLUGIN_CATALOG_LEGACY_ID` | Optional plugin ID whose old `marketplace` page and listing links should open the configured catalog. |
 | `BUZZ_BUILD_INSTALL_ONLY_RECOMMENDATIONS` | JSON source/id selectors for [install-only plugin recommendations](managed-plugins.md#install-only-recommendations), including local and cached policies. |
 | `BUZZ_BUILD_RELAY_POLICY` | A [relay trust policy](#relay-trust-policy): the pinned community and the additional relays allowed. Vite and Cargo read it only from the build command's environment. |
 | `BUZZ_BUILD_REPOSITORY_ACCESS` | Default [repository access rules](repository-access.md#default-rules). |
@@ -47,6 +50,28 @@ and [`BUZZ_DEV_FIRST_RUN_ACCOUNT`](#first-run-account-seed-development).
 `BUZZ_BUILD_AGENT_ENV`, `BUZZ_BUILD_BUZZ_AGENT_PROVIDER`,
 `BUZZ_BUILD_AGENT_ACCESS_OWNER_ONLY` and `BUZZ_OWNER_MCP_COMMUNITIES` are no
 longer read. Remove them.
+
+## Marketplace publisher manifest
+
+Set `BUZZ_BUILD_PLUGIN_CATALOG_URL` to a static HTTPS JSON file such as
+`https://plugins.example/marketplace.json`. Omit credentials, queries and
+fragments. The distributor resolves its storage provider’s latest files and
+publishes the manifest after uploading them. For example, replace the
+placeholders below with the 64 hex digits of each file’s SHA-256 digest.
+
+```json
+{
+  "catalog": { "path": "catalog/latest.json", "sha256": "<catalog digest>" },
+  "installs": { "path": "stats/counts.json", "sha256": "<counts digest>" }
+}
+```
+
+Only `catalog` is required. Omit `installs` when popularity data is unavailable.
+Paths are relative to the manifest directory. Use ASCII letters, digits,
+`-`, `_`, `.` and `~` in path segments, with no empty, `.` or `..` segments.
+Buzz follows no redirects and verifies each file before reading its JSON.
+The manifest limit is 16 KiB and each feed limit is 8 MiB. Use immutable file
+names when possible so cached manifests keep working across releases.
 
 ## Relay trust policy
 
@@ -160,7 +185,10 @@ descriptor is public routing data, version 2:
 - `launcher_client`: optional, defaults to `"buzz"`.
 - `headers`: a lowercase header name for each context field. Buzz strips any
   incoming header matching these names or `reserved_prefixes` (up to 4) before
-  adding its own.
+  adding its own. `trigger` is optional: when named, each turn's requests
+  carry what started the turn (`mention`, `watch`, `timer`, `source`,
+  `plugin`, `attention` or `catch-up`). Name it only once the gateway accepts
+  that header.
 - `upstreams`: a base path per harness (`claude-code`, `goose`, `codex`, `pi`).
   A harness without one keeps the user's own setup. `pi-databricks` is a
   pass-through for Pi's Databricks provider: Pi sends that provider's own

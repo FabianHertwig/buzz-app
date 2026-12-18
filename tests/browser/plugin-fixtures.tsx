@@ -27,8 +27,66 @@ import type { RelayData } from "../../src/features/relay/service";
 import { ModelPicker } from "../../src/features/agents/ModelPicker";
 import { PanelSubview } from "../../src/features/panels/PanelSubview";
 import { FolderOpenIcon } from "../../src/shared/design-system/icons";
+import { Dialog } from "../../src/shared/design-system/ui/Dialog";
+import { Button } from "../../src/shared/design-system/ui/Button";
+import type { SidebarCardBodyProps } from "../../src/features/channel-navigation/sidebar-sections-service";
 import type { PanelProps } from "../../src/features/panels/service";
 import type { NotificationInput } from "../../src/features/notifications/service";
+
+const fixtureBuilds = [
+  { id: "main", label: "main", status: "Passing" },
+  { id: "release", label: "release/1.2", status: "Failing" },
+  { id: "docs", label: "docs-refresh", status: "Passing" },
+];
+
+/** A card body that offers "Edit filter…" from its header's menu. */
+function MenuCardFixture({ Row, setMenuActions }: SidebarCardBodyProps) {
+  const [failingOnly, setFailingOnly] = useState(false);
+  const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    setMenuActions?.([
+      { id: "edit", label: "Edit filter…", onSelect: () => setEditing(true) },
+    ]);
+    return () => setMenuActions?.([]);
+  }, [setMenuActions]);
+  return (
+    <>
+      <p>Showing: {failingOnly ? "Failing only" : "All builds"}</p>
+      {fixtureBuilds
+        .filter((build) => !failingOnly || build.status === "Failing")
+        .map((build) => (
+          <Row
+            key={build.id}
+            label={build.label}
+            trailing={build.status}
+            destination={{
+              version: 1,
+              kind: "page",
+              pluginId: "buzz.channels",
+              pageId: "channels",
+            }}
+          />
+        ))}
+      <Dialog
+        open={editing}
+        onOpenChange={setEditing}
+        title="Edit filter"
+        actions={
+          <Button
+            onClick={() => {
+              setFailingOnly(true);
+              setEditing(false);
+            }}
+          >
+            Failing only
+          </Button>
+        }
+      >
+        <p>Choose which builds this card shows.</p>
+      </Dialog>
+    </>
+  );
+}
 
 function DrillInFixture({ target, context }: PanelProps) {
   const [log, setLog] = useState(false);
@@ -102,6 +160,8 @@ declare global {
     fixtureHeaderlessCard?: boolean;
     /** Adds headerless and titled sidebar cards registered with `padding: false`. */
     fixtureUnpaddedCards?: boolean;
+    /** Adds a sidebar card whose body puts an item in its header's menu. */
+    fixtureMenuCard?: boolean;
     delayFixture?: { started: boolean; release?: () => void };
     stopFixtureDependency?: () => Promise<void>;
     startFixtureDependency?: () => void;
@@ -256,6 +316,23 @@ function messageLinkFixture(
 }
 
 export const fixturePlugins: readonly BundledPlugin[] = [
+  {
+    manifest: { id: "fixture.toolbar", name: "Toolbar fixture", apiVersion: 1 },
+    enabledByDefault: false,
+    module: {
+      inject: ["navigationToolbar"],
+      apply(ctx) {
+        for (let index = 1; index <= 24; index++) {
+          ctx.navigationToolbar?.register({
+            id: `tool-${index}`,
+            title: `Tool ${index}`,
+            icon: <FolderOpenIcon />,
+            content: () => <p>Plugin panel {index}</p>,
+          });
+        }
+      },
+    },
+  },
   messageLinkFixture("fixture.message-link", "Message link fixture", true),
   messageLinkFixture(
     "fixture.message-link-only",
@@ -533,6 +610,12 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             header: false,
             component: AgendaCardFixture,
           });
+        if (window.fixtureMenuCard)
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "builds",
+            title: "Builds",
+            component: MenuCardFixture,
+          });
         if (window.fixtureUnpaddedCards) {
           ctx.reflect.get("sidebarSections")?.registerCard?.({
             id: "bleed-scene",
@@ -583,7 +666,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
     },
     enabledByDefault: false,
     module: {
-      inject: ["pages"],
+      inject: ["pages", "relay"],
       apply(ctx) {
         for (const [id, title, placement] of [
           ["wide", "A deliberately long topbar destination", "topbar"],
@@ -601,7 +684,42 @@ export const fixturePlugins: readonly BundledPlugin[] = [
           id: "listed",
           title: "Listed destination",
           primary: true,
-          component: () => <h1>Listed destination</h1>,
+          component: function ChannelList() {
+            const { session } = useSyncExternalStore(
+              ctx.relay.subscribe,
+              ctx.relay.snapshot,
+            );
+            const rows = ctx.reflect.get("sidebarRows");
+            const target = { session, channelId: "beta" };
+            return (
+              <>
+                <h1>Listed destination</h1>
+                <button
+                  type="button"
+                  onContextMenu={(event) => {
+                    if (
+                      rows?.openChannelMenu?.(
+                        target,
+                        event.currentTarget,
+                        event,
+                      )
+                    )
+                      event.preventDefault();
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      (event.key === "ContextMenu" ||
+                        (event.shiftKey && event.key === "F10")) &&
+                      rows?.openChannelMenu?.(target, event.currentTarget)
+                    )
+                      event.preventDefault();
+                  }}
+                >
+                  Saved channel
+                </button>
+              </>
+            );
+          },
         });
         ctx.pages.register({
           id: "sidebar",
@@ -775,6 +893,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   trailing?: "none" | "short" | "long";
                   aside?: AsideSize;
                   hold?: boolean;
+                  embeddedChannel?: string;
                   /** The message the trailing card is about. */
                   source?: WorkspaceMessageTarget;
                   /** Each item gets its own workspace, as an item page does. */
@@ -782,6 +901,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                 })
               : undefined;
           // A page confirming its target holds replies until it releases them.
+          const [innerHold, setInnerHold] = useState(true);
           const [replyHold, setReplyHold] = useState<boolean>();
           useEffect(() => {
             window.fixtureReplyHold = setReplyHold;
@@ -792,6 +912,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
           const held =
             ctx.conversation.workspaceSlots?.replyHold === true &&
             (replyHold ?? !!params?.hold);
+          const embeddedChannel = params?.embeddedChannel;
           const trailing = params?.trailing;
           // A plugin adds or removes its aside in place, as its content arrives.
           const [shownAside, setShownAside] = useState<AsideSize | null>();
@@ -817,6 +938,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               hold: ___,
               item: ____,
               source: _____,
+              embeddedChannel: ______,
               ...target
             } = params;
             return target;
@@ -887,6 +1009,36 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   session={connection.session}
                   scope={connection.scope}
                   label="Transcript fixture"
+                  body={
+                    embeddedChannel
+                      ? () => (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              flex: 1,
+                              minHeight: 0,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setInnerHold(false)}
+                            >
+                              Confirm reader
+                            </button>
+                            <Workspace
+                              id="inner-reader"
+                              embedded
+                              session={connection.session}
+                              scope={connection.scope}
+                              label="Embedded conversation"
+                              target={{ channelId: embeddedChannel }}
+                              replyHold={innerHold}
+                            />
+                          </div>
+                        )
+                      : undefined
+                  }
                   target={target as PageTabTarget}
                   ref={workspace}
                   {...(held ? { replyHold: true } : {})}
@@ -1098,14 +1250,17 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             </p>
           ),
         });
-        // A web-card stand-in the composer draws for a draft, as tall as one.
+        // A web-card stand-in the composer draws for a draft, filling its slot.
         ctx.conversation.registerLinkPreview({
           id: "pages",
           title: "Pages",
           matches: (url) => new URL(url).host === "pages.example",
           drafts: true,
           component: ({ url, dismiss }) => (
-            <p data-page-card style={{ width: "24rem", height: "98px" }}>
+            <p
+              data-page-card
+              style={{ width: "100%", height: "100%", margin: 0 }}
+            >
               <a href={url}>Page {new URL(url).pathname}</a>
               {dismiss ? (
                 <button
