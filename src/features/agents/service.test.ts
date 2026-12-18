@@ -12950,6 +12950,104 @@ describe("a classified muted-channels watch", () => {
       ([input]) => (input as { trigger: { slug: string } }).trigger.slug,
     );
 
+  it("runs a catch-up event Jev passed in its reserved room before the one it retries for the mutes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const jev = fakeJev();
+      let answer!: (a: Answer) => void;
+      jev.decide.mockImplementationOnce(
+        () => new Promise((resolve) => (answer = resolve)),
+      );
+      const f = await setup({ jev, identities: [echo] });
+      const now = nowSeconds();
+      vi.setSystemTime(now * 1000);
+      f.prefer({ status: "ready", data: { muted: [channel] } });
+      await f.service.save(bot, {
+        attentionEnabled: true,
+        attention: {
+          ...attention,
+          "watch/lobby": { ...chat["watch/chat"], channels: [lobby] },
+        },
+      });
+      await settle();
+      const resume = agentRestartControls(f.service).holdStarts();
+      let found!: (v: RelayEvent[]) => void;
+      f.native.query.mockImplementation(
+        () => new Promise((resolve) => (found = resolve)),
+      );
+      vi.setSystemTime((now + 60) * 1000);
+      f.history.push(
+        posted("passed", now + 21),
+        eventDto(
+          message(author, channel, "retry", now + 22, [
+            ["e", "b".repeat(64), "", "reply"],
+          ]),
+        ),
+      );
+      f.recover();
+      await vi.waitFor(() => expect(jev.decide).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(found).toBeTypeOf("function"));
+      f.emit({
+        events: Array.from({ length: 7 }, (_, i) =>
+          eventDto(message(author, lobby, `queued-${i}`, now + 60)),
+        ),
+      });
+      await settle();
+      f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+      found([]);
+      await settle();
+      await settle();
+      f.native.query.mockResolvedValue([]);
+      f.prefer({ status: "ready", data: { muted: [channel] } });
+      answer(yes);
+      await settle();
+      await settle();
+      resume();
+      await vi.waitFor(() => expect(heard(f.run)).toContain("retry"));
+      expect(heard(f.run)).toContain("passed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("gives the part of a classified catch-up held for the mutes its own wake ID", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const jev = fakeJev();
+      const f = await setup({ jev, identities: [echo] });
+      const now = nowSeconds();
+      vi.setSystemTime(now * 1000);
+      f.prefer({ status: "ready", data: { muted: [channel] } });
+      await f.service.save(bot, { attentionEnabled: true, attention });
+      const { attention: handle } = await handleOf(f.run, f.emit);
+      await settle();
+      let release!: (x: RelayEvent[]) => void;
+      f.native.query.mockImplementation(
+        () => new Promise((resolve) => (release = resolve)),
+      );
+      vi.setSystemTime((now + 60) * 1000);
+      f.history.push(
+        posted("no lookup", now + 20),
+        eventDto(
+          message(author, channel, "reply", now + 22, [
+            ["e", "b".repeat(64), "", "reply"],
+          ]),
+        ),
+      );
+      f.recover();
+      await vi.waitFor(() => expect(jev.decide).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+      expect(handle.wakes().wakes).toHaveLength(1);
+      f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+      release([]);
+      await settle();
+      await settle();
+      const both = handle.wakes().wakes;
+      expect(both).toHaveLength(2);
+      expect(new Set(both.map((w) => w.id)).size).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("does not send Jev an event once its channel's mutes went unknown", async () => {
     const jev = fakeJev();
     const f = await setup({ jev });
@@ -12987,6 +13085,74 @@ describe("a classified muted-channels watch", () => {
     await settle();
     expect(jev.decide).toHaveBeenCalledOnce();
     expect(f.run).toHaveBeenCalledOnce();
+  });
+
+  it("lets a restart go ahead once a watch whose job waits for the mutes is deleted", {
+    timeout: 20_000,
+  }, async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const jev = fakeJev();
+      const storage = memoryStorage();
+      const first = await setup({ jev, storage, identities: [echo] });
+      first.prefer({ status: "ready", data: { muted: [channel] } });
+      await first.service.save(bot, { attentionEnabled: true, attention });
+      await settle();
+      first.connect(false);
+      vi.setSystemTime(Date.now() + 60_000);
+      let read!: () => void;
+      const reading = new Promise<void>((resolve) => (read = resolve));
+      const f = await setup({
+        jev,
+        storage,
+        identities: [echo],
+        extend: ({ session }) => {
+          const remote = vi.mocked(session.readRemote);
+          const original = remote.getMockImplementation();
+          // The muted-channels watch's read, of no one channel.
+          remote.mockImplementation(async (...args) => {
+            const [filter] = args[0];
+            if (!filter?.["#p"] && !filter?.["#h"]) await reading;
+            return (await original?.(...args)) ?? [];
+          });
+        },
+      });
+      f.prefer({ status: "ready", data: { muted: [channel] } });
+      await vi.waitFor(() =>
+        expect(f.service.classifier(agentRelay)).toBe("available"),
+      );
+      const { attention: handle } = await handleOf(f.run, f.emit);
+      await vi.waitFor(() => expect(f.session.readRemote).toHaveBeenCalled(), {
+        timeout: 10_000,
+      });
+      // Heard live while its watch catches up, so it waits for that.
+      f.emit({ events: [event("m", { created_at: nowSeconds() })] });
+      await settle();
+      f.prefer({
+        status: "loading",
+        cached: true,
+        data: { muted: [channel] },
+      });
+      read();
+      const controls = agentRestartControls(f.service);
+      await vi.waitFor(() =>
+        expect(handle.wakes().wakes).toMatchObject([
+          {
+            watch: "muted",
+            kind: "event",
+            state: "held",
+            reason: "Waits for your owner's muted channels to be read.",
+          },
+        ]),
+      );
+      expect(controls.hasPendingWork()).toBe(true);
+      await f.service.save(bot, { attention: { "watch/muted": null } });
+      await settle();
+      expect(handle.wakes().wakes).toEqual([]);
+      expect(controls.hasPendingWork()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lists a job parked for the mutes as held, keeps a restart from discarding it, and never runs it once cancelled", {
@@ -13030,7 +13196,11 @@ describe("a classified muted-channels watch", () => {
       // Heard live while its watch catches up, so it waits for that.
       f.emit({ events: [event("m", { created_at: nowSeconds() })] });
       await settle();
-      f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+      f.prefer({
+        status: "loading",
+        cached: true,
+        data: { muted: [channel] },
+      });
       read();
       const controls = agentRestartControls(f.service);
       await vi.waitFor(() =>
@@ -13102,7 +13272,11 @@ describe("a classified muted-channels watch", () => {
         ),
       });
       await settle();
-      f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+      f.prefer({
+        status: "loading",
+        cached: true,
+        data: { muted: [channel] },
+      });
       read();
       await settle();
       await settle();
@@ -17673,6 +17847,65 @@ describe("a muted-channels watch", () => {
     expect(f.muted()).toEqual(["same second"]);
   });
 
+  it("does not give a watch recreated under the same slug what the deleted one waited on", async () => {
+    const f = await muting(false);
+    f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+    f.post("invalidated", f.now);
+    await settle();
+    await f.service.save(bot, { attention: { "watch/muted": null } });
+    await settle();
+    vi.setSystemTime((f.now + 120) * 1000);
+    await f.service.save(bot, {
+      attention: {
+        "watch/muted": { ...chat["watch/chat"], channels: "muted" },
+      },
+    });
+    await settle();
+    vi.setSystemTime((f.now + 180) * 1000);
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    f.post("new", nowSeconds());
+    await vi.waitFor(() => expect(f.muted()).toContain("new"));
+    await settle();
+    expect(f.muted()).not.toContain("invalidated");
+  });
+  it("keeps a restart from discarding a match from the second its checkpoint covers", async () => {
+    const f = await muting(false);
+    f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+    f.post("would be lost", f.now);
+    await settle();
+    const release = await agentRestartControls(f.service).holdForRestart();
+    if (release) {
+      const saved = readCheckpoints(f.storage)[streamKey(bot, "watch/muted")];
+      expect(saved?.through).toBeLessThan(f.now);
+    }
+  });
+  it("delivers every match from the second its checkpoint covers, past PENDING_LIMIT", async () => {
+    const f = await muting(false);
+    f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+    for (let i = 0; i < 257; ++i) f.post(`covered-${i}`, f.now);
+    await settle();
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    await vi.waitFor(() =>
+      expect(f.muted().length).toBeGreaterThanOrEqual(256),
+    );
+    await settle();
+    expect(f.muted()).toHaveLength(257);
+  });
+  it("wakes for only what it owes from one second: not an event from before it, nor one it already ran", async () => {
+    const f = await muting(false);
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    // Stored in the second it was created, before it.
+    f.history.push(posted("before", f.now));
+    f.post("delivered", f.now);
+    await vi.waitFor(() => expect(f.muted()).toEqual(["delivered"]));
+    f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+    f.post("owed", f.now);
+    await settle();
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    await vi.waitFor(() => expect(f.muted()).toEqual(["delivered", "owed"]));
+    await settle();
+    expect(f.muted()).toEqual(["delivered", "owed"]);
+  });
   it("goes back to polling every 30 seconds once the last event it waited on replays", async () => {
     const f = await muting(false, ["Date", "setInterval", "clearInterval"]);
     // The muted-channels watch's reads, of no one channel.

@@ -566,7 +566,10 @@ type Runner = {
   readonly pending: Map<string, Set<string> | number>;
   /** Of those, the ones at or before their watch's checkpoint, which its
    * history read starts past: its catch-up rechecks them first. */
-  readonly recheck: Map<string, RelayEvent[]>;
+  readonly recheck: Map<
+    string,
+    { object: AttentionObject; events: RelayEvent[] }
+  >;
   /** Classifier jobs of muted-channels watches parked for the mutes. */
   readonly parked: Job[];
   /** Notes plugins left for its next turn, grouped by channel and targeted root. */
@@ -1081,7 +1084,8 @@ export class AgentRunners {
           hasWork(runner) ||
           runner.classifying > 0 ||
           runner.later.length > 0 ||
-          runner.parked.length > 0 ||
+          runner.parked.some((job) => this.stillCurrent(runner, job)) ||
+          [...runner.recheck.keys()].some((slug) => this.owed(runner, slug)) ||
           runner.waiting.size > 0 ||
           runner.queues.mention.length > 0 ||
           runner.queues.watch.length > 0,
@@ -3091,7 +3095,26 @@ export class AgentRunners {
     try {
       const slugs = [...new Set(streams.map(({ slug }) => slug))];
       for (const slug of slugs) {
-        for (const stream of streams.filter((item) => item.slug === slug))
+        for (const stream of streams.filter((item) => item.slug === slug)) {
+          // What it heard from a second its checkpoint covers, which no
+          // history read returns: rechecked first, by itself.
+          const kept = (this.owed(runner, slug) ?? []).filter((event) =>
+            inStream(stream, event),
+          );
+          for (let index = 0; index < kept.length; ) {
+            const taken = await this.caughtUp(
+              runner,
+              pass,
+              slug,
+              kept.slice(index, index + CATCH_UP_BATCH),
+              false,
+              signal,
+            );
+            signal.throwIfAborted();
+            if (taken < 0) break;
+            if (!taken) return;
+            index += taken;
+          }
           windows: for (;;) {
             const window = await readWindow(
               stream,
@@ -3153,10 +3176,7 @@ export class AgentRunners {
             // full Interest cannot hold up the mentions, and the watch's own
             // checkpoint moves past it. A one-to-one DM stays a mention.
             const agent = this.host.agent(runner.key);
-            const events = [
-              ...(runner.recheck.get(slug) ?? []),
-              ...window.events,
-            ].filter(
+            const events = window.events.filter(
               (event) =>
                 inStream(stream, event) &&
                 (!stream.mentions ||
@@ -3212,6 +3232,7 @@ export class AgentRunners {
             )
               runner.pending.delete(slug);
           }
+        }
         if (runner.catching.has(slug)) {
           const catching = new Set(runner.catching);
           catching.delete(slug);
@@ -3336,7 +3357,7 @@ export class AgentRunners {
           ? !fanning?.done.has(trigger.slug) &&
             (!retry || trigger.slug === retry) &&
             (this.missed(runner, trigger) ||
-              (!!retry && !!runner.recheck.get(slug)?.includes(event)))
+              (!!retry && !!this.owed(runner, slug)?.includes(event)))
           : !fanning && !retry && answerable,
       );
       if (heard.held) {
@@ -3402,10 +3423,9 @@ export class AgentRunners {
       const channel = channelOf(event);
       if (retried instanceof Set && retried.delete(event.id) && !retried.size)
         runner.pending.delete(slug);
-      const recheck = runner.recheck
-        .get(slug)
-        ?.filter((kept) => kept !== event);
-      if (recheck?.length) runner.recheck.set(slug, recheck);
+      const kept = runner.recheck.get(slug);
+      const events = kept?.events.filter((other) => other !== event);
+      if (kept && events?.length) runner.recheck.set(slug, { ...kept, events });
       else runner.recheck.delete(slug);
       this.waitOnMutes(runner, event, waits.get(event));
       if (this.hasSeen(runner, event.id, channel)) continue;
@@ -3832,18 +3852,7 @@ export class AgentRunners {
         unreserve();
         // Cancelled with wake_cancel while its classifier ran.
         if (this.cancelled.has(job)) return;
-        if (trigger.type === "watch" && deferred.size) runner.parked.push(job);
-        else if (trigger.type === "catch-up" && deferred.size)
-          runner.parked.push({
-            ...job,
-            trigger: {
-              ...trigger,
-              events: trigger.events.filter(({ event }) => deferred.has(event)),
-            },
-          });
-        // Known again before it settled: it goes on now.
-        if (deferred.size && !this.parked(agent, job))
-          this.mutesChanged((other) => other.key === agent.key);
+        // What passed takes the room it reserved before any retry does.
         if (trigger.type === "watch" || trigger.type === "source") {
           const [result] = results;
           if (result)
@@ -3851,17 +3860,33 @@ export class AgentRunners {
               ...job,
               trigger: { ...trigger, classifier: result },
             });
-          return;
-        }
-        const passed = events.flatMap((event, index) => {
-          const result = results[index];
-          return result ? [{ event, classifier: result }] : [];
-        });
-        if (passed.length)
-          this.enqueue(runner, {
-            ...job,
-            trigger: { ...trigger, events: passed },
+        } else {
+          const passed = events.flatMap((event, index) => {
+            const result = results[index];
+            return result ? [{ event, classifier: result }] : [];
           });
+          if (passed.length)
+            this.enqueue(runner, {
+              ...job,
+              trigger: { ...trigger, events: passed },
+            });
+        }
+        if (!deferred.size) return;
+        if (trigger.type === "watch") runner.parked.push(job);
+        else if (trigger.type === "catch-up") {
+          // Cancelled on its own from now on, under its own wake ID.
+          const { wake: _, ...rest } = job;
+          runner.parked.push({
+            ...rest,
+            trigger: {
+              ...trigger,
+              events: trigger.events.filter(({ event }) => deferred.has(event)),
+            },
+          });
+        }
+        // Known again before it settled: it goes on now.
+        if (!this.parked(agent, job))
+          this.mutesChanged((other) => other.key === agent.key);
       } finally {
         unreserve();
         if (trigger.type === "source") {
@@ -3950,9 +3975,12 @@ export class AgentRunners {
     for (const slug of slugs) {
       const checkpoint = this.checkpoints[streamKey(runner.key, slug)];
       if (checkpoint && event.created_at <= checkpoint.through) {
-        const recheck = runner.recheck.get(slug) ?? [];
-        if (!recheck.includes(event)) recheck.push(event);
-        runner.recheck.set(slug, recheck.slice(-PENDING_LIMIT));
+        const object = this.host.agent(runner.key)?.attention[slug];
+        if (object) {
+          const events = this.owed(runner, slug) ?? [];
+          if (!events.includes(event)) events.push(event);
+          runner.recheck.set(slug, { object, events });
+        }
       }
       const ids = runner.pending.get(slug) ?? new Set<string>();
       if (typeof ids !== "number") ids.add(event.id);
@@ -3968,6 +3996,15 @@ export class AgentRunners {
   private stillMatches(agent: Agent, watch: EventWatch, event: RelayEvent) {
     const muted = this.muted(agent);
     return watchMatches(watch, event, (channel) => muted(channel) ?? true);
+  }
+  /** The events `slug` heard from a second its checkpoint already covers,
+   * kept for the registration that heard them: a watch recreated under the
+   * same slug owes none of them. */
+  private owed(runner: Runner, slug: string) {
+    const kept = runner.recheck.get(slug);
+    return kept && this.host.agent(runner.key)?.attention[slug] === kept.object
+      ? kept.events
+      : undefined;
   }
   /** Whether a queued job waits for the owner's mutes to be known. */
   private parked(agent: Agent, { trigger }: Job) {
