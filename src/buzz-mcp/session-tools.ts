@@ -133,16 +133,21 @@ const SEARCHED = new Set([
   "tabs",
 ]);
 
-/** The tools a session lists: the Buzz tools, then those plugins add. */
+/** The tools a session lists: the Buzz tools, then those plugins add. An
+ * agent whose controller doesn't route (`routing: false`) is not offered the
+ * routing tools: nothing would run the records they write. */
 export const sessionTools = (
   added: readonly AddedTool[] = [],
+  options: Readonly<{ routing?: boolean }> = {},
 ): readonly SessionTool[] => [
   ...TOOLS.map((tool) => ({
     ...tool,
     load: SEARCHED.has(tool.name) ? ("search" as const) : ("always" as const),
   })),
   ...ATTENTION_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
-  ...ROUTING_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
+  ...(options.routing === false
+    ? []
+    : ROUTING_TOOLS.map((tool) => ({ ...tool, load: "search" as const }))),
   ...SOLO_WORKER_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
   ...PLUGIN_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
   ...SETTINGS_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),

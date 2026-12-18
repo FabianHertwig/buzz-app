@@ -2574,7 +2574,9 @@ export class ClaudeRuntime {
             spare: {
               take: async (where: Parameters<Spare["take"]>[0]) =>
                 (await hasOwnEnv(agent)) === false &&
-                !mcpOf(entry.config, entry.handle)
+                !mcpOf(entry.config, entry.handle) &&
+                // A spare lists no routing tools.
+                !entry.handle?.routing
                   ? this.spare.take(where)
                   : undefined,
             },
@@ -2651,6 +2653,8 @@ export class ClaudeRuntime {
           entry.name,
           entry.memory,
           addedKey(this.added()),
+          // Whether it lists the routing tools.
+          !!entry.handle?.routing,
           this.credentials,
         ]),
       // A change gives the session the new prompt at its next turn.

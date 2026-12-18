@@ -1793,7 +1793,7 @@ export class PiRuntime {
         ...(tokens && { compactAt: tokens }),
         // Whichever host runs the agent fills in its tools' credential.
         ...(handle && { as: { pubkey: handle.pubkey, relay: handle.relay } }),
-        tools: sessionTools(this.added()),
+        tools: sessionTools(this.added(), { routing: !!handle?.routing }),
         hint: sessionHint(this.added()),
         ...(mcp && { mcp }),
       },

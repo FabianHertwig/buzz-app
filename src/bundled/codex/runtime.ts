@@ -3803,7 +3803,9 @@ export class CodexRuntime {
         {
           ...params,
           ephemeral: true,
-          dynamicTools: dynamicTools(this.added()),
+          // As the delivery's agent has it, which an execution target's
+          // runtime has no lookup for.
+          dynamicTools: dynamicTools(this.added(), !!agent.routing),
         },
       );
       once.threadId = started.thread.id;
@@ -4923,7 +4925,10 @@ export class CodexRuntime {
       // Resume restores the thread's tools, so one started with other added
       // tools starts fresh.
       const added = this.added();
-      const tools = addedKey(added);
+      // Opting in or out of routing changes the tools a thread was started
+      // with, so it starts fresh as a change of added tools does.
+      const routing = !!agent.routing;
+      const tools = `${addedKey(added)}${routing ? "|routing" : ""}`;
       const same =
         existing?.workspace === workspace && (existing.tools ?? "") === tools;
       const resuming = same && this.keepsSections(existing?.sections, base);
@@ -4960,7 +4965,7 @@ export class CodexRuntime {
         signal.throwIfAborted();
         return rpc.request<Started>("thread/start", {
           ...params,
-          dynamicTools: dynamicTools(added),
+          dynamicTools: dynamicTools(added, routing),
         });
       };
       const resume = (threadId: string) =>
@@ -5750,16 +5755,17 @@ function follow(
     },
   };
 }
-/** The Buzz tools, with those plugins add, that a new thread gets. Codex
+/** The Buzz tools, with those plugins add, that a new thread gets: the
+ * routing tools only for an agent whose controller routes. Codex
  * keeps a deferred tool from the model until its tool search finds it. Every
  * model in Codex's catalog has tool search (supports_search_tool); one
  * without it would not see deferred tools. */
-const dynamicTools = (added: readonly AddedTool[]) => [
+const dynamicTools = (added: readonly AddedTool[], routing: boolean) => [
   {
     type: "namespace",
     name: "buzz",
     description: sessionHint(added),
-    tools: sessionTools(added).map(({ load, ...tool }) => ({
+    tools: sessionTools(added, { routing }).map(({ load, ...tool }) => ({
       type: "function",
       ...tool,
       ...(load === "search" ? { deferLoading: true } : {}),

@@ -26691,6 +26691,7 @@ async function routedAgent() {
   plugin.registerController?.({
     id: "v3",
     title: "V3",
+    routing: true,
     route: () => ({ type: "default" }),
   });
   const choose = (controller: string | null) =>
@@ -26726,6 +26727,7 @@ it("keeps an agent's routing and diagnostics for the plugin whose controller it 
   plugin.registerController?.({
     id: "v3",
     title: "V3",
+    routing: true,
     route: () => ({ type: "default" }),
   });
   await f.ctx
@@ -27104,6 +27106,7 @@ it("refuses a routing handle kept from an unloaded plugin once its replacement r
           scope.agents.registerController?.({
             id: "v3",
             title: "V3",
+            routing: true,
             route: () => ({ type: "default" }),
           });
           const routing = scope.agents.routing?.(bot);
@@ -27155,6 +27158,7 @@ it("refuses a controller's tool call that loses control while its change waits f
   plugin.registerController?.({
     id: "v3",
     title: "V3",
+    routing: true,
     route: (input) => {
       tools = input.tools;
       return new Promise<never>(() => {});
@@ -27379,6 +27383,118 @@ it("doesn't save the routing rows of a set, so a reload's first set writes nothi
   await settle();
   expect(set).not.toHaveBeenCalled();
 });
+it("offers an agent the routing tools only while its controller runs routing records", async () => {
+  const f = await relayAttentionSetup({ enabled: true });
+  const plugin = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }),
+  }).agents;
+  const choose = (controller: string | null) =>
+    f.ctx
+      .extend({
+        pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+      })
+      .agents.setController?.(bot, controller);
+  plugin.registerController?.({
+    id: "plain",
+    title: "Plain",
+    route: () => ({ type: "default" }),
+  });
+  plugin.registerController?.({
+    id: "v3",
+    title: "V3",
+    routing: true,
+    route: () => ({ type: "default" }),
+  });
+  await vi.waitFor(() => expect(f.plugin.agents.handle(bot)).toBeDefined());
+  // The built-in delivery, and a controller that doesn't run routing: none.
+  expect(f.plugin.agents.handle(bot)?.routing).toBeUndefined();
+  await choose("example.v3/plain");
+  expect(f.plugin.agents.handle(bot)?.routing).toBeUndefined();
+  await choose("example.v3/v3");
+  expect(f.plugin.agents.handle(bot)?.routing).toBeDefined();
+  // A handle kept open from before: its changes ask again.
+  const open = f.plugin.agents.handle(bot)?.routing;
+  await choose(null);
+  expect(f.plugin.agents.handle(bot)?.routing).toBeUndefined();
+  const writes = f.agentWrites().length;
+  await expect(
+    open?.update("route/mention", () => ({ type: "route", to: "turn" })),
+  ).rejects.toThrow(/no longer runs routing/);
+  expect(f.agentWrites()).toHaveLength(writes);
+  // And it writes while its controller still does.
+  await choose("example.v3/v3");
+  await open?.update("route/mention", () => ({ type: "route", to: "turn" }));
+  expect(f.agentWrites()).toHaveLength(writes + 1);
+  await choose(null);
+  expect(() =>
+    plugin.registerController?.({
+      id: "bad",
+      title: "Bad",
+      routing: false as never,
+      route: () => ({ type: "default" }),
+    }),
+  ).toThrow(/needs an id/);
+});
+
+it("stops a kept handle's routing once its controller's plugin unloads, and reads none for a controller without routing", async () => {
+  const f = await relayAttentionSetup({ enabled: true });
+  const bundled = f.ctx.extend({
+    pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+  }).agents;
+  const loaded = f.ctx
+    .extend({ pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }) })
+    .plugin({
+      inject: ["agents"],
+      apply: (scope: Context) => {
+        scope.agents.registerController?.({
+          id: "v3",
+          title: "V3",
+          routing: true,
+          route: () => ({ type: "default" }),
+        });
+      },
+    });
+  await loaded;
+  await bundled.setController?.(bot, "example.v3/v3");
+  await vi.waitFor(() =>
+    expect(f.plugin.agents.handle(bot)?.routing).toBeDefined(),
+  );
+  const kept = f.plugin.agents.handle(bot)?.routing;
+  const writes = f.agentWrites().length;
+  await kept?.update("route/mention", () => ({ type: "route", to: "turn" }));
+  expect(f.agentWrites()).toHaveLength(writes + 1);
+  // Its plugin unloads with the handle open: nothing is read or written.
+  await loaded.dispose();
+  await expect(
+    kept?.update("route/mention", () => ({ type: "route", to: "drop" })),
+  ).rejects.toThrow(/no longer runs routing/);
+  await expect(kept?.read()).rejects.toThrow(/no longer runs routing/);
+  expect(f.agentWrites()).toHaveLength(writes + 1);
+  // A controller registered without routing can't read an agent's routing.
+  const plain = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.plain", revision: "one" }),
+  }).agents;
+  plain.registerController?.({
+    id: "plain",
+    title: "Plain",
+    route: () => ({ type: "default" }),
+  });
+  await bundled.setController?.(bot, "example.plain/plain");
+  await expect(plain.routing?.(bot).read()).rejects.toThrow(
+    /registered with routing/,
+  );
+  await expect(
+    plain.routing?.(bot).migrate("pr", {
+      choice: {
+        instructions: "Decide",
+        options: { turn: "any yes", drop: "all no" },
+      },
+      migrated: true,
+      classifier_hash: "a".repeat(32),
+    }),
+  ).rejects.toThrow(/registered with routing/);
+});
+
 it("keeps no routing for an agent whose Attention is on this device", async () => {
   const { service, ctx } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });
@@ -27389,6 +27505,7 @@ it("keeps no routing for an agent whose Attention is on this device", async () =
   plugin.registerController?.({
     id: "v3",
     title: "V3",
+    routing: true,
     route: () => ({ type: "default" }),
   });
   await ctx

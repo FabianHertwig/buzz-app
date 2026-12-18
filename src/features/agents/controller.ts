@@ -90,6 +90,10 @@ export type AgentController = Readonly<{
    * (built-in delivery, a watch's classifier included), or `turn` for a
    * controller that replaces classifiers. */
   failure?: "default" | "turn";
+  /** Whether it runs the agent's routing records (`ctx.agents.routing`). Only
+   * an agent whose controller does is offered the routing tools: nothing else
+   * would run what they write. */
+  routing?: true;
   route(
     input: ControllerInput,
   ): Promise<ControllerDecision> | ControllerDecision;
@@ -167,6 +171,10 @@ export type PluginController = Readonly<{
   description?: string;
   /** What its failure counts as; see `AgentController.failure`. */
   failure?: "default" | "turn";
+  /** Set when it runs the agent's routing records (`ctx.agents.routing`), so
+   * an agent that chooses it gets the routing tools (`attn_route_*`,
+   * `attn_fn_*`, `attn_telemetry`); no other agent does. */
+  routing?: true;
   route(
     input: Omit<ControllerInput, "acted"> &
       Readonly<{ tools: ControllerTools }>,

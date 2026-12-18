@@ -726,6 +726,7 @@ function fixture(
       agentProtection: { registerModels: vi.fn() },
       host: { spawn },
       agents: {
+        handle: () => undefined,
         executionBinding: () => undefined,
         inspectExecution: async () => undefined,
         execution: async () => undefined,
@@ -10042,6 +10043,72 @@ it.each(["open", "new"])(
     expect(target.signal.aborted).toBe(true);
   },
 );
+
+it("lists the routing tools on a remote target for a delivery that has them, and won't resume its thread without them", async () => {
+  const guest = fixture();
+  const f = fixture([], undefined, false, {}, undefined, undefined, async () =>
+    guestTarget(guest),
+  );
+  const names = (wire: { params?: unknown } | undefined) =>
+    (
+      wire?.params as { dynamicTools?: { tools: { name: string }[] }[] }
+    )?.dynamicTools?.[0]?.tools.map((tool) => tool.name) ?? [];
+  // The agent's controller runs routing: its delivery's agent has it. A
+  // target's runtime has no lookup of its own, so the delivery says so.
+  const routed = (g: ReturnType<typeof fixture>) => {
+    const delivery = g.delivery("work");
+    return { ...delivery, agent: { ...delivery.agent, routing: {} } };
+  };
+  await f.runtime.run(routed(f) as ReturnType<typeof f.delivery>);
+  await vi.waitFor(() => expect(guest.starts()).toHaveLength(1));
+  expect(names(guest.sent.find((w) => w.method === "thread/start"))).toContain(
+    "attn_route_set",
+  );
+  await guest.complete();
+  await vi.waitFor(() =>
+    expect(
+      guest.sent.some((wire) => wire.method === "thread/unsubscribe"),
+    ).toBe(true),
+  );
+  f.runtime.dispose();
+  const after = async (
+    delivery: (g: ReturnType<typeof fixture>) => unknown,
+  ) => {
+    const next = fixture();
+    const again = fixture(
+      [],
+      undefined,
+      false,
+      {},
+      undefined,
+      undefined,
+      async () => guestTarget(next),
+    );
+    for (const [key, value] of f.storage) again.storage.set(key, value);
+    await again.runtime.run(delivery(again) as ReturnType<typeof f.delivery>);
+    return { next, again };
+  };
+  // A restart with its controller still running routing resumes the thread.
+  const kept = await after(routed);
+  await vi.waitFor(() =>
+    expect(kept.next.sent.some((w) => w.method === "thread/resume")).toBe(true),
+  );
+  // Without it the thread's tools are out of date: it neither resumes nor
+  // starts under another set, and asks for a new session.
+  const dropped = await after((g) => g.delivery("more work"));
+  await vi.waitFor(() =>
+    expect(dropped.again.publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: expect.stringContaining("tools changed"),
+      }),
+    ),
+  );
+  expect(
+    dropped.next.sent.filter((w) =>
+      /^thread\/(start|resume)$/.test(w.method ?? ""),
+    ),
+  ).toEqual([]);
+});
 
 it("waits for remote turn and target cleanup when an agent retires", async () => {
   const guest = fixture();

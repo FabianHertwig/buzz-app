@@ -11,6 +11,7 @@ import {
   sessionTools,
 } from "./session-tools";
 import { isBestieTool } from "./bestie";
+import { isRoutingTool } from "./routing";
 import { isSettingsTool } from "./settings";
 import type { Reply } from "./tools";
 
@@ -28,7 +29,9 @@ export type Listing = Readonly<{
 }>;
 
 /** Answers `input`, listing the session's Buzz tools and the `added` ones
- * plugins add. Without a client, tools are listed but cannot be called. */
+ * plugins add. Without a client, tools are listed but cannot be called, and the routing
+ * tools are not listed: Claude Code's spare process, which an agent's next
+ * conversation may take, is the one caller that has none. */
 export async function respond(
   source: ClientSource,
   context: Context,
@@ -58,13 +61,17 @@ export async function respond(
       return result({
         // A connection keeps its client, so its list stays the same. One
         // whose client can't change settings or the Bestie, such as a
-        // plugin's, lacks their tools.
+        // plugin's, lacks their tools, and so does one whose agent's
+        // controller doesn't route.
         tools: sessionTools(added)
           .filter(
             ({ name }) =>
-              !client ||
-              ((client.settings || !isSettingsTool(name)) &&
-                (client.bestie || !isBestieTool(name))),
+              // No client, such as a process started ahead of need, has no
+              // routing: only an agent whose controller runs it does.
+              (client?.routing || !isRoutingTool(name)) &&
+              (!client ||
+                ((client.settings || !isSettingsTool(name)) &&
+                  (client.bestie || !isBestieTool(name)))),
           )
           .map(listing.tool ?? (({ load: _, ...tool }) => tool)),
       });

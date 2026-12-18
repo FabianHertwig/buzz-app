@@ -8,6 +8,7 @@ import type { AgentRecord, SkippedObject } from "../features/agents/store";
 import type { BuzzClient } from "./client";
 import { ROUTING_TOOLS } from "./routing";
 import { respond } from "./rpc";
+import { sessionTools } from "./session-tools";
 
 /** A routing store over one agent's record, as the host keeps it: each change
  * goes through `applyRouting`, as the agent's Attention change does. */
@@ -78,6 +79,42 @@ function agent(timers: readonly string[] = []) {
 }
 
 const source = "async function run(input, tools) { return 'done'; }";
+
+it("lists the routing tools to a client that has routing, and to no other", async () => {
+  const list = async (client: object) => {
+    const answer = (await respond(
+      client as BuzzClient,
+      {},
+      {
+        id: 1,
+        method: "tools/list",
+      },
+    )) as { result: { tools: { name: string }[] } };
+    return answer.result.tools.map(({ name }) => name);
+  };
+  const store = {} as unknown as RoutingStore;
+  expect(await list({ routing: store })).toEqual(
+    expect.arrayContaining(ROUTING_TOOLS.map(({ name }) => name)),
+  );
+  // No client, as a process started ahead of need has none, lists none.
+  const none = (await respond(
+    undefined,
+    {},
+    {
+      id: 2,
+      method: "tools/list",
+    },
+  )) as { result: { tools: { name: string }[] } };
+  for (const { name } of ROUTING_TOOLS)
+    expect(none.result.tools.map((tool) => tool.name)).not.toContain(name);
+  const without = await list({});
+  for (const { name } of ROUTING_TOOLS) expect(without).not.toContain(name);
+  expect(without).toContain("watch_add");
+  expect(
+    sessionTools([], { routing: false }).map(({ name }) => name),
+  ).not.toContain("attn_route_set");
+  expect(sessionTools().map(({ name }) => name)).toContain("attn_route_set");
+});
 
 it("lists the routing tools by name", () => {
   expect(ROUTING_TOOLS.map(({ name }) => name)).toEqual([

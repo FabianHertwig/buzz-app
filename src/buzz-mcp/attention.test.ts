@@ -118,23 +118,36 @@ describe("the tool list", () => {
     const names = [
       ...TOOLS,
       ...ATTENTION_TOOLS,
-      ...ROUTING_TOOLS,
       ...SOLO_WORKER_TOOLS,
       ...PLUGIN_TOOLS,
     ].map((tool) => tool.name);
-    // Clients without settings or the Bestie don't list their tools; no
-    // client lists all.
+    const routing = ROUTING_TOOLS.map((tool) => tool.name);
+    const withRouting = [
+      ...[...TOOLS, ...ATTENTION_TOOLS].map((tool) => tool.name),
+      ...routing,
+      ...[...SOLO_WORKER_TOOLS, ...PLUGIN_TOOLS].map((tool) => tool.name),
+    ];
+    // Clients without settings, the Bestie or routing (an agent whose
+    // controller doesn't run it) don't list their tools; no client lists all
+    // but routing's.
     expect(await list()).toEqual([
       ...names,
       ...SETTINGS_TOOLS.map((tool) => tool.name),
       ...BESTIE_TOOLS.map((tool) => tool.name),
     ]);
-    for (const enabled of [true, false])
+    for (const enabled of [true, false]) {
       expect(
         await list({
           attention: agent({ enabled }).api,
         } as unknown as BuzzClient),
       ).toEqual(names);
+      expect(
+        await list({
+          attention: agent({ enabled }).api,
+          routing: {},
+        } as unknown as BuzzClient),
+      ).toEqual(withRouting);
+    }
     // How to use them is in their descriptions, loaded with the tools.
     expect(composeBase({ scope: "thread" }).text).not.toContain("## Attention");
     expect(

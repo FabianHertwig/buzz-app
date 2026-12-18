@@ -109,7 +109,7 @@ it("lists the tools as the harness has it, and without their load by default", a
     }>;
   const plain = (await answer("tools/list")).result.tools ?? [];
   expect(plain.map((each) => each.name)).toEqual(
-    sessionTools().map((each) => each.name),
+    sessionTools([], { routing: false }).map((each) => each.name),
   );
   expect(plain.some((each) => "load" in each)).toBe(false);
   expect((await answer("initialize")).result.instructions).toBe(undefined);
