@@ -1,24 +1,21 @@
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { spawnSync } from "node:child_process";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { runTsc } from "./run-tsc.mjs";
 const root = new URL("../", import.meta.url);
 // Tests can generate independent artifacts concurrently without racing dist-author.
 const out = process.argv[2]
   ? pathToFileURL(`${resolve(process.argv[2])}/`)
   : new URL("dist-author/", root);
 await rm(out, { recursive: true, force: true });
-const result = spawnSync(
-  "pnpm",
+const result = runTsc(
   [
-    "exec",
-    "tsc",
     "-p",
     "tsconfig.author.json",
     "--outDir",
     fileURLToPath(new URL("types/", out)),
   ],
-  { cwd: root, stdio: "inherit" },
+  { cwd: fileURLToPath(root) },
 );
 if (result.status !== 0) process.exit(result.status ?? 1);
 const pkg = JSON.parse(await readFile(new URL("package.json", root), "utf8"));

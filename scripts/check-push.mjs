@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { posix, resolve } from "node:path";
+import { runTsc } from "./run-tsc.mjs";
 
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 process.chdir(git("rev-parse", "--show-toplevel"));
@@ -69,9 +70,9 @@ if (base) {
       .filter(Boolean);
   const files = changed();
   const source =
-    /^(?:vite\.config\.ts|(?:src|browser-host)\/.*\.(?:[cm]?[jt]sx?)|scripts\/(?:developer-settings(?:\.test)?\.(?:ts|mjs)|live-setup-probe(?:\.test)?\.mjs))$/s;
+    /^(?:vite\.config\.ts|(?:src|browser-host)\/.*\.(?:[cm]?[jt]sx?)|scripts\/(?:developer-settings(?:\.test)?\.(?:ts|mjs)|live-setup-probe(?:\.test)?\.mjs|run-tsc(?:\.test)?\.mjs))$/s;
   const shared =
-    /^(?:package\.json|pnpm-lock\.yaml|vitest\.config\.[cm]?[jt]s|tsconfig[^/]*\.json|tests\/relay-config\.ts|bin\/)/;
+    /^(?:package\.json|pnpm-lock\.yaml|vitest\.config\.[cm]?[jt]s|tsconfig[^/]*\.json|tests\/relay-config\.ts|scripts\/run-tsc\.mjs|bin\/)/;
   const rust =
     /^(?:crates\/|src-tauri\/|src\/bundled\/mesh-compute\/compute\/|bin\/|rust-toolchain[^/]*|Cargo\.(?:toml|lock)|clippy\.toml)/;
   if (clippy) {
@@ -202,34 +203,23 @@ if (clippy) {
 if (design) {
   console.log("Pre-push: design types and guards; no installs or builds.");
   // Reuse CI's scripts without pnpm's dependency auto-repair during a push.
-  for (const [command, args] of [
-    [
-      process.execPath,
-      [
-        resolve("node_modules/typescript/bin/tsc"),
-        "-p",
-        "tsconfig.design.json",
-      ],
-    ],
-    [resolve("bin/pnpm"), ["run", "design:check"]],
-  ]) {
-    const result = spawnSync(command, args, {
-      stdio: "inherit",
-      env: childEnv({ pnpm_config_verify_deps_before_run: "false" }),
-    });
-    if (result.error) console.error(result.error.message);
-    if (result.status !== 0) process.exit(result.status ?? 1);
-  }
+  const designTypes = runTsc(["-p", "tsconfig.design.json"], {
+    env: childEnv(),
+  });
+  if (designTypes.error) console.error(designTypes.error.message);
+  if (designTypes.status !== 0) process.exit(designTypes.status ?? 1);
+  const designCheck = spawnSync(resolve("bin/pnpm"), ["run", "design:check"], {
+    stdio: "inherit",
+    env: childEnv({ pnpm_config_verify_deps_before_run: "false" }),
+  });
+  if (designCheck.error) console.error(designCheck.error.message);
+  if (designCheck.status !== 0) process.exit(designCheck.status ?? 1);
   process.exit(0);
 }
 console.log(
   "Pre-push: TypeScript and JS unit tests; no installs, native builds or browsers.",
 );
-const types = spawnSync(
-  process.execPath,
-  [resolve("node_modules/typescript/bin/tsc"), "--noEmit"],
-  { stdio: "inherit", env: childEnv() },
-);
+const types = runTsc(["--noEmit"], { env: childEnv() });
 if (types.error) console.error(types.error.message);
 if (types.status !== 0) process.exit(types.status ?? 1);
 if (!args) {

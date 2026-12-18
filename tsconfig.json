@@ -16,6 +16,7 @@
     "skipLibCheck": true,
     "noEmit": true,
     "allowImportingTsExtensions": true,
+    "typeRoots": ["./node_modules/@types", "./node_modules"],
     "types": ["vite/client", "node"],
     "resolveJsonModule": true
   },
