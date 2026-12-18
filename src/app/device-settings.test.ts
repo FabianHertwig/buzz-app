@@ -524,7 +524,7 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
   } as const;
 
   const changed = vi.fn();
-  const stop = settings.subscribe(changed);
+  let stop = settings.subscribe(changed);
   const unregister = rows.register(own);
   expect(changed).toHaveBeenCalledTimes(1);
   expect(settings.get("example.rows_plus.compact")).toMatchObject({
@@ -657,10 +657,13 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
       throw new Error("won't stop");
     },
   });
+  // Sources are joined while any subscription is open: close them all.
+  stop();
   const extra = settings.subscribe(() => {});
   const before = listeners.size;
   expect(() => extra()).not.toThrow();
   expect(listeners.size).toBe(before - 1);
+  stop = settings.subscribe(changed);
   vi.unstubAllGlobals();
   reported.mockRestore();
 

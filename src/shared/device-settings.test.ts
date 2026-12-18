@@ -161,7 +161,7 @@ it("changes nothing once the setting's owner has stopped", () => {
   expect(write).not.toHaveBeenCalled();
 });
 
-it("joins each owner's subscribe once and stops them all", () => {
+it("joins each owner's subscribe once for every subscription, and stops it after the last", () => {
   const listeners = new Set<(...args: unknown[]) => void>();
   const shared = vi.fn((listener: () => void) => {
     listeners.add(listener);
@@ -175,11 +175,12 @@ it("joins each owner's subscribe once and stops them all", () => {
   const changed = vi.fn();
   const stop = settings.subscribe(changed);
   const again = settings.subscribe(changed);
-  expect(shared).toHaveBeenCalledTimes(2);
+  expect(shared).toHaveBeenCalledTimes(1);
   for (const listener of listeners) listener("from the owner");
   expect(changed).toHaveBeenCalledTimes(2);
   expect(changed).toHaveBeenCalledWith();
   stop();
+  expect(listeners.size).toBe(1);
   again();
   expect(listeners.size).toBe(0);
 });
@@ -420,9 +421,86 @@ it("stops joining, and reports it, when added settings never settle, across ever
     }),
   );
   announce();
-  expect(later.size).toBe(2);
+  expect(later.size).toBe(1);
   for (const stop of stops) stop();
   expect(later.size).toBe(0);
   vi.unstubAllGlobals();
   reported.mockRestore();
+});
+
+it("keeps sources joined once while a subscriber replaces its subscription mid-change", () => {
+  const added = new Set<DeviceSetting>();
+  const changes = new Set<() => void>();
+  const settings = createDeviceSettings([size], {
+    entries: () => [...added],
+    subscribe: (listener: () => void) => {
+      changes.add(listener);
+      return () => void changes.delete(listener);
+    },
+  });
+  const announce = () => {
+    for (const listener of [...changes]) listener();
+  };
+  // A source that dispatches over its live Set, and one that calls back as
+  // it is joined.
+  const live = new Set<() => void>();
+  let value: SettingValue = "one";
+  added.add(
+    addedSetting("example.live", {
+      ...fake().setting,
+      read: () => ({ value }),
+      write: (next) => {
+        value = next;
+        for (const listener of live) listener();
+      },
+      subscribe: (listener) => {
+        live.add(listener);
+        return () => void live.delete(listener);
+      },
+    }),
+  );
+  const eager = new Set<() => void>();
+  const eagerSetting = addedSetting("example.eager", {
+    ...fake().setting,
+    subscribe: (listener) => {
+      eager.add(listener);
+      listener();
+      return () => void eager.delete(listener);
+    },
+  });
+  // Replaces its subscription on every call, up to `limit` times, so a
+  // regression fails rather than hangs.
+  const replacing = (limit: number) => {
+    const state = { calls: 0, stop: () => {} };
+    const onChange = () => {
+      state.calls += 1;
+      if (state.calls > limit) return;
+      state.stop();
+      state.stop = settings.subscribe(onChange);
+    };
+    state.stop = settings.subscribe(onChange);
+    return state;
+  };
+
+  // One write is one delivery, though the subscriber replaces itself.
+  const writer = replacing(1);
+  expect(live.size).toBe(1);
+  settings.set("example.live", "two");
+  expect(writer.calls).toBe(1);
+  expect(live.size).toBe(1);
+  writer.stop();
+  expect(live.size).toBe(0);
+  expect(changes.size).toBe(0);
+
+  // A source that calls back as it is joined is joined once, and one
+  // registration is one delivery.
+  const joiner = replacing(2);
+  added.add(eagerSetting);
+  announce();
+  expect(joiner.calls).toBe(1);
+  expect(eager.size).toBe(1);
+  joiner.stop();
+  expect(eager.size).toBe(0);
+  expect(live.size).toBe(0);
+  expect(changes.size).toBe(0);
 });

@@ -201,14 +201,12 @@ export function createDeviceSettings<const K extends string>(
   }
   // Added settings come checked and frozen from `addedSetting`. As a backstop,
   // one never replaces a definition here or an earlier one with its key.
-  // Every subscription's joins in one synchronous task share one budget,
-  // renewed after the task, so a plugin that adds a setting on every join
-  // can't make subscriptions restart each other's rounds and hang the window.
+  // Joins in one synchronous task share one budget, renewed after the task,
+  // so a plugin that adds a setting on every join can't hang the window.
   // Each round is one pass over the sources, so the budget sits far above
-  // what plugins starting together use (one round per registration per
-  // subscription). Once it runs out, no subscription joins settings added
-  // later in that task, legitimate ones included, until the next change
-  // after it.
+  // what plugins starting together use (one round per registration). Once it
+  // runs out, settings added later in that task, legitimate ones included,
+  // aren't joined until the next change after it.
   const JOIN_ROUNDS = 1000;
   let roundsLeft = JOIN_ROUNDS;
   let renewing = false;
@@ -272,6 +270,121 @@ export function createDeviceSettings<const K extends string>(
       );
     return entry;
   };
+  // Every subscription shares one upstream subscription to each source,
+  // held while any subscription is open, and hears a change through a
+  // snapshot of the subscribers. A subscriber that replaces its subscription
+  // during a change never joins a source again, so a source can't call it
+  // back in the same change, and one added during a change hears the next.
+  const subscribers = new Set<{ listener: () => void }>();
+  // Settings that share an owner share its subscribe: join each once, and
+  // follow added settings as they come and go.
+  const joined = new Map<DeviceSetting["subscribe"], unknown>();
+  const core = new Set(
+    [...byKey.values()].map(({ definition }) => definition.subscribe),
+  );
+  let open = false;
+  let stopAdded: unknown;
+  // Added settings can change while a join runs, when a source's listener
+  // registers one, and a source can call back as it is joined: never join
+  // inside a join, join again after, and tell subscribers only once the join
+  // is done, so what they read then is what they will hear about.
+  let joining = false;
+  let stale = false;
+  let untold = false;
+  let dispatching = 0;
+  const close = () => {
+    open = false;
+    stale = false;
+    untold = false;
+    const stops = [stopAdded, ...joined.values()];
+    stopAdded = undefined;
+    joined.clear();
+    for (const stop of stops) stopSafely(stop);
+  };
+  const closeIfIdle = () => {
+    if (open && !subscribers.size && !dispatching && !joining) close();
+  };
+  const notify = () => {
+    dispatching += 1;
+    try {
+      for (const subscriber of [...subscribers]) {
+        if (!subscribers.has(subscriber)) continue;
+        try {
+          subscriber.listener();
+        } catch (error) {
+          report(error);
+        }
+      }
+    } finally {
+      dispatching -= 1;
+    }
+    closeIfIdle();
+  };
+  const heard = () => {
+    if (!open) return;
+    if (joining) untold = true;
+    else notify();
+  };
+  // A source can call back, and so end every subscription, while this runs:
+  // check `open` after each.
+  const join = () => {
+    const wanted = new Set(
+      [...current().values()].map(({ definition }) => definition.subscribe),
+    );
+    for (const [subscribe, stop] of [...joined]) {
+      if (!open) return;
+      if (!wanted.has(subscribe)) {
+        joined.delete(subscribe);
+        stopSafely(stop);
+      }
+    }
+    for (const subscribe of wanted) {
+      if (!open) return;
+      if (joined.has(subscribe)) continue;
+      let stop: unknown;
+      try {
+        stop = subscribe(heard);
+      } catch (error) {
+        // Buzz's own settings must be heard: the subscriber learns at once.
+        if (core.has(subscribe)) throw error;
+        // A plugin's is left unjoined while that setting stays added.
+        report(error);
+      }
+      if (open) joined.set(subscribe, stop);
+      else stopSafely(stop);
+    }
+  };
+  // `first`: the first subscription always joins once, so Buzz's own
+  // settings are heard even when the budget is spent.
+  const refresh = (first = false) => {
+    joining = true;
+    try {
+      do {
+        if (first) first = false;
+        else if (!spendRound()) break;
+        stale = false;
+        join();
+      } while (stale && open);
+    } finally {
+      joining = false;
+    }
+  };
+  // Watched before the first join, so a setting added during it is joined.
+  const onAdded = () => {
+    if (!open) return;
+    if (joining) {
+      stale = true;
+      untold = true;
+      return;
+    }
+    try {
+      refresh();
+    } catch (error) {
+      report(error);
+    }
+    untold = false;
+    notify();
+  };
   // Frozen: plugins and agents share this one object.
   return Object.freeze({
     list: () =>
@@ -288,116 +401,28 @@ export function createDeviceSettings<const K extends string>(
     subscribe(listener: () => void): () => void {
       if (typeof listener !== "function")
         throw new TypeError("subscribe takes a function");
-      let live = true;
-      const call = () => {
-        if (!live) return;
+      const subscriber = { listener };
+      if (!open) {
+        open = true;
+        stopAdded = added?.subscribe(onAdded);
         try {
-          listener();
+          refresh(true);
         } catch (error) {
-          report(error);
+          close();
+          throw error;
         }
-      };
-      // Settings that share an owner share its subscribe: join each once,
-      // and follow added settings as they come and go. A source can call
-      // back, and so unsubscribe, while this runs: check `live` after each.
-      const joined = new Map<DeviceSetting["subscribe"], unknown>();
-      const core = new Set(
-        [...byKey.values()].map(({ definition }) => definition.subscribe),
-      );
-      const join = () => {
-        const wanted = new Set(
-          [...current().values()].map(({ definition }) => definition.subscribe),
-        );
-        for (const [subscribe, stop] of [...joined]) {
-          if (!live) return;
-          if (!wanted.has(subscribe)) {
-            joined.delete(subscribe);
-            stopSafely(stop);
-          }
-        }
-        for (const subscribe of wanted) {
-          if (!live) return;
-          if (joined.has(subscribe)) continue;
-          let stop: unknown;
-          try {
-            stop = subscribe(heard);
-          } catch (error) {
-            // Buzz's own settings must be heard: the caller learns at once.
-            if (core.has(subscribe)) throw error;
-            // A plugin's is left unjoined while that setting stays added.
-            report(error);
-          }
-          if (live) joined.set(subscribe, stop);
-          else stopSafely(stop);
-        }
-      };
-      const stopAll = () => {
-        const stops = [...joined.values()];
-        joined.clear();
-        for (const stop of stops) stopSafely(stop);
-      };
-      // Added settings can change while a join runs, when a source's
-      // listener registers one: never join inside a join, join again after,
-      // and tell the listener only once the join is done, so what it reads
-      // then is what it will hear about.
-      let joining = false;
-      let stale = false;
-      let untold = false;
-      // A source that calls back mid-join, even before the sources after it
-      // are joined, is told after the join too.
-      const heard = () => {
-        if (joining) untold = true;
-        else call();
-      };
-      // `first`: a new subscription always joins once, so Buzz's own
-      // settings are heard even when the budget is spent.
-      const refresh = (first = false) => {
-        joining = true;
-        try {
-          do {
-            if (first) first = false;
-            else if (!spendRound()) break;
-            stale = false;
-            join();
-          } while (stale && live);
-        } finally {
-          joining = false;
-        }
-      };
-      // Watch for added settings before the first join, so one added
-      // during it is joined too.
-      const stopAdded = added?.subscribe(() => {
-        if (!live) return;
-        if (joining) {
-          stale = true;
-          untold = true;
-          return;
-        }
-        try {
-          refresh();
-        } catch (error) {
-          report(error);
-        }
-        untold = false;
-        call();
-      });
-      try {
-        refresh(true);
-      } catch (error) {
-        live = false;
-        stopSafely(stopAdded);
-        stopAll();
-        throw error;
       }
+      subscribers.add(subscriber);
       if (untold) {
         untold = false;
-        call();
+        notify();
       }
+      let live = true;
       return () => {
         if (!live) return;
         live = false;
-        stopSafely(stopAdded);
-        stopAll();
+        subscribers.delete(subscriber);
+        closeIfIdle();
       };
     },
     get: (key: unknown) => state(find(key)),
