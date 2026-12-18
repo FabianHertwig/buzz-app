@@ -280,15 +280,11 @@ reads: private, with no one in it but the owner and their own agents. Only the
 community's own record of the chat says so: a chat known only from this
 device, or from before a reconnect, is refused. For a chat you just started,
 call once `start(...).ready` settles; the host waits up to 15 seconds for the
-community to confirm it. The host checks all this when you call. The agent's
-harness asks it again just before the first prompt of that first turn: if the
-chat is not one the owner alone reads by then, or the community cannot say,
-as while it reconnects, that turn fails with a message, and the copy waits
-until the chat is, or until the owner starts a new session there. Nothing is
-checked once that prompt is sent, so say in your plugin that sharing the chat
-later shares what the agent goes on to post from the copied session. The call
-authorizes nothing: the agent reads and posts in `target` as in any chat it
-was added to.
+community to confirm it. The host checks all this when you call, and nothing
+after: from then the chat is shared as any Solo chat is, so say in your plugin
+that people added to it read what the agent goes on to post from the copied
+session. The call authorizes nothing: the agent reads and posts in `target` as
+in any chat it was added to.
 
 `target` is given the folder `source` has, if any, and both conversations work
 in the same folder. Nothing is posted in `target`, and no members, Canvas,

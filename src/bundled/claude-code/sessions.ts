@@ -66,24 +66,19 @@ export type SavedSession = Readonly<{
   at: number;
 }>;
 /** A conversation that starts as a copy of another's session: the saved
- * session to copy, the assistant record's uuid the copy ends at, the channel
- * the copy was allowed into, and the id its latest copy was started with,
- * which may be saved for the conversation though no turn has begun in it.
- * `taken` once Claude took a prompt in that copy. */
+ * session to copy, the uuid of the record the copy ends at, and the id its
+ * latest copy was started with, which may be saved for the conversation
+ * though no turn has begun in it. `taken` once Claude took a prompt in that
+ * copy. */
 export type SessionFork = Readonly<{
   source: string;
   at: string;
-  channel: string;
   id?: string;
   taken?: true;
 }>;
 /** What a turn fails with when its conversation's copy cannot be made. */
 export const FORK_LOST =
   "The session this conversation continues can no longer be copied. Start a new session to continue.";
-/** What a turn fails with when its conversation's copy may not start there
- * now. */
-export const FORK_SHARED =
-  "A copied session starts only in a Solo chat that its owner alone reads, and this chat is not confirmed as one. Remove the others from it, or start a new session here.";
 /** Said first in a copied session, whose history names the conversation it
  * was copied from. */
 export const FORK_NOTE =
@@ -114,10 +109,6 @@ export type SessionsOptions = Readonly<{
     get(key: string): SessionFork | undefined;
     set(key: string, fork: SessionFork): void | Promise<void>;
     delete(key: string): void | Promise<void>;
-    /** Whether the copy may still start where it was asked for. Asked each
-     * time a copy that has taken no prompt is about to take one: what let
-     * the copy be made may not hold by then. */
-    allowed?(fork: SessionFork): Promise<boolean>;
   };
   /** How to start a process with the agent's current settings, for the
    * conversation `key` when given. */
@@ -530,20 +521,6 @@ export class AgentSessions {
         this.stale(key, live, true)
       )
         continue;
-      // A copy's history reaches its conversation with its first prompt;
-      // one steering that prompt was already let through.
-      if (
-        live.fork &&
-        !live.process.started &&
-        !live.process.busy &&
-        !(await this.allowed(key))
-      ) {
-        // The copy it opened took nothing: the conversation has no session
-        // saved yet, for Compact or a build without copies to resume.
-        await this.options.store.delete(key);
-        this.drop(key, live);
-        return { ok: false, error: FORK_SHARED, undelivered: true };
-      }
       if (this.options.strictResume) live.submitted = true;
       const copied = !!live.fork && !live.process.started;
       const savedState = this.touch(key, live, seen, contextRoot);
@@ -1013,20 +990,6 @@ export class AgentSessions {
     const binding = await attribute(live.process, saved);
     if (binding) live.binding = binding;
   }
-  /** Whether the conversation's copy may still start in it. A check that
-   * fails to answer allows nothing, nor does a copy that no longer waits. */
-  private async allowed(key: string) {
-    const forks = this.options.forks;
-    if (!forks?.allowed) return true;
-    const fork = forks.get(key);
-    if (!fork) return false;
-    try {
-      return await forks.allowed(fork);
-    } catch (error) {
-      console.warn("Claude could not check where a session copy starts", error);
-      return false;
-    }
-  }
   /** Once Claude has taken a prompt in a copy, the copy holds a turn of its
    * own, which only resuming it keeps: it is marked `taken`. Once a turn
    * has `ended` in it, rather than been cut short, the copy is the
@@ -1386,7 +1349,6 @@ export function localForks(storage: AgentStore, agent: string) {
       const fork = read()[conversation];
       return typeof fork?.source === "string" &&
         typeof fork.at === "string" &&
-        typeof fork.channel === "string" &&
         (fork.taken === undefined || fork.taken === true) &&
         (fork.id === undefined || typeof fork.id === "string")
         ? fork

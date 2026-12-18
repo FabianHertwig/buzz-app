@@ -23,7 +23,6 @@ import {
   PROCESS_LIMIT,
   FORK_LOST,
   FORK_NOTE,
-  FORK_SHARED,
   type SavedSession,
   type SessionFork,
   Spare,
@@ -69,7 +68,6 @@ function sessions(
     full: boolean;
     room: () => Promise<boolean>;
     forks: Map<string, SessionFork>;
-    allowed: (fork: SessionFork) => Promise<boolean>;
     nativeMcp: NonNullable<
       Parameters<typeof ClaudeProcess.start>[1]["nativeMcp"]
     >;
@@ -114,7 +112,6 @@ function sessions(
             get: (key) => options.forks?.get(key),
             set: (key, fork) => void options.forks?.set(key, fork),
             delete: (key) => void options.forks?.delete(key),
-            ...(options.allowed ? { allowed: options.allowed } : {}),
           },
         }
       : {}),
@@ -1375,7 +1372,7 @@ it("keeps the conversations that wait to start as a copy per agent, with its sav
   const data = new Map<string, string>();
   const storage = mapStore(data);
   const one = localForks(storage, "one");
-  const waiting = { source: "s1", at: "reply", channel: "c" };
+  const waiting = { source: "s1", at: "reply" };
   await one.set("c/root", waiting);
   await one.set("c/root", { ...waiting, id: "copy", taken: true });
   expect(localForks(storage, "one").get("c/root")).toEqual({
@@ -1388,10 +1385,10 @@ it("keeps the conversations that wait to start as a copy per agent, with its sav
   const [key] = [...data.keys()];
   expect(key).toBe("buzz.claude-code.sessions.forks.v1:one");
   expect(isAgentKey(key ?? "")).toBe(true);
-  // One that does not say where it may start, or is not as saved, is none.
+  // One that is not as saved is none.
   for (const saved of [
     { source: 1 },
-    { source: "s1", at: "reply" },
+    { source: "s1" },
     { ...waiting, taken: "yes" },
   ]) {
     data.set(key ?? "", JSON.stringify({ "c/root": saved }));
@@ -2006,14 +2003,17 @@ it("settles a failed remote save and permits the next delivery", async () => {
 
 it("starts a conversation as a copy of another session, then resumes the copy", async () => {
   const forks = new Map<string, SessionFork>([
-    ["fork", { source: "saved-a", at: "reply-2", channel: "chat" }],
+    ["fork", { source: "saved-a", at: "reply-2" }],
   ]);
   const { pool, store, claudes, live } = sessions({
     known: new Set(["saved-a"]),
     forks,
   });
-  const first = await pool.deliver("fork", "hello", 10);
+  const delivered = vi.fn();
+  const first = await pool.deliver("fork", "hello", 10, { delivered });
   expect(first.ok).toBe(true);
+  // Marking the copy as taken keeps the turn's own receipt.
+  expect(delivered).toHaveBeenCalledOnce();
   expect(claudes()[0]?.options.args).toEqual(
     expect.arrayContaining([
       "--resume",
@@ -2045,7 +2045,7 @@ it.each([
   ["copies its source again when it no longer loads", false],
 ])("after a copy's first turn is cut short, %s", async (_case, loads) => {
   const forks = new Map<string, SessionFork>([
-    ["fork", { source: "saved-a", at: "reply-2", channel: "chat" }],
+    ["fork", { source: "saved-a", at: "reply-2" }],
   ]);
   const known = new Set(["saved-a"]);
   const store = memoryStore();
@@ -2079,87 +2079,8 @@ it.each([
   expect(forks.size).toBe(0);
 });
 
-it("gives a copy its first prompt only where the copy may still start", async () => {
-  const fork = { source: "saved-a", at: "reply-2", channel: "chat" };
-  const forks = new Map<string, SessionFork>([["fork", fork]]);
-  const allowed = vi.fn(async (_fork: SessionFork) => false);
-  const { pool, claudes, store } = sessions({
-    known: new Set(["saved-a"]),
-    forks,
-    allowed,
-  });
-  expect(await pool.deliver("fork", "hello", 10)).toEqual({
-    ok: false,
-    error: FORK_SHARED,
-    undelivered: true,
-  });
-  expect(allowed).toHaveBeenLastCalledWith(expect.objectContaining(fork));
-  // Its history went nowhere, and it is not started over without it: the
-  // conversation still waits to start as the copy, with no session saved.
-  expect(claudes().flatMap((claude) => claude.prompts)).toEqual([]);
-  expect(forks.get("fork")).toMatchObject(fork);
-  expect(pool.active("fork")).toBe(false);
-  expect(store.get("fork")).toBeUndefined();
-  // Nor does Compact start it: it holds no turn of its own to compact.
-  const refused = claudes().length;
-  expect(await pool.compact("fork")).toEqual({ ok: true });
-  expect(claudes()).toHaveLength(refused);
-  expect(forks.get("fork")).toMatchObject(fork);
-  // A check that cannot answer allows nothing.
-  allowed.mockRejectedValueOnce(new Error("offline"));
-  expect((await pool.deliver("fork", "hello", 11)).error).toBe(FORK_SHARED);
-  expect(claudes().flatMap((claude) => claude.prompts)).toEqual([]);
-  allowed.mockResolvedValue(true);
-  const delivered = vi.fn();
-  expect((await pool.deliver("fork", "hello", 12, { delivered })).ok).toBe(
-    true,
-  );
-  expect(delivered).toHaveBeenCalledOnce();
-  expect(claudes().at(-1)?.options.args).toContain("--fork-session");
-  expect(claudes().at(-1)?.prompts).toEqual([`${FORK_NOTE}\n\nhello`]);
-  // The copy is the conversation's own session now: not asked again.
-  expect(store.get("fork")?.id).toBe("new-3");
-  expect(forks.size).toBe(0);
-  allowed.mockClear();
-  await pool.deliver("fork", "more", 13);
-  expect(allowed).not.toHaveBeenCalled();
-});
-
-it("asks where a copy may start last, after every wait before its first prompt", async () => {
-  const forks = new Map<string, SessionFork>([
-    ["fork", { source: "saved-a", at: "reply-2", channel: "chat" }],
-  ]);
-  let shared = false;
-  const allowed = vi.fn(async () => !shared);
-  const { pool, claudes } = sessions({
-    known: new Set(["saved-a"]),
-    forks,
-    allowed,
-  });
-  // Shared while the turn's model was being chosen.
-  const settled = await pool.deliver("fork", "hello", 10, {
-    route: async () => {
-      shared = true;
-      return {};
-    },
-  });
-  expect(settled.error).toBe(FORK_SHARED);
-  expect(claudes().flatMap((claude) => claude.prompts)).toEqual([]);
-  // A copy that stopped waiting meanwhile, as one hidden from a protected
-  // agent, is not let through unasked.
-  shared = false;
-  const hidden = await pool.deliver("fork", "hello", 11, {
-    route: async () => {
-      forks.delete("fork");
-      return {};
-    },
-  });
-  expect(hidden.error).toBe(FORK_SHARED);
-  expect(claudes().flatMap((claude) => claude.prompts)).toEqual([]);
-});
-
 it("leaves a copy that took no prompt out of Compact, and compacts one that did", async () => {
-  const waiting = { source: "saved-a", at: "reply-2", channel: "chat" };
+  const waiting = { source: "saved-a", at: "reply-2" };
   const forks = new Map<string, SessionFork>([
     ["fork", { ...waiting, id: "lost" }],
   ]);
@@ -2183,7 +2104,7 @@ it("leaves a copy that took no prompt out of Compact, and compacts one that did"
 
 it("fails a copied conversation's turn when its source is gone, and never starts it over", async () => {
   const forks = new Map<string, SessionFork>([
-    ["fork", { source: "lost", at: "reply-2", channel: "chat" }],
+    ["fork", { source: "lost", at: "reply-2" }],
   ]);
   const { pool, claudes } = sessions({ forks });
   for (const text of ["hello", "again"]) {
@@ -2209,7 +2130,7 @@ it("resumes a session saved for a conversation that waits to start as a copy, wh
   // As a build that knows nothing of copies leaves, having taken the
   // conversation's first turn: its session is the conversation's own.
   const forks = new Map<string, SessionFork>([
-    ["fork", { source: "saved-a", at: "reply-2", channel: "chat" }],
+    ["fork", { source: "saved-a", at: "reply-2" }],
   ]);
   const { pool, store, claudes } = sessions({
     known: new Set(["saved-a", "own"]),

@@ -3129,48 +3129,6 @@ describe("a plugin's wake", () => {
       }
     },
   );
-  it("tells a run whether a chat is still its owner's alone, by the relay's record", async () => {
-    const f = await setup();
-    await f.service.create({ type: "example/echo", name: "Echo" });
-    await held(f.native);
-    let handle: Delivery<Config>["agent"] | undefined;
-    f.run.mockImplementationOnce(async ({ agent }) => {
-      handle = agent;
-    });
-    f.plugin.agents.wake(bot, { channel, root, text: "first" });
-    await vi.waitFor(() => expect(handle).toBeDefined());
-    const list = f.session.channels.list();
-    const [row] = list.channels;
-    if (!row) throw new Error("no channel");
-    const chat = "11111111-1111-4111-8111-111111111111";
-    const solo = {
-      ...row,
-      id: chat,
-      channelType: "solo" as const,
-      creator: viewer,
-      private: true as const,
-      members: [viewer, bot],
-    };
-    const listed = vi.spyOn(f.session.channels, "list");
-    const lists = (channel: object) =>
-      listed.mockReturnValue({
-        ...list,
-        channels: [...list.channels, channel as typeof row],
-      });
-    lists(solo);
-    expect(await handle?.ownerAlone?.(chat)).toBe(true);
-    // Shared since, opened up, or only this device's word for it.
-    for (const changed of [
-      { members: [viewer, bot, other] },
-      { private: undefined },
-      { pending: true },
-      { metadataCached: true },
-    ]) {
-      lists({ ...solo, ...changed });
-      expect(await handle?.ownerAlone?.(chat)).toBe(false);
-    }
-    expect(await handle?.ownerAlone?.("unknown-channel")).toBe(false);
-  });
   it("tells its run an owner mention stays quiet only where it is classed as an agent", async () => {
     const f = await setup();
     await f.service.create({ type: "example/echo", name: "Echo" });

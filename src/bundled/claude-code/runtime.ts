@@ -136,7 +136,6 @@ import {
   localForks,
   localSessions,
   type SavedSession,
-  type SessionFork,
   Spare,
 } from "./sessions";
 import { PROTECTED, refused } from "./attribution";
@@ -1462,7 +1461,7 @@ export class ClaudeRuntime {
         throw new Error("That conversation already has a session");
       if (this.savedSessions(agent.key).get(from)?.id !== saved.id)
         throw new Error("The session changed. Try again.");
-      await forks.set(to, { source: saved.id, at, channel: target.channelId });
+      await forks.set(to, { source: saved.id, at });
       this.notify();
     });
   }
@@ -2645,10 +2644,6 @@ export class ClaudeRuntime {
               // protected agent does not resume either.
               get: (key: string) =>
                 entry.handle?.protection ? undefined : forks.get(key),
-              // The chat was its owner's alone when the copy was asked for.
-              // Its history is given only to one that still is.
-              allowed: async ({ channel }: SessionFork) =>
-                !!(await entry.handle?.ownerAlone?.(channel)),
             },
           }
         : {}),

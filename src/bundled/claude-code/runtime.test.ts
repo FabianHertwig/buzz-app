@@ -74,7 +74,6 @@ import { formatClaudeTurnError } from "./turn-errors";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import {
   AgentSessions,
-  FORK_SHARED,
   localSessions,
   PROCESS_LIMIT,
   withRoom,
@@ -4870,79 +4869,7 @@ it("copies no session across a change in the agent's protection", async () => {
     );
   expect(await turn(mention("6"), guarded)).not.toContain("--fork-session");
   cleared();
-  expect(
-    await turn(mention("7"), {
-      agent: { ...f.agent, ownerAlone: async () => true },
-    } as unknown as Partial<Delivery>),
-  ).toContain("--fork-session");
-  f.runtime.dispose();
-});
-
-it("starts a copy only in a chat its owner still reads alone", async () => {
-  const f = setup();
-  const { root } = threadPair();
-  await f.deliver({ type: "mention", event: root }, dispatched(root.id));
-  await settled(f);
-  f.claudes()[0]?.exit(0);
-  await flush();
-  f.native.readFile.mockImplementation(async () =>
-    Buffer.from(
-      [
-        JSON.stringify({
-          type: "user",
-          uuid: "u1",
-          message: {
-            role: "user",
-            content: `<buzz-event>\n${JSON.stringify({ id: root.id })}\n</buzz-event>`,
-          },
-        }),
-        JSON.stringify({
-          type: "assistant",
-          uuid: "a1",
-          message: { role: "assistant", content: "hello" },
-        }),
-      ].join("\n"),
-    ),
-  );
-  const copy = message("6", "@Claude hi", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  await f.runtime.fork(
-    { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent,
-    { channelId: channel, root: root.id },
-    { channelId: channel, root: copy.id },
-    root.id,
-  );
-  const alone = vi.fn(async (_channel: string) => false);
-  const started = f.claudes().length;
-  const prompts = () =>
-    f
-      .claudes()
-      .slice(started)
-      .flatMap((claude) => claude.prompts);
-  // Someone joined the chat since the copy was asked for, or the host has no
-  // word on it: the copy's history is not given to it.
-  for (const agent of [{ ...f.agent, ownerAlone: alone }, f.agent]) {
-    await f.deliver({ type: "mention", event: copy }, {
-      agent,
-    } as unknown as Partial<Delivery>);
-    expect((await settled(f)).at(-1)).toMatchObject({
-      ok: false,
-      error: FORK_SHARED,
-      undelivered: true,
-    });
-    expect(prompts()).toEqual([]);
-  }
-  expect(alone).toHaveBeenCalledWith(channel);
-  alone.mockResolvedValue(true);
-  await f.deliver({ type: "mention", event: copy }, {
-    agent: { ...f.agent, ownerAlone: alone },
-  } as unknown as Partial<Delivery>);
-  await vi.waitFor(() => expect(prompts()).toHaveLength(1));
-  expect(f.claudes().at(-1)?.options.args).toContain("--fork-session");
+  expect(await turn(mention("7"))).toContain("--fork-session");
   f.runtime.dispose();
 });
 
