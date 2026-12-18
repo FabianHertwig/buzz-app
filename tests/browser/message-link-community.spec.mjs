@@ -124,7 +124,13 @@ async function nativeLinks(page, links = []) {
         callbacks.delete(id);
       },
       invoke: async (command, args) => {
-        if (command === "deep_link_take") return links.splice(0);
+        if (command === "deep_link_take") {
+          const delivered = links.splice(0);
+          if (delivered.length)
+            window.takenLinkCount =
+              (window.takenLinkCount ?? 0) + delivered.length;
+          return delivered;
+        }
         if (command === "deep_link_watch") {
           let index = 0;
           window.deliverLink = (url) => {
@@ -613,4 +619,57 @@ test.describe("under Inline", () => {
       .toMatchObject({ channelId: "beta", inline: root.id });
     await expect(communitySwitcher(page, "Primary")).toBeVisible();
   });
+});
+
+test("a desktop link survives the older Messages visit recovering on reconnect", async ({
+  page,
+  app,
+}) => {
+  const target = secondaryMessage(app, "Newer desktop link during reconnect");
+  const href = `buzz://message?channel=alpha&id=${target.id}`;
+  const startup = "**/api/relay/primary/session";
+  let refused = 0;
+  await page.route(startup, (route) => {
+    refused++;
+    // The fixture admits the console errors of startup failures it injected.
+    app.report.startupFailures ??= [];
+    app.report.startupFailures.push(route.request().url());
+    return route.fulfill({ status: 502, json: { error: "Fixture offline" } });
+  });
+  const { release } = await holdSecondaryRead(page, target.id);
+  await nativeLinks(page);
+  await page.clock.install();
+  const destination = encodeURIComponent(
+    JSON.stringify({
+      version: 1,
+      kind: "page",
+      pluginId: "buzz.channels",
+      pageId: "channels",
+      scope: { viewer: app.viewer, communityOrigin: "https://primary.example" },
+    }),
+  );
+
+  try {
+    await page.goto(`${app.origin}/#buzz=${destination}`);
+    await expect.poll(() => refused).toBeGreaterThan(0);
+    await page.clock.runFor(16_000);
+    await expect(
+      page.getByRole("heading", { name: "Can’t connect" }),
+    ).toBeVisible();
+
+    await page.evaluate((url) => window.deliverLink(url), href);
+    await expect.poll(() => page.evaluate(() => window.takenLinkCount)).toBe(1);
+    await page.unroute(startup);
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(
+      page.getByRole("heading", { name: "Can’t connect" }),
+    ).toHaveCount(0);
+    // The older visit has recovered, but the incoming link must still own its
+    // intent when the delayed exact read finishes.
+  } finally {
+    release();
+  }
+
+  await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+  await expect(linkRow(page, target.id).first()).toBeVisible();
 });

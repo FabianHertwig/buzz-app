@@ -411,14 +411,23 @@ it("names a joined community with no session as unchecked once the wait ends", a
 function routing(setup: Record<string, Community>) {
   const t = world(setup);
   let attempt = 0;
+  let entry = 0;
   const listeners = new Set<() => void>();
   const navigation = {
     open: vi.fn(async (_target: OpenTarget) => {
       attempt++;
+      entry++;
       for (const listener of listeners) listener();
       return { status: "opened" } as const;
     }),
-    snapshot: () => ({ attempt: { id: String(attempt) } }),
+    /** The visit on screen opens again, as its recovery does. */
+    retry() {
+      attempt++;
+      for (const listener of listeners) listener();
+    },
+    snapshot: () => ({
+      attempt: { id: String(attempt), entry: { id: String(entry) } },
+    }),
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -680,6 +689,26 @@ it("leaves a link to its host's own opener while placing it here", async () => {
   expect(r.reads.filter((origin) => origin === here)).toHaveLength(1);
 });
 
+it("keeps looking up a link while the visit on screen recovers by itself", async () => {
+  const setup: Record<string, Community> = {
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { list: "loading" },
+  };
+  const r = routing(setup);
+  r.links.route(href, scope, r.local);
+  await vi.waitFor(() => expect(r.reads).toEqual([here]));
+  r.navigation.retry();
+  setup[there] = { channels: ["general"], answer: "found" };
+  r.listed(there);
+  await vi.waitFor(() =>
+    expect(r.navigation.open).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: { viewer, communityOrigin: there },
+      }),
+    ),
+  );
+});
+
 it("places nothing once a newer intent cancels the lookup", async () => {
   vi.useFakeTimers();
   const r = routing({
@@ -789,4 +818,28 @@ it("doesn't count this community's restored roster as a miss before the live one
   t.listed(here);
   await expect(lookup).resolves.toMatchObject({ here: "found", found: [] });
   expect(t.reads).toEqual([here]);
+});
+
+it("asks this community again once it reconnects while another is still answering", async () => {
+  const setup: Record<string, Community> = {
+    [here]: {
+      channels: ["general"],
+      answer: "absent",
+      session: "disconnected",
+    },
+    [there]: { list: "loading" },
+  };
+  const t = world(setup);
+  const lookup = look(t.communities);
+  await vi.waitFor(() => expect(t.following(there)).toBe(1));
+  setup[here] = { channels: ["general"], answer: "absent" };
+  t.held();
+  setup[there] = { channels: ["general"], answer: "found" };
+  t.listed(there);
+  await expect(lookup).resolves.toMatchObject({
+    here: "absent",
+    found: [there],
+    unchecked: [],
+  });
+  expect(t.reads).toEqual([here, there]);
 });

@@ -220,11 +220,18 @@ export function lookUpLink(
     }
     const nothing = { found: [], unchecked: [], unheld: [], signIn: [] };
     let signInHere = false;
+    let unreachableHere = false;
     function evaluate(late = false) {
       if (done) return;
       const { viewer, memberships } = communities.snapshot();
       if (signal.aborted || !viewer || viewer !== scope.viewer)
         return finish({ here: "incomplete", ...nothing });
+      // A community that couldn't be reached is asked again as each answer
+      // comes in: it may have reconnected meanwhile.
+      if (unreachableHere) {
+        unreachableHere = false;
+        here = undefined;
+      }
       if (here === undefined) {
         const relay = communities.retained(scope);
         watch(relay);
@@ -269,6 +276,7 @@ export function lookUpLink(
         } else if (state === "unlisted") here = "absent";
         else if (state === "unreachable" || state === "refused") {
           here = "incomplete";
+          unreachableHere = state === "unreachable";
           signInHere = state === "refused" && relay?.refusal === "sign-in";
         }
       }
@@ -490,7 +498,7 @@ export function createMessageLinkRouting(
   let active: AbortController | undefined;
   // While a lookup presents its link here, the host's own opener runs again.
   let placingHere = 0;
-  let shown: { id: number; attempt: string } | undefined;
+  let shown: { id: number; visit: string } | undefined;
   // What `reaches` reads changes with the held sessions and their channel
   // lists. Its subscribers share one listener per held session.
   const reachListeners = new Set<() => void>();
@@ -527,8 +535,11 @@ export function createMessageLinkRouting(
     for (const stop of listStops.values()) stop();
     listStops.clear();
   };
+  // Another visit supersedes a link's lookup and notice. Opening the same
+  // visit again, as its automatic recovery on reconnect does, doesn't.
+  const visit = () => navigation.snapshot().attempt.entry.id;
   const stopNavigation = navigation.subscribe(() => {
-    if (shown && navigation.snapshot().attempt.id !== shown.attempt) {
+    if (shown && visit() !== shown.visit) {
       notices.clear(shown.id);
       shown = undefined;
     }
@@ -562,9 +573,9 @@ export function createMessageLinkRouting(
     active?.abort();
     const controller = new AbortController();
     active = controller;
-    const since = navigation.snapshot().attempt.id;
+    const since = visit();
     const stopNavigation = navigation.subscribe(() => {
-      if (navigation.snapshot().attempt.id !== since) controller.abort();
+      if (visit() !== since) controller.abort();
     });
     const stopInput = input?.(() => controller.abort());
     const stop = () => {
@@ -627,7 +638,7 @@ export function createMessageLinkRouting(
           },
         }),
       });
-      shown = { id, attempt: navigation.snapshot().attempt.id };
+      shown = { id, visit: visit() };
     });
   }
   return {
