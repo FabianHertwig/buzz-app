@@ -73,16 +73,21 @@ export function PluginChip({
   const refocus = useRef<{ index: number; left: number } | null>(null);
   const itemCount = token.items?.length ?? 0;
   useLayoutEffect(() => {
-    // Only the list's next change in length answers the removal.
+    // Only the next commit answers the removal, only if it left the list
+    // that short, and only to recover focus that was lost: a plugin that put
+    // the item back, or a commit that never came, leaves focus wherever it is.
     const pending = refocus.current;
     refocus.current = null;
     if (!pending || pending.left !== itemCount) return;
+    const active = popup.current?.ownerDocument.activeElement;
+    if (active && active !== active.ownerDocument.body && active.isConnected)
+      return;
     const controls =
       popup.current?.querySelectorAll<HTMLElement>("[data-remove-item]") ?? [];
     (
       controls[Math.min(pending.index, controls.length - 1)] ?? popup.current
     )?.focus();
-  }, [itemCount]);
+  });
   const chip = pluginChip(token);
   const items = chip.items ?? [];
   const Icon = owner?.chip?.icon;

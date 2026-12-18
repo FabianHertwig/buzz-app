@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
   ComposerAccessory,
@@ -214,6 +215,89 @@ it("leaves the caret alone when a removal fails", async () => {
   expect(returnCaret).not.toHaveBeenCalled();
   expect(onRemoveItem).not.toHaveBeenCalled();
 });
+
+it("moves focus to the next remove control when a removed row's control held it", async () => {
+  const user = userEvent.setup();
+  stateful();
+  screen.getByRole("button", { name: "Launch plan, 3 items" }).focus();
+  await user.keyboard("{Enter}");
+  const popover = await screen.findByRole("dialog", { name: "Launch plan" });
+  within(popover).getByRole("button", { name: "Remove: Ship it" }).focus();
+  await user.keyboard("{Enter}");
+  expect(
+    within(popover).getByRole("button", { name: "Remove: Notify partners" }),
+  ).toHaveFocus();
+});
+
+it.each([
+  ["as it was", false],
+  ["as a new list", true],
+])(
+  "leaves focus alone when the plugin puts a removed item back %s, even after a later change in length",
+  async (_, copy) => {
+    const user = userEvent.setup();
+    const { setItems } = stateful({ putBack: copy ? "copy" : "same" });
+    screen.getByRole("button", { name: "Launch plan, 3 items" }).focus();
+    await user.keyboard("{Enter}");
+    const popover = await screen.findByRole("dialog", { name: "Launch plan" });
+    within(popover).getByRole("button", { name: "Remove: Ship it" }).focus();
+    await user.keyboard("{Enter}");
+    // The plugin put it back, so no removal took place.
+    expect(within(popover).getAllByRole("listitem")).toHaveLength(3);
+    const notify = within(popover).getByRole("button", {
+      name: "Remove: Notify partners",
+    });
+    act(() => notify.focus());
+    // A later change that leaves the length the removal would have doesn't
+    // move focus.
+    act(() => setItems(three.slice(0, 2)));
+    expect(within(popover).getAllByRole("listitem")).toHaveLength(2);
+    expect(notify).toHaveFocus();
+  },
+);
+
+const three = [
+  { id: "ship", text: "Ship it" },
+  { id: "notify", text: "Notify partners" },
+  { id: "docs", text: "Publish docs" },
+];
+
+/** A chip whose draft holds its token, as the composer does; with putBack,
+ * its plugin restores the list on hearing of a removal, either as the same
+ * list (nothing commits) or as a new one. */
+function stateful({ putBack }: { putBack?: "same" | "copy" } = {}) {
+  let setItems: (items: typeof three) => void = () => {};
+  const entries = [
+    accessory(
+      putBack
+        ? {
+            onRemoveItem: () =>
+              setItems(putBack === "copy" ? [...three] : three),
+          }
+        : {},
+    ),
+  ];
+  function Draft() {
+    const [items, set] = useState(three);
+    setItems = set;
+    return (
+      <PluginChip
+        token={{ ...token, items }}
+        registry={{ snapshot: () => entries, subscribe: () => () => {} }}
+        edit={{
+          remove: () => true,
+          update: (next) => {
+            if (next.kind === "plugin") set([...(next.items ?? [])]);
+            return true;
+          },
+          returnCaret: () => true,
+        }}
+      />
+    );
+  }
+  render(<Draft />);
+  return { setItems: (items: typeof three) => setItems(items) };
+}
 
 it("opens from the keyboard with focus on the list, not a remove control", async () => {
   const user = userEvent.setup();
