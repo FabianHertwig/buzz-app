@@ -1,5 +1,6 @@
 import { messageListOf } from "./message-selection";
 import { messageBuzzLink } from "./message-copy";
+import { quoteIncludesLink } from "./quote-link-preference";
 import {
   messageSelection,
   serializeSelection,
@@ -77,7 +78,9 @@ export function quoteSelection(quote = captureSelectedQuote()) {
   // Clear the timeline range before the composer focuses and places its caret;
   // clearing afterwards would remove the composer's caret instead.
   selection.removeAllRanges();
-  if (quote.list.quote(quote.html, quote.sourceLinks)) return true;
+  // Settings → Shortcuts can leave out the "From <link>:" line.
+  const sourceLinks = quoteIncludesLink() ? quote.sourceLinks : [];
+  if (quote.list.quote(quote.html, sourceLinks)) return true;
   for (const range of quote.ranges)
     if (quote.element.contains(range.commonAncestorContainer))
       selection.addRange(range);

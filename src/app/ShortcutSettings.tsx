@@ -1,4 +1,7 @@
-import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
+import {
+  SettingsGroup,
+  SettingsGroupExpand,
+} from "../shared/design-system/ui/SettingsGroup";
 import { IconButton } from "../shared/design-system/ui/IconButton";
 import { PencilSimpleIcon, XIcon } from "../shared/design-system/icons";
 import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
@@ -12,6 +15,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { Button } from "../shared/design-system/ui/Button";
@@ -40,6 +44,7 @@ import {
 import type { PluginManager } from "../plugins/manager";
 import { ownerName } from "../plugins/owner";
 import { editKeyPreference } from "../features/messages/edit-key-preference";
+import { QuoteShortcutOptions } from "./QuoteShortcutOptions";
 
 type Row = Readonly<{
   key: string;
@@ -110,6 +115,11 @@ const editorRows = (sendWithModEnter: boolean): readonly Row[] =>
     effective: bindings,
   }));
 const EDITOR_FORMAT_CHORDS = editorRows(false).flatMap((row) => row.effective);
+
+/** A shortcut's own choices, shown nested under its row. */
+const ROW_OPTIONS: Readonly<Record<string, ReactNode>> = {
+  "quote-selection": <QuoteShortcutOptions />,
+};
 
 /** Chords the message editor handles locally before the window dispatcher: undo/redo and line/document jumps. */
 const EDITOR_CHORDS: readonly KeyBinding[] = [
@@ -483,23 +493,29 @@ export function ShortcutSettings({
                 />
                 <SettingsGroup>
                   {group.rows.map((row) => (
-                    <ShortcutRow
-                      key={row.key}
-                      row={row}
-                      explained={!!group.description}
-                      apple={apple}
-                      sharedWith={sharedWith(row)}
-                      listening={editing === row.key}
-                      notice={notice?.key === row.key ? notice : null}
-                      onStart={() => start(row.key)}
-                      onCancel={() => cancel(row.key)}
-                      onCapture={(chord) => capture(row, chord)}
-                      onReset={() => {
-                        cancel(row.key);
-                        setNotice(null);
-                        bindings.set(row.key, null);
-                      }}
-                    />
+                    <Fragment key={row.key}>
+                      <ShortcutRow
+                        row={row}
+                        explained={!!group.description}
+                        apple={apple}
+                        sharedWith={sharedWith(row)}
+                        listening={editing === row.key}
+                        notice={notice?.key === row.key ? notice : null}
+                        onStart={() => start(row.key)}
+                        onCancel={() => cancel(row.key)}
+                        onCapture={(chord) => capture(row, chord)}
+                        onReset={() => {
+                          cancel(row.key);
+                          setNotice(null);
+                          bindings.set(row.key, null);
+                        }}
+                      />
+                      {row.key in ROW_OPTIONS && (
+                        <SettingsGroupExpand open>
+                          {ROW_OPTIONS[row.key]}
+                        </SettingsGroupExpand>
+                      )}
+                    </Fragment>
                   ))}
                 </SettingsGroup>
               </section>

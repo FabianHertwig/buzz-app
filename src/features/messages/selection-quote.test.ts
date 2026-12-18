@@ -7,6 +7,7 @@ import {
   quotableSelection,
   quoteSelection,
 } from "./selection-quote";
+import { setQuoteIncludesLink } from "./quote-link-preference";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -14,6 +15,7 @@ afterEach(() => {
   document.getSelection()?.removeAllRanges();
   document.body.replaceChildren();
   vi.restoreAllMocks();
+  localStorage.clear();
 });
 
 function list(
@@ -116,6 +118,17 @@ it("captures the original message link with its thread hint", () => {
   expect(vi.mocked(controller.quote).mock.calls[0]?.[1]).toEqual(
     quote?.sourceLinks,
   );
+});
+
+it("leaves out the message link when quotes skip it", () => {
+  const id = "a".repeat(64);
+  const { element, controller } = list(id);
+  setQuoteIncludesLink(false);
+  select(text(element, "strong"), 0);
+  const quote = captureSelectedQuote();
+  expect(quote?.sourceLinks).toHaveLength(1);
+  expect(quoteSelection(quote)).toBe(true);
+  expect(vi.mocked(controller.quote).mock.calls[0]?.[1]).toEqual([]);
 });
 
 it("attributes each selected message and skips the next row when selection ends at its start", () => {

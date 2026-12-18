@@ -1339,6 +1339,46 @@ it("saves the Up Arrow editing choice and restores it when settings remounts", a
   }
 });
 
+it("nests the quote link choice under the Quote shortcut with an example", async () => {
+  const h = await harness();
+  const removeQuote = h.shortcuts.registerHost({
+    id: "quote-selection",
+    title: "Quote selected text",
+    binding: { key: "q" },
+    order: 94,
+    run: vi.fn(),
+  });
+  try {
+    render(
+      <ShortcutSettings
+        shortcuts={h.shortcuts}
+        bindings={h.bindings}
+        plugins={h.plugins}
+      />,
+    );
+    const row = screen
+      .getByRole("heading", { name: "Quote selected text" })
+      .closest(".buzz-settings-group > *");
+    const options = row?.nextElementSibling as HTMLElement;
+    const toggle = within(options).getByRole("switch", {
+      name: "Include link to the message",
+    });
+    const example = within(options).getByRole("figure", {
+      name: "Quote example",
+    });
+    expect(toggle).toBeChecked();
+    expect(example).toHaveTextContent("From Sam in #design:");
+    await userEvent.setup().click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(localStorage.getItem("buzz-quote-include-link.v1")).toBe("off");
+    expect(example).not.toHaveTextContent("From");
+    expect(example).toHaveTextContent("Let’s ship the new header on Friday.");
+  } finally {
+    removeQuote();
+    await h.dispose();
+  }
+});
+
 it.each([
   ["Edit last message with Up Arrow", "buzz-edit-with-up-arrow.v1"],
   ["Require Ctrl+Enter to send", "buzz-send-with-mod-enter.v1"],
