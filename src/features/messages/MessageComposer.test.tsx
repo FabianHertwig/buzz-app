@@ -26905,3 +26905,156 @@ it("drops a chip removed from a sent message's edit, and keeps an ambiguous labe
     within(twice.h.input()).queryByRole("button", { name: /^Plan/ }),
   ).toBeNull();
 });
+
+it("keeps a sent message's edit when its chips changed elsewhere meanwhile", async () => {
+  const { h } = sentChipEdit(sentWithPlan("See Plan today"));
+  await within(h.input()).findByRole("button", { name: "Plan, 2 items" });
+  // Another device changed the chip's items, not the text.
+  const elsewhere = {
+    ...sentPlan,
+    items: [{ id: "ship", text: "Ship it" }],
+  };
+  h.setRows([
+    editableMessage({
+      content: "See Plan today",
+      chips: {
+        content: "See Plan today",
+        tags: [
+          ...messageTokenTags([elsewhere]),
+          [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("See Plan today")],
+        ],
+      },
+    }),
+  ]);
+  act(() => {
+    const end = h.input().value.length;
+    h.input().setSelectionRange(end, end);
+  });
+  act(() => h.input().insertText(" please"));
+  h.submit();
+  expect(h.messages.edit).not.toHaveBeenCalled();
+  expect(
+    await screen.findByText(/This message changed while you were editing/),
+  ).toBeVisible();
+  expect(h.input()).toHaveValue("See Plan today please");
+});
+
+it("offers no chips in the edit of a message another key signed for the viewer", async () => {
+  const { h, seen } = sentChipEdit({
+    ...sentWithPlan("See Plan today"),
+    signerId: "d".repeat(64),
+  });
+  await waitFor(() => expect(h.input()).toHaveValue("See Plan today"));
+  expect(within(h.input()).queryByRole("button", { name: /^Plan/ })).toBeNull();
+  expect(seen.chips).toBeUndefined();
+});
+
+it("lists a queued message's chip items, read-only, as release will sign them", async () => {
+  localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = mount();
+  h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
+  const activity = {
+    status: "unavailable",
+    records: [],
+    turns: [],
+    typing: [],
+    local: [
+      {
+        agent: first.pubkey,
+        channelId: "channel",
+        messageId: "previous",
+        state: "working",
+        scope: "scope",
+        threadRootId: "",
+        startedAt: 1,
+      },
+    ],
+  };
+  const channelList = {
+    status: "ready",
+    channels: [
+      {
+        id: "channel",
+        channelType: "solo",
+        creator: "viewer",
+        members: [first.pubkey],
+      },
+    ],
+  };
+  h.retarget({
+    ownSoloConversation: true,
+    requireMention: true,
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+    session: {
+      ...h.session,
+      viewer: "viewer",
+      channels: { ...h.session.channels, list: () => channelList },
+      channelWrites: {
+        refreshMembership: async () => ({
+          id: "channel",
+          members: [first.pubkey],
+        }),
+        addAgents: vi.fn(),
+      },
+      agentActivity: {
+        activate: () => () => {},
+        snapshot: () => activity,
+        subscribe: () => () => {},
+      },
+    } as unknown as RelaySession,
+  });
+  const issue = {
+    id: "i",
+    label: "#123: Draft",
+    items: [
+      { id: "a", text: "First note" },
+      { id: "b", text: "Second note" },
+    ],
+  };
+  h.fill("**Heads up:** see ");
+  act(() => {
+    const end = h.input().value.length;
+    h.input().setSelectionRange(end, end);
+  });
+  act(() => {
+    expect(chips?.insert(issue)).toBe(true);
+  });
+  act(() => {
+    h.commands().insertMention(first);
+  });
+  await choicesLoaded();
+  h.submit();
+  const queue = await screen.findByRole("region", {
+    name: "Queued follow-ups",
+  });
+  const chip = await within(queue).findByRole("button", {
+    name: "#123: Draft, 2 items",
+  });
+  await userEvent.click(chip);
+  const list = await screen.findByRole("dialog", { name: "#123: Draft" });
+  expect(list).toHaveTextContent("First note");
+  expect(list).toHaveTextContent("Second note");
+  expect(within(list).queryByRole("button")).toBeNull();
+});

@@ -2811,6 +2811,11 @@ function Composer({
     caret.current = undefined;
   });
   const requestDeletion = useMessageDeletion();
+  /** Whether `row` was signed by another key than the viewer's, as a
+   * relay-signed message attributed to them is: an edit of it carries no
+   * chips, since readers take chips only from the message's signer. */
+  const foreignSigner = (row: ChannelMessage) =>
+    (row.signerId ?? row.authorId) !== session.viewer;
   // The chips a sent message's edit opened with, to tell a change of chips
   // alone from no change.
   const sentEditChips = useRef("[]");
@@ -2844,10 +2849,14 @@ function Composer({
     updateDraft(next);
     resetInput(next);
     // Its chips come back as chips where their text is unambiguous; the rest
-    // stay text, and the edit no longer carries them.
+    // stay text, and the edit no longer carries them. An edit the viewer
+    // didn't sign the message for carries none, so shows none as chips.
     let signed: readonly ComposerToken[] = [];
     try {
-      signed = current.chips ? readMessageTokens(current.chips) : [];
+      signed =
+        current.chips && foreignSigner(current) === false
+          ? readMessageTokens(current.chips)
+          : [];
     } catch {
       // Invalid chips were never shown; the edit restores none of them.
     }
@@ -5705,10 +5714,17 @@ function Composer({
   quietExcluded.current = { partner: quietPartner, toolbar: toolbarAgents };
   // Availability is read during render, so it stays a prop that changes with
   // the host's panels; dispatch goes through the latest handler.
+  // A scheduled message being edited takes no plugin chips, as it can't
+  // carry their items, nor does an edit of a message another key signed.
+  const chipsRefused = () =>
+    !!replacingRef.current ||
+    (!!editing.target &&
+      !("saveDraft" in editing.target) &&
+      foreignSigner(editing.target));
   const accessoryCommands = useLatestCallbacks({
     open: (target: string) => onOpenLink?.(target) ?? false,
     insertChip: (owner: string, chip: ComposerChip) => {
-      if (replacingRef.current || !input.current) return false;
+      if (chipsRefused() || !input.current) return false;
       const token = composerToken({
         kind: "plugin",
         id: chip?.id,
@@ -5721,7 +5737,7 @@ function Composer({
       return !!token && input.current.insertChip(token);
     },
     updateChip: (owner: string, chip: ComposerChip) => {
-      if (replacingRef.current || !input.current) return false;
+      if (chipsRefused() || !input.current) return false;
       const token = composerToken({
         kind: "plugin",
         id: chip?.id,
@@ -5800,9 +5816,7 @@ function Composer({
           canOpen={canOpenLink ?? cannotOpen}
           open={accessoryCommands.open}
           onFocusedRemoval={toolCommands.focus}
-          // A scheduled message being edited takes no plugin chips: it can't
-          // carry their items. A sent or queued one's edit can.
-          draftChips={replacing ? undefined : draftChips}
+          draftChips={chipsRefused() ? undefined : draftChips}
         />
       )}
     </div>
@@ -5927,6 +5941,7 @@ function Composer({
           disabled={disabled || !active || replyHeld || !!editing.target}
           onEdit={queuedCommands.onEdit}
           focusComposer={toolCommands.focus}
+          chipRegistry={extensions?.accessories}
         />
       )}
       {/* Stay inside a modal host, but outside workspace modal-isolation boundaries. */}

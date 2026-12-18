@@ -171,7 +171,12 @@ export function useMessageEdit(session: ComposerSession, restore: () => void) {
         setError("This message is no longer available to edit.");
         return;
       }
-      if (source(current) !== source(target)) {
+      // Its text or its chips, as a queued edit checks both.
+      if (
+        source(current) !== source(target) ||
+        JSON.stringify(current.chips ?? null) !==
+          JSON.stringify(target.chips ?? null)
+      ) {
         setError(
           "This message changed while you were editing. Copy your changes, then cancel and reopen it.",
         );
