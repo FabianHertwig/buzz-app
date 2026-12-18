@@ -478,7 +478,7 @@ function AppShellContent({
   return (
     <div
       data-shell-tone={tone}
-      className="shell-background flex h-dvh min-h-0 flex-col overflow-hidden text-ink"
+      className="shell-background relative flex h-dvh min-h-0 flex-col overflow-hidden text-ink"
     >
       {backdrop}
       {/* biome-ignore lint/a11y/useValidAnchor: A skip link navigates to a real fragment; enhance focus without replacing the app route hash. */}
@@ -489,7 +489,7 @@ function AppShellContent({
           event.preventDefault();
           document.getElementById("main-content")?.focus();
         }}
-        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded-lg focus:bg-surface focus:p-3"
+        className="shell-skip-link sr-only focus:not-sr-only focus:absolute focus:z-50 focus:inline-flex focus:items-center focus:rounded-lg focus:border focus:border-line focus:bg-surface focus:px-3 focus:py-1.5 focus:text-body-sm focus:font-medium focus:text-ink focus:shadow-surface focus:no-underline"
       >
         Skip to content
       </a>

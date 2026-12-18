@@ -276,6 +276,16 @@
     flex: none;
     width: calc(88px - var(--space-2));
   }
+  /* Keep the skip link clear of window edges (for its focus ring) and the
+     native macOS traffic lights, matching the 88px clearance reserved above. */
+  .shell-skip-link:focus {
+    inset-block-start: var(--space-2);
+    inset-inline-start: var(--space-2);
+    min-height: var(--size-control-sm);
+  }
+  .shell-background:has(> .shell-header-mac) .shell-skip-link:focus {
+    inset-inline-start: 88px;
+  }
   .shell-actions-fixed {
     display: flex;
     flex: none;

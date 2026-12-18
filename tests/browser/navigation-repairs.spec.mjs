@@ -171,6 +171,22 @@ test("Skip to content focuses main without adding a visit or dropping Back", asy
   const url = page.url();
   const skip = page.getByRole("link", { name: "Skip to content", exact: true });
   await skip.focus();
+  const box = await skip.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box.x).toBeGreaterThanOrEqual(5);
+  expect(box.y).toBeGreaterThanOrEqual(5);
+  await page.evaluate(() => {
+    document.querySelector(".shell-header")?.classList.add("shell-header-mac");
+  });
+  const macBox = await skip.boundingBox();
+  expect(macBox).not.toBeNull();
+  expect(macBox.x).toBeGreaterThanOrEqual(88);
+  expect(macBox.y).toBeGreaterThanOrEqual(5);
+  await page.evaluate(() => {
+    document
+      .querySelector(".shell-header")
+      ?.classList.remove("shell-header-mac");
+  });
   await skip.press("Enter");
   await expect(
     page.getByRole("heading", { name: "Workflows", exact: true }),
