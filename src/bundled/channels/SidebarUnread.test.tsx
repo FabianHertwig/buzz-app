@@ -34,6 +34,9 @@ import type { InboxItem } from "../../features/relay/inbox";
 let frameId = 0;
 let frames: Map<number, FrameRequestCallback>;
 function box(element: Element): DOMRect {
+  if (Object.hasOwn(element, "getBoundingClientRect")) {
+    return element.getBoundingClientRect();
+  }
   const html = element as HTMLElement;
   const top = html.tagName === "NAV" ? 100 : Number(html.dataset.top ?? 0);
   const height = html.tagName === "NAV" ? 200 : 20;
@@ -655,4 +658,137 @@ it("shows faces only for 1:1 DMs", () => {
     undefined,
   );
   expect([...previews.keys()]).toEqual(["dm"]);
+});
+
+it("counts offscreen plugin card conversation rows via data-sidebar-channel-id", async () => {
+  render(
+    <SidebarUnread dmPreviews={new Map([["dm", preview("Alice")]])}>
+      <button
+        type="button"
+        data-sidebar-row-id="dm"
+        data-sidebar-channel-id="dm"
+        data-top={420}
+      >
+        Alice
+        <span data-channel-unread="" />
+        <span data-channel-needs-you="" aria-hidden="true" />
+      </button>
+    </SidebarUnread>,
+  );
+  await measure();
+  const pill = screen.getByRole("button", {
+    name: "1 unread conversation below",
+  });
+  expect(pill).toBeInTheDocument();
+  expect(avatars(pill)).toEqual(["dm"]);
+});
+
+it("counts clipped rows inside a scrollable contribution card and reveals them inside the card before centering in the sidebar", async () => {
+  render(
+    <SidebarUnread>
+      <div data-sidebar-section="plugin:fixture/tall">
+        <div data-contribution-body="">
+          <button
+            type="button"
+            data-sidebar-row-id="alpha"
+            data-sidebar-channel-id="alpha"
+            data-top={240}
+          >
+            Alpha in card
+            <span data-channel-unread="" />
+            <span data-channel-needs-you="" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      {row("alpha", 340)}
+    </SidebarUnread>,
+  );
+  const sidebar = screen.getByRole("navigation");
+  const cardBody = document.querySelector<HTMLElement>(
+    "[data-contribution-body]",
+  ) as HTMLElement;
+  const cardRow = screen.getByRole("button", { name: "Alpha in card" });
+  const nativeRow = screen.getByRole("button", { name: "alpha" });
+
+  // Card body sits at [120, 220] inside the [100, 300] sidebar viewport.
+  Object.defineProperty(cardBody, "clientHeight", {
+    configurable: true,
+    get: () => 100,
+  });
+  Object.defineProperty(cardBody, "getBoundingClientRect", {
+    configurable: true,
+    value: () =>
+      ({
+        top: 120 - sidebar.scrollTop,
+        bottom: 220 - sidebar.scrollTop,
+        left: 0,
+        right: 240,
+        width: 240,
+        height: 100,
+        x: 0,
+        y: 120 - sidebar.scrollTop,
+        toJSON() {},
+      }) as DOMRect,
+  });
+  Object.defineProperty(cardRow, "getBoundingClientRect", {
+    configurable: true,
+    value: () => {
+      const top = 240 - cardBody.scrollTop - sidebar.scrollTop;
+      return {
+        top,
+        bottom: top + 20,
+        left: 0,
+        right: 240,
+        width: 240,
+        height: 20,
+        x: 0,
+        y: top,
+        toJSON() {},
+      } as DOMRect;
+    },
+  });
+  Object.defineProperty(nativeRow, "getBoundingClientRect", {
+    configurable: true,
+    value: () => {
+      const top = 340 - sidebar.scrollTop;
+      return {
+        top,
+        bottom: top + 20,
+        left: 0,
+        right: 240,
+        width: 240,
+        height: 20,
+        x: 0,
+        y: top,
+        toJSON() {},
+      } as DOMRect;
+    },
+  });
+
+  await measure();
+  // Even though cardRow's y=240 falls within the outer sidebar [100, 300],
+  // cardBody clips it at y=220, so it must not suppress the below cue.
+  const belowPill = screen.getByRole("button", {
+    name: "1 unread conversation below",
+  });
+  expect(belowPill).toBeInTheDocument();
+
+  fireEvent.click(belowPill);
+  await measure();
+
+  // Revealing scrolls the card body so the clipped card row is visible inside it
+  // and focuses the revealed card row.
+  expect(cardBody.scrollTop).toBe(80);
+  const revealedRect = cardRow.getBoundingClientRect();
+  const bodyRect = cardBody.getBoundingClientRect();
+  expect(revealedRect.top).toBeGreaterThanOrEqual(bodyRect.top);
+  expect(revealedRect.bottom).toBeLessThanOrEqual(bodyRect.bottom);
+  expect(cardRow).toHaveFocus();
+
+  // Re-measuring after scroll clears the below cue now that the row is visible.
+  fireEvent.scroll(cardBody);
+  await measure();
+  expect(
+    document.querySelector('[data-edge="below"][data-visible="true"]'),
+  ).toBeNull();
 });

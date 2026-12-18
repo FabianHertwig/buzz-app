@@ -407,6 +407,10 @@ function SoloDraftEditor({
     };
   }, [session, channelId]);
   const [busy, setBusy] = useState(false);
+  // While the composer reads before it submits, the workspace and settings
+  // it will start with stay locked too.
+  const [preparing, setPreparing] = useState(false);
+  const locked = busy || preparing;
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const admitted = useRef(false);
@@ -1016,12 +1020,12 @@ function SoloDraftEditor({
               session={session}
               value={selectedProject}
               onChange={chooseProject}
-              disabled={busy}
+              disabled={locked}
             />
           ) : undefined
         }
         workspace={
-          session.sidebarPreferences && !busy
+          session.sidebarPreferences && !locked
             ? { preferences: session.sidebarPreferences, choose: chooseProject }
             : undefined
         }
@@ -1032,6 +1036,7 @@ function SoloDraftEditor({
           initialDraft: source && `${source.link} `,
           locked: busy,
           disabled: busy || !available,
+          onPending: setPreparing,
           attachments: true,
           unsaved: (held) => {
             unsaved.current = held;
@@ -1092,7 +1097,7 @@ function SoloDraftEditor({
               aria-label={settingsLabel}
               title={settingsLabel}
               icon={<GearIcon size="1rem" aria-hidden="true" />}
-              disabled={busy}
+              disabled={locked}
               onClick={() => {
                 setSettingsLifetime(draftLifetime(scope, draftSettings));
                 setSettingsOpen(true);

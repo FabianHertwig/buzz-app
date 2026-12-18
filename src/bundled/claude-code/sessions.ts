@@ -18,13 +18,12 @@ import {
 } from "./claude";
 import type { AgentStore } from "../../features/agents/store";
 import type { GatewayBinding } from "../../features/agents/gateway/contract";
+import { PROCESS_LIMIT } from "../../features/host/service";
 
 /** A conversation's process stops after this long without a message or its
  * own activity, such as background work. */
 export const IDLE_MS = 15 * 60_000;
-/** How the host refuses a process when it runs all it allows, as the plugin
- * bridge rejects (`host_process.rs`). */
-export const PROCESS_LIMIT = "Too many processes are running";
+export { PROCESS_LIMIT };
 /** `spawn` that, at the host's process limit, asks `room` for a place and
  * tries again, while the process is still `wanted`. */
 export const withRoom =

@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { mkdtemp, writeFile, symlink, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, symlink, rm, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -479,8 +479,8 @@ import type { createServices } from "@buzz/author";
       join(dir, "document-consumer.ts"),
       `
 import type { ComponentProps } from "react";
-import type { Agents, Context, Delivery, ImageViewerProps, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit } from "@buzz/author";
-export const inject = ["react", "agents", "conversation", "panels"];
+import type { Agents, Context, ConversationFolderFallback, Delivery, HarnessConversation, ImageViewerProps, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit, TurnFolder, TurnFolderErrorCode, TurnResult } from "@buzz/author";
+export const inject = ["react", "agents", "conversation", "host", "panels"];
 export function apply(ctx: Context) {
   const React = ctx.react;
   type TranscriptProps = ComponentProps<NonNullable<Agents["ui"]>["Transcript"]>;
@@ -550,10 +550,32 @@ export function apply(ctx: Context) {
     };
     return React.createElement(Subview, props);
   }
-  async function HarnessCheck(delivery: Delivery) {
+  async function HarnessCheck(delivery: Delivery, conversation: HarnessConversation) {
     await ctx.agents.harness.systemPrompt(delivery, {
       scope: "thread", cwd: "/repo", workspace: "/ws", instructions: "",
     });
+    const probe = ctx.host.probeDirectory;
+    if (probe && ctx.agents.harness.resolveConversationFolder) {
+      const resolved: ConversationFolderFallback | undefined =
+        await ctx.agents.harness.resolveConversationFolder(
+          delivery,
+          conversation,
+          { assigned: "/repo", workspace: "/ws", probe: (path) => probe(path) },
+        );
+      const folder: TurnFolder | undefined = resolved?.folder;
+      void folder?.fallback;
+    }
+    // @ts-expect-error Older hosts omit resolveConversationFolder; feature-detect it.
+    await ctx.agents.harness.resolveConversationFolder(delivery, conversation, {
+      assigned: "/repo", workspace: "/ws", probe: async () => null,
+    });
+    await ctx.agents.harness.reply(delivery.agent, conversation, "Failed", {
+      notifyOwner: true,
+      modelUnavailable: "example-model-1",
+    });
+    const code: TurnFolderErrorCode = "assigned-folder-unavailable";
+    const result: TurnResult = { ok: false, error: "Unavailable", errorCode: code };
+    void result;
   }
   void [Activity, SaveControl, TranscriptSubview, HarnessCheck];
   // @ts-expect-error Agents.ui is optional on older hosts and must be checked.
@@ -744,6 +766,10 @@ export function observePlugin(ctx: Context) {
 }
 `,
     );
+    await copyFile(
+      join(root, "tests/fixtures/file-handoff-consumer/plugin.ts"),
+      join(dir, "file-handoff-consumer.ts"),
+    );
     await writeFile(
       join(dir, "tsconfig.json"),
       JSON.stringify({
@@ -763,6 +789,7 @@ export function observePlugin(ctx: Context) {
           "consumer.ts",
           "plugin-status-consumer.ts",
           "document-consumer.ts",
+          "file-handoff-consumer.ts",
         ],
       }),
     );

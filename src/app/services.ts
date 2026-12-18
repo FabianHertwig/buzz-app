@@ -27,6 +27,10 @@ import { NavigationToolbarService } from "../features/navigation/toolbar";
 import { provideNavigation } from "../features/navigation/service";
 import { openPluginsForRequest } from "./plugin-request-settings";
 import {
+  inlineMarketplaceSlug,
+  legacyPublisherMarketplaceTarget,
+} from "../features/marketplace/publisher-catalog";
+import {
   bindDeepLinks,
   createRejectedLinks,
 } from "../features/navigation/deep-links";
@@ -153,7 +157,11 @@ export function createServices() {
   new PluginDevelopmentService(ctx, () => plugins);
   const localAgents = createLocalAgents();
   const localActivity = createLocalAgentActivity();
-  const navigationHost = provideNavigation(ctx);
+  const navigationHost = provideNavigation(ctx, undefined, (target) => {
+    const listing = legacyPublisherMarketplaceTarget(target);
+    // Admit listing links as overlays before the controller replaces the chat visit.
+    if (listing && inlineMarketplaceSlug(listing)) return listing;
+  });
   const navigation = navigationHost.navigation;
   const navigationToolbar = new NavigationToolbarService(ctx);
   const browser = new BrowserService(ctx);
@@ -305,6 +313,7 @@ export function createServices() {
     agentRestart,
   );
   ctx.effect(() => plugins.holdUpdates(agents.workingPlugins));
+  ctx.effect(() => plugins.drainReplaced(agents.drainExecutions));
   ctx.effect(() =>
     plugins.protectRemoval({
       protects: (id) => agents.protectedBy(id),
@@ -600,6 +609,7 @@ export function createServices() {
     relay,
     communities,
     communityUnreads,
+    shadowReports: unread.shadowReports,
     invites,
     rejectedLinks,
     deepLinks,

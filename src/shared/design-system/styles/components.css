@@ -2272,7 +2272,7 @@
 
   .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
-    > :where(details, summary, button) {
+    > :where(details, summary, button, [data-static-heading]) {
     flex: 1 1 auto;
     min-width: 0;
   }
@@ -2284,7 +2284,10 @@
   .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
     > details
-    > summary {
+    > summary,
+  .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading] {
     @apply text-label-sm;
     display: flex;
     align-items: center;
@@ -2304,6 +2307,12 @@
     user-select: none;
   }
 
+  .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading] {
+    cursor: default;
+  }
+
   /* A sidebar card's title names the card, so it reads at full contrast
      rather than as quiet metadata. */
   :where([data-sidebar-cards] [data-sidebar-card])
@@ -2314,7 +2323,11 @@
     .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
     > details
-    > summary {
+    > summary,
+  :where([data-sidebar-cards] [data-sidebar-card])
+    .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading] {
     color: var(--text-standard);
   }
 
@@ -2330,7 +2343,10 @@
   .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
     > details
-    > summary:focus-visible {
+    > summary:focus-visible,
+  .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > [data-static-heading]:focus-visible {
     outline: 2px solid var(--border-focus);
     outline-offset: -2px;
   }

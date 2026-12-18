@@ -1381,9 +1381,14 @@ async fn process_spool(
             Err(error) => {
                 return Ok(RelayResponse {
                     status: error.status(),
-                    headers: BTreeMap::new(),
+                    // read_response only forwards allowlisted relay headers, so this
+                    // marker can only come from local preparation.
+                    headers: BTreeMap::from([(
+                        "x-buzz-preparation-error".into(),
+                        error.code().into(),
+                    )]),
                     body: serde_json::json!({"code": error.code()}).to_string(),
-                })
+                });
             }
         }
     } else {

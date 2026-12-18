@@ -2209,6 +2209,43 @@ it("re-entering a mounted project clears changed defaults", async () => {
   );
 });
 
+it("locks the workspace and settings while the composer reads before starting", async () => {
+  const f = await projectSetup();
+  const started = vi.fn();
+  // An agent the list doesn't have yet makes the composer read agents first.
+  const fresh = { pubkey: "e".repeat(64), name: "New agent" };
+  let release = () => {};
+  const read = new Promise<void>((resolve) => (release = resolve));
+  Object.assign(f.session.agentChoices, { refresh: () => read });
+  const scope = "project-pending";
+  writeView(
+    scope,
+    "solo:project:work:new-draft",
+    taggedDraft("Start in Work", fresh.pubkey, fresh.name),
+  );
+  render(
+    <SoloDraft
+      projectId="work"
+      session={f.session}
+      scope={scope}
+      onStarted={started}
+    />,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Chat settings" }),
+    ).toBeDisabled(),
+  );
+  expect(
+    screen.getByRole("button", { name: "Workspace: Work" }),
+  ).toBeDisabled();
+  expect(started).not.toHaveBeenCalled();
+  (f.session.agentChoices.snapshot().identities as unknown[]).push(fresh);
+  await act(async () => release());
+  await waitFor(() => expect(started).toHaveBeenCalledOnce());
+});
+
 it("keeps a locally chosen project when its persistence fails and other draft writes succeed", async () => {
   const f = await projectSetup();
   const started = vi.fn();

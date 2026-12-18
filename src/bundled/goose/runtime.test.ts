@@ -1275,6 +1275,9 @@ describe("GooseRuntime", () => {
       inputSchema: { type: "object" },
       call: async (client) => {
         signal = client.signal;
+        expect(client.normalCompletionReason).toBe(
+          "The ACP turn completed normally",
+        );
         if (!signal) throw new Error("Cancellation required");
         signal.throwIfAborted();
         enter();
@@ -1307,6 +1310,7 @@ describe("GooseRuntime", () => {
       expect(signal?.aborted).toBe(false);
       await interruptible.mock.calls[0]?.[0]();
       expect(signal?.aborted).toBe(true);
+      expect(signal?.reason.message).toBe("The turn has ended");
       await f.deliver(message("2", "next"));
       await vi.waitFor(() => expect(process.turns).toHaveLength(2));
       expect(signal?.aborted).toBe(true);
@@ -1349,8 +1353,11 @@ describe("GooseRuntime", () => {
           call: async (client) => {
             if (!client.signal) throw new Error("Cancellation required");
             client.signal.throwIfAborted();
+            expect(client.normalCompletionReason).toBe(
+              "The ACP turn completed normally",
+            );
             signals.push(client.signal);
-            return "live";
+            return JSON.stringify({ status: "saved", persistence: "device" });
           },
         },
       ],
@@ -1363,7 +1370,7 @@ describe("GooseRuntime", () => {
       if (!process || !id) throw new Error("Missing turn");
       const capture = () =>
         process.mcp(id, "tools/call", { name: "fixture_signal" });
-      await capture();
+      expect(JSON.stringify(await capture())).toContain("saved");
       await f.deliver(message("2", "steer"));
       await vi.waitFor(() => expect(process.turns[0]?.steered).toHaveLength(1));
       expect(signals[0]?.aborted).toBe(false);
@@ -1378,6 +1385,11 @@ describe("GooseRuntime", () => {
       expect(signals[0]?.aborted).toBe(false);
       process.turns[0]?.finish();
       await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true));
+      expect(Object.getPrototypeOf(signals[0]?.reason)).toBe(Error.prototype);
+      expect(signals[0]?.reason.message).toBe(
+        "The ACP turn completed normally",
+      );
+      expect(await capture()).toMatchObject({ result: { isError: true } });
       await f.deliver(message("3", "new work"));
       await vi.waitFor(() => expect(process.turns).toHaveLength(2));
       await capture();
@@ -1390,6 +1402,9 @@ describe("GooseRuntime", () => {
         }),
       ).not.toMatchObject({ result: { isError: true } });
       expect(signals[1]?.aborted).toBe(true);
+      expect(signals[1]?.reason.message).toBe(
+        "The ACP turn completed normally",
+      );
       // The final tool result still reaches Goose before ACP cancel is sent.
       expect(process.cancelled).toHaveLength(0);
       process.update(id, {
@@ -1402,10 +1417,73 @@ describe("GooseRuntime", () => {
       await vi.waitFor(() => expect(process.turns).toHaveLength(3));
       await capture();
       expect(signals[2]?.aborted).toBe(false);
+      f.runtime.sync([]);
       const retired = f.runtime.retire(self);
       expect(signals[2]?.aborted).toBe(true);
+      expect(signals[2]?.reason.message).toBe("The Goose agent was retired");
       await retired;
     } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("keeps a saved receipt cancellable when Stop overtakes a final send", async () => {
+    let signal: AbortSignal | undefined;
+    const f = setup({
+      hold: true,
+      added: [
+        {
+          name: "fixture_save",
+          description: "Save locally",
+          inputSchema: { type: "object" },
+          call: async (client) => {
+            expect(client.normalCompletionReason).toBe(
+              "The ACP turn completed normally",
+            );
+            signal = client.signal;
+            return "saved";
+          },
+        },
+      ],
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.agent.publish.mockImplementationOnce(async (template) => {
+      await held;
+      return { ...message("9", template.content), ...template };
+    });
+    const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+    try {
+      await f.deliver(message("1", "save"), { interruptible });
+      await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
+      const process = f.goose();
+      const turn = process?.turns[0];
+      if (!process || !turn) throw new Error("Missing turn");
+      expect(
+        JSON.stringify(
+          await process.mcp(turn.sessionId, "tools/call", {
+            name: "fixture_save",
+          }),
+        ),
+      ).toContain("saved");
+      const final = process.mcp(turn.sessionId, "tools/call", {
+        name: "send",
+        arguments: { text: "Done", audience: "everyone", final: true },
+        _meta: { "agent-tool-call-request-id": "final-call" },
+      });
+      await vi.waitFor(() => expect(f.agent.publish).toHaveBeenCalledTimes(1));
+      await interruptible.mock.calls[0]?.[0]();
+      const reason = signal?.reason;
+      expect(reason?.message).toBe("The turn has ended");
+      release();
+      await final;
+      turn.finish();
+      await flush();
+      expect(signal?.reason).toBe(reason);
+    } finally {
+      release();
       f.runtime.dispose();
     }
   });
@@ -4734,7 +4812,23 @@ it("switching voice off closes its live seat and releases queued typed work", as
 });
 
 it("runs typed text queued during voice once goose lets go of the session", async () => {
-  const f = setup({ scope: "channel" });
+  let voiceToolSignal: AbortSignal | undefined;
+  const f = setup({
+    scope: "channel",
+    added: [
+      {
+        name: "fixture_voice_signal",
+        description: "Capture the delegated work lifetime",
+        inputSchema: { type: "object" },
+        call: async (client) => {
+          expect(client.normalCompletionReason).toBeUndefined();
+          client.signal?.throwIfAborted();
+          voiceToolSignal = client.signal;
+          return "captured";
+        },
+      },
+    ],
+  });
   vi.mocked(openVoice).mockImplementation(
     async (process, sessionId, _seat, _instructions, start) => {
       const result = (await start(() =>
@@ -4780,6 +4874,15 @@ it("runs typed text queued during voice once goose lets go of the session", asyn
       sessionUpdate: "session_info_update",
       _meta: { goose: { activeRunId: "delegated" } },
     });
+    await flush();
+    expect(
+      JSON.stringify(
+        await process.mcp(sessionId, "tools/call", {
+          name: "fixture_voice_signal",
+        }),
+      ),
+    ).toContain("captured");
+    expect(voiceToolSignal?.aborted).toBe(false);
     const workingUntil = vi.fn<Delivery["workingUntil"]>();
     await f.deliver(message("1", "typed while speaking"), { workingUntil });
     // goose answers the stop and ends the run, then saves the transcript
@@ -4789,6 +4892,8 @@ it("runs typed text queued during voice once goose lets go of the session", asyn
     });
     const closed = seat.close();
     await vi.waitFor(() => expect(process.cancelled).toContain(sessionId));
+    expect(voiceToolSignal?.aborted).toBe(true);
+    expect(voiceToolSignal?.reason.message).toBe("The turn has ended");
     process.update(sessionId, {
       sessionUpdate: "session_info_update",
       _meta: { goose: { activeRunId: null } },
@@ -6488,6 +6593,37 @@ describe("goose turns through the agent gateway", () => {
       }
     },
   );
+
+  it("starts no process for a standalone turn that ends during the provider lookup", async () => {
+    const g = gateway();
+    const ended = new AbortController();
+    const f = setup({
+      forwarding: g.forwarding,
+      defaultProvider: async () => {
+        ended.abort(new Error("The timer expired"));
+        throw new Error("Too many processes are running");
+      },
+    });
+    try {
+      await expect(
+        f.runtime.runOnce({
+          delivery: {
+            agent: f.agent,
+            channelId: channel,
+            config: DEFAULT_CONFIG,
+            ...dispatched(),
+          },
+          key: "Timer",
+          signal: ended.signal,
+          prompt: async () => "Check in",
+        } as unknown as Parameters<GooseRuntime["runOnce"]>[0]),
+      ).resolves.toEqual({ ok: false, error: "The timer expired" });
+      expect(f.fake.geese).toEqual([]);
+      expect(g.opens).toEqual([]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
 
   it("runs a protected agent's dispatched turn inside its containment, as it would without the gateway", async () => {
     const g = gateway();

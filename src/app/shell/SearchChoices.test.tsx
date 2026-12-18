@@ -94,7 +94,7 @@ const choices = (
     onQueryChange={() => {}}
     input={createRef<HTMLElement>()}
     highlightEmpty
-    holdFirst={holdFirst}
+    holdFirst={holdFirst ? () => true : undefined}
     views={{ resultsLabel: "Channels", place }}
     groups={[{ label: "Channels", destinations: rows }]}
   />

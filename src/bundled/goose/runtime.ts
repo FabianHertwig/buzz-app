@@ -1708,10 +1708,12 @@ export class GooseRuntime {
               ? AbortSignal.any([signal, turn.signal])
               : signal,
           ),
-        start: async (env, onProcess) => {
+        start: async (env, onProcess, signal) => {
           const goose = await GooseProcess.start(desktop.spawn, {
             cwd: await workspace(),
             env,
+            // The turn waits on it, so it may make room.
+            makeRoom: { signal },
             // Its Buzz tools' server counts in the pool sessions share.
             serve: entry.sessions.pooled((handler, options) =>
               this.serve(handler, options),
@@ -2088,6 +2090,8 @@ export class GooseRuntime {
       message,
       workSignal,
       contextTokens,
+      _pinned,
+      normalCompletionReason,
     ) => {
       const handle = entry.handle;
       // A call in a conversation answers only while its turn runs unstopped.
@@ -2109,8 +2113,12 @@ export class GooseRuntime {
       const client = () =>
         handle &&
         appClient(handle, {
+          attentionSession: conversation,
+          workspaceContext: conversation === COMMUNITY_SESSION ? {} : context,
           signal,
           callSignal: signal,
+          ...(workSignal &&
+            normalCompletionReason && { normalCompletionReason }),
           // Operation-backed tools need a native call. A forwarded turn's
           // session runs outside `sessions`, so it gets neither.
           ...(turn && { check: turn, nativeCall: turn }),
