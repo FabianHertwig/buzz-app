@@ -4,6 +4,7 @@ import type {
   RemoteAgentType,
 } from "../../../features/agents/types";
 import type { RelayData } from "../../../features/relay/service";
+import type { RelaySession } from "../../../features/relay/session";
 import type { BuilderlabSession, Credential } from "../session";
 import {
   isRetryableAgentRead,
@@ -47,6 +48,18 @@ function sleep(ms: number, signal: AbortSignal) {
     signal.addEventListener("abort", stop, { once: true });
   });
 }
+
+type Run = {
+  claim: ToolCallClaim;
+  /** The server that issued the claim's lease, which alone takes it. */
+  client: ToolClient;
+  signal: AbortSignal;
+  done: Promise<void>;
+};
+/** Calls in progress by agent and call id. Agents joins a call that still
+ * runs under its id, also one a disabled plugin left to end, so these outlive
+ * the plugin's activation: a later claim waits for the run before it. */
+const running = new Map<string, Run>();
 
 type ToolClient = Pick<
   AgentClient,
@@ -103,6 +116,7 @@ export function createHostedTools(
       | Readonly<{
           credential: Credential;
           connection: unknown;
+          channels: RelaySession["channels"];
           activity: Readonly<{ activate(): () => void }>;
           signal: AbortSignal;
           since: number;
@@ -132,15 +146,6 @@ export function createHostedTools(
     // The scope each agent's claim loop serves. A loop of an ended scope
     // leaves only after its request rejects, so it must not hold off the next.
     const claiming = new Map<string, NonNullable<typeof scope>>();
-    type Run = {
-      claim: ToolCallClaim;
-      /** The server that issued the claim's lease, which alone takes it. */
-      client: ToolClient;
-      signal: AbortSignal;
-      done: Promise<void>;
-    };
-    const running = new Map<string, Run>();
-
     const served = (entry: Agent) =>
       entry.place === "hosted" && !entry.unfinished && entry.type === type;
 
@@ -155,8 +160,15 @@ export function createHostedTools(
         return false;
       const now = Date.now();
       if (now - active.since < CALL_DEADLINE_MS) return true;
-      if ([...running.keys()].some((key) => key.startsWith(`${agent.key}:`)))
-        return true;
+      // A tool can stay pending after its signal stopped it. Only a run of
+      // this scope whose call can still be settled keeps the loop alive.
+      for (const [key, state] of running)
+        if (
+          key.startsWith(`${agent.key}:`) &&
+          state.signal === active.signal &&
+          state.claim.deadline > now
+        )
+          return true;
       const connection = relay.snapshot();
       return (
         connection.status === "ready" &&
@@ -199,7 +211,50 @@ export function createHostedTools(
       }
     }
 
-    async function execute(agent: Agent, state: Run) {
+    /** Waits until the call's channel is known from this connection, or a
+     * complete roster read since it began shows the channel is not there.
+     * The connection is ready before its channels are read, and Agents
+     * refuses a call in a channel it has only from cache. */
+    function discovered(
+      channel: string,
+      active: NonNullable<typeof scope>,
+      signal: AbortSignal,
+    ) {
+      const { channels } = active;
+      const known = () => {
+        const list = channels.list();
+        const summary =
+          list.channels.find((item) => item.id === channel) ??
+          channels.get?.(channel);
+        return (
+          (!!summary && !summary.cached) ||
+          (list.rosterAsOf ?? 0) >= active.since
+        );
+      };
+      return new Promise<void>((resolve, reject) => {
+        if (known()) return resolve();
+        const end = () => {
+          stop();
+          signal.removeEventListener("abort", abort);
+        };
+        const abort = () => {
+          end();
+          reject(signal.reason);
+        };
+        const stop = channels.subscribeList(() => {
+          if (!known()) return;
+          end();
+          resolve();
+        });
+        signal.addEventListener("abort", abort, { once: true });
+      });
+    }
+
+    async function execute(
+      agent: Agent,
+      state: Run,
+      active: NonNullable<typeof scope>,
+    ) {
       const { claim, signal } = state;
       const left = claim.deadline - Date.now();
       // Stopped, or timed out at Beekeeper, while it waited: the tool must
@@ -210,6 +265,7 @@ export function createHostedTools(
       const live = AbortSignal.any([signal, expired.signal]);
       let result: { text: string; isError: boolean };
       try {
+        await discovered(claim.channel, active, live);
         const reply = await agents.callHostedTool(
           {
             id: claim.id,
@@ -222,6 +278,8 @@ export function createHostedTools(
           },
           live,
         );
+        // A tool that ignored its stop has nothing left to settle.
+        if (live.aborted) return;
         // Beekeeper takes text only. An empty success would hide the image.
         if (typeof reply !== "string" && !reply.text)
           throw new Error(
@@ -257,8 +315,9 @@ export function createHostedTools(
       agent: Agent,
       claim: ToolCallClaim,
       client: ToolClient,
-      signal: AbortSignal,
+      active: NonNullable<typeof scope>,
     ) {
+      const { signal } = active;
       const key = `${agent.key}:${claim.id}`;
       const prior = running.get(key);
       // The lease ran out while the tool still runs: settle with the new one.
@@ -280,7 +339,7 @@ export function createHostedTools(
       };
       running.set(key, state);
       state.done = (prior?.done ?? Promise.resolve())
-        .then(() => execute(agent, state))
+        .then(() => execute(agent, state, active))
         .catch((error) => {
           if (!signal.aborted)
             console.warn("Builderlab tool call was not settled", {
@@ -311,11 +370,13 @@ export function createHostedTools(
             );
             claimId = crypto.randomUUID();
             delay = IDLE_MS;
-            if (found) run(agent, found, client, signal);
+            if (found) run(agent, found, client, active);
           } catch (error) {
             signal.throwIfAborted();
             if ((error as { status?: unknown } | null)?.status === 404) {
               absent.set(client, active.credential);
+              // Its agents may have been the last reason to observe activity.
+              sync();
               return;
             }
             // A lost answer may have issued a lease: ask for the same claim.
@@ -337,7 +398,15 @@ export function createHostedTools(
       // A new turn is seen only while activity is observed, which Agent
       // Activity being off would otherwise leave to chance.
       observe(
-        agents.snapshot().agents.some(served) ? active.activity : undefined,
+        agents
+          .snapshot()
+          .agents.some(
+            (agent) =>
+              served(agent) &&
+              absent.get(clientFor(agent.relay)) !== active.credential,
+          )
+          ? active.activity
+          : undefined,
       );
       for (const agent of agents.snapshot().agents) {
         if (claiming.get(agent.key) === active || !wanted(agent, active))
@@ -368,6 +437,7 @@ export function createHostedTools(
           scope = {
             credential,
             connection: next,
+            channels: next.channels,
             activity: next.agentActivity,
             signal: controller.signal,
             since: Date.now(),

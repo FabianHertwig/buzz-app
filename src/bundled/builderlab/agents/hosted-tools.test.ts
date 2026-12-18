@@ -54,11 +54,9 @@ async function fixture() {
   const settleToolCall = vi.fn<AgentClient["settleToolCall"]>(async () => true);
   const callHostedTool = vi.fn<Agents["callHostedTool"]>(async () => "done");
   const publishToolMessage = vi.fn<AgentClient["publishToolMessage"]>();
-  const clientFor = vi.fn((_community: string) => ({
-    claimToolCall,
-    settleToolCall,
-    publishToolMessage,
-  }));
+  // One client per server, as the plugin keeps them.
+  const client = { claimToolCall, settleToolCall, publishToolMessage };
+  const clientFor = vi.fn((_community: string) => client);
   const tools = createHostedTools(clientFor);
   const turns: { agent: string; state: string; timestamp: number }[] = [];
   const release = vi.fn();
@@ -69,7 +67,21 @@ async function fixture() {
     for (const observer of observers) observer();
     return release;
   });
+  // What the connection knows of its channels, and who watches that.
+  const roster = { channels: [{ id: "channel-1" }] as object[] };
+  const rosterWatchers = new Set<() => void>();
+  const discover = (channels: object[]) => {
+    roster.channels = channels;
+    for (const watcher of rosterWatchers) watcher();
+  };
   const connect = () => ({
+    channels: {
+      list: () => ({ status: "ready", channels: roster.channels }),
+      subscribeList: (watcher: () => void) => {
+        rosterWatchers.add(watcher);
+        return () => rosterWatchers.delete(watcher);
+      },
+    },
     agentActivity: {
       snapshot: () => ({ turns }),
       subscribe: (observer: () => void) => {
@@ -111,6 +123,7 @@ async function fixture() {
     start,
     reconnect,
     clientFor,
+    discover,
     listed,
     turns,
     activate,
@@ -212,7 +225,11 @@ it("stops asking a server that has no tool call routes", async () => {
   const stop = h.start();
   await vi.advanceTimersByTimeAsync(60_000);
   expect(h.claimToolCall).toHaveBeenCalledTimes(1);
+  // With no server left to ask, activity is no longer observed.
+  expect(h.activate).toHaveBeenCalledTimes(1);
+  expect(h.release).toHaveBeenCalledTimes(1);
   stop();
+  expect(h.release).toHaveBeenCalledTimes(1);
 });
 
 it("claims again when the connection changes, and runs the call only after its stopped run has ended", async () => {
@@ -465,6 +482,94 @@ it("settles with the server that issued the lease when the community's server ch
   expect(h.settleToolCall).toHaveBeenCalledExactlyOnceWith(
     expect.anything(),
     expect.objectContaining({ lease: "lease-1" }),
+    { text: "done", isError: false },
+    expect.any(AbortSignal),
+  );
+  stop();
+});
+
+it("waits for the connection to find the call's channel before it runs the tool", async () => {
+  const h = await fixture();
+  // The connection is ready before its channels are read; until then it
+  // has the channel only from cache.
+  h.discover([{ id: "channel-1", cached: true }]);
+  h.claimToolCall.mockResolvedValueOnce(claimed("lease-1"));
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(h.callHostedTool).not.toHaveBeenCalled();
+  expect(h.settleToolCall).not.toHaveBeenCalled();
+  h.discover([{ id: "channel-1" }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.callHostedTool).toHaveBeenCalledTimes(1);
+  expect(h.settleToolCall).toHaveBeenCalledExactlyOnceWith(
+    expect.anything(),
+    expect.objectContaining({ lease: "lease-1" }),
+    { text: "done", isError: false },
+    expect.any(AbortSignal),
+  );
+  stop();
+});
+
+it("stops asking when a tool stays pending past its call's deadline", async () => {
+  const h = await fixture();
+  const reply = deferred<string>();
+  h.callHostedTool.mockReturnValueOnce(reply.promise);
+  h.claimToolCall.mockResolvedValueOnce({
+    ...claimed("lease-1"),
+    id: "call-slow",
+  });
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(130_000);
+  const asked = h.claimToolCall.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(600_000);
+  expect(h.claimToolCall).toHaveBeenCalledTimes(asked);
+  stop();
+  reply.resolve("late");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.settleToolCall).not.toHaveBeenCalled();
+});
+
+it("waits for a run that an earlier activation of the plugin left to end", async () => {
+  const first = await fixture();
+  // Like Agents: a call that still runs is joined under its id.
+  const live = new Map<string, Promise<string>>();
+  const unwinding = deferred<string>();
+  let runs = 0;
+  const host: Agents["callHostedTool"] = (call) => {
+    const joined = live.get(call.id);
+    if (joined) return joined;
+    const result = ++runs === 1 ? unwinding.promise : Promise.resolve("done");
+    live.set(call.id, result);
+    const end = () => live.delete(call.id);
+    result.then(end, end);
+    return result;
+  };
+  first.callHostedTool.mockImplementation(host);
+  first.claimToolCall.mockResolvedValueOnce({
+    ...claimed("lease-1"),
+    id: "call-kept",
+  });
+  const disable = first.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(runs).toBe(1);
+  disable();
+
+  const second = await fixture();
+  second.callHostedTool.mockImplementation(host);
+  second.claimToolCall.mockResolvedValueOnce({
+    ...claimed("lease-2"),
+    id: "call-kept",
+  });
+  const stop = second.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(runs).toBe(1);
+  unwinding.reject(new Error("The tool failed as it stopped"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(runs).toBe(2);
+  expect(first.settleToolCall).not.toHaveBeenCalled();
+  expect(second.settleToolCall).toHaveBeenCalledExactlyOnceWith(
+    expect.anything(),
+    expect.objectContaining({ lease: "lease-2" }),
     { text: "done", isError: false },
     expect.any(AbortSignal),
   );

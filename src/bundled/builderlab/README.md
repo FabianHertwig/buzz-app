@@ -115,7 +115,11 @@ sign of life within two minutes. The plugin keeps agent activity observed
 while it has hosted agents, so a new turn is seen with Agent Activity off. A
 call that timed out at Beekeeper is not started, and a running tool stops at
 the call's deadline. A call claimed again after a reconnect starts only when
-its stopped run has ended. A tool's image without text is reported as an
+its stopped run has ended, also when the plugin was disabled and enabled
+between the two. The tool starts once the connection has read the call's
+channel, because Agents refuses a channel it has only from cache. A tool
+that stays pending after its call timed out does not keep the plugin asking.
+Activity is not observed for a server without the routes. A tool's image without text is reported as an
 error, because Beekeeper takes text only. A server without these routes is not asked
 again for that sign-in.
 Beekeeper accepts an owner proof only from the Buzz key bound to the signed-in
