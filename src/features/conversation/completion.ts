@@ -151,6 +151,12 @@ export function completionResult(
       continue;
     const edit = item.edit;
     const host = chosenWorkspace(edit) !== undefined;
+    // Only a bundled provider names someone without notifying them; any
+    // other provider's choice is a plain mention.
+    const mentionEdit = ({ quiet, ...mention }: MentionRecipient) =>
+      quiet === true && provider && isBundledContribution(provider)
+        ? { ...mention, quiet }
+        : mention;
     // Provenance is the registered entry, never an id, title or flag the
     // provider reports about itself.
     const token =
@@ -234,7 +240,7 @@ export function completionResult(
                       ),
                     }
                   : "mention" in edit
-                    ? { mention: Object.freeze({ ...edit.mention }) }
+                    ? { mention: Object.freeze(mentionEdit(edit.mention)) }
                     : { text: edit.text },
             ),
       }),
@@ -256,6 +262,12 @@ export function completionResult(
           spacePending: Object.freeze({
             name: result.spacePending.name,
             resolve: result.spacePending.resolve,
+            ...(result.spacePending.quiet === true &&
+            !supplement &&
+            provider &&
+            isBundledContribution(provider)
+              ? { quiet: true as const }
+              : {}),
           }),
         }
       : {}),

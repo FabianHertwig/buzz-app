@@ -158,9 +158,13 @@ describe("HarnessProcess", () => {
     const harness = new HarnessProcess(fake.spawn, fake.serve, () => g);
     const starting = harness.get();
     await vi.waitFor(() => expect(fake.harnesses).toHaveLength(1));
+    // A session needs it for a turn, so it may make room until stopped.
+    const room = fake.harnesses[0]?.options.makeRoom;
+    expect(room?.signal.aborted).toBe(false);
     harness.stop();
     await expect(starting).rejects.toThrow("The harness was stopped");
     expect(fake.harnesses[0]?.killed).toBe(true);
+    expect(room?.signal.aborted).toBe(true);
   });
 
   it("starts a generation's own launch again after its harness exits", async () => {

@@ -3,6 +3,7 @@ import type { Reminder } from "../../features/relay/reminders";
 import {
   MAX_DELAY_MS,
   closedForMessage,
+  closedRecordIds,
   completedItems,
   TIME_PRESETS,
   countDue,
@@ -98,6 +99,51 @@ describe("due reminders", () => {
       MAX_DELAY_MS,
     );
     expect(nextDelay([reminder({ notBefore: NOW - 1 })], NOW)).toBeUndefined();
+  });
+});
+
+describe("closed records behind Completed rows", () => {
+  it("adds the older closes of a row's message, but no open item or other message", () => {
+    const items = [
+      reminder({
+        id: "new",
+        status: "done",
+        createdAt: 3,
+        target: target("m"),
+      }),
+      reminder({
+        id: "old",
+        status: "cancelled",
+        createdAt: 1,
+        target: target("m"),
+      }),
+      reminder({
+        id: "other",
+        status: "done",
+        createdAt: 2,
+        target: target("n"),
+      }),
+      reminder({ id: "open", createdAt: 4, target: target("p") }),
+      reminder({
+        id: "older",
+        status: "done",
+        createdAt: 0,
+        target: target("p"),
+      }),
+      reminder({ id: "note", status: "done", createdAt: 5 }),
+      reminder({ id: "note2", status: "done", createdAt: 6 }),
+    ];
+    expect(closedRecordIds(items, ["new"])).toEqual(["new", "old"]);
+    expect(closedRecordIds(items, ["note"])).toEqual(["note"]);
+    expect(closedRecordIds(items, ["new", "other", "note2"])).toEqual([
+      "new",
+      "old",
+      "other",
+      "note2",
+    ]);
+    // An open row deletes nothing, though its message has an older close.
+    expect(closedRecordIds(items, ["open"])).toEqual([]);
+    expect(closedRecordIds(items, ["missing"])).toEqual([]);
   });
 });
 

@@ -987,6 +987,63 @@ it("drops a row's queued Forward when the row goes before its list's menu closes
   expect(forward).not.toHaveBeenCalled();
 });
 
+it.each(["more button", "keyboard"] as const)(
+  "drops a queued Forward when the %s reopens the menu during its exit and it closes without a choice",
+  async (path) => {
+    const forward = vi.fn();
+    const bar = { copyText: () => "a", link: "buzz://a", onForward: forward };
+    render(
+      path === "keyboard" ? (
+        <MessageContextMenus>
+          <div>
+            <MessageActionBar {...bar} messageId="a">
+              <div data-message-id="a">
+                <p tabIndex={-1}>Text a</p>
+              </div>
+            </MessageActionBar>
+          </div>
+        </MessageContextMenus>
+      ) : (
+        <MessageActionBar {...bar} />
+      ),
+    );
+    const openMenu = () => {
+      if (path === "keyboard") {
+        const message = screen.getByText("Text a");
+        message.focus();
+        fireEvent.keyDown(message, { key: "F10", shiftKey: true });
+      } else
+        fireEvent.click(
+          screen.getByRole("button", { name: "More message actions" }),
+        );
+    };
+    openMenu();
+    const menu = await screen.findByRole("menu");
+    // Hold the menu in its exit transition.
+    let release!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const animations = vi.fn(() => [{ finished }]);
+    Object.defineProperty(menu, "getAnimations", { value: animations });
+    try {
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Forward message" }),
+      );
+      await waitFor(() => expect(animations).toHaveBeenCalled());
+      openMenu();
+      await act(async () => release());
+      const reopened = await screen.findByRole("menu");
+      fireEvent.keyDown(reopened, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(forward).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => release());
+    }
+  },
+);
+
 it("opens a list's menu from the keyboard and keeps its focus in the list", async () => {
   const focused = vi.fn();
   const rowRef = { current: null as HTMLDivElement | null };

@@ -458,14 +458,19 @@ it.each([40010, 40011])(
     expect(setup(storage).outbox.snapshot()).toEqual([]);
   },
 );
-it("never publishes when durable storage fails and reports that failure on the shared event", async () => {
+it("rejects the held receipt when local storage fails and never publishes the event", async () => {
   const h = setup({
     load: () => [],
     save: () => {
       throw new Error("disk full");
     },
   });
-  const id = h.send();
+  assert.exists(h.outbox.sendHeldWithReceipt);
+  const { id, persisted } = h.outbox.sendHeldWithReceipt(
+    { kind: 9, content: "held", tags: [["h", "c"]] },
+    () => Promise.resolve(),
+  );
+  await expect(persisted).rejects.toThrow("disk full");
   await flush();
   expect(h.outbox.snapshot()[0]).toMatchObject({
     event: { id },
@@ -1916,6 +1921,44 @@ function heldSend(
   assert.exists(h.outbox.sendHeld);
   return h.outbox.sendHeld({ kind: 9, content, tags: [["h", "c"]] }, hold);
 }
+it("resolves a held receipt on local journal commit with every relay delivery slot occupied", async () => {
+  const storage = memoryStorage();
+  let commit: (() => void) | undefined;
+  const h = setup({
+    ...storage,
+    async save(records) {
+      if (records.some(({ held }) => held)) {
+        await new Promise<void>((resolve) => {
+          commit = resolve;
+        });
+      }
+      await storage.save(records);
+    },
+  });
+  await h.open();
+  const others = [h.send("one"), h.send("two"), h.send("three")];
+  for (const _ of others) await h.signNext();
+  expect(h.publications.map(({ event }) => event.id)).toEqual(others);
+
+  assert.exists(h.outbox.sendHeldWithReceipt);
+  const hold = vi.fn(() => new Promise<void>(() => {}));
+  const { id, persisted } = h.outbox.sendHeldWithReceipt(
+    { kind: 9, content: "held", tags: [["h", "c"]] },
+    hold,
+  );
+  const settled = vi.fn();
+  void persisted.then(settled, settled);
+  await flush();
+  assert.exists(commit);
+  expect(settled).not.toHaveBeenCalled();
+
+  commit();
+  await persisted;
+  const saved = (await storage.load()).find(({ event }) => event.id === id);
+  expect(saved?.held).toBe(true);
+  expect(hold).not.toHaveBeenCalled();
+  expect(h.publications.map(({ event }) => event.id)).toEqual(others);
+});
 it("publishes a held send only after its hold, without delaying other sends", async () => {
   const h = setup();
   await h.open();
@@ -1987,11 +2030,17 @@ it("fails a send whose hold never settles at its delivery deadline", async () =>
   });
   expect(h.publish).not.toHaveBeenCalled();
 });
-async function restoredHeld() {
+async function restoredHeld(waits: boolean) {
   const storage = memoryStorage();
   const first = setup(storage);
   await first.open();
-  const id = heldSend(first, () => Promise.reject(new Error("Not ready")));
+  const send = waits
+    ? first.outbox.sendHeldWaitingWithReceipt
+    : first.outbox.sendHeldWithReceipt;
+  assert.exists(send);
+  const { id } = send({ kind: 9, content: "held", tags: [["h", "c"]] }, () =>
+    Promise.reject(new Error("Not ready")),
+  );
   await first.signNext();
   await flush();
   expect(first.outbox.snapshot()[0]?.delivery).toBe("failed");
@@ -2004,32 +2053,57 @@ async function restoredHeld() {
   });
   return { id, second };
 }
-it("refuses a plain retry of a held entry restored after reload", async () => {
-  const { id, second } = await restoredHeld();
-  expect(() => second.outbox.retry(id)).toThrow(HELD_RETRY_REFUSED);
-  await flush();
-  expect(second.outbox.snapshot()[0]?.delivery).toBe("failed");
-  expect(second.sign).not.toHaveBeenCalled();
-  expect(second.publish).not.toHaveBeenCalled();
-});
-it("publishes a restored held entry only after the hold its retry passes", async () => {
-  const { id, second } = await restoredHeld();
+it.each([false, true])(
+  "restored held send (waits: %s) needs a new hold on retry",
+  async (waits) => {
+    const { id, second } = await restoredHeld(waits);
+    expect(() => second.outbox.retry(id)).toThrow(HELD_RETRY_REFUSED);
+    await flush();
+    expect(second.outbox.snapshot()[0]?.delivery).toBe("failed");
+    expect(second.sign).not.toHaveBeenCalled();
+    expect(second.publish).not.toHaveBeenCalled();
+
+    let release = () => {};
+    const hold = vi.fn(
+      (_id: string) =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    second.outbox.retry(id, undefined, hold);
+    await flush();
+    expect(hold).toHaveBeenCalledExactlyOnceWith(id);
+    expect(second.publish).not.toHaveBeenCalled();
+    release();
+    await flush();
+    // The retry reuses the saved signed event.
+    expect(second.sign).not.toHaveBeenCalled();
+    expect(second.publications.map(({ event }) => event.id)).toEqual([id]);
+  },
+);
+it("can dismiss a waiting send while its hold is pending", async () => {
+  const storage = memoryStorage();
+  const h = setup(storage);
+  await h.open();
+  assert.exists(h.outbox.sendHeldWaitingWithReceipt);
   let release = () => {};
-  const hold = vi.fn(
-    (_id: string) =>
-      new Promise<void>((resolve) => {
-        release = resolve;
-      }),
+  const hold = () =>
+    new Promise<void>((resolve) => {
+      release = resolve;
+    });
+  const recovery = { key: "report:1", value: "saved" };
+  const { id, persisted } = h.outbox.sendHeldWaitingWithReceipt(
+    { kind: 9, content: "Report ready", tags: [["h", "c"]] },
+    hold,
+    recovery,
   );
-  second.outbox.retry(id, undefined, hold);
-  await flush();
-  expect(hold).toHaveBeenCalledExactlyOnceWith(id);
-  expect(second.publish).not.toHaveBeenCalled();
+  await persisted;
+  await h.signNext();
+  await h.outbox.dismiss(id, recovery);
   release();
   await flush();
-  // The retry reuses the saved signed event.
-  expect(second.sign).not.toHaveBeenCalled();
-  expect(second.publications.map(({ event }) => event.id)).toEqual([id]);
+  expect(h.publish).not.toHaveBeenCalled();
+  expect(await storage.load()).toEqual([]);
 });
 it("restores an entry saved before held sends existed and retries it as before", async () => {
   const event = signed(viewer, {

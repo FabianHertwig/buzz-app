@@ -84,14 +84,14 @@ it("does not guess edited, stripped, unsigned, or ambiguous mentions", () => {
     ),
   ).toBe(row.content);
 });
-it("binds a name from a signed reference alone", () => {
+it("binds a name from a signed reference alone, as `@.Name` since the message didn't notify them", () => {
   expect(
     messageCopyText(
       { ...row, mentions: [], mentionReferences: [person] },
       profiles,
       [],
     ),
-  ).toBe(`Hello [@Morgan](${profileTarget(person)})`);
+  ).toBe(`Hello [@.Morgan](${profileTarget(person)})`);
 });
 it("copies an HTTPS /open/ message link for the community and keeps buzz:// for internal references", () => {
   const threadRow = { ...row, threadRootId: "d".repeat(64) };

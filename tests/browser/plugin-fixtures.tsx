@@ -666,7 +666,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
     },
     enabledByDefault: false,
     module: {
-      inject: ["pages"],
+      inject: ["pages", "relay"],
       apply(ctx) {
         for (const [id, title, placement] of [
           ["wide", "A deliberately long topbar destination", "topbar"],
@@ -684,7 +684,42 @@ export const fixturePlugins: readonly BundledPlugin[] = [
           id: "listed",
           title: "Listed destination",
           primary: true,
-          component: () => <h1>Listed destination</h1>,
+          component: function ChannelList() {
+            const { session } = useSyncExternalStore(
+              ctx.relay.subscribe,
+              ctx.relay.snapshot,
+            );
+            const rows = ctx.reflect.get("sidebarRows");
+            const target = { session, channelId: "beta" };
+            return (
+              <>
+                <h1>Listed destination</h1>
+                <button
+                  type="button"
+                  onContextMenu={(event) => {
+                    if (
+                      rows?.openChannelMenu?.(
+                        target,
+                        event.currentTarget,
+                        event,
+                      )
+                    )
+                      event.preventDefault();
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      (event.key === "ContextMenu" ||
+                        (event.shiftKey && event.key === "F10")) &&
+                      rows?.openChannelMenu?.(target, event.currentTarget)
+                    )
+                      event.preventDefault();
+                  }}
+                >
+                  Saved channel
+                </button>
+              </>
+            );
+          },
         });
         ctx.pages.register({
           id: "sidebar",

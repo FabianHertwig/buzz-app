@@ -106,6 +106,7 @@ export function createWatchComponents({
     const command =
       watch.type === "source" && watch.provider === "attention/command";
     const timer = agent.timers[slug];
+    const uncertain = watch.type === "timer" && timer?.delivery === "uncertain";
     const paused = interestPaused(agent.attention, watch.interest_id);
     const description = describe(watch, Date.now() / 1000, timer, paused);
     // Timers have no name; a nameless watch is labelled by its Interest.
@@ -358,7 +359,7 @@ export function createWatchComponents({
                       variant="subtle"
                       size="xs"
                       style={{ paddingInlineStart: "var(--space-2)" }}
-                      aria-label={`Watch status for ${rowName}`}
+                      aria-label={`Watch status for ${rowName}${uncertain ? ", delivery uncertain" : ""}`}
                     >
                       <span className="attention-pill-icon">
                         <CircleIcon
@@ -446,6 +447,11 @@ export function createWatchComponents({
                   </MenuGroup>
                 </MenuPopup>
               </MenuRoot>
+            )}
+            {uncertain && (
+              <span className="text-caption text-subtle">
+                Delivery uncertain
+              </span>
             )}
           </div>
         </div>

@@ -1,5 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import { isValidElement, type ReactElement } from "react";
+import { pluginCallerActive } from "../../plugins/status";
+import type { RelaySession } from "../relay/session";
 import type { ChannelSummary } from "../relay/contracts";
 import type { UnreadSnapshot } from "../relay/unread";
 import {
@@ -76,6 +78,14 @@ export type SidebarRows = Readonly<{
   readonly sortModifiers?: true;
   /** Present and true on hosts that honor a row menu item's `group`. */
   readonly menuGroups?: true;
+  /** Requests the sidebar's channel menu from a plugin view. Pass the
+   * originating control and, for a pointer, viewport coordinates. Returns
+   * false synchronously when unavailable. Only a user choice runs an action. */
+  openChannelMenu?(
+    target: Readonly<{ session: RelaySession; channelId: string }>,
+    trigger: HTMLElement,
+    point?: Readonly<{ clientX: number; clientY: number }>,
+  ): boolean;
   snapshot: () => readonly RegisteredSidebarRows[];
   subscribe: (listener: () => void) => () => void;
   settled?: () => boolean;
@@ -87,6 +97,25 @@ declare module "@deepseek-ai/cordis" {
     /** Read through reflect for compatibility with hosts without row contributions. */
     sidebarRows?: SidebarRows;
   }
+}
+
+export type ChannelMenuRequest = {
+  channelId: string;
+  trigger: HTMLElement;
+  anchor: HTMLElement | { getBoundingClientRect(): DOMRect };
+  active(): boolean;
+  subscribe(listener: () => void): () => void;
+};
+
+type OpenMenu = (request: ChannelMenuRequest) => boolean;
+const menus = new WeakMap<RelaySession, OpenMenu>();
+
+/** Only the mounted inventory for this exact session can present its actions. */
+export function bindChannelMenu(session: RelaySession, open: OpenMenu) {
+  menus.set(session, open);
+  return () => {
+    if (menus.get(session) === open) menus.delete(session);
+  };
 }
 
 const idPattern = /^[a-z0-9][a-z0-9._-]*$/;
@@ -126,6 +155,36 @@ export class SidebarRowsService extends Service implements SidebarRows {
       status();
     };
   };
+
+  openChannelMenu(
+    ...[target, trigger, point]: Parameters<
+      NonNullable<SidebarRows["openChannelMenu"]>
+    >
+  ) {
+    const open = menus.get(target?.session);
+    if (
+      !open ||
+      !pluginCallerActive(this.ctx) ||
+      !(trigger instanceof HTMLElement) ||
+      !trigger.isConnected ||
+      trigger.ownerDocument !== document ||
+      trigger.closest("[inert]")
+    )
+      return false;
+    const { clientX, clientY } = point ?? {};
+    if (point && (!Number.isFinite(clientX) || !Number.isFinite(clientY)))
+      return false;
+    const ctx = this.ctx;
+    return open({
+      channelId: target.channelId,
+      trigger,
+      anchor: point
+        ? { getBoundingClientRect: () => new DOMRect(clientX, clientY) }
+        : trigger,
+      active: () => pluginCallerActive(ctx),
+      subscribe: (listener) => ctx.pluginStatus.subscribe(listener),
+    });
+  }
 
   register(value: SidebarRowContribution) {
     if (value?.version !== 1) {

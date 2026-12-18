@@ -56,6 +56,9 @@ export type DialogProps = {
   placement?: "center" | "right" | "inline" | undefined;
   dismissOnOutsideClick?: boolean;
   closeLabel?: string;
+  /** Keep the parent mounted while a child dialog occupies its place. */
+  suspended?: boolean;
+  closeVariant?: "subtle" | "glass";
   /** Reserve viewport-capped space for changing content; scroll only the body. */
   height?: "content" | "stable" | "stable-tall";
   /** Let bounded content own its scrolling instead of the shared body. */
@@ -111,6 +114,8 @@ function MountedDialog({
   placement = "center",
   dismissOnOutsideClick = true,
   closeLabel = "Close",
+  suspended,
+  closeVariant = "subtle",
   size = "default",
   visit = false,
   preventClose = false,
@@ -196,7 +201,8 @@ function MountedDialog({
               render={
                 <IconButton
                   aria-label={closeLabel}
-                  variant="subtle"
+                  variant={closeVariant}
+                  shape={closeVariant === "glass" ? "round" : "control"}
                   disabled={preventClose}
                   size="compact"
                   icon={<XIcon size={16} aria-hidden="true" />}
@@ -309,10 +315,12 @@ function MountedDialog({
           data-contained={container ? "" : undefined}
           data-buzz-ui=""
           data-motion={transition}
+          style={suspended ? { display: "none" } : undefined}
           className="buzz-dialog-backdrop"
         />
         <BaseDialog.Popup
           data-buzz-ui=""
+          style={suspended ? { display: "none" } : undefined}
           className="buzz-dialog gap-0"
           data-placement={placement}
           data-presentation={presentation}

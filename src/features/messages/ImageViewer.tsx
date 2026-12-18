@@ -28,7 +28,11 @@ export function ImageViewer({
   name,
   onClose,
   media,
-}: ImageViewerProps & { media(url: string): string | undefined }) {
+  restoreFocus,
+}: ImageViewerProps & {
+  media(url: string): string | undefined;
+  restoreFocus?: RefObject<HTMLElement | null>;
+}) {
   const url = safeMessageUrl(src);
   const source = url && media(url);
   useEffect(() => {
@@ -36,7 +40,13 @@ export function ImageViewer({
   }, [source, onClose]);
   if (!url || !source) return null;
   return (
-    <ImageViewerFrame url={url} source={source} name={name} onClose={onClose} />
+    <ImageViewerFrame
+      restoreFocus={restoreFocus}
+      url={url}
+      source={source}
+      name={name}
+      onClose={onClose}
+    />
   );
 }
 
@@ -50,7 +60,7 @@ export function ImageViewerFrame({
 }: {
   url: string;
   source: string;
-  restoreFocus?: RefObject<HTMLElement | null>;
+  restoreFocus?: RefObject<HTMLElement | null> | undefined;
   name?: string | undefined;
   onClose(): void;
 }) {

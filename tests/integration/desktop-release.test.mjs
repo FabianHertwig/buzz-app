@@ -75,6 +75,62 @@ test("candidate version accepts valid preview and release versions and rejects i
     assert.equal(generate(invalid), undefined, invalid);
 });
 
+test("Secure Enclave entitlements extend the plain ones, and the provisioning profile is embedded only when supplied", (t) => {
+  const plain = readFileSync(
+    join(root, "src-tauri/entitlements.plist"),
+    "utf8",
+  );
+  const restricted = readFileSync(
+    join(root, "src-tauri/entitlements.secure-enclave.plist"),
+    "utf8",
+  );
+  const keys = (plist) =>
+    [...plist.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]);
+  assert.deepEqual(keys(plain), [
+    "com.apple.security.device.audio-input",
+    "com.apple.security.device.camera",
+    "com.apple.security.cs.disable-library-validation",
+  ]);
+  assert.deepEqual(keys(restricted), [
+    ...keys(plain),
+    "com.apple.application-identifier",
+    "com.apple.developer.team-identifier",
+    "keychain-access-groups",
+  ]);
+  const config = JSON.parse(
+    readFileSync(join(root, "src-tauri/tauri.conf.json"), "utf8"),
+  );
+  assert.ok(
+    restricted.includes(`<string>EYF346PHUG.${config.identifier}</string>`),
+  );
+  assert.equal(config.bundle.macOS.entitlements, "entitlements.plist");
+  // The profile reaches the app only through the generated candidate config.
+  assert.equal(config.bundle.macOS.files, undefined);
+  const generate = (profile) => {
+    const dir = temp(t);
+    const env = {
+      ...process.env,
+      RUNNER_TEMP: dir,
+      GITHUB_ENV: join(dir, "env"),
+      GITHUB_OUTPUT: join(dir, "outputs"),
+      PREVIEW_VERSION: version,
+      RELEASE_VERSION: "",
+      BUZZ_PROVISIONING_PROFILE: profile,
+    };
+    const result = spawnSync(
+      process.execPath,
+      ["scripts/candidate-version.mjs"],
+      { cwd: root, env, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(readFileSync(join(dir, "candidate.json"), "utf8"));
+  };
+  assert.equal(generate("").bundle.macOS, undefined);
+  assert.deepEqual(generate("/tmp/embedded.provisionprofile").bundle.macOS, {
+    files: { "embedded.provisionprofile": "/tmp/embedded.provisionprofile" },
+  });
+});
+
 test("preview version is one patch above the highest stable tag reachable from the commit", (t) => {
   const dir = temp(t);
   const git = (...args) =>

@@ -901,5 +901,30 @@ test.describe("links to channels the reader hasn't joined", () => {
     // A trial click fails while the preview covers the action.
     for (const control of await actions.getByRole("button").all())
       await control.click({ trial: true });
+
+    // A link far down a long message opens its preview above it, over its own
+    // message rather than the messages before it.
+    await page.mouse.move(0, 0);
+    await expect(card).toHaveCount(0);
+    const lines = Array.from({ length: 12 }, (_, i) => `Line ${i + 1}`);
+    const long = app.append(
+      "primary",
+      "alpha",
+      `${lines.join("\n")}\nsee <buzz://channel/${app.openChannelId}>`,
+    );
+    const longRow = page.locator(
+      `[data-channel-timeline] [data-message-id="${long.id}"]`,
+    );
+    const far = longRow.getByRole("link", { name: "#open", exact: true });
+    await expect(far).toBeVisible();
+    await virtuaIdle(page);
+    await far.hover();
+    await expect(card).toContainText("Public channel · Not joined");
+    const linkBox = await far.boundingBox();
+    const rowBox = await longRow.boundingBox();
+    const cardBox = await card.boundingBox();
+    const cardBottom = cardBox.y + cardBox.height;
+    expect(cardBottom).toBeLessThanOrEqual(linkBox.y);
+    expect(cardBottom).toBeGreaterThan(rowBox.y);
   });
 });

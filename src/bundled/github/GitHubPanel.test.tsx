@@ -2814,3 +2814,54 @@ it("shows the latest the store read when a refresh fails, then what it reads nex
     vi.useRealTimers();
   }
 });
+
+it("preserves the diff anchor on Open on Github when the initial PR read fails", async () => {
+  const target = `${pull}/files#diff-${"a".repeat(64)}R12-R20`;
+  const gh = vi
+    .fn()
+    .mockRejectedValue(new GitHubError("Not found", "NOT_FOUND"));
+  render(
+    <GitHubPanel
+      target={target}
+      close={() => {}}
+      gh={gh as unknown as GitHubCli}
+    />,
+  );
+  const alert = await screen.findByRole("alert");
+  expect(
+    within(alert).getByRole("link", { name: "Open on Github" }),
+  ).toHaveAttribute("href", target);
+});
+
+it("preserves the diff anchor on Open it on GitHub when gh is unavailable and PR loads publicly", async () => {
+  const target = `https://github.com/example/project/pull/1/files#diff-${"a".repeat(64)}R12-R20`;
+  const gh = vi.fn().mockRejectedValue(new GhUnavailable("not signed in"));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          title: "Public PR",
+          state: "open",
+          draft: false,
+          merged: false,
+          additions: 10,
+          deletions: 2,
+          changed_files: 1,
+        }),
+      ),
+    ),
+  );
+  render(
+    <GitHubPanel
+      target={target}
+      close={() => {}}
+      gh={gh as unknown as GitHubCli}
+      diff={vi.fn()}
+    />,
+  );
+  await screen.findByText(/Sign in to the gh CLI to view file changes here/);
+  expect(
+    screen.getByRole("link", { name: "Open it on GitHub" }),
+  ).toHaveAttribute("href", target);
+});

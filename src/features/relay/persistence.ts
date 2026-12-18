@@ -1,5 +1,5 @@
 import { createCacheDatabase, type CacheThen } from "./cache-idb";
-import { byteSize } from "./budget";
+import { byteSize, cachedByteSize } from "./budget";
 import {
   createChannelRosterPersistence,
   type LegacyRoster,
@@ -10,6 +10,10 @@ export type SavedStartup = LegacyRoster & {
   /** The verified-profile authority last observed, `null` once disabled, so
    * a cached session can show saved verified names before discovery. */
   verifiedProfiles?: unknown;
+  /** Whether the relay last advertised NIP-MA (`membershipAuthority`), so a
+   * cached session can show channels whose roster a membership authority
+   * signs before it connects. */
+  membershipAuthority?: boolean;
   preferences?: SavedPreferences;
 };
 type SavedPreferences = { savedAt: number; data: SidebarPreferences };
@@ -171,6 +175,12 @@ function readStartupBudget(
       );
   });
 }
+
+/** `byteSize`, cached for objects: saved events are frozen. */
+const memberSize = (value: unknown) =>
+  typeof value === "object" && value !== null
+    ? cachedByteSize(value)
+    : byteSize(value);
 
 export function createHeadPersistence(
   viewer: string,
@@ -346,11 +356,16 @@ export function createHeadPersistence(
               (sum, row) => (mirror(row) ? sum : sum + row.bytes),
               0,
             );
-          let bytes = byteSize(events);
+          // Signed events never change, so each is serialized once, not on
+          // every rewrite of the mirror.
+          let bytes = events.reduce<number>(
+            (sum, event, i) => sum + memberSize(event) + (i > 0 ? 1 : 0),
+            2,
+          );
           const kept: unknown[] = [];
           for (const event of [...optional].reverse()) {
             // Its bytes, plus a comma once the list holds any.
-            const size = byteSize(event) + (bytes > 2 ? 1 : 0);
+            const size = memberSize(event) + (bytes > 2 ? 1 : 0);
             if (bytes + size > room) continue;
             bytes += size;
             kept.push(event);

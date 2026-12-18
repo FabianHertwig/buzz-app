@@ -465,6 +465,35 @@ describe("smart routing", () => {
     expect(f.calls).toHaveLength(1);
   });
 
+  it("doesn't pick anyone for a message that names people but notifies none, while an untagged one still routes", async () => {
+    const f = await setup();
+    f.state.where = { place: "working" };
+    // `@.Art`: Art is named with a reference and no `p` tag.
+    f.live()?.({
+      events: [
+        {
+          kind: 9,
+          pubkey: OWNER,
+          created_at: Math.floor(Date.now() / 1000),
+          ...top("q", "@Art is it done?", [["mention", ART]]),
+        },
+      ],
+      channelId: CH,
+    });
+    await vi.waitFor(async () => {
+      const log = JSON.parse(await f.tool().call(f.clientFor(), {}, {}));
+      expect(log.entries[0]).toMatchObject({
+        status: "skipped",
+        reason: "it names people without notifying them",
+      });
+    });
+    expect(f.calls).toHaveLength(0);
+    expect(f.delivered).toHaveLength(0);
+    await f.send(top("u", "is it done?"));
+    await vi.waitFor(() => expect(f.delivered).toHaveLength(1));
+    expect(f.calls).toHaveLength(1);
+  });
+
   it("a shared space threads on the message; a moved-on follow-up goes to the earlier message's thread", async () => {
     const f = await setup();
     await f.send(top("5", "who owns the flaky suite?"));

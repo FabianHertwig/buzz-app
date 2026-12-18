@@ -418,7 +418,13 @@ export const apply: PluginModule["apply"] = (ctx) => {
           return runtime.withLauncherSessionIds(
             agent.key,
             await readUsage(
-              { spawn, readFile, usage: usageCache(agent) },
+              {
+                spawn,
+                readFile,
+                readFilePage: ctx.host.readFilePage?.bind(ctx.host),
+                stat: ctx.host.stat?.bind(ctx.host),
+                usage: usageCache(agent),
+              },
               agent,
               since,
               signal,

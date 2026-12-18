@@ -2301,6 +2301,7 @@ fn a_pending_erase_deletes_every_agents_own_list_and_retries_after_a_failure() {
         .flat_map(|pubkey| {
             [
                 pubkey.to_string(),
+                format!("owner:{pubkey}"),
                 format!("mcp:{pubkey}"),
                 format!("mcp:{pubkey}:{SLOT}"),
             ]
