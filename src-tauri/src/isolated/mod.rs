@@ -48,23 +48,33 @@ impl Default for Supervisor {
     }
 }
 
+impl Pool {
+    fn reset(&mut self) {
+        self.page = Uuid::new_v4().to_string();
+        self.jobs.retain(|_, job| {
+            job.cancel.store(true, Ordering::Release);
+            job.running
+        });
+    }
+}
+
 impl Supervisor {
-    pub fn reset(&self, shutdown: bool) {
+    pub fn reset(&self) {
         if let Ok(mut pool) = self.pool.lock() {
-            pool.closed |= shutdown;
-            pool.page = Uuid::new_v4().to_string();
-            pool.jobs.retain(|_, job| {
-                job.cancel.store(true, Ordering::Release);
-                job.running
-            });
+            pool.reset();
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.closed = true;
+            pool.reset();
             // AppKit can exit without running Rust destructors. Allow active
             // waiters to collect their children before the hard exit path.
-            if shutdown {
-                drop(
-                    self.reaped
-                        .wait_timeout_while(pool, WALL, |p| !p.jobs.is_empty()),
-                );
-            }
+            drop(
+                self.reaped
+                    .wait_timeout_while(pool, WALL, |p| !p.jobs.is_empty()),
+            );
         }
     }
 
@@ -137,22 +147,25 @@ fn json(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes).is_ok()
 }
 
-fn valid_request(mut bytes: &[u8]) -> bool {
-    for source in [true, false] {
-        let Some((header, rest)) = bytes.split_first_chunk::<4>() else {
-            return false;
-        };
-        let n = u32::from_be_bytes(*header) as usize;
-        if !(1..=LIMIT).contains(&n) || n > rest.len() {
-            return false;
-        }
-        let (data, tail) = rest.split_at(n);
-        if std::str::from_utf8(data).is_err() || (!source && !json(data)) {
-            return false;
-        }
-        bytes = tail;
+fn split_frame(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (header, rest) = bytes.split_first_chunk::<4>()?;
+    let n = u32::from_be_bytes(*header) as usize;
+    if !(1..=LIMIT).contains(&n) {
+        return None;
     }
-    bytes.is_empty()
+    let (data, tail) = rest.split_at_checked(n)?;
+    std::str::from_utf8(data).ok()?;
+    Some((data, tail))
+}
+
+fn valid_request(bytes: &[u8]) -> bool {
+    let Some((_source, rest)) = split_frame(bytes) else {
+        return false;
+    };
+    let Some((input, tail)) = split_frame(rest) else {
+        return false;
+    };
+    json(input) && tail.is_empty()
 }
 
 fn main_page<R: Runtime>(webview: &Webview<R>) -> Reply<()> {
@@ -232,10 +245,10 @@ mod tests {
         host.cancel(&cancelled);
         // Cancellation returns capacity before the page goes away.
         let pending = host.reserve(&page).unwrap().unwrap();
-        host.reset(false);
+        host.reset();
         assert!(host.reserve(&page).is_err());
         assert!(host.run(pending, b"\0\0\0\x01x\0\0\0\x010").await.is_err());
-        host.reset(true);
+        host.shutdown();
         let closed = host.pool.lock().unwrap().page.clone();
         assert!(host.reserve(&closed).is_err());
     }
@@ -252,7 +265,7 @@ mod tests {
             for id in ids {
                 host.cancel(&id);
             }
-            host.reset(false);
+            host.reset();
         }
         let page = host.pool.lock().unwrap().page.clone();
         assert!(host.reserve(&page).unwrap().is_none());

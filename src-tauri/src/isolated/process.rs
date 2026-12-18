@@ -29,6 +29,20 @@ impl Drop for Child {
     }
 }
 
+fn resident_size(pid: libc::pid_t) -> Option<u64> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as i32;
+    // SAFETY: sized, writable out-parameter for our own child.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then_some(info.pti_resident_size)
+}
+
+enum Direction {
+    Read,
+    Write,
+}
+
 struct Budget<'a> {
     deadline: Instant,
     cancel: &'a AtomicBool,
@@ -44,11 +58,14 @@ impl Budget<'_> {
         child: &Child,
         stream: &UnixStream,
         mut bytes: &mut [u8],
-        write: bool,
+        direction: Direction,
     ) -> Option<()> {
         let mut poll = libc::pollfd {
             fd: stream.as_raw_fd(),
-            events: if write { libc::POLLOUT } else { libc::POLLIN },
+            events: match direction {
+                Direction::Write => libc::POLLOUT,
+                Direction::Read => libc::POLLIN,
+            },
             revents: 0,
         };
         let mut socket = stream;
@@ -63,29 +80,16 @@ impl Budget<'_> {
                     // whose total resident set grows while the VM is busy.
                     // Exited children can disappear here, so check peak RSS
                     // again via wait4 before delivering even a short frame.
-                    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-                    let size = std::mem::size_of_val(&info) as i32;
-                    // SAFETY: sized, writable out-parameter for our own child.
-                    let read = unsafe {
-                        libc::proc_pidinfo(
-                            child.0,
-                            libc::PROC_PIDTASKINFO,
-                            0,
-                            (&raw mut info).cast(),
-                            size,
-                        )
-                    };
-                    if read == size && info.pti_resident_size > RSS {
+                    if resident_size(child.0).is_some_and(|size| size > RSS) {
                         return None;
                     }
                     continue;
                 }
                 _ => {}
             }
-            let n = if write {
-                socket.write(bytes)
-            } else {
-                socket.read(bytes)
+            let n = match direction {
+                Direction::Write => socket.write(bytes),
+                Direction::Read => socket.read(bytes),
             };
             match n {
                 Ok(0) => return None,
@@ -146,21 +150,22 @@ fn exchange(
     mut request: Vec<u8>,
 ) -> Option<Vec<u8>> {
     let mut ready = [0];
-    budget.transfer(&child, &host, &mut ready, false)?;
+    budget.transfer(&child, &host, &mut ready, Direction::Read)?;
     if ready != *b"R" {
         return None;
     }
-    budget.transfer(&child, &host, &mut request, true)?;
+    budget.transfer(&child, &host, &mut request, Direction::Write)?;
     let mut header = [0; 4];
-    budget.transfer(&child, &host, &mut header, false)?;
+    budget.transfer(&child, &host, &mut header, Direction::Read)?;
     let n = u32::from_be_bytes(header) as usize;
     if !(1..=LIMIT).contains(&n) {
         return None;
     }
     let mut result = vec![0; n];
-    budget.transfer(&child, &host, &mut result, false)?;
+    budget.transfer(&child, &host, &mut result, Direction::Read)?;
     budget.finish(child)?;
-    if (&host).read(&mut ready).ok()? != 0 {
+    let mut eof = [0];
+    if (&host).read(&mut eof).ok()? != 0 {
         return None;
     }
     Some(result)

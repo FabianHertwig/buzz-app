@@ -19,6 +19,18 @@ function cancel(id: string) {
   void invoke("isolated_cancel", { id }).catch(() => {});
 }
 
+function pause(signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    const retry = setTimeout(done, 50);
+    function done() {
+      clearTimeout(retry);
+      signal.removeEventListener("abort", done);
+      resolve();
+    }
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 async function execute(
   page: string,
   source: Uint8Array,
@@ -38,23 +50,14 @@ async function execute(
   for (let attempt = 0; attempt <= 22 && !signal.aborted; attempt++) {
     id = await invoke<string | null>("isolated_begin", { page });
     if (id !== null || signal.aborted) break;
-    await new Promise<void>((resolve) => {
-      const retry = setTimeout(done, 50);
-      function done() {
-        clearTimeout(retry);
-        signal.removeEventListener("abort", done);
-        resolve();
-      }
-      signal.addEventListener("abort", done, { once: true });
-    });
+    await pause(signal);
   }
   if (!id) throw new Error(unavailable);
   if (signal.aborted) {
     cancel(id);
     throw new Error(unavailable);
   }
-  const reservation = id;
-  const stop = () => cancel(reservation);
+  const stop = cancel.bind(null, id);
   signal.addEventListener("abort", stop, { once: true });
   try {
     const response = await invoke<ArrayBuffer>("isolated_render", frame, {
