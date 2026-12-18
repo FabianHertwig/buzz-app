@@ -702,7 +702,7 @@ export class CodexRuntime {
     }
   >();
   private disposed = false;
-  /** Servers started before Codex's sign-in changed. */
+  /** Agents' own servers started before Codex's sign-in changed. */
   private readonly stale = new Set<Server>();
   private opening = new Map<
     string,
@@ -1740,12 +1740,13 @@ export class CodexRuntime {
     this.close();
   }
   /** Codex's sign-in changed, and the running servers hold the old one: the
-   * shared server stops once no turn is running, an agent's own once that
-   * agent has none, and the next turn starts a new one. */
+   * shared server is replaced once idle, as after a release switch, and an
+   * agent's own once that agent has no turn running. The next turn starts a
+   * new one. */
   restart() {
-    if (this.server) this.stale.add(this.server);
     for (const server of this.ownServers.values()) this.stale.add(server);
     this.renew();
+    this.recycleWhenIdle();
   }
   private idle(agent: AgentKey) {
     const entry = this.entries.get(agent);
@@ -1758,18 +1759,8 @@ export class CodexRuntime {
         this.stale.delete(server);
         void this.shutdown(agent, server).catch(() => undefined);
       }
-    const shared = this.server;
-    if (
-      shared &&
-      this.stale.has(shared) &&
-      [...this.entries.keys()].every((agent) => this.idle(agent))
-    ) {
-      this.stale.delete(shared);
-      void shared.rpc.close();
-      this.server = undefined;
-    }
     // A server that closed on its own is not replaced again.
-    const live = new Set([this.server, ...this.ownServers.values()]);
+    const live = new Set(this.ownServers.values());
     for (const server of this.stale)
       if (!live.has(server)) this.stale.delete(server);
   }

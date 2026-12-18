@@ -2402,14 +2402,21 @@ it("replaces the shared server after a sign-out, once the running turn ends", as
   const f = fixture();
   await f.runtime.run(f.delivery("work"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-  f.runtime.restart();
-  // The running turn keeps its server, and a mention meanwhile joins it.
-  expect(servers(f)).toHaveLength(1);
-  await f.complete(0, "FIRST");
-  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
-  // Once the turn's conversation lets go, the old server is dropped.
-  // biome-ignore lint/complexity/useLiteralKeys: reads the runtime's private server.
-  await vi.waitFor(() => expect(f.runtime["server"]).toBeUndefined());
+  vi.useFakeTimers();
+  try {
+    f.runtime.restart();
+    await vi.advanceTimersByTimeAsync(60_000);
+    // The running turn keeps its server.
+    expect(f.process.end).not.toHaveBeenCalled();
+    await f.complete(0, "FIRST");
+    await vi.waitFor(() =>
+      expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(f.process.end).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
   await f.runtime.run(f.delivery("again"));
   await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
   f.runtime.dispose();
@@ -2420,6 +2427,7 @@ it("replaces the shared server at once after a sign-out when no turn is running"
   f.runtime.warm();
   await vi.waitFor(() => expect(servers(f)).toHaveLength(1));
   f.runtime.restart();
+  await vi.waitFor(() => expect(f.process.end).toHaveBeenCalledTimes(1));
   await f.runtime.run(f.delivery("work"));
   await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
   f.runtime.dispose();
