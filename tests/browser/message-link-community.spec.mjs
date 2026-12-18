@@ -1,6 +1,6 @@
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { channels, test, expect } from "./fixture.mjs";
-import { communitySwitcher, selectCommunity } from "./navigation.mjs";
+import { communitySwitcher, openPage, selectCommunity } from "./navigation.mjs";
 import { open, settle } from "./timeline.mjs";
 
 // Both fixture communities hold an Alpha with the same channel ID, so a link
@@ -400,5 +400,115 @@ test.describe("a public channel this community's roster omits", () => {
           community === "secondary" && JSON.stringify(filter).includes(root.id),
       ),
     ).toEqual([]);
+  });
+});
+
+test.describe("a link's menu and Activity", () => {
+  test.use({
+    productionBroker: true,
+    readState: true,
+    threadUnread: true,
+    historyCounts: { alpha: 2, beta: 1 },
+  });
+
+  test("Open link in a message link's menu looks in other communities too", async ({
+    page,
+    app,
+  }) => {
+    const target = secondaryMessage(app, "Opened from the menu");
+    await open(page, app);
+    const message = app.append(
+      "primary",
+      "alpha",
+      `[Menu destination](buzz://message?channel=alpha&id=${target.id})`,
+    );
+    const link = linkRow(page, message.id).getByRole("link").first();
+    await link.focus();
+    await link.press("Shift+F10");
+    await page
+      .getByRole("menu")
+      .getByRole("menuitem", { name: "Open link", exact: true })
+      .click();
+    await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+    await expect(page.getByText("Opened from the menu").first()).toBeVisible();
+  });
+
+  test("a link in an Activity conversation looks in other communities too", async ({
+    page,
+    app,
+  }) => {
+    const target = secondaryMessage(app, "Opened from Activity");
+    await page.goto(app.origin);
+    await openPage(page, "Activity");
+    const inbox = page.getByRole("region", { name: "Activity", exact: true });
+    await expect(inbox.getByText("Checking recent activity…")).toHaveCount(0);
+    await inbox
+      .getByRole("button", {
+        name: "Open Alice Fixture in #Alpha",
+        exact: true,
+      })
+      .click();
+    const detail = inbox.getByRole("region", {
+      name: "Conversation in Alpha",
+      exact: true,
+    });
+    await expect(
+      detail.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeVisible();
+    const root = app.histories
+      .get("primary/alpha")
+      .find((event) => event.content === "Thread root 0");
+    const reply = app.append(
+      "primary",
+      "alpha",
+      `[Activity destination](buzz://message?channel=alpha&id=${target.id})`,
+      true,
+      true,
+      root.id,
+    );
+    const link = detail
+      .locator(`[data-message-id="${reply.id}"]`)
+      .getByRole("link")
+      .first();
+    await link.focus();
+    await link.press("Enter");
+    await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+    await expect(page.getByText("Opened from Activity").first()).toBeVisible();
+  });
+});
+
+test.describe("a withheld link's menu", () => {
+  const only = "dd112233-4455-4677-8999-aabbccddeeff";
+  test.use({
+    channelIds: [...channels, only],
+    unlistedChannels: { primary: [only] },
+  });
+
+  test("Open link is offered when another community may hold the channel", async ({
+    page,
+    app,
+  }) => {
+    const target = secondaryMessage(app, "Withheld here, opened there", only);
+    await open(page, app);
+    const message = app.append(
+      "primary",
+      "alpha",
+      `[Withheld destination](buzz://message?channel=${only}&id=${target.id})`,
+    );
+    const link = linkRow(page, message.id).getByRole("link").first();
+    await expect(link).not.toHaveAttribute("aria-disabled", "true");
+    // It isn't described as one it can't open, either.
+    await expect(link).not.toHaveAttribute("aria-description", /Private/);
+    await link.focus();
+    await link.press("Shift+F10");
+    const item = page
+      .getByRole("menu")
+      .getByRole("menuitem", { name: "Open link", exact: true });
+    await expect(item).toBeEnabled();
+    await item.click();
+    await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+    await expect(
+      page.getByText("Withheld here, opened there").first(),
+    ).toBeVisible();
   });
 });

@@ -1,4 +1,5 @@
 import {
+  useContext,
   useCallback,
   useEffectEvent,
   useImperativeHandle,
@@ -44,6 +45,7 @@ import {
   useRelayConnection,
 } from "../../features/relay/react";
 import { splitPartition } from "../../features/relay/partition";
+import { MessageLinksContext } from "../../features/navigation/MessageLinksContext";
 import { channelIcon } from "../../features/channels/channel-icon";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { PanelDock } from "../../features/panels/PanelDock";
@@ -328,6 +330,7 @@ export function PageTabs({
     };
   }, []);
   const fallbackFocus = useRef<HTMLDivElement>(null);
+  const messageLinks = useContext(MessageLinksContext);
   const secondary = useConversationTabs({
     state: tabState,
     relay: host.relay,
@@ -344,16 +347,23 @@ export function PageTabs({
     openLink(url, pane) {
       const viewer = session.viewer;
       const communityOrigin = splitPartition(scope)?.communityOrigin;
-      const target =
-        viewer &&
-        communityOrigin &&
-        isBuzzLink(url, communityOrigin) &&
-        buzzLinkTarget(url, {
-          viewer,
-          communityOrigin,
-        });
-      if (!target) return false;
-      openFromTab(host.navigation, target, pane);
+      if (!viewer || !communityOrigin) return false;
+      const here = () => {
+        const target =
+          isBuzzLink(url, communityOrigin) &&
+          buzzLinkTarget(url, { viewer, communityOrigin });
+        if (!target) return false;
+        openFromTab(host.navigation, target, pane);
+        return true;
+      };
+      // A message link without a community may be another joined one's; it
+      // keeps this pane once this community is confirmed to hold it.
+      if (messageLinks?.route(url, { viewer, communityOrigin }, here))
+        return true;
+      if (here()) return true;
+      const elsewhere = messageLinks?.elsewhere(url, viewer);
+      if (!elsewhere) return false;
+      void host.navigation.open(elsewhere);
       return true;
     },
     fallbackFocus,

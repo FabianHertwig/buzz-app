@@ -439,7 +439,7 @@ export function MessageLink({
         aria-description={
           // A withheld message link has no title; its preview says why.
           description ??
-          (withheld && !referenced ? previewFailures.withheld : undefined)
+          (blocked && !referenced ? previewFailures.withheld : undefined)
         }
         aria-disabled={blocked || undefined}
         data-preview-loading={loading ? "" : undefined}
@@ -607,22 +607,27 @@ export function MessageLink({
         <MenuPopup size="compact" anchor={menuAnchor} finalFocus={trigger}>
           {thread ? (
             <MenuItem
-              disabled={withheld}
+              disabled={blocked}
               onClick={() => {
-                if (!active || withheld) return;
+                if (!active || blocked) return;
                 // The host records the focused link as the tab's return target.
                 if (trigger.current?.isConnected)
                   trigger.current.focus({ preventScroll: true });
-                // A workspace that cannot show the thread opens it as a click would.
-                if (
-                  openThreadTab?.(
+                const openTab = () => {
+                  const opened = !!openThreadTab?.(
                     thread.channelId,
                     thread.messageId,
                     thread.rootId,
-                  )
-                )
-                  setUnavailable(false);
-                else openInternal();
+                  );
+                  if (opened) setUnavailable(false);
+                  return opened;
+                };
+                // A link another joined community may hold takes its tab only
+                // once this community is confirmed to hold the message.
+                if (partition && messageLinks?.route(url, partition, openTab))
+                  return;
+                // A workspace that cannot show the thread opens it as a click would.
+                if (!openTab()) openInternal();
               }}
             >
               <MenuIcon>
