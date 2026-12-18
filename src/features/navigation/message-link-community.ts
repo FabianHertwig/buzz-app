@@ -13,7 +13,12 @@ import type { RelaySnapshot } from "../relay/service";
 import type { RelaySession } from "../relay/session";
 import { threadFailure } from "../relay/threads";
 import { buzzLinkTarget, parseBuzzLink } from "./buzz-links";
-import type { Navigation, OpenResult } from "./controller";
+import {
+  movedOn,
+  type Navigation,
+  type OpenAttempt,
+  type OpenResult,
+} from "./controller";
 import type { NavigationScope, OpenTarget } from "./targets";
 
 /** What one community said about the linked message. `incomplete` is any
@@ -519,7 +524,7 @@ export function createMessageLinkRouting(
   let active: AbortController | undefined;
   // While a lookup presents its link here, the host's own opener runs again.
   let placingHere = 0;
-  let shown: { id: number; visit: string } | undefined;
+  let shown: { id: number; attempt: OpenAttempt } | undefined;
   // What `reaches` reads changes with the held sessions and their channel
   // lists. Its subscribers share one listener per held session.
   const reachListeners = new Set<() => void>();
@@ -556,11 +561,11 @@ export function createMessageLinkRouting(
     for (const stop of listStops.values()) stop();
     listStops.clear();
   };
-  // Another visit supersedes a link's lookup and notice. Opening the same
-  // visit again, as its automatic recovery on reconnect does, doesn't.
-  const visit = () => navigation.snapshot().attempt.entry.id;
+  // Moving on supersedes a link's lookup and notice. Reopening the visit on
+  // screen, as its automatic recovery on reconnect does, doesn't.
+  const attempt = () => navigation.snapshot().attempt;
   const stopNavigation = navigation.subscribe(() => {
-    if (shown && visit() !== shown.visit) {
+    if (shown && movedOn(attempt(), shown.attempt)) {
       notices.clear(shown.id);
       shown = undefined;
     }
@@ -594,9 +599,9 @@ export function createMessageLinkRouting(
     active?.abort();
     const controller = new AbortController();
     active = controller;
-    const since = visit();
+    const since = attempt();
     const stopNavigation = navigation.subscribe(() => {
-      if (visit() !== since) controller.abort();
+      if (movedOn(attempt(), since)) controller.abort();
     });
     const stopInput = input?.(() => controller.abort());
     const stop = () => {
@@ -660,7 +665,7 @@ export function createMessageLinkRouting(
           },
         }),
       });
-      shown = { id, visit: visit() };
+      shown = { id, attempt: attempt() };
     });
   }
   return {

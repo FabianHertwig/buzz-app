@@ -1561,3 +1561,34 @@ it.each([
     }
   },
 );
+
+it("uses the newer desktop link when the same visit recovers during the shell read", async () => {
+  const l = lookups();
+  const t = harness(ready, [messageLink], l.messageLinks);
+  try {
+    await vi.waitFor(() => expect(l.routed).toHaveLength(1));
+    l.messageLinks.cancel.mockClear();
+    let deliver = () => {};
+    t.take.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deliver = () => resolve([otherLink]);
+        }),
+    );
+    for (const fn of t.watchers) fn();
+    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(2));
+    const before = t.controller.navigation.snapshot().attempt;
+    const retry = t.controller.navigation.retry();
+    const after = t.controller.navigation.snapshot().attempt;
+    t.controller.complete(after, { status: "opened" });
+    await retry;
+    expect(after.id).not.toBe(before.id);
+    expect(after.entry.id).toBe(before.entry.id);
+    deliver();
+    await settle();
+    expect(l.routed.map(({ url }) => url)).toEqual([messageLink, otherLink]);
+    expect(l.messageLinks.cancel).toHaveBeenCalledOnce();
+  } finally {
+    t.stop();
+  }
+});

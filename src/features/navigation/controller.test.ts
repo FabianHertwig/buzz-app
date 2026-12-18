@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createNavigationController, NAVIGATION_ABORTED } from "./controller";
+import {
+  createNavigationController,
+  movedOn,
+  NAVIGATION_ABORTED,
+} from "./controller";
 import { createMemoryHistory, homeTarget } from "./history";
 import { joinBeneath, withoutJoin, type OpenTarget } from "./targets";
 const settings: OpenTarget = {
@@ -28,6 +32,23 @@ afterEach(() => {
 });
 
 describe("navigation attempts over one history driver", () => {
+  it("tells reopening the visit on screen apart from moving on", () => {
+    const { host, navigation: nav } = setup();
+    void nav.open(page);
+    const opened = nav.snapshot().attempt;
+    host.complete(opened, { status: "failed", reason: "timeout" });
+    void nav.retry();
+    const retried = nav.snapshot().attempt;
+    expect(retried).toMatchObject({ entry: opened.entry, retry: true });
+    expect(movedOn(retried, opened)).toBe(false);
+    void nav.open(page);
+    const again = nav.snapshot().attempt;
+    expect(again.entry).toBe(opened.entry);
+    expect(again.retry).toBeUndefined();
+    expect(movedOn(again, retried)).toBe(true);
+    void nav.open(settings);
+    expect(movedOn(nav.snapshot().attempt, again)).toBe(true);
+  });
   it("keeps sidebar intent through resolution and retry, and clears it for an explicit open or history", async () => {
     const { host, navigation: nav } = setup();
     void nav.open(page, { sidebar: "preserve" });

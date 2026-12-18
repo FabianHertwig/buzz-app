@@ -10,7 +10,13 @@ import type { ClientSnapshot } from "../communities/service";
 import { agentCardTarget, parseBuzzLink, settingsTarget } from "./buzz-links";
 import { newMessageTarget } from "../channel-navigation/new-message-route";
 import { entityTarget } from "../repos/routes";
-import type { Navigation, OpenFailure, OpenResult } from "./controller";
+import {
+  movedOn,
+  type Navigation,
+  type OpenAttempt,
+  type OpenFailure,
+  type OpenResult,
+} from "./controller";
 import type { MessageLinkRouting } from "./message-link-community";
 import { parseOpenTarget, type OpenTarget } from "./targets";
 import {
@@ -268,7 +274,7 @@ export function bindDeepLinks(
             ? next.scope.communityOrigin
             : undefined;
         const result = host.navigation.open(next);
-        routed = host.navigation.snapshot().attempt.id;
+        routed = host.navigation.snapshot().attempt;
         return result;
       };
       if (
@@ -321,7 +327,7 @@ export function bindDeepLinks(
   let draining = false;
   let requested = false;
   // The visit a held link's community lookup opened, and its community.
-  let routed: string | undefined;
+  let routed: OpenAttempt | undefined;
   let routedOrigin: string | undefined;
   const drain = async () => {
     requested = true;
@@ -342,8 +348,14 @@ export function bindDeepLinks(
             console.error("Could not read pending deep links", error);
           continue;
         }
-        const current = host.navigation.snapshot().attempt.id;
-        if (closed || (started.id !== current && current !== routed)) continue;
+        // A visit reopening by itself, as it recovers on reconnect, is no one
+        // moving on.
+        const current = host.navigation.snapshot().attempt;
+        if (
+          closed ||
+          (movedOn(current, started) && (!routed || movedOn(current, routed)))
+        )
+          continue;
         // Two ingress-only links name no destination; neither is held, bound
         // or rejected, and they follow different selection rules:
         // - Bare `buzz://` (Builderlab's "Open Buzz app") only asks for the

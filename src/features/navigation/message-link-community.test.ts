@@ -423,21 +423,34 @@ function routing(setup: Record<string, Community>) {
   const t = world(setup);
   let attempt = 0;
   let entry = 0;
+  let retried = false;
   const listeners = new Set<() => void>();
   const navigation = {
     open: vi.fn(async (_target: OpenTarget) => {
       attempt++;
       entry++;
+      retried = false;
       for (const listener of listeners) listener();
       return { status: "opened" } as const;
     }),
+    /** Someone opens the visit on screen again. */
+    reopen() {
+      attempt++;
+      retried = false;
+      for (const listener of listeners) listener();
+    },
     /** The visit on screen opens again, as its recovery does. */
     retry() {
       attempt++;
+      retried = true;
       for (const listener of listeners) listener();
     },
     snapshot: () => ({
-      attempt: { id: String(attempt), entry: { id: String(entry) } },
+      attempt: {
+        id: String(attempt),
+        entry: { id: String(entry) },
+        ...(retried && { retry: true }),
+      },
     }),
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -718,6 +731,22 @@ it("keeps looking up a link while the visit on screen recovers by itself", async
       }),
     ),
   );
+});
+
+it("drops a lookup when the visit on screen is opened again rather than recovered", async () => {
+  const setup: Record<string, Community> = {
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { list: "loading" },
+  };
+  const r = routing(setup);
+  r.links.route(href, scope, r.local);
+  await vi.waitFor(() => expect(r.reads).toEqual([here]));
+  r.navigation.reopen();
+  setup[there] = { channels: ["general"], answer: "found" };
+  r.listed(there);
+  await Promise.resolve();
+  expect(r.reads).toEqual([here]);
+  expect(r.navigation.open).not.toHaveBeenCalled();
 });
 
 it("places nothing once a newer intent cancels the lookup", async () => {
