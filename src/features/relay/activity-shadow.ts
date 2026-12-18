@@ -491,7 +491,7 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
     }
     const nextCommunities = freezeArray(
       [...grouped.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([origin, groupEntries]) => {
           const base = buildReport(
             groupEntries,

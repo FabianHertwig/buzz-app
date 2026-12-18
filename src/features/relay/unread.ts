@@ -989,6 +989,10 @@ export function createUnread({
   }
   const foldSamples: number[] = [];
   const FOLD_SAMPLES_MAX = 200;
+  /** Folds come in bursts; one coalesced signal per window is enough. */
+  const FOLD_NOTIFY_MS = 2_000;
+  const foldSampleListeners = new Set<() => void>();
+  let foldNotify: ReturnType<typeof setTimeout> | undefined;
   const perfNow = () =>
     typeof performance !== "undefined" && typeof performance.now === "function"
       ? performance.now()
@@ -1026,6 +1030,11 @@ export function createUnread({
         Math.round(Math.max(0, perfNow() - startedAt) * 100) / 100;
       foldSamples.push(elapsedMs);
       if (foldSamples.length > FOLD_SAMPLES_MAX) foldSamples.shift();
+      if (foldSampleListeners.size && foldNotify === undefined)
+        foldNotify = setTimeout(() => {
+          foldNotify = undefined;
+          for (const listener of [...foldSampleListeners]) notify(listener);
+        }, FOLD_NOTIFY_MS);
       foldedRows.set(channelId, rows);
     }
     return rows;
@@ -6069,6 +6078,14 @@ export function createUnread({
     },
     /** Rolling client-side channel fold durations (ms) for NIP-RS unread calculation. */
     foldSamples: () => freezeArray([...foldSamples]),
+    /** Coalesced signal that `foldSamples()` grew. */
+    subscribeFoldSamples(listener: () => void) {
+      if (closed) return () => {};
+      foldSampleListeners.add(listener);
+      return () => {
+        foldSampleListeners.delete(listener);
+      };
+    },
     /** Host-only carryover signal: fires when repair or a thread lookup batch
      * finishes or fails, so carryover waits on the engine instead of a timer. */
     subscribeEvidence(listener: () => void) {
@@ -6286,6 +6303,9 @@ export function createUnread({
       activityDirty.clear();
       shadowDirtyListeners.clear();
       evidenceListeners.clear();
+      foldSampleListeners.clear();
+      clearTimeout(foldNotify);
+      foldNotify = undefined;
       previewEvents.clear();
       receiptHomes.clear();
       checkedReceiptIds.clear();

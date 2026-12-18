@@ -1982,11 +1982,14 @@ export function createReadState({
     });
     publishSamples.push(Math.max(0, Math.round(perfNow() - publishStartedAt)));
     if (publishSamples.length > PUBLISH_SAMPLES_MAX) publishSamples.shift();
+    const beforeHealth = snapshot;
     health({
       status:
         saved.revision > saved.acceptedRevision ? "pending" : "reconciled",
       error: undefined,
     });
+    // A new publish sample is news to subscribers even when status held.
+    if (snapshot === beforeHealth) emit();
   }
   /** Expiry moves with time, not only with saves: show it then, and save the
    * watermark (and any held group the clock reached) whenever it moves. The

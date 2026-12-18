@@ -5511,10 +5511,12 @@ export function createRelaySession(
     };
   };
   const subscribeNipRsReady = (listener: () => void) => {
-    if (checkNipRsReady()) return () => {};
+    if (nipRsReadyMs !== undefined || checkNipRsReady()) return () => {};
     let done = false;
     const check = () => {
-      if (done || !checkNipRsReady()) return;
+      if (done) return;
+      // A snapshot read may have latched it first; detach either way.
+      if (nipRsReadyMs === undefined && !checkNipRsReady()) return;
       done = true;
       stopReads();
       stopList();
@@ -5530,6 +5532,17 @@ export function createRelaySession(
       stopReads();
       stopList();
       stopPrefs();
+    };
+  };
+  /** Readiness, NIP-RS publishes and folds all change `shadowTiming()`. */
+  const subscribeShadowTiming = (listener: () => void) => {
+    const stops = [
+      subscribeNipRsReady(listener),
+      reads.subscribe(listener),
+      unread.subscribeFoldSamples(listener),
+    ];
+    return () => {
+      for (const stop of stops) stop();
     };
   };
   const shadowComparer =
@@ -5641,11 +5654,11 @@ export function createRelaySession(
                     listener();
                   });
                   const stopComparer = shadowComparer.subscribe(listener);
-                  const stopNipRsReady = subscribeNipRsReady(listener);
+                  const stopTiming = subscribeShadowTiming(listener);
                   return () => {
                     stopStore();
                     stopComparer();
-                    stopNipRsReady();
+                    stopTiming();
                   };
                 },
               }
@@ -5660,7 +5673,7 @@ export function createRelaySession(
                   summary: emptyShadowSummary(),
                   timing: shadowTiming(),
                 }),
-                subscribe: (listener) => subscribeNipRsReady(listener),
+                subscribe: subscribeShadowTiming,
               },
         )
       : undefined;
