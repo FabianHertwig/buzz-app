@@ -441,7 +441,10 @@ export type ComposerAccessoryProps = Readonly<{
   /** A composer accessory that registered `chip`: its own chips in this
    * draft, in draft order. They ride with the sent message (their `items` in
    * its signed chip tag, for readers and agents) and leave the draft when it
-   * sends. The commands return false once the draft can't take the edit. */
+   * sends. While a sent or queued message is edited, they are that message's
+   * chips that came back as chips, and an edit keeps the ones still in it;
+   * while a scheduled one is edited, this is undefined. The commands return
+   * false once the draft can't take the edit. */
   chips?: ComposerChips | undefined;
   /** Presentation only; the host re-resolves targets. No editor or access grant. */
   canOpen(target: string): boolean;
@@ -458,8 +461,9 @@ export type ComposerChipItem = Readonly<{ id: string; text: string }>;
  * up to 4 KB of UTF-8 together, and the whole chip, JSON-escaped, within 8 KB)
  * ride with the message in its signed chip tag. The host lists them in the
  * chip's popover, in the draft and in the sent message, so the sender and
- * every reader see what it carries. A draft with plugin chips can't be
- * scheduled. */
+ * every reader see what it carries. The sent message draws the chip where its
+ * label stands, or under the text where the label is said more than once or
+ * sits in code or a link. A draft with plugin chips can't be scheduled. */
 export type ComposerChip = Readonly<{
   id: string;
   label: string;
@@ -496,15 +500,18 @@ export type ComposerAccessory = Readonly<{
   /** Composer accessories only: this accessory owns chips in the draft
    * (`props.chips`). Pressing a chip opens the host's popover listing its
    * items, with a remove control on each in the draft; sent messages show the
-   * same list, read-only, to every reader. */
+   * same list, read-only, to every reader. The plugin draws each row's
+   * content; the host draws the list and the remove controls. */
   chip?:
     | Readonly<{
         /** Drawn before each chip's label, scaled to the chip's icon box.
          * In a sent message `chip` is whatever its sender signed: untrusted
          * sender data, never a handle to this device's state. */
         icon?: ComponentType<{ chip: ComposerChip }> | undefined;
-        /** Draws one item's row in the popover; the host draws `item.text`
-         * without it, and where the plugin is absent or fails. In a sent
+        /** Draws the whole of one item's row in the popover, as it should
+         * look; the host adds only the row's remove control in the draft,
+         * and draws `item.text` without it, and where the plugin is absent
+         * or fails. In a sent
          * message `chip` and `item` come from whoever signed it, and the
          * owner that routed them here is a string the sender chose: treat
          * them as untrusted sender data, and never look up local or private
