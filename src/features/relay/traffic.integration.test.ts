@@ -502,34 +502,43 @@ it("merges incoming traffic, stale reads, own echoes, and edit rollback through 
   expect(h.stop).toHaveBeenCalledTimes(1);
 });
 
-it("does not publish an edit that failed during a thread title read", async () => {
-  const root = message(
-    viewer,
-    "c",
-    "Original",
-    Math.floor(Date.now() / 1000) - 60,
-  );
-  const h = fixture([root]);
-  await h.open();
-  const overlays = h.staleRead();
-  const claim = h.session.messages.setThreadTitle(root, true);
-  await flush();
-  const edit = h.session.messages.edit(root.id, "Unsent correction", root.id);
-  await h.sign();
-  const publication = h.publications.shift();
-  assert.exists(publication);
-  publication.result.reject(new PublishNotSent("Rate limited"));
-  await flush();
-  overlays.resolve([]);
-  await expect(claim).rejects.toThrow();
-  assert.exists(h.session.outbox);
-  expect(h.session.outbox.snapshot().map((item) => item.event.id)).toEqual([
-    edit,
-  ]);
-  h.session.outbox.retry(edit);
-  await flush();
-  expect(h.publications.map((item) => item.event.id)).toEqual([edit]);
-});
+it.each([PublishNotSent, PublishRejected])(
+  "preserves Retry after %s during a thread title read",
+  async (Failure) => {
+    const root = message(
+      viewer,
+      "c",
+      "Original",
+      Math.floor(Date.now() / 1000) - 60,
+    );
+    const h = fixture([root]);
+    await h.open();
+    const overlays = h.staleRead();
+    const claim = h.session.messages.setThreadTitle(root, true);
+    await flush();
+    const edit = h.session.messages.edit(root.id, "Unsent correction", root.id);
+    const correction = await h.sign();
+    const publication = h.publications.shift();
+    assert.exists(publication);
+    publication.result.reject(new Failure("Rate limited"));
+    await flush();
+    overlays.resolve([]);
+    await expect(claim).rejects.toThrow();
+    assert.exists(h.session.outbox);
+    expect(h.session.outbox.snapshot().map((item) => item.event.id)).toEqual([
+      edit,
+    ]);
+    h.session.outbox.retry(edit);
+    await flush();
+    expect(h.publications.map((item) => item.event.id)).toEqual([edit]);
+    await h.acknowledge(correction);
+    h.emit([correction]);
+    await flush();
+    expect(h.session.channels.window("c").rows[0]?.content).toBe(
+      "Unsent correction",
+    );
+  },
+);
 
 it("makes a thread title from the body the relay holds, never an edit the relay refused", async () => {
   const now = Math.floor(Date.now() / 1000);
@@ -546,7 +555,7 @@ it("makes a thread title from the body the relay holds, never an edit the relay 
   };
   // The relay refused an edit made here; no other client shows it, and the
   // refusal survives a restart.
-  h.session.messages.edit(root.id, "Refused before", root.id);
+  const before = h.session.messages.edit(root.id, "Refused before", root.id);
   await refuse();
   h.dispose();
   // Device storage loads asynchronously, as the hosts' does.
@@ -559,6 +568,12 @@ it("makes a thread title from the body the relay holds, never an edit the relay 
   restored.session.channels.ensure("c");
   await flush();
   await flush();
+  // Even after restart, publishing a newer title would supersede a retry.
+  await expect(
+    restored.session.messages.setThreadTitle(root, true),
+  ).rejects.toThrow();
+  assert.exists(restored.session.outbox);
+  await restored.session.outbox.dismiss(before);
   // Another device corrected it while this window's stream was down.
   const corrected = signed(viewer, {
     kind: 40003,
@@ -593,7 +608,6 @@ it("makes a thread title from the body the relay holds, never an edit the relay 
   const removals = h.staleRead();
   overlays.resolve([root, corrected]);
   await flush();
-  assert.exists(restored.session.outbox);
   await restored.session.outbox.dismiss(during);
   await flush();
   removals.resolve([]);
