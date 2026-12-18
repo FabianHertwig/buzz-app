@@ -8,7 +8,7 @@ import {
   PopoverTrigger,
 } from "../../shared/design-system/ui/Popover";
 import { cost } from "./format";
-import type { Total } from "./stats";
+import { conversationCost, dayStart, type Total } from "./stats";
 import type { TodayStore } from "./today";
 import styles from "./Usage.module.css";
 
@@ -31,9 +31,14 @@ const spoken = (total: Total) =>
 export function TodaySpend({
   store,
   openUsage,
+  channelId,
+  threadRootId,
 }: {
   store: TodayStore;
   openUsage: () => void;
+  /** The composer's conversation: its share of today shows first. */
+  channelId?: string | undefined;
+  threadRootId?: string | undefined;
 }) {
   const today = useSyncExternalStore(store.subscribe, store.get, store.get);
   const [open, setOpen] = useState(false);
@@ -45,6 +50,15 @@ export function TodaySpend({
   // Nothing shows before the first read, or without an agent here to read.
   if (!today?.agents) return null;
   const { result } = today;
+  const where = threadRootId ? "This thread" : "This channel";
+  const here = channelId
+    ? conversationCost(
+        today.usage,
+        channelId,
+        threadRootId,
+        dayStart(today.now),
+      )
+    : undefined;
   const listed = result.agents.slice(0, SHOWN_AGENTS);
   const more = result.agents.length - listed.length;
   const usage = () => {
@@ -64,10 +78,25 @@ export function TodaySpend({
           <Button
             variant="ghost"
             size="xs"
-            aria-label={`Estimated agent spend today: ${spoken(result.cost)}`}
+            aria-label={
+              here
+                ? `Estimated agent spend today: ${where.toLowerCase()} ${spoken(here)}, all ${spoken(result.cost)}`
+                : `Estimated agent spend today: ${spoken(result.cost)}`
+            }
           >
-            <span className={styles.label}>Today</span>
-            <span className={styles.spendAmount}>{shown(result.cost)}</span>
+            {here ? (
+              <span className={styles.spendStack}>
+                <span className={styles.spendHere}>{shown(here)}</span>
+                <span className={styles.spendAll}>
+                  Today {shown(result.cost)}
+                </span>
+              </span>
+            ) : (
+              <>
+                <span className={styles.label}>Today</span>
+                <span className={styles.spendAmount}>{shown(result.cost)}</span>
+              </>
+            )}
           </Button>
         }
       />
@@ -76,6 +105,13 @@ export function TodaySpend({
           <PopoverTitle>Today</PopoverTitle>
           <span className={styles.spendTotal}>{shown(result.cost)}</span>
         </div>
+        {here && (
+          <div className={styles.spendRow}>
+            <span />
+            <span className={styles.name}>{where}</span>
+            <span className={styles.spendAmount}>{shown(here)}</span>
+          </div>
+        )}
         {listed.length > 0 && (
           <ul className={styles.spendList} aria-label="By agent">
             {listed.map((entry) => (

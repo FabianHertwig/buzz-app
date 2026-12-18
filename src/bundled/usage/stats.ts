@@ -169,6 +169,29 @@ export function merge(
   return [...sessions.values()];
 }
 
+/** What sessions that started in one conversation cost from `since`: a
+ * thread's, or a channel's top level when `root` is undefined. Partial when
+ * a request's cost is unknown or a session's read had gaps. */
+export function conversationCost(
+  usage: readonly AgentUsage[],
+  channelId: string,
+  root: string | undefined,
+  since: number,
+): Total {
+  const total = new Sum();
+  for (const { sessions } of usage)
+    for (const session of sessions) {
+      if (session.channelId !== channelId || session.root !== root) continue;
+      const gap = session.gaps.length > 0;
+      for (const observation of session.observations) {
+        if (observation.at < since) continue;
+        const spent = price(observation);
+        total.add(spent?.usd, spent?.partial || gap);
+      }
+    }
+  return total.total();
+}
+
 /** `unread` names the harnesses of agents whose latest read failed, so their
  * usage may be missing. */
 export function stats(
