@@ -1114,12 +1114,19 @@ struct Admission {
     preparing: bool,
 }
 
+type ConversationKey = Arc<Zeroizing<[u8; 32]>>;
+
+struct CachedConversation {
+    key: ConversationKey,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct ConversationCache {
     generation: u64,
     viewer: String,
     clock: u64,
-    entries: HashMap<String, (Arc<Zeroizing<[u8; 32]>>, u64)>,
+    entries: HashMap<String, CachedConversation>,
 }
 
 impl ConversationCache {
@@ -1130,19 +1137,14 @@ impl ConversationCache {
         self.entries.clear();
     }
 
-    fn get(
-        &mut self,
-        generation: u64,
-        viewer: &str,
-        peer: &str,
-    ) -> Option<Arc<Zeroizing<[u8; 32]>>> {
+    fn get(&mut self, generation: u64, viewer: &str, peer: &str) -> Option<ConversationKey> {
         if self.generation != generation || self.viewer != viewer {
             return None;
         }
-        let (conversation, last_used) = self.entries.get_mut(peer)?;
+        let entry = self.entries.get_mut(peer)?;
         self.clock = self.clock.wrapping_add(1);
-        *last_used = self.clock;
-        Some(Arc::clone(conversation))
+        entry.last_used = self.clock;
+        Some(Arc::clone(&entry.key))
     }
 
     fn insert(
@@ -1150,7 +1152,7 @@ impl ConversationCache {
         generation: u64,
         viewer: &str,
         peer: String,
-        conversation: Arc<Zeroizing<[u8; 32]>>,
+        conversation: ConversationKey,
     ) {
         if self.generation != generation || self.viewer != viewer {
             self.clear(generation);
@@ -1160,14 +1162,20 @@ impl ConversationCache {
             if let Some(oldest) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, stamp))| *stamp)
+                .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(peer_key, _)| peer_key.clone())
             {
                 self.entries.remove(&oldest);
             }
         }
         self.clock = self.clock.wrapping_add(1);
-        self.entries.insert(peer, (conversation, self.clock));
+        self.entries.insert(
+            peer,
+            CachedConversation {
+                key: conversation,
+                last_used: self.clock,
+            },
+        );
     }
 }
 
