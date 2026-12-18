@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export function hasAncestorNodeModules(dir) {
+function hasAncestorNodeModules(dir) {
   let current = resolve(dir);
   for (;;) {
     const parent = dirname(current);

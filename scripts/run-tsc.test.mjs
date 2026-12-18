@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { hasAncestorNodeModules, runTsc } from "./run-tsc.mjs";
+import { runTsc } from "./run-tsc.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const repoTypescript = join(repoRoot, "node_modules/typescript");
@@ -135,20 +135,6 @@ function createNestedFixture() {
   return { base, parent, nested };
 }
 
-it("detects when a directory sits beneath an ancestor node_modules", () => {
-  const base = mkdtempSync(join(realpathSync(tmpdir()), "buzz-ancestor-nm-"));
-  try {
-    const nested = join(base, "repo/.worktrees/branch");
-    mkdirSync(nested, { recursive: true });
-    expect(hasAncestorNodeModules(nested)).toBe(false);
-    mkdirSync(join(base, "repo/node_modules"), { recursive: true });
-    expect(hasAncestorNodeModules(nested)).toBe(true);
-    expect(hasAncestorNodeModules(join(base, "repo"))).toBe(false);
-  } finally {
-    rmSync(base, { recursive: true, force: true });
-  }
-});
-
 it.skipIf(process.platform === "win32")(
   "isolates nested worktree typechecks from conflicting parent node_modules",
   () => {
@@ -249,23 +235,21 @@ it("reports relative error paths and removes its temp link after a failing check
       join(nested, "index.ts"),
       "export const bad: number = 'not-a-number';\n",
     );
-    const tmpRoot = realpathSync(tmpdir());
-    const before = new Set(
-      readdirSync(tmpRoot).filter((name) => name.startsWith("buzz-tsc-")),
-    );
+    const privateTmp = join(base, "tmp");
+    mkdirSync(privateTmp);
 
-    const failed = runTsc(["--noEmit"], {
-      cwd: nested,
-      stdio: "pipe",
-      encoding: "utf8",
-    });
+    const failed = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL("./run-tsc.mjs", import.meta.url)), "--noEmit"],
+      {
+        cwd: nested,
+        env: { ...process.env, TMPDIR: privateTmp },
+        encoding: "utf8",
+      },
+    );
     expect(failed.status).not.toBe(0);
     expect(failed.stdout + failed.stderr).toMatch(/^index\.ts\(1,14\):/m);
-
-    const after = readdirSync(tmpRoot).filter(
-      (name) => name.startsWith("buzz-tsc-") && !before.has(name),
-    );
-    expect(after).toEqual([]);
+    expect(readdirSync(privateTmp)).toEqual([]);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
