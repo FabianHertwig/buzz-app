@@ -438,7 +438,10 @@ pub(crate) mod windows {
         );
     }
 
-    /// Test-only: merges one entry per well-known SID into `path`'s list.
+    /// Test-only: merges one entry per well-known SID into `path`'s list and
+    /// writes exactly that list back. `SetNamedSecurityInfoW` would instead
+    /// recompute the inherited entries from the parent's list, which a test
+    /// may already have made unreadable.
     #[cfg(test)]
     fn add_test_entries(
         path: &Path,
@@ -447,6 +450,7 @@ pub(crate) mod windows {
         mode: windows_sys::Win32::Security::Authorization::ACCESS_MODE,
         inheritance: windows_sys::Win32::Security::ACE_FLAGS,
     ) {
+        use windows_sys::Win32::Security::{SetFileSecurityW, SE_DACL_AUTO_INHERITED};
         let mut sids: Vec<Vec<u8>> = kinds
             .iter()
             .map(|kind| {
@@ -503,18 +507,19 @@ pub(crate) mod windows {
                 SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), old, &mut new),
                 ERROR_SUCCESS
             );
-            let status = SetNamedSecurityInfoW(
-                wide(path).as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                new,
-                std::ptr::null(),
-            );
+            let kept = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
+            let (mut control, mut revision) = (0, 0);
+            let mut written = SECURITY_DESCRIPTOR::default();
+            let pointer: PSECURITY_DESCRIPTOR = (&mut written as *mut SECURITY_DESCRIPTOR).cast();
+            let ok = GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+                && InitializeSecurityDescriptor(pointer, SECURITY_DESCRIPTOR_REVISION) != 0
+                && SetSecurityDescriptorDacl(pointer, 1, new, 0) != 0
+                && SetSecurityDescriptorControl(pointer, kept, control & kept) != 0
+                && SetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, pointer) != 0;
+            let error = std::io::Error::last_os_error();
             LocalFree(new.cast());
             LocalFree(descriptor);
-            assert_eq!(status, ERROR_SUCCESS);
+            assert!(ok, "{error}");
         }
     }
 }
