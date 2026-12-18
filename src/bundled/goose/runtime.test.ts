@@ -6554,6 +6554,37 @@ describe("goose turns through the agent gateway", () => {
     },
   );
 
+  it("starts no process for a standalone turn that ends during the provider lookup", async () => {
+    const g = gateway();
+    const ended = new AbortController();
+    const f = setup({
+      forwarding: g.forwarding,
+      defaultProvider: async () => {
+        ended.abort(new Error("The timer expired"));
+        throw new Error("Too many processes are running");
+      },
+    });
+    try {
+      await expect(
+        f.runtime.runOnce({
+          delivery: {
+            agent: f.agent,
+            channelId: channel,
+            config: DEFAULT_CONFIG,
+            ...dispatched(),
+          },
+          key: "Timer",
+          signal: ended.signal,
+          prompt: async () => "Check in",
+        } as unknown as Parameters<GooseRuntime["runOnce"]>[0]),
+      ).resolves.toEqual({ ok: false, error: "The timer expired" });
+      expect(f.fake.geese).toEqual([]);
+      expect(g.opens).toEqual([]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
   it("runs a protected agent's dispatched turn inside its containment, as it would without the gateway", async () => {
     const g = gateway();
     const f = setup({ forwarding: g.forwarding, provider: "databricks" });

@@ -70,9 +70,11 @@ export class AgentProcess {
             .catch(() => undefined)
         : undefined;
     const agent = this.agent();
+    const halt = new AbortController();
     const start: Start = {
       limit,
       previous,
+      halt,
       ready: (async () => {
         await stopped;
         const bridge =
@@ -88,6 +90,8 @@ export class AgentProcess {
               ...(limit && { compactAt: limit }),
               cwd: await this.host.resolveDirectory("~"),
               serve: this.serve,
+              // A session opens in it for a turn, so it may make room.
+              makeRoom: { signal: halt.signal },
               env: { GOOSE_LIVE_VOICE_ENABLED: String(this.voiceEnabled()) },
               onProcess: (goose) => {
                 start.process = goose;
@@ -171,6 +175,7 @@ export class AgentProcess {
   async shutdown() {
     await Promise.all(
       [...this.starts].map(async (start) => {
+        start.halt.abort(new Error("goose was stopped"));
         await start.ready.catch(() => undefined);
         await start.process?.kill();
         await start.process?.exited;
@@ -185,6 +190,8 @@ type Start = {
   ready: Promise<GooseProcess>;
   limit: number | undefined;
   previous?: Start | undefined;
+  /** Aborted once it is stopped, so a start still waiting for room stops. */
+  halt: AbortController;
   process?: GooseProcess;
   /** goose's own extensions as it loaded them when it started; never
    * replaced, however many sessions open in it. */

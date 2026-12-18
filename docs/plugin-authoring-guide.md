@@ -32,7 +32,7 @@ export function apply(ctx) {
   ctx.pages.register({
     id: "main",
     title: "Hello",
-    primary: true, // adds a navigation entry; without it the page is search/deep-link only
+    primary: true, // adds a navigation entry; independent of search visibility
     component: function Hello() {
       const [count, setCount] = React.useState(0);
       return React.createElement(
@@ -45,6 +45,8 @@ export function apply(ctx) {
   });
 }
 ```
+
+Pages appear in Search and Voice Jump by default. Set `searchable: false` to omit a page from both while preserving deep links. Omit `primary` too for a link-only page. Check `ctx.pages.pageSearchVisibility === true` for support. Older hosts ignore the flag and may list the page. This setting does not restrict access.
 
 ## Contract rules
 
@@ -107,7 +109,7 @@ Each line is the main call. Read the types for every field.
 
 | Inject | For | Main call |
 | --- | --- | --- |
-| `pages` | A page, optionally in navigation | `ctx.pages.register({ id, title, component, primary? })` |
+| `pages` | A page, optionally in navigation | `ctx.pages.register({ id, title, component, primary?, searchable? })` |
 | `pages` | A quick view: a body in the host's search-style palette | `ctx.pages.registerQuickView({ id, title, component })`, then `ctx.pages.openQuickView(id)`, for example from a shortcut. The component gets `close()`; call it after opening something. Check that `registerQuickView` exists first; older hosts lack it. |
 | `pages` | A group of your rows in Buzz search | `ctx.pages.registerSearchSupplement?.({ id, title, search(request), subscribe? })`, below. Older hosts lack it. |
 | `panels` | A side panel for a link or target | `ctx.panels.register({ id, title, matches(target), component })` |
@@ -1117,7 +1119,8 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 - `await ctx.host.runCommand("status", input?)` runs a declared command with no shell and a 5 s deadline. It returns stdout, or `null` on failure. The command's environment has `BUZZ_PLUGIN_ID`, the calling plugin's manifest id. It names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
 - `await ctx.host.request({ url, method?, headers?, body? })` calls a declared HTTPS origin and returns `{ status, headers, body }`. Plain `fetch` to other origins is blocked, so use this.
 - `await ctx.host.writeClipboardText?.(text)` copies plain text the way Buzz does. It needs no grant; check it exists.
-- `ctx.host.spawn?.(id, { args?, onStdout? })` starts a declared process (desktop only).
+- `ctx.host.spawn?.(id, { args?, onStdout? })` starts a declared process (desktop only). The host runs at most 64 processes across all plugins, and a start at that limit fails with "Too many processes are running". Pass `makeRoom: { signal }` only for a process someone is waiting on now, such as the one a mention's turn runs in: at the limit the start then asks plugins that registered `onProcessLimit` to stop an idle process and tries again. `signal` says when that wait ends (the turn is cancelled, the work is no longer wanted), and the start then stops asking. Never pass it for a process started ahead of need or in the background.
+- `ctx.host.onProcessLimit?.(stopIdle)` registers how your plugin stops one of its idle processes when another plugin's start hits the limit. Resolve `true` once one has stopped, or `false` when none is idle; never stop one that is working. The host asks the next plugin after 10 seconds. One start takes at most 3 answers that may have stopped a process (`true`, a throw or a timeout) and waits at most 30 seconds in all. It returns a function that removes it, and is removed when your plugin unloads. An older host lacks it, and starts there just fail at the limit.
 - `files: true` enables `ctx.host.readFile`, `ctx.host.resolveDirectory`, and `ctx.host.probeDirectory` (which resolves an existing directory to a canonical path, returns `null` only for confirmed absence, and rejects on any other check failure).
 - `webhookGateway: true` enables `ctx.host.webhookGateway` (desktop only). `relay` is one of the user's communities, by its `wss://` or `https://` origin; `ctx.host` refuses any other before a request, but the native command doesn't, so an unsandboxed plugin can reach the gateway another relay names. The host discovers the community’s gateway with `discover(relay)` and signs calls as the user. `createIntegration(relay, body)` returns the gateway-assigned ID and delivery URL. `putIntegration(relay, integrationId, body)` updates an existing webhook's settings. `putIntegrationSecret(relay, integrationId, body)` sets or rotates its provider signing secret, with the gateway's `operation_id`, next `revision` and `secret`. `listIntegrations(relay, after?)` lists the user’s webhooks. `deleteIntegration(relay, integrationId)` deletes one. Each call rejects on a non-2xx answer, a 2xx that isn't a JSON object, a redirect, a sign-in or proxy page, or a local failure. A rejection carries `status`, the gateway's error `code` and, for a `stale_revision` conflict, the gateway's `current` revision. A write was refused only when `status` is a 4xx and `code` is set. Any other rejection, with or without a `status`, may have been applied, so retry it with the same `operation_id` and revision. A delete has no `operation_id` and a repeat delete returns 404, so after an uncertain delete, a 404 or the webhook's absence from `listIntegrations` means it's gone. The grant names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
 - `agentInstructionReads: true` enables `ctx.agents.instructionBlocks` and `subscribeInstructions` (see [Read an agent's instruction blocks](#read-an-agents-instruction-blocks)). The blocks hold the agent's `core` memory, the owner's Canvas and other plugins' instructions, so the install review lists the grant. Without it both refuse.
@@ -1181,6 +1184,12 @@ Settings never reports a result: the user may or may not set it there.
 All of them refuse an undeclared slot and work only while your plugin is running. Other plugins run in the same window, so this keeps honest plugins apart; it doesn't hide which slots exist. Buzz's native commands aren't limited this way: plugin code that calls them directly can check, open, clear or reset any plugin's credentials and make requests with them inside their slots' policies. Those commands never return or accept a value, but on Windows and Linux a plugin that starts a process can read saved values straight from the OS credential store, as any program running as the user can; on macOS the Keychain asks the user first.
 
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
+
+### Handing files to agents
+
+A plugin tool returns a file; the agent posts it. Fetch up to 16 MiB with `ctx.host.requestBytes` from a declared origin, save it with `ctx.host.saveBytes` (`host.managedFiles`), and return `{ path, name, type }`. The agent passes that object in `send`'s `files`. `name` is the file name people see and `type` a MIME hint; the path alone decides what is read, and recognized bytes beat the hint. [The test consumer](../tests/fixtures/file-handoff-consumer/plugin.ts) does this.
+
+For a provider job that finishes later, return its job ID at once and keep a small entry per unfinished job (ID, conversation, expiry) in `ctx.artifactStorage.open(...).preferences`. Prune finished and expired entries. A guarded `ctx.agents.wake` can tell the agent when the job is done; without a wake, the agent can ask again. Keep these facts apart: finished at the provider, saved and available, wake delivered, sent. Only the agent's send receipt says it was sent. If a saved file, path or wake is lost, fetch the same job's result again, which may save another temporary file. Never start a new job, post or retry an uncertain send on the agent's behalf. Saved files are temporary: expiry, quota sweeps or the owner can remove them. Stored job IDs grant no authority to act later.
 
 ## Inline embeds on desktop
 

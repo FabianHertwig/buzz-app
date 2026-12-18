@@ -1535,9 +1535,91 @@ it("warms the server before a mention, which then reuses it", async () => {
   f.runtime.warm();
   f.runtime.warm();
   expect(servers(f)).toHaveLength(1);
+  // Started ahead of need, so it stops no other process for room.
+  expect(servers(f)[0]?.[1]?.makeRoom).toBeUndefined();
   await f.runtime.run(f.delivery("@Codex first"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
   expect(servers(f)).toHaveLength(1);
+});
+/** Refuses the warm-up's app-server start at the process limit once
+ * `refuse` resolves. `retried` gives the next start's options; with `hold`,
+ * that start never finishes, as one still waiting for room. */
+const refuseWarmUp = (f: ReturnType<typeof fixture>, hold = false) => {
+  const spawn = f.spawn.getMockImplementation();
+  const refuse = deferred<void>();
+  let retry: ((options?: HostProcessOptions) => void) | undefined;
+  const retried = new Promise<HostProcessOptions | undefined>((done) => {
+    retry = done;
+  });
+  let starts = 0;
+  f.spawn.mockImplementation(async (id, options) => {
+    if (id !== "app-server") return spawn?.(id, options) as never;
+    if (starts++ === 0) {
+      await refuse.promise;
+      throw "Too many processes are running";
+    }
+    retry?.(options);
+    if (hold) return new Promise<never>(() => {});
+    return spawn?.(id, options) as never;
+  });
+  // Lets a delivered mention reach the warm-up's server before the host
+  // answers its start.
+  const joined = () => new Promise((done) => setTimeout(done, 0));
+  return { refuse, retried, joined };
+};
+it("lets a mention that joined a warm-up refused at the process limit make room", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    warmUp.refuse.resolve();
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    // The warm-up asked for no room; the mention's retry does.
+    const [warm, retry] = servers(f).map(([, options]) => options?.makeRoom);
+    expect(warm).toBeUndefined();
+    expect(retry?.signal.aborted).toBe(false);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("doesn't make room for a warm-up whose agents all stopped before the host refused it", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    f.runtime.sync([]);
+    warmUp.refuse.resolve();
+    await new Promise((done) => setTimeout(done, 0));
+    expect(servers(f)).toHaveLength(1);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("stops waiting for room once the last agent stops after a mention joined the warm-up", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f, true);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    warmUp.refuse.resolve();
+    const retry = await warmUp.retried;
+    expect(retry?.makeRoom?.signal.aborted).toBe(false);
+    f.runtime.sync([]);
+    expect(retry?.makeRoom?.signal.aborted).toBe(true);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("lets the server a mention starts make room", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  expect(servers(f)[0]?.[1]?.makeRoom?.signal.aborted).toBe(false);
 });
 it("stops a removed agent's turn without ending the server the others share", async () => {
   const f = fixture();

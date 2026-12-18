@@ -7,7 +7,7 @@ import { fromJsonSchema, McpServer } from "@modelcontextprotocol/server";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { nodeClient, relayAuthorityLookup } from "./node";
 import { content, errorText } from "./rpc";
-import { BUZZ_HELP_PROMPT } from "./prompt";
+import { BUZZ_HELP_PROMPT, SOLO_CHAT_HINT } from "./prompt";
 import {
   callSoloWorkerTool,
   isSoloWorkerTool,
@@ -37,7 +37,10 @@ const context = channel ? { channel } : {};
 serveStdio(() => {
   const server = new McpServer(
     { name: "buzz", version: "1" },
-    { capabilities: { tools: {} }, instructions: BUZZ_HELP_PROMPT },
+    {
+      capabilities: { tools: {} },
+      instructions: `${BUZZ_HELP_PROMPT} Solo chats: ${SOLO_CHAT_HINT}.`,
+    },
   );
   const tools: readonly (
     | (typeof TOOLS)[number]

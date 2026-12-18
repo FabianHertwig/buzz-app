@@ -277,6 +277,8 @@ if that desktop app is up and running.
   can be added in place the same way, but people can't. An agent you add sees
   the DM's full history. A DM adds no people, and neither does a Solo chat:
   someone outside it is named but not notified, and the composer says so.
+  A dashed outline means the person won't be notified, in the draft and in
+  the sent message.
   Mentioning a team mentions each member. Pasted `@handles` become mention chips
   when they exactly match one member's name or verified username. Unknown or
   ambiguous handles, code, links and quotes stay literal. Sending waits for pending
@@ -425,7 +427,8 @@ if that desktop app is up and running.
 - **Review a PR’s files.** In the GitHub panel’s **Changes** tab, use a file’s
   chevron to collapse or expand it. **Viewed** saves your review progress to
   GitHub and collapses the file. If a push changes the file, it opens for
-  review again.
+  review again. With `gh` signed in, a link to a file or lines in a PR’s diff
+  opens straight to that file on **Changes** and highlights the linked lines.
 - **Channels** are open (anyone can find and join them) or private (invite
   only). To have **New channel** start with Private on, turn on **Start new
   channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.

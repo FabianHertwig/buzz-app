@@ -39,10 +39,12 @@ export type ForwardedTurn = Readonly<{
    * can't. */
   open(signal: AbortSignal): Promise<Generation>;
   /** Starts the turn's own goose with `env`, handing it to `onProcess` as
-   * soon as it runs, so one whose start fails is retired too. */
+   * soon as it runs, so one whose start fails is retired too. `signal`
+   * aborts once the turn no longer wants it. */
   start(
     env: Readonly<Record<string, string>>,
     onProcess: (goose: GooseProcess) => void,
+    signal: AbortSignal,
   ): Promise<GooseProcess>;
   launch(): Promise<
     Readonly<{
@@ -118,17 +120,21 @@ export async function forwardedTurn(
   let outcome: Settled;
   try {
     halt.signal.throwIfAborted();
-    starting = turn.start(forwardedEnv(generation, turn), (goose) => {
-      process = goose;
-      exited = false;
-      exit = goose.exited.then(() => {
-        exited = true;
-      });
-      // Ended while it starts, or before: it is stopped at once. Once
-      // started, it is retired in order instead.
-      if (halt.signal.aborted) void goose.kill();
-      else halt.signal.addEventListener("abort", kill, { once: true });
-    });
+    starting = turn.start(
+      forwardedEnv(generation, turn),
+      (goose) => {
+        process = goose;
+        exited = false;
+        exit = goose.exited.then(() => {
+          exited = true;
+        });
+        // Ended while it starts, or before: it is stopped at once. Once
+        // started, it is retired in order instead.
+        if (halt.signal.aborted) void goose.kill();
+        else halt.signal.addEventListener("abort", kill, { once: true });
+      },
+      halt.signal,
+    );
     // Never abandoned: retirement waits for whatever it started.
     void starting.catch(() => undefined);
     const goose = await abortable(starting, halt.signal).finally(() =>

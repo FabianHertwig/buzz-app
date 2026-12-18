@@ -1700,10 +1700,12 @@ export class GooseRuntime {
               ? AbortSignal.any([signal, turn.signal])
               : signal,
           ),
-        start: async (env, onProcess) => {
+        start: async (env, onProcess, signal) => {
           const goose = await GooseProcess.start(desktop.spawn, {
             cwd: await workspace(),
             env,
+            // The turn waits on it, so it may make room.
+            makeRoom: { signal },
             // Its Buzz tools' server counts in the pool sessions share.
             serve: entry.sessions.pooled((handler, options) =>
               this.serve(handler, options),

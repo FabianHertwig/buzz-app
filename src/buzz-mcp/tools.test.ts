@@ -328,18 +328,26 @@ it.each(["read", "review"])(
   },
 );
 
-it.each(["send", "reply_in_subthread"])(
-  "refuses protected %s attachments before reads or side effects",
-  async (name) => {
+it.each(
+  ["send", "reply_in_subthread"].flatMap((name) =>
+    [["shot.png"], [{ path: "shot.png", name: "Report.pdf" }]].flatMap(
+      (files) => [false, true].map((gated) => ({ name, files, gated })),
+    ),
+  ),
+)(
+  "refuses protected $name attachments $files before reads or side effects (gated: $gated)",
+  async ({ name, files, gated }) => {
     const { client, published } = fake(community);
     client.protect = vi.fn(async () => {});
+    // A natively gated call skips the second review, never the file refusal.
+    if (gated) Object.assign(client, { nativeToolGate: true });
     await expect(
       callSessionTool(client, { channel: "chan", root }, name, {
         audience: "everyone",
         parent: root,
         text: "hello",
         path: "body.md",
-        files: ["shot.png"],
+        files,
       }),
     ).rejects.toThrow("Protected attachment uploads are not supported");
     expect(client.read).not.toHaveBeenCalled();
@@ -600,6 +608,18 @@ it("sends a thread title only as one top-level line or attachments, quiet for ag
     files: ["shot.png"],
     title: true,
   });
+  const report = { path: "out/7f3a.bin", name: "Q3 report.pdf" };
+  await callTool(client, context, "send", {
+    channel: "chan",
+    audience: "everyone",
+    files: [report],
+    title: true,
+  });
+  await callTool(client, context, "send", {
+    ...top,
+    files: [report],
+    title: true,
+  });
   expect(published.slice(0, 4).map((p) => p.tags)).toEqual([
     [
       ["h", "chan"],
@@ -651,6 +671,22 @@ it("sends a thread title only as one top-level line or attachments, quiet for ag
   expect(foldedHtmlBlock?.content).toBe("<div>Release notes</div>");
   expect(foldedHtmlBlock?.attachments).toHaveLength(1);
   expect(foldedHtmlBlock && isThreadTitleLine(foldedHtmlBlock)).toBe(true);
+  // A described file's title row shows its name, not the saved path's.
+  for (const posted of published.slice(7)) {
+    const [folded] = foldMessages("chan", "", [
+      {
+        id: "7".repeat(64),
+        pubkey: me,
+        kind: posted.kind,
+        content: posted.content,
+        tags: posted.tags.map((tag) => [...tag]),
+        created_at: 100,
+      },
+    ]);
+    expect(folded?.attachments.map((item) => item.name)).toEqual([
+      "Q3 report.pdf",
+    ]);
+  }
   // Toggling a real file-only send preserves attachments and leaves edited unset.
   const fileOnlyId = "a".repeat(64);
   const fileOnlyEvent = event({
@@ -737,6 +773,14 @@ it("sends a thread title only as one top-level line or attachments, quiet for ag
     ],
     ["send", { ...top, audience: "details" }],
     ["send", { ...top, audience: "details", files: ["shot.png"] }],
+    [
+      "send",
+      {
+        ...top,
+        text: "Release notes\nwith a second line",
+        files: [{ path: "out/7f3a.bin", name: "Q3 report.pdf" }],
+      },
+    ],
   ] as const)
     await expect(
       callTool(client, context, name, { ...args, title: true }),
@@ -1872,7 +1916,88 @@ it("replies to a message inside a thread at the thread's root, and posts a file'
   expect(published[1]?.content).toBe(
     "    *literal*\n    second line\n\n![shot.png](<https://relay/media/x.png>)",
   );
+  await callTool(client, { channel: "chan", root }, "send", {
+    audience: "everyone",
+    text: "    *literal*",
+    files: [{ path: "out/7f3a.bin", name: "Q3 report.pdf" }],
+  });
+  expect(published[2]?.content).toBe(
+    "    *literal*\n\n[Q3 report.pdf](<https://relay/media/x.png>)",
+  );
 });
+
+it.each(["send", "reply_in_subthread"])(
+  "%s labels and types described files without changing what it reads",
+  async (name) => {
+    const { client, published } = fake(community);
+    await callTool(client, { channel: "chan", root }, name, {
+      audience: "everyone",
+      text: "Results",
+      ...(name === "send" ? { reply: nested } : { parent: nested }),
+      files: [
+        {
+          path: "out/7f3a.bin",
+          name: "Q3 report.pdf",
+          type: "Application/PDF; charset=binary",
+        },
+        { path: "out/shot.png", name: "../../[x](y).png", type: "text/plain" },
+        "plain.txt",
+      ],
+    });
+    expect(vi.mocked(client.read).mock.calls.map(([path]) => path)).toEqual([
+      "out/7f3a.bin",
+      "out/shot.png",
+      "plain.txt",
+    ]);
+    // Recognized bytes win over the hint; an unrecognized file takes it.
+    expect(vi.mocked(client.upload).mock.calls.map(([, type]) => type)).toEqual(
+      ["application/pdf", "image/png", "application/octet-stream"],
+    );
+    const filenames = published[0]?.tags
+      .filter(([tag]) => tag === "imeta")
+      .map((tag) =>
+        tag.find((field) => field.startsWith("filename "))?.slice(9),
+      );
+    expect(filenames).toEqual([
+      "Q3 report.pdf",
+      ".. .. [x](y).png",
+      "plain.txt",
+    ]);
+    expect(published[0]?.content).toContain(
+      "[Q3 report.pdf](<https://relay/media/x.png>)",
+    );
+    expect(published[0]?.content).toContain(
+      "![.. .. \\[x\\]\\(y\\).png](<https://relay/media/x.png>)",
+    );
+  },
+);
+
+it.each([
+  ["not a list", "shot.png"],
+  ["a blank path", ["shot.png", " "]],
+  ["a number", ["shot.png", 7]],
+  ["no path", [{ name: "a.pdf" }]],
+  ["an unknown field", [{ path: "a.bin", source: "token" }]],
+  ["a list", [["a.bin"]]],
+  ["an overlong name", [{ path: "a.bin", name: "n".repeat(1025) }]],
+  ["a non-text type", [{ path: "a.bin", type: 1 }]],
+  ["a malformed type", [{ path: "a.bin", type: "pdf" }]],
+])(
+  "refuses files with %s before reading or uploading any",
+  async (_, files) => {
+    const { client } = fake(community);
+    await expect(
+      callTool(client, { channel: "chan" }, "send", {
+        audience: "everyone",
+        text: "attachment",
+        files,
+      }),
+    ).rejects.toThrow(/files must be|1 KiB|MIME type/);
+    expect(client.read).not.toHaveBeenCalled();
+    expect(client.upload).not.toHaveBeenCalled();
+    expect(client.publish).not.toHaveBeenCalled();
+  },
+);
 
 it("posts at the channel's top level when given a channel", async () => {
   const { client, published } = fake(community);
@@ -7763,7 +7888,7 @@ it.each(["send", "reply_in_subthread"])(
       text: "attachment",
       audience: "everyone",
       ...(name === "send" ? { reply: nested } : { parent: nested }),
-      files: ["shot.png", "shot.png"],
+      files: ["shot.png", { path: "shot.png", name: "Chart.png" }],
     });
     expect(client.publish).toHaveBeenLastCalledWith(
       expect.objectContaining({ kind: 9 }),

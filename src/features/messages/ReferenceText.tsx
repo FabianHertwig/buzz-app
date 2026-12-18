@@ -160,7 +160,8 @@ export function ProfileMention({
       type={onOpen ? "button" : undefined}
       className={styles.link}
       data-mention-kind={agent ? "agent" : "person"}
-      data-mention-self={key && key === viewer ? "" : undefined}
+      // A name that wasn't notified reads as not notified, you included.
+      data-mention-self={key && key === viewer && !reference ? "" : undefined}
       data-mention-reference={reference ? "" : undefined}
       title={reference ? `${label} wasn't notified` : undefined}
       data-profile-target={target}

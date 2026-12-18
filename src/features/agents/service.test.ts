@@ -45,6 +45,7 @@ import { callSessionTool } from "../../buzz-mcp/session-tools";
 import { callTool } from "../../buzz-mcp/tools";
 import type { LocalWork, WorkOutcome } from "./local-activity";
 import { createHash } from "node:crypto";
+import type { PluginModule } from "../../plugins/api";
 import {
   mkdtemp,
   readFile as readLocalFile,
@@ -29886,6 +29887,125 @@ it("sends actual private-file bytes through the app-owned sourceCommand reader a
   } finally {
     await connection.close();
     controller.abort();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("hands an external plugin's saved file to the agent's own ordinary send, and recovers a lost file from the same job", async () => {
+  const { service, plugin, ctx, native } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  await vi.waitFor(() => expect(plugin.agents.handle(bot)).toBeDefined());
+  const handle = plugin.agents.handle(bot);
+  if (!handle) throw new Error("Expected active handle");
+  const dir = await mkdtemp(join(tmpdir(), "buzz-handoff-"));
+  const report = new TextEncoder().encode("%PDF-1.7 fake report");
+  let finished = false;
+  // The fake provider and native save are the boundaries; the plugin,
+  // tool dispatch, reader, attachment and publication are the app's.
+  const requestBytes = vi.fn(async ({ url }: { url: string }) =>
+    url === "https://provider.example/jobs/job-7/result"
+      ? finished
+        ? {
+            status: 200,
+            headers: { "content-type": "application/pdf" },
+            body: report,
+          }
+        : { status: 202, headers: {}, body: new Uint8Array() }
+      : { status: 404, headers: {}, body: new Uint8Array() },
+  );
+  const saveBytes = vi.fn(
+    async (bytes: Uint8Array, { sha256 }: { sha256: string }) => {
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(sha256);
+      const path = join(dir, `${saveBytes.mock.calls.length}.bin`);
+      await writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+      return {
+        path,
+        size: bytes.length,
+        sha256,
+        expiresAt: Date.now() + 3600_000,
+      };
+    },
+  );
+  ctx.provide("host", {
+    requestBytes,
+    saveBytes,
+  } as unknown as import("../host/service").Host);
+  const consumer: PluginModule = await import(
+    /* @vite-ignore */ new URL(
+      "../../../tests/fixtures/file-handoff-consumer/plugin.ts",
+      import.meta.url,
+    ).href
+  );
+  await ctx
+    .extend({
+      pluginOwner: Object.freeze({ id: "test.file-handoff", revision: "one" }),
+    })
+    .plugin(consumer);
+  const reportHash = createHash("sha256").update(report).digest("hex");
+  native.upload.mockResolvedValue({
+    url: "https://files.example.test/report",
+    sha256: reportHash,
+    size: report.length,
+    type: "application/pdf",
+  });
+  native.publish.mockClear();
+  const client = appClient(handle, {
+    read: async (path) => new Uint8Array(await readLocalFile(path)),
+    memories: async () => ({ entries: [], partial: false }),
+  });
+  const call = (name: string, args: Record<string, unknown>) =>
+    callSessionTool(client, { channel }, name, args, service.tools());
+  /** The deterministic agent: it attaches only what the tool returned. */
+  const result = async () =>
+    JSON.parse(String(await call("file_handoff_result", { job: "job-7" })));
+  const posts = () =>
+    native.publish.mock.calls.filter(([, template]) => template.kind === 9);
+  try {
+    // Finished at the provider is not yet a file, and nothing is sent.
+    expect(await result()).toEqual({ job: "job-7", status: "running" });
+    finished = true;
+    const first = await result();
+    expect(first).toMatchObject({ status: "available" });
+    expect(posts()).toEqual([]);
+    const send = (file: unknown) =>
+      call("send", {
+        text: "Your report",
+        audience: "everyone",
+        files: [file],
+      });
+    expect(String(await send(first.file))).toMatch(/^sent /);
+    // The saved file's own bytes, with the tool's type hint.
+    expect(native.upload).toHaveBeenCalledExactlyOnceWith(
+      member(bot),
+      Buffer.from(report).toString("base64"),
+      "application/pdf",
+    );
+    const posted = posts()[0]?.[1];
+    expect(posted?.tags).toContainEqual(["h", channel]);
+    expect(posted?.tags).toContainEqual(
+      expect.arrayContaining([
+        "m application/pdf",
+        "filename Report job-7.pdf",
+        `x ${reportHash}`,
+      ]),
+    );
+    expect(posted?.content).toContain(
+      "[Report job-7.pdf](<https://files.example.test/report>)",
+    );
+    // A lost file refuses the send; asking the same job again recovers it.
+    await rm(first.file.path);
+    native.upload.mockClear();
+    await expect(send(first.file)).rejects.toThrow();
+    expect(native.upload).not.toHaveBeenCalled();
+    expect(posts()).toHaveLength(1);
+    const again = await result();
+    expect(again.file.path).not.toBe(first.file.path);
+    expect(String(await send(again.file))).toMatch(/^sent /);
+    expect(posts()).toHaveLength(2);
+    expect(requestBytes.mock.calls.map(([input]) => input.url)).toEqual(
+      Array(3).fill("https://provider.example/jobs/job-7/result"),
+    );
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

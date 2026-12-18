@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { mkdtemp, writeFile, symlink, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, symlink, rm, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -766,6 +766,10 @@ export function observePlugin(ctx: Context) {
 }
 `,
     );
+    await copyFile(
+      join(root, "tests/fixtures/file-handoff-consumer/plugin.ts"),
+      join(dir, "file-handoff-consumer.ts"),
+    );
     await writeFile(
       join(dir, "tsconfig.json"),
       JSON.stringify({
@@ -785,6 +789,7 @@ export function observePlugin(ctx: Context) {
           "consumer.ts",
           "plugin-status-consumer.ts",
           "document-consumer.ts",
+          "file-handoff-consumer.ts",
         ],
       }),
     );

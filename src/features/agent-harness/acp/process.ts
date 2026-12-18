@@ -186,6 +186,9 @@ export class AcpProcess {
       env?: Readonly<Record<string, string | null>>;
       serve?: ServeMcp;
       signal?: AbortSignal;
+      /** Set for a start someone waits on now, such as a turn's: at the
+       * host's process limit it asks other plugins to stop an idle process. */
+      makeRoom?: HostProcessOptions["makeRoom"];
       /** The one agent the harness runs: its tools get its Buzz credential. */
       agent?: Readonly<{ pubkey: string; relay: string }>;
       /** Given the harness as soon as it has started, before `initialize`, so
@@ -205,6 +208,7 @@ export class AcpProcess {
       env: { ...hooks.env, ...launch.env, ...PROTECTED_ENV },
       agentCredential: !!launch.agent,
       ...(launch.secrets && { secrets: launch.secrets }),
+      ...(launch.makeRoom && { makeRoom: launch.makeRoom }),
       ...(launch.secrets?.includes("agent-env") &&
         launch.agent && { envAgent: launch.agent.pubkey }),
       onStdout: (data) => (acp ? acp.read(data) : early.push(data)),

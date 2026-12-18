@@ -130,6 +130,28 @@ afterEach(() => {
 });
 
 describe("a forwarded goose turn", () => {
+  it("starts its goose with a signal that aborts once the turn is interrupted", async () => {
+    let starting: AbortSignal | undefined;
+    const { controller, run } = setup(
+      {},
+      {
+        start: (_env, _onProcess, signal) => {
+          starting = signal;
+          // Still waiting for room until the turn ends.
+          return new Promise<never>((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason)),
+          );
+        },
+      },
+    );
+    const done = run();
+    await vi.waitFor(() => expect(starting).toBeDefined());
+    expect(starting?.aborted).toBe(false);
+    controller.abort();
+    expect(starting?.aborted).toBe(true);
+    await done;
+  });
+
   it("runs one prompt in a new session of its own goose on the generation, then retires both in order", async () => {
     const started = vi.fn();
     const { fake, native, order, retirements, run } = setup({}, { started });

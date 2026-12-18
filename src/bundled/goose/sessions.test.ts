@@ -182,6 +182,16 @@ describe("AgentSessions", () => {
     expect(sessions.serving("thread")).toBeUndefined();
   });
 
+  it("lets the goose a turn's session opens in make room until it is stopped", async () => {
+    const { fake, sessions, process } = setup();
+    await sessions.deliver("a", "one", 1);
+    const room = fake.geese[0]?.options.makeRoom;
+    expect(room?.signal.aborted).toBe(false);
+    sessions.dispose();
+    await process.shutdown();
+    expect(room?.signal.aborted).toBe(true);
+  });
+
   it("serves each conversation from its own session in one process", async () => {
     const { fake, sessions } = setup();
     await sessions.deliver("a", "one", 1);
@@ -1035,6 +1045,87 @@ describe("AgentSessions", () => {
     await expect(once).resolves.toMatchObject({ ok: false });
     await flush(30);
     expect(fake.geese).toEqual([]);
+  });
+
+  it("starts no goose for a one-off turn given up while its launch is read", async () => {
+    const fake = fakeSpawn();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sessions = new AgentSessions({
+      resolveDirectory: fake.resolveDirectory,
+      tools,
+      process: new AgentProcess(fake, fake.serve),
+      pool: new ServerPool(),
+      launch: async () => {
+        await held;
+        return { workspace: "/w", systemPrompt: "" };
+      },
+      choice: () => ({ provider: "", model: "" }),
+      fingerprint: () => "",
+    });
+    const abort = new AbortController();
+    const once = sessions.runOnce("timer/x", () => "look", {
+      signal: abort.signal,
+    });
+    await flush(30);
+    abort.abort(new Error("The turn ran past its deadline"));
+    await expect(once).resolves.toEqual({
+      ok: false,
+      error: "The turn ran past its deadline",
+    });
+    release();
+    await flush(30);
+    expect(fake.geese).toEqual([]);
+    sessions.dispose();
+  });
+
+  it("starts no goose for a one-off turn given up while it reopens on new settings", async () => {
+    const fake = fakeSpawn();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let saved = "old";
+    let reads = 0;
+    const sessions = new AgentSessions({
+      resolveDirectory: fake.resolveDirectory,
+      tools,
+      // The save also changes the compaction limit, so a reopen that asks
+      // for a process gets a new goose.
+      process: new AgentProcess(fake, fake.serve, undefined, undefined, () =>
+        reads >= 2 ? 300_000 : 200_000,
+      ),
+      pool: new ServerPool(),
+      launch: async () => {
+        // Settings saved while the first open runs: it reopens on them.
+        if (++reads === 1) saved = "new";
+        else await held;
+        return { workspace: "/w", systemPrompt: "" };
+      },
+      choice: () => ({ provider: "", model: "" }),
+      fingerprint: () => saved,
+    });
+    const abort = new AbortController();
+    const once = sessions.runOnce("timer/x", () => "look", {
+      signal: abort.signal,
+    });
+    await vi.waitFor(() => expect(reads).toBe(2));
+    const opens = () =>
+      fake.geese.reduce((sum, goose) => sum + goose.opened.length, 0);
+    const started = fake.geese.length;
+    const opened = opens();
+    abort.abort(new Error("The turn ran past its deadline"));
+    await expect(once).resolves.toEqual({
+      ok: false,
+      error: "The turn ran past its deadline",
+    });
+    release();
+    await flush(30);
+    expect(fake.geese.length).toBe(started);
+    expect(opens()).toBe(opened);
+    sessions.dispose();
   });
 
   it("runs a one-off turn in a session it then closes", async () => {
