@@ -112,6 +112,7 @@ export function createHostedTools(
   };
   const remote: NonNullable<RemoteAgentType["tools"]> = {
     names,
+    namesFor,
     async publish({ signal, ...input }) {
       // Resolved once: a retry must not move to another server.
       const client = clientFor(input.community);

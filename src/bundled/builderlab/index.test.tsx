@@ -1223,6 +1223,12 @@ it.for([
       result = { communities: [], can_create: true };
     } else if (url.endsWith("/list-oauth-extensions")) {
       result = { extensions: [] };
+    } else if (url.endsWith("/claim-hosted-review-call")) {
+      // No call waits; the answer still names what this agent may call.
+      result =
+        JSON.parse(body).pubkey === hostedKey
+          ? { claim: null, tools: ["example_tool"] }
+          : { claim: null };
     } else {
       throw new Error(`Unexpected Builderlab request ${url}`);
     }
@@ -1416,6 +1422,12 @@ it.for([
         type: "block.builderlab/builderlab",
       });
       expect(agents.find(hostedKey)?.unfinished).toBeUndefined();
+      // The host learns what the agent may call from an answer with no call
+      // waiting, so the first call needs none before it.
+      await waitFor(() =>
+        expect(agents.hostedToolNames(hostedKey)).toEqual(["example_tool"]),
+      );
+      expect(agents.hostedToolNames(browserKey)).toEqual([]);
       expect(
         community.events.filter((event) => event.kind === 30177),
       ).toHaveLength(1);
