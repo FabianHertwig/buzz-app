@@ -427,6 +427,24 @@ function attentionSession(provider: NonNullable<RemoteAgentType["attention"]>) {
     return undefined;
   }
 }
+/** The tool names `provider` gives `agent` now. One that answers by agent is
+ * never read by type: an agent it names nothing for, or fails for, has none. */
+function hostedToolNames(
+  provider: NonNullable<RemoteAgentType["tools"]>,
+  agent: Readonly<{ pubkey: string; relay: string }>,
+): readonly string[] {
+  if (!provider.namesFor) return provider.names;
+  try {
+    const names = provider.namesFor({
+      pubkey: agent.pubkey,
+      community: agent.relay,
+    });
+    return Array.isArray(names) ? names : [];
+  } catch (error) {
+    console.warn("A hosted agent type's tool names failed", error);
+    return [];
+  }
+}
 /** Whether the binding's owner owns the agent, by the partition Yours uses. */
 function ownedBy({ owner }: Pick<AgentIdentity, "owner">, binding: Binding) {
   return binding.scope === relayPartition(binding.origin, owner);
@@ -2208,9 +2226,13 @@ export class AgentsService extends Service implements Agents {
       hostedTools !== undefined &&
       (!Array.isArray(hostedTools?.names) ||
         hostedTools.names.some((name) => typeof name !== "string") ||
-        typeof hostedTools.publish !== "function")
+        typeof hostedTools.publish !== "function" ||
+        (hostedTools.namesFor !== undefined &&
+          typeof hostedTools.namesFor !== "function"))
     )
-      throw new Error("Hosted tools need names and a publish function");
+      throw new Error(
+        "Hosted tools need names and a publish function, and namesFor must be a function when given",
+      );
     const voice = (type as unknown as AgentType).voice;
     const models = type.models;
     const pluginId = this.ctx.pluginOwner?.id;
@@ -6145,6 +6167,22 @@ export class AgentsService extends Service implements Agents {
       },
     };
   }
+  hostedToolNames(pubkey: AgentKey): readonly string[] {
+    const agent = this.state.agents.find(
+      (entry) => entry.pubkey === pubkey && entry.place === "hosted",
+    );
+    const provider = this.types().find((entry) => entry.key === agent?.type)
+      ?.remote?.tools;
+    const binding = agent && this.bindingOf(agent);
+    return agent &&
+      !agent.unfinished &&
+      provider &&
+      binding &&
+      agent.owner === binding.viewer &&
+      this.communities.snapshot().viewer === binding.viewer
+      ? hostedToolNames(provider, agent)
+      : [];
+  }
   /** Hosted tool calls by agent and call id, while this copy of Buzz runs. */
   private readonly hostedClients = new WeakMap<BuzzClient, () => void>();
   private readonly hostedCalls = new Map<
@@ -6164,7 +6202,7 @@ export class AgentsService extends Service implements Agents {
       !tool?.hosted ||
       // An operation acts for the owner, which a hosted agent may not.
       tool.operation ||
-      !provider.names.includes(call.name) ||
+      !hostedToolNames(provider, agent).includes(call.name) ||
       [call.id, call.turn, call.channel, call.root ?? call.channel].some(
         (part) => typeof part !== "string" || !part,
       )

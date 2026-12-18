@@ -1517,6 +1517,13 @@ export type RemoteAgentType = Readonly<{
    * `hosted`, through `callHostedTool`. Without it they call none. */
   tools?: Readonly<{
     names: readonly string[];
+    /** The names for one agent now, for a provider whose agents differ in
+     * what they may call. When given, it replaces `names` for every agent:
+     * one it answers no names for calls none. `community` is as `publish`
+     * gets it. It must answer at once, from what the provider already holds. */
+    namesFor?(
+      agent: Readonly<{ pubkey: string; community: string }>,
+    ): readonly string[];
     /** Signs `event` as the agent, with its owner's attestation, and posts
      * it. `operation` names the post: asked again with the same one, it
      * resolves with the same event and posts nothing more. */
@@ -2311,6 +2318,11 @@ export type Agents = {
    * when any of that changes. A call repeated by `id` joins the first one
    * while it runs, and rejects when it differs from it. */
   callHostedTool(call: HostedToolCall, signal?: AbortSignal): Promise<Reply>;
+  /** The tool names a hosted agent's provider gives it now, which
+   * `callHostedTool` checks a call's name against. Empty unless the agent is
+   * hosted here, set up and the signed-in viewer's, and its provider offers
+   * tools. */
+  hostedToolNames(agent: AgentKey): readonly string[];
   /** Session controls are available only in the copy holding this agent. */
   sessionState(agent: AgentKey, place: SessionPlace): SessionState;
   session(

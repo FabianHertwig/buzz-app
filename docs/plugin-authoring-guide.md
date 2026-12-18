@@ -1713,6 +1713,17 @@ runs the tool on this device and posts through the provider as the agent.
 - The tool's plugin opts in with `hosted: true` on `ctx.agents.addTool`. The
   provider's type opts in with `remote.tools = { names, publish }`. A call
   needs both; any other tool is refused.
+- A provider whose agents differ in what they may call adds
+  `namesFor({ pubkey, community })` to `remote.tools`. Buzz then checks each
+  call against that agent's answer and never against `names`: an agent it
+  answers no names for calls none. Answer at once from what the provider
+  already holds, and answer nothing until it has confirmed the agent for the
+  current sign-in. `community` is the value `publish` gets.
+- A tool's plugin reads `ctx.agents.hostedToolNames?.(agentKey)` to learn
+  whether a hosted agent can call its tool now, before it hands the agent
+  work that needs the tool. It is empty unless the agent is hosted here, set
+  up and the signed-in viewer's. Read it again at each decision; it can change
+  with the provider's sign-in.
 - The provider reports each call with `ctx.agents.callHostedTool({ id, turn,
   pubkey, channel, root?, name, args }, signal)`. Only the plugin that
   registered the agent's type may call it. State only what the provider itself
@@ -1748,6 +1759,10 @@ runs the tool on this device and posts through the provider as the agent.
 - Older hosts ignore `hosted` and `remote.tools` and lack `callHostedTool`.
   Call it as `ctx.agents.callHostedTool?.(call)` and treat a missing method as
   no hosted tools.
+- Older hosts ignore `namesFor`, check every agent against `names`, and lack
+  `hostedToolNames`. For them, a provider with per-agent names keeps out of
+  `names` any tool that only some of its agents may call. A tool's plugin
+  treats a missing `hostedToolNames` as a host that checks by type.
 
 ## Embedded New chat
 
