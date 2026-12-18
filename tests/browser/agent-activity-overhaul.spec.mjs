@@ -78,6 +78,31 @@ test("message activity opens a grouped preview and the agent's profile without l
       },
     }),
   );
+  await page.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await originalFetch(input, init);
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (
+        url.includes("/stream") &&
+        response.headers.has("x-buzz-live-verified")
+      ) {
+        const headers = new Headers(response.headers);
+        headers.delete("x-buzz-live-verified");
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      }
+      return response;
+    };
+  });
   await open(page, app);
   await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
   const root = app.histories
@@ -451,9 +476,53 @@ test("message activity opens a grouped preview and the agent's profile without l
     .locator("..")
     .getByRole("button", { name: /^Close .+ tab$/ })
     .click();
-  publish(human, 9, "Unread reply while agents work", typingTags, resumedAt);
-  await expect(summary).toHaveAccessibleName(/Observed unread replies/);
+  // Keep the unread reply's real signature read in flight across the expiry
+  // jump: advancing network deadlines here must not tear down the owner route.
+  const verifying = Promise.withResolvers();
+  const unreadReply = finalizeEvent(
+    {
+      kind: 9,
+      content: "Unread reply while agents work",
+      tags: typingTags,
+      created_at: resumedAt,
+    },
+    human,
+  );
+  const holdVerification = (route) => {
+    if (
+      !route
+        .request()
+        .postDataJSON()
+        .claims.some((claim) => claim.id === unreadReply.id)
+    )
+      return route.fallback();
+    verifying.resolve(route);
+  };
+  await page.route("**/api/relay/verify-signatures", holdVerification);
+  app.relay.publish("primary", unreadReply);
+  // Fail here, not at the test timeout, if the claim never reaches
+  // verification. Node keeps the deadline because the page's clock is fixed.
+  let verificationDeadline;
+  const verification = await Promise.race([
+    verifying.promise,
+    new Promise((_, reject) => {
+      verificationDeadline = setTimeout(
+        () =>
+          reject(
+            new Error(
+              "Unread reply never reached /api/relay/verify-signatures within 10 s",
+            ),
+          ),
+        10_000,
+      );
+    }),
+  ]).finally(() => clearTimeout(verificationDeadline));
+  // Passive uncertainty stays quiet while the other agent keeps working.
+  // Control expiry so this transition does not depend on runner speed.
   await advanceActivityTime(31_000);
+  await verification.continue();
+  await page.unroute("**/api/relay/verify-signatures", holdVerification);
+  await expect(summary).toHaveAccessibleName(/Observed unread replies/);
   telemetryTime = await page.evaluate(() => new Date().toISOString());
   send(1, "turn_liveness", ++livenessSeq);
   const channelActivity = row.getByRole("region", {
