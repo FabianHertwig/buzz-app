@@ -49,6 +49,7 @@ fn main() {
     configure_nsec_backup();
     configure_federated_identity();
     configure_enterprise_auth();
+    configure_plugin_catalog(&root);
     // Release builds enable the updater only when both values are supplied; its
     // `plugins.updater` config comes from the same values via `tauri build --config`.
     println!("cargo:rerun-if-env-changed=BUZZ_UPDATER_PUBLIC_KEY");
@@ -237,6 +238,7 @@ fn main() {
             "plugin_import_discard",
             "plugin_catalog",
             "plugin_managed_refresh",
+            "plugin_marketplace_catalog",
             "plugin_change",
             "plugin_reload",
             "plugin_module",
@@ -257,6 +259,7 @@ fn main() {
             "plugin_host_read_page",
             "plugin_host_upload_bytes_once",
             "plugin_host_save_bytes",
+            "plugin_host_retrieve_file",
             "plugin_host_delete_managed_file",
             "plugin_host_upload",
             "plugin_host_process_spawn",
@@ -343,8 +346,10 @@ fn main() {
             "jev_classifier_clear_key",
             "jev_classifier_adopt",
             "app_agent_state_load",
+            "app_agent_state_entry",
             "app_agent_take_page_recovery",
             "app_agent_state_set",
+            "app_agent_state_set_if",
             "decide",
             "speech_connect",
             "title_bar_double_click",
@@ -394,6 +399,26 @@ fn main() {
         ])),
     )
     .expect("Could not build Tauri resources")
+}
+
+fn configure_plugin_catalog(root: &std::path::Path) {
+    const KEY: &str = "BUZZ_BUILD_PLUGIN_CATALOG_URL";
+    let local = root.join("../.env.local");
+    println!("cargo:rerun-if-env-changed={KEY}");
+    let values = build_env::load(&local, &[KEY], |key| std::env::var(key).ok())
+        .expect("Invalid plugin catalog build configuration");
+    if let Some(value) = values.get(KEY).filter(|value| !value.is_empty()) {
+        let url = url::Url::parse(value).expect("Invalid plugin catalog manifest URL");
+        assert!(
+            url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url.query().is_none(),
+            "Expected an HTTPS plugin catalog manifest URL without credentials, query or fragment"
+        );
+        println!("cargo:rustc-env={KEY}={url}");
+    }
 }
 
 fn configure_nsec_backup() {

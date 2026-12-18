@@ -227,6 +227,7 @@ export function createExternalApps() {
     let candidate: HostMcpServer | undefined;
     let candidateController: AbortController | undefined;
     let connected = false;
+    let approved = false;
     try {
       const pairing = await bound.pairing("resume", {
         callback: incoming.request.callback,
@@ -245,6 +246,7 @@ export function createExternalApps() {
           JSON.stringify(incoming.request.scope)
       )
         throw new Error("The saved approval does not match this request.");
+      approved = true;
       attemptGeneration = ++generation;
       update({
         ...state,
@@ -313,12 +315,21 @@ export function createExternalApps() {
         server = undefined;
         update({ ...state, grant: { ...grant, phase: "ended" } });
       });
-    } catch {
+    } catch (error) {
+      // The agent checks before connecting say what to fix; later failures,
+      // such as a cancelled authorization, leave the approval valid.
       if (generation === attemptGeneration)
         update({
           ...state,
-          error:
-            "Cannot restore this connection. Check the saved approval and selected community.",
+          error: `Cannot restore this connection. ${
+            !approved
+              ? "Buzz did not accept the saved approval. If you started this request, try again or start setup again in the app you used."
+              : !candidate &&
+                  error instanceof Error &&
+                  error.name !== "AbortError"
+                ? error.message
+                : "Check that the agent is running and its community is selected."
+          }`,
         });
     } finally {
       if (candidate && candidate !== server) {

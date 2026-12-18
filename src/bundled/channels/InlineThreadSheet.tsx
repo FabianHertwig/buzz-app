@@ -119,9 +119,11 @@ export function InlineThreadSheet({
   parent,
   rootId,
   messageId,
+  revealReply,
   linkNavigation,
   revealsFocus = true,
   composerOpening,
+  opening,
   tall,
   seen,
   close,
@@ -142,12 +144,16 @@ export function InlineThreadSheet({
   rootId: string;
   /** The reply a link named, which the thread opens at. */
   messageId?: string | undefined;
+  revealReply?: ThreadPanelProps["revealReply"];
   linkNavigation?: PageNavigation | undefined;
   /** False when the sheet draws behind something the person chose while it
    * was held: neither its reply box nor a linked reply takes focus as it is
    * revealed. */
   revealsFocus?: boolean | undefined;
   composerOpening?: ThreadPanelProps["composerOpening"];
+  /** The visit that opened the thread, which the sheet presents without
+   * routing. */
+  opening?: ThreadPanelProps["opening"];
   /** A layer sits over it: it grows to fit that layer until it closes. */
   tall: boolean;
   /** Records that the viewer has been shown the intro. */
@@ -174,6 +180,8 @@ export function InlineThreadSheet({
   const [focusRequest, setFocusRequest] = useState(0);
   const revealFocus = useRef(revealsFocus);
   revealFocus.current = revealsFocus;
+  const openedBy = useRef(opening);
+  openedBy.current = opening;
   // A visit a page may claim is offered before the sheet draws: the view
   // beneath stays as it is until no page takes it, so a claimed thread opens
   // straight to its page.
@@ -239,7 +247,8 @@ export function InlineThreadSheet({
         quick={{
           placeholder,
           onReveal: () => {
-            if (revealFocus.current) setFocusRequest(1);
+            if (revealFocus.current && !openedBy.current?.interrupted)
+              setFocusRequest(1);
           },
         }}
         spotlight={intro}
@@ -263,9 +272,11 @@ export function InlineThreadSheet({
                   <ConversationThread
                     messageId={messageId ?? rootId}
                     revealSelected={messageId !== undefined}
+                    revealReply={revealReply}
                     revealFocus={revealsFocus}
                     linkNavigation={linkNavigation}
                     composerOpening={composerOpening}
+                    opening={opening}
                     focusRequest={focusRequest}
                     onResolvedRoot={onResolvedRoot}
                     threadRootId={rootId}

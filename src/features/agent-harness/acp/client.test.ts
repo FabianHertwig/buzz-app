@@ -802,6 +802,7 @@ describe("a session without hooks", () => {
     const isolated = other.signal;
     session.interrupt();
     expect(old.aborted).toBe(true);
+    expect(old.reason.message).toBe("The turn has ended");
     expect(isolated.aborted).toBe(false);
     const second = session.send("second");
     expect(session.signal.aborted).toBe(true);
@@ -813,18 +814,22 @@ describe("a session without hooks", () => {
     expect(old.aborted).toBe(true);
     session.finished("final-call");
     expect(fresh.aborted).toBe(true);
+    expect(Object.getPrototypeOf(fresh.reason)).toBe(Error.prototype);
+    expect(fresh.reason.message).toBe("The ACP turn completed normally");
     expect(session.working).toBe(true);
     await second;
     harness.turns[2]?.finish();
     await first;
     await acp.close(other);
     expect(isolated.aborted).toBe(true);
+    expect(isolated.reason.message).toBe("The turn has ended");
     await parallel;
     const failed = session.send("failure");
     await flush();
     const failing = session.signal;
     session.fail("failure");
     expect(failing.aborted).toBe(true);
+    expect(failing.reason.message).toBe("The turn has ended");
     await expect(failed).resolves.toMatchObject({ ok: false });
   });
 
@@ -839,7 +844,141 @@ describe("a session without hooks", () => {
     expect(signal.aborted).toBe(false);
     await expect(done).resolves.toMatchObject({ ok: false });
     expect(signal.aborted).toBe(true);
+    expect(signal.reason.message).toBe("The turn has ended");
     expect(session.open).toBe(true);
+  });
+
+  it.each([
+    ["end_turn", "The ACP turn completed normally"],
+    ["max_tokens", "The turn has ended"],
+    ["max_turn_requests", "The turn has ended"],
+    ["cancelled", "The turn has ended"],
+    ["refusal", "The turn has ended"],
+    ["unknown", "The turn has ended"],
+    ["", "The turn has ended"],
+  ])(
+    "distinguishes %s settlement from cancellation",
+    async (stopReason, reason) => {
+      const harness = fakeHarness({ hold: true });
+      const acp = await start(harness);
+      const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+      const done = session.send("first");
+      await flush();
+      const signal = session.signal;
+      harness.turns[0]?.finish(undefined, stopReason);
+      await done;
+      expect(signal.aborted).toBe(true);
+      expect(Object.getPrototypeOf(signal.reason)).toBe(Error.prototype);
+      expect(signal.reason.message).toBe(reason);
+    },
+  );
+
+  it("keeps unknown outcomes cancellable across queued turns, but starts fresh work normally", async () => {
+    const harness = fakeHarness({ hold: true });
+    const acp = await start(harness);
+    const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+    const first = session.send("first");
+    await flush();
+    const signal = session.signal;
+    const second = session.send("second", {}, "another-model");
+    harness.turns[0]?.finish(undefined, "unknown");
+    await flush();
+    expect(harness.turns).toHaveLength(2);
+    harness.turns[1]?.finish();
+    await Promise.all([first, second]);
+    expect(signal.reason.message).toBe("The turn has ended");
+    const next = session.send("fresh");
+    await flush();
+    const fresh = session.signal;
+    expect(fresh).not.toBe(signal);
+    harness.turns[2]?.finish();
+    await next;
+    expect(fresh.reason.message).toBe("The ACP turn completed normally");
+  });
+
+  it.each([false, true])(
+    "keeps a stopped send acknowledgement out of the next turn (final=%s)",
+    async (final) => {
+      const fake = fakeGoose({ hold: true });
+      let release!: () => void;
+      let entered!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const called = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const acp = await AcpProcess.start(fake.spawn, GOOSE, {
+        cwd: "/work",
+        serve: fake.serve,
+      });
+      const session = await acp.open({
+        cwd: "/work",
+        systemPrompt: "",
+        tools: async (_conversation, request) => {
+          entered();
+          await held;
+          return { jsonrpc: "2.0", id: request.id, result: { content: [] } };
+        },
+      });
+      const process = fake.geese[0];
+      if (!process) throw new Error("Missing process");
+      const first = session.send("first");
+      await vi.waitFor(() => expect(process.turns).toHaveLength(1));
+      const old = session.signal;
+      const acknowledgement = process.mcp(session.id, "tools/call", {
+        name: "send",
+        arguments: { content: "old answer", final },
+        _meta: { "agent-tool-call-request-id": "old-send" },
+      });
+      try {
+        await called;
+        session.interrupt();
+        await first;
+        await session.idle();
+        const second = session.send("second");
+        await vi.waitFor(() => expect(process.turns).toHaveLength(2));
+        const fresh = session.signal;
+        release();
+        await acknowledgement;
+        expect(old.reason.message).toBe("The turn has ended");
+        expect(fresh.aborted).toBe(false);
+        process.turns[1]?.finish();
+        await expect(second).resolves.toEqual({ ok: true });
+        expect(fresh.reason.message).toBe("The ACP turn completed normally");
+      } finally {
+        release();
+      }
+    },
+  );
+
+  it("keeps a discarded queued prompt from cancelling successful work", async () => {
+    const harness = fakeHarness({ hold: true });
+    const acp = await start(harness);
+    const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+    const first = session.send("first");
+    await flush();
+    const signal = session.signal;
+    const discarded = session.send(
+      "discarded",
+      {},
+      undefined,
+      undefined,
+      undefined,
+      {
+        build: async () => {
+          throw new Error("Prompt could not be built");
+        },
+      },
+    );
+    harness.turns[0]?.finish();
+    await expect(discarded).resolves.toMatchObject({
+      ok: false,
+      error: "Prompt could not be built",
+    });
+    await expect(first).resolves.toMatchObject({ ok: true });
+    expect(harness.turns).toHaveLength(1);
+    expect(signal.reason.message).toBe("The ACP turn completed normally");
   });
 
   it("forwards an aborted signal before session/new and while idle, and aborts active calls on process exit", async () => {

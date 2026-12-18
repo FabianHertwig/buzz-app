@@ -3,12 +3,18 @@ import { OLD_EVENT_NOT_FOUND } from "../relay/outbox";
 
 export const DELIVERY_GRACE_MS = 10_000;
 export function deliveryFeedback(
-  row: Pick<ChannelMessage, "delivery" | "createdAt" | "deliveryError">,
+  row: Pick<
+    ChannelMessage,
+    "delivery" | "createdAt" | "deliveryError" | "deliveryNoticeOnError"
+  >,
   now: number,
 ) {
   if (
     !row.delivery ||
     row.delivery === "seen" ||
+    (row.deliveryNoticeOnError &&
+      !row.deliveryError &&
+      (row.delivery === "sending" || row.delivery === "accepted")) ||
     // Only an unconfirmed send waits; a failed one is already known.
     (row.delivery !== "failed" &&
       now < row.createdAt * 1000 + DELIVERY_GRACE_MS)

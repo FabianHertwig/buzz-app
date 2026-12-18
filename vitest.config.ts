@@ -72,6 +72,7 @@ export default defineConfig({
             "browser-host/**/*.test.mjs",
             "scripts/**/*.test.{ts,mjs}",
             "tests/browser/perf/**/*.test.mjs",
+            "tests/browser/*.test.ts",
             "tests/fixtures/design-system/**/*.test.ts",
             ...forksOnlyTsx,
           ],

@@ -16,6 +16,8 @@ export type {
   HostBytePostRequest,
   HostBytePostResponse,
   HostSavedBytes,
+  HostRetrieveFileRequest,
+  HostRetrievedFile,
   HostMcpServer,
   HostSecretEntryButtonOptions,
   HostSecretEntryResult,
@@ -161,6 +163,7 @@ export type {
 } from "../features/panels/service";
 export type { PanelSplit } from "../features/panels/usePanelSplit";
 export type { MarkdownProps } from "../features/messages/PluginMarkdown";
+export type { MessageBubbleProps } from "../features/messages/MessageBubble";
 export type { MessageBodyProps } from "../features/messages/PluginMessageBody";
 export type { SmallCardProps } from "../features/messages/SmallCard";
 export type { ImageViewerProps } from "../features/messages/ImageViewer";
@@ -219,6 +222,7 @@ export type {
   MessageAction,
   IdentityMark,
   ConversationKind,
+  ThreadBroadcastPolicy,
   ComposerDefault,
   DetailsPolicy,
   DetailsPolicyContext,
@@ -350,11 +354,16 @@ export type {
   TurnResult,
 } from "../features/agents/service";
 export type {
+  ConversationFolderFallback,
   HarnessConversation,
   HarnessKit,
   HarnessPrompt,
   HarnessScope,
 } from "../features/agent-harness/kit";
+export type {
+  TurnFolder,
+  TurnFolderErrorCode,
+} from "../features/agents/turn-folder-fallback";
 
 export type { ArtifactStorage } from "../features/artifact-storage/service";
 export type { ChannelCreationErrorCode } from "../features/channel-templates/errors";

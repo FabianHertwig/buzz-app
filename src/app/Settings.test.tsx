@@ -487,7 +487,7 @@ it.each([false, true])("groups plugins (Essentials=%s)", async (essentials) => {
   ).toHaveTextContent(/^Channels$/);
   expect(
     within(content).queryAllByRole("img", { name: "Essential" }),
-  ).toHaveLength(0);
+  ).toHaveLength(essentials ? 3 : 0);
   expect(
     within(content).queryByText("Essential", {
       selector: "span:not(.sr-only)",
@@ -1090,41 +1090,39 @@ it("confirms rollback in plugin details and retains failures for retry", async (
   expect(screen.queryByRole("alertdialog")).toBeNull();
 });
 
-it("keeps bundled Essentials visible in a shortened Explore category", () => {
-  const onPluginCategory = vi.fn();
-  const { snapshot, publish } = reviewPluginFixture({
-    pluginsPage: true,
-    activePluginTab: "all",
-    onPluginCategory,
-  });
-  const bundled = snapshot.configuration.catalog.plugins[0];
-  if (!bundled) throw new Error("Missing bundled fixture");
-  snapshot.configuration.catalog.plugins = ["A", "B", "C", "D", "E", "Z"].map(
-    (name) => ({
-      ...bundled,
-      manifest: {
-        ...bundled.manifest,
-        name,
-        id: `example.${name.toLowerCase()}`,
-        discovery: {
-          category: "agents",
-          tags: name === "Z" ? [" Essentials "] : [],
+it.each(["all", "core"] as const)(
+  "shows every bundled plugin with Essentials first in %s",
+  (activePluginTab) => {
+    const { snapshot, publish } = reviewPluginFixture({
+      pluginsPage: true,
+      activePluginTab,
+      onMarketplaceCategory: () => {},
+    });
+    const bundled = snapshot.configuration.catalog.plugins[0];
+    if (!bundled) throw new Error("Missing bundled fixture");
+    snapshot.configuration.catalog.plugins = ["A", "B", "C", "D", "E", "Z"].map(
+      (name) => ({
+        ...bundled,
+        manifest: {
+          ...bundled.manifest,
+          name,
+          id: `example.${name.toLowerCase()}`,
+          discovery: {
+            category: "agents",
+            tags: name === "Z" ? [" Essentials "] : [],
+          },
         },
-      },
-    }),
-  );
-  act(publish);
-  const group = screen.getByRole("region", { name: /Agents.*6.*plugins/ });
-  const rows = within(group).getAllByRole("button", {
-    name: /^View .* details$/,
-  });
-  expect(rows).toHaveLength(5);
-  expect(rows[0]).toHaveAccessibleName("View Z details");
-  fireEvent.click(
-    within(group).getByRole("button", { name: /Show more.*Agents/ }),
-  );
-  expect(onPluginCategory).toHaveBeenCalledWith("agents");
-});
+      }),
+    );
+    act(publish);
+    const rows = screen.getAllByRole("button", { name: /^View .* details$/ });
+    expect(rows).toHaveLength(6);
+    expect(rows[0]).toHaveAccessibleName("View Z details");
+    expect(
+      screen.queryByRole("button", { name: "Explore all · Core 6 plugins" }),
+    ).toBeNull();
+  },
+);
 
 it("sorts names alphabetically regardless of legacy Essentials tags", () => {
   const { snapshot, publish, external } = reviewPluginFixture();
@@ -1784,6 +1782,7 @@ function pluginSectionsFixture(
   };
 }
 type Visit = {
+  route?: { version: 1; params: { marketplace: true; slug?: string } };
   entryId?: string;
   traversal?: true;
   pluginId?: string;
@@ -1986,6 +1985,57 @@ const linkedImport = (id: string, install = Promise.resolve(true)) => ({
     })),
     discard: vi.fn(async () => {}),
   },
+});
+
+it("keeps a URL import attributed to its link despite marketplace route metadata", async () => {
+  const id = "example.notes";
+  const sha256 = "c".repeat(64);
+  const url = "https://plugins.example.org/notes.json";
+  pluginHost(
+    {
+      imports: {
+        discard: vi.fn(async () => {}),
+        url: async () => ({
+          token: "notes",
+          commit: null,
+          warnings: [],
+          source: url,
+          candidates: [
+            {
+              path: ".",
+              revision: sha256,
+              manifest: { id, name: "Notes", apiVersion: 1 },
+            },
+          ],
+        }),
+      },
+    },
+    {
+      route: { version: 1, params: { marketplace: true } },
+      pluginImport: { id, url, sha256 },
+    },
+  );
+  expect(await screen.findByText(/Requested by A link/)).toBeVisible();
+});
+
+it("leaves bundled plugins usable when restoring a listing without a publisher catalog", () => {
+  const fixture = pluginSectionsFixture(
+    registry([]).cards,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  render(
+    fixture.view("plugins", undefined, {
+      traversal: true,
+      route: { version: 1, params: { marketplace: true, slug: "notes" } },
+    }),
+  );
+  expect(screen.queryByRole("dialog", { name: "Plugin details" })).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "View Codex details" }),
+  ).toBeVisible();
 });
 
 it("shows the list on Back to a visit that closed its details", () => {
@@ -3676,7 +3726,7 @@ it("recommends managed plugins in Settings and points to them from navigation", 
   });
   fireEvent.click(
     within(group).getByRole("button", {
-      name: "Review and install example.managed0",
+      name: "Install example.managed0",
     }),
   );
   const dialog = await screen.findByRole("dialog", {
@@ -3813,6 +3863,46 @@ it("routes a managed plugin's updates through the managed review instead of the 
     undefined,
     { commit: pinned, path: "dist" },
   );
+});
+
+it("shows access-review copy in plugin details when an outdated managed entry matches the installed pin", () => {
+  const fixture = reviewPluginFixture({
+    communities: {
+      ...host.communities,
+      relay: { subscribe: () => () => {}, snapshot: () => connecting },
+    } as never,
+  });
+  const external = fixture.snapshot.configuration.catalog.plugins[1];
+  Object.assign(external as object, {
+    updateSource: {
+      repository: "https://example.com/plugins",
+      reference: "v1",
+      path: "dist",
+      commit: pinned,
+    },
+  });
+  Object.assign(fixture.manager, {
+    imports: { discard: async () => {} },
+    installImport: async () => true,
+  });
+  Object.assign(fixture.snapshot.configuration, {
+    managed: managedPolicy("outdated"),
+  });
+  act(fixture.publish);
+  fireEvent.click(
+    screen.getByRole("button", { name: "View Zebra external details" }),
+  );
+  const details = screen.getByRole("complementary", {
+    name: "Zebra external details",
+  });
+  expect(
+    within(details).getByText(
+      /This version’s access needs review before it takes effect\./,
+    ),
+  ).toBeVisible();
+  expect(
+    within(details).queryByText(/recommends a different version/),
+  ).toBeNull();
 });
 
 function installRequestFixture(imports: object | undefined) {

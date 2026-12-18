@@ -343,6 +343,8 @@ impl Drop for FileReadExclusion {
     }
 }
 const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
+/// A retrieved file's ceiling; plain saves and cleanup receipts keep `MAX_SAVE_BYTES`.
+pub(crate) const MAX_RETRIEVED_BYTES: usize = 50 * 1024 * 1024;
 const ROOT_BYTES: u64 = 64 * 1024 * 1024;
 const ROOT_FILES: usize = 16;
 const SAVE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
@@ -365,10 +367,35 @@ fn managed_granted(
     id: &str,
     revision: &str,
 ) -> Result<(), String> {
-    if !manager.host_grants(id, revision)?.managed_files {
+    save_granted(manager, id, revision, None)
+}
+
+/// One grant read covers the managed grant and, for a retrieval, its reach.
+fn save_granted(
+    manager: &buzzodz_plugins::Manager,
+    id: &str,
+    revision: &str,
+    retrieval: Option<&Retrieval<'_>>,
+) -> Result<(), String> {
+    let grants = manager.host_grants(id, revision)?;
+    if !grants.managed_files {
         return Err("Managed files are not declared".into());
     }
+    if retrieval.is_some_and(|retrieval| !(retrieval.reach)(&grants)) {
+        return Err("Host request origin is not declared".into());
+    }
     Ok(())
+}
+
+pub(crate) fn managed_root<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, String> {
+    use tauri::Manager as _;
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("plugin-artifacts"))
 }
 
 fn save_header(
@@ -407,11 +434,7 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
     validate_save(body, &hash)?;
     let registry = app.state::<ManagedFiles>().inner().clone();
     let identity = release.then(|| app.state::<crate::identity::IdentityHost>().inner().clone());
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("plugin-artifacts");
+    let root = managed_root(&app)?;
     // The outer future owns this guard before its first await. Renderer disposal
     // is not a native cancellation signal; timeout/drop here is.
     let eligibility = SaveEligibility::default();
@@ -444,6 +467,7 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
                 revision: &revision,
                 registry: Some(&registry),
                 consent: consent.as_ref(),
+                retrieval: None,
             })
         })
         .await
@@ -454,10 +478,73 @@ pub(crate) async fn plugin_host_save_bytes<R: tauri::Runtime>(
         .map_err(|_| "Managed save timed out; outcome unknown")?
 }
 
+/// Saves a retrieved body as a plain managed file, on a writer that keeps
+/// `place` until the save and any cleanup actually end. `reach` rechecks the
+/// retrieval's grant with each grant read; `commit` is its last refusal point.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_retrieved<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    place: tokio::sync::SemaphorePermit<'static>,
+    manager: buzzodz_plugins::Manager,
+    id: String,
+    revision: String,
+    bytes: Vec<u8>,
+    deadline: std::time::Instant,
+    reach: impl Fn(&buzzodz_plugins::HostGrants) -> bool + Send + Sync + 'static,
+    commit: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+) -> Result<tauri::async_runtime::JoinHandle<Result<SavedBytes, String>>, String> {
+    use sha2::{Digest as _, Sha256};
+    use tauri::Manager as _;
+    let root = managed_root(app)?;
+    let registry = app.state::<ManagedFiles>().inner().clone();
+    Ok(managed_writer(place, move || {
+        let hash = hex::encode(Sha256::digest(&bytes));
+        save_managed(ManagedSave {
+            root: &root,
+            bytes: &bytes,
+            hash: &hash,
+            deadline,
+            manager: &manager,
+            id: &id,
+            revision: &revision,
+            registry: Some(&registry),
+            consent: None,
+            retrieval: Some(&Retrieval {
+                max_bytes: MAX_RETRIEVED_BYTES,
+                reach: &reach,
+                commit: &commit,
+            }),
+        })
+    }))
+}
+
+/// What a retrieved file adds to a plain save.
+struct Retrieval<'a> {
+    max_bytes: usize,
+    reach: &'a (dyn Fn(&buzzodz_plugins::HostGrants) -> bool + Sync),
+    commit: &'a (dyn Fn() -> Result<(), String> + Sync),
+}
+
 // Command-owned cancellation races atomically with the short identity/map commit.
 // Neither a lost reply nor JS-local retirement is evidence this guard was dropped.
 #[derive(Default)]
-struct SaveEligibility(std::sync::Arc<std::sync::atomic::AtomicU8>);
+pub(crate) struct SaveEligibility(std::sync::Arc<std::sync::atomic::AtomicU8>);
+impl SaveEligibility {
+    pub(crate) fn flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
+        self.0.clone()
+    }
+}
+/// Commits once, unless the owning command already ended.
+pub(crate) fn commit_eligible(flag: &std::sync::atomic::AtomicU8) -> Result<(), String> {
+    flag.compare_exchange(
+        0,
+        1,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    )
+    .map(|_| ())
+    .map_err(|_| "Managed save cancelled".into())
+}
 impl Drop for SaveEligibility {
     fn drop(&mut self) {
         let _ = self.0.compare_exchange(
@@ -495,6 +582,17 @@ struct ManagedGates {
         tokio::sync::oneshot::Sender<()>,
         std::sync::mpsc::Receiver<()>,
     )>,
+}
+#[cfg(test)]
+impl ManagedFiles {
+    /// Holds the next managed save after its checks, before it commits.
+    pub(crate) fn hold_save(
+        &self,
+        entered: tokio::sync::oneshot::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.1.lock().unwrap().save = Some((entered, release));
+    }
 }
 #[cfg(test)]
 fn gated_work(
@@ -784,8 +882,12 @@ fn managed_writer<T: Send + 'static>(
 }
 
 fn validate_save(bytes: &[u8], hash: &str) -> Result<(), String> {
+    validate_save_within(bytes, hash, MAX_SAVE_BYTES)
+}
+
+fn validate_save_within(bytes: &[u8], hash: &str, max_bytes: usize) -> Result<(), String> {
     if bytes.is_empty()
-        || bytes.len() > MAX_SAVE_BYTES
+        || bytes.len() > max_bytes
         || hash.len() != 64
         || !hash
             .bytes()
@@ -971,11 +1073,7 @@ pub(crate) async fn plugin_host_delete_managed_file<R: tauri::Runtime>(
 ) -> Result<(), String> {
     use tauri::Manager as _;
     let deadline = tokio::time::Instant::now() + SAVE_WINDOW;
-    let root = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("plugin-artifacts");
+    let root = managed_root(&app)?;
     let manager = manager.0.clone()?;
     let registry = app.state::<ManagedFiles>().inner().clone();
     delete_with_admission(deadline, move || {
@@ -1067,6 +1165,7 @@ struct ManagedSave<'a> {
     revision: &'a str,
     registry: Option<&'a ManagedFiles>,
     consent: Option<&'a SaveConsent>,
+    retrieval: Option<&'a Retrieval<'a>>,
 }
 
 // Keep OS operations private and local; admission, result and cleanup stay in one sequence.
@@ -1087,9 +1186,11 @@ fn save_managed_with_io(
         revision,
         registry,
         consent,
+        retrieval,
     } = input;
-    validate_save(bytes, hash)?;
-    managed_granted(manager, id, revision)?;
+    let max_bytes = retrieval.map_or(MAX_SAVE_BYTES, |retrieval| retrieval.max_bytes);
+    validate_save_within(bytes, hash, max_bytes)?;
+    save_granted(manager, id, revision, retrieval)?;
     let _lock = managed_lock(root)?;
     let now = wall_ms()?;
     let expiry = now
@@ -1125,7 +1226,7 @@ fn save_managed_with_io(
         }
         sync_file(&file).map_err(|e| e.to_string())?;
         sync_directory(root).map_err(|e| e.to_string())?;
-        managed_granted(manager, id, revision)?;
+        save_granted(manager, id, revision, retrieval)?;
         if std::time::Instant::now() >= deadline {
             return Err("Managed save expired".into());
         }
@@ -1133,6 +1234,9 @@ fn save_managed_with_io(
         if let Some(registry) = registry {
             let gate = registry.1.lock().unwrap().save.take();
             gated_work(gate);
+        }
+        if let Some(retrieval) = retrieval {
+            (retrieval.commit)()?;
         }
         if let Some(consent) = consent {
             let metadata = private_metadata(&path, false)?;

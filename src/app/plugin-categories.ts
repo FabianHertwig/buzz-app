@@ -19,6 +19,11 @@ const otherPluginCategory = {
   icon: PuzzleIcon,
 } as const;
 
+// Keep the catch-all after named categories regardless of catalog size.
+export function categoryRank(id: string, count: number) {
+  return id === otherPluginCategory.id ? -1 : count;
+}
+
 export const pluginCategoryDefinitions = [
   {
     id: "catch-up",

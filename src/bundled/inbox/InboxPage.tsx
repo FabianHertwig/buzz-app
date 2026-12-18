@@ -333,7 +333,7 @@ function InboxList({
   isOpen(target: PageTabTarget): boolean;
 }) {
   const previewId = useId();
-  const list = useChannelRoster(session.channels);
+  const list = useChannelRoster(session.channels, { asOf: true });
   // This page shows activity from every conversation: hear it at once.
   useEffect(() => session.foreground?.(), [session]);
   // Rows and filters look channels up by id on every render.

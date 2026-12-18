@@ -761,3 +761,69 @@ it("a session runs one-time NIP-RS carryover, opens the hold, persists carried, 
   });
   shadowReports.dispose();
 });
+
+it("on a relay without /buzz/v1, each confirmed NIP-RS publish refreshes the shadow timing report", async () => {
+  vi.useFakeTimers();
+  vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", "shadow");
+  const viewer = keypair();
+  const peer = keypair();
+  const relayKey = keypair();
+  const shadowReports = createShadowReportRegistry();
+  const published: RelayEvent[] = [];
+  let receive: LiveCallbacks["receive"] = () => {};
+  let journal: ReadJournal | undefined;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relayKey.pubkey,
+      query: async (filters) =>
+        filters.some((f) => f.kinds?.includes(30078))
+          ? published.slice(-1)
+          : [],
+      media: () => undefined,
+      readState: {
+        decode: async (events: readonly RelayEvent[]) =>
+          decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async (event: RelayEvent) => {
+          published.push(event);
+        },
+      },
+      subscribe(callbacks) {
+        receive = callbacks.receive;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      readStateFloor: () => 0,
+      shadowReports,
+      readPublisherLock: async (_signal, work) => work(),
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        async update(change) {
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+        close() {},
+      },
+    },
+  );
+  owners.push(owner);
+  receive([
+    roster(relayKey, CHANNEL, [viewer.pubkey], 10),
+    metadata(relayKey, CHANNEL, CHANNEL, 10),
+    message(peer, CHANNEL, "unread", 20),
+  ]);
+  const publishCount = () =>
+    shadowReports.snapshot()?.health?.timing?.nipRsPublishMs.count ?? 0;
+  expect(shadowReports.snapshot()?.relay).toBe("unsupported");
+  expect(publishCount()).toBe(0);
+
+  await owner.session.unread.markChannelRead(CHANNEL);
+  // Past the read-state publish debounce.
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(published).toHaveLength(1);
+  expect(publishCount()).toBe(1);
+  shadowReports.dispose();
+});

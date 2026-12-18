@@ -188,7 +188,7 @@ patchedDependencies:
   micromark@4.0.2: db8e765247c7bd10f315e187e975a5d75e1b3611f6973ead879da307bd1535a1
   motion-dom@15.0.2: 1ed9d4220b2d65aa9fc2b4b50884df0463d45819a42ca25db6a96d6d74b99a4d
   sonner@2.0.8: 455654aade96162c166ca7e270d1049700a37346961c62b41d68a5cced1c5d29
-  virtua@0.56.0: aac31575636d8d6bfaf00882eefd49345e9e739f120ba71de9a6b32ad21f2a8b
+  virtua@0.56.0: 2dac5856b4162c05e1f9844149c8b329cd5969213a4f2ed9880b6a267a6a95d6
 
 importers:
 
@@ -370,7 +370,7 @@ importers:
         version: 2.0.8(patch_hash=455654aade96162c166ca7e270d1049700a37346961c62b41d68a5cced1c5d29)(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       virtua:
         specifier: 0.56.0
-        version: 0.56.0(patch_hash=aac31575636d8d6bfaf00882eefd49345e9e739f120ba71de9a6b32ad21f2a8b)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        version: 0.56.0(patch_hash=2dac5856b4162c05e1f9844149c8b329cd5969213a4f2ed9880b6a267a6a95d6)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       yaml:
         specifier: 2.9.1
         version: 2.9.1
@@ -5346,7 +5346,7 @@ snapshots:
       '@types/unist': 3.0.3
       vfile-message: 4.0.3
 
-  virtua@0.56.0(patch_hash=aac31575636d8d6bfaf00882eefd49345e9e739f120ba71de9a6b32ad21f2a8b)(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
+  virtua@0.56.0(patch_hash=2dac5856b4162c05e1f9844149c8b329cd5969213a4f2ed9880b6a267a6a95d6)(react-dom@19.3.1(react@19.3.1))(react@19.3.1):
     optionalDependencies:
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
