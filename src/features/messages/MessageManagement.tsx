@@ -1,5 +1,7 @@
 import { viewerMember } from "../relay/membership";
 import {
+  ArrowsInIcon,
+  ArrowsOutIcon,
   BellMinusIcon,
   BellPlusIcon,
   EnvelopeIcon,
@@ -40,6 +42,7 @@ import { MessageEditScope, useMessageEditScope } from "./MessageEditScope";
 import { useAfterMessageMenuClose } from "./MessageActionBar";
 import { lastEditableMessage, useCloseAfterPaint } from "./useMessageEdit";
 import { readingDocumentActive } from "./use-reading";
+import { canClaimThreadTitle } from "./thread-title-line";
 import styles from "./Messages.module.css";
 
 // A channel tab and its thread can coexist, but unread state owns one visit.
@@ -748,6 +751,11 @@ function EditMessageItems({
     row.channelId,
     (channel) => !!channel && !channel.readOnly && !channel.cached,
   );
+  const channelType = useListedChannel(
+    session.channels,
+    row.channelId,
+    (channel) => channel?.channelType,
+  );
   const ownership = useAgentOwnerEvidence(
     session,
     management && !archived && row.authorId !== session.viewer
@@ -762,6 +770,15 @@ function EditMessageItems({
       item.event.tags.some(([name, id]) => name === "e" && id === row.id),
   );
   const own = row.authorId === session.viewer && !archived;
+  const canToggleTitle =
+    writable &&
+    own &&
+    !row.threadRootId &&
+    channelType !== "dm" &&
+    channelType !== "solo" &&
+    session.outbox?.supports(40003) &&
+    (row.threadTitle ? !row.messageData : canClaimThreadTitle(row));
+  const TitleIcon = row.threadTitle ? ArrowsOutIcon : ArrowsInIcon;
   const canEdit =
     writable && own && editor?.current && lastEditableMessage(session, [row]);
   const authorization =
@@ -795,6 +812,28 @@ function EditMessageItems({
             <PencilSimpleIcon size={14} />
           </MenuIcon>
           Edit message
+        </MenuItem>
+      )}
+      {canToggleTitle && (
+        <MenuItem
+          disabled={busy}
+          onClick={async () => {
+            management.report(undefined);
+            try {
+              await session.messages.setThreadTitle(row, !row.threadTitle);
+            } catch (error) {
+              management.report(
+                error instanceof Error
+                  ? error.message
+                  : "Couldn’t update the message",
+              );
+            }
+          }}
+        >
+          <MenuIcon>
+            <TitleIcon size={14} />
+          </MenuIcon>
+          {row.threadTitle ? "Show in full" : "Minimize"}
         </MenuItem>
       )}
       {canDelete && (
