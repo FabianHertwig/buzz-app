@@ -109,10 +109,10 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
     recentRows.clear();
     for (const listener of listeners) listener();
   };
-  const clear = () => {
+  const clear = (dropTombstones = true) => {
     corpus.clear();
     indexed.clear();
-    tombstones.clear();
+    if (dropTombstones) tombstones.clear();
     changed();
   };
 
@@ -182,13 +182,14 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
     };
     // Lost access drops the channel's messages at once, so nothing from it
     // can be shown or opened.
-    const evict = () => {
-      if (session.channels.list().status !== "ready") return;
+    const evict = (revoking = false) => {
+      if (!revoking && session.channels.list().status !== "ready") return;
       const channels = new Set<string>();
       for (const { channelId } of indexed.values()) channels.add(channelId);
       const gone = new Set(
         [...channels].filter(
-          (id) => !deviceSearchable(session, id) && lost(session, id),
+          (id) =>
+            !deviceSearchable(session, id) && (revoking || lost(session, id)),
         ),
       );
       if (!gone.size) return;
@@ -200,9 +201,9 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
     const stream = session.observeAccepted([...SEARCH_KINDS, 5, 9005], ingest, {
       onReset(clearAll) {
         if (clearAll) {
-          clear();
+          clear(false);
         } else {
-          evict();
+          evict(true);
         }
       },
     });

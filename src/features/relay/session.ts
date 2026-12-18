@@ -870,10 +870,10 @@ export function createRelaySession(
       // The relay reapplies access to a new sync; nothing held survives.
       for (const view of artifactSyncs) view.restart();
       commit();
-      for (const reset of acceptedResets) reset(false);
       unread.purge();
       localEpoch++;
       inboxFeed.purge();
+      for (const reset of [...acceptedResets]) reset(false);
     });
   }
   function abandonAccess(commit: () => void) {
@@ -4958,14 +4958,20 @@ export function createRelaySession(
           if (!seenLocalIds.has(event.id)) added.push(event);
         }
         seenLocalIds = nextIds;
-        if (added.length) notifyNow(() => listener(added));
+        if (added.length)
+          notifyNow(() => {
+            if (!disposed) listener(added);
+          });
       };
       const receive = (incoming: readonly RelayEvent[]) => {
         if (disposed) return;
         const matching: RelayEvent[] = [];
         for (const event of incoming)
           if (kindSet.has(event.kind)) matching.push(event);
-        if (matching.length) notifyNow(() => listener(matching));
+        if (matching.length)
+          notifyNow(() => {
+            if (!disposed) listener(matching);
+          });
         batchLocal ??= local();
         checkLocal(batchLocal);
       };
@@ -6069,7 +6075,6 @@ export function createRelaySession(
         catchups.clear();
         catchupQueue.clear();
         for (const clear of views.values()) clear(true);
-        for (const reset of acceptedResets) reset(true);
         for (const view of artifactSyncs) view.restart();
         if (recent.stats().entries > 0) recentDeletions++;
         recent.clear();
@@ -6087,6 +6092,7 @@ export function createRelaySession(
         agentLibrary.clear();
         archives.clear();
         workflows.clear();
+        for (const reset of [...acceptedResets]) reset(true);
         const results = await Promise.allSettled([channels.clearCache()]);
         updateInterests();
         const failed = results.find((result) => result.status === "rejected");

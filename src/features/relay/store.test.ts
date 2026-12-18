@@ -3242,31 +3242,26 @@ it("computes background channel previews accurately across edits, edit deletions
   }
 });
 
-it("caches empty tail previews when a channel has no previewable messages", async () => {
+it("keeps preview undefined for reply-only channels across duplicate and unrelated updates until a previewable message arrives", async () => {
   const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
-  const { reader, dispose } = createRelayReader(scripted.transport);
-  const profiles = createProfileDirectory(reader);
-  let archiveReads = 0;
-  const store = createChannelStore(
-    {
-      read: (filters, settings) => reader.read(filters, settings),
-      viewer: viewer.pubkey,
-      relayAuthor: relay.pubkey,
-      get archiveAuthority() {
-        archiveReads++;
-        return undefined;
-      },
-      media: () => undefined,
-      revokeAccess: (commit) => commit(),
-      visible: (events) => events,
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    ...scripted.transport,
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
     },
-    profiles,
-  );
+  });
   try {
-    store.accept([
+    const channel = (id: string) =>
+      owner.session.channels.list().channels.find((item) => item.id === id);
+
+    live.state({ status: "connected", routes: [] });
+    live.receive([
       roster(relay, "bg", [viewer.pubkey, alice.pubkey]),
       metadata(relay, "bg", "Background"),
     ]);
+    expect(channel("bg")).toBeDefined();
 
     const reply = signed(alice, {
       kind: 9,
@@ -3278,23 +3273,37 @@ it("caches empty tail previews when a channel has no previewable messages", asyn
         ["e", "a".repeat(64), "", "reply"],
       ],
     });
-    store.accept([reply]);
-    expect(
-      store.queries.list().channels.find((channel) => channel.id === "bg")
-        ?.preview,
-    ).toBeUndefined();
-    const afterInitial = archiveReads;
-    expect(afterInitial).toBeGreaterThan(0);
+    live.receive([reply], { phase: "live", channelId: "bg" });
+    expect(channel("bg")?.preview).toBeUndefined();
 
-    store.accept([reply]);
-    store.accept([
+    live.receive([reply], { phase: "live", channelId: "bg" });
+    live.receive([
       roster(relay, "other", [viewer.pubkey, alice.pubkey]),
       metadata(relay, "other", "Other"),
     ]);
-    expect(archiveReads).toBe(afterInitial);
+    expect(channel("bg")?.preview).toBeUndefined();
+
+    const visibleMessage = message(
+      alice,
+      "bg",
+      "Visible preview",
+      1_700_000_020,
+    );
+    live.receive([visibleMessage], { phase: "live", channelId: "bg" });
+    expect(channel("bg")?.preview).toBe("Visible preview");
+
+    const removal = signed(alice, {
+      kind: 5,
+      content: "",
+      created_at: 1_700_000_030,
+      tags: [
+        ["h", "bg"],
+        ["e", visibleMessage.id],
+      ],
+    });
+    live.receive([removal], { phase: "live", channelId: "bg" });
+    expect(channel("bg")?.preview).toBeUndefined();
   } finally {
-    store.dispose();
-    profiles.dispose();
-    dispose();
+    owner.dispose();
   }
 });

@@ -485,3 +485,60 @@ it("drops orphaned auxiliary events from observed views when a channel window re
     owner.dispose();
   }
 });
+
+it("does not deliver queued observeAccepted callbacks after dispose during revocation", () => {
+  const viewer = keypair(),
+    relay = keypair(),
+    author = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const owner = createRelaySession(
+    {
+      ...wire.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { outboxStorage: { load: () => [], save() {} } },
+  );
+  try {
+    live.state({ status: "connected", routes: [] });
+    live.receive([
+      roster(relay, "c0", [viewer.pubkey, author.pubkey]),
+      roster(relay, "c1", [viewer.pubkey, author.pubkey]),
+    ]);
+
+    const delivered: string[] = [];
+    let targetStream!: ReturnType<typeof owner.session.observeAccepted>;
+    const triggerStream = owner.session.observeAccepted([9], () => {}, {
+      onReset() {
+        const queued = unsigned(author, {
+          kind: 9,
+          content: "queued during revoke",
+          created_at: epoch + 10,
+          tags: [["h", "c0"]],
+        });
+        live.receive([queued], { phase: "live", channelId: "c0" });
+      },
+    });
+    targetStream = owner.session.observeAccepted(
+      [9],
+      (events) => {
+        for (const event of events) delivered.push(event.id);
+      },
+      {
+        onReset() {
+          targetStream.dispose();
+        },
+      },
+    );
+
+    live.receive([roster(relay, "c1", [author.pubkey], epoch + 20)]);
+    expect(delivered).toEqual([]);
+
+    triggerStream.dispose();
+  } finally {
+    owner.dispose();
+  }
+});
