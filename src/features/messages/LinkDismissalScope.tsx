@@ -170,16 +170,21 @@ function Dismissable({
               const next = target && angleLink(base, target);
               if (!next) throw new Error("This link can’t be changed here.");
               validateMessageEdit(latest, base, next);
-              // The message's chips stay, as the rewrite keeps their labels.
               return {
                 content: next,
                 attachmentSourceId: latest.attachmentSourceId ?? latest.id,
-                chips: latest.chips,
+                textSourceId: latest.editId ?? latest.id,
               };
             };
             if (own) {
-              const { content, attachmentSourceId, chips } = rewrite();
-              session.messages.edit(row.id, content, attachmentSourceId, chips);
+              // The message's chips stay, as the rewrite keeps their labels.
+              const { content, attachmentSourceId, textSourceId } = rewrite();
+              session.messages.edit(
+                row.id,
+                content,
+                attachmentSourceId,
+                textSourceId,
+              );
             } else await session.messages.editOwnedAgent(row.id, rewrite);
           } finally {
             sending.delete(row.id);

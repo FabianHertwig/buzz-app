@@ -3005,6 +3005,17 @@ describe("sent chips", () => {
     expect(list).toHaveTextContent("Write the docs");
   });
 
+  it("places a label beside a bare URL", () => {
+    const { container } = renderDom(
+      <MessageMarkdown
+        {...chipped("See https://example.com/x for the Launch plan")}
+      />,
+    );
+    expect(container.querySelector("p")).toContainElement(
+      screen.getByRole("button", { name: "Launch plan, 2 items" }),
+    );
+  });
+
   it("places an escaped label, and a label in bold", () => {
     const issue = {
       kind: "plugin" as const,
@@ -3032,6 +3043,7 @@ describe("sent chips", () => {
     ["said twice", "Launch plan or Launch plan"],
     ["in code", "See `Launch plan` now"],
     ["in a link", "See [Launch plan](https://example.com/plan) now"],
+    ["at the end of a bare URL", "See https://example.com/Launch plan"],
     ["inside a longer word", "See Launch planner now"],
   ])("draws a chip whose label is %s under the text", (_, content) => {
     const { container } = renderDom(<MessageMarkdown {...chipped(content)} />);

@@ -16,6 +16,7 @@ import {
 } from "./composer-token";
 import type { MentionDraft } from "./mention-draft";
 import { byteSize, OUTBOX_INPUT_MAX_BYTES } from "../relay/budget";
+import { linkPart, messageParts } from "../relay/emoji";
 
 /** A message's chips, signed by the author's own composer. Readers trust them
  * only as far as they trust that author. */
@@ -229,7 +230,8 @@ export function editMessageTokenTags(
 
 /** Where in `text` each chip's label stands, as a chip comes back in an edit
  * or shows in a sent message: the one place one of its text forms names,
- * between word boundaries, clear of `blocked` and of the other chips. A chip
+ * between word boundaries, clear of `blocked`, of bare URLs, which the
+ * message draws as links, and of the other chips. A chip
  * whose text is absent or ambiguous has no place, and stays text. `index` is
  * the chip's position in `tokens`. */
 export function chipPlaces(
@@ -243,6 +245,14 @@ export function chipPlaces(
     token: ComposerToken;
     index: number;
   }[] = [];
+  // Bare URLs, split out as a message's text renderer splits them.
+  const urls: { start: number; end: number }[] = [];
+  let offset = 0;
+  for (const part of messageParts(text)) {
+    if (linkPart(part)) urls.push({ start: offset, end: offset + part.length });
+    offset += part.length;
+  }
+  const avoid = [...blocked, ...urls];
   tokens.forEach((value, index) => {
     const token = composerToken(value);
     if (!token) return;
@@ -280,7 +290,7 @@ export function chipPlaces(
     const word = /[\p{L}\p{N}_]/u;
     if (word.test(text[start - 1] ?? "") || word.test(text[end] ?? "")) return;
     if (
-      blocked.some((span) => start < span.end && end > span.start) ||
+      avoid.some((span) => start < span.end && end > span.start) ||
       places.some((place) => start < place.end && end > place.start)
     )
       return;

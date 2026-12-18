@@ -37,8 +37,6 @@ import { PIN_KIND, UNPIN_KIND } from "./pins";
 import type { RelaySession } from "./session";
 import { teamMentionTags } from "./team-mentions";
 
-/** A message's chips as a row carries them: see `ChannelMessage.chips`. */
-type MessageChipSource = NonNullable<ChannelMessage["chips"]>;
 
 /** The agent service binds its active matcher to each live relay session. */
 export const replyInvocationIntents = new WeakMap<
@@ -311,7 +309,7 @@ export function createMessages(
     content: string,
     attachmentSourceId: string,
     authorization?: AgentOwnerAuthorization,
-    replaced?: MessageChipSource,
+    textSourceId?: string,
   ) => {
     const original = find(messageId);
     if (!original || ![9, 40002].includes(original.kind))
@@ -346,9 +344,31 @@ export function createMessages(
           !attachmentSource.tags.some(([name]) => name === "imeta")))
     )
       throw new Error("Reload the message before editing its attachments.");
+    // The event whose text the edit replaces: the message, or an edit of it
+    // signed by the same key, as the fold takes chips only from those. Any
+    // other id carries no chips, so a caller can't name chips the message
+    // never had.
+    const textSource = textSourceId ? find(textSourceId) : original;
+    const replaced =
+      textSource &&
+      textSource.pubkey === original.pubkey &&
+      (textSource.id === original.id ||
+        (textSource.kind === 40003 &&
+          textSource.tags.some(
+            ([name, id]) => name === "e" && id === messageId,
+          ) &&
+          textSource.tags.some(
+            ([name, id]) => name === "h" && id === channelId,
+          )))
+        ? textSource
+        : undefined;
     // Chips the composer signs, or the ones the replaced text had that the
-    // new text still names; the linked copy carries the same.
-    const chipTags = editMessageTokenTags(text(content), replaced);
+    // new text still names; the linked copy carries the same. An agent
+    // owner's edit carries none: readers take chips only from the signer of
+    // the message, as they do its message-data.
+    const chipTags = ownerEdit
+      ? []
+      : editMessageTokenTags(text(content), replaced);
     const sendEdit = (targetId: string) =>
       writer(40003, channelId, ownerEdit ? authorization : undefined).send({
         kind: 40003,
@@ -979,16 +999,17 @@ export function createMessages(
       );
     },
     /** Supply the current folded attachmentSourceId, or the row ID for
-     * original media. `replaced` is the row's `chips` as the caller read it:
-     * the edit keeps each chip whose label the new text still holds once
-     * outside code, bound to the new text. A host composer signs its own
-     * with `signMessageTokens` instead. */
+     * original media. `textSourceId` is the row's `editId ?? id`, the event
+     * whose text the edit replaces: the edit keeps each of that event's
+     * chips whose label the new text still holds once outside code, bound to
+     * the new text. Only the message and its signer's edits of it count. A
+     * host composer signs its own with `signMessageTokens` instead. */
     edit: (
       messageId: string,
       content: string,
       attachmentSourceId: string,
-      replaced?: MessageChipSource,
-    ) => edit(messageId, content, attachmentSourceId, undefined, replaced),
+      textSourceId?: string,
+    ) => edit(messageId, content, attachmentSourceId, undefined, textSourceId),
     /** `setThreadTitle` accepts eligible top-level messages that carry
      * attachments, keeping their `imeta` tags and full thread view intact.
      * Absent on older hosts, which reject attachment claims and keep those
@@ -1074,13 +1095,8 @@ export function createMessages(
       messageId: string,
       draft:
         | string
-        | (() => {
-            content: string;
-            attachmentSourceId: string;
-            chips?: MessageChipSource | undefined;
-          }),
+        | (() => { content: string; attachmentSourceId: string }),
       attachmentSourceId = "",
-      replaced?: MessageChipSource,
     ) {
       const original = find(messageId);
       if (!original || !viewer || !profiles)
@@ -1089,15 +1105,13 @@ export function createMessages(
       if ((await verifiedOwner(author)) !== viewer)
         throw new Error("Only an agent's verified owner can edit its messages");
       const authorization = { agentId: author, ownerId: viewer };
-      const {
-        content,
-        attachmentSourceId: source,
-        chips,
-      } = typeof draft === "function"
-        ? draft()
-        : { content: draft, attachmentSourceId, chips: replaced };
+      const { content, attachmentSourceId: source } =
+        typeof draft === "function"
+          ? draft()
+          : { content: draft, attachmentSourceId };
+      // An owner's edit carries no chips: see `edit`.
       return content.trim()
-        ? edit(messageId, content, source, authorization, chips)
+        ? edit(messageId, content, source, authorization)
         : remove([messageId], authorization);
     },
     react(messageId: string, content: string, emoji?: CustomEmoji) {

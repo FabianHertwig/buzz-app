@@ -356,5 +356,17 @@ it("places a chip only where one of its forms stands alone between word boundari
   expect(at("#123: Draft and #123: Draft")).toEqual([]);
   expect(
     chipPlaces("see #123: Draft", [issue], [{ start: 0, end: 8 }]),
-  ).toEqual([]);
+  ).toEqual([]); // A label at the end of a bare URL is part of the link; beside one it isn't.
+  const plan: ComposerToken = {
+    kind: "plugin",
+    id: "p",
+    label: "Plan",
+    owner: "example/plans",
+  };
+  const plans = (text: string) =>
+    chipPlaces(text, [plan], []).map(({ start, end }) =>
+      text.slice(start, end),
+    );
+  expect(plans("see https://example.com/Plan")).toEqual([]);
+  expect(plans("see https://example.com/x and the Plan")).toEqual(["Plan"]);
 });
