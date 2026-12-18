@@ -877,6 +877,7 @@ export function createAgentClient(
     ): Promise<ToolCallReply> {
       const community = communityOrigin(agent.community);
       const asked = performance.now();
+      const askedAt = Date.now();
       const { claim, tools: listed } = await request(
         "claim-hosted-review-call",
         { community, pubkey: agent.pubkey, claim_id: claimId },
@@ -928,7 +929,12 @@ export function createAgentClient(
           args: args as Record<string, unknown>,
           lease: row.lease as string,
           deadline,
-          deadlineAt: Date.now() + deadline - performance.now(),
+          // Counted from before the request too: a device that slept while
+          // the answer was on its way must not get the time over again.
+          deadlineAt:
+            typeof row.remaining_ms === "number"
+              ? askedAt + Math.max(0, row.remaining_ms)
+              : row.deadline_ms,
           leaseExpiresAt: row.lease_expires_at_ms,
         },
       };

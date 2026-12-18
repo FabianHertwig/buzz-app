@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Host, HostResponse } from "../../../features/host/service";
 import { deferred, createTestSession } from "../test-helpers";
-import { createAgentClient } from "./client";
+import { createAgentClient, toolCallTimeLeft } from "./client";
 
 beforeEach(() => {
   vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://builderlab.example");
@@ -1237,11 +1237,23 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
   clock.mockRestore();
   expect(timed.claim?.deadline).toBeGreaterThanOrEqual(before + 90_000);
   expect(timed.claim?.deadline).toBeLessThanOrEqual(performance.now() + 90_000);
+  // The device sleeps three minutes while the answer is on its way. Only
+  // its wall clock moves, and the call is over when the answer is read.
+  const woke = Date.now() + 180_000;
+  vi.mocked(h.host.request).mockImplementationOnce(async () => {
+    vi.spyOn(Date, "now").mockReturnValue(woke);
+    return response({ claim: { ...claim, remaining_ms: 120_000 } });
+  });
+  const slept = await h.client.claimToolCall(agent, "claim-7", h.signal);
+  if (!slept.claim) throw new Error("Missing claim");
+  expect(toolCallTimeLeft(slept.claim)).toBeLessThanOrEqual(-60_000);
+  vi.mocked(Date.now).mockRestore();
   // An older provider gives only the absolute time.
   vi.mocked(h.host.request).mockResolvedValueOnce(
     response({ claim: { ...claim, deadline_ms: Date.now() + 60_000 } }),
   );
   const dated = await h.client.claimToolCall(agent, "claim-5", h.signal);
+  expect(dated.claim?.deadlineAt).toBe(Date.now() + 60_000);
   expect(dated.claim?.deadline).toBeGreaterThan(performance.now() + 59_000);
   expect(dated.claim?.deadline).toBeLessThanOrEqual(performance.now() + 60_000);
   // With no call waiting, the answer still names what the agent may call.
