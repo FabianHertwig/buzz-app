@@ -68,16 +68,27 @@ async function fixture() {
     return release;
   });
   // What the connection knows of its channels, and who watches that.
-  const roster = { channels: [{ id: "channel-1" }] as object[] };
+  const roster = {
+    channels: [{ id: "channel-1" }] as object[],
+    state: "verified",
+  };
   const rosterWatchers = new Set<() => void>();
-  const discover = (channels: object[]) => {
+  const discover = (channels: object[], state = "verified") => {
     roster.channels = channels;
+    roster.state = state;
     for (const watcher of rosterWatchers) watcher();
   };
   const connect = () => ({
     channels: {
       list: () => ({ status: "ready", channels: roster.channels }),
       subscribeList: (watcher: () => void) => {
+        rosterWatchers.add(watcher);
+        return () => rosterWatchers.delete(watcher);
+      },
+    },
+    live: {
+      snapshot: () => ({ roster: { state: roster.state } }),
+      subscribe: (watcher: () => void) => {
         rosterWatchers.add(watcher);
         return () => rosterWatchers.delete(watcher);
       },
@@ -422,6 +433,18 @@ it("does not start a call that timed out, and stops a tool at the call's deadlin
   await vi.advanceTimersByTimeAsync(3000);
   expect(stopped?.aborted).toBe(true);
   expect(h.settleToolCall).not.toHaveBeenCalled();
+  // A result whose delivery failed is not sent again after the deadline.
+  h.callHostedTool.mockResolvedValueOnce("done");
+  h.settleToolCall.mockRejectedValue(
+    Object.assign(new Error("lost"), { status: 503 }),
+  );
+  h.claimToolCall.mockImplementationOnce(async () => ({
+    ...claimed("lease-3"),
+    id: "call-3",
+    deadline: performance.now() + 500,
+  }));
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(h.settleToolCall).toHaveBeenCalledTimes(1);
   stop();
 });
 
@@ -499,10 +522,13 @@ it("waits for the connection to find the call's channel before it runs the tool"
   const h = await fixture();
   // The connection is ready before its channels are read; until then it
   // has the channel only from cache.
-  h.discover([{ id: "channel-1", cached: true }]);
+  h.discover([{ id: "channel-1", cached: true }], "pending");
   h.claimToolCall.mockResolvedValueOnce(claimed("lease-1"));
   const stop = h.start();
-  await vi.advanceTimersByTimeAsync(10_000);
+  await vi.advanceTimersByTimeAsync(5000);
+  // A complete read lists no channel until the roster's signer is known.
+  h.discover([], "pending");
+  await vi.advanceTimersByTimeAsync(5000);
   expect(h.callHostedTool).not.toHaveBeenCalled();
   expect(h.settleToolCall).not.toHaveBeenCalled();
   h.discover([{ id: "channel-1" }]);

@@ -120,11 +120,10 @@ export function createHostedTools(
           credential: Credential;
           connection: unknown;
           channels: RelaySession["channels"];
+          live: RelaySession["live"];
           activity: Readonly<{ activate(): () => void }>;
           signal: AbortSignal;
-          /** Wall time, to compare with relay timestamps. */
-          since: number;
-          /** The same moment as a `performance.now()` time. */
+          /** When the scope began, as a `performance.now()` time. */
           began: number;
         }>
       | undefined;
@@ -198,6 +197,8 @@ export function createHostedTools(
     ) {
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
         const { claim } = state;
+        // Beekeeper refuses a result after the call's deadline.
+        if (performance.now() >= claim.deadline) return;
         try {
           const settled = await state.client.settleToolCall(
             { pubkey: agent.pubkey, community: agent.relay },
@@ -210,26 +211,23 @@ export function createHostedTools(
           return;
         } catch (error) {
           signal.throwIfAborted();
-          if (
-            !isRetryableAgentRead(error) ||
-            performance.now() >= claim.deadline
-          )
-            throw error;
+          if (!isRetryableAgentRead(error)) throw error;
         }
         await sleep(delay, signal);
       }
     }
 
-    /** Waits until the call's channel is known from this connection, or a
-     * complete roster read since it began shows the channel is not there.
-     * The connection is ready before its channels are read, and Agents
-     * refuses a call in a channel it has only from cache. */
+    /** Waits until the call's channel is known from this connection, or the
+     * connection has verified its roster and so shows the channel is not
+     * there. The connection is ready before its channels are read, and a
+     * complete read lists no channel until the roster's signer is known.
+     * Agents refuses a call in a channel it has only from cache. */
     function discovered(
       channel: string,
       active: NonNullable<typeof scope>,
       signal: AbortSignal,
     ) {
-      const { channels } = active;
+      const { channels, live } = active;
       const known = () => {
         const list = channels.list();
         const summary =
@@ -237,24 +235,25 @@ export function createHostedTools(
           channels.get?.(channel);
         return (
           (!!summary && !summary.cached) ||
-          (list.rosterAsOf ?? 0) >= active.since
+          live.snapshot().roster.state === "verified"
         );
       };
       return new Promise<void>((resolve, reject) => {
         if (known()) return resolve();
         const end = () => {
-          stop();
+          for (const stop of stops) stop();
           signal.removeEventListener("abort", abort);
         };
         const abort = () => {
           end();
           reject(signal.reason);
         };
-        const stop = channels.subscribeList(() => {
+        const check = () => {
           if (!known()) return;
           end();
           resolve();
-        });
+        };
+        const stops = [channels.subscribeList(check), live.subscribe(check)];
         signal.addEventListener("abort", abort, { once: true });
       });
     }
@@ -275,6 +274,9 @@ export function createHostedTools(
       let result: { text: string; isError: boolean };
       try {
         await discovered(claim.channel, active, live);
+        // A device that slept past the deadline can resume here before the
+        // overdue timer runs.
+        if (performance.now() >= claim.deadline) return;
         const reply = await agents.callHostedTool(
           {
             id: claim.id,
@@ -447,9 +449,9 @@ export function createHostedTools(
             credential,
             connection: next,
             channels: next.channels,
+            live: next.live,
             activity: next.agentActivity,
             signal: controller.signal,
-            since: Date.now(),
             began: performance.now(),
           };
           stopActivity = next.agentActivity.subscribe(sync);
