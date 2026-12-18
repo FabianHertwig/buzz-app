@@ -70,18 +70,26 @@ function gitPath(quoted: string) {
   }
 }
 
+/** The file path named in a single-file Git diff patch, if one can be read. */
+export function patchFilePath(content: string): string | undefined {
+  const moved = /^(?:rename|copy) from (.+)\n(?:rename|copy) to (.+)$/m.exec(
+    content,
+  );
+  const same = /^diff --git a\/([^"\n]+) b\/\1(?:\n|$)/.exec(content)?.[1];
+  const quoted = /^diff --git "a\/(.+)" "b\/\1"(?:\n|$)/.exec(content)?.[1];
+  return moved?.[2]
+    ? gitPath(moved[2])
+    : (same ?? (quoted && gitPath(`"${quoted}"`)));
+}
+
 function describeFile(content: string, index: number) {
   // Match Git's metadata directly. A path can contain spaces, even in a
   // binary patch or a patch too large for the diff renderer to parse.
   const moved = /^(?:rename|copy) from (.+)\n(?:rename|copy) to (.+)$/m.exec(
     content,
   );
-  const same = /^diff --git a\/([^"\n]+) b\/\1(?:\n|$)/.exec(content)?.[1];
-  const quoted = /^diff --git "a\/(.+)" "b\/\1"(?:\n|$)/.exec(content)?.[1];
   const from = moved?.[1] && gitPath(moved[1]);
-  const path = moved?.[2]
-    ? gitPath(moved[2])
-    : (same ?? (quoted && gitPath(`"${quoted}"`)));
+  const path = patchFilePath(content);
   const files = parsePatch(content);
   let additions = 0;
   let deletions = 0;

@@ -1,3 +1,5 @@
+import type { Change } from "gitdiff-parser";
+import { parsePatch, type FileData } from "../diffs/parse";
 import { lineRange } from "./code";
 import { parseGitHubReference, type GitHubReference } from "./references";
 
@@ -66,4 +68,106 @@ export function formatDiffLines({ start, end }: DiffLines): string {
   const first = Math.min(start.line, end.line);
   const last = Math.max(start.line, end.line);
   return first === last ? `line ${first}` : `lines ${first}–${last}`;
+}
+
+export type SlicedDiff = Readonly<{
+  path: string;
+  patch: string;
+  files: FileData[];
+  lineCount: number;
+}>;
+
+function matchesDiffLine(change: Change, target: DiffLine): boolean {
+  if (change.type === "normal") {
+    return target.side === "L"
+      ? change.oldLineNumber === target.line
+      : change.newLineNumber === target.line;
+  }
+  if (change.type === "delete") {
+    return target.side === "L" && change.lineNumber === target.line;
+  }
+  return target.side === "R" && change.lineNumber === target.line;
+}
+
+/** Extracts a single-hunk unified patch of up to `maxLines` lines covering
+ * `lines` from one file's patch, or undefined when the file is binary,
+ * unparseable, or does not contain the linked start line. */
+export function sliceDiffPatch(
+  filePatch: string,
+  filePath: string,
+  lines: DiffLines,
+  maxLines: number,
+): SlicedDiff | undefined {
+  if (maxLines < 1) return undefined;
+  const parsed = parsePatch(filePatch);
+  const file = parsed?.[0];
+  if (!file || file.isBinary || !file.hunks.length) return undefined;
+  const firstHunk = filePatch.search(/^@@ /m);
+  if (firstHunk < 0) return undefined;
+  const header = filePatch.slice(0, firstHunk).trimEnd();
+  for (const hunk of file.hunks) {
+    const startIdx = hunk.changes.findIndex((change) =>
+      matchesDiffLine(change, lines.start),
+    );
+    const endIdx = hunk.changes.findIndex((change) =>
+      matchesDiffLine(change, lines.end),
+    );
+    if (startIdx < 0 && endIdx < 0) continue;
+    const from =
+      startIdx >= 0 && endIdx >= 0
+        ? Math.min(startIdx, endIdx)
+        : startIdx >= 0
+          ? startIdx
+          : endIdx;
+    const naturalTo =
+      startIdx >= 0 && endIdx >= 0
+        ? Math.max(startIdx, endIdx)
+        : hunk.changes.length - 1;
+    const to = Math.min(naturalTo, from + maxLines - 1);
+    const slice = hunk.changes.slice(from, to + 1);
+    if (!slice.length) return undefined;
+    const oldLines = slice.filter((c) => c.type !== "insert").length;
+    const newLines = slice.filter((c) => c.type !== "delete").length;
+    const firstOld = slice.find((c) => c.type !== "insert");
+    const firstNew = slice.find((c) => c.type !== "delete");
+    const oldStart = firstOld
+      ? firstOld.type === "normal"
+        ? firstOld.oldLineNumber
+        : firstOld.lineNumber
+      : 0;
+    const newStart = firstNew
+      ? firstNew.type === "normal"
+        ? firstNew.newLineNumber
+        : firstNew.lineNumber
+      : 0;
+    const body = slice
+      .map(
+        (change) =>
+          `${change.type === "insert" ? "+" : change.type === "delete" ? "-" : " "}${change.content}`,
+      )
+      .join("\n");
+    const patch = `${header}\n@@ -${oldStart},${oldLines} +${newStart},${newLines} @@\n${body}\n`;
+    const files = parsePatch(patch);
+    if (!files?.length) return undefined;
+    return { path: filePath, patch, files, lineCount: slice.length };
+  }
+  return undefined;
+}
+
+/** Finds the single-file patch in `diff` matching `fileHash` (preferring the
+ * later record for R-side links when a path appears twice, e.g. symlink swap). */
+export async function findDiffFilePatch(
+  parts: readonly Readonly<{ patch: string; path: string | undefined }>[],
+  fileHash: string,
+  side?: DiffSide,
+): Promise<Readonly<{ patch: string; path: string }> | undefined> {
+  const hashes = await Promise.all(
+    parts.map((part) =>
+      part.path ? diffFileHash(part.path) : Promise.resolve(undefined),
+    ),
+  );
+  const index =
+    side === "R" ? hashes.lastIndexOf(fileHash) : hashes.indexOf(fileHash);
+  const found = index >= 0 ? parts[index] : undefined;
+  return found?.path ? { patch: found.patch, path: found.path } : undefined;
 }

@@ -80,6 +80,7 @@ import { showGitHubCards, subscribeGitHubCards } from "./card-preference";
 import { openGitHubLinksInBuzz } from "./link-preference";
 import { openLinksInBrowser } from "../../features/browser/link-preference";
 import { CodeRailCard, CodePanel, codeCardSizes } from "./CodePreview";
+import { PullDiffRailCard, diffCardSizes } from "./PullDiffPreview";
 import { createCodeReader, parseCodeLink } from "./code";
 import { parsePullDiffLink, type DiffLines } from "./pull-diff-link";
 
@@ -212,6 +213,16 @@ export const apply: PluginModule["apply"] = (ctx) => {
               sizes: codeCardSizes,
               component: (props) => <CodeRailCard {...props} reader={code} />,
             });
+            if (gh && diff)
+              scope.conversation.registerLinkPreview({
+                id: "pull-diff",
+                title: "PR diff viewer",
+                matches: (url) => !!parsePullDiffLink(url)?.lines,
+                sizes: diffCardSizes,
+                component: (props) => (
+                  <PullDiffRailCard {...props} states={states} />
+                ),
+              });
           });
         });
     };

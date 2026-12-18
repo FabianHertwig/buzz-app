@@ -426,7 +426,9 @@ if that desktop app is up and running.
   chevron to collapse or expand it. **Viewed** saves your review progress to
   GitHub and collapses the file. If a push changes the file, it opens for
   review again. With `gh` signed in, a link to a file or lines in a PR’s diff
-  opens straight to that file on **Changes** and highlights the linked lines.
+  opens straight to that file on **Changes** and highlights the linked lines;
+  links with a line range also show a diff preview card in the message’s
+  preview rail.
 - **Channels** are open (anyone can find and join them) or private (invite
   only). To have **New channel** start with Private on, turn on **Start new
   channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
