@@ -229,6 +229,20 @@ it("moves focus to the next remove control when a removed row's control held it"
   ).toHaveFocus();
 });
 
+it("keeps focus in the popover when the plugin drops a dependent item with the removed one", async () => {
+  const user = userEvent.setup();
+  stateful({ dropNext: true });
+  screen.getByRole("button", { name: "Launch plan, 3 items" }).focus();
+  await user.keyboard("{Enter}");
+  const popover = await screen.findByRole("dialog", { name: "Launch plan" });
+  within(popover).getByRole("button", { name: "Remove: Ship it" }).focus();
+  await user.keyboard("{Enter}");
+  expect(within(popover).getAllByRole("listitem")).toHaveLength(1);
+  expect(
+    within(popover).getByRole("button", { name: "Remove: Publish docs" }),
+  ).toHaveFocus();
+});
+
 it.each([
   ["as it was", false],
   ["as a new list", true],
@@ -264,8 +278,15 @@ const three = [
 
 /** A chip whose draft holds its token, as the composer does; with putBack,
  * its plugin restores the list on hearing of a removal, either as the same
- * list (nothing commits) or as a new one. */
-function stateful({ putBack }: { putBack?: "same" | "copy" } = {}) {
+ * list (nothing commits) or as a new one; with dropNext, it also drops the
+ * item after the first when the first is removed. */
+function stateful({
+  putBack,
+  dropNext = false,
+}: {
+  putBack?: "same" | "copy";
+  dropNext?: boolean;
+} = {}) {
   let setItems: (items: typeof three) => void = () => {};
   const entries = [
     accessory(
@@ -274,7 +295,10 @@ function stateful({ putBack }: { putBack?: "same" | "copy" } = {}) {
             onRemoveItem: () =>
               setItems(putBack === "copy" ? [...three] : three),
           }
-        : {},
+        : dropNext
+          ? // Removing the first item takes the one after it too.
+            { onRemoveItem: () => setItems(three.slice(2)) }
+          : {},
     ),
   ];
   function Draft() {

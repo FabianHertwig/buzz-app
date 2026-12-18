@@ -70,15 +70,14 @@ export function PluginChip({
   // control now in its place, or the one before, or the list. Browsers drop
   // focus with the removed control, and WebKit without a focusout, so the
   // popover cannot recover it on its own.
-  const refocus = useRef<{ index: number; left: number } | null>(null);
-  const itemCount = token.items?.length ?? 0;
+  const refocus = useRef<{ index: number; control: Element } | null>(null);
   useLayoutEffect(() => {
-    // Only the next commit answers the removal, only if it left the list
-    // that short, and only to recover focus that was lost: a plugin that put
-    // the item back, or a commit that never came, leaves focus wherever it is.
+    // Only the next commit answers the removal, only once the control has
+    // left, and only to recover focus that was lost: a plugin that put the
+    // item back, or a commit that never came, leaves focus wherever it is.
     const pending = refocus.current;
     refocus.current = null;
-    if (!pending || pending.left !== itemCount) return;
+    if (!pending || pending.control.isConnected) return;
     const active = popup.current?.ownerDocument.activeElement;
     if (active && active !== active.ownerDocument.body && active.isConnected)
       return;
@@ -128,15 +127,16 @@ export function PluginChip({
     if (!edit) return;
     const returning = focusReturning();
     const index = items.indexOf(item);
+    const control =
+      popup.current?.querySelectorAll("[data-remove-item]")[index];
     const held =
-      popup.current?.querySelectorAll("[data-remove-item]")[index] ===
-      trigger.current?.ownerDocument.activeElement;
+      !!control && control === trigger.current?.ownerDocument.activeElement;
     const rest = items.filter((each) => each.id !== item.id);
     const done = rest.length
       ? edit.update({ ...token, items: rest })
       : edit.remove();
     if (!done) return;
-    if (rest.length && held) refocus.current = { index, left: rest.length };
+    if (rest.length && held && control) refocus.current = { index, control };
     if (!rest.length && returning) edit.returnCaret();
     const current = registry
       ?.snapshot()
