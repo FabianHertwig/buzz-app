@@ -320,7 +320,6 @@ it("leaves the page as it is for a verified miss", async () => {
   );
   expect(r.notices.snapshot()?.retry).toBeUndefined();
   expect(r.shown()).toEqual(home);
-  expect(r.shown()).toEqual(home);
 });
 
 it("offers a choice that tells same-named communities apart", async () => {

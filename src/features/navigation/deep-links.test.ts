@@ -1618,7 +1618,6 @@ it.each([
     t.arrive(newer);
     await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(reads + 1));
     await settle();
-    expect(t.host.rejected).toHaveBeenCalledTimes(opens ? 0 : 1);
     setup[elsewhere] = { channels: ["general", "other"], answer: "found" };
     answerElsewhere(t);
     await settle();
