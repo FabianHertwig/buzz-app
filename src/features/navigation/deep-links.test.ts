@@ -6,6 +6,7 @@ import {
   bindDeepLinks,
   createDeepLinkShell,
   deepLinkStep,
+  type DeepLinkHost,
   type DeepLinkShell,
 } from "./deep-links";
 import type { OpenTarget } from "./targets";
@@ -152,7 +153,11 @@ it("rejects non-string shell payloads the same way", () => {
 });
 
 type Client = Pick<ClientSnapshot, "status" | "viewer" | "selected">;
-function harness(initial: Client, pending: string[] = []) {
+function harness(
+  initial: Client,
+  pending: string[] = [],
+  messageLinks?: DeepLinkHost["messageLinks"],
+) {
   const queue = [...pending];
   const watchers = new Set<() => void>();
   const take = vi.fn(async (): Promise<readonly string[]> => queue.splice(0));
@@ -203,6 +208,7 @@ function harness(initial: Client, pending: string[] = []) {
     },
     accepted: vi.fn(),
     authorize: vi.fn(),
+    ...(messageLinks && { messageLinks }),
   };
   const stop = bindDeepLinks(
     host,
@@ -1412,6 +1418,85 @@ it("opens a warm plugin link through the navigation host", async () => {
         })}`,
       ]),
     );
+  } finally {
+    t.stop();
+  }
+});
+
+/** A community lookup the test settles: each routed link waits for it. */
+function lookups() {
+  const routed: {
+    url: string;
+    open: (target: OpenTarget) => unknown;
+  }[] = [];
+  return {
+    routed,
+    messageLinks: {
+      route: vi.fn(
+        (
+          url: string,
+          _scope: unknown,
+          _here: unknown,
+          options?: { open?: (target: OpenTarget) => unknown },
+        ) => {
+          routed.push({ url, open: options?.open ?? (() => {}) });
+          return true;
+        },
+      ),
+      cancel: vi.fn(),
+    },
+  };
+}
+const otherLink = `buzz://message?channel=other&id=${root}`;
+
+it("a lookup that opens while a newer link is read leaves that link to open", async () => {
+  const l = lookups();
+  const t = harness(ready, [messageLink], l.messageLinks);
+  try {
+    await vi.waitFor(() => expect(l.routed).toHaveLength(1));
+    l.messageLinks.cancel.mockClear();
+    let deliver = () => {};
+    t.take.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deliver = () => resolve([otherLink]);
+        }),
+    );
+    for (const fn of t.watchers) fn();
+    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(2));
+    // The first link's lookup opens it in another community meanwhile.
+    void l.routed[0]?.open({
+      version: 1,
+      kind: "conversation",
+      scope: { viewer, communityOrigin: elsewhere },
+      channelId: "general",
+      messageId: message,
+    });
+    t.become({ selected: elsewhere });
+    deliver();
+    await vi.waitFor(() => expect(l.routed).toHaveLength(2));
+    expect(l.routed[1]?.url).toBe(otherLink);
+    expect(l.messageLinks.cancel).toHaveBeenCalledOnce();
+  } finally {
+    t.stop();
+  }
+});
+
+it("a newer malformed link stops a lookup, and opening the app alone doesn't", async () => {
+  const l = lookups();
+  const t = harness(ready, [messageLink], l.messageLinks);
+  try {
+    await vi.waitFor(() => expect(l.routed).toHaveLength(1));
+    l.messageLinks.cancel.mockClear();
+    t.arrive("buzz://");
+    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(2));
+    await settle();
+    expect(l.messageLinks.cancel).not.toHaveBeenCalled();
+    t.arrive("buzz://unknown/general");
+    await vi.waitFor(() =>
+      expect(l.messageLinks.cancel).toHaveBeenCalledOnce(),
+    );
+    expect(t.host.rejected).toHaveBeenCalledOnce();
   } finally {
     t.stop();
   }

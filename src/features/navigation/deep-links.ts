@@ -49,7 +49,7 @@ export type DeepLinkHost = Readonly<{
   >;
   authorize?: (request: ExternalAuthorization, viewer: string) => void;
   /** A message link without a community may belong to another joined one. */
-  messageLinks?: Pick<MessageLinkRouting, "route">;
+  messageLinks?: Pick<MessageLinkRouting, "route" | "cancel">;
 }>;
 type Client = Pick<ClientSnapshot, "status" | "viewer" | "selected">;
 
@@ -258,10 +258,24 @@ export function bindDeepLinks(
     if ("open" in step) {
       held = undefined;
       const target = step.open;
+      // A lookup's late open is this link's own, not a newer user visit.
+      const open = (next: OpenTarget) => {
+        if (next.kind === "conversation")
+          routedOrigin = next.scope.communityOrigin;
+        const result = host.navigation.open(next);
+        routed = host.navigation.snapshot().attempt.id;
+        return result;
+      };
       if (
         target.kind === "conversation" &&
-        host.messageLinks?.route(incoming.url, target.scope, () =>
-          host.navigation.open(target),
+        host.messageLinks?.route(
+          incoming.url,
+          target.scope,
+          () => open(target),
+          {
+            open,
+            recover: true,
+          },
         )
       )
         return Promise.resolve({ status: "cancelled" });
@@ -301,6 +315,9 @@ export function bindDeepLinks(
   // Pings coalesce while a read is in flight; neither URLs nor waiting drains grow.
   let draining = false;
   let requested = false;
+  // The visit a held link's community lookup opened, and its community.
+  let routed: string | undefined;
+  let routedOrigin: string | undefined;
   const drain = async () => {
     requested = true;
     if (draining || closed) return;
@@ -319,8 +336,8 @@ export function bindDeepLinks(
             console.error("Could not read pending deep links", error);
           continue;
         }
-        if (closed || started.id !== host.navigation.snapshot().attempt.id)
-          continue;
+        const current = host.navigation.snapshot().attempt.id;
+        if (closed || (started.id !== current && current !== routed)) continue;
         // Two ingress-only links name no destination; neither is held, bound
         // or rejected, and they follow different selection rules:
         // - Bare `buzz://` (Builderlab's "Open Buzz app") only asks for the
@@ -339,6 +356,8 @@ export function bindDeepLinks(
           }
         }
         if (url === undefined) continue;
+        // A newer link supersedes a lookup still placing an earlier one.
+        host.messageLinks?.cancel();
         if (isSignInLink(url)) {
           requestSignIn();
           continue;
@@ -370,10 +389,17 @@ export function bindDeepLinks(
   };
   const stopClient = communities.subscribe(() => {
     const next = communities.snapshot();
+    // Selecting the community a lookup opened a link in is that link's.
+    const routedSelection =
+      !!routedOrigin &&
+      !!next.selected &&
+      communityDestination(next.selected).url === routedOrigin;
+    if (routedSelection) routedOrigin = undefined;
     if (
       (client.viewer && client.viewer !== next.viewer) ||
       (client.selected &&
         client.selected !== next.selected &&
+        !routedSelection &&
         !held?.invite &&
         !held?.authorization)
     )

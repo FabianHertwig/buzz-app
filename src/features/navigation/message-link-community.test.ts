@@ -593,6 +593,31 @@ it("keeps every shown link's reach current through one listener per session", ()
   expect(r.reads).toEqual([]);
 });
 
+it("opens an incoming link here when this community can't answer yet, so it can recover", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], session: "disconnected" },
+    [there]: { channels: ["general"], answer: "absent" },
+  });
+  expect(r.links.route(href, scope, r.local, { recover: true })).toBe(true);
+  await vi.waitFor(() => expect(r.local).toHaveBeenCalledOnce());
+  expect(r.notices.snapshot()).toBeUndefined();
+  expect(r.reads).toEqual([there]);
+});
+
+it("places nothing once a newer intent cancels the lookup", async () => {
+  vi.useFakeTimers();
+  const r = routing({
+    [here]: { channels: ["general"], answer: "hang" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  r.links.route(href, scope, r.local);
+  r.links.cancel();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(r.local).not.toHaveBeenCalled();
+  expect(r.navigation.open).not.toHaveBeenCalled();
+  expect(r.notices.snapshot()).toBeUndefined();
+});
+
 it("leaves links that name nothing elsewhere to the caller", () => {
   const r = routing({
     [here]: { channels: ["general"] },

@@ -425,6 +425,16 @@ export function takesOver(event: Event) {
 }
 
 type Here = () => Promise<OpenResult> | boolean | undefined;
+type Placing = Readonly<{
+  /** Presents the link in its own community once that holds the message. */
+  here: Here;
+  /** Opens it in another community; `navigation.open` by default. */
+  open?: (target: OpenTarget) => unknown;
+  /** Present it here too when this community couldn't be checked and no
+   * other holds it, so its visit recovers once this community reconnects,
+   * as an incoming link's does. */
+  recover?: boolean;
+}>;
 
 /** Routes community-less message links across the viewer's joined
  * communities. A newer navigation, click or key cancels a lookup in progress,
@@ -496,8 +506,9 @@ export function createMessageLinkRouting(
   function run(
     target: Extract<OpenTarget, { kind: "conversation" }>,
     link: Link,
-    here: Here,
+    placing: Placing,
   ) {
+    const { here, open = navigation.open, recover = false } = placing;
     active?.abort();
     const controller = new AbortController();
     active = controller;
@@ -522,13 +533,18 @@ export function createMessageLinkRouting(
       active = undefined;
       if (shown) notices.clear(shown.id);
       shown = undefined;
-      if (local === "found") {
-        if (here() === false) void navigation.open(target);
+      // A link that can't be checked here and wasn't found elsewhere opens
+      // here, where its visit can recover by itself, when the caller asks.
+      if (
+        local === "found" ||
+        (recover && local === "incomplete" && !found.length)
+      ) {
+        if (here() === false) void open(target);
         return;
       }
       const complete = local === "absent" && !unchecked.length;
       if (found.length === 1 && complete) {
-        void navigation.open(relocated(target, found[0] ?? ""));
+        void open(relocated(target, found[0] ?? ""));
         return;
       }
       const name = choiceNames(communities.snapshot().memberships);
@@ -542,7 +558,7 @@ export function createMessageLinkRouting(
           name: name(origin),
           open: () => {
             notices.clear(id);
-            void navigation.open(relocated(target, origin));
+            void open(relocated(target, origin));
           },
         })),
         unheld: unheld.map(name),
@@ -550,7 +566,7 @@ export function createMessageLinkRouting(
         ...(retryable && {
           retry: () => {
             notices.clear(id);
-            run(target, link, here);
+            run(target, link, placing);
           },
         }),
       });
@@ -563,7 +579,12 @@ export function createMessageLinkRouting(
      * `scope` once that community is confirmed to hold it; when it can't any
      * more (returns false), the link opens as an ordinary visit. Returns
      * false, and changes nothing, for every other link. */
-    route(href: string, scope: NavigationScope, here: Here): boolean {
+    route(
+      href: string,
+      scope: NavigationScope,
+      here: Here,
+      options: Omit<Placing, "here"> = {},
+    ): boolean {
       const message = communityless(href);
       const target = message && buzzLinkTarget(href, scope);
       if (
@@ -572,7 +593,7 @@ export function createMessageLinkRouting(
         !needsLookup(communities, scope, message)
       )
         return false;
-      run(target, message, here);
+      run(target, message, { ...options, here });
       return true;
     },
     /** Whether a community-less message link that `scope` can't open may
@@ -617,6 +638,11 @@ export function createMessageLinkRouting(
         }
       });
       return joined ? buzzLinkTarget(href, scopeOf(viewer, joined.id)) : null;
+    },
+    /** Stops the lookup in progress, as a newer intent does. */
+    cancel() {
+      active?.abort();
+      active = undefined;
     },
     dispose() {
       active?.abort();
