@@ -513,6 +513,15 @@ function linkedSetup() {
       events.filter((event) =>
         event.tags.some(([n, v]) => n === "buzz:copy-of" && v === id),
       ),
+    undefined,
+    undefined,
+    undefined,
+    (id) =>
+      events.filter(
+        (event) =>
+          event.kind === 40003 &&
+          event.tags.some(([n, v]) => n === "e" && v === id),
+      ),
   );
   // `base` never sees the copies, as a client predating the duplicate guard.
   const send = async () => {
@@ -628,8 +637,8 @@ it("an edit signs its chips once and gives the linked copies the same, whether t
     bound("See the Plan"),
     bound("See the Plan"),
   ]);
-  // A caller without a composer names the edit whose text it replaces: the
-  // chips that edit carries and the new text still names stay, bound to it.
+  // Without a composer, the edit keeps the chips of the text the fold
+  // shows, the signer's newest edit, that the new text still names.
   const shown = signed(author, {
     kind: 40003,
     content: "See the Plan",
@@ -638,29 +647,37 @@ it("an edit signs its chips once and gives the linked copies the same, whether t
   });
   events.push(shown);
   before = outbox.snapshot().length;
-  messages.edit(reply.id, "See the Plan now", reply.id, shown.id);
+  messages.edit(reply.id, "See the Plan now", reply.id);
   expect(chipTags(before)).toEqual([
     bound("See the Plan now"),
     bound("See the Plan now"),
   ]);
   before = outbox.snapshot().length;
-  messages.edit(reply.id, "Nothing to see", reply.id, shown.id);
+  messages.edit(reply.id, "Nothing to see", reply.id);
   expect(chipTags(before)).toEqual([[], []]);
-  // Chips the message never carried can't be named: not from another key's
-  // edit of it, nor from the signer's other message.
+  // A newer edit removed the chip: it stays removed, and naming the older
+  // edit, as an older caller might, can't bring it back.
+  const removed = signed(author, {
+    kind: 40003,
+    content: "See the Plan",
+    created_at: 6,
+    tags: [
+      ["h", "channel"],
+      ["e", reply.id],
+    ],
+  });
+  // Nor can another key's newer edit, which the fold doesn't show, add one.
   const forged = signed(other, {
     kind: 40003,
     content: "See the Plan",
-    created_at: 4,
+    created_at: 7,
     tags: [["h", "channel"], ["e", reply.id], ...bound("See the Plan")],
   });
-  const elsewhere = message(author, "channel", "See the Plan", 5, [
-    ...bound("See the Plan"),
-  ]);
-  events.push(forged, elsewhere);
-  for (const id of [forged.id, elsewhere.id, "f".repeat(64)]) {
+  events.push(removed, forged);
+  const stale = messages.edit as (...args: unknown[]) => string;
+  for (const args of [[], [shown.id], [reply.id]]) {
     before = outbox.snapshot().length;
-    messages.edit(reply.id, "See the Plan again", reply.id, id);
+    stale(reply.id, "See the Plan again", reply.id, ...args);
     expect(chipTags(before)).toEqual([[], []]);
   }
 });

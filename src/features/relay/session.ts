@@ -4988,32 +4988,29 @@ export function createRelaySession(
               return row && { row, events };
             }
           : undefined,
-        transport
-          ? (filter) => {
-              const settings = {
-                signal: AbortSignal.any([
-                  lifetime.signal,
-                  AbortSignal.timeout(15_000),
-                ]),
-                fresh: true,
-                priority: "foreground",
-              } as const;
-              // A read can succeed over HTTP while the socket retries; only
-              // an unreachable relay while disconnected means offline. An HTTP
-              // status means something answered, so the user retries instead.
-              return finiteRead([filter], settings, (signal) =>
-                readVerified([filter], { ...settings, signal }),
-              ).catch((error) => {
-                if (
-                  liveSnapshot.status === "connected" ||
-                  readErrorKind(error) !== "unavailable" ||
-                  (error instanceof ReadError && error.status !== undefined)
-                )
-                  throw error;
-                return undefined;
-              });
-            }
-          : undefined,
+        // An edit keeps the chips of the text the fold shows: its newest
+        // edit by the message's signer, from what this window holds.
+        (id) => [
+          ...new Map(
+            [
+              // A write the relay refused isn't an edit anyone sees.
+              ...local().flatMap(({ event, signed, refused }) =>
+                refused ? [] : [signed ?? event],
+              ),
+              ...recent.entries().map(([, item]) => item.event),
+              ...retainedThreadEvents(),
+              ...retainedChannelEvents(),
+            ]
+              .filter(
+                (event) =>
+                  event.kind === 40003 &&
+                  event.tags.some(
+                    ([name, value]) => name === "e" && value === id,
+                  ),
+              )
+              .map((event) => [event.id, event]),
+          ).values(),
+        ],
       ),
       /** UI eligibility only; signing/publication recheck the same role proof. */
       canRetry(event: Pick<EventData, "kind" | "tags">) {

@@ -173,18 +173,12 @@ function Dismissable({
               return {
                 content: next,
                 attachmentSourceId: latest.attachmentSourceId ?? latest.id,
-                textSourceId: latest.editId ?? latest.id,
               };
             };
             if (own) {
               // The message's chips stay, as the rewrite keeps their labels.
-              const { content, attachmentSourceId, textSourceId } = rewrite();
-              session.messages.edit(
-                row.id,
-                content,
-                attachmentSourceId,
-                textSourceId,
-              );
+              const { content, attachmentSourceId } = rewrite();
+              session.messages.edit(row.id, content, attachmentSourceId);
             } else await session.messages.editOwnedAgent(row.id, rewrite);
           } finally {
             sending.delete(row.id);

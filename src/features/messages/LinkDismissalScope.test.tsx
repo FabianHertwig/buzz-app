@@ -7,6 +7,7 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 import {
   messageTokenTags,
   readMessageTokens,
+  signMessageTokens,
   tokensTextDigest,
 } from "./message-tokens";
 import { useSyncExternalStore, type ComponentProps } from "react";
@@ -333,6 +334,41 @@ it("keeps a message's chips, items and all, bound to the rewritten text", async 
     "buzz-tokens-text",
     tokensTextDigest(edited(edit)),
   ]);
+});
+
+it("leaves out a chip an earlier edit removed", async () => {
+  const plan = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Plan",
+    owner: "example/plans",
+    items: [{ id: "i", text: "Ship it" }],
+  };
+  const text = `${content} for the Plan`;
+  const h = await fixture("viewer", "none", 1, text, undefined, (body) => [
+    ...messageTokenTags([plan]),
+    ["buzz-tokens-text", tokensTextDigest(body)],
+  ]);
+  await waitFor(() => expect(faces.at(-2)?.dismiss).toBeDefined());
+  // The composer's edit removes the chip and keeps its label as text.
+  await act(async () => {
+    signMessageTokens([], () =>
+      h.owner.session.messages.edit(h.original.id, text, h.original.id),
+    );
+  });
+  await waitFor(() => expect(h.published).toHaveLength(1));
+  await waitFor(() => expect(faces.at(-2)?.dismiss).toBeDefined());
+  await waitFor(async () => {
+    await act(async () => {
+      await faces.at(-2)?.dismiss?.();
+    });
+    expect(h.published).toHaveLength(2);
+  });
+  const edit = h.published[1];
+  expect(edited(edit)).toBe(`See <${url}> and ${url} for the Plan`);
+  expect(edit?.tags.some(([name]) => name?.startsWith("buzz-tokens"))).toBe(
+    false,
+  );
 });
 
 it("lets the verified owner of an agent dismiss its links", async () => {

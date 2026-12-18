@@ -189,14 +189,7 @@ export function useMessageEdit(session: ComposerSession, restore: () => void) {
         // Without the editor's chips, the edit keeps those its text names.
         const sourceId = current.attachmentSourceId ?? current.id;
         const publish = () =>
-          chips
-            ? session.messages.edit(target.id, content, sourceId)
-            : session.messages.edit(
-                target.id,
-                content,
-                sourceId,
-                current.editId ?? current.id,
-              );
+          session.messages.edit(target.id, content, sourceId);
         const id = chips ? signMessageTokens(chips.tokens, publish) : publish();
         submitted.current = id;
         setOperation(id);
