@@ -164,6 +164,10 @@ if that desktop app is up and running.
   smaller, move **Settings → Appearance → Profile picture size** between
   **Small** (default), **Medium** and **Large**. Interface size scales them with
   the text.
+- **Message toolbar delay** under **Settings → Appearance → Conversations**
+  is **Instant** by default. Choose **350 ms** or **700 ms** for a delay, or
+  **Never on hover** to keep hovering from opening the toolbar. Keyboard,
+  right-click and touch actions remain available immediately.
 - **Left Sidebar**: a stack of cards. The **Plugins** card includes your pinned
   plugin pages. Open **All plugins** to find other pages, pin or unpin a plugin,
   or reorder your pins. Then come **Solo**,

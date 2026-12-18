@@ -10,13 +10,28 @@ export function devicePreference(
   changedEvent: string,
   fallback = false,
 ) {
-  let unsavedPreference: boolean | undefined;
+  return deviceChoicePreference(
+    preferenceKey,
+    changedEvent,
+    fallback,
+    (saved) => saved === "on" || (fallback && saved !== "off"),
+    (enabled) => (enabled ? "on" : "off"),
+  );
+}
 
-  function read(): boolean {
+export function deviceChoicePreference<T extends boolean | number | string>(
+  preferenceKey: string,
+  changedEvent: string,
+  fallback: T,
+  parse: (saved: string | null) => T,
+  serialize: (value: T) => string = String,
+) {
+  let unsavedPreference: T | undefined;
+
+  function read(): T {
     if (unsavedPreference !== undefined) return unsavedPreference;
     try {
-      const saved = localStorage.getItem(preferenceKey);
-      return saved === "on" || (fallback && saved !== "off");
+      return parse(localStorage.getItem(preferenceKey));
     } catch {
       return fallback;
     }
@@ -42,11 +57,11 @@ export function devicePreference(
   function useSaveError() {
     return useSyncExternalStore(subscribe, unsaved);
   }
-  function set(enabled: boolean): string | null {
+  function set(value: T): string | null {
     let error: string | null = null;
-    unsavedPreference = enabled;
+    unsavedPreference = value;
     try {
-      localStorage.setItem(preferenceKey, enabled ? "on" : "off");
+      localStorage.setItem(preferenceKey, serialize(value));
       unsavedPreference = undefined;
     } catch {
       error = unsavedError;

@@ -65,6 +65,10 @@ import {
 } from "../features/search/message-sort-preference";
 import { macWebKit } from "../features/messages/mac-webkit";
 import { smoothWheelPreference } from "../features/messages/smooth-wheel-preference";
+import {
+  messageToolbarDelayPreference,
+  parseMessageToolbarDelay,
+} from "../features/messages/message-toolbar-delay-preference";
 import { SwitchPreferenceRow } from "../shared/design-system/ui/SwitchPreferenceRow";
 import {
   setOpenLinksInBrowser,
@@ -134,6 +138,8 @@ export function AppearanceSettings({
   const autocorrect = useMessageAutocorrectPreference();
   const smoothWheel = smoothWheelPreference.usePreference();
   const smoothWheelError = smoothWheelPreference.useSaveError();
+  const toolbarDelay = messageToolbarDelayPreference.usePreference();
+  const toolbarDelayError = messageToolbarDelayPreference.useSaveError();
   const markdownAsTyped = useMarkdownAsTypedPreference();
   const emoticons = useEmoticonPreference();
   const unreadFirst = useUnreadFirstPreference();
@@ -469,6 +475,28 @@ export function AppearanceSettings({
         </div>
         <div className="mt-4">
           <SettingsGroup>
+            <Select
+              variant="preference"
+              label="Message toolbar delay"
+              description="How long to hover over a message before its toolbar appears."
+              value={String(toolbarDelay)}
+              groups={[
+                {
+                  label: "Delay",
+                  options: [
+                    { value: "0", label: "Instant" },
+                    { value: "350", label: "350 ms" },
+                    { value: "700", label: "700 ms" },
+                    { value: "never", label: "Never on hover" },
+                  ],
+                },
+              ]}
+              onValueChange={(value) =>
+                messageToolbarDelayPreference.set(
+                  parseMessageToolbarDelay(value),
+                )
+              }
+            />
             <PreferenceRow
               title="Message timestamps"
               subtitle="Hidden times stay available to screen readers."
@@ -697,6 +725,19 @@ export function AppearanceSettings({
               onClick={() => appearance.setMessageWidth(messageWidth)}
             >
               Retry saving message width
+            </Button>
+          </ToastNotice>
+        )}
+        {active && toolbarDelayError && (
+          <ToastNotice
+            title="Message toolbar delay wasn’t saved"
+            description={toolbarDelayError}
+          >
+            <Button
+              size="sm"
+              onClick={() => messageToolbarDelayPreference.set(toolbarDelay)}
+            >
+              Retry saving message toolbar delay
             </Button>
           </ToastNotice>
         )}

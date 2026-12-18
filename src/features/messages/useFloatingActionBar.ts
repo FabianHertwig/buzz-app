@@ -162,7 +162,7 @@ export function useFloatingActionBar(
       // toolbar are pass-through geometry, never activation or hit surfaces.
       const bounds = contentBounds.current;
       if (
-        !hovered ||
+        !row.hasAttribute("data-actions-hovered") ||
         !bounds ||
         bounds.content.width <= 0 ||
         bounds.content.height <= 0 ||
@@ -208,15 +208,16 @@ export function useFloatingActionBar(
       return x >= left && x <= right;
     };
     // Compact activates across the row; Default uses painted message content.
-    const initialContent = row.querySelector(`:is(${contentSelector}):hover`);
-    let hovered =
-      ((compact ? row.matches(":hover") : !!initialContent) &&
+    const isHovered = () =>
+      ((compact
+        ? row.matches(":hover")
+        : !!row.querySelector(`:is(${contentSelector}):hover`)) &&
         !row.querySelector(
           ":is([data-media-timecode], [data-message-reactions]):hover",
         )) ||
       bar.matches(":hover");
+    let hoverRevealed = false;
     row.setAttribute("data-actions-hover-tracked", "");
-    row.toggleAttribute("data-actions-hovered", hovered);
     // Read modality with focus on every update: pointer focus must not pin the
     // bar when hover leaves, including after keyboard-to-pointer transitions.
     const keyboardFocus = () =>
@@ -236,7 +237,7 @@ export function useFloatingActionBar(
         '[aria-haspopup][aria-expanded="true"]',
       );
       const next =
-        hovered ||
+        hoverRevealed ||
         focused ||
         open ||
         ownsPopup ||
@@ -246,21 +247,18 @@ export function useFloatingActionBar(
       if (!next) row.removeAttribute("data-actions-revealed");
       setRevealed(next);
     };
-    const stopHover = observeMessageActionHover(
-      {
-        row,
-        bar,
-        scope: scrollScope,
-        hit,
-        retain: hoverTarget,
-        changed: (next) => {
-          hovered = next;
-          row.toggleAttribute("data-actions-hovered", next);
-          update();
-        },
+    const stopHover = observeMessageActionHover({
+      row,
+      bar,
+      scope: scrollScope,
+      hit,
+      isHovered,
+      retain: hoverTarget,
+      changed: (next) => {
+        hoverRevealed = next;
+        update();
       },
-      hovered,
-    );
+    });
     const focusIn = () => update();
     const focusOut = (event: FocusEvent) => {
       update(
@@ -289,7 +287,6 @@ export function useFloatingActionBar(
       stopHover();
       observer.disconnect();
       row.removeAttribute("data-actions-revealed");
-      row.removeAttribute("data-actions-hovered");
       row.removeAttribute("data-actions-hover-tracked");
     };
   }, [floating, compact, open, rowRef, barRef]);

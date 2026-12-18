@@ -1,11 +1,14 @@
+import { messageToolbarDelayPreference } from "./message-toolbar-delay-preference";
+
 type Point = { x: number; y: number };
 type Hover = {
   row: HTMLElement;
   bar: HTMLElement;
   scope?(): Element | null;
   hit(target: EventTarget | null): boolean;
+  isHovered(): boolean;
   retain(target: EventTarget | null, point: Point): boolean;
-  changed(hovered: boolean): void;
+  changed(revealed: boolean): void;
 };
 
 /** Native histories mark their scroller; embedded rows can live in any page. */
@@ -37,7 +40,8 @@ export function rememberMessagePointer(event: Event) {
   const document = event.target.ownerDocument;
   if (!document) return;
   pointers.set(document, {
-    target: event.target,
+    target:
+      (event as PointerEvent).pointerType === "touch" ? null : event.target,
     point: {
       x: Number(event.clientX),
       y: Number((event as PointerEvent).clientY),
@@ -78,21 +82,31 @@ function hoverOwner(document: Document) {
   const entries = new Map<Element, Hover>();
   const view = document.defaultView ?? window;
   let current: Hover | undefined;
+  let revealed = false;
   let origin: Point | undefined;
   let previous: Point | undefined;
   let closest: Point | undefined;
   let timer: number | undefined;
+  let pending: Hover | undefined;
+  let dwellTimer: number | undefined;
+  let delay = messageToolbarDelayPreference.read();
   const cancel = () => {
     view.clearTimeout(timer);
     timer = undefined;
   };
+  const setRevealed = (next: boolean) => {
+    if (!current || revealed === next) return;
+    revealed = next;
+    current.changed(next);
+  };
   const select = (next: Hover | undefined) => {
     cancel();
     if (current === next) return;
-    current?.changed(false);
+    current?.row.removeAttribute("data-actions-hovered");
+    setRevealed(false);
     current = next;
+    current?.row.setAttribute("data-actions-hovered", "");
     origin = previous = closest = pointers.get(document)?.point;
-    current?.changed(true);
   };
   const candidate = (target: EventTarget | null) => {
     for (
@@ -104,10 +118,70 @@ function hoverOwner(document: Document) {
       if (entry) return entry.hit(target) ? entry : undefined;
     }
   };
+  const stillOver = (entry: Hover) => {
+    const pointer = pointers.get(document);
+    if (!entry.row.isConnected) return false;
+    if (!pointer) return entry.isHovered();
+    const { target, point } = pointer;
+    return (
+      target !== null &&
+      candidate(document.elementFromPoint(point.x, point.y)) === entry
+    );
+  };
+  const cancelDwell = () => {
+    view.clearTimeout(dwellTimer);
+    dwellTimer = undefined;
+    pending = undefined;
+  };
+  const revealPending = () => {
+    const next = pending;
+    cancelDwell();
+    if (!next || next !== current) return;
+    if (stillOver(next)) setRevealed(true);
+    else select(undefined);
+  };
+  const startDwell = (next: Hover | undefined) => {
+    if (delay === "never" || pending === next) return;
+    cancelDwell();
+    if (!next) return;
+    pending = next;
+    dwellTimer = view.setTimeout(() => {
+      dwellTimer = undefined;
+      if (timer === undefined) revealPending();
+    }, delay);
+  };
+  const selectCandidate = (next: Hover | undefined, immediate = false) => {
+    select(next);
+    if (delay === "never") return;
+    if (!delay || immediate || revealed) {
+      cancelDwell();
+      setRevealed(true);
+      return;
+    }
+    startDwell(next);
+    if (pending && dwellTimer === undefined) revealPending();
+  };
+  const stopPreference = messageToolbarDelayPreference.subscribe(() => {
+    const next = messageToolbarDelayPreference.read();
+    if (next === delay) return;
+    delay = next;
+    if (delay === "never") {
+      cancelDwell();
+      setRevealed(false);
+    } else if (!delay && timer === undefined) {
+      revealPending();
+    } else if (pending) {
+      const entry = pending;
+      cancelDwell();
+      if (delay) startDwell(entry);
+    }
+  });
   const update = (event: PointerEvent, immediate = false) => {
     const point = { x: event.clientX, y: event.clientY };
     if (event.pointerType === "touch") {
       const { target } = event;
+      pointers.set(document, { target: null, point });
+      cancelDwell();
       if (
         target instanceof Node &&
         (current?.bar.contains(target) ||
@@ -122,8 +196,9 @@ function hoverOwner(document: Document) {
     const target =
       event.type === "pointerout" ? event.relatedTarget : event.target;
     pointers.set(document, { target, point });
+    const bypassDwell = immediate && (event.button === 2 || event.ctrlKey);
     if (current?.hit(target)) {
-      cancel();
+      selectCandidate(current, bypassDwell);
       origin = previous = closest = point;
       return;
     }
@@ -133,6 +208,7 @@ function hoverOwner(document: Document) {
       current?.retain(target, point)
     ) {
       cancel();
+      cancelDwell();
       previous = closest = point;
       return;
     }
@@ -168,27 +244,38 @@ function hoverOwner(document: Document) {
         ) {
           cancel();
           timer = view.setTimeout(
-            () => select(candidate(pointers.get(document)?.target ?? null)),
+            () =>
+              selectCandidate(
+                candidate(pointers.get(document)?.target ?? null),
+              ),
             MESSAGE_ACTION_TRAVEL_IDLE_MS,
           );
         }
+        if (delay) startDwell(candidate(target));
         previous = point;
         return;
       }
     }
-    select(candidate(target));
+    selectCandidate(candidate(target), bypassDwell);
   };
   const move = (event: PointerEvent) => update(event);
   const press = (event: PointerEvent) => update(event, true);
-  const clear = () => select(undefined);
+  const clear = () => {
+    cancelDwell();
+    select(undefined);
+  };
   const scroll = ({ target }: Event) => {
+    if (!(target instanceof Node)) return;
     if (
       timer !== undefined &&
       current &&
-      target instanceof Node &&
       (target.contains(current.row) || target.contains(current.bar))
     ) {
       clear();
+    }
+    if (pending && target.contains(pending.row) && !stillOver(pending)) {
+      if (current === pending) clear();
+      else cancelDwell();
     }
   };
   const events = ["pointerover", "pointerout", "pointermove"] as const;
@@ -198,16 +285,18 @@ function hoverOwner(document: Document) {
   document.addEventListener("scroll", scroll, true);
   view.addEventListener("blur", clear);
   return {
-    add(entry: Hover, initiallyHovered: boolean) {
+    add(entry: Hover) {
       entries.set(entry.row, entry);
-      if (initiallyHovered) {
-        if (!current) select(entry);
-        else if (current !== entry) entry.changed(false);
+      if (entry.isHovered() && (!delay || stillOver(entry))) {
+        if (!current) selectCandidate(entry);
+        else if (delay && timer !== undefined) startDwell(entry);
       }
       return () => {
         entries.delete(entry.row);
+        if (pending === entry) cancelDwell();
         if (current === entry) clear();
         if (entries.size) return;
+        stopPreference();
         for (const type of events)
           document.removeEventListener(type, move, true);
         document.removeEventListener("pointerdown", press, true);
@@ -221,15 +310,12 @@ function hoverOwner(document: Document) {
   };
 }
 
-export function observeMessageActionHover(
-  entry: Hover,
-  initiallyHovered: boolean,
-) {
+export function observeMessageActionHover(entry: Hover) {
   const document = entry.row.ownerDocument;
   let owner = documents.get(document);
   if (!owner) {
     owner = hoverOwner(document);
     documents.set(document, owner);
   }
-  return owner.add(entry, initiallyHovered);
+  return owner.add(entry);
 }

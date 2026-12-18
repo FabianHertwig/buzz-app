@@ -2,6 +2,7 @@ import { test, expect } from "./source-fixture.mjs";
 import { hoverMessage } from "./message-actions.mjs";
 import { settle, wheel, keyScroll } from "./timeline.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
+import { pauseClock } from "./clock.mjs";
 import { writeFile } from "node:fs/promises";
 
 test.use({ video: "on", viewport: { width: 620, height: 720 } });
@@ -12,6 +13,45 @@ const shown = (bar) =>
   expect
     .poll(() => bar.evaluate((node) => node.matches(":popover-open")))
     .toBe(true);
+
+test("an untouched message waits for its toolbar dwell and keeps immediate keyboard and right-click access", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem("buzz-message-toolbar-delay.v1", "on"),
+  );
+  await page.goto("/tests/fixtures/message-action-boundary.html");
+  const row = page.locator('[data-message-id="example-2"]');
+  const bar = actionsFor(row);
+  const buttons = bar.getByRole("button", { includeHidden: true });
+  const anchor = row.locator("[data-message-action-anchor]");
+  await expect(anchor).toBeVisible();
+  await expect(buttons).toHaveCount(0);
+  const box = await anchor.boundingBox();
+  await pauseClock(page);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(buttons.first()).toBeAttached();
+  await page.clock.runFor(349);
+  const open = () => bar.evaluate((node) => node.matches(":popover-open"));
+  expect(await open()).toBe(false);
+  await page.clock.runFor(1);
+  await shown(bar);
+  await page.mouse.move(600, 690);
+  await expect.poll(open).toBe(false);
+  await page.keyboard.press("Tab");
+  const reply = bar.getByRole("button", { name: "Reply", exact: true });
+  await reply.focus();
+  await expect(reply).toBeFocused();
+  await shown(bar);
+  await page.mouse.click(600, 690);
+  await expect.poll(open).toBe(false);
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, {
+    button: "right",
+  });
+  await expect(
+    page.getByRole("menuitem", { name: "Copy message" }),
+  ).toBeVisible();
+});
 
 async function hitTargets(header) {
   const targets = header.locator('button, [aria-label="Listed count"]');

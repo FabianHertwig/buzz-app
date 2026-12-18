@@ -6,9 +6,12 @@ import {
   inToolbarRoute,
   MESSAGE_ACTION_TRAVEL_IDLE_MS,
 } from "./messageActionHover";
+import { messageToolbarDelayPreference } from "./message-toolbar-delay-preference";
 afterEach(() => {
   vi.useRealTimers();
   document.body.replaceChildren();
+  Reflect.deleteProperty(document, "elementFromPoint");
+  localStorage.clear();
 });
 const point = (x: number, y: number) => ({
   clientX: x,
@@ -27,26 +30,25 @@ function setup() {
     node.dataset.messageId = id;
     node.append(content, bar);
     scope.append(node);
+    const changed = vi.fn();
     vi.spyOn(bar, "matches").mockImplementation(
-      (selector: string) => selector === ":popover-open",
+      (selector: string) =>
+        selector === ":popover-open" && changed.mock.lastCall?.[0] === true,
     );
     bar.getBoundingClientRect = () => new DOMRect(180, 100, 100, 40);
-    const changed = vi.fn();
     const hit = (target: EventTarget | null) =>
       target instanceof Element &&
       !target.closest("[data-message-reactions], [data-media-timecode]") &&
       (content.contains(target) || bar.contains(target));
     cleanups.push(
-      observeMessageActionHover(
-        {
-          row: node,
-          bar,
-          hit,
-          retain: (target) => hit(target) || target === node,
-          changed,
-        },
-        false,
-      ),
+      observeMessageActionHover({
+        row: node,
+        bar,
+        hit,
+        isHovered: () => false,
+        retain: (target) => hit(target) || target === node,
+        changed,
+      }),
     );
     return { node, content, bar, changed };
   }
@@ -63,6 +65,82 @@ function setup() {
       }),
   };
 }
+
+function delayedHover() {
+  vi.useFakeTimers();
+  messageToolbarDelayPreference.set(350);
+  const hit = vi.fn<() => Element | null>();
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: hit,
+  });
+  return { ...setup(), hit };
+}
+
+it("waits for a full dwell on the new row and keeps it through movement within that row", () => {
+  const { a, b, hit, close } = delayedHover();
+  try {
+    vi.advanceTimersByTime(200);
+    hit.mockReturnValue(b.content);
+    fireEvent.pointerMove(b.content, point(150, 160));
+    vi.advanceTimersByTime(200);
+    fireEvent.pointerMove(b.content, point(160, 160));
+    vi.advanceTimersByTime(149);
+    expect(a.changed).not.toHaveBeenCalled();
+    expect(b.changed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(b.changed).toHaveBeenLastCalledWith(true);
+  } finally {
+    close();
+  }
+});
+
+it.each(["leave", "scroll", "remove", "layout"])(
+  "does not reveal a stale pending toolbar after %s",
+  (action) => {
+    const { a, b, scope, hit, close } = delayedHover();
+    try {
+      hit.mockReturnValue(a.content);
+      vi.advanceTimersByTime(100);
+      if (action === "leave")
+        fireEvent.pointerOut(a.content, {
+          ...point(100, 200),
+          relatedTarget: null,
+        });
+      if (action === "scroll") {
+        hit.mockReturnValue(b.content);
+        fireEvent.scroll(scope);
+        hit.mockReturnValue(a.content);
+      }
+      if (action === "remove") a.node.remove();
+      if (action === "layout") hit.mockReturnValue(b.content);
+      vi.advanceTimersByTime(350);
+      expect(a.changed).not.toHaveBeenCalled();
+      expect(b.changed).not.toHaveBeenCalled();
+    } finally {
+      close();
+    }
+  },
+);
+
+it("keeps the travel grace within the next row's dwell", () => {
+  const { a, b, hit, close } = delayedHover();
+  try {
+    fireEvent.pointerDown(a.content, { ...point(100, 200), button: 2 });
+    expect(a.changed).toHaveBeenLastCalledWith(true);
+    hit.mockReturnValue(b.content);
+    fireEvent.pointerMove(b.content, point(150, 160));
+    vi.advanceTimersByTime(MESSAGE_ACTION_TRAVEL_IDLE_MS - 1);
+    expect(a.changed).toHaveBeenLastCalledWith(true);
+    vi.advanceTimersByTime(1);
+    expect(a.changed).toHaveBeenLastCalledWith(false);
+    expect(b.changed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(350 - MESSAGE_ACTION_TRAVEL_IDLE_MS);
+    expect(b.changed).toHaveBeenLastCalledWith(true);
+  } finally {
+    close();
+  }
+});
 it.each([
   "pause",
   "reverse",

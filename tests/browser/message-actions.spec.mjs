@@ -1301,6 +1301,9 @@ test("DM actions open the correct reply thread", async ({ page, app }) => {
 test.describe("touch", () => {
   test.use({ hasTouch: true, viewport: { width: 390, height: 850 } });
   test("opens the message menu without hover", async ({ page, app }) => {
+    await page.addInitScript(() =>
+      localStorage.setItem("buzz-message-toolbar-delay.v1", "never"),
+    );
     // This checks touch access, not live-append scrolling. Include the message
     // in initial history so open() settles its layout before the single tap.
     const event = app.append("primary", "alpha", "Touch menu check", false);

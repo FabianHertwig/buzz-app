@@ -5,6 +5,78 @@ import {
 import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 import { chooseDefaultSkinTone } from "./skin-tone.mjs";
+import { pauseClock } from "./clock.mjs";
+
+test("Never on hover keeps keyboard reactions and the right-click menu available", async ({
+  page,
+}) => {
+  await chooseDefaultSkinTone(page);
+  await page.goto("/tests/fixtures/emoji.html?reactions&single-reaction");
+  const row = page.locator("[data-message-id]").first();
+  const actions = row.getByRole("group", {
+    name: "Message actions",
+    includeHidden: true,
+  });
+  const open = () => actions.evaluate((bar) => bar.matches(":popover-open"));
+  const setDelay = (value) =>
+    page.evaluate((value) => {
+      const key = "buzz-message-toolbar-delay.v1";
+      localStorage.setItem(key, value);
+      window.dispatchEvent(new StorageEvent("storage", { key }));
+    }, value);
+
+  await hoverMessage(row);
+  await expect.poll(open).toBe(true);
+  await setDelay("never");
+  await expect.poll(open).toBe(false);
+
+  await page.mouse.move(0, 0);
+  await pauseClock(page);
+  await hoverMessage(row);
+  await page.clock.runFor(701);
+  expect(await open()).toBe(false);
+
+  await page.mouse.move(0, 0);
+  await setDelay("700");
+  await hoverMessage(row);
+  await page.clock.runFor(350);
+  expect(await open()).toBe(false);
+  await setDelay("never");
+  await page.clock.runFor(701);
+  expect(await open()).toBe(false);
+  await page.clock.resume();
+
+  await row.getByText("OK", { exact: true }).click({ button: "right" });
+  const menu = page.getByRole("menu");
+  await expect(
+    menu.getByRole("menuitem", { name: "Copy message" }),
+  ).toBeVisible();
+  await expect(
+    menu.getByRole("menuitem", { name: "Add reaction" }),
+  ).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+
+  await page.mouse.move(0, 0);
+  await page.keyboard.press("Tab");
+  const add = actions.getByRole("button", {
+    name: "Add reaction",
+    exact: true,
+  });
+  await add.focus();
+  await expect(add).toBeFocused();
+  await expect.poll(open).toBe(true);
+  await page.keyboard.press("Enter");
+  const search = page.locator('em-emoji-picker input[type="search"]');
+  await expect(search).toBeVisible();
+  await search.press("Escape");
+  await expect(search).toHaveCount(0);
+  await expect(add).toBeFocused();
+
+  const chip = row.getByRole("button", { name: /^👍:/ });
+  await chip.click();
+  await expect(chip).toHaveAttribute("aria-pressed", "true");
+});
 
 test("reaction plus opens a visible emoji-only picker, restores focus and publishes custom emoji", async ({
   page,

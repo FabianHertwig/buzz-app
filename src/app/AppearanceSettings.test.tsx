@@ -457,6 +457,34 @@ it("saves the clock, seconds, message timestamp and profile local time choices",
   );
 });
 
+it("defaults to an instant message toolbar and remembers the delay on this device", async () => {
+  const user = userEvent.setup();
+  const key = "buzz-message-toolbar-delay.v1";
+  const delay = () =>
+    screen.getByRole("combobox", { name: "Message toolbar delay" });
+  render(preferencesPage(), { wrapper: ToastProvider });
+  expect(delay()).toHaveTextContent("Instant");
+  for (const [value, choice] of [
+    ["350", "350 ms"],
+    ["700", "700 ms"],
+    ["never", "Never on hover"],
+  ] as const) {
+    await user.click(delay());
+    await user.click(await screen.findByRole("option", { name: choice }));
+    expect(localStorage.getItem(key)).toBe(value);
+    cleanup();
+    render(preferencesPage(), { wrapper: ToastProvider });
+    expect(delay()).toHaveTextContent(choice);
+  }
+  await user.click(delay());
+  await user.click(await screen.findByRole("option", { name: "Instant" }));
+  expect(delay()).toHaveTextContent("Instant");
+  cleanup();
+  localStorage.setItem(key, "600");
+  render(preferencesPage(), { wrapper: ToastProvider });
+  expect(delay()).toHaveTextContent("Instant");
+});
+
 it("switches contrast through the shared select and restores it", async () => {
   const appearance = createAppearance();
   render(

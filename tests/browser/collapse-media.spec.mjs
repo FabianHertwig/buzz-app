@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { test, expect } from "./fixture.mjs";
 import { hoverMessage } from "./message-actions.mjs";
+import { pauseClock } from "./clock.mjs";
 import { open, settle, wheel } from "./timeline.mjs";
 
 const mediaOrigin = "https://primary.example/media/";
@@ -253,7 +254,10 @@ test("reveals one control per group in the channel and in a thread reply", async
   page,
   app,
 }) => {
-  const { row, append } = await openMediaFixture(page, app);
+  await page.addInitScript(() =>
+    localStorage.setItem("buzz-message-toolbar-delay.v1", "700"),
+  );
+  const { row, append, history } = await openMediaFixture(page, app);
   const target = row(
     append(
       "Three stills",
@@ -262,9 +266,18 @@ test("reveals one control per group in the channel and in a thread reply", async
   );
   const hide = button(target, "Hide 3 images");
   await expect(target.locator(mediaPreview)).toHaveCount(3);
+  await settle(page, history);
+  await page.mouse.move(0, 0);
+  await pauseClock(page);
   await hoverMessage(target);
   await expect(hide).toHaveCount(1);
-  await expect.poll(() => opacity(hide)).toBe(1);
+  await hide.click({ trial: true });
+  const toolbar = target.locator("[data-message-actions]:popover-open");
+  await page.clock.runFor(699);
+  await expect(toolbar).toHaveCount(0);
+  await page.clock.runFor(1);
+  await expect(toolbar).toHaveCount(1);
+  await page.clock.resume();
   await hide.click();
   await expect(target.locator(mediaPreview)).toHaveCount(0);
   await button(target, "3 images").click();
@@ -285,6 +298,11 @@ test("reveals one control per group in the channel and in a thread reply", async
   });
   const replyRow = row(reply, thread);
   await expect(replyRow.locator(mediaPreview)).toHaveCount(2);
+  await page.evaluate(() => {
+    const key = "buzz-message-toolbar-delay.v1";
+    localStorage.setItem(key, "never");
+    window.dispatchEvent(new StorageEvent("storage", { key }));
+  });
   await hoverMessage(replyRow);
   const hideReply = button(replyRow, "Hide 2 photos and videos");
   await expect.poll(() => opacity(hideReply)).toBe(1);
