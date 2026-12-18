@@ -222,6 +222,7 @@ function DiffRailCard({
               content={sliced.patch}
               files={sliced.files}
               hideFileHeader
+              hideHunkSeparators
             />
           )}
         </span>

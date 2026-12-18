@@ -115,6 +115,7 @@ export function DiffViewer({
   viewType = "unified",
   visible = true,
   hideFileHeader = false,
+  hideHunkSeparators = false,
   splitLabels,
   selectedLines,
   scrollToSelected = false,
@@ -125,6 +126,7 @@ export function DiffViewer({
   viewType?: "unified" | "split";
   visible?: boolean | undefined;
   hideFileHeader?: boolean;
+  hideHunkSeparators?: boolean;
   splitLabels?: Readonly<{ old: string; new: string }> | undefined;
   selectedLines?: SelectedLineRange | undefined;
   /** Scroll the first selected line into view once the diff renders. */
@@ -143,6 +145,7 @@ export function DiffViewer({
       viewType={viewType}
       visible={visible}
       hideFileHeader={hideFileHeader}
+      hideHunkSeparators={hideHunkSeparators}
       splitLabels={splitLabels}
       selectedLines={selectedLines}
       scrollToSelected={scrollToSelected}
@@ -157,6 +160,7 @@ function ParsedDiff({
   viewType,
   visible,
   hideFileHeader,
+  hideHunkSeparators,
   splitLabels,
   selectedLines,
   scrollToSelected,
@@ -167,6 +171,7 @@ function ParsedDiff({
   viewType: "unified" | "split";
   visible: boolean;
   hideFileHeader: boolean;
+  hideHunkSeparators: boolean;
   splitLabels: Readonly<{ old: string; new: string }> | undefined;
   selectedLines?: SelectedLineRange | undefined;
   scrollToSelected: boolean;
@@ -240,6 +245,7 @@ function ParsedDiff({
               filePath === file.name &&
               file.type === "change")
           }
+          hideHunkSeparators={hideHunkSeparators}
           onFailure={() => setFailed(true)}
           themeType={themeType}
           viewType={viewType}
@@ -258,6 +264,7 @@ function PierreFile({
   lines,
   filePath,
   hideHeader,
+  hideHunkSeparators,
   onFailure,
   themeType,
   viewType,
@@ -271,6 +278,7 @@ function PierreFile({
   lines: FileData;
   filePath?: string | undefined;
   hideHeader: boolean;
+  hideHunkSeparators: boolean;
   onFailure: () => void;
   themeType: "light" | "dark";
   viewType: "unified" | "split";
@@ -383,6 +391,9 @@ function PierreFile({
             diffStyle: viewType,
             diffIndicators: "classic",
             disableFileHeader: hideHeader,
+            ...(hideHunkSeparators && {
+              unsafeCSS: "[data-separator] { display: none; }",
+            }),
             overflow: "scroll",
             tokenizeMaxLineLength: 2_000,
             onPostRender,
