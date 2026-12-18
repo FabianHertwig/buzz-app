@@ -564,6 +564,9 @@ type Runner = {
    * PENDING_LIMIT, when the last one came instead: its catch-up rereads all
    * it saw until its checkpoint passes that. */
   readonly pending: Map<string, Set<string> | number>;
+  /** Of those, the ones at or before their watch's checkpoint, which its
+   * history read starts past: its catch-up rechecks them first. */
+  readonly recheck: Map<string, RelayEvent[]>;
   /** Classifier jobs of muted-channels watches parked for the mutes. */
   readonly parked: Job[];
   /** Notes plugins left for its next turn, grouped by channel and targeted root. */
@@ -1917,6 +1920,7 @@ export class AgentRunners {
       transitioning: this.transitions.has(pubkey),
       held: new Map(),
       pending: new Map(),
+      recheck: new Map(),
       parked: [],
       notes: new Map(),
       mayHold: true,
@@ -3149,7 +3153,10 @@ export class AgentRunners {
             // full Interest cannot hold up the mentions, and the watch's own
             // checkpoint moves past it. A one-to-one DM stays a mention.
             const agent = this.host.agent(runner.key);
-            const events = window.events.filter(
+            const events = [
+              ...(runner.recheck.get(slug) ?? []),
+              ...window.events,
+            ].filter(
               (event) =>
                 inStream(stream, event) &&
                 (!stream.mentions ||
@@ -3328,7 +3335,8 @@ export class AgentRunners {
         trigger.type === "watch"
           ? !fanning?.done.has(trigger.slug) &&
             (!retry || trigger.slug === retry) &&
-            this.missed(runner, trigger)
+            (this.missed(runner, trigger) ||
+              (!!retry && !!runner.recheck.get(slug)?.includes(event)))
           : !fanning && !retry && answerable,
       );
       if (heard.held) {
@@ -3394,6 +3402,11 @@ export class AgentRunners {
       const channel = channelOf(event);
       if (retried instanceof Set && retried.delete(event.id) && !retried.size)
         runner.pending.delete(slug);
+      const recheck = runner.recheck
+        .get(slug)
+        ?.filter((kept) => kept !== event);
+      if (recheck?.length) runner.recheck.set(slug, recheck);
+      else runner.recheck.delete(slug);
       this.waitOnMutes(runner, event, waits.get(event));
       if (this.hasSeen(runner, event.id, channel)) continue;
       this.markSeen(runner, event.id, channel);
@@ -3935,6 +3948,12 @@ export class AgentRunners {
     slugs: readonly string[] = [],
   ) {
     for (const slug of slugs) {
+      const checkpoint = this.checkpoints[streamKey(runner.key, slug)];
+      if (checkpoint && event.created_at <= checkpoint.through) {
+        const recheck = runner.recheck.get(slug) ?? [];
+        if (!recheck.includes(event)) recheck.push(event);
+        runner.recheck.set(slug, recheck.slice(-PENDING_LIMIT));
+      }
       const ids = runner.pending.get(slug) ?? new Set<string>();
       if (typeof ids !== "number") ids.add(event.id);
       runner.pending.set(

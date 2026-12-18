@@ -17639,7 +17639,7 @@ describe("a muted-channels watch", () => {
             : [],
       );
     const chats = () => heard(f.run).length - muted().length;
-    return { ...f, post, muted, chats };
+    return { ...f, now, post, muted, chats };
   }
   afterEach(() => vi.useRealTimers());
 
@@ -17659,6 +17659,18 @@ describe("a muted-channels watch", () => {
     await settle();
     await settle();
     expect(f.muted()).toEqual(["waited", "live"]);
+  });
+
+  it("rechecks a live match from the second its checkpoint already covers once mutes are known", async () => {
+    const f = await muting(false);
+    f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+    f.post("same second", f.now);
+    await settle();
+    expect(f.muted()).toEqual([]);
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    await vi.waitFor(() => expect(f.muted()).toEqual(["same second"]));
+    await settle();
+    expect(f.muted()).toEqual(["same second"]);
   });
 
   it("goes back to polling every 30 seconds once the last event it waited on replays", async () => {
