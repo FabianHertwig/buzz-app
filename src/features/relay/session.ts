@@ -369,6 +369,11 @@ export function createRelaySession(
   let closed = false;
   // Thread views share the store's clock; thread() shadows `options`.
   const storeNow = options.now;
+  const sessionPerfNow = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+  const sessionCreatedAt = sessionPerfNow();
   const storeCachedOnly = !!options.cachedOnly;
   const lifetime = new AbortController();
   let uploadLifetime = new AbortController();
@@ -5467,6 +5472,66 @@ export function createRelaySession(
       subscribeMuted: (listener) =>
         sidebarPreferences.queries.subscribe(listener),
     });
+  const isBadgeReady = () => {
+    const list = channels.queries.list();
+    if (
+      list.status !== "ready" ||
+      list.coverage === "partial" ||
+      list.rosterAsOf === undefined
+    )
+      return false;
+    if (list.channels.some((channel) => channel.metadataPending)) return false;
+    const pref = sidebarPreferences.queries.snapshot();
+    return (
+      (pref.status === "ready" && !pref.cached) || pref.status === "unsupported"
+    );
+  };
+  let nipRsReadyMs: number | undefined;
+  const checkNipRsReady = () => {
+    if (nipRsReadyMs !== undefined) return false;
+    const rs = reads.snapshot();
+    if (
+      (rs.capability === "unsupported" || rs.completeness !== "unknown") &&
+      isBadgeReady()
+    ) {
+      nipRsReadyMs = Math.max(
+        0,
+        Math.round(sessionPerfNow() - sessionCreatedAt),
+      );
+      return true;
+    }
+    return false;
+  };
+  const shadowTiming = () => {
+    checkNipRsReady();
+    return {
+      ...(nipRsReadyMs !== undefined ? { nipRsReadyMs } : {}),
+      nipRsCalcSamples: unread.foldSamples(),
+      nipRsPublishSamples: reads.publishSamples(),
+    };
+  };
+  const subscribeNipRsReady = (listener: () => void) => {
+    if (checkNipRsReady()) return () => {};
+    let done = false;
+    const check = () => {
+      if (done || !checkNipRsReady()) return;
+      done = true;
+      stopReads();
+      stopList();
+      stopPrefs();
+      listener();
+    };
+    const stopReads = reads.subscribe(check);
+    const stopList = channels.queries.subscribeList(check, { traffic: false });
+    const stopPrefs = sidebarPreferences.queries.subscribe(check);
+    return () => {
+      if (done) return;
+      done = true;
+      stopReads();
+      stopList();
+      stopPrefs();
+    };
+  };
   const shadowComparer =
     relayActivity && activityMode !== "off"
       ? createShadowComparer({
@@ -5509,22 +5574,7 @@ export function createRelaySession(
             channels.queries.subscribeList(listener, { traffic: false }),
           subscribePreferences: (listener) =>
             sidebarPreferences.queries.subscribe(listener),
-          badgeReady: () => {
-            const list = channels.queries.list();
-            if (
-              list.status !== "ready" ||
-              list.coverage === "partial" ||
-              list.rosterAsOf === undefined
-            )
-              return false;
-            if (list.channels.some((channel) => channel.metadataPending))
-              return false;
-            const pref = sidebarPreferences.queries.snapshot();
-            return (
-              (pref.status === "ready" && !pref.cached) ||
-              pref.status === "unsupported"
-            );
-          },
+          badgeReady: isBadgeReady,
           ...(options.badgeGates && transport?.viewer && transport.scope
             ? (() => {
                 const gates = options.badgeGates;
@@ -5568,6 +5618,7 @@ export function createRelaySession(
                   carryover: relayActivity.isCarried ? "done" : "held",
                   summary: shadowComparer.snapshot(),
                   health: relayActivity.healthSnapshot(),
+                  timing: shadowTiming(),
                   recentMismatches: shadowComparer.recentMismatches(),
                 }),
                 subscribe: (listener) => {
@@ -5590,9 +5641,11 @@ export function createRelaySession(
                     listener();
                   });
                   const stopComparer = shadowComparer.subscribe(listener);
+                  const stopNipRsReady = subscribeNipRsReady(listener);
                   return () => {
                     stopStore();
                     stopComparer();
+                    stopNipRsReady();
                   };
                 },
               }
@@ -5605,8 +5658,9 @@ export function createRelaySession(
                   relay: "unsupported",
                   carryover: "held",
                   summary: emptyShadowSummary(),
+                  timing: shadowTiming(),
                 }),
-                subscribe: () => () => {},
+                subscribe: (listener) => subscribeNipRsReady(listener),
               },
         )
       : undefined;

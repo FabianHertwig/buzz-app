@@ -11,6 +11,7 @@ import {
   totals,
 } from "./activity-relay-fixture";
 import {
+  aggregateShadowHealth,
   compareUnread,
   createShadowComparer,
   createShadowReportRegistry,
@@ -1219,4 +1220,61 @@ it("groups shadow reports per communityOrigin and keeps per-community health mon
   stopBeta2();
   expect(registry.communities()).toEqual([]);
   registry.dispose();
+});
+
+it("aggregates NIP-RS vs relay timing stats across sessions", () => {
+  const health = aggregateShadowHealth(
+    [
+      {
+        writes: {
+          applied: 1,
+          blocked: 0,
+          invalid: 0,
+          unknown: 0,
+          held: 0,
+          dropped: 0,
+        },
+        reads: { since: 2, fill: 0, reset: 0, failures: 0, retryAfter: 0 },
+        settleSamples: [100],
+        readSamples: [40, 80],
+        firstReadyMs: 120,
+        firstReadyKind: "since",
+      },
+      {
+        writes: {
+          applied: 1,
+          blocked: 0,
+          invalid: 0,
+          unknown: 0,
+          held: 0,
+          dropped: 0,
+        },
+        reads: { since: 0, fill: 1, reset: 0, failures: 0, retryAfter: 0 },
+        settleSamples: [200],
+        readSamples: [160],
+        firstReadyMs: 310,
+        firstReadyKind: "fill",
+      },
+    ],
+    [
+      {
+        nipRsReadyMs: 450,
+        nipRsCalcSamples: [1.5, 4.5],
+        nipRsPublishSamples: [300],
+      },
+      {
+        nipRsReadyMs: 920,
+        nipRsCalcSamples: [9.5],
+        nipRsPublishSamples: [500, 900],
+      },
+    ],
+  );
+  expect(health.timing).toEqual({
+    relayReadyMs: 310,
+    relayStart: "fill",
+    nipRsReadyMs: 920,
+    relayReadMs: { count: 3, p50: 80, p95: 160 },
+    nipRsCalcMs: { count: 3, p50: 4.5, p95: 9.5 },
+    nipRsPublishMs: { count: 3, p50: 500, p95: 900 },
+  });
 });

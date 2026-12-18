@@ -987,9 +987,16 @@ export function createUnread({
       overlayRefs.set(id, list);
     }
   }
+  const foldSamples: number[] = [];
+  const FOLD_SAMPLES_MAX = 200;
+  const perfNow = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
   function folded(channelId: string) {
     let rows = foldedRows.get(channelId);
     if (!rows) {
+      const startedAt = perfNow();
       indexEvidence();
       const own = foldRows.get(channelId) ?? [];
       // The overlays of its rows, and those of the overlays (a deleted edit).
@@ -1015,6 +1022,10 @@ export function createUnread({
           agentOwner: profiles?.owner && agentOwner,
         },
       );
+      const elapsedMs =
+        Math.round(Math.max(0, perfNow() - startedAt) * 100) / 100;
+      foldSamples.push(elapsedMs);
+      if (foldSamples.length > FOLD_SAMPLES_MAX) foldSamples.shift();
       foldedRows.set(channelId, rows);
     }
     return rows;
@@ -6056,6 +6067,8 @@ export function createUnread({
       // of backing off.
       return { kind: "wait" };
     },
+    /** Rolling client-side channel fold durations (ms) for NIP-RS unread calculation. */
+    foldSamples: () => freezeArray([...foldSamples]),
     /** Host-only carryover signal: fires when repair or a thread lookup batch
      * finishes or fails, so carryover waits on the engine instead of a timer. */
     subscribeEvidence(listener: () => void) {

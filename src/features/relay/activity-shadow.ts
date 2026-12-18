@@ -221,11 +221,34 @@ export function sumShadowSummaries(
 
 export type ShadowRelayStatus = "unsupported" | ActivityStatus;
 export type ShadowCarryoverStatus = "held" | "done";
+export type ShadowRelayStartKind = "fill" | "since";
+
+export type ShadowLatencyStats = Readonly<{
+  count: number;
+  p50: number;
+  p95: number;
+}>;
+
+export type ShadowTiming = Readonly<{
+  relayReadyMs?: number;
+  relayStart?: ShadowRelayStartKind;
+  nipRsReadyMs?: number;
+  relayReadMs: ShadowLatencyStats;
+  nipRsCalcMs: ShadowLatencyStats;
+  nipRsPublishMs: ShadowLatencyStats;
+}>;
+
+export type ShadowTimingSamples = Readonly<{
+  nipRsReadyMs?: number;
+  nipRsCalcSamples?: readonly number[];
+  nipRsPublishSamples?: readonly number[];
+}>;
 
 export type ShadowHealth = Readonly<{
   writes: ActivityHealthSnapshot["writes"];
   reads: ActivityHealthSnapshot["reads"];
-  settleMs: Readonly<{ count: number; p50: number; p95: number }>;
+  settleMs: ShadowLatencyStats;
+  timing?: ShadowTiming;
 }>;
 
 const ZERO_WRITES: ActivityHealthSnapshot["writes"] = {
@@ -257,14 +280,65 @@ function sumCounts<T extends Record<string, number>>(
   return total as T;
 }
 
-export function aggregateShadowHealth(
-  snapshots: readonly ActivityHealthSnapshot[],
-): ShadowHealth {
-  const samples = snapshots
-    .flatMap((snap) => [...snap.settleSamples])
-    .sort((a, b) => a - b);
+function summarizeLatency(raw: readonly number[]): ShadowLatencyStats {
+  const samples = [...raw].sort((a, b) => a - b);
   const percentile = (p: number) =>
     samples[Math.max(0, Math.ceil((p / 100) * samples.length) - 1)] ?? 0;
+  return Object.freeze({
+    count: samples.length,
+    p50: percentile(50),
+    p95: percentile(95),
+  });
+}
+
+export function aggregateShadowHealth(
+  snapshots: readonly ActivityHealthSnapshot[],
+  timingSamples: readonly ShadowTimingSamples[] = [],
+): ShadowHealth {
+  const hasTiming =
+    timingSamples.length > 0 ||
+    snapshots.some(
+      (snap) =>
+        snap.readSamples !== undefined ||
+        snap.firstReadyMs !== undefined ||
+        snap.firstReadyKind !== undefined,
+    );
+  let timing: ShadowTiming | undefined;
+  if (hasTiming) {
+    const relayReadyValues = snapshots.flatMap((snap) =>
+      snap.firstReadyMs !== undefined ? [snap.firstReadyMs] : [],
+    );
+    const nipRsReadyValues = timingSamples.flatMap((sample) =>
+      sample.nipRsReadyMs !== undefined ? [sample.nipRsReadyMs] : [],
+    );
+    const relayStart: ShadowRelayStartKind | undefined = snapshots.some(
+      (snap) => snap.firstReadyKind === "fill",
+    )
+      ? "fill"
+      : snapshots.some((snap) => snap.firstReadyKind === "since")
+        ? "since"
+        : undefined;
+    timing = Object.freeze({
+      ...(relayReadyValues.length > 0
+        ? { relayReadyMs: Math.max(...relayReadyValues) }
+        : {}),
+      ...(relayStart ? { relayStart } : {}),
+      ...(nipRsReadyValues.length > 0
+        ? { nipRsReadyMs: Math.max(...nipRsReadyValues) }
+        : {}),
+      relayReadMs: summarizeLatency(
+        snapshots.flatMap((snap) => [...(snap.readSamples ?? [])]),
+      ),
+      nipRsCalcMs: summarizeLatency(
+        timingSamples.flatMap((sample) => [...(sample.nipRsCalcSamples ?? [])]),
+      ),
+      nipRsPublishMs: summarizeLatency(
+        timingSamples.flatMap((sample) => [
+          ...(sample.nipRsPublishSamples ?? []),
+        ]),
+      ),
+    });
+  }
   return Object.freeze({
     writes: Object.freeze(
       sumCounts(
@@ -278,11 +352,10 @@ export function aggregateShadowHealth(
         snapshots.map((snap) => snap.reads),
       ),
     ),
-    settleMs: Object.freeze({
-      count: samples.length,
-      p50: percentile(50),
-      p95: percentile(95),
-    }),
+    settleMs: summarizeLatency(
+      snapshots.flatMap((snap) => [...snap.settleSamples]),
+    ),
+    ...(timing ? { timing } : {}),
   });
 }
 
@@ -306,6 +379,7 @@ export type ShadowSessionReport = Readonly<{
   carryover: ShadowCarryoverStatus;
   summary: ShadowSummary;
   health?: ActivityHealthSnapshot;
+  timing?: ShadowTimingSamples;
   recentMismatches?: readonly ShadowDiagnosticMismatch[];
 }>;
 
@@ -381,10 +455,13 @@ function buildReport(
         ? "done"
         : "held",
     ...sumShadowSummaries(entries.map((entry) => entry.summary)),
-    health: aggregateShadowHealth([
-      retiredHealth,
-      ...entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
-    ]),
+    health: aggregateShadowHealth(
+      [
+        retiredHealth,
+        ...entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
+      ],
+      entries.flatMap((entry) => (entry.timing ? [entry.timing] : [])),
+    ),
   });
 }
 
