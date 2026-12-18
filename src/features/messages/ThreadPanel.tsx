@@ -2937,7 +2937,7 @@ function ThreadMessages({
     const content = element?.querySelector("[data-thread-rows]");
     const end = element?.querySelector("[data-thread-end]");
     if (!active || !initialPositioned || !element || !content || !end) return;
-    const observer = new ResizeObserver(() => {
+    const syncGeometry = () => {
       const previous = resizePosition.current;
       if (!previous || !element.clientHeight || jumpingToLatest.current) return;
       if (
@@ -2969,14 +2969,35 @@ function ThreadMessages({
         if (target) olderAnchor.current.top = target.top;
       }
       captureResizePosition();
-    });
+    };
+    const observer = new ResizeObserver(syncGeometry);
     observer.observe(element);
     observer.observe(content);
     observer.observe(end);
-    return () => observer.disconnect();
+    const list = virtualizeReplies ? listRef.current : null;
+    let listHeight = list?.style.height;
+    const listObserver =
+      list && typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            if (list.style.height === listHeight) return;
+            listHeight = list.style.height;
+            syncGeometry();
+          })
+        : undefined;
+    if (list && listObserver) {
+      listObserver.observe(list, {
+        attributes: true,
+        attributeFilter: ["style"],
+      });
+    }
+    return () => {
+      observer.disconnect();
+      listObserver?.disconnect();
+    };
   }, [
     active,
     initialPositioned,
+    virtualizeReplies,
     captureResizePosition,
     selectedOffset,
     followEnd,
@@ -3072,6 +3093,7 @@ function ThreadMessages({
     );
     type PreparedReplyItem = {
       row: ChannelMessage;
+      previousSibling: ChannelMessage | undefined;
       nextRow: ChannelMessage | undefined;
       continuation: boolean;
       previousOwnsSurface: boolean;
@@ -3125,6 +3147,7 @@ function ThreadMessages({
       previousParent = parent;
       items.push({
         row,
+        previousSibling,
         nextRow,
         continuation,
         previousOwnsSurface,
@@ -3137,6 +3160,7 @@ function ThreadMessages({
     const renderItem = (item: PreparedReplyItem) => {
       const {
         row,
+        previousSibling,
         nextRow,
         continuation,
         previousOwnsSurface,

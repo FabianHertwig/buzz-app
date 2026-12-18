@@ -617,3 +617,165 @@ it("pins returning Back/Forward anchors and off-screen own-send replies in virtu
 
   expect(scrolledIds).toContain(sentReply.id);
 });
+
+it("keeps a restored reading anchor aligned when Virtua updates list height before paint", async () => {
+  const root = makeMessage(1, "Thread root", 100);
+  const replies = Array.from({ length: 200 }, (_, index) =>
+    makeMessage(index + 2, `Reply ${index + 1}`, 200 + index, root.id),
+  );
+  const returningAnchor = replies[150];
+  if (!returningAnchor) throw new Error("Expected fixture reply");
+  const harness = createHarness(root, replies);
+
+  let scrollHeight = 2000;
+  let anchorTop = 40;
+  let scrollTop = 600;
+  const controller = new AbortController();
+  const navigation = {
+    signal: controller.signal,
+    traversal: true,
+    target: {
+      kind: "conversation" as const,
+      channelId: "channel",
+      messageId: root.id,
+      threadRootId: root.id,
+    },
+    focus: "content" as const,
+    interrupted: false,
+    complete: vi.fn(),
+    position: (place: string) =>
+      place === "thread"
+        ? {
+            anchor: {
+              id: returningAnchor.id,
+              top: 40,
+              ancestors: [],
+            },
+          }
+        : undefined,
+    savePosition: vi.fn(),
+  };
+
+  const { container } = render(
+    <ThreadPanel
+      active
+      session={harness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={root.id}
+      navigation={navigation as never}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  await settleVirtualizer();
+
+  const region = screen.getByRole("region", { name: "Thread messages" });
+  const list = container.querySelector("ol");
+  const anchorRow = container.querySelector<HTMLElement>(
+    `[data-message-id="${returningAnchor.id}"]`,
+  );
+  if (!list || !anchorRow) throw new Error("Expected virtualized list and row");
+
+  Object.defineProperty(region, "clientHeight", {
+    configurable: true,
+    get: () => 600,
+  });
+  Object.defineProperty(region, "scrollHeight", {
+    configurable: true,
+    get: () => scrollHeight,
+  });
+  Object.defineProperty(region, "scrollTop", {
+    configurable: true,
+    get: () => scrollTop,
+    set: (value: number) => {
+      const delta = value - scrollTop;
+      scrollTop = value;
+      anchorTop -= delta;
+    },
+  });
+  vi.spyOn(region, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        top: 0,
+        bottom: 600,
+        left: 0,
+        right: 800,
+        width: 800,
+        height: 600,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect,
+  );
+  vi.spyOn(list, "getBoundingClientRect").mockImplementation(
+    () =>
+      ({
+        top: 0,
+        bottom: scrollHeight,
+        left: 0,
+        right: 800,
+        width: 800,
+        height: scrollHeight,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect,
+  );
+  let sawAnchor = false;
+  for (const item of Array.from(list.children)) {
+    const containsAnchor = item.contains(anchorRow);
+    const afterAnchor = sawAnchor;
+    if (containsAnchor) sawAnchor = true;
+    vi.spyOn(item, "getBoundingClientRect").mockImplementation(() => {
+      const top = containsAnchor
+        ? anchorTop
+        : afterAnchor
+          ? anchorTop + 100
+          : -200;
+      const height = 80;
+      return {
+        top,
+        bottom: top + height,
+        left: 0,
+        right: 800,
+        width: 800,
+        height,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  }
+  for (const row of container.querySelectorAll<HTMLElement>(
+    "[data-message-id]",
+  )) {
+    vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => {
+      const top = row === anchorRow ? anchorTop : -200;
+      const height = 80;
+      return {
+        top,
+        bottom: top + height,
+        left: 0,
+        right: 800,
+        width: 800,
+        height,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      } as DOMRect;
+    });
+  }
+
+  fireEvent.wheel(region);
+  const beforeScrollTop = scrollTop;
+  scrollHeight = 2127;
+  anchorTop += 127;
+  await act(async () => {
+    list.style.height = "2127px";
+  });
+
+  expect(scrollTop).toBe(beforeScrollTop + 127);
+  expect(anchorTop).toBe(40);
+});
