@@ -116,6 +116,35 @@ describe("host commands", () => {
     );
     expect(clicked).toEqual([]);
 
+    // From a non-row sidebar control (e.g. a section toggle between rows), step from its position.
+    const sectionToggle = document.createElement("button");
+    sectionToggle.textContent = "Section";
+    const c2El = document.querySelector('[data-channel-id="c2"]');
+    c2El?.parentElement?.insertBefore(sectionToggle, c2El);
+    sectionToggle.focus();
+    expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);
+    expect(document.activeElement).toBe(c2El);
+    sectionToggle.focus();
+    expect(pluginCtx.commands.run("sidebar.focusPrev")).toBe(true);
+    expect(document.activeElement).toBe(
+      document.querySelector('[data-channel-id="c1"]'),
+    );
+    sectionToggle.remove();
+
+    // Non-conversation sidebar card rows are also stepped.
+    const cardBody = document.createElement("div");
+    cardBody.setAttribute("data-contribution-body", "");
+    const cardRow = document.createElement("button");
+    cardRow.textContent = "Plugin destination";
+    cardBody.append(cardRow);
+    document.getElementById("shell-navigation")?.append(cardBody);
+    (
+      document.querySelector('[data-channel-id="c3"]') as HTMLElement | null
+    )?.focus();
+    expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);
+    expect(document.activeElement).toBe(cardRow);
+    cardBody.remove();
+
     // From outside the sidebar, sidebar.focusNext starts on the active row.
     (document.activeElement as HTMLElement | null)?.blur();
     expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);

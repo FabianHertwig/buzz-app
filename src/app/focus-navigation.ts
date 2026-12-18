@@ -126,7 +126,7 @@ function isUsableSidebarItem(el: HTMLElement) {
 }
 
 const SIDEBAR_ROWS =
-  "button[data-channel-id], button[data-solo-channel-id], button[data-solo-destination-id], button[data-sidebar-row-id]";
+  "button[data-channel-id], button[data-solo-channel-id], button[data-solo-destination-id], button[data-sidebar-row-id], [data-contribution-body] button:not([aria-haspopup]), [data-contribution-body] a[href]";
 
 /** The active conversation row in the sidebar, else the first visible sidebar item. */
 export function sidebarActiveTarget() {
@@ -147,14 +147,39 @@ export function sidebarActiveTarget() {
 export function sidebarStepTarget(direction: 1 | -1) {
   const sidebar = sidebarContainer();
   if (!sidebar) return undefined;
-  const rows = [...sidebar.querySelectorAll<HTMLElement>(SIDEBAR_ROWS)].filter(
-    isUsableSidebarItem,
-  );
+  const matched = [
+    ...sidebar.querySelectorAll<HTMLElement>(SIDEBAR_ROWS),
+  ].filter(isUsableSidebarItem);
+  const rows =
+    matched.length > 0
+      ? matched
+      : [...sidebar.querySelectorAll<HTMLElement>("a[href], button")].filter(
+          isUsableSidebarItem,
+        );
   if (rows.length === 0) return undefined;
   const active = document.activeElement;
-  const focusedIndex =
-    active instanceof HTMLElement ? rows.indexOf(active) : -1;
-  if (focusedIndex !== -1) return rows[focusedIndex + direction];
+  if (active instanceof HTMLElement && sidebar.contains(active)) {
+    const focusedIndex = rows.findIndex(
+      (row) => row === active || row.contains(active),
+    );
+    if (focusedIndex !== -1) return rows[focusedIndex + direction];
+    if (direction === 1) {
+      return rows.find(
+        (row) =>
+          (active.compareDocumentPosition(row) &
+            Node.DOCUMENT_POSITION_FOLLOWING) !==
+          0,
+      );
+    }
+    return [...rows]
+      .reverse()
+      .find(
+        (row) =>
+          (active.compareDocumentPosition(row) &
+            Node.DOCUMENT_POSITION_PRECEDING) !==
+          0,
+      );
+  }
   const current = rows.find(
     (row) => row.getAttribute("aria-current") === "page",
   );
