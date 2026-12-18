@@ -611,6 +611,7 @@ export function createChannelStore(
   const mediaIntents: string[] = [];
   let hydration: Promise<void> | undefined;
   let hydrating = false;
+  let flushHydratedProfiles: (() => void) | undefined;
   let revealHydration: (() => void) | undefined;
   let initialHydration = new Promise<void>((resolve) => {
     revealHydration = resolve;
@@ -1090,6 +1091,7 @@ export function createChannelStore(
    * replaces the snapshot too (a cached head adopted on revisit is re-read).
    * `noticeHead` is false when its newest notices are already being read. */
   function adoptHead(state: WindowState, head: Head, noticeHead = true) {
+    if (head.restored) flushHydratedProfiles?.();
     state.events = head.events;
     state.aheadFull = undefined;
     // A head read with its newest notices needs no second read of them.
@@ -2097,6 +2099,13 @@ export function createChannelStore(
       reveal?.();
     let full = false;
     const pendingProfiles = new Map<string, RelayEvent>();
+    const flushPendingProfiles = () => {
+      if (disposed || generation !== epoch || !pendingProfiles.size) return;
+      const flushed = [...pendingProfiles.values()];
+      pendingProfiles.clear();
+      directory.accept(flushed);
+    };
+    flushHydratedProfiles = flushPendingProfiles;
     let sliceStarted = performance.now();
     try {
       while (records.length) {
@@ -2249,10 +2258,11 @@ export function createChannelStore(
             if (newer(previous, profileEvent) === profileEvent)
               pendingProfiles.set(profileEvent.pubkey, profileEvent);
           }
-          if (initial && pendingProfiles.size) {
-            const flushed = [...pendingProfiles.values()];
-            pendingProfiles.clear();
-            directory.accept(flushed);
+          if (
+            (initial || windows.has(record.channelId)) &&
+            pendingProfiles.size
+          ) {
+            flushPendingProfiles();
             if (
               disposed ||
               generation !== epoch ||
@@ -2279,8 +2289,9 @@ export function createChannelStore(
         }
       }
     } finally {
-      if (!disposed && generation === epoch && pendingProfiles.size)
-        directory.accept([...pendingProfiles.values()]);
+      if (flushHydratedProfiles === flushPendingProfiles)
+        flushHydratedProfiles = undefined;
+      flushPendingProfiles();
     }
   }
   function queueRosterRemoval(id: string, removal: RosterRemoval) {

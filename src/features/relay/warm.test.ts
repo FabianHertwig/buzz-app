@@ -449,4 +449,57 @@ describe("roster warming", () => {
     await vi.waitFor(() => expect(storedRow?.refreshedAt).toBe(clock));
     third.store.dispose();
   });
+
+  it("flushes restored head profiles before an open channel adopts the head across a yield", async () => {
+    const alice = keypair();
+    const message = signed(alice, {
+      kind: 9,
+      created_at: 20,
+      tags: [["h", "a"]],
+      content: "hello from alice",
+    });
+    const aliceProfile = profile(alice, { name: "Alice" });
+    const nowSpy = vi.spyOn(performance, "now");
+    let fakeNow = 0;
+    nowSpy.mockImplementation(() => {
+      fakeNow += 20;
+      return fakeNow;
+    });
+    const disk = memoryDisk([
+      {
+        channelId: "a",
+        savedAt: Date.now() - 1000,
+        events: [...empty("a"), message],
+        profiles: [aliceProfile],
+      },
+    ]);
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    const session = createRelaySession(wire.transport, {
+      readStateFloor: () => 0,
+      prepared: true,
+      persistence: disk,
+    });
+    let observedProfileName: string | undefined;
+    const unsubscribe = session.session.channels.subscribeWindow("a", () => {
+      if (session.session.channels.window("a").rows.length > 0) {
+        observedProfileName = session.session.profiles
+          .snapshot()
+          .get(alice.pubkey)?.name;
+      }
+    });
+    try {
+      session.session.channels.ensureList();
+      wire.next().respond(discovery(["a"]));
+      await flush();
+      session.session.channels.ensure("a");
+      await vi.waitFor(() =>
+        expect(session.session.channels.window("a").rows).toHaveLength(1),
+      );
+      expect(observedProfileName).toBe("Alice");
+    } finally {
+      unsubscribe();
+      session.dispose();
+      nowSpy.mockRestore();
+    }
+  });
 });
