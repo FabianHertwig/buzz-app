@@ -355,7 +355,7 @@ it.each([
   },
 );
 
-it("lets an admin appoint a maintainer on a grants-capable relay", async () => {
+it("lets an admin grant and revoke Maintainer on a grants-capable relay", async () => {
   const user = userEvent.setup();
   const calls = broker({
     member: () => Response.json({ accepted: true }),
@@ -381,18 +381,39 @@ it("lets an admin appoint a maintainer on a grants-capable relay", async () => {
   read.mockResolvedValue([
     snapshot([...roster, ["grant", member, "maintainer"]]),
   ]);
-  await user.click(
-    within(await screen.findByRole("alertdialog")).getByRole("button", {
-      name: "Make maintainer",
-    }),
+  const grant = await screen.findByRole("alertdialog");
+  expect(grant).toHaveTextContent(
+    "They get the Maintainer grant. Their community role stays Member.",
   );
-  expect(calls.find((c) => c.route === "member")?.body).toEqual({
-    action: "grant",
-    pubkey: member,
-    grant: "maintainer",
-    enabled: true,
-  });
+  await user.click(
+    within(grant).getByRole("button", { name: "Make maintainer" }),
+  );
   expect(await screen.findByText(/Member · Maintainer/)).toBeVisible();
+  await user.click(
+    screen.getAllByRole("button", { name: /^Actions for / })[0] as HTMLElement,
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Remove maintainer" }),
+  );
+  read.mockResolvedValue([snapshot(roster)]);
+  const revoke = await screen.findByRole("alertdialog");
+  expect(revoke).toHaveTextContent(
+    "They lose the Maintainer grant. Their community role stays Member.",
+  );
+  await user.click(
+    within(revoke).getByRole("button", { name: "Remove maintainer" }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByText(/Member · Maintainer/)).toBeNull(),
+  );
+  expect(calls.filter((c) => c.route === "member").map((c) => c.body)).toEqual(
+    [true, false].map((enabled) => ({
+      action: "grant",
+      pubkey: member,
+      grant: "maintainer",
+      enabled,
+    })),
+  );
   expect(calls.some(({ route }) => route === "settings")).toBe(false);
 });
 

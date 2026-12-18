@@ -466,9 +466,9 @@ function Members({
                 : pending.action === "promote"
                   ? "Admins can invite people and remove members."
                   : pending.action === "appoint-maintainer"
-                    ? "Maintainers can create shared channels when creation is limited."
+                    ? "They get the Maintainer grant. Their community role stays Member."
                     : pending.action === "remove-maintainer"
-                      ? "They will no longer be able to create shared channels when creation is limited."
+                      ? "They lose the Maintainer grant. Their community role stays Member."
                       : "They will no longer be able to invite people or manage members."
           }
           pending={busy}
