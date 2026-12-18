@@ -763,8 +763,9 @@ it("preserves unaffected channels when another channel receives an edit or delet
   ).toBeUndefined();
 });
 
-it("ensures edited original authors only from newly accepted kind 40003 edits", async () => {
-  const ensured: string[][] = [];
+it("applies an owner's edit to an agent message once the agent's profile loads", async () => {
+  const loadedOwners = new Map<string, string>();
+  const profileListeners = new Set<() => void>();
   const channels: ChannelQueries = {
     list: () => ({ status: "ready" as const, channels: initial }),
     subscribeList: () => () => {},
@@ -797,27 +798,31 @@ it("ensures edited original authors only from newly accepted kind 40003 edits", 
     viewer,
     profiles: {
       snapshot: () => new Map(),
-      subscribe: () => () => {},
-      ensure: async (pubkeys) => {
-        ensured.push([...pubkeys]);
+      subscribe(listener) {
+        profileListeners.add(listener);
+        return () => profileListeners.delete(listener);
       },
+      ensure: async (pubkeys) => {
+        if (pubkeys.includes(other)) loadedOwners.set(other, peer);
+        for (const listener of profileListeners) listener();
+      },
+      owner: (pubkey) => loadedOwners.get(pubkey),
     },
   });
   owners.push(unread);
 
-  const original = event(other, "room", BASE + 1);
-  unread.accept([original]);
-  await Promise.resolve();
-  expect(ensured).toEqual([]);
+  const root = event(viewer, "room", BASE);
+  const original = replyTo(other, "room", BASE + 1, root, mention);
+  unread.accept([root, original]);
+  const preview = () => unread.capability.activity("room").items?.[0]?.preview;
+  expect(preview()).toBe(original.content);
 
-  const editByPeer = event(peer, "room", BASE + 2, [["e", original.id]], 40003);
-  unread.accept([editByPeer]);
-  await Promise.resolve();
-  expect(ensured).toEqual([[other]]);
-
-  unread.accept([event(peer, "room", BASE + 3)]);
-  await Promise.resolve();
-  expect(ensured).toEqual([[other]]);
+  const editByOwner = {
+    ...event(peer, "room", BASE + 2, [["e", original.id]], 40003),
+    content: "edited by owner",
+  };
+  unread.accept([editByOwner]);
+  await vi.waitFor(() => expect(preview()).toBe("edited by owner"));
 });
 
 it("invalidates cached Inbox channels when lookup or witness cap eviction drops another channel's lookup", async () => {
