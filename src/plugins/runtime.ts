@@ -266,6 +266,8 @@ export class PluginRuntime {
           webhookGateway: entry.plugin.manifest.host?.webhookGateway === true,
           deviceSettingWrites:
             entry.plugin.manifest.host?.deviceSettingWrites === true,
+          pluginSettingWrites:
+            entry.plugin.manifest.host?.pluginSettingWrites === true,
           secretSlots: Object.freeze(
             (entry.plugin.manifest.host?.secrets ?? [])
               .slice(0, 16)

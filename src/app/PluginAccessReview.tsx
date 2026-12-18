@@ -463,17 +463,34 @@ function hostDeclarations(
       ? [
           {
             key: "deviceSettingWrites",
-            signature:
-              "Device settings: change Buzz's and plugins' preferences",
-            title: "Device settings:",
-            label: "Change Buzz and plugin settings on this device",
-            hint: "Can change Buzz's appearance, clock, name and conversation preferences, and other plugins' preferences, as if you changed them in Settings.",
+            signature: "Device settings: change Buzz's own preferences",
+            title: "Buzz settings:",
+            label: "Change Buzz settings on this device",
+            hint: "Can change Buzz's appearance, clock, name and conversation preferences, as if you changed them in Settings.",
             icon: GearIcon,
             details: (
               <p className="m-0">
-                These are the settings your agents can change for you, including
-                ones other plugins add. Every plugin can read them; this lets
-                the plugin change them too.
+                These are the settings your agents can change for you. Every
+                plugin can read them; this lets the plugin change them too.
+              </p>
+            ),
+          },
+        ]
+      : []),
+    ...(manifest.host?.pluginSettingWrites
+      ? [
+          {
+            key: "pluginSettingWrites",
+            signature: "Plugin settings: change other plugins' preferences",
+            title: "Plugin settings:",
+            label: "Change other plugins' settings on this device",
+            hint: "Can change the preferences other plugins offer, as if you changed them yourself.",
+            icon: GearIcon,
+            details: (
+              <p className="m-0">
+                Plugins can offer their preferences to your agents. Every plugin
+                can read them, and each plugin can change its own; this lets the
+                plugin change other plugins' too.
               </p>
             ),
           },

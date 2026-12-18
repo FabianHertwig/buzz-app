@@ -485,6 +485,7 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
       name: id,
       apiVersion: 1 as const,
       ...(id === "example.writer" && { host: { deviceSettingWrites: true } }),
+      ...(id === "example.mover" && { host: { pluginSettingWrites: true } }),
     },
     source: "external" as const,
     enabled: true,
@@ -498,9 +499,10 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
     "example.2fa",
     "appearance",
     "example.writer",
+    "example.mover",
   ];
   runtime.reconcile(ids.map((id) => plugin(id)));
-  await vi.waitFor(() => expect(scopes.size).toBe(4));
+  await vi.waitFor(() => expect(scopes.size).toBe(5));
   const service = (id: string) => scopes.get(id)?.reflect.get("deviceSettings");
   const rows = service("example.rows-plus");
 
@@ -546,23 +548,30 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
   );
   localStorage.removeItem("full");
 
-  // Every plugin reads other plugins' settings; only one with the write
-  // grant changes them, as install review says.
+  // Every plugin reads other plugins' settings and changes its own; changing
+  // another plugin's needs host.pluginSettingWrites, and Buzz's needs
+  // host.deviceSettingWrites, as install review says.
   const writer = service("example.writer");
+  const mover = service("example.mover");
   const reader = service("example.2fa");
   expect(reader.get("example.rows_plus.compact").value).toBe(true);
   expect(reader.list().map((state: { key: string }) => state.key)).toContain(
     "example.rows_plus.compact",
   );
   expect(() => reader.set("example.rows_plus.compact", false)).toThrow(
-    "Declare host.deviceSettingWrites",
+    "Declare host.pluginSettingWrites",
   );
-  expect(() => rows.set("example.rows_plus.compact", false)).toThrow(
-    "Declare host.deviceSettingWrites",
+  expect(() => writer.set("example.rows_plus.compact", false)).toThrow(
+    "Declare host.pluginSettingWrites",
   );
   expect(settings.get("example.rows_plus.compact").value).toBe(true);
-  expect(writer.set("example.rows_plus.compact", false).value).toBe(false);
+  expect(rows.set("example.rows_plus.compact", false).value).toBe(false);
+  expect(mover.set("example.rows_plus.compact", true).value).toBe(true);
+  expect(mover.set("example.rows_plus.compact", false).value).toBe(false);
   expect(compact).toBe(false);
+  expect(() => mover.set("appearance.mode", "dark")).toThrow(
+    "Declare host.deviceSettingWrites",
+  );
   expect(writer.set("appearance.mode", "dark").value).toBe("dark");
 
   // Every plugin ID makes a key, digits leading a segment included.

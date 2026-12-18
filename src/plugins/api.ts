@@ -141,10 +141,12 @@ export type PluginManifest = Readonly<{
      * gateway a community advertises, signed as the signed-in user. Desktop
      * only. */
     webhookGateway?: boolean;
-    /** `deviceSettings.set` may change Buzz's preferences on this device,
-     * other plugins' registered ones included. Every plugin can read and
-     * subscribe to them without it. */
+    /** `deviceSettings.set` may change Buzz's own preferences on this
+     * device. Every plugin can read and subscribe to them without it. */
     deviceSettingWrites?: boolean;
+    /** `deviceSettings.set` may change preferences other plugins register.
+     * A plugin changes its own without it. */
+    pluginSettingWrites?: boolean;
     /** `agents.instructionBlocks` may read the instruction blocks the
      * owner's local agents carry into their turns: their instructions and
      * `core` memory, team sections, a Solo chat's Canvas and every active
@@ -174,6 +176,7 @@ declare module "@deepseek-ai/cordis" {
       secretSlots?: readonly string[];
       webhookGateway?: boolean;
       deviceSettingWrites?: boolean;
+      pluginSettingWrites?: boolean;
       agentInstructionReads?: boolean;
       /** Derived from an approved `host.processes[].agentEnv` grant in the manifest. */
       agentEnv?: boolean;

@@ -267,6 +267,7 @@ const KNOWN_GRANTS = new Set([
   "publicImages",
   "publicPages",
   "deviceSettingWrites",
+  "pluginSettingWrites",
   "agentInstructionReads",
   "webhookGateway",
 ]);
@@ -315,7 +316,10 @@ function hostOf(raw: unknown): Listing["host"] | null {
     ...(host.publicImages ? ["Load images from any public website"] : []),
     ...(host.publicPages ? ["Read link previews from any public website"] : []),
     ...(host.deviceSettingWrites
-      ? ["Change Buzz and plugin settings on this device"]
+      ? ["Change Buzz settings on this device"]
+      : []),
+    ...(host.pluginSettingWrites
+      ? ["Change other plugins' settings on this device"]
       : []),
     ...(host.webhookGateway
       ? ["Create, list and delete your webhooks in a community"]

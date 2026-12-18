@@ -149,6 +149,10 @@ pub struct HostGrants {
     /// Every plugin can read them without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_setting_writes: bool,
+    /// `deviceSettings.set` may change preferences other plugins register.
+    /// A plugin changes its own without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_setting_writes: bool,
     /// `agents.instructionBlocks` may read the instruction blocks the owner's
     /// local agents carry into their turns, their memory included.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3875,6 +3879,21 @@ mod tests {
         );
         writes["host"]["deviceSettingWrites"] = serde_json::json!("true");
         assert!(serde_json::from_value::<Manifest>(writes).is_err());
+        assert!(!old.host.as_ref().unwrap().plugin_setting_writes);
+        let mut others = manifest.clone();
+        others["host"]["pluginSettingWrites"] = serde_json::json!(false);
+        let parsed: Manifest = serde_json::from_value(others.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), manifest);
+        others["host"]["pluginSettingWrites"] = serde_json::json!(true);
+        let parsed: Manifest = serde_json::from_value(others.clone()).unwrap();
+        assert!(parsed.host.as_ref().unwrap().plugin_setting_writes);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), others);
+        assert_ne!(
+            artifact_from_text(&manifest.to_string(), "export const x = 1".into()).unwrap(),
+            artifact_from_text(&others.to_string(), "export const x = 1".into()).unwrap()
+        );
+        others["host"]["pluginSettingWrites"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<Manifest>(others).is_err());
         assert!(!old.host.as_ref().unwrap().agent_instruction_reads);
         let mut reads = manifest.clone();
         reads["host"]["agentInstructionReads"] = serde_json::json!(false);

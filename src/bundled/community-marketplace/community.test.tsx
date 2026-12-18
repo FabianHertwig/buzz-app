@@ -281,9 +281,10 @@ describe("communityListing", () => {
         { secrets: [{ id: "api" }] },
         "Use saved credentials for network requests",
       ],
+      [{ deviceSettingWrites: true }, "Change Buzz settings on this device"],
       [
-        { deviceSettingWrites: true },
-        "Change Buzz and plugin settings on this device",
+        { pluginSettingWrites: true },
+        "Change other plugins' settings on this device",
       ],
       [
         { webhookGateway: true },

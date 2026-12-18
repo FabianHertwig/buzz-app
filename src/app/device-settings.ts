@@ -66,10 +66,11 @@ const SETTING_ID = /^[a-z][a-z0-9_]*$/;
 
 /** Provides the registry to plugins as `deviceSettings`, with Buzz's own
  * settings and those plugins register. Every plugin can read and subscribe
- * to all of them, other plugins' included, and register its own; only one
- * whose runtime-issued owner carries the manifest's `host.deviceSettingWrites`
- * can `set` any of them, and install review says so. Returns the service and
- * the registry, which agents' settings tools also use. */
+ * to all of them, other plugins' included, and register and `set` its own.
+ * Setting Buzz's needs `host.deviceSettingWrites`, and another plugin's needs
+ * `host.pluginSettingWrites`, each checked on the runtime-issued owner and
+ * shown by install review. Returns the service and the registry, which
+ * agents' settings tools also use. */
 export function provideDeviceSettings(
   ctx: Context,
   appearance: Appearance,
@@ -128,10 +129,27 @@ export function provideDeviceSettings(
     }
     set(key: unknown, value: unknown) {
       const owner = this.ctx.pluginOwner;
-      if (!isIssuedOwner(owner) || owner?.deviceSettingWrites !== true)
-        throw new Error(
-          "Declare host.deviceSettingWrites in the plugin manifest to change Buzz settings",
-        );
+      const issued = isIssuedOwner(owner) ? owner : undefined;
+      if (coreKeys.has(key as string)) {
+        if (issued?.deviceSettingWrites !== true)
+          throw new Error(
+            "Declare host.deviceSettingWrites in the plugin manifest to change Buzz settings",
+          );
+      } else {
+        // Whose it is comes from who registered it, not from its key.
+        const holder = contributions
+          .snapshot()
+          .find((contribution) => contribution.definition.key === key);
+        if (
+          holder &&
+          (!issued ||
+            (holder.pluginId !== issued.id &&
+              issued.pluginSettingWrites !== true))
+        )
+          throw new Error(
+            "Declare host.pluginSettingWrites in the plugin manifest to change other plugins' settings",
+          );
+      }
       return settings.set(key, value);
     }
     register(setting: PluginSetting) {

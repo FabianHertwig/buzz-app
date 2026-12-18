@@ -538,8 +538,9 @@ export type PluginDeviceSettings = DeviceSettings &
 declare module "@deepseek-ai/cordis" {
   interface Context {
     /** Buzz's device settings to plugins: `list`, `get`, `set`, `subscribe`
-     * and `register`. `set` throws unless the manifest declares
-     * `host.deviceSettingWrites`. Read with `ctx.reflect.get("deviceSettings")`
+     * and `register`. `set` throws on Buzz's settings unless the manifest
+     * declares `host.deviceSettingWrites`, and on another plugin's unless it
+     * declares `host.pluginSettingWrites`. Read with `ctx.reflect.get("deviceSettings")`
      * so older hosts return `undefined`, and check for `register`, which
      * older hosts lack. */
     deviceSettings?: PluginDeviceSettings;
