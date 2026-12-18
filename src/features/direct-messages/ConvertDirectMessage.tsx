@@ -145,10 +145,15 @@ export function ConvertDirectMessage({
     ]);
     setBusy(true);
     setError("");
+    // Whether the held notice belongs to the command this attempt signed. One
+    // left by an earlier attempt names a command whose result is unknown.
+    let signedHere = false;
     try {
       const command = await run(id, channelName, active, async (command) => {
-        // A second attempt signs a new command; its notice replaces the first.
-        dropNotice();
+        // A second attempt signs a new command with its own notice. The
+        // first one's conversion may still have landed: the stored
+        // conversion decides whether its notice is sent.
+        handOffNotice();
         if (!outbox.sendHeld) return;
         let release = () => {};
         let refuse = () => {};
@@ -164,6 +169,7 @@ export function ConvertDirectMessage({
           release,
           refuse,
         };
+        signedHere = true;
         // In storage before the conversion is published, so stopping in
         // between cannot lose the explanation. A save that fails stops here:
         // the conversion cannot be undone, and its notice would never send.
@@ -193,7 +199,11 @@ export function ConvertDirectMessage({
       // Only a refusal means no conversion. An uncertain result keeps the
       // notice held: converting again checks, then releases or replaces it,
       // and leaving hands it to the check against the stored conversion.
-      if (reason instanceof PublishRejected) dropNotice();
+      // A refusal answers only for the command signed here. Finding the
+      // conversation already converted says nothing about an earlier
+      // attempt's command, which may be the one that converted it.
+      if (reason instanceof PublishRejected && signedHere) dropNotice();
+      else if (reason instanceof AlreadyConverted) handOffNotice();
       if (active.aborted) return;
       // Nothing is left to convert: leave, don't offer a button that can
       // only repeat the refusal.

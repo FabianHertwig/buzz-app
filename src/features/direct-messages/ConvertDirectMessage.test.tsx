@@ -492,6 +492,29 @@ it("still posts the notice when the dialog closes on an uncertain conversion tha
   expect(dismiss).not.toHaveBeenCalled();
 });
 
+it("still posts the notice when a retry under another name finds it already converted", async () => {
+  const user = userEvent.setup();
+  const { session, held, dismiss, publish } = setup(true, true);
+  const close = vi.fn();
+  render(<ConvertDirectMessage session={session} id={id} close={close} />);
+  const name = screen.getByRole("textbox", { name: /Name/ });
+  await user.type(name, "launch");
+  await user.click(screen.getByRole("button", { name: "Convert to channel" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "may have gone through",
+  );
+  expect(held[0]?.published).toBe(false);
+  // The first attempt did convert it. Trying again under another name is
+  // told so, which says nothing against the first attempt's notice.
+  await user.clear(name);
+  await user.type(name, "other");
+  await user.click(screen.getByRole("button", { name: "Convert to channel" }));
+  await waitFor(() => expect(close).toHaveBeenCalled());
+  expect(publish).toHaveBeenCalledOnce();
+  await waitFor(() => expect(held[0]?.published).toBe(true));
+  expect(dismiss).not.toHaveBeenCalled();
+});
+
 it("keeps the conversion line out of message groups and Up-arrow edit", () => {
   const command = "c".repeat(64);
   const fold = (content: string, at: number, tags: string[][]) =>
