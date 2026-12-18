@@ -1,6 +1,6 @@
 import {
   useCallback,
-  useId,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -238,7 +238,6 @@ export function ChannelThreadRows({
   const [popped, setPopped] = useState(false);
   // Not saved: each opening starts with every thread.
   const [unreadOnly, setUnreadOnly] = useState(false);
-  const switchId = useId();
   const seeAll = useRef<HTMLDivElement>(null);
   const card = `threads:${channelId}`;
   const { listed, hidden, hiddenUnread, firstHiddenUnread } = useMemo(
@@ -264,6 +263,7 @@ export function ChannelThreadRows({
       className={`${styles.threads} ${activityStyles.activityList}`}
       data-threads-all={data}
     >
+      <EnsureStarters session={session} threads={threads} />
       {filtered.map((thread) => (
         <li
           key={thread.rootId}
@@ -286,14 +286,10 @@ export function ChannelThreadRows({
   const unreadOnlyToggle = anyUnread && (
     <span className={styles.threadsUnreadOnly}>
       <Switch
-        id={switchId}
-        aria-label="Unread only"
+        label="Unread only"
         checked={unreadOnly}
         onCheckedChange={setUnreadOnly}
       />
-      <label htmlFor={switchId} className="text-caption text-subtle">
-        Unread only
-      </label>
     </span>
   );
   const popOut = !narrow || !subnav;
@@ -345,13 +341,6 @@ export function ChannelThreadRows({
           onOpenChange={(open) => {
             setPopped(open);
             if (!open) setUnreadOnly(false);
-            else
-              void session.profiles
-                .ensure(
-                  [...new Set(threads.map((thread) => thread.authorId))],
-                  "background",
-                )
-                .catch(() => {});
           }}
         >
           <PopoverPopup
@@ -450,6 +439,27 @@ export function ThreadRow({
 }
 
 const NO_AGENTS: readonly string[] = Object.freeze([]);
+
+/** Fetches the thread starters' profiles while a full list is shown, wide or
+ * narrow, so its rows show names rather than key prefixes. */
+function EnsureStarters({
+  session,
+  threads,
+}: {
+  session: RelaySession;
+  threads: readonly FollowedThread[];
+}) {
+  const authors = [...new Set(threads.map((thread) => thread.authorId))]
+    .sort()
+    .join(",");
+  useEffect(() => {
+    if (!authors) return;
+    void session.profiles
+      .ensure(authors.split(","), "background")
+      .catch(() => {});
+  }, [session, authors]);
+  return null;
+}
 
 /** One thread in the full list, as Activity lists a conversation's threads:
  * who started it, when it was last active, and its name in up to two lines.
