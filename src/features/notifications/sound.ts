@@ -40,7 +40,7 @@ export const CATEGORY_SOUND_LABELS: Record<NotificationCategory, string> = {
   direct: "Direct messages",
   mention: "@Mentions",
   thread: "Thread replies",
-  agent: "Solo chat completions",
+  agent: "Chat completions",
 };
 export const RECOMMENDED_SOUND_BY_CATEGORY: Record<
   NotificationCategory,

@@ -142,7 +142,7 @@ export function BestieChooser({
           description ??
           (firstAgent
             ? "Buzz is better with your agents. Create one to get started."
-            : "Choose the agent you want close at hand. Your Bestie gets a pinned DM and is selected for new Solo chats.")
+            : "Choose the agent you want close at hand. Your Bestie gets a pinned DM and is selected for new chats.")
         }
         action={
           <div className="flex w-full max-w-sm flex-col items-center gap-3">

@@ -2696,7 +2696,7 @@ export function ChannelInventory({
                           ) : section.key === "solo" ? (
                             <IconButton
                               size="compact"
-                              aria-label="New Solo chat"
+                              aria-label="New chat"
                               title="New chat"
                               icon={<PlusIcon size={15} strokeWidth={2.5} />}
                               onClick={() => newChat()}

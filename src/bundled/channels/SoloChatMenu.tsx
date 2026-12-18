@@ -2,6 +2,7 @@ import { useSoloNavigation } from "../../features/channel-navigation/solo-naviga
 import { useSyncExternalStore, type ReactNode } from "react";
 import { conversionLabel } from "../../features/solo/conversion";
 import { canConvertToChannel } from "../../features/solo/ConvertToChannel";
+import { SOLO_HIDDEN } from "../../features/solo/demo-hidden";
 import { canShareConversation } from "../../features/solo/share";
 import { canEditLifetime } from "../../features/solo/Lifetime";
 import type { ChannelLifecycleAction } from "../../features/relay/channel-lifecycle-protocol";
@@ -161,7 +162,8 @@ export function SoloChatMenuItems({
           communityOrigin={splitPartition(session.scope)?.communityOrigin}
         />
       )}
-      {active &&
+      {!SOLO_HIDDEN &&
+        active &&
         !regions.managed.has(channel.id) &&
         onConvert &&
         canConvertToChannel(session, channel) && (

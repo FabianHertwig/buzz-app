@@ -56,7 +56,7 @@ export function ForwardedMessage({
     ? reference.channelType === "dm"
       ? "Direct message"
       : reference.channelType === "solo"
-        ? "Solo chat"
+        ? "Chat"
         : `#${reference.name}`
     : "Private conversation";
   return (

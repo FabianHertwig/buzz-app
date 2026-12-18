@@ -16,7 +16,7 @@ export function DefaultLifetimeSettings({ scope }: { scope: string }) {
     <SettingsGroup>
       <Select
         variant="preference"
-        label="New Solo chats"
+        label="New chats"
         description="Chats you start with New chat in this community begin with this lifetime. You can change it in a chat’s settings."
         value={ttlSeconds === undefined ? "ongoing" : String(ttlSeconds)}
         valueLabel={

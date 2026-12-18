@@ -35,7 +35,7 @@ export function AgentCompletionNotifications({
           const name = agentName(services, work.agent);
           void services.notifications.admit(
             "agent",
-            "Solo chat completions",
+            "Chat completions",
             {
               sourceKey: completionSourceKey(work),
               target,

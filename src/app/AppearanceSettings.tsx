@@ -472,7 +472,7 @@ export function AppearanceSettings({
                       label: "Timestamps",
                       options: [
                         { value: "show", label: "Show" },
-                        { value: "hide-solo", label: "Hide in Solo chats" },
+                        { value: "hide-solo", label: "Hide in chats" },
                         { value: "hide", label: "Hide" },
                       ],
                     },
@@ -540,7 +540,7 @@ export function AppearanceSettings({
             />
             <PreferenceRow
               title="Follow-up behavior"
-              subtitle="In Solo, send follow-ups immediately or queue them until the agent finishes its previous response."
+              subtitle="In chats, send follow-ups immediately or queue them until the agent finishes its previous response."
               trailing={
                 <Select
                   variant="compact"

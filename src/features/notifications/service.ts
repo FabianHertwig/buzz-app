@@ -86,7 +86,7 @@ const categories = Object.freeze([
   { key: "mention", label: "Mentions" },
   { key: "direct", label: "Direct messages" },
   { key: "thread", label: "Thread replies" },
-  { key: "agent", label: "Solo chat completions" },
+  { key: "agent", label: "Chat completions" },
   { key: OWN_AGENT_MESSAGES, label: "Messages from your agents" },
 ]);
 const builtIn = (category: string) =>

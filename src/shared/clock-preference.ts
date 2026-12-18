@@ -181,7 +181,7 @@ export const clockSettings = [
   clockSetting("messageTimestamps", {
     key: "clock.message_timestamps",
     description:
-      "Message times: show, hide in Solo chats, or hide. Hidden times stay available to screen readers.",
+      "Message times: show, hide in chats, or hide. Hidden times stay available to screen readers.",
     schema: { type: "string", enum: ["show", "hide-solo", "hide"] },
   }),
   clockSetting("localTimeDetails", {

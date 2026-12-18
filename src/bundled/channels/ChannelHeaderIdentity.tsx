@@ -2,6 +2,7 @@ import type { ComponentProps } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
+import { SOLO_HIDDEN } from "../../features/solo/demo-hidden";
 import { SoloChatTitle } from "../../features/solo/SoloChatTitle";
 import { ChannelMemberAvatars } from "./ChannelMemberAvatars";
 import styles from "./ChannelHeaderIdentity.module.css";
@@ -32,7 +33,7 @@ const manageAccess = Object.freeze({
  * the name of a control that opens it. Returns one of four shared, frozen
  * objects so a list subscription can select it without re-rendering. */
 export function memberAccess(channel: AccessChannel | undefined) {
-  const solo = channel?.channelType === "solo";
+  const solo = !SOLO_HIDDEN && channel?.channelType === "solo";
   const readOnly =
     channel?.viewerRole === "guest" ||
     (channel?.readOnly && channel.joinRole === "guest");

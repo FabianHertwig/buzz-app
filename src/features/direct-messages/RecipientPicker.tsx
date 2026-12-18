@@ -59,7 +59,7 @@ const destinationKind = (channel: RecipientChannel) =>
   channel.kind === "dm"
     ? "Group DM"
     : channel.kind === "solo"
-      ? "Solo chat"
+      ? "Chat"
       : channel.private
         ? "Private channel"
         : "Channel";

@@ -66,7 +66,7 @@ export const threadPlacementSetting = {
     "Where new threads open: inline over the conversation, or in a tab in the side pane or the main pane. Inline also opens profiles and link panels over the view they were opened from.",
   schema: { type: "string", enum: ["side", "main", "inline"] },
   applies:
-    "New openings only; open tabs stay where they are, Solo threads always open in the side pane, and under inline calls, canvases and apps still open as tabs.",
+    "New openings only; open tabs stay where they are, chat threads always open in the side pane, and under inline calls, canvases and apps still open as tabs.",
   read: () => ({
     value: threadPlacementPreference(),
     unsaved:

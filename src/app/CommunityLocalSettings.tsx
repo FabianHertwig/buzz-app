@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CommunityDialog } from "../features/communities/CommunityDialog";
 import { CommunityRepositoriesSettings } from "./CommunityRepositoriesSettings";
 import { DefaultLifetimeSettings } from "../features/solo/DefaultLifetimeSettings";
+import { SOLO_HIDDEN } from "../features/solo/demo-hidden";
 import { relayPartition } from "../features/relay/partition";
 import type { Communities, Membership } from "../features/communities/service";
 import { communityDestination } from "../features/communities/destination";
@@ -168,7 +169,7 @@ export function CommunityLocalSettings({
           )}
         </SettingsGroup>
       </form>
-      {viewer && (
+      {viewer && !SOLO_HIDDEN && (
         <div className="mt-section-gap">
           <DefaultLifetimeSettings scope={relayPartition(address, viewer)} />
         </div>

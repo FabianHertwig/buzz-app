@@ -110,7 +110,7 @@ export function FocusDialog({
       description={
         on
           ? `Focusing until ${focusUntilLabel(state.until as number)}`
-          : "Only Solo chats show and alert you until Focus ends."
+          : "Only chats show and alert you until Focus ends."
       }
       actions={
         on ? (

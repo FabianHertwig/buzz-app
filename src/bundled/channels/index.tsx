@@ -7,6 +7,7 @@ import { teamSidebarSource } from "./TeamSidebarSource";
 import { StartLinkedChat, canStartLinkedChatFrom } from "./StartLinkedChat";
 import { ChannelCompletion } from "./ChannelCompletion";
 import { channelQuery } from "./channel-query";
+import { SOLO_HIDDEN } from "../../features/solo/demo-hidden";
 import { isChannelRoute } from "../../features/channel-navigation/routes";
 import type { PluginModule } from "../../plugins/api";
 import { ChannelsPage } from "./ChannelsPage";
@@ -123,22 +124,23 @@ export const apply: PluginModule["apply"] = (ctx) => {
   );
   const relay = ctx.relay;
   const navigator = ctx.navigation;
-  ctx.conversation.registerMessageAction({
-    id: "start-solo-chat",
-    title: "Start Solo chat",
-    placement: "menu",
-    group: "share",
-    icon: () => <ChatCircleIcon size={16} aria-hidden="true" />,
-    matches: canStartLinkedChatFrom,
-    component: ({ message, session }) => (
-      <StartLinkedChat
-        session={session}
-        navigation={navigator}
-        channelId={message.channelId}
-        message={message}
-      />
-    ),
-  });
+  if (!SOLO_HIDDEN)
+    ctx.conversation.registerMessageAction({
+      id: "start-solo-chat",
+      title: "Start Solo chat",
+      placement: "menu",
+      group: "share",
+      icon: () => <ChatCircleIcon size={16} aria-hidden="true" />,
+      matches: canStartLinkedChatFrom,
+      component: ({ message, session }) => (
+        <StartLinkedChat
+          session={session}
+          navigation={navigator}
+          channelId={message.channelId}
+          message={message}
+        />
+      ),
+    });
   const panels = ctx.panels;
   const archive: ArchiveShortcut = {};
   ctx.shortcuts.register({
