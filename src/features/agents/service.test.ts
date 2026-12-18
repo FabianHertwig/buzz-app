@@ -17518,8 +17518,13 @@ it("wakes a watch added since for nothing older, though an overlapping watch cat
 describe("a muted-channels watch", () => {
   /** An agent with an explicit watch and a muted-channels one on `channel`,
    * set up at `now`, then a minute on. */
-  async function muting(explicit = true) {
-    vi.useFakeTimers({ toFake: ["Date"] });
+  async function muting(
+    explicit = true,
+    toFake: NonNullable<Parameters<typeof vi.useFakeTimers>[0]>["toFake"] = [
+      "Date",
+    ],
+  ) {
+    vi.useFakeTimers({ toFake });
     const f = await setup({ identities: [echo] });
     const now = nowSeconds();
     vi.setSystemTime(now * 1000);
@@ -17569,6 +17574,28 @@ describe("a muted-channels watch", () => {
     await settle();
     await settle();
     expect(f.muted()).toEqual(["waited", "live"]);
+  });
+
+  it("goes back to polling every 30 seconds once the last event it waited on replays", async () => {
+    const f = await muting(false, ["Date", "setInterval", "clearInterval"]);
+    // The muted-channels watch's reads, of no one channel.
+    const reads = () =>
+      vi
+        .mocked(f.session.readRemote)
+        .mock.calls.filter(([[filter]]) => !filter?.["#p"] && !filter?.["#h"])
+        .length;
+    f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+    f.post("waited");
+    await settle();
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    await vi.waitFor(() => expect(f.muted()).toEqual(["waited"]));
+    await vi.advanceTimersByTimeAsync(5_000);
+    const replayed = reads();
+    for (let tick = 0; tick < 4; tick++)
+      await vi.advanceTimersByTimeAsync(5_000);
+    expect(reads()).toBe(replayed);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reads()).toBeGreaterThan(replayed);
   });
 
   it("gives each of more events than it keeps waiting on once, the newest too, leaves a mention it never saw to the mentions, and gives none again after a restart", async () => {

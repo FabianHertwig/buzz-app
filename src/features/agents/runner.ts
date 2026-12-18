@@ -3391,7 +3391,8 @@ export class AgentRunners {
     for (const event of events.slice(0, taken)) {
       if (runner.fanning?.id === event.id) delete runner.fanning;
       const channel = channelOf(event);
-      if (retried instanceof Set) retried.delete(event.id);
+      if (retried instanceof Set && retried.delete(event.id) && !retried.size)
+        runner.pending.delete(slug);
       this.waitOnMutes(runner, event, waits.get(event));
       if (this.hasSeen(runner, event.id, channel)) continue;
       this.markSeen(runner, event.id, channel);
