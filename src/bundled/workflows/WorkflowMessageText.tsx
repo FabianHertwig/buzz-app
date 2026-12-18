@@ -9,16 +9,20 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { AgentsContext, useAgentsSnapshot } from "../../features/agents/react";
+import { visibleTeams } from "../../features/agents/visible-teams";
 import { useChannelIdentityNames } from "../../features/identity-names/react";
 import {
   PROFILE_CACHE_BASE,
   profileRosterRoom,
 } from "../../features/relay/budget";
 import type { ChannelSummary } from "../../features/relay/contracts";
+import { splitPartition } from "../../features/relay/partition";
 import { useProfileGeneration } from "../../features/relay/react";
 import { selectProfiles } from "../../features/relay/profile-selection";
 import type { RelaySession } from "../../features/relay/session";
 import { avatarMedia } from "../../shared/avatar-source";
+import { UsersIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import {
   PopoverPopup,
@@ -32,8 +36,11 @@ import { mentionQuery, pendingMentionQuery } from "../mentions/mention-query";
 import {
   matchingMentions,
   rankMentions,
+  teamMatches,
+  withTeams,
   type MentionChoice,
 } from "../mentions/mention-ranking";
+import { resolveWorkflowMentions } from "./workflowAgentMentionWarning";
 
 export type WorkflowMentionMember = Readonly<{
   pubkey: string;
@@ -48,6 +55,20 @@ export type WorkflowMentionMember = Readonly<{
 /** The workflow channel's named members: the only `@Name` the relay resolves. */
 export const WorkflowMentionMembers = createContext<
   readonly WorkflowMentionMember[]
+>([]);
+
+export type WorkflowMentionTeam = Readonly<{
+  id: string;
+  name: string;
+  /** The team's agents, as channel members, in the team's order. */
+  members: readonly WorkflowMentionMember[];
+  /** Why picking the team would not mention exactly its agents. */
+  disabled?: string;
+}>;
+
+/** The owner's saved teams, which expand to their agents' `@Name`s. */
+export const WorkflowMentionTeams = createContext<
+  readonly WorkflowMentionTeam[]
 >([]);
 
 const none: readonly string[] = [];
@@ -119,6 +140,53 @@ export function useWorkflowMentionMembers(
   );
 }
 
+export function useWorkflowMentionTeams(
+  session: Pick<RelaySession, "scope">,
+  members: readonly WorkflowMentionMember[],
+): readonly WorkflowMentionTeam[] {
+  const agents = useContext(AgentsContext);
+  const snapshot = useAgentsSnapshot(agents);
+  const community =
+    session.scope && splitPartition(session.scope)?.communityOrigin;
+  return useMemo(() => {
+    void snapshot;
+    if (!agents) return [];
+    const byKey = new Map(members.map((member) => [member.pubkey, member]));
+    return visibleTeams(agents, community || undefined).flatMap((team) => {
+      const present = team.members.flatMap((key) => byKey.get(key) ?? []);
+      // A team with no agent here is not this channel's.
+      if (!present.length) return [];
+      const missing = team.members.length - present.length;
+      // The relay resolves the inserted names against every member, so a
+      // shared or overlapping name would drop or misroute an agent.
+      const resolved = resolveWorkflowMentions(teamText(present), members);
+      const disabled = missing
+        ? `${missing} can't be mentioned in this channel`
+        : resolved.length !== present.length ||
+            resolved.some((member) => !team.members.includes(member.pubkey))
+          ? "Another channel member shares an agent's name"
+          : undefined;
+      return [
+        {
+          id: team.id,
+          name: team.name,
+          members: present,
+          ...(disabled ? { disabled } : {}),
+        },
+      ];
+    });
+  }, [agents, snapshot, community, members]);
+}
+
+function teamText(members: readonly WorkflowMentionMember[]) {
+  return members.map((member) => `@${member.name}`).join(" ");
+}
+
+type MentionRow = Readonly<
+  | { key: string; choice: MentionChoice; team?: undefined }
+  | { key: string; team: WorkflowMentionTeam; choice?: undefined }
+>;
+
 function mentionChoice(member: WorkflowMentionMember): MentionChoice {
   return {
     recipient: { pubkey: member.pubkey, name: member.name },
@@ -132,8 +200,9 @@ function mentionChoice(member: WorkflowMentionMember): MentionChoice {
 }
 
 /**
- * Message text whose `@` suggests the workflow channel's members as the
- * composer does, inserting the plain `@Name` the relay resolves.
+ * Message text whose `@` suggests the workflow channel's members and the
+ * owner's teams as the composer does, inserting the plain `@Name`s the relay
+ * resolves.
  */
 export function WorkflowMessageText({
   value,
@@ -144,6 +213,7 @@ export function WorkflowMessageText({
   onValueChange: (value: string) => void;
 }) {
   const members = useContext(WorkflowMentionMembers);
+  const teams = useContext(WorkflowMentionTeams);
   const choices = useMemo(() => members.map(mentionChoice), [members]);
   const avatars = useMemo(
     () => new Map(members.map((member) => [member.pubkey, member.avatar])),
@@ -157,10 +227,12 @@ export function WorkflowMessageText({
   const [caret, setCaret] = useState<number | null>(null);
   // Escape or a pick closes this `@`; a later one opens again.
   const [dismissed, setDismissed] = useState<number>();
-  // Only navigation pins a member; otherwise the first result is selected.
-  const [pinned, setPinned] = useState<{ start: number; pubkey: string }>();
+  // Only navigation pins a row; otherwise the first result is selected.
+  const [pinned, setPinned] = useState<{ start: number; key: string }>();
   const query =
-    caret === null || !choices.length ? null : mentionQuery(value, caret);
+    caret === null || (!choices.length && !teams.length)
+      ? null
+      : mentionQuery(value, caret);
   const search = query?.query;
   const matches = useMemo(
     () =>
@@ -169,7 +241,19 @@ export function WorkflowMessageText({
         : rankMentions(matchingMentions(choices, search), search),
     [choices, search],
   );
-  const results = matches.slice(0, SUGGESTION_LIMIT);
+  const results: readonly MentionRow[] =
+    search === undefined
+      ? []
+      : withTeams(
+          matches.slice(0, SUGGESTION_LIMIT),
+          teams.filter((team) => teamMatches(team.name, search)),
+          (team) => team.name,
+          search,
+        ).map((row) =>
+          "team" in row
+            ? { key: `team:${row.team.id}`, team: row.team }
+            : { key: row.choice.recipient.pubkey, choice: row.choice },
+        );
   // A trailing space or punctuation, or no one left to match, means the
   // person moved on to prose.
   const open =
@@ -179,11 +263,16 @@ export function WorkflowMessageText({
     (!query.query || pendingMentionQuery(query.query));
   const pinnedIndex =
     pinned?.start === query?.start
-      ? results.findIndex(
-          (choice) => choice.recipient.pubkey === pinned?.pubkey,
-        )
+      ? results.findIndex((row) => row.key === pinned?.key)
       : -1;
-  const selected = Math.max(0, pinnedIndex);
+  // Unpinned, a team that can't be picked never takes Enter from a member.
+  const selected =
+    pinnedIndex >= 0
+      ? pinnedIndex
+      : Math.max(
+          0,
+          results.findIndex((row) => !row.team?.disabled),
+        );
 
   const readCaret = (element: HTMLTextAreaElement) =>
     setCaret(
@@ -192,15 +281,16 @@ export function WorkflowMessageText({
         : null,
     );
   const select = (index: number) => {
-    const choice = results[index];
-    if (query && choice)
-      setPinned({ start: query.start, pubkey: choice.recipient.pubkey });
+    const row = results[index];
+    if (query && row) setPinned({ start: query.start, key: row.key });
   };
-  const accept = (choice: MentionChoice) => {
-    if (!query) return;
+  const accept = (row: MentionRow) => {
+    if (!query || row.team?.disabled) return;
     const after = value.slice(query.end);
     const spaced = /^\s/.test(after);
-    const inserted = `@${choice.recipient.name}${spaced ? "" : " "}`;
+    const inserted = `${
+      row.team ? teamText(row.team.members) : `@${row.choice.recipient.name}`
+    }${spaced ? "" : " "}`;
     // Past the following space, so the finished name is no longer a query.
     const position = query.start + inserted.length + (spaced ? 1 : 0);
     onValueChange(value.slice(0, query.start) + inserted + after);
@@ -279,10 +369,12 @@ export function WorkflowMessageText({
             const step = event.key === "ArrowDown" ? 1 : results.length - 1;
             select((selected + step) % results.length);
           } else if (event.key === "Enter" || event.key === "Tab") {
+            const row = results[selected];
+            // A team that can't be picked leaves the key to the text.
+            if (!row || row.team?.disabled) return;
             event.preventDefault();
             event.stopPropagation();
-            const choice = results[selected];
-            if (choice) accept(choice);
+            accept(row);
           }
         }}
       />
@@ -299,37 +391,58 @@ export function WorkflowMessageText({
           aria-label="Mention suggestions"
           className="workflow-mention-list"
         >
-          {results.map((choice, index) => (
+          {results.map((row, index) => (
             // The textarea keeps focus and names the active row.
             // biome-ignore lint/a11y/useKeyWithClickEvents: Keyboard acceptance belongs to the focused textarea.
             <div
-              key={choice.recipient.pubkey}
+              key={row.key}
               id={`${listId}-${index}`}
               role="option"
               tabIndex={-1}
               aria-selected={index === selected}
+              aria-disabled={row.team?.disabled ? true : undefined}
               className="workflow-mention-option"
               onPointerDown={(event) => {
                 if (event.button === 0) event.preventDefault();
               }}
-              onPointerMove={() => select(index)}
-              onClick={() => accept(choice)}
+              onPointerMove={() => {
+                if (!row.team?.disabled) select(index);
+              }}
+              onClick={() => accept(row)}
             >
               <span aria-hidden="true" className="workflow-mention-preview">
-                <Avatar
-                  alt=""
-                  fallback={choice.label}
-                  src={avatars.get(choice.recipient.pubkey)}
-                  size="default"
-                  shape={choice.agent ? "squircle" : "circle"}
-                />
+                {row.team ? (
+                  <UsersIcon size={16} />
+                ) : (
+                  <Avatar
+                    alt=""
+                    fallback={row.choice.label}
+                    src={avatars.get(row.choice.recipient.pubkey)}
+                    size="default"
+                    shape={row.choice.agent ? "squircle" : "circle"}
+                  />
+                )}
               </span>
-              <span className="workflow-mention-label">
-                <span className="workflow-mention-name">{choice.label}</span>
-                <small title={choice.recipient.pubkey}>
-                  {choice.recipient.pubkey}
-                </small>
-              </span>
+              {row.team ? (
+                <span className="workflow-mention-label">
+                  <span className="workflow-mention-name">{row.team.name}</span>
+                  <small className="workflow-mention-detail">
+                    {row.team.disabled ??
+                      `Saved team · ${row.team.members.length} ${
+                        row.team.members.length === 1 ? "agent" : "agents"
+                      }`}
+                  </small>
+                </span>
+              ) : (
+                <span className="workflow-mention-label">
+                  <span className="workflow-mention-name">
+                    {row.choice.label}
+                  </span>
+                  <small title={row.choice.recipient.pubkey}>
+                    {row.choice.recipient.pubkey}
+                  </small>
+                </span>
+              )}
             </div>
           ))}
         </div>

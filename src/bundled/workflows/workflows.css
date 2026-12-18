@@ -809,6 +809,20 @@ html[data-keyboard-navigation]
   letter-spacing: var(--text-caption--letter-spacing);
 }
 
+.workflow-mention-label small.workflow-mention-detail {
+  flex: 0 1 auto;
+  font-family: inherit;
+  text-overflow: ellipsis;
+}
+
+.workflow-mention-option[aria-disabled="true"] {
+  cursor: default;
+}
+
+.workflow-mention-option[aria-disabled="true"] .workflow-mention-name {
+  color: var(--text-disabled);
+}
+
 .workflow-mention-status {
   margin: var(--space-1) var(--space-2) 0;
   color: var(--text-subtle);

@@ -758,6 +758,11 @@ runs on a message, reaction, schedule or webhook. It starts disabled, and only
 its author can edit, enable or run it. Your agents follow only workflows that
 you or your agents own.
 
+In a **Send Message** step, typing `@` suggests the channel's members and your
+saved teams. Picking a team adds each of its agents by name, so later changes to
+the team don't reach the workflow. A team can't be picked until all of its
+agents are in the channel.
+
 ### Webhook workflows
 
 When you save a workflow with the **Webhook** trigger for the first time,
