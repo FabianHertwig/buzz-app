@@ -170,6 +170,30 @@ export function completedItems(reminders: readonly Reminder[]) {
     });
 }
 
+/** The closed records behind the Completed rows `rowIds` names. A row shows
+ * only its message's newest close, so deleting the row also deletes the older
+ * closes of that message, which would otherwise take its place. A note-only
+ * row is its own record. */
+export function closedRecordIds(
+  reminders: readonly Reminder[],
+  rowIds: readonly string[],
+) {
+  const rows = new Set(rowIds);
+  const messages = new Set<string>();
+  for (const reminder of reminders)
+    if (rows.has(reminder.id) && closed(reminder) && reminder.target)
+      messages.add(reminder.target.eventId);
+  return reminders
+    .filter(
+      (reminder) =>
+        closed(reminder) &&
+        (rows.has(reminder.id) ||
+          (reminder.target !== undefined &&
+            messages.has(reminder.target.eventId))),
+    )
+    .map((reminder) => reminder.id);
+}
+
 /** How many items each filter shows. */
 export function savedCounts(reminders: readonly Reminder[]) {
   const counts: Record<SavedFilter, number> = {

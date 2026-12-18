@@ -125,6 +125,7 @@ function qualifyNamesakes(
     node?: EditorNode,
   ): { pubkey: string; name: string } | undefined =>
     node?.attrs.recipient ??
+    node?.attrs.reference ??
     composerSchema.marks.recipient.isInSet(node?.marks ?? [])?.attrs;
   const keys = new Map<string, Set<string>>();
   doc.descendants((node) => {
@@ -340,7 +341,10 @@ function authoredLiteralRanges(doc: EditorNode, mode: ComposerMarkdownMode) {
           ? "\n"
           : node.attrs.source;
       context.source +=
-        node.marks.length || node.attrs.recipient || node.attrs.group
+        node.marks.length ||
+        node.attrs.recipient ||
+        node.attrs.reference ||
+        node.attrs.group
           ? value.replace(/\S/g, "a")
           : value;
     });
@@ -437,6 +441,7 @@ function paragraphMarkdown(
       literals.push({ start, end: text.length });
     if (
       node.attrs.recipient ||
+      node.attrs.reference ||
       node.attrs.group ||
       composerSchema.marks.recipient.isInSet(node.marks)
     )

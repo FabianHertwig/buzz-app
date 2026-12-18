@@ -365,3 +365,53 @@ it("a saved group whose label has a control character, which no chip holds, is s
   const sent = sentDraft(saved, saved.recipients);
   expect([sent.text, sent.recipients]).toEqual([text, []]);
 });
+it.each([
+  ["plain", mentionDraft],
+  ["document", typedDraft],
+] as const)(
+  "a sent group that splits preserves a quiet name after it at its shifted span (%s)",
+  (_shape, build) => {
+    const bea = {
+      pubkey: "7".repeat(64),
+      name: "Bea",
+      start: 10,
+      end: 14,
+      quiet: true as const,
+    };
+    const saved = build({
+      text: "@*ops* cc @Bea hi",
+      recipients: [crewMary, crewWes].map((person) => ({
+        ...person,
+        label: "*ops*",
+        start: 0,
+        end: 6,
+      })),
+      quiet: [bea],
+    });
+    expect(saved.quiet).toEqual([bea]);
+    const sent = sentDraft(saved, saved.recipients);
+    expect(sent.text).toBe("@Mary @Wes cc @Bea hi");
+    expect(sent.recipients).toEqual([
+      { ...crewMary, start: 0, end: 5 },
+      { ...crewWes, start: 6, end: 10 },
+    ]);
+    expect(sent.quiet).toEqual([{ ...bea, start: 14, end: 18 }]);
+  },
+);
+it("drops a quiet entry that carries a group label", () => {
+  const restored = mentionDraft({
+    text: "@ignored hi",
+    recipients: [],
+    quiet: [
+      {
+        pubkey: "7".repeat(64),
+        name: "Bea",
+        label: "ignored",
+        start: 0,
+        end: 8,
+        quiet: true as const,
+      },
+    ],
+  });
+  expect(restored.quiet).toBeUndefined();
+});

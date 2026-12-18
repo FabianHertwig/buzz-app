@@ -143,6 +143,36 @@ for a prefix of the query already answers it (section 6). An `@` inside a mentio
 that the user already selected, or that is pending (section 5), including one
 that has extended over the words typed after it, does not open a query.
 
+### Quiet mentions (desktop behavior)
+
+A query that starts with `.` (`@.name`) asks for a name that won't be notified.
+The query is the text after the dot, matched and ordered as in sections 3 and
+4. The chooser leaves out the viewer, teams, a one-to-one DM's other member,
+who gets every message there anyway, and the agents the Solo toolbar sends the
+message to. Each row says it won't be notified. A pick, or Space or closing
+punctuation after an exact, unique name (section 5), inserts a dashed chip.
+Space while names or the directory are still loading holds a pending chip as
+it does for `@name`, which settles into a quiet chip under the same rule and
+cap, or back to text. It settles on whom the chooser would offer: someone
+outside a DM or Solo chat, whatever team shares the name, but never the
+viewer, a one-to-one DM's other member or a toolbar agent. The caret at a chip's end opens no query.
+The message names that key as a reference (section 8), unless it also mentions
+the same key normally; a new conversation's first message and a forward's note
+do too. A draft names at most 32 people this way: a pick or paste past that,
+copied rich text or Markdown links alike, is refused whole. Sending still refuses a quiet name for a DM's other member or a
+toolbar agent, in case the draft predates them. Only a bundled provider may
+mark a pick quiet. A follow-up draft never carries quiet names.
+
+Copies write a quiet name as `@.Name`: Copy message's plain text and a
+selection's Markdown as `[@.Name](nostr:…)`, a selection's or the composer's
+plain text as `@.Name`. A pasted `[@.Name](…)` link names that key quietly,
+member or not; a pasted standalone `@.Name` resolves as a pasted `@Name` does,
+from the members alone, and stays text when that finds no one person or
+someone the chooser leaves out. Both count toward the 32-name limit, not the
+recipients'. Copy message also labels an edited message's explicit profile
+link `@.Name` when the message didn't notify that person. An edit keeps a pasted `[@.Name](…)` as the
+plain profile link `[@Name](…)`.
+
 ## 3. Matching (normative)
 
 Normalize the query and each name the same way. For each code point, apply

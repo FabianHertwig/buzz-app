@@ -1136,6 +1136,10 @@ export type AgentVoicePipe = Omit<
 >;
 export type HostedAgentType = Omit<AgentType, "voice"> & {
   voice?(seat: AgentVoicePipe): Promise<AgentVoiceConnection>;
+  /** Derived by the host from an approved `host.processes[].agentEnv` grant. */
+  readonly agentEnv?: true;
+  /** Derived by the host when an external plugin registers this agent type. */
+  readonly external?: true;
 };
 export type AgentVoiceConnection = Readonly<{
   /** Owner-only 48 kHz mono frames of up to 5760 samples (native plays out 10 ms frames). Borrowed for this call. */

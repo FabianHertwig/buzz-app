@@ -83,6 +83,37 @@ impl HostCalls {
             page: state.page.ok_or("Host page generation exhausted")?,
         })
     }
+    /// Refuses once the page a command started on has been replaced.
+    fn current(&self, page: u64) -> Result<(), String> {
+        let state = self
+            .claims
+            .lock()
+            .map_err(|_| "Host admission is unavailable")?;
+        if state.page != Some(page) {
+            return Err("The page changed; file not saved".into());
+        }
+        Ok(())
+    }
+    /// The last refusal point of a command started on `page`: under the page
+    /// lock, so a page change either refuses it or comes after its commit.
+    fn commit(
+        &self,
+        page: u64,
+        deadline: std::time::Instant,
+        eligible: &std::sync::atomic::AtomicU8,
+    ) -> Result<(), String> {
+        let state = self
+            .claims
+            .lock()
+            .map_err(|_| "Host admission is unavailable")?;
+        if state.page != Some(page) {
+            return Err("The page changed; file not saved".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("Host file retrieval expired".into());
+        }
+        crate::host_files::commit_eligible(eligible)
+    }
     fn consume(
         &self,
         label: &str,
@@ -640,6 +671,240 @@ pub(crate) async fn plugin_host_request_bytes(
     tokio::time::timeout_at(end, operation)
         .await
         .map_err(|_| "Host byte request timed out")?
+}
+
+/// A credential-free GET whose complete, nonempty 200 body is saved as a
+/// managed file. No caller headers, body, cookies, redirects or retries.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct FileRequest {
+    url: String,
+    max_bytes: usize,
+    timeout_ms: Option<u64>,
+}
+
+/// A saved file with its response's type hint, or any other response's
+/// status alone, with a redirect's `Location` for the plugin to check.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetrievedFile {
+    status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<crate::host_files::SavedBytes>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
+}
+
+const FILE_TIMEOUT_MS: u64 = 120_000;
+
+#[tauri::command]
+pub(crate) async fn plugin_host_retrieve_file<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    calls: tauri::State<'_, HostCalls>,
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    request: FileRequest,
+) -> Result<RetrievedFile, String> {
+    use tauri::Manager as _;
+    // One allowance from entry covers queueing, checks, transfer and the save.
+    let entered = std::time::Instant::now();
+    // Dropped with this command: a save that hasn't committed by then refuses.
+    let eligibility = crate::host_files::SaveEligibility::default();
+    let timeout = request.timeout_ms.unwrap_or(FILE_TIMEOUT_MS);
+    if request.max_bytes == 0
+        || request.max_bytes > crate::host_files::MAX_RETRIEVED_BYTES
+        || !(1..=FILE_TIMEOUT_MS).contains(&timeout)
+    {
+        return Err("Invalid file request limits".into());
+    }
+    let max_bytes = request.max_bytes;
+    let url = file_url(request.url)?;
+    let page = calls.context(webview.label())?.page;
+    let deadline = entered + Duration::from_millis(timeout);
+    let end = tokio::time::Instant::from_std(deadline);
+    let manager = manager.0.clone()?;
+    let app = webview.app_handle().clone();
+    let operation = async {
+        let place = crate::host_files::byte_admission(end).await?;
+        let (place, grants) = admitted_grants(place, &manager, &id, &revision).await?;
+        if !file_reach(&grants, &url) {
+            return Err("Host request origin is not declared".into());
+        }
+        calls.current(page)?;
+        let get = client(true)?.get(url.clone()).timeout(remaining(end)?);
+        let response = get.send().await.map_err(|_| "Host request failed")?;
+        let (kind, bytes) = match read_file(response, max_bytes).await? {
+            Fetched::Status(status) => return Ok(status),
+            Fetched::Body(kind, bytes) => (kind, bytes),
+        };
+        calls.current(page)?;
+        let flag = eligibility.flag();
+        let fence = app.clone();
+        let file = crate::host_files::save_retrieved(
+            &app,
+            place,
+            manager.clone(),
+            id.clone(),
+            revision.clone(),
+            bytes,
+            deadline,
+            move |grants| file_reach(grants, &url),
+            move || fence.state::<HostCalls>().commit(page, deadline, &flag),
+        )?
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(RetrievedFile {
+            status: 200,
+            file: Some(file),
+            kind,
+            location: None,
+        })
+    };
+    tokio::time::timeout_at(end, operation)
+        .await
+        .map_err(|_| "Host file retrieval timed out; outcome unknown")?
+}
+
+/// A file retrieval may reach only an origin its plugin declares, and only
+/// with `host.managedFiles`.
+fn file_reach(grants: &HostGrants, url: &reqwest::Url) -> bool {
+    grants.managed_files && allows_origin(grants, url)
+}
+
+fn file_url(url: String) -> Result<reqwest::Url, String> {
+    let (url, _, _) = validate_request(&HostRequest {
+        url,
+        method: "GET".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: None,
+        secret_slot: None,
+    })?;
+    if url.fragment().is_some() {
+        return Err("Invalid host request URL".into());
+    }
+    Ok(url)
+}
+
+fn remaining(end: tokio::time::Instant) -> Result<Duration, String> {
+    let left = end.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return Err("Host file retrieval timed out".into());
+    }
+    Ok(left)
+}
+
+/// Reads grants on a blocking thread that holds `place` until the read
+/// actually ends, so a caller that times out can't free admission for more
+/// work queued behind a busy registry.
+async fn admitted_grants(
+    place: tokio::sync::SemaphorePermit<'static>,
+    manager: &buzzodz_plugins::Manager,
+    id: &str,
+    revision: &str,
+) -> Result<(tokio::sync::SemaphorePermit<'static>, HostGrants), String> {
+    let (manager, id, revision) = (manager.clone(), id.to_owned(), revision.to_owned());
+    let (place, grants) = tauri::async_runtime::spawn_blocking(move || {
+        let grants = manager.host_grants(&id, &revision);
+        (place, grants)
+    })
+    .await
+    .map_err(|_| "Host file retrieval is unavailable")?;
+    let grants = grants.map_err(|_| "Host file retrieval is unavailable")?;
+    Ok((place, grants))
+}
+
+enum Fetched {
+    Status(RetrievedFile),
+    Body(Option<String>, Vec<u8>),
+}
+
+/// A 200's whole body and type hint, or any other status with no body read.
+/// Whether a response body arrives exactly as the file bytes. The client
+/// decodes nothing, so every content coding must be `identity` and the only
+/// transfer coding allowed is HTTP/1 `chunked` framing, which Hyper removes.
+/// A value that isn't valid header text counts as an unknown coding, not as
+/// an absent one.
+fn plain_body(headers: &reqwest::header::HeaderMap) -> bool {
+    let codings = |name| {
+        headers.get_all(name).iter().flat_map(|value| {
+            value.to_str().map_or(vec![None], |text| {
+                text.split(',').map(|coding| Some(coding.trim())).collect()
+            })
+        })
+    };
+    let identity = codings(reqwest::header::CONTENT_ENCODING)
+        .all(|coding| coding.is_some_and(|coding| coding.eq_ignore_ascii_case("identity")));
+    let mut transfer = codings(reqwest::header::TRANSFER_ENCODING);
+    let framing = match transfer.next() {
+        None => true,
+        Some(first) => {
+            first.is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
+                && transfer.next().is_none()
+        }
+    };
+    identity && framing
+}
+
+async fn read_file(mut response: reqwest::Response, max_bytes: usize) -> Result<Fetched, String> {
+    let status = response.status().as_u16();
+    let header = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    if status != 200 {
+        let location = (300..400)
+            .contains(&status)
+            .then(|| header(reqwest::header::LOCATION))
+            .flatten()
+            .filter(|location| location.len() <= 2048 && !location.chars().any(char::is_control));
+        return Ok(Fetched::Status(RetrievedFile {
+            status,
+            file: None,
+            kind: None,
+            location,
+        }));
+    }
+    if !plain_body(response.headers()) {
+        return Err("Host file response is encoded".into());
+    }
+    let kind = header(reqwest::header::CONTENT_TYPE).and_then(|value| mime_essence(&value));
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err("Host response is too large".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Host response failed")? {
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err("Host response is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err("Host file response is empty".into());
+    }
+    Ok(Fetched::Body(kind, bytes))
+}
+
+/// `type/subtype`, lowercased and without parameters, when it is one.
+fn mime_essence(value: &str) -> Option<String> {
+    let essence = value.split(';').next()?.trim().to_ascii_lowercase();
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    let (kind, subtype) = essence.split_once('/')?;
+    (essence.len() <= 255 && token(kind) && token(subtype)).then_some(essence)
 }
 
 /// One public page's preview fields, for a plugin whose manifest declares

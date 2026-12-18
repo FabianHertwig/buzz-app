@@ -6,11 +6,13 @@ import styles from "./ComposerAttachments.module.css";
 
 export function FfmpegInstall({
   file,
+  repair = false,
   disabled,
   retry,
   focusAttachment,
 }: {
   file: File;
+  repair?: boolean;
   disabled: boolean;
   retry(): void;
   focusAttachment?(button: HTMLButtonElement): void;
@@ -44,6 +46,7 @@ export function FfmpegInstall({
         );
         if (selection.current !== current) return;
         await invoke("install_ffmpeg", {
+          repair,
           requireVersion8: isHeic(header, file.name),
         });
       }
@@ -65,25 +68,35 @@ export function FfmpegInstall({
     ? "Try again"
     : !desktop
       ? "Retry upload"
-      : needsUpdate
-        ? "Install or update"
-        : "Install";
+      : repair
+        ? "Repair"
+        : needsUpdate
+          ? "Install or update"
+          : "Install";
   return (
     <div className={styles.encoderCard}>
       <div>
         <strong>
-          {needsUpdate ? "Install or update FFmpeg" : "Install FFmpeg"}
+          {repair
+            ? "Repair FFmpeg"
+            : needsUpdate
+              ? "Install or update FFmpeg"
+              : "Install FFmpeg"}
         </strong>
         <p role="alert">
           <span className="sr-only">Upload failed for {file.name}. </span>
           {error ||
-            (desktop
-              ? needsUpdate
-                ? "Buzz needs FFmpeg 8 or newer to upload this photo."
-                : "Buzz uses FFmpeg to send voice notes, videos, and photos."
-              : needsUpdate
-                ? "Install FFmpeg 8 or newer on the computer running Buzz, then retry or upload a JPEG."
-                : "Install FFmpeg on the computer running Buzz, then retry the upload.")}
+            (repair
+              ? desktop
+                ? "FFmpeg couldn’t start. Buzz can reinstall it with Homebrew and retry this upload."
+                : "Reinstall FFmpeg on the computer running Buzz, then retry the upload."
+              : desktop
+                ? needsUpdate
+                  ? "Buzz needs FFmpeg 8 or newer to upload this photo."
+                  : "Buzz uses FFmpeg to send voice notes, videos, and photos."
+                : needsUpdate
+                  ? "Install FFmpeg 8 or newer on the computer running Buzz, then retry or upload a JPEG."
+                  : "Install FFmpeg on the computer running Buzz, then retry the upload.")}
         </p>
       </div>
       <Button

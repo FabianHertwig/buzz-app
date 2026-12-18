@@ -16,6 +16,10 @@ export type MentionRecipient = Readonly<{
   explicit?: true;
   /** The chooser offered this recipient as an agent. */
   agent?: true;
+  /** Typed with `@.`: the message names them without notifying them, as a
+   * reference. A quiet span is kept in the draft's `quiet`, never in its
+   * `recipients`. */
+  quiet?: true;
 }>;
 /** One recipient on a span. A group chip projects one per member, each with
  * the group's `label`: then the span is `@label`, not `@name`. */
@@ -41,12 +45,14 @@ export function editorMention({
   pubkey,
   name,
   agent,
+  quiet,
 }: MentionRecipient): MentionRecipient {
   return {
     pubkey,
     name,
     ...(humanMentionSelection ? { explicit: true } : {}),
     ...(agent === true ? { agent } : {}),
+    ...(quiet === true ? { quiet } : {}),
   };
 }
 
@@ -108,6 +114,9 @@ export type MentionDraft = {
   /** GIF image Markdown staged in the attachment row; sent after the caption. */
   gifs?: readonly string[];
   recipients: readonly DraftRecipient[];
+  /** People named with `@.`: sent as references, so the message names them
+   * without notifying them. Never recipients. */
+  quiet?: readonly DraftRecipient[];
   /** Projection of the live document only; `mentionDraft()` never restores one. */
   pending?: readonly PendingMention[];
   document?: ComposerSnapshot;
@@ -159,28 +168,34 @@ export function mentionDraft(value: unknown): MentionDraft {
   if (!value || typeof value !== "object") return { text: "", recipients: [] };
   const record = value as Record<string, unknown>;
   const doc = readComposerSnapshot(record.document);
-  const { text, recipients, document } = doc
+  const { text, recipients, quiet, document } = doc
     ? projectComposerDocument(doc).draft
     : record;
   if (typeof text !== "string") return { text: "", recipients: [] };
-  const safe = Array.isArray(recipients)
-    ? recipients.filter(
-        (item): item is DraftRecipient =>
-          !!item &&
-          typeof item === "object" &&
-          typeof item.pubkey === "string" &&
-          /^[0-9a-f]{64}$/.test(item.pubkey) &&
-          typeof item.name === "string" &&
-          !!item.name.trim() &&
-          (item.label === undefined || chipLabel(item.label)) &&
-          Number.isInteger(item.start) &&
-          Number.isInteger(item.end) &&
-          item.start >= 0 &&
-          item.end <= text.length &&
-          text.slice(item.start, item.end) === `@${item.label ?? item.name}` &&
-          mentionBoundary(text, item.end),
-      )
-    : [];
+  const spans = (list: unknown, labelled: boolean) =>
+    Array.isArray(list)
+      ? list.filter(
+          (item): item is DraftRecipient =>
+            !!item &&
+            typeof item === "object" &&
+            typeof item.pubkey === "string" &&
+            /^[0-9a-f]{64}$/.test(item.pubkey) &&
+            typeof item.name === "string" &&
+            !!item.name.trim() &&
+            (labelled
+              ? item.label === undefined || chipLabel(item.label)
+              : item.label === undefined) &&
+            Number.isInteger(item.start) &&
+            Number.isInteger(item.end) &&
+            item.start >= 0 &&
+            item.end <= text.length &&
+            text.slice(item.start, item.end) ===
+              `@${labelled ? (item.label ?? item.name) : item.name}` &&
+            mentionBoundary(text, item.end),
+        )
+      : [];
+  const safe = spans(recipients, true).filter((item) => item.quiet !== true);
+  const named = spans(quiet, false).filter((item) => item.quiet === true);
   // Drafts saved before the rename keep their cards under `sessionCards`.
   const cards = Array.isArray(record.chatCards)
     ? record.chatCards
@@ -218,6 +233,19 @@ export function mentionDraft(value: unknown): MentionDraft {
         ...(agent === true ? { agent } : {}),
       }),
     ),
+    ...(named.length
+      ? {
+          // Not trimmed: a paste over the limit is refused whole, never cut
+          // short into plain text.
+          quiet: named.map(({ pubkey, name, start, end }) => ({
+            pubkey,
+            name,
+            start,
+            end,
+            quiet: true as const,
+          })),
+        }
+      : {}),
   };
 }
 /** `draft` as a send gives it: a group chip whose label no longer holds
@@ -230,17 +258,22 @@ export function sentDraft(
   every = false,
 ) {
   if (!draft.recipients.some((item) => item.label !== undefined)) return draft;
-  const doc = readComposerDocument(draft, draft.recipients);
+  const doc = readComposerDocument(draft, [
+    ...draft.recipients,
+    ...(draft.quiet ?? []),
+  ]);
   const split = splitGroups(
     doc,
     (group) => every || !groupLabelHolds(group.label, people),
   );
   if (split === doc) return draft;
-  const { text, recipients, document } = projectComposerDocument(split).draft;
+  const { text, recipients, quiet, document } =
+    projectComposerDocument(split).draft;
   return mentionDraft({
     ...draft,
     text,
     recipients,
+    quiet,
     ...(draft.document ? { document } : {}),
   });
 }

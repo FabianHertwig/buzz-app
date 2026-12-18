@@ -46,7 +46,7 @@ const previews = new ByteLru<string>(500, 1024 * 1024);
 // links (~225-260 chars in UUID channels) to reach `PreviewText` intact so they
 // resolve to channel chips instead of raw truncated URLs.
 const ROW_PREVIEW_LIMIT = 512;
-const rowPreview = (content: string) => {
+export const rowPreview = (content: string) => {
   let text = previews.get(content);
   if (text === undefined) {
     text = messagePreview(content, { limit: ROW_PREVIEW_LIMIT });

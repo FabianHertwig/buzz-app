@@ -785,6 +785,9 @@ export type CompletionQuery = Readonly<{
 export type CompletionPending = Readonly<{
   name: string;
   resolve(signal: AbortSignal): Promise<CompletionResolution>;
+  /** Bundled providers only: the typed `@.name` settles as a name given
+   * without notifying them. */
+  quiet?: true | undefined;
 }>;
 /** The recipient; null for prose; or, when only longer known names kept the
  * name from selecting over the complete choice set, those names, each

@@ -184,6 +184,10 @@ export const composerSchema = new Schema<
         /** `{ label, members }` for one chip that mentions several people:
          * `source` is `@label`, and `recipient` stays null. */
         group: { default: null },
+        /** A person named with `@.`: a reference, never a recipient. Kept apart
+         * from `recipient` so a build without quiet mentions, which drops
+         * attributes it doesn't know, reads the chip as its plain text. */
+        reference: { default: null },
         /** Host-owned `{ uri, label }`; valid only while `source` is its link. */
         resource: { default: null },
         /** A `ComposerToken` whose label is `source`; never a recipient. */
@@ -545,8 +549,11 @@ export function readComposerDocument(
     const content = (node: EditorNode, position: number): EditorNode => {
       const start = source.source(position),
         end = source.source(position + node.nodeSize);
-      const valid = (identity: { pubkey: string; name: string }) =>
-        draft.recipients.some(
+      const valid = (
+        identity: { pubkey: string; name: string },
+        list: readonly DraftRecipient[] = draft.recipients,
+      ) =>
+        list.some(
           (item) =>
             item.pubkey === identity.pubkey &&
             item.name === identity.name &&
@@ -572,6 +579,10 @@ export function readComposerDocument(
         const resource = composerResource(node.attrs.resource);
         const semantic = composerToken(node.attrs.semantic);
         const group = composerGroup(node.attrs.group, node.attrs.source);
+        const validRecipient =
+          !group && node.attrs.recipient && valid(node.attrs.recipient)
+            ? node.attrs.recipient
+            : null;
         return node.type.create(
           {
             ...node.attrs,
@@ -579,16 +590,20 @@ export function readComposerDocument(
               semantic && composerTokenText(semantic) === node.attrs.source
                 ? semantic
                 : null,
-            recipient:
-              !group && node.attrs.recipient && valid(node.attrs.recipient)
-                ? node.attrs.recipient
-                : null,
+            recipient: validRecipient,
             group:
               group &&
               tokenRecipients(draft.recipients, node.attrs.source, {
                 start,
                 end,
               }).group,
+            reference:
+              !group &&
+              !validRecipient &&
+              node.attrs.reference &&
+              valid(node.attrs.reference, draft.quiet ?? [])
+                ? node.attrs.reference
+                : null,
             resource:
               resource &&
               resource.source === node.attrs.source &&
@@ -620,11 +635,19 @@ export function readComposerDocument(
     const token = tokens.find((token) => token.start === offset);
     if (token) {
       const source = draft.text.slice(token.start, token.end);
+      const recipients = tokenRecipients(draft.recipients, source, token);
       nodes.push(
         composerSchema.nodes.token.create({
           source,
           editAsText: !!token.editAsText,
-          ...tokenRecipients(draft.recipients, source, token),
+          ...recipients,
+          reference:
+            !recipients.recipient && !recipients.group
+              ? (draft.quiet?.find(
+                  (item) =>
+                    item.start === token.start && item.end === token.end,
+                ) ?? null)
+              : null,
         }),
       );
       offset = token.end;
@@ -752,6 +775,7 @@ function project(doc: EditorNode) {
   let grouped = false;
   const positions = new Array<number>(doc.content.size + 1).fill(0);
   const recipients: DraftRecipient[] = [];
+  const quiet: DraftRecipient[] = [];
   const pending: PendingMention[] = [];
   const carets: number[] = [];
   const blocks: { from: number; to: number; start: number; code: boolean }[] =
@@ -853,6 +877,13 @@ function project(doc: EditorNode) {
           });
       else if (node.attrs.recipient)
         recipients.push({ ...node.attrs.recipient, start, end: text.length });
+      else if (node.attrs.reference)
+        quiet.push({
+          ...node.attrs.reference,
+          quiet: true,
+          start,
+          end: text.length,
+        });
       if (node.attrs.pending)
         pending.push({ ...node.attrs.pending, start, end: text.length });
     }
@@ -864,6 +895,7 @@ function project(doc: EditorNode) {
     draft: {
       text,
       recipients,
+      ...(quiet.length ? { quiet } : {}),
       ...(pending.length ? { pending } : {}),
       document: {
         version: 1,
@@ -1022,6 +1054,7 @@ function read(
             : !foreignToken(node.attrs.semantic) || !node.attrs.source) ||
           ("recipient" in node.attrs && node.attrs.recipient) ||
           ("group" in node.attrs && node.attrs.group) ||
+          ("reference" in node.attrs && node.attrs.reference) ||
           ("resource" in node.attrs && node.attrs.resource) ||
           ("pending" in node.attrs && node.attrs.pending)
         )

@@ -1,3 +1,4 @@
+import { MAX_QUIET, QUIET_LIMIT, quietRefusal } from "./quiet-mentions";
 import { isPrivateForwardSource } from "./is-private-forward-source";
 import { snapshotAttachments } from "../relay/forwarded-message";
 import { copyAsForward } from "./forward-clipboard";
@@ -57,12 +58,15 @@ import type { RelaySession } from "../relay/session";
 import styles from "./ForwardMessage.module.css";
 import { MessageComposer } from "./MessageComposer";
 import { composerMarkdown } from "./composer-markdown";
+import { readerNames } from "./composer-document";
 import { ComposerScopeProvider } from "./composer-overlay";
 import { DraftMentionRoster } from "./draft-mention-roster";
 import { reserveDirectMessageMentions } from "./mention-admission";
 import {
+  distinctRecipients,
   hostComposerProvenance,
   mentionDraft,
+  sentDraft,
   type MentionDraft,
 } from "./mention-draft";
 import { clearView, readView } from "../../shared/view-state";
@@ -408,7 +412,6 @@ function ForwardMessageDialog({
   const [draft, setDraft] = useState(() =>
     mentionDraft(recovered?.note ?? readView<unknown>(scope, noteKey, "")),
   );
-  const note = composerMarkdown(draft);
   const [noteRevision, setNoteRevision] = useState(0);
   const [noteFocus, setNoteFocus] = useState(0);
   useEffect(() => {
@@ -420,9 +423,40 @@ function ForwardMessageDialog({
     };
   }, [scope, noteChannel, noteKey]);
   // A channel destination completes from its members; people from the picks.
+  // Forwarding to one person opens a one-to-one DM with them.
+  const partner =
+    !channel && people.length === 1 ? people[0]?.pubkey : undefined;
+  const dmMembers = () =>
+    channel
+      ? session.channels
+          .list()
+          .channels.find(
+            (item) => item.id === channel.id && item.channelType === "dm",
+          )?.members
+      : undefined;
+  const bindDraft = (current: MentionDraft) =>
+    current.recipients.some((item) => item.label !== undefined)
+      ? sentDraft(
+          current,
+          readerNames(
+            [...current.recipients, ...(current.quiet ?? [])],
+            session.profiles.snapshot(),
+            (pubkey) => session.profiles.event?.(pubkey),
+            session.viewer,
+            dmMembers() ??
+              (partner && session.viewer
+                ? [session.viewer, partner]
+                : undefined),
+          ),
+        )
+      : current;
+  const note = composerMarkdown(bindDraft(draft));
   const roster = useMemo(
-    () => (channel ? undefined : { recipients: people }),
-    [channel, people],
+    () =>
+      channel
+        ? undefined
+        : { recipients: people, ...(partner ? { partner } : {}) },
+    [channel, people, partner],
   );
   // Completions and their chips only: the forward carries no note attachments.
   const noteExtensions = useMemo(
@@ -556,7 +590,8 @@ function ForwardMessageDialog({
 
   const locked = pending || !!recovered;
   const submit = async (current: MentionDraft = draft) => {
-    const note = composerMarkdown(current);
+    const bound = bindDraft(current);
+    const note = composerMarkdown(bound);
     if (
       !open ||
       (!channel && !people.length) ||
@@ -579,6 +614,39 @@ function ForwardMessageDialog({
         | Pick<PendingForward, "id" | "channelId" | "people" | "channel">
         | undefined = recovered;
       if (!sent) {
+        // Whoever gets every message in the DM it goes to can't be named
+        // without notifying them, as in the composer.
+        const dm = dmMembers();
+        const refused = quietRefusal(bound.quiet ?? [], {
+          partner:
+            dm?.length === 2
+              ? dm.find((key) => key !== session.viewer)
+              : partner,
+        });
+        if (refused) throw new Error(refused);
+        // Anyone named outside the destination is a reference, not a mention.
+        const tagged = distinctRecipients(bound.recipients).map(
+          (person) => person.pubkey,
+        );
+        const members = new Set(
+          channel
+            ? (session.channels
+                .list()
+                .channels.find((item) => item.id === channel.id)?.members ?? [])
+            : [session.viewer, ...people.map((person) => person.pubkey)],
+        );
+        const mentions = tagged.filter((key) => members.has(key));
+        // Names typed with `@.` are references too, unless also tagged.
+        const references = [
+          ...new Set([
+            ...tagged.filter((key) => !members.has(key)),
+            ...(bound.quiet ?? [])
+              .map((person) => person.pubkey)
+              .filter((key) => !mentions.includes(key)),
+          ]),
+        ];
+        // Before a DM is opened, so a refused forward leaves nothing behind.
+        if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
         const validateRecipient = () => {
           if (
             channel &&
@@ -625,17 +693,6 @@ function ForwardMessageDialog({
         validateRecipient();
         if (!forwardRow)
           throw new Error("Couldn’t load this message. Try again.");
-        // Anyone named outside the destination is a reference, not a mention.
-        const tagged = current.recipients.map((person) => person.pubkey);
-        const members = new Set(
-          channel
-            ? (session.channels
-                .list()
-                .channels.find((item) => item.id === channel.id)?.members ?? [])
-            : [session.viewer, ...people.map((person) => person.pubkey)],
-        );
-        const mentions = tagged.filter((key) => members.has(key));
-        const references = tagged.filter((key) => !members.has(key));
         sent = saved ?? {
           id: session.messages.forward(
             channelId,
@@ -661,7 +718,9 @@ function ForwardMessageDialog({
                 note,
               }),
             },
-            tagged.length ? { mentions, references } : undefined,
+            tagged.length || references.length
+              ? { mentions, references }
+              : undefined,
           ),
           channelId,
           people,

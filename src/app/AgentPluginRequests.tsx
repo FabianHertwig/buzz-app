@@ -9,7 +9,7 @@ import type { PluginManager } from "../plugins/manager";
 import type { PluginRequest } from "../plugins/requests";
 import type { Catalog } from "../plugins/types";
 import { ManagedPluginReview } from "./ManagedPlugins";
-import { PluginAccessReview } from "./PluginAccessReview";
+import { PluginAccessReview, useAgentEnvReview } from "./PluginAccessReview";
 import { useProtectionNotice } from "./plugin-protection";
 import styles from "./Settings.module.css";
 
@@ -223,6 +223,10 @@ function ChangeReview({
     request.pluginId,
     action === "remove" && !!plugin,
   );
+  const { deviceEnv, onRetryDeviceEnv, awaitingDeviceEnv } = useAgentEnvReview(
+    action === "enable",
+    [[plugin?.manifest, undefined]],
+  );
   async function confirm() {
     if (working || (action !== "enable" && action !== "remove")) return;
     setWorking(true);
@@ -298,7 +302,7 @@ function ChangeReview({
           </Button>
           <Button
             variant="prominent"
-            disabled={working || !plugin}
+            disabled={working || !plugin || awaitingDeviceEnv}
             loading={working}
             onClick={() => void confirm()}
           >
@@ -308,7 +312,13 @@ function ChangeReview({
       }
     >
       {body}
-      {plugin && <PluginAccessReview manifest={plugin.manifest} />}
+      {plugin && (
+        <PluginAccessReview
+          manifest={plugin.manifest}
+          deviceEnv={deviceEnv}
+          onRetryDeviceEnv={onRetryDeviceEnv}
+        />
+      )}
     </Dialog>
   );
 }

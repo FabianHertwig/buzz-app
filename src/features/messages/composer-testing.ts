@@ -53,7 +53,10 @@ export function composerDOMFixture() {
 export function typedDraft(draft: MentionDraft): MentionDraft {
   const doc = readComposerDocument(
     draft,
-    draft.recipients.map(({ start, end }) => ({ start, end })),
+    [...draft.recipients, ...(draft.quiet ?? [])].map(({ start, end }) => ({
+      start,
+      end,
+    })),
   );
   return mentionDraft({
     ...draft,

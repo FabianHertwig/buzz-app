@@ -55,6 +55,8 @@ export const UPLOAD_FAILURES = {
   unavailable: "Uploads are unavailable on this connection.",
   size: "File exceeds the supported limit: images 50 MiB, GIFs 10 MiB, documents 100 MiB, videos 500 MiB. The relay may enforce a lower limit.",
   image: "Image conversion failed. This HEIC/HEIF photo could not be prepared.",
+  broken_ffmpeg:
+    "FFmpeg could not start. Reinstall FFmpeg and retry the upload.",
   ffmpeg:
     "Media conversion requires ffmpeg on this computer (version 8 or newer for HEIC images). Install or update it, then restart the app.",
   io: "Media preparation could not access upload storage. Retry, or restart Buzz if it keeps failing.",
@@ -322,7 +324,10 @@ export async function readUploadResponse(response: Response): Promise<unknown> {
       /* A relay error body is `{ error }` or plain text. */
     }
     throw new UploadError(
-      typeof code === "string" && Object.hasOwn(UPLOAD_FAILURES, code)
+      typeof code === "string" &&
+        code !== "broken_ffmpeg" &&
+        code !== "ffmpeg" &&
+        Object.hasOwn(UPLOAD_FAILURES, code)
         ? (code as UploadCode)
         : // The relay's own content rejections (the broker maps these the same way).
           [400, 415, 422].includes(response.status)

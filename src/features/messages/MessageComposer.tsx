@@ -49,6 +49,7 @@ import {
 import { writeClipboardText } from "../../shared/clipboard";
 import {
   AddressedAgentsContext,
+  ToolbarAgentsContext,
   SelectedMentionContext,
 } from "./selected-mention-context";
 import { DraftMentionRoster } from "./draft-mention-roster";
@@ -63,6 +64,12 @@ import {
   pastedMentionRecipient,
 } from "./mention-admission";
 import { rememberMention } from "./mention-history";
+import {
+  MAX_QUIET,
+  QUIET_LIMIT,
+  quietPeople,
+  quietRefusal,
+} from "./quiet-mentions";
 import {
   composerChips,
   readComposerSnapshot,
@@ -394,6 +401,11 @@ const pendingRefusals = {
   unavailable: "could not be tagged here",
   limit: "could not be tagged: a message can tag at most 32 recipients",
   length: "could not be tagged: the message would be too long",
+  quietLimit: `could not be named: ${QUIET_LIMIT.charAt(0).toLowerCase()}${QUIET_LIMIT.slice(1)}`,
+  quietPartner:
+    "already gets every message in this DM, so you can't name them without notifying them",
+  quietNotified:
+    "is already one of the agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first",
 } as const;
 type PendingRefusal = { name: string; reason: keyof typeof pendingRefusals };
 function subscribeRecovery(
@@ -841,7 +853,8 @@ function Composer({
       live.current = false;
     };
   }, []);
-  const mentionRoster = useContext(DraftMentionRoster)?.recipients;
+  const draftRoster = useContext(DraftMentionRoster);
+  const mentionRoster = draftRoster?.recipients;
   const fixedDm = useContext(FixedDirectMessage);
   // A pending mention settles after later renders; admit it against the roster then.
   const currentRoster = useRef(mentionRoster);
@@ -1442,7 +1455,10 @@ function Composer({
       session.profiles.snapshot(),
       (pubkey) => session.profiles.event?.(pubkey),
       session.viewer,
-      dmMembers,
+      dmMembers ??
+        (draftRoster?.partner && session.viewer
+          ? [session.viewer, draftRoster.partner]
+          : undefined),
     );
   /** Who a draft's send is for. A reference addresses nobody, so it goes
    * along with whoever the message is for. */
@@ -2838,7 +2854,15 @@ function Composer({
       recipient = undefined;
       terminator = undefined;
     }
-    if (recipient && !admits()(recipient.pubkey)) {
+    // A quiet name is a reference: anyone may be named, no one is notified.
+    if (
+      recipient?.quiet &&
+      quietPeople([...(valueRef.current.quiet ?? []), recipient]) > MAX_QUIET
+    ) {
+      setError(QUIET_LIMIT);
+      return false;
+    }
+    if (recipient && !recipient.quiet && !admits()(recipient.pubkey)) {
       setError(
         "This recipient is no longer available. Remove it or refresh choices.",
       );
@@ -2846,6 +2870,7 @@ function Composer({
     }
     if (
       recipient &&
+      !recipient.quiet &&
       distinctRecipients([...valueRef.current.recipients, recipient]).length >
         32
     ) {
@@ -2859,7 +2884,8 @@ function Composer({
       setError("Message is too long to insert text");
       return false;
     }
-    if (recipient) rememberMention(session, channelId, recipient.pubkey);
+    if (recipient && !recipient.quiet)
+      rememberMention(session, channelId, recipient.pubkey);
     setError(undefined);
     return inserted;
   }
@@ -2942,12 +2968,20 @@ function Composer({
       {
         resolve: CompletionPending["resolve"];
         explicit?: true;
+        /** Typed `@.Name`: settles as a name given without notifying. */
+        quiet?: true;
         controller?: AbortController | undefined;
         /** Settles with the typed name and why when the chip returned to prose. */
         settled?: Promise<PendingRefusal | undefined> | undefined;
       }
     >(),
   );
+  // Whom the `@.` chooser leaves out besides you, since the send notifies
+  // them anyway: a one-to-one DM's other member and the toolbar's agents.
+  const quietExcluded = useRef<{
+    partner?: string | undefined;
+    toolbar: readonly string[];
+  }>({ toolbar: [] });
   function settlePendingMention(
     id: string,
     recipient: MentionRecipient | null,
@@ -2956,25 +2990,44 @@ function Composer({
     const entry = pendingMentions.current.get(id);
     if (!entry || signal.aborted) return;
     // Exactly what Tab would have inserted: well formed (the resolution is a
-    // provider's answer), admitted now, within the cap.
+    // provider's answer), admitted now, within the cap. A quiet name adds and
+    // notifies no one, so only its own cap applies, and never to you.
+    const quiet = valueRef.current.quiet ?? [];
     const reason: PendingRefusal["reason"] | undefined = !wellFormedRecipient(
       recipient,
     )
       ? "unresolved"
-      : !admits()(recipient.pubkey)
-        ? "unavailable"
-        : distinctRecipients([...valueRef.current.recipients, recipient])
-              .length > 32
-          ? "limit"
-          : undefined;
+      : entry.quiet
+        ? recipient.pubkey === session.viewer
+          ? "unresolved"
+          : recipient.pubkey === quietExcluded.current.partner
+            ? "quietPartner"
+            : quietExcluded.current.toolbar.includes(recipient.pubkey)
+              ? "quietNotified"
+              : !quiet.some((person) => person.pubkey === recipient.pubkey) &&
+                  quietPeople(quiet) >= MAX_QUIET
+                ? "quietLimit"
+                : undefined
+        : !admits()(recipient.pubkey)
+          ? "unavailable"
+          : distinctRecipients([...valueRef.current.recipients, recipient])
+                .length > 32
+            ? "limit"
+            : undefined;
     const accepted =
       recipient && !reason
-        ? {
-            pubkey: recipient.pubkey,
-            name: recipient.name,
-            ...(entry.explicit ? { explicit: true as const } : {}),
-            ...(recipient.agent === true ? { agent: true as const } : {}),
-          }
+        ? entry.quiet
+          ? {
+              pubkey: recipient.pubkey,
+              name: recipient.name,
+              quiet: true as const,
+            }
+          : {
+              pubkey: recipient.pubkey,
+              name: recipient.name,
+              ...(entry.explicit ? { explicit: true as const } : {}),
+              ...(recipient.agent === true ? { agent: true as const } : {}),
+            }
         : null;
     const name = valueRef.current.pending?.find((chip) => chip.id === id)?.name;
     // Held through an IME composition, the outcome is a promise: the chip is
@@ -3001,8 +3054,15 @@ function Composer({
       return;
     }
     pendingMentions.current.delete(id);
+    // Mention history never sees a quiet name.
+    if (
+      accepted?.quiet &&
+      valueRef.current.quiet?.some((p) => p.pubkey === accepted.pubkey)
+    )
+      return;
     if (
       accepted &&
+      !accepted.quiet &&
       valueRef.current.recipients.some((p) => p.pubkey === accepted.pubkey)
     ) {
       rememberMention(session, channelId, accepted.pubkey);
@@ -3013,9 +3073,13 @@ function Composer({
       name,
       reason:
         reason ??
-        (distinctRecipients(valueRef.current.recipients).length >= 32
-          ? "limit"
-          : "length"),
+        (accepted?.quiet
+          ? quietPeople(valueRef.current.quiet) >= MAX_QUIET
+            ? "quietLimit"
+            : "length"
+          : distinctRecipients(valueRef.current.recipients).length >= 32
+            ? "limit"
+            : "length"),
     };
   }
   function resolvePendingMention(id: string) {
@@ -3194,18 +3258,20 @@ function Composer({
       requested !== undefined &&
       groupLabelHolds(
         requested,
-        boundNames([...recipients, ...valueRef.current.recipients]),
+        boundNames([
+          ...recipients,
+          ...valueRef.current.recipients,
+          ...(valueRef.current.quiet ?? []),
+        ]),
       )
         ? requested
         : undefined;
     const unique = [
       ...new Map(
         recipients.map((person) => {
-          const { explicit, ...member } = editorMention(person);
-          return [
-            person.pubkey,
-            requested === undefined ? editorMention(person) : member,
-          ];
+          const { quiet: _quiet, ...mention } = editorMention(person);
+          const { explicit, ...member } = mention;
+          return [person.pubkey, requested === undefined ? mention : member];
         }),
       ).values(),
     ];
@@ -3361,11 +3427,21 @@ function Composer({
       const field = input.current;
       if (editing.target || !editable() || !field) return false;
       completion.invalidate();
-      const id = field.insertPendingMention(edit.pending.name, query, typed);
+      const quiet = edit.pending.quiet === true;
+      const id = field.insertPendingMention(
+        edit.pending.name,
+        query,
+        typed,
+        quiet,
+      );
       if (!id) return false;
       pendingMentions.current.set(id, {
         resolve: edit.pending.resolve,
-        ...(hasHumanMentionSelection() ? { explicit: true } : {}),
+        ...(quiet
+          ? { quiet: true as const }
+          : hasHumanMentionSelection()
+            ? { explicit: true as const }
+            : {}),
       });
       setError(undefined);
       return true;
@@ -4089,7 +4165,10 @@ function Composer({
     const bind = () =>
       sentDraft(
         typed,
-        boundNames(routing ? recipientsNow : typed.recipients),
+        boundNames([
+          ...(routing ? recipientsNow : typed.recipients),
+          ...(typed.quiet ?? []),
+        ]),
         queueable,
       );
     const captured = bind();
@@ -4204,6 +4283,31 @@ function Composer({
         throw new Error(
           "Only your available agents can be mentioned in Solo chats. Remove the unavailable recipient and retry.",
         );
+      // Names typed with `@.` go out as references, so none may be someone
+      // the message notifies whatever its tags say.
+      const quietNamed = captured.quiet ?? [];
+      const quietRefused = quietRefusal(quietNamed, {
+        // A DM's other member, or the one a new DM or forward would start.
+        partner:
+          dmMembers?.length === 2
+            ? dmMembers.find((key) => key !== session.viewer)
+            : draftRoster?.partner,
+        // A name also typed as `@name` is notified by that mention, as in
+        // any other conversation; only picker selections are refused.
+        ...(routing
+          ? {
+              toolbar: capturedRecipients
+                .map((person) => person.pubkey)
+                .filter(
+                  (key) =>
+                    !captured.recipients.some(
+                      (person) => person.pubkey === key,
+                    ),
+                ),
+            }
+          : {}),
+      });
+      if (quietRefused) throw new Error(quietRefused);
       // An agent only an earlier Buzz runs would not answer; offer it here
       // first. In Solo, a name outside the chat that isn't one of your agents
       // is only a reference, so it is never offered. Other submissions hand
@@ -4361,6 +4465,17 @@ function Composer({
           recipients = recipients.filter((key) => !references.includes(key));
         }
       }
+      // A quiet name is a reference, unless the message also tags them: a
+      // key in both lists is addressed (mentions README §8).
+      references = [
+        ...new Set([
+          ...references,
+          ...quietNamed
+            .map((person) => person.pubkey)
+            .filter((key) => !recipients.includes(key)),
+        ]),
+      ];
+      if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
       attempt.signal.throwIfAborted();
       if (sendingFiles().some((item) => item.status === "error")) return;
       if (
@@ -5048,6 +5163,10 @@ function Composer({
       // The removed avatar took focus with it; typing resumes in the draft.
       input.current?.focus();
     },
+    removeQuiet: (start: number) => {
+      input.current?.removeQuiet(start);
+      input.current?.focus();
+    },
     attach: (files: File[]) => {
       const ids = attachFiles(files);
       if (ids?.length)
@@ -5060,6 +5179,22 @@ function Composer({
     (a, b) => a.pubkey === b.pubkey && a.name === b.name,
   );
   const addressedAgents = useEqualList(addressedKeys, Object.is);
+  // The same agents a send refuses to name without notifying.
+  const toolbarAgents = useEqualList(
+    routedAudience && !routedAudience.opensWithTag
+      ? routed
+          .map((person) => person.pubkey)
+          .filter(
+            (key) => !value.recipients.some((person) => person.pubkey === key),
+          )
+      : [],
+    Object.is,
+  );
+  const quietPartner =
+    dmMembers?.length === 2
+      ? dmMembers.find((key) => key !== session.viewer)
+      : draftRoster?.partner;
+  quietExcluded.current = { partner: quietPartner, toolbar: toolbarAgents };
   // Availability is read during render, so it stays a prop that changes with
   // the host's panels; dispatch goes through the latest handler.
   const accessoryCommands = useLatestCallbacks({
@@ -5343,19 +5478,23 @@ function Composer({
               <AddressedAgentsContext.Provider
                 value={editing.target ? noAgents : addressedAgents}
               >
-                <ComposerCompletions
-                  registry={extensions.completions}
-                  identityMarks={extensions.identityMarks}
-                  editor={completion}
-                  input={input}
-                  session={session}
-                  scope={scope}
-                  channelId={channelId}
-                  threadRootId={threadRootId}
-                  inviteAgents={agentChoices && !editing.target}
-                  replace={replaceCompletion}
-                  resolved={chips.length ? { ...value, tokens: chips } : value}
-                />
+                <ToolbarAgentsContext.Provider value={toolbarAgents}>
+                  <ComposerCompletions
+                    registry={extensions.completions}
+                    identityMarks={extensions.identityMarks}
+                    editor={completion}
+                    input={input}
+                    session={session}
+                    scope={scope}
+                    channelId={channelId}
+                    threadRootId={threadRootId}
+                    inviteAgents={agentChoices && !editing.target}
+                    replace={replaceCompletion}
+                    resolved={
+                      chips.length ? { ...value, tokens: chips } : value
+                    }
+                  />
+                </ToolbarAgentsContext.Provider>
               </AddressedAgentsContext.Provider>
             </WorkspaceCompletion.Provider>
           )}
@@ -5622,6 +5761,9 @@ function Composer({
                 mutedPlace={outsidePlace}
                 notified={notified}
                 onRemoveMention={leadingCommands.removeMention}
+                onRemoveQuiet={leadingCommands.removeQuiet}
+                onQuietLimit={() => setError(QUIET_LIMIT)}
+                quietAsLinks={!!editing.target}
                 onSemanticPaste={(data) => {
                   const reference = pastedForward(data);
                   if (reference) {
@@ -5707,12 +5849,14 @@ function Composer({
                           chips.map((chip) => chip.name),
                           () => currentRoster.current,
                         );
-                        for (const { id, name } of chips)
+                        for (const { id, name, quiet } of chips)
                           pendingMentions.current.set(id, {
                             resolve: (signal) => resolve(name, signal),
-                            ...(hasHumanMentionSelection()
-                              ? { explicit: true as const }
-                              : {}),
+                            ...(quiet
+                              ? { quiet }
+                              : hasHumanMentionSelection()
+                                ? { explicit: true as const }
+                                : {}),
                           });
                       }
                 }
