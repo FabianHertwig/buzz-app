@@ -324,9 +324,7 @@ it("lets every plugin read and subscribe, and only one that declares host.device
   const runtime = new PluginRuntime(root, async ({ manifest }) => ({
     apply: (ctx) => void scopes.set(manifest.id, ctx),
   }));
-  const { service: provided } = provideDeviceSettings(root, (added) =>
-    deviceSettings(appearance, added),
-  );
+  const { service: provided } = provideDeviceSettings(root, appearance);
   const plugin = (id: string, host?: PluginInfo["manifest"]["host"]) => ({
     manifest: { id, name: id, apiVersion: 1 as const, ...(host && { host }) },
     source: "external" as const,
@@ -472,9 +470,15 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
   const runtime = new PluginRuntime(root, async ({ manifest }) => ({
     apply: (ctx) => void scopes.set(manifest.id, ctx),
   }));
-  const { settings } = provideDeviceSettings(root, (added) =>
-    deviceSettings(appearance, added),
+  // A replaced revision stays loaded until this settles.
+  let drained = () => {};
+  runtime.drainReplaced(
+    () =>
+      new Promise<void>((resolve) => {
+        drained = resolve;
+      }),
   );
+  const { settings } = provideDeviceSettings(root, appearance);
   const plugin = (id: string, revision = "one") => ({
     manifest: { id, name: id, apiVersion: 1 as const },
     source: "external" as const,
@@ -484,10 +488,11 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
     reloadable: true,
     error: null,
   });
-  runtime.reconcile([plugin("example.Rows"), plugin("example.other")]);
-  await vi.waitFor(() => expect(scopes.size).toBe(2));
-  const rows = scopes.get("example.Rows")?.reflect.get("deviceSettings");
-  const other = scopes.get("example.other")?.reflect.get("deviceSettings");
+  const ids = ["example.rows-plus", "example.2fa", "appearance"];
+  runtime.reconcile(ids.map((id) => plugin(id)));
+  await vi.waitFor(() => expect(scopes.size).toBe(3));
+  const service = (id: string) => scopes.get(id)?.reflect.get("deviceSettings");
+  const rows = service("example.rows-plus");
 
   let compact = false;
   const listeners = new Set<() => void>();
@@ -497,7 +502,7 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
     schema: { type: "boolean" },
     read: () => ({ value: compact }),
     write: (value: unknown) => {
-      if (value === true && localStorage.getItem("full") === "yes")
+      if (localStorage.getItem("full") === "yes")
         throw new Error("Storage is full");
       compact = value === true;
       for (const listener of listeners) listener();
@@ -512,90 +517,151 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
   const stop = settings.subscribe(changed);
   const unregister = rows.register(own);
   expect(changed).toHaveBeenCalledTimes(1);
-  expect(settings.get("example.rows.compact")).toMatchObject({
+  expect(settings.get("example.rows_plus.compact")).toMatchObject({
     value: false,
     saved: true,
     schema: { type: "boolean" },
   });
-  expect(settings.list().at(-1)?.key).toBe("example.rows.compact");
-  expect(Object.isFrozen(settings.get("example.rows.compact").schema)).toBe(
-    true,
-  );
+  expect(settings.list().at(-1)?.key).toBe("example.rows_plus.compact");
   // Agents set it through the same registry, and hear the plugin's own
   // changes.
-  expect(settings.set("example.rows.compact", true).value).toBe(true);
+  expect(settings.set("example.rows_plus.compact", true).value).toBe(true);
   expect(changed).toHaveBeenCalledTimes(2);
-  expect(() => settings.set("example.rows.compact", "yes")).toThrow(
+  expect(() => settings.set("example.rows_plus.compact", "yes")).toThrow(
     "true or false",
   );
   localStorage.setItem("full", "yes");
-  compact = false;
-  expect(() => settings.set("example.rows.compact", true)).toThrow(
+  expect(() => settings.set("example.rows_plus.compact", false)).toThrow(
     "Storage is full",
   );
   localStorage.removeItem("full");
 
-  // Names stay in the plugin's own area and can't be taken twice.
+  // Every plugin ID makes a key, digits leading a segment included.
+  service("example.2fa").register({ ...own, id: "enabled" });
+  expect(settings.get("example.2fa.enabled").value).toBe(true);
+
+  // Names stay in the plugin's own area, can't be taken twice, and only the
+  // runtime's own owner can register.
   expect(() => rows.register({ ...own, id: "Bad-Name" })).toThrow(
     "lowercase letters",
   );
-  expect(() => rows.register(own)).toThrow("already registered");
-  expect(() => other.register({ ...own, id: "compact" })).not.toThrow();
-  expect(settings.get("example.other.compact").value).toBe(false);
-  const twin = scopes
-    .get("example.other")
-    ?.extend({
-      pluginOwner: {
-        ...scopes.get("example.other")?.pluginOwner,
-        id: "example.ROWS",
-      },
-    })
+  expect(() => rows.register(own)).toThrow("is taken");
+  expect(() => service("appearance").register({ ...own, id: "mode" })).toThrow(
+    "appearance.mode is taken",
+  );
+  const scope = scopes.get("example.rows-plus");
+  const forged = scope
+    ?.extend({ pluginOwner: { ...scope.pluginOwner } })
     .reflect.get("deviceSettings");
-  expect(() => twin.register(own)).toThrow("example.rows.compact is taken");
+  expect(() => forged.register({ ...own, id: "free" })).toThrow(
+    "Only a plugin",
+  );
 
-  // One setting whose read throws leaves the rest listed.
-  other.register({
+  // The definition is checked and copied when it is registered.
+  for (const schema of [
+    undefined,
+    { type: "string" },
+    { type: "string", enum: [] },
+    { type: "integer", minimum: 2, maximum: 1, multipleOf: 1 },
+    { type: "number" },
+  ])
+    expect(() => rows.register({ ...own, id: "bad", schema })).toThrow(
+      "schema",
+    );
+  expect(() => rows.register({ ...own, id: "bad", read: undefined })).toThrow(
+    "read must be a function",
+  );
+  const options = ["a", "b"];
+  let choice = "a";
+  rows.register({
+    ...own,
+    id: "choice",
+    schema: { type: "string", enum: options },
+    read: () => ({ value: choice }),
+    write: (value: unknown) => {
+      choice = String(value);
+    },
+  });
+  options.push("c");
+  expect(() => settings.set("example.rows_plus.choice", "c")).toThrow(
+    '"a", "b"',
+  );
+  expect(Object.isFrozen(settings.get("example.rows_plus.choice").schema)).toBe(
+    true,
+  );
+
+  // A setting that reads a value outside its schema, or throws, is left out
+  // of the list and the rest, Buzz's own included, still work.
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("reportError", undefined);
+  choice = "z";
+  rows.register({
     ...own,
     id: "broken",
     read: () => {
       throw new Error("unreadable");
     },
   });
-  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.stubGlobal("reportError", undefined);
   const keys = settings.list().map((state) => state.key);
-  expect(keys).toContain("example.rows.compact");
-  expect(keys).not.toContain("example.other.broken");
-  expect(reported).toHaveBeenCalled();
-  vi.unstubAllGlobals();
-
-  // Gone once unregistered, and its subscription with it.
-  unregister();
-  expect(() => settings.get("example.rows.compact")).toThrow("No Buzz setting");
-  expect(listeners.size).toBe(1); // example.other.compact
-  const calls = changed.mock.calls.length;
-  for (const listener of listeners) listener();
-  expect(changed).toHaveBeenCalledTimes(calls + 1);
-
-  // A new revision registers the same key again; the old one's drains away.
-  rows.register(own);
-  runtime.reconcile([plugin("example.Rows", "two"), plugin("example.other")]);
-  await vi.waitFor(() =>
-    expect(scopes.get("example.Rows")?.pluginOwner?.revision).toBe("two"),
+  expect(keys).toContain("appearance.mode");
+  expect(keys).toContain("example.rows_plus.compact");
+  expect(keys).not.toContain("example.rows_plus.choice");
+  expect(keys).not.toContain("example.rows_plus.broken");
+  expect(() => settings.get("example.rows_plus.choice")).toThrow(
+    "which its schema doesn't allow",
   );
-  scopes.get("example.Rows")?.reflect.get("deviceSettings").register(own);
+  expect(settings.set("appearance.mode", "dark").value).toBe("dark");
+
+  // A source that returns no unsubscribe, or throws from it, can't stop the
+  // others from stopping.
+  rows.register({ ...own, id: "deaf", subscribe: () => undefined });
+  rows.register({
+    ...own,
+    id: "loud",
+    subscribe: () => () => {
+      throw new Error("won't stop");
+    },
+  });
+  const extra = settings.subscribe(() => {});
+  const before = listeners.size;
+  expect(() => extra()).not.toThrow();
+  expect(listeners.size).toBe(before - 1);
+  vi.unstubAllGlobals();
+  reported.mockRestore();
+
+  // Gone once unregistered, and its key free again.
+  unregister();
+  expect(() => settings.get("example.rows_plus.compact")).toThrow(
+    "No Buzz setting",
+  );
+  rows.register(own);
+
+  // A new revision registers the same key while the old one drains, and only
+  // the active revision's is listed.
+  runtime.reconcile([
+    plugin("example.rows-plus", "two"),
+    plugin("example.2fa"),
+    plugin("appearance"),
+  ]);
+  await vi.waitFor(() =>
+    expect(scopes.get("example.rows-plus")?.pluginOwner?.revision).toBe("two"),
+  );
+  service("example.rows-plus").register(own);
   expect(
-    settings.list().filter((state) => state.key === "example.rows.compact"),
+    settings
+      .list()
+      .filter((state) => state.key === "example.rows_plus.compact"),
   ).toHaveLength(1);
+  drained();
 
   // Stopping the plugin ends its settings and leaves the others'.
-  runtime.reconcile([plugin("example.other")]);
+  runtime.reconcile([plugin("example.2fa"), plugin("appearance")]);
   await vi.waitFor(() =>
-    expect(() => settings.get("example.rows.compact")).toThrow(
+    expect(() => settings.get("example.rows_plus.compact")).toThrow(
       "No Buzz setting",
     ),
   );
-  expect(settings.get("example.other.compact").value).toBe(false);
+  expect(settings.get("example.2fa.enabled").value).toBe(compact);
   stop();
   await runtime.dispose();
   await root.fiber.dispose();

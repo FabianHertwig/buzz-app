@@ -130,9 +130,10 @@ export function createReservations() {
         (other) => other.id !== id || other.revision === revision,
       );
     },
-    reserve(ctx: Context, name: string) {
+    /** Holds `name` until the scope ends or the returned function is called. */
+    reserve(ctx: Context, name: string): () => void {
       const holder = holderOf(ctx);
-      ctx.effect(() => {
+      const release = ctx.effect(() => {
         holders.set(name, [...(holders.get(name) ?? []), holder]);
         return () => {
           const rest = (holders.get(name) ?? []).filter(
@@ -142,6 +143,7 @@ export function createReservations() {
           else holders.delete(name);
         };
       });
+      return () => void release();
     },
   };
 }

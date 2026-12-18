@@ -328,8 +328,10 @@ export const apply: PluginModule["apply"] = (ctx) => {
   );
   // Agents read and change the link preferences with the settings tools.
   ctx.inject(["deviceSettings"], (scope) => {
+    // Older hosts have no register. Call it on the service, which reads the
+    // calling plugin from `this`.
     const settings = scope.deviceSettings;
-    if (!settings) return;
+    if (typeof settings?.register !== "function") return;
     settings.register({
       id: "show_cards",
       description:

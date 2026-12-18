@@ -1,5 +1,8 @@
 import { type Context, Service } from "@deepseek-ai/cordis";
-import { createContributions } from "../plugins/contributions";
+import {
+  createContributions,
+  createReservations,
+} from "../plugins/contributions";
 import { isIssuedOwner } from "../plugins/provenance";
 import { autocorrectSetting } from "../features/messages/autocorrect-preference";
 import { markdownAsTypedSetting } from "../features/messages/markdown-input-preference";
@@ -15,11 +18,11 @@ import { unreadFirstSetting } from "../features/search/unread-first-preference";
 import { namePreferenceSetting } from "../features/profiles/name-preference";
 import { clockSettings } from "../shared/clock-preference";
 import {
-  createDeviceSettings,
   type AddedSettings,
+  addedSetting,
+  createDeviceSettings,
   type DeviceSetting,
   type DeviceSettings,
-  isSettingKey,
   type PluginDeviceSettings,
   type PluginSetting,
 } from "../shared/device-settings";
@@ -32,57 +35,60 @@ import { appearanceSettings } from "../shared/theme/settings";
 // synchronous setter, such as notifications and keep-awake, aren't here yet.
 // Keep out secrets, sign-in, grants and consent, spending, models and anything
 // destructive.
-export const deviceSettings = (appearance: Appearance, added?: AddedSettings) =>
-  createDeviceSettings(
-    [
-      ...appearanceSettings(appearance),
-      animateAvatarsSetting,
-      ...clockSettings,
-      namePreferenceSetting,
-      threadPlacementSetting,
-      detailsDisplaySetting,
-      followUpBehaviorSetting,
-      autocorrectSetting,
-      markdownAsTypedSetting,
-      emoticonSetting,
-      smoothWheelSetting,
-      rememberAgentsSetting,
-      unreadFirstSetting,
-      messageSortSetting,
-    ],
-    added,
-  );
+const coreSettings = (appearance: Appearance) => [
+  ...appearanceSettings(appearance),
+  animateAvatarsSetting,
+  ...clockSettings,
+  namePreferenceSetting,
+  threadPlacementSetting,
+  detailsDisplaySetting,
+  followUpBehaviorSetting,
+  autocorrectSetting,
+  markdownAsTypedSetting,
+  emoticonSetting,
+  smoothWheelSetting,
+  rememberAgentsSetting,
+  unreadFirstSetting,
+  messageSortSetting,
+];
+/** Buzz's own settings alone, without plugins'. */
+export const deviceSettings = (appearance: Appearance) =>
+  createDeviceSettings(coreSettings(appearance));
 
 /** The exact literal union of registered Buzz device setting keys. */
-export type DeviceSettingKey = ReturnType<
-  ReturnType<typeof deviceSettings>["list"]
->[number]["key"];
+export type DeviceSettingKey = ReturnType<typeof coreSettings>[number]["key"];
 
-/** A plugin's setting keys start with its ID, made a valid key area. */
-const pluginArea = (pluginId: string) =>
-  pluginId.toLowerCase().replace(/[^a-z0-9_.]/g, "_");
+/** A plugin's setting keys start with its ID, `-` made `_`. Plugin IDs hold
+ * only lowercase letters, digits, `.` and `-`, so each area is one plugin's. */
+const pluginArea = (pluginId: string) => pluginId.replaceAll("-", "_");
 const SETTING_ID = /^[a-z][a-z0-9_]*$/;
 
-/** Provides the registry to plugins as `deviceSettings`, with the settings in
- * `core` and those plugins register. Every plugin can read, subscribe and
+/** Provides the registry to plugins as `deviceSettings`, with Buzz's own
+ * settings and those plugins register. Every plugin can read, subscribe and
  * register its own; only one whose runtime-issued owner carries the
  * manifest's `host.deviceSettingWrites` can `set`. Returns the service and the
  * whole registry, which agents' settings tools use. */
 export function provideDeviceSettings(
   ctx: Context,
-  core: (added: AddedSettings) => DeviceSettings,
+  appearance: Appearance,
 ): Readonly<{ service: PluginDeviceSettings; settings: DeviceSettings }> {
   // Registered with the plugin's scope and listed only while its revision is
   // the active one, like every other contribution.
-  const contributions = createContributions<
-    PluginSetting & { definition: DeviceSetting }
-  >(ctx);
+  const contributions = createContributions<{
+    id: string;
+    definition: DeviceSetting;
+  }>(ctx);
+  // A key stays held while its registering scope lives, draining revisions
+  // included; only the same plugin's next revision may hold it too.
+  const reservations = createReservations();
+  const definitions = coreSettings(appearance);
+  const coreKeys = new Set<string>(definitions.map(({ key }) => key));
   const added: AddedSettings = {
     entries: () =>
       contributions.snapshot().map((contribution) => contribution.definition),
     subscribe: (listener) => contributions.subscribe(listener),
   };
-  const settings = core(added);
+  const settings = createDeviceSettings(definitions, added);
   // The registry stays in this closure: cordis hands plugins a proxy that
   // reads any data property, private ones included.
   class DeviceSettingsService extends Service implements PluginDeviceSettings {
@@ -114,40 +120,24 @@ export function provideDeviceSettings(
     }
     register(setting: PluginSetting) {
       const owner = this.ctx.pluginOwner;
-      if (!owner) throw new Error("Only a plugin can register a setting");
-      const id = setting?.id;
+      // The runtime's own owner object, so the ID is the plugin's.
+      if (!owner || !isIssuedOwner(owner))
+        throw new Error("Only a plugin can register a setting");
+      const id: unknown = setting?.id;
       if (typeof id !== "string" || !SETTING_ID.test(id))
         throw new Error(
           `Setting id ${JSON.stringify(id)} needs lowercase letters, digits and _, starting with a letter`,
         );
       const key = `${pluginArea(owner.id)}.${id}`;
-      if (!isSettingKey(key))
-        throw new Error(`Plugin ${owner.id} can't name settings: ${key}`);
-      // Another plugin whose ID makes the same area can't take it over.
-      if (
-        settings.list().some((state) => state.key === key) &&
-        !contributions
-          .snapshot()
-          .some(
-            (entry) =>
-              entry.pluginId === owner.id && entry.definition.key === key,
-          )
-      )
+      if (coreKeys.has(key) || reservations.held(this.ctx, key))
         throw new Error(`Buzz setting ${key} is taken`);
-      const { description, schema, applies, read, write, subscribe } = setting;
-      const definition: DeviceSetting = Object.freeze({
-        key,
-        description,
-        schema,
-        ...(applies ? { applies } : {}),
-        read,
-        write,
-        subscribe,
-      });
-      return contributions.register(this.ctx, {
-        ...setting,
-        definition,
-      });
+      const definition = addedSetting(key, setting);
+      const remove = contributions.register(this.ctx, { id, definition });
+      const release = reservations.reserve(this.ctx, key);
+      return () => {
+        remove();
+        release();
+      };
     }
   }
   Object.freeze(DeviceSettingsService.prototype);

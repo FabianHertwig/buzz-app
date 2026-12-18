@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import {
+  addedSetting,
   createDeviceSettings,
   type DeviceSetting,
   type SettingValue,
@@ -224,4 +225,52 @@ it("can't be loosened or replaced by a caller", () => {
   expect(() => {
     (settings as { set: unknown }).set = () => {};
   }).toThrow(TypeError);
+});
+
+it("follows added settings, stops each source once, and keeps throwing for its own", () => {
+  const added = new Set<DeviceSetting>();
+  const changes = new Set<() => void>();
+  const source = {
+    entries: () => [...added],
+    subscribe: (listener: () => void) => {
+      changes.add(listener);
+      return () => void changes.delete(listener);
+    },
+  };
+  const announce = () => {
+    for (const listener of changes) listener();
+  };
+  const settings = createDeviceSettings([size], source);
+  // A listener that unsubscribes while a source joins leaves nothing joined.
+  const live = new Set<() => void>();
+  const eager = addedSetting("example.eager", {
+    ...fake().setting,
+    subscribe: (listener) => {
+      listener();
+      live.add(listener);
+      return () => void live.delete(listener);
+    },
+  });
+  let stop = () => {};
+  stop = settings.subscribe(() => stop());
+  added.add(eager);
+  announce();
+  expect(live.size).toBe(0);
+  expect(changes.size).toBe(0);
+
+  // A throwing Buzz source still fails the subscription, with nothing left
+  // joined.
+  const deaf = createDeviceSettings(
+    [
+      {
+        ...size,
+        subscribe: () => {
+          throw new Error("deaf");
+        },
+      },
+    ],
+    source,
+  );
+  expect(() => deaf.subscribe(() => {})).toThrow("deaf");
+  expect(changes.size).toBe(0);
 });

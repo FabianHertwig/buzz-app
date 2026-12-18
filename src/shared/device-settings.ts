@@ -54,7 +54,9 @@ export type DeviceSettings<K extends string = string> = Readonly<{
   set: (key: unknown, value: unknown) => SettingState<K>;
 }>;
 
-const KEY = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
+// The first segment starts with a letter; later ones may start with a digit,
+// as plugin IDs' segments can (`example.2fa`).
+const KEY = /^[a-z][a-z0-9_]*(\.[a-z0-9][a-z0-9_]*)+$/;
 
 // A copy no caller can change, so `get(key).schema` can't loosen what `set`
 // admits.
@@ -65,13 +67,38 @@ const frozen = (schema: SettingSchema): SettingSchema =>
       : { ...schema },
   );
 
+/** Whether `schema` admits exactly `value`. */
+const admits = (schema: SettingSchema, value: unknown) =>
+  schema.type === "string"
+    ? typeof value === "string" && schema.enum.includes(value)
+    : schema.type === "boolean"
+      ? typeof value === "boolean"
+      : typeof value === "number" &&
+        Number.isInteger(value) &&
+        value >= schema.minimum &&
+        value <= schema.maximum &&
+        (value - schema.minimum) % schema.multipleOf === 0;
+
+const report = (error: unknown) =>
+  (globalThis.reportError ?? console.error)(error);
+/** Calls a source's unsubscribe, reporting what it throws. */
+const stopSafely = (stop: unknown) => {
+  if (typeof stop !== "function") return;
+  try {
+    stop();
+  } catch (error) {
+    report(error);
+  }
+};
+
 type Entry<K extends string = string> = Readonly<{
   definition: DeviceSetting<K>;
   schema: SettingSchema;
 }>;
 
 /** Settings added while the app runs, such as plugins' own. `entries` is the
- * current list and `subscribe` calls back when it changes. */
+ * current list, each made by `addedSetting` under a key no other entry or
+ * definition holds, and `subscribe` calls back when it changes. */
 export type AddedSettings = Readonly<{
   entries(): readonly DeviceSetting[];
   subscribe(listener: () => void): () => void;
@@ -80,6 +107,83 @@ export type AddedSettings = Readonly<{
 /** Whether `key` is a well-formed setting key, `area.name`. */
 export const isSettingKey = (key: string) => KEY.test(key);
 
+/** A checked, frozen copy of an added setting, so its owner can't change what
+ * `set` admits after adding it. Throws when any part is malformed. */
+export function addedSetting(
+  key: string,
+  setting: Omit<DeviceSetting, "key" | "live">,
+): DeviceSetting {
+  if (!KEY.test(key)) throw new Error(`${key} is not a setting key`);
+  const { description, applies, read, write, subscribe } = setting;
+  const schema: unknown = setting.schema;
+  if (typeof description !== "string" || !description.trim())
+    throw new Error(`${key} needs a description`);
+  if (applies !== undefined && typeof applies !== "string")
+    throw new Error(`${key}: applies must be a string`);
+  for (const [name, fn] of Object.entries({ read, write, subscribe }))
+    if (typeof fn !== "function")
+      throw new Error(`${key}: ${name} must be a function`);
+  return Object.freeze({
+    key,
+    description,
+    schema: checkedSchema(key, schema),
+    ...(applies ? { applies } : {}),
+    read,
+    write,
+    subscribe,
+  });
+}
+
+function checkedSchema(key: string, schema: unknown): SettingSchema {
+  const type =
+    schema && typeof schema === "object"
+      ? (schema as { type?: unknown }).type
+      : undefined;
+  if (type === "boolean") return Object.freeze({ type });
+  if (type === "string") {
+    const options = (schema as { enum?: unknown }).enum;
+    const copy = Array.isArray(options) ? [...options] : [];
+    if (
+      !copy.length ||
+      !copy.every((option) => typeof option === "string") ||
+      new Set(copy).size !== copy.length
+    )
+      throw new Error(`${key}: a string schema needs distinct string options`);
+    return Object.freeze({ type, enum: Object.freeze(copy as string[]) });
+  }
+  if (type === "integer") {
+    const { minimum, maximum, multipleOf } = schema as Record<string, unknown>;
+    if (
+      !Number.isSafeInteger(minimum) ||
+      !Number.isSafeInteger(maximum) ||
+      !Number.isSafeInteger(multipleOf) ||
+      (minimum as number) > (maximum as number) ||
+      (multipleOf as number) <= 0
+    )
+      throw new Error(
+        `${key}: an integer schema needs integer minimum ≤ maximum and a positive multipleOf`,
+      );
+    return Object.freeze({
+      type,
+      minimum: minimum as number,
+      maximum: maximum as number,
+      multipleOf: multipleOf as number,
+    });
+  }
+  throw new Error(
+    `${key}: schema type must be "string", "boolean" or "integer"`,
+  );
+}
+
+/** The registry over `definitions`, and over `added` settings when given,
+ * whose keys are plain strings. */
+export function createDeviceSettings<const K extends string>(
+  definitions: readonly DeviceSetting<K>[],
+): DeviceSettings<K>;
+export function createDeviceSettings<const K extends string>(
+  definitions: readonly DeviceSetting<K>[],
+  added: AddedSettings,
+): DeviceSettings;
 export function createDeviceSettings<const K extends string>(
   definitions: readonly DeviceSetting<K>[],
   added?: AddedSettings,
@@ -93,28 +197,32 @@ export function createDeviceSettings<const K extends string>(
       schema: frozen(definition.schema),
     });
   }
-  // An added setting never replaces one defined here or an earlier one with
-  // its key, and its schema is frozen once, like the rest.
-  const addedEntries = new WeakMap<DeviceSetting, Entry<K>>();
+  // Added settings come checked and frozen from `addedSetting`. As a backstop,
+  // one never replaces a definition here or an earlier one with its key.
   const current = (): Map<string, Entry<K>> => {
     if (!added) return byKey;
     const all = new Map(byKey);
-    for (const definition of added.entries()) {
-      if (!KEY.test(definition.key) || all.has(definition.key)) continue;
-      let entry = addedEntries.get(definition);
-      if (!entry) {
-        entry = {
+    for (const definition of added.entries())
+      if (KEY.test(definition.key) && !all.has(definition.key))
+        all.set(definition.key, {
           definition: definition as DeviceSetting<K>,
-          schema: frozen(definition.schema),
-        };
-        addedEntries.set(definition, entry);
-      }
-      all.set(definition.key, entry);
-    }
+          schema: definition.schema,
+        });
     return all;
   };
-  const state = ({ definition, schema }: Entry<K>): SettingState<K> => {
+  const state = (entry: Entry<K>): SettingState<K> => {
+    const { definition, schema } = entry;
     const { value, unsaved } = definition.read();
+    // An added setting's owner is outside Buzz: report only what its schema
+    // admits.
+    if (!byKey.has(definition.key)) {
+      if (!admits(schema, value))
+        throw new Error(
+          `${definition.key} read ${JSON.stringify(value)}, which its schema doesn't allow`,
+        );
+      if (unsaved != null && typeof unsaved !== "string")
+        throw new Error(`${definition.key} read a malformed save state`);
+    }
     return {
       key: definition.key,
       description: definition.description,
@@ -143,7 +251,7 @@ export function createDeviceSettings<const K extends string>(
         try {
           return [state(entry)];
         } catch (error) {
-          (globalThis.reportError ?? console.error)(error);
+          report(error);
           return [];
         }
       }),
@@ -156,61 +264,74 @@ export function createDeviceSettings<const K extends string>(
         try {
           listener();
         } catch (error) {
-          (globalThis.reportError ?? console.error)(error);
+          report(error);
         }
       };
       // Settings that share an owner share its subscribe: join each once,
-      // and follow added settings as they come and go.
-      const joined = new Map<DeviceSetting["subscribe"], () => void>();
+      // and follow added settings as they come and go. A source can call
+      // back, and so unsubscribe, while this runs: check `live` after each.
+      const joined = new Map<DeviceSetting["subscribe"], unknown>();
+      const core = new Set(
+        [...byKey.values()].map(({ definition }) => definition.subscribe),
+      );
       const join = () => {
         const wanted = new Set(
           [...current().values()].map(({ definition }) => definition.subscribe),
         );
-        for (const [subscribe, stop] of joined)
+        for (const [subscribe, stop] of [...joined])
           if (!wanted.has(subscribe)) {
             joined.delete(subscribe);
-            stop();
+            stopSafely(stop);
           }
-        for (const subscribe of wanted)
-          if (!joined.has(subscribe))
-            try {
-              joined.set(subscribe, subscribe(call));
-            } catch (error) {
-              // Not retried until the added settings change again.
-              joined.set(subscribe, () => {});
-              (globalThis.reportError ?? console.error)(error);
-            }
+        for (const subscribe of wanted) {
+          if (!live) return;
+          if (joined.has(subscribe)) continue;
+          let stop: unknown;
+          try {
+            stop = subscribe(call);
+          } catch (error) {
+            // Buzz's own settings must be heard: the caller learns at once.
+            if (core.has(subscribe)) throw error;
+            // A plugin's is left unjoined while that setting stays added.
+            report(error);
+          }
+          if (live) joined.set(subscribe, stop);
+          else stopSafely(stop);
+        }
       };
-      join();
+      const stopAll = () => {
+        const stops = [...joined.values()];
+        joined.clear();
+        for (const stop of stops) stopSafely(stop);
+      };
+      try {
+        join();
+      } catch (error) {
+        live = false;
+        stopAll();
+        throw error;
+      }
       const stopAdded = added?.subscribe(() => {
         if (!live) return;
-        join();
+        try {
+          join();
+        } catch (error) {
+          report(error);
+        }
         call();
       });
       return () => {
         if (!live) return;
         live = false;
-        stopAdded?.();
-        const stops = [...joined.values()];
-        joined.clear();
-        for (const stop of stops) stop();
+        stopSafely(stopAdded);
+        stopAll();
       };
     },
     get: (key: unknown) => state(find(key)),
     set(key: unknown, value: unknown): SettingState<K> {
       const entry = find(key);
       const { definition, schema } = entry;
-      const ok =
-        schema.type === "string"
-          ? typeof value === "string" && schema.enum.includes(value)
-          : schema.type === "boolean"
-            ? typeof value === "boolean"
-            : typeof value === "number" &&
-              Number.isInteger(value) &&
-              value >= schema.minimum &&
-              value <= schema.maximum &&
-              (value - schema.minimum) % schema.multipleOf === 0;
-      if (!ok)
+      if (!admits(schema, value))
         throw new Error(
           `${definition.key} takes ${
             schema.type === "string"
@@ -233,9 +354,10 @@ export function createDeviceSettings<const K extends string>(
   });
 }
 
-/** A plugin's own setting. Its key is the plugin's ID with characters other
- * than letters, digits, `_` and `.` made `_`, then `.` and `id`: `id`
- * "show_cards" in plugin `buzz.github` is `buzz.github.show_cards`. */
+/** A plugin's own setting. Its key is the plugin's ID with each `-` made `_`,
+ * then `.` and `id`: `id` "show_cards" in plugin `buzz.github` is
+ * `buzz.github.show_cards`. Plugin IDs never hold `_`, so no two plugins'
+ * keys meet. */
 export type PluginSetting = Readonly<
   Omit<DeviceSetting, "key" | "live"> & {
     /** Lowercase letters, digits and `_`, starting with a letter. */
@@ -249,9 +371,9 @@ export type PluginSetting = Readonly<
 export type PluginDeviceSettings = DeviceSettings &
   Readonly<{
     /** Adds the plugin's own setting until its scope ends or the returned
-     * function is called. Throws when `id` isn't a valid name or the key is
-     * taken. */
-    register(setting: PluginSetting): () => void;
+     * function is called. Throws when `id` or any other part is malformed,
+     * or the key is taken. Older hosts lack it: check before calling. */
+    register?(setting: PluginSetting): () => void;
   }>;
 
 declare module "@deepseek-ai/cordis" {
