@@ -2260,6 +2260,12 @@ export function EditableInput({
         ...markdownRanges(context.text).literal,
       ]);
       if (!ranges.length) return;
+      // A chip comes back only where it leaves the message's text exactly
+      // as it was: a label under formatting the token can't carry, such as
+      // a spoiler or bold applied as typed, stays text.
+      const serialize = (doc: EditorNode) =>
+        current.current.serializeDraft(projectComposerDocument(doc).draft);
+      const before = serialize(editor.state.doc);
       const tr = editor.state.tr;
       for (const { start, end, token } of ranges.sort(
         (a, b) => b.start - a.start,
@@ -2273,16 +2279,18 @@ export function EditableInput({
           editor.state.doc.resolve(to).parent.type.spec.code
         )
           continue;
-        tr.replaceWith(
-          from,
-          to,
-          composerSchema.nodes.token.create({
-            source: composerTokenText(token),
-            semantic: token,
-          }),
-        );
+        const chip = composerSchema.nodes.token.create({
+          source: composerTokenText(token),
+          semantic: token,
+        });
+        if (
+          serialize(editor.state.tr.replaceWith(from, to, chip).doc) !== before
+        )
+          continue;
+        tr.replaceWith(from, to, chip);
       }
-      if (!tr.docChanged || !accepts(tr.doc)) return;
+      if (!tr.docChanged || serialize(tr.doc) !== before || !accepts(tr.doc))
+        return;
       editor.dispatch(tr.setMeta("addToHistory", false));
     };
     const removeChips = (match: (token: ComposerToken) => boolean) => {

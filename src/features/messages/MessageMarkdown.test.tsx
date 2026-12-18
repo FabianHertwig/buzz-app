@@ -3016,7 +3016,7 @@ describe("sent chips", () => {
     );
   });
 
-  it("places an escaped label, and a label in bold", () => {
+  it("places an escaped label", () => {
     const issue = {
       kind: "plugin" as const,
       id: "i",
@@ -3030,13 +3030,6 @@ describe("sent chips", () => {
     expect(container.querySelector("p")).toContainElement(
       screen.getByRole("img", { name: "#123: Draft" }),
     );
-    cleanup();
-    const bold = renderDom(
-      <MessageMarkdown {...chipped("**Review Launch plan** today")} />,
-    );
-    expect(bold.container.querySelector("strong")).toContainElement(
-      screen.getByRole("button", { name: "Launch plan, 2 items" }),
-    );
   });
 
   it.each([
@@ -3045,6 +3038,10 @@ describe("sent chips", () => {
     ["in a link", "See [Launch plan](https://example.com/plan) now"],
     ["at the end of a bare URL", "See https://example.com/Launch plan"],
     ["inside a longer word", "See Launch planner now"],
+    ["in bold", "**Review Launch plan** today"],
+    ["in italics", "See *Launch plan* now"],
+    ["struck through", "See ~~Launch plan~~ now"],
+    ["in a spoiler", "See ||Launch plan|| now"],
   ])("draws a chip whose label is %s under the text", (_, content) => {
     const { container } = renderDom(<MessageMarkdown {...chipped(content)} />);
     const chip = screen.getByRole("button", { name: "Launch plan, 2 items" });

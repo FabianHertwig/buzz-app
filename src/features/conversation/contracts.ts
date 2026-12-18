@@ -465,7 +465,8 @@ export type ComposerChipItem = Readonly<{ id: string; text: string }>;
  * chip's popover, in the draft and in the sent message, so the sender and
  * every reader see what it carries. The sent message draws the chip where its
  * label stands, or under the text where the label is said more than once or
- * sits in code or a link. A draft with plugin chips can't be scheduled. */
+ * sits in code, a link or formatting. A draft with plugin chips can't be
+ * scheduled. */
 export type ComposerChip = Readonly<{
   id: string;
   label: string;

@@ -27146,8 +27146,9 @@ it("refuses a sent message's edit whose kept chips no longer fit, keeping the dr
 });
 
 /** A queued message whose plugin chip's label also stands in its text, its
- * edit open, so the chip can't come back into the text. */
-async function queuedChipEdit() {
+ * edit open, so the chip can't come back into the text. With `wrap`, the
+ * chip is written between those marks instead, and its label stands once. */
+async function queuedChipEdit(wrap?: string) {
   localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
   let chips: ComposerAccessoryProps["chips"];
   const empty: [] = [];
@@ -27231,7 +27232,7 @@ async function queuedChipEdit() {
       { id: "b", text: "Second note" },
     ],
   };
-  h.fill("**Heads up:** see ");
+  h.fill(`**Heads up:** see ${wrap ?? ""}`);
   act(() => {
     const end = h.input().value.length;
     h.input().setSelectionRange(end, end);
@@ -27239,11 +27240,20 @@ async function queuedChipEdit() {
   act(() => {
     expect(chips?.insert(issue)).toBe(true);
   });
+  if (wrap) {
+    // In place of the space the chip leaves after it.
+    act(() => {
+      const end = h.input().value.length;
+      expect(h.input().value.endsWith(" ")).toBe(true);
+      h.input().setSelectionRange(end - 1, end);
+    });
+    act(() => h.input().insertText(`${wrap} `));
+  }
   act(() => {
     h.commands().insertMention(first);
   });
   // Its label also stands in the text, so the edit can't restore it.
-  act(() => h.input().insertText(" #123: Draft"));
+  if (!wrap) act(() => h.input().insertText(" #123: Draft"));
   await choicesLoaded();
   h.submit();
   const queue = await screen.findByRole("region", {
@@ -27256,7 +27266,7 @@ async function queuedChipEdit() {
   await userEvent.click(
     within(queue).getByRole("button", { name: "Edit queued message" }),
   );
-  await waitFor(() => expect(h.input().value).toContain("#123: Draft"));
+  await waitFor(() => expect(h.input().value).toMatch(/#123(:|&#58;) Draft/));
   expect(within(h.input()).queryByRole("button", { name: /#123/ })).toBeNull();
   return {
     h,
@@ -27501,4 +27511,79 @@ it("counts a kept chip's change against the chip tag before an update", async ()
   expect(seen.chips?.list?.find((each) => each.id === "c")?.items).toEqual(
     chip("c", 20).items,
   );
+});
+
+describe.each([
+  ["a spoiler", "||"],
+  ["bold", "**"],
+  ["strikethrough", "~~"],
+])("a chip's label in %s", (_, mark) => {
+  it.each([
+    ["live", false],
+    ["as typed", true],
+  ])(
+    "stays in the row of a sent message's edit, formatted %s",
+    async (_mode, typed) => {
+      try {
+        act(() => setMarkdownAsTypedPreference(typed));
+        const content = `See ${mark}Plan${mark} today`;
+        const { h, signed } = sentChipEdit(sentWithPlan(content));
+        await waitFor(() => expect(h.input().value).toContain("Plan"));
+        await screen.findByRole("button", { name: "Plan, 2 items" });
+        expect(
+          within(h.input()).queryByRole("button", { name: /^Plan/ }),
+        ).toBeNull();
+        // Saved untouched, the edit sends nothing.
+        h.submit();
+        expect(h.messages.edit).not.toHaveBeenCalled();
+        await waitFor(() =>
+          expect(screen.queryByText("Editing message")).toBeNull(),
+        );
+        // An edit elsewhere keeps the formatting and the chip.
+        fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+        await screen.findByRole("button", { name: "Plan, 2 items" });
+        appendToEdit(h, " please");
+        h.submit();
+        expect(h.messages.edit).toHaveBeenCalledExactlyOnceWith(
+          "c".repeat(64),
+          `${content} please`,
+          "c".repeat(64),
+        );
+        expect(signed).toEqual([
+          [
+            ...messageTokenTags([sentPlan]),
+            [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(`${content} please`)],
+          ],
+        ]);
+      } finally {
+        act(() => setMarkdownAsTypedPreference(false));
+        localStorage.removeItem("buzz-message-markdown-as-typed.v1");
+      }
+    },
+  );
+
+  it("stays in the row of a queued message's edit, keeping the formatting", async () => {
+    const { h, saved, issue } = await queuedChipEdit(mark);
+    const text = saved()[0]?.text;
+    expect(text).toContain(`${mark}#123&#58; Draft${mark}`);
+    expect(
+      within(h.input()).queryByRole("button", { name: /#123/ }),
+    ).toBeNull();
+    // Saved untouched, nothing changes.
+    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(screen.queryByText("Editing message")).toBeNull(),
+    );
+    expect(saved()[0]?.text).toBe(text);
+    expect(saved()[0]?.tokens).toEqual([issue]);
+    const queue = screen.getByRole("region", { name: "Queued follow-ups" });
+    await userEvent.click(
+      within(queue).getByRole("button", { name: "Edit queued message" }),
+    );
+    await waitFor(() => expect(h.input().value).toMatch(/#123&#58; Draft/));
+    appendToEdit(h, " now");
+    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saved()[0]?.text).toBe(`${text} now`));
+    expect(saved()[0]?.tokens).toEqual([issue]);
+  });
 });
