@@ -419,7 +419,8 @@ export function createWatchComponents({
                     <MenuItem
                       disabled={
                         action.pending ||
-                        (watch.type === "timer" && !watch.enabled)
+                        (!watch.enabled &&
+                          (watch.type === "timer" || !!unavailable))
                       }
                       closeOnClick={false}
                       onClick={() =>
@@ -456,6 +457,9 @@ export function createWatchComponents({
                         This interest is paused. Resume it to run enabled
                         watches.
                       </MenuNote>
+                    )}
+                    {unavailable && !watch.enabled && (
+                      <MenuNote>{unavailable.trim()}</MenuNote>
                     )}
                     {watch.type === "timer" && !watch.enabled && (
                       <MenuNote>{`Ask ${agent.name} to set this timer’s next run.`}</MenuNote>

@@ -2139,3 +2139,94 @@ it("hides a hosted agent's tab once its provider stops showing its attention", a
     now.mockRestore();
   }
 });
+
+it("refuses to resume a muted-channels watch where the community keeps no muted channels, and still pauses and deletes it", () => {
+  const watch = (enabled: boolean) => ({
+    slug: `watch/${enabled ? "on" : "off"}`,
+    modifiedAt: 1,
+    value: {
+      type: "event",
+      name: enabled ? "on" : "off",
+      interest_id: "quiet",
+      enabled,
+      channels: "muted",
+      channel,
+    },
+  });
+  const snapshot = {
+    status: "ready",
+    running: [
+      {
+        key: "membership-a",
+        pubkey: "a",
+        owner: viewer,
+        relay: "wss://example.com",
+        name: "Ada",
+        attentionEnabled: true,
+        timers: {},
+        attention: {
+          "interest/quiet": {
+            slug: "interest/quiet",
+            modifiedAt: 1,
+            value: { type: "interest", instructions: "Quiet." },
+          },
+          "watch/off": watch(false),
+          "watch/on": watch(true),
+        },
+      },
+    ],
+  };
+  const save = vi.fn(async () => {});
+  const channels = { channels: [] };
+  const preferences = { status: "unsupported" };
+  const connection = {
+    status: "ready",
+    ...community,
+    session: {
+      channels: {
+        ensureList() {},
+        subscribeList: () => () => {},
+        list: () => channels,
+      },
+      sidebarPreferences: { snapshot: () => preferences },
+      media: () => "",
+    },
+  };
+  const ctx = {
+    react: React,
+    agents: {
+      presentWatch: () => undefined,
+      snapshot: () => snapshot,
+      classifier: () => "available" as const,
+      subscribe: () => () => {},
+      save,
+    },
+    relay: { snapshot: () => connection, subscribe: () => () => {} },
+  } as unknown as Context;
+  render(
+    React.createElement(createTab(ctx), { agent: { key: "membership-a" } }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Watch status for off" }));
+  const resume = screen.getByRole("menuitem", { name: "Resume" });
+  expect(resume.getAttribute("aria-disabled")).toBe("true");
+  expect(
+    screen.getByText(
+      "This community can't keep muted channels, so it hears nothing.",
+    ),
+  ).toBeTruthy();
+  fireEvent.click(resume);
+  expect(save).not.toHaveBeenCalled();
+  expect(
+    screen
+      .getByRole("menuitem", { name: "Delete off" })
+      .getAttribute("aria-disabled"),
+  ).not.toBe("true");
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+  fireEvent.click(screen.getByRole("button", { name: "Watch status for on" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Pause" }));
+  expect(save).toHaveBeenCalledWith("membership-a", {
+    watchEnabled: {
+      "watch/on": { enabled: false, expected: watch(true) },
+    },
+  });
+});
