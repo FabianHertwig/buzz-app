@@ -65,6 +65,7 @@ export function PluginUpdateBatchReview({
     setView(current);
   }
   if (!view) return null;
+  const container = view.container?.isConnected ? view.container : undefined;
   const rows = view.stage === "review" ? view.rows : [];
   const choices = rows.map((row) => {
     if (!("candidate" in row)) return { row, routine: false };
@@ -113,14 +114,16 @@ export function PluginUpdateBatchReview({
       description={
         view.stage === "done"
           ? "Unchecked updates were not applied."
-          : `Requested by ${view.origin.name}. Choose which updates to apply together. On/off settings are kept.${
+          : `Choose which updates from ${view.origin.name} to apply together. On/off settings are kept.${
               view.stage === "review"
                 ? " Save unfinished forms and stop active plugin workers before you update. Updating an enabled plugin reloads it immediately."
                 : ""
             }`
       }
       preventClose={updating}
-      size="wide"
+      container={container}
+      placement={container ? "inline" : undefined}
+      size={container ? "medium" : "wide"}
       initialFocus={finish}
       finalFocus={() => (view.focus?.isConnected ? view.focus : null)}
       actions={

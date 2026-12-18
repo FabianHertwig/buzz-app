@@ -268,6 +268,15 @@ export default defineConfig(async ({ command, mode }) => {
     // The diff highlighting worker splits its grammars into chunks.
     worker: { format: "es" as const },
     define: {
+      "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_ENABLED": JSON.stringify(
+        sharedBuildValue("BUZZ_BUILD_PLUGIN_CATALOG_URL")?.trim() ? "1" : "0",
+      ),
+      "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_NAME": JSON.stringify(
+        sharedBuildValue("BUZZ_BUILD_PLUGIN_CATALOG_NAME") ?? "",
+      ),
+      "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_LEGACY_ID": JSON.stringify(
+        sharedBuildValue("BUZZ_BUILD_PLUGIN_CATALOG_LEGACY_ID")?.trim() ?? "",
+      ),
       "import.meta.env.VITE_BUZZ_INSTALL_ONLY_RECOMMENDATIONS": JSON.stringify(
         installOnlyRecommendations,
       ),

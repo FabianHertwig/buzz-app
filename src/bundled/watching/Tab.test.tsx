@@ -1765,7 +1765,14 @@ it("shows a fired timer's wake as activity", () => {
     relay: origin,
     name: "Ada",
     attentionEnabled: true,
-    timers: {},
+    timers: {
+      "watch/tick": {
+        armedAt: 1,
+        nextDue: Math.floor(Date.now() / 1000) + 3600,
+        used: 1,
+        delivery: "uncertain",
+      },
+    },
     attentionHistory: {
       "watch/tick": {
         lastWokeAt: 1,
@@ -1816,6 +1823,12 @@ it("shows a fired timer's wake as activity", () => {
   render(
     React.createElement(createTab(ctx), { agent: { key: "membership-a" } }),
   );
+  expect(screen.getByText("Delivery uncertain")).toBeTruthy();
+  // The timer is still active, and the warning is announced with it.
+  const status = screen.getByRole("button", {
+    name: /^Watch status for release, .*, delivery uncertain$/,
+  });
+  expect(status.textContent).toContain("Active");
   // A timer's button names its schedule, so timers under one Interest differ.
   fireEvent.click(
     screen.getByRole("button", {

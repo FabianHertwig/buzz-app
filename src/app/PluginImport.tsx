@@ -1,3 +1,5 @@
+import { usePluginReview } from "../features/marketplace/PluginProductDialog";
+import { checkoutDescription } from "./PluginCheckout";
 import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
 import { Field } from "../shared/design-system/ui/Field";
 import { Input } from "../shared/design-system/ui/Input";
@@ -160,6 +162,7 @@ export function PluginImport({
   onRequestEnded,
   holdReview,
   queuedUpdate,
+  productDialog,
 }: {
   initialGit?: GitPluginSource | undefined;
   updateAction?:
@@ -170,6 +173,7 @@ export function PluginImport({
       }
     | undefined;
   requestSignal?: AbortSignal | undefined;
+  productDialog?: HTMLElement | undefined;
   initialUpdateAvailable?: boolean;
   updateChecks?: PluginUpdateChecks | undefined;
   plugins: PluginManager;
@@ -210,6 +214,7 @@ export function PluginImport({
 }) {
   const imports = plugins.imports;
   const [open, setOpen] = useState(!!initialGit);
+  usePluginReview(!!productDialog && open);
   const [dragging, setDragging] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const checkAgain = useRef<HTMLButtonElement>(null);
@@ -1278,6 +1283,10 @@ export function PluginImport({
       )}
       <Dialog
         open={open}
+        placement={productDialog ? "inline" : undefined}
+        closeVariant={productDialog ? "glass" : "subtle"}
+        container={productDialog}
+        motion={productDialog ? "none" : "default"}
         onOpenChange={(next) => {
           if (!next) void close();
         }}
@@ -1320,7 +1329,21 @@ export function PluginImport({
             "No plugins found"
           )
         }
-        description={
+        description={checkoutDescription(
+          productDialog &&
+            reviewing &&
+            !error &&
+            !showUnchanged &&
+            singleReviewTarget &&
+            preview
+            ? {
+                id: singleReviewTarget.manifest.id,
+                source: preview.source,
+                release: preview.commit
+                  ? { label: "Commit", value: preview.commit }
+                  : undefined,
+              }
+            : undefined,
           updateAction
             ? "Save unfinished forms and stop active plugin workers before you update. Updating an enabled plugin reloads it immediately."
             : error || showUnchanged
@@ -1335,12 +1358,14 @@ export function PluginImport({
                       ? "Select one or more plugins to review before installing."
                       : "Select a plugin to review before installing."
                     : "Try another folder or repository."
-                : "Load built plugins containing manifest.json and plugin.js. Buzz doesn’t build source code or run install scripts."
-        }
+                : "Load built plugins containing manifest.json and plugin.js. Buzz doesn’t build source code or run install scripts.",
+        )}
         size={
-          error || (reviewing && (updating || batchAllExisting))
-            ? "compact"
-            : "wide"
+          productDialog
+            ? "medium"
+            : error || (reviewing && (updating || batchAllExisting))
+              ? "compact"
+              : "wide"
         }
         footerGap={reviewing && updating ? "compact" : "default"}
         leadingActions={
@@ -1405,7 +1430,8 @@ export function PluginImport({
                       !(savedSource && "root" in savedSource)
                     ) {
                       setReviewing(false);
-                    } else void dismiss();
+                    } else if (productDialog) void close();
+                    else void dismiss();
                   }}
                 >
                   Back
@@ -1888,14 +1914,17 @@ export function PluginImport({
                 {reviewing && updateError && error?.message !== updateError && (
                   <p className="m-0">{updateError}</p>
                 )}
-                {reviewing && (requested || pinned) && preview.commit && (
-                  <p className="m-0 break-all text-caption text-muted">
-                    Commit {shortCommit(preview.commit)}
-                    {pinned && !pinError
-                      ? ` (matches the requested commit, verified on ${constraint?.reference || "the repository default branch"})`
-                      : ""}
-                  </p>
-                )}
+                {reviewing &&
+                  !productDialog &&
+                  (requested || pinned) &&
+                  preview.commit && (
+                    <p className="m-0 break-all text-caption text-muted">
+                      Commit {shortCommit(preview.commit)}
+                      {pinned && !pinError
+                        ? ` (matches the requested commit, verified on ${constraint?.reference || "the repository default branch"})`
+                        : ""}
+                    </p>
+                  )}
                 {reviewing && conflict && <p className="m-0">{conflict}</p>}
                 {reviewing && updating && !updateId && !requested && (
                   <p>

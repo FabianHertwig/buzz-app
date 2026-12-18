@@ -1,5 +1,9 @@
 import type { Context } from "@deepseek-ai/cordis";
-import { createContributions } from "../../plugins/contributions";
+import {
+  callAcrossUpdate,
+  createContributions,
+  type Contribution,
+} from "../../plugins/contributions";
 import type { JsonValue } from "../navigation/targets";
 import { unframed } from "../agent-harness/plugin-wake";
 import { hasEventProof, type RelayEvent } from "../relay/events";
@@ -110,12 +114,14 @@ export type AgentSessionRouter = Readonly<{
   /** Opt in to signed invocation intent for an eligible addressed agent. */
   invocationIntent?(input: AgentInvocationIntent): boolean;
   /** Runs after authority checks, before the harness chooses its session.
+   * A plugin update can repeat the call with the same invocation ID.
    * Resolve the routed subthread's ancestry here; undefined preserves the native placement.
    * Optional turn context applies to this invocation and is never saved. */
   route?(
     input: AdmissionRequest & Readonly<{ savedRoute?: InvocationSubthread }>,
   ): Promise<RoutedInvocation | undefined>;
-  /** Saves the local association before returning. Undefined leaves the run unchanged. */
+  /** Saves the local association before returning. Key writes by sessionKey so
+   * a retry across a plugin update can reuse them. Undefined leaves the run unchanged. */
   prepare(input: AgentSessionAdmission): Promise<
     | Readonly<{
         association: JsonValue;
@@ -139,6 +145,11 @@ type Saved = AgentSessionAssociation &
     context?: string;
     contextAcknowledged?: true;
   }>;
+type Prepared = Readonly<{
+  session: AgentSessionAssociation;
+  context?: string;
+  acknowledged(): void;
+}>;
 
 function parse<T>(text: string): T {
   try {
@@ -188,10 +199,31 @@ const routeConversationKey = (
     source.root,
   ]);
 
+type Router = Contribution<AgentSessionRouter>;
+
+function selectsReplacement(
+  next: Router,
+  contenders: readonly Router[],
+  started: readonly Router[],
+  selects: (router: Router) => boolean,
+) {
+  // A new contender has not passed readiness for this request.
+  return (
+    selects(next) &&
+    contenders.every(
+      (router) =>
+        router === next || (started.includes(router) && !selects(router)),
+    )
+  );
+}
+
 /** Logical lifetimes survive harness reconnects. Each invocation keeps its own key. */
 export function createSessionAdmissions(root: Context, storage: AgentStore) {
   const routers = createContributions<AgentSessionRouter>(root);
-  const pending = new Map<string, Promise<Saved | undefined>>();
+  const pending = new Map<
+    string,
+    { signal: AbortSignal; result: Promise<Saved | undefined> }
+  >();
   let stopped = false;
   root.effect(() => () => {
     stopped = true;
@@ -274,15 +306,16 @@ export function createSessionAdmissions(root: Context, storage: AgentStore) {
           ? undefined
           : checkedRoute(parse<unknown>(prior));
       if (nativePlacement && !savedRoute && !marked) return;
-      const candidates = routers
-        .snapshot()
-        .filter(
-          (router) => router.route && (!marked || router.invocationIntent),
-        );
+      const routes = (router: Router) =>
+        !!router.route && (!marked || !!router.invocationIntent);
+      // Matching waits for readiness, and a replacement must pass it too.
+      const selects = (router: Router) =>
+        routes(router) && router.matches(input);
+      const candidates = routers.snapshot().filter(routes);
       if (!candidates.length && !marked) return savedRoute;
       await Promise.all(candidates.map((router) => router.ready()));
       check(input.signal);
-      const matches = candidates.filter((router) => router.matches(input));
+      const matches = candidates.filter(selects);
       if (matches.length > 1)
         throw new Error("More than one plugin routes this conversation");
       const router = matches[0];
@@ -304,15 +337,30 @@ export function createSessionAdmissions(root: Context, storage: AgentStore) {
             input.invocationId,
           ]),
       );
-      const route =
-        legacy === null || savedRoute
-          ? await router.route?.({
-              ...input,
-              ...(savedRoute ? { savedRoute } : {}),
-            })
-          : undefined;
       check(input.signal);
       if (!routers.snapshot().includes(router))
+        throw new Error("The conversation router changed");
+      // Retry routing before the provider receives the turn.
+      const [active, route] =
+        legacy === null || savedRoute
+          ? await callAcrossUpdate(routers, router, input.signal, {
+              eligible: (next, active) =>
+                selectsReplacement(
+                  next,
+                  active.filter(routes),
+                  candidates,
+                  selects,
+                ),
+              start: (next) => next.ready(),
+              call: async (current) =>
+                current.route?.({
+                  ...input,
+                  ...(savedRoute ? { savedRoute } : {}),
+                }),
+            })
+          : ([router, undefined] as const);
+      check(input.signal);
+      if (!routers.snapshot().includes(active))
         throw new Error("The conversation router changed");
       const placement = route === undefined ? undefined : checkedRoute(route);
       const turnContext = route?.turnContext;
@@ -348,7 +396,9 @@ export function createSessionAdmissions(root: Context, storage: AgentStore) {
         ? { ...accepted, turnContext: unframed(turnContext) }
         : accepted;
     },
-    async prepare(input: AdmissionRequest) {
+    prepare: async function prepareAdmission(
+      input: AdmissionRequest,
+    ): Promise<Prepared | undefined> {
       check(input.signal);
       const pointerKey = keyFor(input.agent, input.harness, input.conversation);
       if (!routers.snapshot().length && storage.get(pointerKey) === null)
@@ -382,9 +432,9 @@ export function createSessionAdmissions(root: Context, storage: AgentStore) {
         ? await storage.read(savedKey(existing.sessionKey))
         : null;
       const prior = savedText === null ? undefined : parse<Saved>(savedText);
-      const matches = candidates.filter((router) =>
-        prior ? router.key === prior.router : router.matches(input),
-      );
+      const selects = (router: Router) =>
+        prior ? router.key === prior.router : router.matches(input);
+      const matches = candidates.filter(selects);
       if (matches.length > 1)
         throw new Error("More than one plugin routes this agent session");
       const router = matches[0];
@@ -435,15 +485,33 @@ export function createSessionAdmissions(root: Context, storage: AgentStore) {
             throw new Error("The agent session router is unavailable");
           return prior;
         }
-        const result = await router.prepare({
-          ...input,
-          sessionKey,
-          intent: prior || pointer.adopted ? "existing" : "new",
-          adopted: !prior && !!pointer.adopted,
-          ...(prior ? { association: structuredClone(prior.association) } : {}),
-        });
-        check(input.signal);
         if (!routers.snapshot().includes(router))
+          throw new Error("The agent session router changed");
+        // Retry with the same session key before the provider receives the turn.
+        const [active, result] = await callAcrossUpdate(
+          routers,
+          router,
+          input.signal,
+          {
+            eligible: (next, active) =>
+              prior
+                ? next.key === prior.router
+                : selectsReplacement(next, active, candidates, selects),
+            start: (next) => next.ready(),
+            call: (current) =>
+              current.prepare({
+                ...input,
+                sessionKey,
+                intent: prior || pointer.adopted ? "existing" : "new",
+                adopted: !prior && !!pointer.adopted,
+                ...(prior
+                  ? { association: structuredClone(prior.association) }
+                  : {}),
+              }),
+          },
+        );
+        check(input.signal);
+        if (!routers.snapshot().includes(active))
           throw new Error("The agent session router changed");
         if (!result) {
           if (prior)
@@ -463,7 +531,7 @@ export function createSessionAdmissions(root: Context, storage: AgentStore) {
         if (prior) return prior;
         const saved: Saved = {
           sessionKey,
-          router: router.key,
+          router: active.key,
           association: result.association,
           ...(result.context ? { context: result.context } : {}),
         };
@@ -471,13 +539,19 @@ export function createSessionAdmissions(root: Context, storage: AgentStore) {
           await storage.add(savedKey(sessionKey), JSON.stringify(saved)),
         );
       };
-      const active = pending.get(sessionKey) ?? prepare();
-      pending.set(sessionKey, active);
+      const earlier = pending.get(sessionKey);
+      const active = earlier ?? { signal: input.signal, result: prepare() };
+      if (!earlier) pending.set(sessionKey, active);
       let saved: Saved | undefined;
       try {
-        saved = await active;
+        saved = await active.result;
+      } catch (error) {
+        // A stopped request cannot save the association for a waiting turn.
+        if (earlier?.signal.aborted && earlier.signal.reason === error)
+          return prepareAdmission(input);
+        throw error;
       } finally {
-        if (pending.get(sessionKey) === active) pending.delete(sessionKey);
+        if (!earlier) pending.delete(sessionKey);
       }
       check(input.signal);
       if (!saved) return;

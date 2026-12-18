@@ -828,7 +828,7 @@ test("failed screenshots leave plugin details usable without a broken lightbox",
   const dialog = page.getByRole("dialog", { name: "Plugin details" });
   await expect(button(dialog, "Disable")).toBeVisible();
   await expect(
-    dialog.getByRole("button", { name: /Enlarge screenshot/ }),
+    dialog.getByRole("button", { name: /^Open .+ image$/ }),
   ).toHaveCount(0);
 });
 
@@ -874,9 +874,10 @@ test("narrow plugin details moves focus, skips covered rows, and restores the tr
           .map((animation) => animation.finished),
       ),
     );
-    const preview = pane.getByRole("button", { name: /Enlarge screenshot/ });
+    const media = pane.getByRole("region", { name: "GitHub media" });
+    const preview = media.getByRole("button", { name: /^Open .+ image$/ });
     const first = await preview.getAttribute("aria-label");
-    await button(page, "Next screenshot").click();
+    await button(media, "Next media").click();
     await expect(preview).not.toHaveAttribute("aria-label", first);
     await preview.click();
     const viewer = page.getByRole("dialog", { name: "Image viewer" });

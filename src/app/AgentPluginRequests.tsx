@@ -175,6 +175,7 @@ export function RequestReview({
       entry={{
         id: request.pluginId,
         ...request.source,
+        ...("pin" in request.source && { follow: !request.source.pin }),
         state: request.action === "install" ? "missing" : "outdated",
       }}
       authorizeGit={authorizeGit}

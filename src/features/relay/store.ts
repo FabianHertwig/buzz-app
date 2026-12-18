@@ -9,7 +9,12 @@ import {
 import type { Outbox } from "./outbox";
 import { MessageProjection } from "./message-projection";
 import { createRelayProfiler, type RelayProfiler } from "./profiling";
-import { isTransientFailure, ReadError, readErrorKind } from "./errors";
+import {
+  isTransientFailure,
+  ReadError,
+  readErrorKind,
+  RelayReadTooLarge,
+} from "./errors";
 import { refusalOfError } from "./http-admission";
 import type {
   ChannelReference,
@@ -605,6 +610,9 @@ export function createChannelStore(
   let revokedEpoch = 0;
   let strongListAgain = false;
   let listRetryAt = 0;
+  // Keep a smaller page size across refreshes so a large community doesn't
+  // download the same oversized response on every roster change.
+  const rosterLimits = { system: DISCOVERY_LIMIT, ordinary: DISCOVERY_LIMIT };
   type RosterRefresh = Readonly<{
     state: "idle" | "pending" | "verified" | "deferred" | "error";
     error?: string;
@@ -3430,6 +3438,44 @@ export function createChannelStore(
       let complete: Set<string> | undefined;
       let retainedComplete = false;
       let paged = false;
+      const readRosterPage = async (
+        group: keyof typeof rosterLimits,
+        after: RelayEvent | undefined,
+      ) => {
+        let limit = rosterLimits[group];
+        for (;;) {
+          try {
+            const rosters = await transport.read(
+              [
+                {
+                  kinds: [39002],
+                  ...consistency,
+                  "#p": [transport.viewer],
+                  ...(group === "system" ? { "#t": ["system"] } : {}),
+                  limit,
+                  ...(after
+                    ? { until: after.created_at, before_id: after.id }
+                    : {}),
+                },
+              ],
+              { signal: controller.signal, deadlineMs: LARGE_READ_DEADLINE_MS },
+            );
+            rosterLimits[group] = limit;
+            // A full reduced page is still partial evidence of membership.
+            return { rosters, short: rosters.length < limit };
+          } catch (error) {
+            if (
+              !(error instanceof RelayReadTooLarge) ||
+              limit === 1 ||
+              disposed ||
+              generation !== epoch ||
+              controller.signal.aborted
+            )
+              throw error;
+            limit = Math.floor(limit / 2);
+          }
+        }
+      };
       // NIP-CL: the relay leaves system channels out of the `#p` roster read
       // below, so a NIP-CL pass also reads them through their opt-in filter.
       // Their ids join the same complete set, which proves their loss like any
@@ -3444,23 +3490,9 @@ export function createChannelStore(
               "invalid-response",
               "System channel discovery exceeded its read budget",
             );
-          const rosters = await transport.read(
-            [
-              {
-                kinds: [39002],
-                ...consistency,
-                "#p": [transport.viewer],
-                "#t": ["system"],
-                limit: DISCOVERY_LIMIT,
-                ...(systemCursor
-                  ? {
-                      until: systemCursor.created_at,
-                      before_id: systemCursor.id,
-                    }
-                  : {}),
-              },
-            ],
-            { signal: controller.signal, deadlineMs: LARGE_READ_DEADLINE_MS },
+          const { rosters, short } = await readRosterPage(
+            "system",
+            systemCursor,
           );
           if (disposed || generation !== epoch) return;
           scannedBytes += listByteSize(rosters);
@@ -3485,7 +3517,7 @@ export function createChannelStore(
                 (event.created_at === systemCursor.created_at &&
                   event.id > systemCursor.id),
             ) ||
-            (rosters.length >= DISCOVERY_LIMIT && !last)
+            (!short && !last)
           )
             throw new ReadError(
               "invalid-response",
@@ -3496,7 +3528,7 @@ export function createChannelStore(
             if (id) ids.add(id);
           }
           system.push(...members);
-          if (rosters.length < DISCOVERY_LIMIT) break;
+          if (short) break;
           systemCursor = last;
           // A roster can move ahead of this cursor mid-scan, as below, so a
           // paged system read needs the same omission confirmation.
@@ -3505,21 +3537,7 @@ export function createChannelStore(
       }
       // Bound scanned bytes as well as retained evidence, including repeated versions.
       for (;;) {
-        const rosters = await transport.read(
-          [
-            {
-              kinds: [39002],
-              ...consistency,
-              "#p": [transport.viewer],
-              limit: DISCOVERY_LIMIT,
-              ...(cursor
-                ? { until: cursor.created_at, before_id: cursor.id }
-                : {}),
-            },
-          ],
-          // A page of full rosters can approach the read budget.
-          { signal: controller.signal, deadlineMs: LARGE_READ_DEADLINE_MS },
-        );
+        const { rosters, short } = await readRosterPage("ordinary", cursor);
         if (disposed || generation !== epoch) return;
         scannedBytes += listByteSize(rosters);
         const members = rosters
@@ -3547,8 +3565,8 @@ export function createChannelStore(
               event.created_at < cursor.created_at ||
               (event.created_at === cursor.created_at && event.id > cursor.id),
           ) &&
-          (rosters.length < DISCOVERY_LIMIT || !!last);
-        const shortPage = advances && rosters.length < DISCOVERY_LIMIT;
+          (short || !!last);
+        const shortPage = advances && short;
         const pageComplete = shortPage ? ids : undefined;
         const evidence = system.length ? [...system, ...rosters] : rosters;
         system = [];

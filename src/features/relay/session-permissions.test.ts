@@ -189,26 +189,26 @@ it("rejects a guest's direct message operations before signing and restores them
   await vi.waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
 });
 
-it("answers an agent's posting access from the applied roster and the thread events it holds", async () => {
+it("checks the agent's roster access and the exact thread address", async () => {
   const h = await setup();
   const access = h.session.agentMessageAccess;
+  const address = h.session.agentMessageAddress;
   const agent = h.agent.pubkey;
   expect(access(agent, { channel: id })).toBe("allowed");
-  // A thread is admitted only under a root this channel holds.
-  expect(access(agent, { channel: id, root: h.root.id }, true)).toBe("allowed");
-  expect(access(agent, { channel: id, root: "f".repeat(64) }, true)).toBe(
-    "unknown",
-  );
+  expect(address({ channel: id, root: h.root.id })).toBe("verified");
+  const cold = { channel: id, root: "f".repeat(64) };
+  expect(access(agent, cold)).toBe("allowed");
+  expect(address(cold)).toBe("missing");
   // A parent that is not a reply in that thread is refused.
-  expect(
-    access(agent, { channel: id, root: h.root.id, replyTo: h.own.id }, true),
-  ).toBe("denied");
+  expect(address({ channel: id, root: h.root.id, replyTo: h.own.id })).toBe(
+    "invalid",
+  );
   // A reply is a parent in its thread, and never a thread root.
   const reply = await h.reply();
-  expect(
-    access(agent, { channel: id, root: h.root.id, replyTo: reply }, true),
-  ).toBe("allowed");
-  expect(access(agent, { channel: id, root: reply }, true)).toBe("denied");
+  expect(address({ channel: id, root: h.root.id, replyTo: reply })).toBe(
+    "verified",
+  );
+  expect(address({ channel: id, root: reply })).toBe("invalid");
   expect(access(keypair().pubkey, { channel: id })).toBe("denied");
   // A channel the session has not applied has no answer.
   expect(
@@ -217,7 +217,7 @@ it("answers an agent's posting access from the applied roster and the thread eve
   // The answer follows the applied roster: a removed agent is refused.
   await h.removeAgent();
   expect(access(agent, { channel: id })).toBe("denied");
-  expect(access(agent, { channel: id, root: h.root.id }, true)).toBe("denied");
+  expect(access(agent, { channel: id, root: h.root.id })).toBe("denied");
 });
 
 it.each([9, 7, 40003, 5, 40100, 30620, 46020])(

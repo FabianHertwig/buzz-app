@@ -849,16 +849,16 @@ export class AcpProcess {
     const request = { id, method, params };
     const signal =
       session?.signal ?? AbortSignal.abort(new Error("The turn has ended"));
+    const current = session?.current();
     const context = session?.contextTokens;
-    const response = (await (pinned === undefined
-      ? tools(session?.conversation, request, signal, context)
-      : tools(
-          session?.conversation,
-          request,
-          signal,
-          context,
-          pinned,
-        ))) as Wire;
+    const response = (await tools(
+      session?.conversation,
+      request,
+      signal,
+      context,
+      pinned,
+      session?.normalCompletionReason,
+    )) as Wire;
     const call = (params ?? {}) as {
       name?: unknown;
       arguments?: { final?: unknown };
@@ -873,7 +873,10 @@ export class AcpProcess {
     // turn answered or finished.
     const caller = call._meta?.["agent-session-id"];
     const fromParent =
-      session !== undefined && (caller === undefined || caller === session.id);
+      session !== undefined &&
+      !signal.aborted &&
+      current?.() &&
+      (caller === undefined || caller === session.id);
     if (worked && fromParent && ANSWERS.has(String(call.name)))
       session.answered();
     // goose names the ACP tool call behind an MCP call in its `_meta`.

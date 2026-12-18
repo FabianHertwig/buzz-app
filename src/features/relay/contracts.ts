@@ -138,6 +138,8 @@ export type ChannelMessage = Readonly<{
   channelId: string;
   delivery?: Delivery | undefined;
   deliveryError?: string | undefined;
+  /** This send waits before publishing. Show delivery feedback on failure or uncertainty. */
+  deliveryNoticeOnError?: true | undefined;
   authorId: string;
   /** Actual signing key when relay attribution makes authorId a different identity. */
   signerId?: string | undefined;

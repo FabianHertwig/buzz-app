@@ -147,6 +147,7 @@
     "allow-plugin-update-preview",
     "allow-plugin-catalog",
     "allow-plugin-managed-refresh",
+    "allow-plugin-marketplace-catalog",
     "allow-plugin-change",
     "allow-plugin-reload",
     "allow-plugin-module",
@@ -250,8 +251,10 @@
     "allow-jev-classifier-clear-key",
     "allow-jev-classifier-adopt",
     "allow-app-agent-state-load",
+    "allow-app-agent-state-entry",
     "allow-app-agent-take-page-recovery",
     "allow-app-agent-state-set",
+    "allow-app-agent-state-set-if",
     "allow-decide",
     "allow-speech-connect",
 

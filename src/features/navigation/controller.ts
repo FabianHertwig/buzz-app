@@ -118,6 +118,7 @@ export const visitBeneath = (
 export function createNavigationController(
   history: NavigationHistory,
   timeoutMs = 15_000,
+  normalizeOpen?: (target: OpenTarget) => OpenTarget | undefined,
 ) {
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1)
     throw new Error("Invalid open timeout");
@@ -461,6 +462,9 @@ export function createNavigationController(
             targetKey(withoutJoin(target)) === targetKey(snapshot.entry.target)
           )
             target = parseOpenTarget({ ...address, join: target.join });
+          const normalized = normalizeOpen?.(target);
+          if (normalized)
+            target = parseOpenTarget({ ...normalized, join: target.join });
         } catch {
           return Promise.resolve<OpenResult>({
             status: "failed",

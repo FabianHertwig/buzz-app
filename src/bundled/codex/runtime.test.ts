@@ -915,7 +915,7 @@ function fixture(
     release,
   };
 }
-it("keeps resumed Codex idle until a marked reply can route in the runner's community", async () => {
+it("starts resumed Codex once when a marked reply routes across a plugin update", async () => {
   const f = fixture();
   const signer = keypair();
   const communityOrigin = "https://background.example.org";
@@ -939,11 +939,9 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
   const admissions = createSessionAdmissions(ctx, memoryStorage());
   let reachableOrigin = "https://selected.example.org";
   const startedRouting = deferred<void>();
+  const closed = deferred<void>();
+  const replacementStarted = deferred<void>();
   const confirmedBinding = deferred<{ root: string; parent: string }>();
-  const route = vi.fn(() => {
-    startedRouting.resolve();
-    return confirmedBinding.promise;
-  });
   const routeResult = { root, parent: "d".repeat(64) };
   const base = f.delivery(event.content);
   const delivery: Delivery = {
@@ -966,9 +964,12 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
         true, // Native placement recorded before the signed intent was recognized.
       ),
   };
-  try {
-    await ctx
-      .extend({ pluginOwner: { id: "example", revision: "one" } })
+  const install = (
+    revision: string,
+    route: () => Promise<{ root: string; parent: string }>,
+  ) =>
+    ctx
+      .extend({ pluginOwner: { id: "example", revision } })
       .plugin((plugin) => {
         admissions.register(plugin, {
           id: "tasks",
@@ -978,25 +979,44 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
           route,
           prepare: async () => undefined,
         });
-      })
-      .await();
+      });
+  try {
+    const old = install("one", async () => {
+      startedRouting.resolve();
+      await closed.promise;
+      throw new Error("Artifact collection closed");
+    });
+    await old.await();
     await expect(f.runtime.run(delivery)).rejects.toThrow(
       "invocation router is unavailable",
     );
     expect(f.starts()).toHaveLength(0);
 
     reachableOrigin = communityOrigin;
-    const retry = f.runtime.run(delivery);
-    const admitted = expect(retry).resolves.toBeUndefined();
+    const running = f.runtime.run(delivery);
+    const admitted = expect(running).resolves.toBeUndefined();
     try {
       await Promise.race([
         startedRouting.promise,
-        retry.then(() => {
-          throw new Error("The retry skipped invocation routing");
+        running.then(() => {
+          throw new Error("Codex skipped invocation routing");
+        }),
+      ]);
+      await old.dispose();
+      closed.resolve();
+      await install("two", () => {
+        replacementStarted.resolve();
+        return confirmedBinding.promise;
+      }).await();
+      await Promise.race([
+        replacementStarted.promise,
+        running.then(() => {
+          throw new Error("Codex skipped the replacement router");
         }),
       ]);
       expect(f.starts()).toHaveLength(0);
     } finally {
+      closed.resolve();
       confirmedBinding.resolve(routeResult);
     }
     await admitted;
@@ -1005,6 +1025,7 @@ it("keeps resumed Codex idle until a marked reply can route in the runner's comm
       { key: JSON.stringify(["channel", routeResult.parent]) },
     ]);
     await f.complete();
+    expect(f.starts()).toHaveLength(1);
   } finally {
     await ctx.fiber.dispose();
   }
@@ -2995,6 +3016,63 @@ it.each([
   );
 });
 
+it("keeps a remote Codex session open across a provider update until its turn ends", async () => {
+  const lifetime = new AbortController();
+  let f!: ReturnType<typeof fixture>;
+  // As the host does on a provider update, the draining execution closes
+  // once the work handed to its `workingUntil` has ended.
+  let working = 0;
+  let draining = false;
+  const closeIfIdle = () => {
+    if (draining && !working && !lifetime.signal.aborted) void target.dispose();
+  };
+  const target: AgentExecution = {
+    workspace: "/guest/project",
+    signal: lifetime.signal,
+    spawn: vi.fn(async (_program, options) => {
+      options?.onStdout?.(
+        `${JSON.stringify({ buzzCodexHook: "ready", url: "http://127.0.0.1:1234" })}\n`,
+      );
+      return f.spawn("app-server", options);
+    }),
+    resolveDirectory: vi.fn(async (path) => path),
+    readFile: vi.fn(async () => new Uint8Array()),
+    workingUntil: (done) => {
+      if (lifetime.signal.aborted) return;
+      working++;
+      const settled = () => {
+        working--;
+        closeIfIdle();
+      };
+      Promise.resolve(done).then(settled, settled);
+    },
+    dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
+  };
+  f = fixture(
+    [],
+    undefined,
+    false,
+    {},
+    undefined,
+    undefined,
+    async () => target,
+  );
+  try {
+    await f.runtime.run(f.delivery("first"));
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    draining = true;
+    closeIfIdle();
+    // The reply settles the delivery's work, but Codex's turn goes on.
+    await f.tool("send", { audience: "everyone", text: "answer", final: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(target.dispose).not.toHaveBeenCalled();
+    failFirstTurn(f, "stopped");
+    await vi.waitFor(() => expect(target.dispose).toHaveBeenCalledOnce());
+  } finally {
+    await target.dispose();
+  }
+});
+
 it("starts a remote Codex thread fresh after the provider's invalid request, without asking for a new session", async () => {
   const lifetime = new AbortController();
   let f!: ReturnType<typeof fixture>;
@@ -3009,6 +3087,7 @@ it("starts a remote Codex thread fresh after the provider's invalid request, wit
     }),
     resolveDirectory: vi.fn(async (path) => path),
     readFile: vi.fn(async () => new Uint8Array()),
+    workingUntil: () => {},
     dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
   };
   f = fixture(
@@ -3808,6 +3887,37 @@ it("starts a turn on the model its owner picked, at an effort that model support
     { model: "test-model", effort: "low" },
   ]);
 });
+function workspaceAgent(agent: Delivery["agent"]) {
+  return {
+    ...agent,
+    workspaces: (channel: string | undefined) => {
+      if (channel !== "channel") throw new Error("Private chat required");
+      return { list: async () => [{ id: "work", name: "Filing Example" }] };
+    },
+  } as unknown as Delivery["agent"];
+}
+
+it.each(["channel", "community"] as const)(
+  "uses the calling Codex session's scope for workspace tools: %s",
+  async (scope) => {
+    const f = fixture();
+    const delivery = f.delivery("Look up my workspaces");
+    const { config } = scoped(delivery, scope);
+    const agent = workspaceAgent(delivery.agent);
+    try {
+      await f.runtime.run({ ...delivery, config, agent });
+      await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+      const result = JSON.stringify(await f.tool("workspace_list", {}, 0));
+      expect(result).toContain(
+        scope === "channel" ? "Filing Example" : "Private chat required",
+      );
+      await f.complete(0);
+    } finally {
+      f.runtime.dispose();
+    }
+  },
+);
+
 it("starts a routed turn on its route's choice, and nothing when it was stopped", async () => {
   const f = fixture();
   const route = vi.fn(async () => ({ model: "deep-model", effort: "xhigh" }));
@@ -6623,7 +6733,11 @@ it.each(["stream", "dm"])(
     };
     const delivery = (text: string, threadRoot: string) => {
       const d = f.delivery(text, threadRoot);
-      return { ...d, config: { ...(d.config as object), scope: "channel" } };
+      return {
+        ...d,
+        agent: workspaceAgent(d.agent),
+        config: { ...(d.config as object), scope: "channel" },
+      };
     };
     await f.runtime.run({ ...delivery("first thread", root), ...first });
     await vi.waitFor(() => expect(first.acknowledged).toHaveBeenCalledOnce());
@@ -6633,6 +6747,11 @@ it.each(["stream", "dm"])(
     });
     await vi.waitFor(() => expect(second.acknowledged).toHaveBeenCalledOnce());
     expect(first.superseded).not.toHaveBeenCalled();
+    if (channelType === "dm") {
+      expect(JSON.stringify(await f.tool("workspace_list", {}, 0))).toContain(
+        "Filing Example",
+      );
+    }
     const watch = delivery("watched message", root);
     if (watch.trigger.type !== "mention") throw new Error("Expected mention");
     const watched = {
@@ -9592,6 +9711,7 @@ it("rejects an execution open that completes after the agent retires", async () 
     spawn: f.spawn,
     resolveDirectory: async (path) => path,
     readFile: async () => new Uint8Array(),
+    workingUntil: () => {},
     dispose: vi.fn(async () => {
       lifetime.abort();
       cleaning.resolve();
@@ -9634,6 +9754,7 @@ it("runs bound Codex tools in the guest workspace, resumes, and stops on provide
       }),
       resolveDirectory: vi.fn(async (path) => path),
       readFile: vi.fn(async () => new TextEncoder().encode("GUEST FILE")),
+      workingUntil: () => {},
       dispose: vi.fn(async () => {
         lifetime.abort(new Error("Provider unloaded"));
       }),
@@ -9754,6 +9875,7 @@ function guestTarget(guest: ReturnType<typeof fixture>): AgentExecution {
     },
     readFile: async () => new Uint8Array(),
     resolveDirectory: async (path) => path,
+    workingUntil: () => {},
     dispose: async () => {
       lifetime.abort();
     },
@@ -14339,7 +14461,7 @@ it("retains a deferred remote community handoff until admission finishes", async
   });
   const order: string[] = [];
   const remote = {
-    target: { signal: new AbortController().signal },
+    target: { signal: new AbortController().signal, workingUntil: () => {} },
     run: vi.fn(async () => {
       order.push("addressed");
     }),
@@ -15301,6 +15423,7 @@ describe("gateway turns", () => {
       }),
       resolveDirectory: vi.fn(async (path) => path),
       readFile: vi.fn(async () => new TextEncoder().encode("")),
+      workingUntil: () => {},
       dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
     };
     const routing = routed(undefined, async () => target);

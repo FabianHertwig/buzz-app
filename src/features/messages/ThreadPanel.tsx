@@ -19,9 +19,16 @@ import {
   useStableRowActivity,
   type ActivityPresentation,
 } from "./activity-presentation";
-import { activityRuns, relayedRuns } from "./activity-groups";
+import {
+  activityRuns,
+  isGutterEligibleRelay,
+  isVerifiedRelay,
+  relayedRuns,
+} from "./activity-groups";
 import { useWorkPlaces } from "../conversation/typing-presentation";
 import { RelayedRunPreview } from "./RelayedRunPreview";
+import { GutterMarkRun } from "./GutterMarkRun";
+import { useThreadTitlePresentation } from "./thread-title-preference";
 import { DayDivider } from "./MessageTimestamp";
 import { MessageLoading } from "./MessageLoading";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
@@ -82,6 +89,7 @@ import { TargetOpenerProvider } from "../conversation/opener";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
   continuesMessageGroup,
+  gutterRuns,
   liveAgentsStackWithPrevious,
   publicMessageNeighbor,
   ownsSurface,
@@ -222,8 +230,14 @@ function countsArrivals(snapshot: ThreadSnapshot) {
   );
 }
 
-/** The ids of the folded group, activity or relayed, that holds a reply. */
-function foldedGroupOf(tree: ReturnType<typeof replyTree>, id: string) {
+/** The ids of the folded group — gutter, activity or relayed — that holds a reply. */
+function foldedGroupOf(
+  tree: ReturnType<typeof replyTree>,
+  id: string,
+  topLevelGutter?: readonly { ids: string[]; gutter: ChannelMessage[] }[],
+) {
+  const gutter = topLevelGutter?.find((run) => run.ids.includes(id));
+  if (gutter) return gutter.ids;
   return [...tree.children.values()]
     .flatMap((rows) => [
       ...activityRuns(rows),
@@ -946,6 +960,24 @@ function ThreadMessages({
     () => replyTree(snapshot.replies, snapshot.root?.id),
     [snapshot.replies, snapshot.root?.id],
   );
+  const titlePresentation = useThreadTitlePresentation(scope, channelId);
+  const isThreadGutterRelay = useCallback(
+    (row: ChannelMessage) =>
+      isGutterEligibleRelay(
+        row,
+        !!findMessageRenderer(messageRenderers, row),
+      ) &&
+      row.replyCount === 0 &&
+      !tree.children.get(row.id)?.length,
+    [messageRenderers, tree],
+  );
+  const allTopLevelGutterRuns = useMemo(
+    () =>
+      titlePresentation === "gutter"
+        ? gutterRuns(tree.children.get(undefined) ?? [], isThreadGutterRelay)
+        : [],
+    [titlePresentation, tree, isThreadGutterRelay],
+  );
   const branchReplies = useMemo(() => {
     const branches = new Map<string, ChannelMessage[]>();
     for (const reply of snapshot.replies) {
@@ -979,29 +1011,34 @@ function ThreadMessages({
     unreadSnapshot,
     unreadSnapshot,
   );
+  // Back/Forward to a visit with a recorded place returns there instead of
+  // replaying its opening, unless that place can no longer be shown.
+  const [lostPlace, setLostPlace] = useState<AbortSignal>();
+  const returning =
+    !!navigation?.traversal &&
+    lostPlace !== navigation.signal &&
+    navigation.position(THREAD_PLACE) !== undefined;
   const [expandedActivity, setExpandedActivity] = useState<ReadonlySet<string>>(
     new Set(),
   );
-  const activityVisit = useRef<unknown[]>([]);
+  const [openRelays, setOpenRelays] = useState<ReadonlySet<string>>(new Set());
+  const handleRelayOpenChange = useCallback((id: string, next: boolean) => {
+    setOpenRelays((current) => {
+      if (current.has(id) === next) return current;
+      const copy = new Set(current);
+      if (next) copy.add(id);
+      else copy.delete(id);
+      return copy;
+    });
+  }, []);
+  const openRelayRow = useCallback((id: string) => {
+    setOpenRelays((current) =>
+      current.has(id) ? current : new Set([...current, id]),
+    );
+  }, []);
   useLayoutEffect(() => {
     flushOverflowChecks();
   });
-  useLayoutEffect(() => {
-    if (!messageId || !snapshot.replies.some((row) => row.id === messageId))
-      return;
-    const group = foldedGroupOf(tree, messageId);
-    // A target that joins a group later, as a relay does once its owner
-    // verifies, opens that group. One that stays in a group stays as the
-    // reader left it, even when paging or the unread line reshapes the group.
-    const request = [messageId, navigation?.signal, revealRequest, !!group];
-    if (request.every((part, index) => part === activityVisit.current[index]))
-      return;
-    activityVisit.current = request;
-    // Every id, so a group split at the unread line opens where the target is.
-    const ids = group ?? [];
-    if (ids.length)
-      setExpandedActivity((current) => new Set([...current, ...ids]));
-  }, [messageId, navigation?.signal, revealRequest, snapshot.replies, tree]);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   // The reply this thread's draft is aimed at is kept with that draft, under
   // the key the reply box saves it by, so it follows the thread from an
@@ -1234,13 +1271,6 @@ function ThreadMessages({
     },
     [],
   );
-  // Back/Forward to a visit with a recorded place returns there instead of
-  // replaying its opening, unless that place can no longer be shown.
-  const [lostPlace, setLostPlace] = useState<AbortSignal>();
-  const returning =
-    !!navigation?.traversal &&
-    lostPlace !== navigation.signal &&
-    navigation.position(THREAD_PLACE) !== undefined;
   const restoredVisit = useRef<AbortSignal | undefined>(undefined);
   // The row Back/Forward restored. If it joins a folded group later, as a
   // relay does once its owner verifies, that group opens once to keep it shown;
@@ -1251,17 +1281,18 @@ function ThreadMessages({
   useLayoutEffect(() => {
     const restored = restoredRow.current;
     if (!restored || restored.signal !== navigation?.signal) return;
-    const group = foldedGroupOf(tree, restored.id);
+    const group = foldedGroupOf(tree, restored.id, allTopLevelGutterRuns);
     if (!!group === restored.grouped) return;
     restored.grouped = !!group;
     if (group)
       setExpandedActivity((current) => new Set([...current, ...group]));
-  }, [tree, navigation?.signal]);
+  }, [tree, navigation?.signal, allTopLevelGutterRuns]);
   // The row holding the reader's place through an older page, and whether the
   // page was read unasked, so that a reader at the latest reply follows still.
   const olderAnchor = useRef<
     | {
         id: string;
+        groupId?: string | undefined;
         top: number;
         ancestors: readonly string[];
         following: boolean;
@@ -1279,9 +1310,80 @@ function ThreadMessages({
     follow.current = false;
     targetAnchor.current = undefined;
   }, []);
+  const gutterRunsRef = useRef<readonly { ids: readonly string[] }[]>(
+    allTopLevelGutterRuns,
+  );
+  const expandedActivityRef = useRef(expandedActivity);
+  expandedActivityRef.current = expandedActivity;
   const toggleActivity = useCallback((ids: readonly string[]) => {
     follow.current = false;
     targetAnchor.current = undefined;
+    const element = scroller.current;
+    const firstId = ids[0];
+    const group =
+      element && firstId
+        ? element.querySelector<HTMLElement>(
+            `[data-activity-group-id="${CSS.escape(firstId)}"]`,
+          )
+        : null;
+    if (
+      element &&
+      group &&
+      firstId &&
+      positioned.current &&
+      element.clientHeight
+    ) {
+      const top = element.getBoundingClientRect().top;
+      const trigger = group.querySelector<HTMLElement>("button[aria-expanded]");
+      if ((trigger ?? group).getBoundingClientRect().bottom > top) {
+        atLine.current = false;
+        lineTop.current = undefined;
+        const groupTop = group.getBoundingClientRect().top;
+        resizePosition.current = {
+          width: element.clientWidth,
+          height: element.clientHeight,
+          contentHeight: element.scrollHeight,
+          scrollTop: element.scrollTop,
+          anchor: {
+            element: group,
+            top: groupTop - top,
+          },
+        };
+        const older = olderAnchor.current;
+        if (older) {
+          const olderTarget = olderAnchorTarget(
+            element,
+            older,
+            true,
+            gutterRunsRef.current,
+          );
+          const olderTop = groupContentTop(group);
+          if (
+            ids.includes(older.id) ||
+            older.groupId === firstId ||
+            !olderTarget ||
+            olderTop <= olderTarget.top
+          ) {
+            olderAnchor.current = {
+              id: firstId,
+              groupId: firstId,
+              top: olderTop,
+              ancestors: [],
+              following: false,
+              element: group,
+            };
+          }
+        }
+      }
+    }
+    if (ids.some((id) => expandedActivityRef.current.has(id))) {
+      setOpenRelays((prior) => {
+        if (!ids.some((id) => prior.has(id))) return prior;
+        const copy = new Set(prior);
+        for (const id of ids) copy.delete(id);
+        return copy;
+      });
+    }
     setExpandedActivity((current) => {
       const next = new Set(current);
       const opened = ids.some((id) => next.has(id));
@@ -1533,6 +1635,113 @@ function ThreadMessages({
     unreadBoundary === undefined ? boundary.shown : unreadBoundary;
   // The line stays with a reply that moved under its late parent.
   const lineRow = tree.parents.get(shownBoundary ?? "") ?? shownBoundary;
+  const topLevelGutterRuns = useMemo(
+    () =>
+      titlePresentation === "gutter"
+        ? gutterRuns(
+            tree.children.get(undefined) ?? [],
+            isThreadGutterRelay,
+            lineRow ?? undefined,
+          )
+        : [],
+    [titlePresentation, tree, isThreadGutterRelay, lineRow],
+  );
+  gutterRunsRef.current = topLevelGutterRuns;
+  const topLevelGutterIds = useMemo(
+    () => new Set(topLevelGutterRuns.flatMap((run) => run.ids)),
+    [topLevelGutterRuns],
+  );
+  const foldedGutterIds = useMemo(
+    () =>
+      new Set(
+        topLevelGutterRuns
+          .filter((run) => !run.ids.some((id) => expandedActivity.has(id)))
+          .flatMap((run) => run.ids),
+      ),
+    [topLevelGutterRuns, expandedActivity],
+  );
+  // Relays hidden inside an unexpanded gutter mark start closed when that mark
+  // is plain-clicked open later, while open relays leaving an expanded tray
+  // (e.g. when their first nested reply arrives) stay expanded inline.
+  useLayoutEffect(() => {
+    if (!openRelays.size || !foldedGutterIds.size) return;
+    const toPrune: string[] = [];
+    for (const id of openRelays) {
+      if (foldedGutterIds.has(id)) toPrune.push(id);
+    }
+    if (!toPrune.length) return;
+    setOpenRelays((current) => {
+      let changed = false;
+      for (const id of toPrune) {
+        if (current.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return current;
+      const next = new Set(current);
+      for (const id of toPrune) next.delete(id);
+      return next;
+    });
+  }, [openRelays, foldedGutterIds]);
+  const activityVisit = useRef<unknown[]>([]);
+  const relayReveal = useRef<
+    | {
+        id: string;
+        signal: AbortSignal | undefined;
+        revealRequest: number | undefined;
+        relayed: boolean;
+      }
+    | undefined
+  >(undefined);
+  useLayoutEffect(() => {
+    if (returning) return;
+    const targetRow = messageId
+      ? snapshot.replies.find((row) => row.id === messageId)
+      : undefined;
+    if (!targetRow) return;
+    const group = foldedGroupOf(tree, messageId, allTopLevelGutterRuns);
+    // A target that joins a group later, as a relay does once its owner
+    // verifies, opens that group. One that stays in a group stays as the
+    // reader left it, even when paging or the unread line reshapes the group.
+    const request = [messageId, navigation?.signal, revealRequest, !!group];
+    if (
+      !request.every((part, index) => part === activityVisit.current[index])
+    ) {
+      activityVisit.current = request;
+      // Every id, so a group split at the unread line opens where the target is.
+      const ids = group ?? [];
+      if (ids.length)
+        setExpandedActivity((current) => new Set([...current, ...ids]));
+    }
+    const relayedTarget = isVerifiedRelay(targetRow);
+    const prior = relayReveal.current;
+    const sameReveal =
+      prior?.id === messageId &&
+      prior.signal === navigation?.signal &&
+      prior.revealRequest === revealRequest;
+    if (!sameReveal || prior.relayed !== relayedTarget) {
+      relayReveal.current = {
+        id: messageId,
+        signal: navigation?.signal,
+        revealRequest,
+        relayed: relayedTarget,
+      };
+      if (relayedTarget) {
+        setOpenRelays((current) =>
+          current.has(messageId) ? current : new Set([...current, messageId]),
+        );
+      }
+    }
+  }, [
+    returning,
+    messageId,
+    navigation?.signal,
+    revealRequest,
+    snapshot.replies,
+    tree,
+    allTopLevelGutterRuns,
+  ]);
   const placed = useRef<typeof boundary>(undefined);
   // Focus as this panel opened, and whether pointer or keyboard input has
   // come since: either way the person owns focus now.
@@ -1890,6 +2099,14 @@ function ThreadMessages({
   const [mediaSeek, setMediaSeek] = useState<MediaSeek>();
   useLayoutEffect(() => mediaSeek?.observeHides(), [mediaSeek]);
   const rootId = snapshot.root?.id;
+  const hideBroadcast = useThreadBroadcastPolicy(
+    extensions?.threadBroadcastPolicies,
+    channelId,
+    canBroadcast && !subthreadId ? rootId : undefined,
+    rows,
+    session.viewer,
+    agentPubkeys,
+  );
   const rootPresentation = useMemo(
     () =>
       activityPresentation(
@@ -1926,13 +2143,16 @@ function ThreadMessages({
   );
   // The rows this thread mounts, from top to bottom, as `renderReplies` draws
   // them: a branch under its parent while it is open, and none of a folded
-  // run of relayed messages.
+  // run of relayed or gutter messages.
   const displayedRows = useMemo(() => {
     const ids = snapshot.root ? [snapshot.root.id] : [];
     const level = (parent: string | undefined) => {
       const siblings = tree.children.get(parent) ?? [];
-      const folded = new Set(
-        relayedRuns(siblings, lineRow ?? undefined)
+      const exclude = parent === undefined ? topLevelGutterIds : undefined;
+      const gutterFolded = parent === undefined ? [...foldedGutterIds] : [];
+      const folded = new Set([
+        ...gutterFolded,
+        ...relayedRuns(siblings, lineRow ?? undefined, exclude)
           .map((run) => run.ids)
           .filter(
             (run) =>
@@ -1940,7 +2160,7 @@ function ThreadMessages({
               !run.some((id) => expandedActivity.has(id)),
           )
           .flat(),
-      );
+      ]);
       for (const row of siblings) {
         if (folded.has(row.id)) continue;
         ids.push(row.id);
@@ -1949,7 +2169,15 @@ function ThreadMessages({
     };
     level(undefined);
     return ids;
-  }, [snapshot.root, tree, lineRow, expanded, expandedActivity]);
+  }, [
+    snapshot.root,
+    tree,
+    lineRow,
+    expanded,
+    expandedActivity,
+    topLevelGutterIds,
+    foldedGutterIds,
+  ]);
   // One answer for the whole thread, as an agent's running work shows under
   // its latest message displayed below the request, at whichever level: a
   // request in a branch is followed by a reply at the top level, and a
@@ -2268,7 +2496,7 @@ function ThreadMessages({
       // measured: every member, so either side of the unread line opens.
       const folded =
         anchor && !element.querySelector(`[data-message-id="${anchor.id}"]`)
-          ? foldedGroupOf(tree, anchor.id)
+          ? foldedGroupOf(tree, anchor.id, allTopLevelGutterRuns)
           : undefined;
       if (folded?.some((id) => !expandedActivity.has(id))) {
         setExpandedActivity((current) => new Set([...current, ...folded]));
@@ -2295,7 +2523,7 @@ function ThreadMessages({
         ? {
             signal: navigation.signal,
             id: restoredId,
-            grouped: !!foldedGroupOf(tree, restoredId),
+            grouped: !!foldedGroupOf(tree, restoredId, allTopLevelGutterRuns),
           }
         : undefined;
       targetAnchor.current = undefined;
@@ -2362,12 +2590,15 @@ function ThreadMessages({
       const added = tree
         .ancestors(anchor.id)
         .filter((id) => !anchor.ancestors.includes(id));
-      if (added.every((id) => expanded.has(id))) {
-        const row = [
-          ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
-        ].find((row) => row.dataset.messageId === anchor.id);
-        if (row) {
-          correctScrollTop(element, contentTop(row) - anchor.top);
+      if (anchor.groupId || added.every((id) => expanded.has(id))) {
+        const target = olderAnchorTarget(
+          element,
+          anchor,
+          false,
+          gutterRunsRef.current,
+        );
+        if (target) {
+          correctScrollTop(element, target.top - anchor.top);
           // The scroll this correction reports is not the reader's either. A
           // reader who asked for the page had left any placed line.
           if (!anchor.following && lineTop.current === undefined)
@@ -2490,6 +2721,7 @@ function ThreadMessages({
       revealed,
       selectedOffset,
       tree,
+      allTopLevelGutterRuns,
       expanded,
       expandedActivity,
       boundary,
@@ -2621,10 +2853,13 @@ function ThreadMessages({
       if (targetAnchor.current !== undefined)
         targetAnchor.current = selectedOffset();
       if (olderAnchor.current) {
-        const row = element.querySelector<HTMLElement>(
-          `[data-message-id="${olderAnchor.current.id}"]`,
+        const target = olderAnchorTarget(
+          element,
+          olderAnchor.current,
+          false,
+          gutterRunsRef.current,
         );
-        if (row) olderAnchor.current.top = contentTop(row);
+        if (target) olderAnchor.current.top = target.top;
       }
       captureResizePosition();
     });
@@ -2705,12 +2940,20 @@ function ThreadMessages({
       (failure) => !tree.children.get(failure.id)?.length,
       loadedRows,
     );
+    const levelGutterRuns = parent === undefined ? topLevelGutterRuns : [];
+    const levelGutterIds =
+      parent === undefined ? topLevelGutterIds : emptyGutterIds;
     const shows = (group: { ids: readonly string[] }) =>
       group.ids.every((id) => !tree.children.get(id)?.length);
     // Only groups this render shows enter the reuse cache.
     const groups = [
+      ...levelGutterRuns.filter(shows),
       ...presentation.groups.filter(shows).map(stableGroup),
-      ...relayedRuns(chronologicalSiblings, lineRow ?? undefined).filter(shows),
+      ...relayedRuns(
+        chronologicalSiblings,
+        lineRow ?? undefined,
+        levelGutterIds,
+      ).filter(shows),
     ];
     const siblings = chronologicalSiblings;
     const groupsByFirst = new Map(groups.map((group) => [group.ids[0], group]));
@@ -2728,12 +2971,13 @@ function ThreadMessages({
       const nextRow =
         row.audience === "agents"
           ? siblings[index + 1]
-          : publicMessageNeighbor(siblings, index, 1);
+          : publicMessageNeighbor(siblings, index, 1, levelGutterIds);
       const children = tree.children.get(row.id);
-      const previousRow =
+      const previousSibling =
         row.audience === "agents"
           ? previousReply
-          : publicMessageNeighbor(siblings, index, -1);
+          : publicMessageNeighbor(siblings, index, -1, levelGutterIds);
+      const previousRow = previousSibling;
       const continuation =
         !!previousReply &&
         previousReply !== snapshot.root &&
@@ -2824,6 +3068,8 @@ function ThreadMessages({
             media={session.media}
             onOpenLink={onOpenLink}
             canOpenLink={canOpenLink}
+            relayOpen={openRelays.has(row.id)}
+            onRelayOpenChange={handleRelayOpenChange}
             day={!inside && day}
             layout={continuation ? "continuation" : "thread"}
             compactAvatar={depth > 0}
@@ -2925,12 +3171,49 @@ function ThreadMessages({
             )}
 
           {group && (
-            <>
-              {/* A relayed run lists its lines without their own dividers. */}
-              {day && ("relayed" in group || hidden.has(row.id)) && (
-                <DayDivider createdAt={row.createdAt} />
-              )}
-              {"relayed" in group ? (
+            <div data-activity-group-id={group.ids[0]}>
+              {/* A relayed or gutter run lists its lines without their own dividers. */}
+              {day &&
+                ("gutter" in group ||
+                  "relayed" in group ||
+                  hidden.has(row.id)) && (
+                  <DayDivider createdAt={row.createdAt} />
+                )}
+              {"gutter" in group ? (
+                <GutterMarkRun
+                  run={group}
+                  renderMembership={() => null}
+                  gutterMarks={extensions?.gutterMarks}
+                  session={session}
+                  profiles={profiles}
+                  agentPubkeys={agentPubkeys}
+                  viewer={session.viewer}
+                  expanded={open(group.ids)}
+                  onToggle={toggleGroup}
+                  onReveal={(target) => {
+                    const element = scroller.current;
+                    if (!element) return true;
+                    const viewport = element.getBoundingClientRect();
+                    const bounds = target.getBoundingClientRect();
+                    if (
+                      bounds.top < viewport.top ||
+                      bounds.bottom > viewport.bottom
+                    ) {
+                      target.scrollIntoView({
+                        block: "nearest",
+                        behavior: "instant",
+                      });
+                      readingPositioned(element);
+                    }
+                    return true;
+                  }}
+                  renderHistory={(entry) => renderHistory(entry)}
+                  onOpenRelay={openRelayRow}
+                  previousId={previousSibling?.id ?? snapshot.root?.id}
+                  nextId={nextRow?.id}
+                  layout="thread"
+                />
+              ) : "relayed" in group ? (
                 <RelayedRunPreview
                   session={session}
                   run={group}
@@ -2959,7 +3242,7 @@ function ThreadMessages({
                   onToggle={groupToggle(group)}
                 />
               )}
-            </>
+            </div>
           )}
           <ReplyBranch
             message={message}
@@ -3346,15 +3629,15 @@ function ThreadMessages({
             const element = event.currentTarget;
             if (olderAnchor.current) {
               const anchor = olderAnchor.current;
-              const row =
-                anchor.element && element.contains(anchor.element)
-                  ? anchor.element
-                  : element.querySelector<HTMLElement>(
-                      `[data-message-id="${anchor.id}"]`,
-                    );
-              if (row) {
-                anchor.element = row;
-                anchor.top = contentTop(row);
+              const target = olderAnchorTarget(
+                element,
+                anchor,
+                true,
+                gutterRunsRef.current,
+              );
+              if (target) {
+                anchor.element = target.element;
+                anchor.top = target.top;
               }
             }
             // A browser-generated scroll during reflow must not replace the
@@ -3651,7 +3934,11 @@ function ThreadMessages({
       {!body && !localOnly && (
         <MessageSelection
           list={scroller}
-          rows={rows}
+          rows={
+            foldedGutterIds.size
+              ? rows.filter((row) => !foldedGutterIds.has(row.id))
+              : rows
+          }
           session={session}
           conversationId={rootId}
         />
@@ -3690,6 +3977,7 @@ function ThreadMessages({
             threadRootId={composerRoot.id}
             allowChannelBroadcast={
               canBroadcast &&
+              !hideBroadcast &&
               !subthreadId &&
               !composerRoot.threadRootId &&
               !composerRoot.audience
@@ -3849,6 +4137,139 @@ function contentTop(row: HTMLElement) {
     .top;
 }
 
+function useThreadBroadcastPolicy(
+  reader: ConversationExtensions["threadBroadcastPolicies"],
+  channelId: string,
+  eligibleRoot: string | undefined,
+  rows: readonly ChannelMessage[],
+  viewer: string | undefined,
+  agentPubkeys: ReadonlySet<string>,
+) {
+  const policies = useSyncExternalStore(
+    reader?.subscribe ?? noSubscribe,
+    reader?.snapshot ?? noContributions,
+    noContributions,
+  );
+  const active = !!eligibleRoot && policies.length > 0;
+  const hasOtherHuman = useMemo(
+    () =>
+      active &&
+      rows.some(
+        (row) =>
+          row.authorId !== viewer &&
+          !row.agentEnvelope &&
+          !agentPubkeys.has(row.authorId) &&
+          !row.workflowOwnerId &&
+          !row.relayedFrom,
+      ),
+    [active, rows, viewer, agentPubkeys],
+  );
+  return useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => {
+        if (!eligibleRoot) return noSubscribe();
+        const cleanup = policies.map((policy) => {
+          try {
+            return policy.subscribe(listener);
+          } catch (error) {
+            console.warn("Thread broadcast subscription failed", error);
+            return undefined;
+          }
+        });
+        return () => {
+          for (const off of cleanup) {
+            try {
+              off?.();
+            } catch (error) {
+              console.warn("Thread broadcast unsubscribe failed", error);
+            }
+          }
+        };
+      },
+      [eligibleRoot, policies],
+    ),
+    () =>
+      !!eligibleRoot &&
+      policies.some((policy) => {
+        try {
+          return (
+            policy.hide({
+              channelId,
+              threadRootId: eligibleRoot,
+              hasOtherHuman,
+            }) === true
+          );
+        } catch (error) {
+          console.warn("Thread broadcast policy failed", error);
+          return false;
+        }
+      }),
+    () => false,
+  );
+}
+
+// Where a group's content starts. An older page can move a preceding same-day
+// divider off the group wrapper onto an earlier reply: the mark/content holds
+// the reader's place, not the wrapper's outer edge.
+function groupContentTop(group: HTMLElement) {
+  return (
+    group.querySelector<HTMLElement>("[data-gutter-run]") ??
+    (group.lastElementChild instanceof HTMLElement
+      ? group.lastElementChild
+      : null) ??
+    group
+  ).getBoundingClientRect().top;
+}
+
+// Resolves the DOM element and viewport top holding the reader's place through
+// an in-flight older page, preferring a toggled activity/gutter group wrapper
+// over its fallback message row.
+function olderAnchorTarget(
+  element: HTMLElement,
+  anchor: {
+    id: string;
+    groupId?: string | undefined;
+    element?: HTMLElement | undefined;
+  },
+  reuseElement = false,
+  gutterRuns?: readonly { ids: readonly string[] }[],
+): { element: HTMLElement; top: number } | undefined {
+  if (anchor.groupId) {
+    const group =
+      reuseElement &&
+      anchor.element &&
+      anchor.element.dataset.activityGroupId === anchor.groupId &&
+      element.contains(anchor.element)
+        ? anchor.element
+        : element.querySelector<HTMLElement>(
+            `[data-activity-group-id="${CSS.escape(anchor.groupId)}"]`,
+          );
+    if (group) return { element: group, top: groupContentTop(group) };
+  }
+  const row =
+    reuseElement &&
+    anchor.element &&
+    anchor.element.dataset.messageId === anchor.id &&
+    element.contains(anchor.element)
+      ? anchor.element
+      : element.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(anchor.id)}"]`,
+        );
+  if (row) return { element: row, top: contentTop(row) };
+  if (anchor.groupId && gutterRuns) {
+    const mergedId = gutterRuns.find((run) => run.ids.includes(anchor.id))
+      ?.ids[0];
+    if (mergedId && mergedId !== anchor.groupId) {
+      const merged = element.querySelector<HTMLElement>(
+        `[data-activity-group-id="${CSS.escape(mergedId)}"]`,
+      );
+      if (merged) return { element: merged, top: groupContentTop(merged) };
+    }
+  }
+  return undefined;
+}
+
 const noSubscribe = () => () => {};
 const emptyContributions: readonly never[] = [];
 const noContributions = () => emptyContributions;
+const emptyGutterIds: ReadonlySet<string> = new Set();
