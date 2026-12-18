@@ -95,7 +95,6 @@ import {
   plainProseTree,
   preparedMarkdown,
   recentResults,
-  spoilerSpans,
   type PreparedMarkdown,
 } from "./markdown-preparation";
 import { collapseTeams, copiedTeam, type TeamPart } from "./team-chips";
@@ -1114,6 +1113,77 @@ function renderPlainProse(content: string): ReactElement {
     );
   }
   return <>{blocks}</>;
+}
+
+type CommonMarkNode = {
+  type: string;
+  children?: readonly CommonMarkNode[] | undefined;
+  position?:
+    | {
+        start: { offset?: number | undefined };
+        end: { offset?: number | undefined };
+      }
+    | undefined;
+};
+
+function lowerBound(values: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = values.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((values[mid] ?? 0) < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Pair authored spoiler delimiters within each CommonMark parent node,
+ * matching `remarkSpoilers` so the fallback row agrees with previews. */
+function spoilerSpans(
+  content: string,
+  delimiters: readonly number[],
+): readonly [number, number][] {
+  const scan = scanMarkdown(content);
+  if (scan.tooDeep) return [];
+  const spans: [number, number][] = [];
+  const pending: CommonMarkNode[] = [scan.tree as unknown as CommonMarkNode];
+  while (pending.length) {
+    const node = pending.pop();
+    if (
+      !node?.children ||
+      node.type === "code" ||
+      node.type === "inlineCode" ||
+      node.type === "html"
+    )
+      continue;
+    const nodeDelimiters: number[] = [];
+    for (const child of node.children) {
+      if (child.type === "text") {
+        const start = child.position?.start.offset;
+        const end = child.position?.end.offset;
+        if (start === undefined || end === undefined) continue;
+        for (
+          let index = lowerBound(delimiters, start);
+          index < delimiters.length;
+          index++
+        ) {
+          const offset = delimiters[index];
+          if (offset === undefined || offset + 2 > end) break;
+          nodeDelimiters.push(offset);
+        }
+      } else if (child.children) {
+        pending.push(child);
+      }
+    }
+    for (let index = 0; index + 1 < nodeDelimiters.length; index += 2) {
+      const open = nodeDelimiters[index];
+      const close = nodeDelimiters[index + 1];
+      if (open !== undefined && close !== undefined && close > open + 2)
+        spans.push([open, close]);
+    }
+  }
+  spans.sort((a, b) => a[0] - b[0]);
+  return spans;
 }
 
 /** In a body that is shown as its text because it is past the parse limits,

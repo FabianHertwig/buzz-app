@@ -3016,7 +3016,32 @@ describe("sent chips", () => {
     );
   });
 
-  it("places an escaped label", () => {
+  it.each([
+    ["the whole spoiler", "See ||Launch plan|| today"],
+    ["inside a spoiler's text", "||See Launch plan now|| today"],
+    ["after formatting in a spoiler", "||**Ship** Launch plan now|| today"],
+  ])("hides a chip that is %s until the spoiler is revealed", (_, content) => {
+    const { container } = renderDom(<MessageMarkdown {...chipped(content)} />);
+    const hidden = container.querySelector("[inert]");
+    expect(hidden).toHaveAttribute("aria-hidden", "true");
+    const chip = screen.getByRole("button", {
+      name: "Launch plan, 2 items",
+      hidden: true,
+    });
+    // Drawn inline, inside the spoiler, and out of reach until revealed:
+    // spoilers pair before chips expand, while a chip is still text.
+    expect(hidden).toContainElement(chip);
+    expect(
+      screen.queryByRole("button", { name: "Launch plan, 2 items" }),
+    ).toBeNull();
+    expect(container.querySelector("p")).toContainElement(chip);
+    fireEvent.click(screen.getByRole("button", { name: "Reveal spoiler" }));
+    expect(
+      screen.getByRole("button", { name: "Launch plan, 2 items" }),
+    ).toBeVisible();
+  });
+
+  it("places an escaped label, and a label in bold", () => {
     const issue = {
       kind: "plugin" as const,
       id: "i",
@@ -3030,6 +3055,13 @@ describe("sent chips", () => {
     expect(container.querySelector("p")).toContainElement(
       screen.getByRole("img", { name: "#123: Draft" }),
     );
+    cleanup();
+    const bold = renderDom(
+      <MessageMarkdown {...chipped("**Review Launch plan** today")} />,
+    );
+    expect(bold.container.querySelector("strong")).toContainElement(
+      screen.getByRole("button", { name: "Launch plan, 2 items" }),
+    );
   });
 
   it.each([
@@ -3038,10 +3070,6 @@ describe("sent chips", () => {
     ["in a link", "See [Launch plan](https://example.com/plan) now"],
     ["at the end of a bare URL", "See https://example.com/Launch plan"],
     ["inside a longer word", "See Launch planner now"],
-    ["in bold", "**Review Launch plan** today"],
-    ["in italics", "See *Launch plan* now"],
-    ["struck through", "See ~~Launch plan~~ now"],
-    ["in a spoiler", "See ||Launch plan|| now"],
   ])("draws a chip whose label is %s under the text", (_, content) => {
     const { container } = renderDom(<MessageMarkdown {...chipped(content)} />);
     const chip = screen.getByRole("button", { name: "Launch plan, 2 items" });

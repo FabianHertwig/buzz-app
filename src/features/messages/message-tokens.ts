@@ -16,8 +16,6 @@ import {
 import type { MentionDraft } from "./mention-draft";
 import { byteSize, OUTBOX_INPUT_MAX_BYTES } from "../relay/budget";
 import { linkPart, messageParts } from "../relay/emoji";
-import { parseGfm } from "../markdown/parse-cache";
-import { spoilerDelimiters, spoilerSpans } from "./markdown-preparation";
 
 /** A message's chips, signed by the author's own composer. Readers trust them
  * only as far as they trust that author. */
@@ -227,43 +225,10 @@ export function keptMessageTokenTags(
     : tags;
 }
 
-/** The spans of `text` its Markdown formats: emphasis, strong, strikethrough
- * and spoilers. All of it when it is past the parse limits. */
-function formattedRanges(text: string) {
-  const parsed = parseGfm(text);
-  if (parsed.tooDeep) return [{ start: 0, end: text.length }];
-  type Node = {
-    type: string;
-    children?: readonly Node[];
-    position?: { start: { offset?: number }; end: { offset?: number } };
-  };
-  const ranges: { start: number; end: number }[] = [];
-  const pending: Node[] = [parsed.tree as unknown as Node];
-  while (pending.length) {
-    const node = pending.pop();
-    if (!node) continue;
-    const start = node.position?.start.offset,
-      end = node.position?.end.offset;
-    if (
-      ["emphasis", "strong", "delete"].includes(node.type) &&
-      start !== undefined &&
-      end !== undefined
-    ) {
-      ranges.push({ start, end });
-      continue;
-    }
-    pending.push(...(node.children ?? []));
-  }
-  for (const [open, close] of spoilerSpans(text, spoilerDelimiters(text)))
-    ranges.push({ start: open, end: close + 2 });
-  return ranges;
-}
-
 /** Where in `text` each chip's label stands, as a chip comes back in an edit
  * or shows in a sent message: the one place one of its text forms names,
  * between word boundaries, clear of `blocked`, of bare URLs, which the
- * message draws as links, of formatting, which a chip can't carry, and of
- * the other chips. A chip
+ * message draws as links, and of the other chips. A chip
  * whose text is absent or ambiguous has no place, and stays text. `index` is
  * the chip's position in `tokens`. */
 export function chipPlaces(
@@ -285,7 +250,7 @@ export function chipPlaces(
     if (linkPart(part)) urls.push({ start: offset, end: offset + part.length });
     offset += part.length;
   }
-  const avoid = [...blocked, ...urls, ...formattedRanges(text)];
+  const avoid = [...blocked, ...urls];
   tokens.forEach((value, index) => {
     const token = composerToken(value);
     if (!token) return;
@@ -345,7 +310,8 @@ const chipKey = (token: ComposerToken) =>
 
 /** The plugin chips of `opened`, a message's chips when its edit opened,
  * that didn't come back as chips in `restored`: their label is said twice,
- * sits in code, a link, a bare URL or formatting, or was changed. The edit
+ * sits in code, a link or a bare URL, was changed, or would change the text
+ * coming back, as formatting applied in the editor would. The edit
  * shows them in a row under the editor, where the user can change or remove
  * them. Folder and skill chips carry no items and act on whoever the message
  * wakes, so one that couldn't come back isn't kept. */

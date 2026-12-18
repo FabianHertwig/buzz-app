@@ -27267,7 +27267,10 @@ async function queuedChipEdit(wrap?: string) {
     within(queue).getByRole("button", { name: "Edit queued message" }),
   );
   await waitFor(() => expect(h.input().value).toMatch(/#123(:|&#58;) Draft/));
-  expect(within(h.input()).queryByRole("button", { name: /#123/ })).toBeNull();
+  if (!wrap)
+    expect(
+      within(h.input()).queryByRole("button", { name: /#123/ }),
+    ).toBeNull();
   return {
     h,
     chips: () => chips,
@@ -27522,7 +27525,7 @@ describe.each([
     ["live", false],
     ["as typed", true],
   ])(
-    "stays in the row of a sent message's edit, formatted %s",
+    "keeps the text of a sent message's edit, formatted %s",
     async (_mode, typed) => {
       try {
         act(() => setMarkdownAsTypedPreference(typed));
@@ -27530,9 +27533,16 @@ describe.each([
         const { h, signed } = sentChipEdit(sentWithPlan(content));
         await waitFor(() => expect(h.input().value).toContain("Plan"));
         await screen.findByRole("button", { name: "Plan, 2 items" });
-        expect(
-          within(h.input()).queryByRole("button", { name: /^Plan/ }),
-        ).toBeNull();
+        // Formatted live, the label carries a mark a chip can't, so the chip
+        // stays in the row; typed, the marks are text around the chip.
+        if (typed)
+          expect(h.input()).toContainElement(
+            screen.getByRole("button", { name: "Plan, 2 items" }),
+          );
+        else
+          expect(
+            within(h.input()).queryByRole("button", { name: /^Plan/ }),
+          ).toBeNull();
         // Saved untouched, the edit sends nothing.
         h.submit();
         expect(h.messages.edit).not.toHaveBeenCalled();
@@ -27562,13 +27572,10 @@ describe.each([
     },
   );
 
-  it("stays in the row of a queued message's edit, keeping the formatting", async () => {
+  it("keeps a queued message's formatting and chip through its edit", async () => {
     const { h, saved, issue } = await queuedChipEdit(mark);
     const text = saved()[0]?.text;
     expect(text).toContain(`${mark}#123&#58; Draft${mark}`);
-    expect(
-      within(h.input()).queryByRole("button", { name: /#123/ }),
-    ).toBeNull();
     // Saved untouched, nothing changes.
     await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() =>
@@ -27580,7 +27587,7 @@ describe.each([
     await userEvent.click(
       within(queue).getByRole("button", { name: "Edit queued message" }),
     );
-    await waitFor(() => expect(h.input().value).toMatch(/#123&#58; Draft/));
+    await waitFor(() => expect(h.input().value).toMatch(/#123(:|&#58;) Draft/));
     appendToEdit(h, " now");
     await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(saved()[0]?.text).toBe(`${text} now`));
