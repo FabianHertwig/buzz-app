@@ -169,6 +169,20 @@ export function merge(
   return [...sessions.values()];
 }
 
+/** Everything the sessions cost, whenever it was spent: partial when a
+ * request's cost is unknown or a session's read had gaps. */
+export function sessionsCost(sessions: Iterable<SessionUsage>): Total {
+  const total = new Sum();
+  for (const session of sessions) {
+    const gap = session.gaps.length > 0;
+    for (const observation of session.observations) {
+      const spent = price(observation);
+      total.add(spent?.usd, spent?.partial || gap);
+    }
+  }
+  return total.total();
+}
+
 /** `unread` names the harnesses of agents whose latest read failed, so their
  * usage may be missing. */
 export function stats(

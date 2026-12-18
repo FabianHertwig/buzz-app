@@ -931,6 +931,11 @@ beside Send and updates every 10 seconds while an agent works; select it
 to see each agent's share, and **Open Usage** for sessions, models and dates.
 Hosted agents and agents on other devices are not counted. Only you see it.
 
+Turn on **Warn when a thread passes a budget** on the Usage page to see a
+notice above the composer once your agents' estimated spend in one thread
+passes the budget you set ($10 by default, last 30 days). It only warns:
+agents keep working. **Dismiss** hides it for that thread on this device.
+
 ## Saved
 
 Saved is a bundled plugin, off by default in new profiles. Turn it on in **Settings → Plugins →

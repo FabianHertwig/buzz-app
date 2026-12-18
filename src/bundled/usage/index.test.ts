@@ -11,7 +11,7 @@ it("registers the card runtimes ask before they record a one-off turn", () => {
       register: (card: { id: string }) =>
         registered.push(`${manifest.id}/${card.id}`),
     },
-    conversation: { registerTool: () => {} },
+    conversation: { registerTool: () => {}, registerAccessory: () => {} },
     effect: () => {},
   } as never);
   expect(registered).toEqual([USAGE_CARD]);

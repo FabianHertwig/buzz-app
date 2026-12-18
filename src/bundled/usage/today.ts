@@ -63,7 +63,13 @@ const nextDay = (at: number) => dayStart(dayStart(at) + 36 * 3_600_000);
 const scopeOf = (agent: Agent) =>
   relayPartition(relayOrigin(agent.relay), agent.owner);
 
-export function todayStore(agents: Agents, clock: () => number = Date.now) {
+/** `days` widens the window to that many local days ending today, as the
+ * thread budget's read does; the composer total reads only today. */
+export function todayStore(
+  agents: Agents,
+  clock: () => number = Date.now,
+  days = 1,
+) {
   let today: Today | undefined;
   let reading: Promise<void> | undefined;
   /** A forced read asked for while another ran: it runs when that ends. */
@@ -150,7 +156,7 @@ export function todayStore(agents: Agents, clock: () => number = Date.now) {
     const readerOf = (agent: Agent) =>
       types.find((type) => type.key === agent.type)?.usage;
     const now = clock();
-    const since = dayStart(now);
+    const since = dayStart(now, days - 1);
     controller = new AbortController();
     const { signal } = controller;
     const key = readKey(targets);
@@ -208,7 +214,7 @@ export function todayStore(agents: Agents, clock: () => number = Date.now) {
         now,
         agents: targets.length,
         usage,
-        result: stats(usage, lastDays(now, 1), unread),
+        result: stats(usage, lastDays(now, days), unread),
         unpriced,
       };
       shownFor = key;

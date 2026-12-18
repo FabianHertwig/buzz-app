@@ -38,6 +38,7 @@ import styles from "./Usage.module.css";
 import { DailyCostChart, type Series } from "./DailyCostChart";
 import { amount, cost, count, percent } from "./format";
 import { loadPrices } from "./pricing";
+import { ThreadBudgetSetting } from "./ThreadBudget";
 import {
   type AgentUsage,
   dayCount,
@@ -790,6 +791,7 @@ export function UsagePage({
         }
       />
       <div aria-busy={loading}>{body}</div>
+      <ThreadBudgetSetting />
     </section>
   );
 }

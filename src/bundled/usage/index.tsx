@@ -4,6 +4,8 @@ import type { Agents } from "../../features/agents/service";
 import type { Navigation } from "../../features/navigation/controller";
 import type { RelayData } from "../../features/relay/service";
 import { ChartBarIcon } from "../../shared/design-system/icons";
+import { DEFAULT_DAYS } from "./stats";
+import { ThreadBudget } from "./ThreadBudget";
 import { TodaySpend } from "./TodaySpend";
 import { todayStore } from "./today";
 import { UsagePage } from "./UsagePage";
@@ -41,6 +43,23 @@ export const apply: PluginModule["apply"] = (ctx) => {
     title: "Today’s agent spend",
     placement: "send",
     component: () => <TodaySpend store={today} openUsage={openUsage} />,
+  });
+  // The thread budget reads the last 30 days, so a thread that started
+  // before today still counts in full. It reads only while turned on.
+  const recent = todayStore(agents, Date.now, DEFAULT_DAYS);
+  ctx.effect(() => () => recent.dispose());
+  ctx.conversation.registerAccessory({
+    id: "thread-budget",
+    title: "Thread budget warning",
+    component: ({ scope, channelId, threadRootId }) => (
+      <ThreadBudget
+        store={recent}
+        openUsage={openUsage}
+        scope={scope}
+        channelId={channelId}
+        threadRootId={threadRootId}
+      />
+    ),
   });
 };
 
