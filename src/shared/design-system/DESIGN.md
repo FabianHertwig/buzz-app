@@ -226,6 +226,9 @@ surface sits, the more opaque its glass, with a shadow to separate it. Use the
 shared materials in `styles/materials.css` instead of mixing your own.
 A surface floating over the whole app, such as a tour, uses `shadow-overlay`
 (`Popover elevation="overlay"`).
+A popover that continues the sidebar, such as a conversation's thread list
+popped out beside it, uses `Popover surface="navigation"`: a sidebar card's
+fill, corners and padding and the nav's own rows, with the popover shadow.
 
 ## Hover timing
 

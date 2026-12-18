@@ -21,7 +21,6 @@ import { SidebarSectionSubnav, useSidebarSubnav } from "./SidebarSectionSubnav";
 import { Field } from "../../shared/design-system/ui/Field";
 import { Input } from "../../shared/design-system/ui/Input";
 import { plainText } from "../../features/markdown/plain-text";
-import activityStyles from "../../features/agents/ActivityRows.module.css";
 import { useShownThread } from "../../features/channel-navigation/nav-thread";
 import {
   readThreadName,
@@ -322,7 +321,7 @@ export function ChannelThreadRows({
                     side="right"
                     align="start"
                     sideOffset={6}
-                    padding="list"
+                    surface="navigation"
                     aria-label={label}
                     data-threads-popover={channelId}
                   >
@@ -330,7 +329,7 @@ export function ChannelThreadRows({
                         states, and its row geometry. */}
                     <SidebarNavigation>
                       <ul
-                        className={`${styles.threads} ${frameStyles.sidebarRows} ${activityStyles.activityList}`}
+                        className={`${styles.threads} ${frameStyles.sidebarRows}`}
                       >
                         {head && <li>{head(close)}</li>}
                         {rows(channelId, close)}

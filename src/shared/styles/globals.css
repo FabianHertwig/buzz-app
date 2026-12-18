@@ -375,7 +375,8 @@
   }
   /* Sidebar cards on the sheet repaint `--surface-panel`, so their own fills,
      title actions and nested controls take the card's fill too. */
-  .shell-workspace :where([data-sidebar-cards] [data-sidebar-card]) {
+  .shell-workspace :where([data-sidebar-cards] [data-sidebar-card]),
+  :root:has(.shell-workspace) .buzz-popover-popup[data-surface="navigation"] {
     --surface-panel: var(--surface-sheet-card);
   }
   /* A docked side panel is a second pane on the same sheet, not a card: no gap,

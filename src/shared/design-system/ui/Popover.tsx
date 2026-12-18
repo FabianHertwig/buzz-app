@@ -65,6 +65,9 @@ type PopoverPopupProps = Omit<
     padding?: "content" | "list" | "none";
     /** Overlay lifts a surface above the whole app, such as a tour. */
     elevation?: "default" | "overlay";
+    /** Navigation draws a piece of the sidebar: a sidebar card's fill,
+     * corners and padding, with nav rows. Floating is every other popover. */
+    surface?: "floating" | "navigation";
   };
 
 export function PopoverPopup({
@@ -80,6 +83,7 @@ export function PopoverPopup({
   size = "default",
   padding = "content",
   elevation = "default",
+  surface = "floating",
   colorMode,
   finalFocus,
   ref,
@@ -108,6 +112,7 @@ export function PopoverPopup({
           data-size={size}
           data-padding={padding}
           data-elevation={elevation}
+          data-surface={surface}
           data-color-mode={colorMode}
           className={`buzz-popover-popup text-body ${colorMode ?? ""}`}
         />

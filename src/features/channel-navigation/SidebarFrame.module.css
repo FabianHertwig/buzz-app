@@ -327,7 +327,9 @@
 /* In a card, row fills reach the card's padding, so a fill sits as far from
    the card's sides as the last row's does from its bottom. Labels keep their
    place, since row padding is measured from the fill. */
-.cards .sidebar :is(.channelList, .sidebarFilter) {
+.cards .sidebar :is(.channelList, .sidebarFilter),
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector for the design system's navigation popover. */
+:global(.buzz-popover-popup[data-surface="navigation"]) .sidebarRows {
   --channel-row-fill-start: 0px;
   --channel-row-fill-end: 0px;
 }

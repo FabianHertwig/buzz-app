@@ -1247,8 +1247,10 @@
   /* A sidebar card takes the panel surface, but its rows are sidebar
      navigation: restore the sidebar's selection and hover the panel recipe
      reset, so any row in any card, a plugin's included, selects, hovers and
-     inks as the channel cards' own rows do. Hover pairs with its ink. */
-  :where([data-sidebar-cards] [data-sidebar-card]) {
+     inks as the channel cards' own rows do. Hover pairs with its ink. A
+     navigation popover is a piece of the sidebar and takes the same rows. */
+  :where([data-sidebar-cards] [data-sidebar-card]),
+  .buzz-popover-popup[data-surface="navigation"] {
     --interaction-selected: var(--surface-sidebar-selected);
     --interaction-selected-text: var(--text-sidebar-selected);
     --interaction-selected-metadata: var(--text-sidebar-selected);
@@ -3351,8 +3353,21 @@
   .buzz-popover-popup[data-size="fit"] {
     width: max-content;
   }
-  .buzz-popover-popup[data-padding="list"] .navigation-item {
+  .buzz-popover-popup[data-padding="list"]:not([data-surface="navigation"])
+    .navigation-item {
     border-radius: var(--floating-inner-radius);
+  }
+  /* A navigation popover reads as a piece of the sidebar: a sidebar card's
+     fill, corners and padding, its rows keeping the nav's radius and its
+     selection and hover (shared with the card above). It keeps the popover
+     elevation, since it floats over content rather than over the nav. */
+  .buzz-popover-popup[data-surface="navigation"] {
+    --floating-inset: var(--space-2);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-container);
+    background: var(--surface-panel);
+    backdrop-filter: none;
+    box-shadow: var(--shadow-popover);
   }
   .buzz-popover-popup[data-padding="none"] {
     --floating-inset: 0px;
