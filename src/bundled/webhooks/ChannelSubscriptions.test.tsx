@@ -41,6 +41,7 @@ async function setup({
   checking = false,
   syncing = false,
   manager = true,
+  duplicateNames = false,
   owners = {
     [PAGERDUTY]: VIEWER,
     [GITHUB]: OTHER_OWNER,
@@ -113,8 +114,15 @@ async function setup({
         (event) => tag(event, "d") === (filter["#d"] as string[])[0],
       );
     return [
-      profile(PAGERDUTY, "PagerDuty prod", VIEWER),
-      profile(GITHUB, "GitHub repo", OTHER_OWNER),
+      ...(duplicateNames
+        ? [
+            profile(GITHUB, "Webhook", OTHER_OWNER),
+            profile(PAGERDUTY, "Webhook", VIEWER),
+          ]
+        : [
+            profile(PAGERDUTY, "PagerDuty prod", VIEWER),
+            profile(GITHUB, "GitHub repo", OTHER_OWNER),
+          ]),
       profile(ARCHIVED, "Archived webhook", VIEWER),
     ];
   });
@@ -534,6 +542,19 @@ it("removes the integration from the channel before deleting its subscription, s
     op: "delete",
   });
   expect(memberAdministration.run).toHaveBeenCalledTimes(2);
+});
+
+it("distinguishes duplicate integration names by owner and puts yours first", async () => {
+  await setup({ duplicateNames: true });
+  await screen.findByRole("combobox", { name: "Integration" });
+  expect(await optionsOf("Integration")).toEqual([
+    "Webhook (Yours)",
+    "Webhook (Owner Rowan)",
+  ]);
+  await choose("Integration", "Webhook (Owner Rowan)");
+  fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
+  await screen.findByRole("region", { name: "Subscription detail" });
+  expect(shown(must(rows()[0]))).toContain("Owner Rowan");
 });
 
 it("offers no integration to subscribe until the channel's subscriptions have loaded", async () => {
