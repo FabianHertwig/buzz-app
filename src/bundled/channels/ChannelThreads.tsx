@@ -16,6 +16,7 @@ import type { FollowedThread } from "../../features/relay/unread";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { FadingLabel } from "./FadingLabel";
+import { SidebarMoreRow } from "./SidebarMoreRow";
 import { SidebarSectionSubnav, useSidebarSubnav } from "./SidebarSectionSubnav";
 import { Field } from "../../shared/design-system/ui/Field";
 import { Input } from "../../shared/design-system/ui/Input";
@@ -30,9 +31,9 @@ import {
 } from "./thread-names";
 import styles from "./ChannelSidebarRow.module.css";
 
-/** How many threads a channel lists before "See all", besides its unread
- * threads and the one that's open. */
-export const THREADS_RECENT = 4;
+/** How many threads a conversation lists under its row at most. The rest
+ * are counted on the last row and live in the full list. */
+export const THREADS_SHOWN = 4;
 
 const NONE: readonly FollowedThread[] = Object.freeze([]);
 
@@ -165,19 +166,32 @@ export function useThreadsExpanded(scope: string, channelId: string) {
   return [expanded, toggle] as const;
 }
 
-/** The threads a channel lists: the most recent few, every unread one and
- * the open one, newest first. */
+/** The threads a conversation lists, at most `THREADS_SHOWN`, newest first:
+ * the open one first in line, then unread ones, then the most recent read
+ * ones. `hiddenUnread` counts the unread ones that don't fit, and
+ * `firstHiddenUnread` is the newest of them. `threads` come newest first. */
 export function listedThreads(
   threads: readonly FollowedThread[],
   unread: ReadonlyMap<string, ThreadUnread>,
   shown: string | undefined,
 ) {
-  return threads.filter(
-    (thread, index) =>
-      index < THREADS_RECENT ||
-      unread.get(thread.rootId)?.unread ||
-      thread.rootId === shown,
-  );
+  const isUnread = (thread: FollowedThread) =>
+    !!unread.get(thread.rootId)?.unread;
+  const picked = new Set<string>();
+  const pick = (thread: FollowedThread) => {
+    if (picked.size < THREADS_SHOWN) picked.add(thread.rootId);
+  };
+  for (const thread of threads) if (thread.rootId === shown) pick(thread);
+  for (const thread of threads) if (isUnread(thread)) pick(thread);
+  for (const thread of threads) pick(thread);
+  const hidden = threads.filter((thread) => !picked.has(thread.rootId));
+  const hiddenUnread = hidden.filter(isUnread);
+  return {
+    listed: threads.filter((thread) => picked.has(thread.rootId)),
+    hidden: hidden.length,
+    hiddenUnread: hiddenUnread.length,
+    firstHiddenUnread: hiddenUnread[0]?.rootId,
+  };
 }
 
 /** A thread's name in the nav: the viewer's local name for it, otherwise the
@@ -213,10 +227,14 @@ export function ChannelThreadRows({
   const [popped, setPopped] = useState(false);
   const seeAll = useRef<HTMLDivElement>(null);
   const card = `threads:${channelId}`;
-  const listed = useMemo(
+  const { listed, hidden, hiddenUnread, firstHiddenUnread } = useMemo(
     () => listedThreads(threads, unread, shown),
     [threads, unread, shown],
   );
+  // The full list opens at the newest unread thread the nav couldn't fit.
+  const revealHidden = useCallback((row: HTMLLIElement | null) => {
+    row?.scrollIntoView({ block: "nearest" });
+  }, []);
   if (!threads.length) return null;
   // A click in the nav always goes to that thread, even when it is the one
   // already shown.
@@ -225,7 +243,10 @@ export function ChannelThreadRows({
   const all = (data: string, close?: () => void) => (
     <ul className={styles.threads} data-threads-all={data}>
       {threads.map((thread) => (
-        <li key={thread.rootId}>
+        <li
+          key={thread.rootId}
+          ref={thread.rootId === firstHiddenUnread ? revealHidden : undefined}
+        >
           <ThreadRow
             scope={session.scope}
             thread={thread}
@@ -264,19 +285,20 @@ export function ChannelThreadRows({
             />
           </li>
         ))}
-        {listed.length < threads.length && (
+        {hidden > 0 && (
           <li>
             <div ref={seeAll} className={styles.row} data-thread-see-all="">
               <div className={styles.select}>
-                <NavigationItem
+                <SidebarMoreRow
                   type="button"
                   variant="row"
                   icon={
                     <span className={styles.iconSpace} aria-hidden="true" />
                   }
-                  label={
-                    <FadingLabel className={styles.label}>See all</FadingLabel>
-                  }
+                  unread={hiddenUnread}
+                  label={channelName}
+                  more={`${hidden} more`}
+                  moreLabel={`${hidden} more in ${channelName}`}
                   aria-haspopup={popOut ? "dialog" : undefined}
                   aria-expanded={popOut ? popped : undefined}
                   onClick={(event) =>

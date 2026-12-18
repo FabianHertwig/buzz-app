@@ -11,8 +11,7 @@ import {
 } from "react";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
 import { EducationHint } from "../../shared/design-system/ui/EducationHint";
-import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
-import { CaretRightIcon } from "../../shared/design-system/icons";
+import { SidebarMoreRow } from "./SidebarMoreRow";
 import { needsYou } from "./conversation-rows";
 import styles from "./Channels.module.css";
 import {
@@ -428,17 +427,16 @@ export function SidebarCardResize({
             past the edge take this row instead of See all until they show. */}
         {action && (
           <div className={styles.cardSeeMore} data-card-see-more="">
-            {action === "unread" ? (
-              <NavigationItem
-                key="unread"
-                data-card-waiting=""
-                label={`${waiting.count} more unread`}
-                trailing={
-                  <span className={styles.needsYouDot} aria-hidden="true" />
-                }
-                aria-label={`${waiting.count} more unread in ${label}`}
-                {...focusRow}
-                onClick={(event) => {
+            <SidebarMoreRow
+              unread={action === "unread" ? waiting.count : 0}
+              label={label}
+              more="See all"
+              moreLabel={`See all in ${label}, ${count} conversations`}
+              // The edge pill finds a clipped row's stand-in by this.
+              data-card-waiting={action === "unread" ? "" : undefined}
+              {...focusRow}
+              onClick={(event) => {
+                if (action === "unread") {
                   const rows = list.current;
                   if (!rows) return;
                   // Open just far enough to show the lowest one.
@@ -446,21 +444,12 @@ export function SidebarCardResize({
                   onResize(next >= cardRows(rows).length ? ALL : next);
                   // From the keyboard, keep focus on the card as the row goes.
                   if (event.detail === 0) handle.current?.focus();
-                }}
-              />
-            ) : (
-              <NavigationItem
-                key="see-all"
-                label="See all"
-                aria-label={`See all in ${label}, ${count} conversations`}
-                trailing={<CaretRightIcon size="1rem" aria-hidden="true" />}
-                {...focusRow}
-                onClick={(event) => {
+                } else {
                   setHeldHeight(list.current?.offsetHeight ?? 0);
                   onSeeMore?.(event.currentTarget);
-                }}
-              />
-            )}
+                }
+              }}
+            />
           </div>
         )}
       </div>
