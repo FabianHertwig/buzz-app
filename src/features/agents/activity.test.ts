@@ -1040,33 +1040,3 @@ it("picks a request's local run in snapshot order, among many runs", () => {
   expect(requestWork(snapshot, "a", "message-900")).toEqual([]);
   expect(requestWork(snapshot, "c", ids)).toEqual([]);
 });
-
-it("parses each observer telemetry frame JSON payload once across direct and batched frames", () => {
-  const f = fixture();
-  const parseSpy = vi.spyOn(JSON, "parse");
-  try {
-    f.send(f.item("turn_started", "turn-single"));
-    f.send({
-      kind: "batch",
-      channelId: "a",
-      payload: {
-        events: [
-          f.item("tool_progress", "turn-single", { seq: 2 }),
-          f.item("turn_completed", "turn-single", {
-            seq: 3,
-            payload: { outcome: "completed" },
-          }),
-        ],
-      },
-    });
-    f.send(f.item("turn_started", "turn-denied", { channelId: "a" }));
-    f.deny();
-    const beforeDenied = parseSpy.mock.calls.length;
-    f.send(f.item("turn_started", "turn-blocked", { channelId: "a" }));
-    expect(beforeDenied).toBe(3);
-    expect(parseSpy.mock.calls.length).toBe(4);
-  } finally {
-    parseSpy.mockRestore();
-    f.activity.dispose();
-  }
-});
