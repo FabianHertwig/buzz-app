@@ -648,6 +648,73 @@ it("a waiting send is saved without a relay call, outlasts a stalled membership 
   expect(entry(h, id)).toMatchObject({ delivery: "accepted", recovery });
 });
 
+it("gives a held waiting message its full publish deadline on retry and shows feedback for a lost acknowledgment", async () => {
+  const h = setup();
+  await established(h);
+  const outbox = h.session.outbox;
+  assert.exists(outbox?.sendHeldWaitingWithReceipt);
+  const holds: (() => void)[] = [];
+  const hold = () => new Promise<void>((resolve) => holds.push(resolve));
+  const before = h.query.mock.calls.length;
+  h.holdPreflight();
+  h.holdPublish();
+  const { id, persisted } = outbox.sendHeldWaitingWithReceipt(
+    {
+      kind: 9,
+      content: "Review the saved report",
+      tags: [
+        ["h", "c"],
+        ["p", h.agent.pubkey],
+      ],
+    },
+    hold,
+    recovery,
+  );
+  await persisted;
+  expect(reads(h, before)).toEqual({ foreground: 0, membership: 0 });
+  const feedback = () => {
+    const row = h.session.channels
+      .window("c")
+      .rows.find((row) => row.id === id);
+    assert.exists(row);
+    return deliveryFeedback(row, Date.now());
+  };
+
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(reads(h, before).membership).toBe(0);
+  expect(holds).toHaveLength(1);
+  holds.shift()?.();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(reads(h, before).membership).toBe(1);
+  expect(h.publish).not.toHaveBeenCalled();
+  expect(feedback()).toBeUndefined();
+  h.releasePreflights();
+  await vi.advanceTimersByTimeAsync(9_999);
+  expect(h.publish).toHaveBeenCalledTimes(1);
+  expect(feedback()).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(entry(h, id)?.delivery).toBe("unknown");
+  expect(feedback()).toMatch(/Delivery timed out/);
+  const first = h.publish.mock.calls[0]?.[0];
+  h.publishes.shift()?.();
+
+  h.holdPreflight();
+  outbox.retry(id);
+  await vi.advanceTimersByTimeAsync(6_000);
+  expect(holds).toHaveLength(1);
+  expect(h.publish).toHaveBeenCalledTimes(1);
+  holds.shift()?.();
+  await vi.advanceTimersByTimeAsync(5_000);
+  h.releasePreflights();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.publish.mock.calls.map(([event]) => event)).toEqual([first, first]);
+  expect(feedback()).toBeUndefined();
+  h.publishes.shift()?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(entry(h, id)?.delivery).toBe("accepted");
+  expect(feedback()).toBeUndefined();
+});
+
 it("keeps one waiting send's folder option local across restore and retry", async () => {
   const h = setup();
   await established(h);

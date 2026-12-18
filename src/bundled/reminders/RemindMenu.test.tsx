@@ -16,9 +16,9 @@ import type { RelaySession } from "../../features/relay/session";
 import { keypair, signed } from "../../features/relay/testing";
 import { MenuPopup, MenuRoot } from "../../shared/design-system/ui/Menu";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
-import { RemindMenu } from "./RemindMenu";
+import { RemindEditor, RemindMenu } from "./RemindMenu";
 import { SaveToggle } from "./SaveToggle";
-import { nowSeconds } from "./model";
+import { PRESETS, nowSeconds } from "./model";
 
 const unsaved = () => ({ status: "ready", hydrated: true, reminders: [] });
 
@@ -103,6 +103,7 @@ it("saves the chosen preset for the message, with no note, files it, and confirm
       preview: "Review release",
     },
     expect.any(Number),
+    undefined,
   );
   const [, at] = create.mock.calls[0] as unknown as [unknown, number];
   expect(at - before).toBeGreaterThanOrEqual(3600);
@@ -179,6 +180,102 @@ it("gives a save still landing the time instead of writing a second item, also f
   // Only the save that wrote the item asks for its label.
   expect(savedFromToggle).toHaveBeenCalledExactlyOnceWith("r1");
   expect(savedFromMenu).not.toHaveBeenCalled();
+});
+
+it("offers Add a note or custom time… only where the host can open the editor beside the message", async () => {
+  const openPopover = vi.fn();
+  render(
+    <MenuRoot open>
+      <MenuPopup>
+        <RemindMenu
+          message={message("x")}
+          session={
+            { reminders: { snapshot: unsaved } } as unknown as RelaySession
+          }
+          openPopover={openPopover}
+        />
+      </MenuPopup>
+    </MenuRoot>,
+  );
+  await choose("Add a note or custom time…");
+  // With the item chosen, which the editor opens beside.
+  expect(openPopover).toHaveBeenCalledOnce();
+  expect(openPopover.mock.calls[0]?.[0]).toHaveTextContent(
+    "Add a note or custom time…",
+  );
+  cleanup();
+  open(message("x"), {});
+  const trigger = screen.getByRole("menuitem", { name: "Remind me" });
+  act(() => trigger.focus());
+  fireEvent.keyDown(trigger, { key: "ArrowRight" });
+  const times = await screen.findByRole("menu", { name: "Remind me" });
+  expect(
+    within(times).queryByRole("menuitem", {
+      name: "Add a note or custom time…",
+    }),
+  ).toBeNull();
+});
+
+it("saves a message with a note at tomorrow 9am from the editor, and edits a saved one in place with ⌘Enter", async () => {
+  const create = vi.fn(async () => "r1");
+  const saved = vi.fn();
+  const close = vi.fn();
+  const editor = (reminders: Record<string, unknown>) =>
+    render(
+      <RemindEditor
+        message={message("Review release")}
+        session={
+          {
+            reminders: { snapshot: unsaved, ...reminders },
+          } as unknown as RelaySession
+        }
+        onSaved={saved}
+        close={close}
+      />,
+    );
+  editor({ create });
+  fireEvent.change(screen.getByRole("textbox", { name: /^Note/ }), {
+    target: { value: "Check the numbers" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+  // A message with no due time yet starts at tomorrow 9am.
+  expect(create).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ eventId: "m" }),
+    PRESETS.tomorrow.at(),
+    "Check the numbers",
+  );
+  expect(saved).toHaveBeenCalledExactlyOnceWith("r1");
+  cleanup();
+  // A saved item opens on its own note and keeps its item.
+  const item = {
+    id: "r1",
+    status: "pending",
+    createdAt: 1,
+    note: "Check the numbers",
+    target: { eventId: "m", channelId: "c" },
+  };
+  const state = { status: "ready", hydrated: true, reminders: [item] };
+  const edit = vi.fn(async () => {});
+  editor({ create, edit, snapshot: () => state });
+  expect(screen.getByRole("textbox", { name: /^Note/ })).toHaveValue(
+    "Check the numbers",
+  );
+  fireEvent.change(screen.getByRole("textbox", { name: /^Note/ }), {
+    target: { value: "Check the numbers first" },
+  });
+  // ⌘Enter saves from any field, not just the note.
+  fireEvent.keyDown(screen.getByRole("button", { name: /^Remind me time/ }), {
+    key: "Enter",
+    metaKey: true,
+  });
+  await vi.waitFor(() =>
+    expect(edit).toHaveBeenCalledExactlyOnceWith("r1", {
+      notBefore: expect.any(Number),
+      note: "Check the numbers first",
+    }),
+  );
+  expect(create).toHaveBeenCalledOnce();
 });
 
 it("saves the time the menu showed, even after the clock passes midnight", async () => {

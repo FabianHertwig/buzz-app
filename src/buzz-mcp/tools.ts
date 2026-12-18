@@ -62,7 +62,10 @@ import {
 } from "../features/relay/verified-profile";
 import { imageType } from "../features/relay/attachment-limits";
 import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
-import { threadReference } from "../features/relay/thread-reference";
+import {
+  threadChannel,
+  threadReference,
+} from "../features/relay/thread-reference";
 import {
   editedTags,
   quoted as quotedValue,
@@ -669,6 +672,10 @@ export type Reply =
   | string
   | Readonly<{ data: string; type: string; text?: string }>;
 type Handler = (tools: Tools, args: Args) => Promise<Reply>;
+
+function workspaceUnavailable(): Error {
+  return new Error("Workspaces are unavailable on this host");
+}
 
 /** Runs tool `name` for an agent working in `context`. A throw is a tool
  * error for the agent to correct. */
@@ -1511,13 +1518,11 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
 
   channel_get: (tools, args) => tools.details(target(tools, args)),
   workspace_list: async ({ client }) => {
-    if (!client.workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (!client.workspaces) throw workspaceUnavailable();
     return JSON.stringify(await client.workspaces.list());
   },
   workspace_conversations: async ({ client }, args) => {
-    if (!client.workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (!client.workspaces) throw workspaceUnavailable();
     const { workspace, complete, conversations } =
       await client.workspaces.conversations(
         required(args, "workspace"),
@@ -1540,7 +1545,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   },
   conversation_workspace: async (tools, args) => {
     const { workspaces } = tools.client;
-    if (!workspaces) throw new Error("Workspaces are unavailable on this host");
+    if (!workspaces) throw workspaceUnavailable();
     return JSON.stringify(await workspaces.locate(target(tools, args)));
   },
   channel_create: (tools, args) => tools.create(args),
@@ -1549,8 +1554,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     if (typeof args.workspace !== "string")
       throw new Error("workspace must be a workspace ID, or empty to unfile.");
     const workspace = args.workspace.trim() || undefined;
-    if (!tools.client.workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (!tools.client.workspaces) throw workspaceUnavailable();
     const placement = await tools.client.workspaces.move(channel, workspace);
     if (placement.status === "filed")
       return workspace
@@ -2563,6 +2567,8 @@ class Tools {
   async threadTags(parent: string, channel: string) {
     const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     const target = parent === anchor ? undefined : await this.event(parent);
+    if (target && threadChannel(target) !== channel)
+      throw new Error("The reply's parent is in a different channel.");
     if (anchor && sourceRoot) {
       const subthreadTags = [
         ["e", sourceRoot, "", "root"],
@@ -2580,7 +2586,16 @@ class Tools {
           "Could not verify that the reply's parent is in the routed subthread.",
         );
     }
-    return [["e", target ? rootOf(target) : parent, "", "reply"]];
+    if (!target && routedChannel && channel !== routedChannel)
+      throw new Error("The reply's thread is in a different channel.");
+    return [
+      [
+        "e",
+        target ? (threadReference(target)?.rootId ?? target.id) : parent,
+        "",
+        "reply",
+      ],
+    ];
   }
 
   /** Whether `target`, in `channel`, sits in the session's routed subthread:
@@ -2592,7 +2607,7 @@ class Tools {
       !anchor ||
       !sourceRoot ||
       channel !== routedChannel ||
-      tag(target, "h") !== channel ||
+      threadChannel(target) !== channel ||
       threadReference(target)?.rootId !== sourceRoot
     )
       return false;
@@ -2841,8 +2856,7 @@ class Tools {
     const workspace =
       args.workspace === undefined ? undefined : required(args, "workspace");
     const workspaces = this.client.workspaces;
-    if (workspace !== undefined && !workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (workspace !== undefined && !workspaces) throw workspaceUnavailable();
     // A private one is filed only with the owner in `members`; the host
     // checks that before anything is created.
     // As New channel or New chat in a workspace: its defaults, unless a
@@ -4689,8 +4703,7 @@ const list = (value: unknown) =>
     ? value.filter((item): item is string => typeof item === "string")
     : [];
 function localWorkspaces(client: BuzzClient) {
-  if (!client.workspaces)
-    throw new Error("Workspaces are unavailable on this host");
+  if (!client.workspaces) throw workspaceUnavailable();
   return client.workspaces;
 }
 function required(args: Args, name: string) {

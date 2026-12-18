@@ -149,6 +149,10 @@ pub struct HostGrants {
     /// Every plugin can read them without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_setting_writes: bool,
+    /// `agents.instructionBlocks` may read the instruction blocks the owner's
+    /// local agents carry into their turns, their memory included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_instruction_reads: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1009,6 +1013,8 @@ fn registry_manifest<S: serde::Serializer>(
     saved.min_buzz_version = None;
     if let Some(host) = &mut saved.host {
         host.secrets.clear();
+        // Newer than Buzz 1.0.17, which rejects it; kept beside the artifact.
+        host.agent_instruction_reads = false;
     }
     saved.serialize(serializer)
 }
@@ -1016,7 +1022,8 @@ fn registry_manifest<S: serde::Serializer>(
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Installed {
     /// Older builds reject the entire registry on an unknown field. Keep
-    /// minBuzzVersion and credential declarations in the original artifact.
+    /// minBuzzVersion, credential declarations and
+    /// `host.agentInstructionReads` in the original artifact or beside it.
     #[serde(serialize_with = "registry_manifest")]
     manifest: Manifest,
     current: String,
@@ -1581,9 +1588,10 @@ impl Manager {
             *in_use = plugins;
         }
     }
-    /// Whether [`Self::apply_same_source_updates`] has a listed plugin to read now.
-    pub fn same_source_updates_due(&self, catalog: &Catalog) -> bool {
-        !self.external_plugins_paused() && same_source::due(&self.same_source, catalog)
+    /// Whether [`Self::apply_same_source_updates`] has a listed plugin to read now, with
+    /// `managed` as [`Self::managed`] reads it.
+    pub fn same_source_updates_due(&self, managed: &managed::Managed, catalog: &Catalog) -> bool {
+        !self.external_plugins_paused() && same_source::due(&self.same_source, managed, catalog)
     }
     /// Files that decide what Buzz installs without review, which protected workers
     /// must not write: the policy file and the packaged policy's stored copy, each
@@ -1773,6 +1781,18 @@ impl Manager {
         if migrate && saved {
             let _ = atomic_write(&marker, b"");
         }
+        // Grants `registry.json` cannot hold come back from beside each artifact,
+        // so every reader of an install's manifest sees what it declares.
+        for (id, installed) in r
+            .installed
+            .iter_mut()
+            .chain(r.superseded_installed.iter_mut())
+        {
+            if let Some(host) = installed.manifest.host.as_mut() {
+                host.agent_instruction_reads =
+                    self.instruction_reads_path(id, &installed.current).exists();
+            }
+        }
         Ok(r)
     }
     fn save(&self, r: &Registry) -> Result<()> {
@@ -1802,8 +1822,23 @@ impl Manager {
             .join(id)
             .join(format!("{revision}.min-buzz-version"))
     }
+    /// Marks an artifact whose manifest grants `host.agentInstructionReads`,
+    /// which `registry.json` cannot hold (see `Installed`).
+    fn instruction_reads_path(&self, id: &str, revision: &str) -> PathBuf {
+        self.root
+            .join("artifacts")
+            .join(id)
+            .join(format!("{revision}.agent-instruction-reads"))
+    }
     fn save_min_buzz_version(&self, manifest: &Manifest, revision: &str) -> Result<()> {
         // An artifact's revision is its hash, so an existing file is already right.
+        if manifest
+            .host
+            .as_ref()
+            .is_some_and(|host| host.agent_instruction_reads)
+        {
+            atomic_write(&self.instruction_reads_path(&manifest.id, revision), b"")?;
+        }
         match &manifest.min_buzz_version {
             Some(version) => atomic_write(
                 &self.min_buzz_version_path(&manifest.id, revision),
@@ -2235,6 +2270,7 @@ impl Manager {
             }
             self.save(&registry)?;
             if action == "remove" {
+                same_source::forget_roll_back(self, id);
                 // Commit removal first. A cleanup failure cannot re-enable the plugin.
                 let path = self.root.join("artifacts").join(id);
                 if path.exists() {
@@ -3721,6 +3757,21 @@ mod tests {
         );
         writes["host"]["deviceSettingWrites"] = serde_json::json!("true");
         assert!(serde_json::from_value::<Manifest>(writes).is_err());
+        assert!(!old.host.as_ref().unwrap().agent_instruction_reads);
+        let mut reads = manifest.clone();
+        reads["host"]["agentInstructionReads"] = serde_json::json!(false);
+        let parsed: Manifest = serde_json::from_value(reads.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), manifest);
+        reads["host"]["agentInstructionReads"] = serde_json::json!(true);
+        let parsed: Manifest = serde_json::from_value(reads.clone()).unwrap();
+        assert!(parsed.host.as_ref().unwrap().agent_instruction_reads);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), reads);
+        assert_ne!(
+            artifact_from_text(&manifest.to_string(), "export const x = 1".into()).unwrap(),
+            artifact_from_text(&reads.to_string(), "export const x = 1".into()).unwrap()
+        );
+        reads["host"]["agentInstructionReads"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<Manifest>(reads).is_err());
         for limit in [1, 4096, MAX_HOST_COMMAND_OUTPUT_BYTES] {
             let mut valid = manifest.clone();
             valid["host"]["commands"][0]["maxOutputBytes"] = serde_json::json!(limit);
@@ -4572,6 +4623,44 @@ mod tests {
         assert!(error.contains("this is Buzz 1.9.9"), "{error}");
         // A manager that does not know its Buzz version refuses nothing.
         assert!(manifest.check_buzz_version(None).is_ok());
+    }
+
+    #[test]
+    fn the_registry_omits_the_instruction_reads_grant_and_the_catalog_keeps_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        fs::write(
+            source.join("manifest.json"),
+            r#"{"id":"example.page","name":"Example","apiVersion":1,"host":{"agentInstructionReads":true}}"#,
+        )
+        .unwrap();
+        sign_source(&source);
+        manager.install(&source).unwrap();
+        // Buzz 1.0.17 rejects the whole registry over a host field it doesn't know.
+        let registry = fs::read_to_string(manager.storage_root().join("registry.json")).unwrap();
+        assert!(!registry.contains("agentInstructionReads"), "{registry}");
+        let read = |manager: &Manager| {
+            manager
+                .catalog()
+                .unwrap()
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.manifest.id == "example.page")
+                .unwrap()
+                .manifest
+                .host
+                .is_some_and(|host| host.agent_instruction_reads)
+        };
+        assert!(read(&manager));
+        let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        assert!(read(&reopened));
+        // Unchanged access stays reloadable, though the registry omits it.
+        reopened.change("disable", "example.page").unwrap();
+        reopened.reload("example.page").unwrap();
+        assert!(read(&reopened));
     }
 
     #[test]

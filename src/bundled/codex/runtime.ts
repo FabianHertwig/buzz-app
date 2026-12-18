@@ -138,7 +138,6 @@ import { conversationHistory } from "./history";
 import { buzzHome } from "./setup";
 import {
   contextText,
-  developerInstructions,
   rootOf,
   sessionName,
   sessionPlace,
@@ -157,6 +156,7 @@ import {
   type ToolReply,
 } from "./rpc";
 import { findConversation } from "./transcript";
+import { spawned } from "./usage";
 import {
   bindSession,
   inferenceBundle,
@@ -590,6 +590,8 @@ const STOP_LINGER_MS = 1_000;
 // An acknowledged interrupt may never produce its completion notification.
 const INTERRUPTED_TURN_COMPLETION_MS = 30_000;
 const LINGER_POLL_MS = 100;
+/** How often a shared server due to move to a new release looks for a moment no work uses it. */
+const RECYCLE_RETRY_MS = 60_000;
 /** The binding a run under `protection` may resume: threads never cross
  * protection state keys, protected or not. */
 const resumable = (
@@ -710,6 +712,23 @@ export class CodexRuntime {
   >();
   private server: Server | undefined;
   private closingSharedServer: Server | undefined;
+  /** Set once Buzz switched its Codex release, until the shared server
+   * started on the old one has closed. */
+  private recycling:
+    | {
+        target: Server;
+        timer?: ReturnType<typeof setTimeout>;
+        checking: boolean;
+      }
+    | undefined;
+  /** Model previews that finished reading, which a release switch makes stale. */
+  private readonly settledPreviews = new WeakSet<object>();
+  /** Work on the shared server that holds no lane: model and config reads,
+   * and a Solo chat's title turn. */
+  private readonly serverReads = new Set<Promise<unknown>>();
+  /** Counts each time work takes the shared server, so a retirement decision
+   * can tell work started and finished while it looked for shells. */
+  private sharedTakes = 0;
   /** An agent's own server: a protected one, or an unprotected one for an
    * agent with environment variables of its own, which the shared one can't
    * carry for one agent alone. */
@@ -895,6 +914,12 @@ export class CodexRuntime {
     )
       throw new Error("Invalid saved execution session");
     return value;
+  }
+  /** Keeps a remote runtime's session open across an update of its
+   * execution provider until `work` settles. */
+  private holding<T>(runtime: CodexRuntime, work: Promise<T>): Promise<T> {
+    runtime.target?.workingUntil(work);
+    return work;
   }
   private async connection(
     agent: AgentKey,
@@ -1137,7 +1162,7 @@ export class CodexRuntime {
         conversation,
         lifetime,
       );
-      return runtime.session(agent, place, action);
+      return this.holding(runtime, runtime.session(agent, place, action));
     }
     if (!reads) throw new Error("Connect to the agent's community first.");
     const key = this.controlKey(agent, place);
@@ -1228,13 +1253,13 @@ export class CodexRuntime {
       );
       const { bridge } = prepared;
       let { params } = prepared;
-      // Through the gateway where the agent's turns go, under the control's
-      // own context and the thread's Buzz session.
-      const gateway =
-        control?.kind === "eligible" ? control.gateway : undefined;
-      const headed = this.gatewayParams(prepared, gateway);
-      if (gateway && !headed) notice = this.unheaded();
       try {
+        // Through the gateway where the agent's turns go, under the control's
+        // own context and the thread's Buzz session.
+        const gateway =
+          control?.kind === "eligible" ? control.gateway : undefined;
+        const headed = this.gatewayParams(prepared, gateway);
+        if (gateway && !headed) notice = this.unheaded();
         if (gateway && headed) {
           const bound = continueSession(gateway.route, thread.gateway);
           if (bound.persist) {
@@ -1354,6 +1379,12 @@ export class CodexRuntime {
     });
     const entry = { key, ready };
     this.previews.set(agent.key, entry);
+    this.serverReads.add(ready);
+    const settled = () => {
+      this.serverReads.delete(ready);
+      this.settledPreviews.add(entry);
+    };
+    void ready.then(settled, settled);
     void ready.catch(() => {
       if (this.previews.get(agent.key) === entry)
         this.previews.delete(agent.key);
@@ -1679,6 +1710,8 @@ export class CodexRuntime {
   dispose() {
     this.controls.dispose();
     this.disposed = true;
+    clearTimeout(this.recycling?.timer);
+    this.recycling = undefined;
     for (const actions of this.actions.values())
       for (const action of actions) action.abort.abort();
     for (const opening of this.opening.values()) opening.abort.abort();
@@ -1702,6 +1735,115 @@ export class CodexRuntime {
   /** Starts the shared server ahead of the first mention. */
   warm() {
     this.open();
+  }
+  /** After Buzz switched its Codex release: the shared server closes once no
+   * work uses it, so the next mention starts the release in use and the old
+   * one can be removed. A shell a finished turn left running counts as work:
+   * closing the server would end it. */
+  recycleWhenIdle() {
+    if (this.disposed) return;
+    const target = this.server;
+    if (!target) {
+      this.dropStalePreviews();
+      return;
+    }
+    if (this.recycling?.target !== target) {
+      clearTimeout(this.recycling?.timer);
+      this.recycling = { target, checking: false };
+    }
+    void this.tryRecycle();
+  }
+  /** Drops finished previews, read from the old release; one still reading
+   * is left to finish rather than fail as retired. */
+  private dropStalePreviews() {
+    let dropped = false;
+    for (const [agent, preview] of this.previews)
+      if (this.settledPreviews.has(preview)) {
+        this.previews.delete(agent);
+        dropped = true;
+      }
+    if (dropped) for (const listener of this.listeners) listener();
+  }
+  /** Whether the server due to move is gone: one started since runs the
+   * release in use. */
+  private recycleEnded(state: NonNullable<CodexRuntime["recycling"]>) {
+    if (this.recycling !== state) return true;
+    if (this.server === state.target) return false;
+    this.recycling = undefined;
+    this.dropStalePreviews();
+    return true;
+  }
+  private busy() {
+    for (const entry of this.entries.values())
+      if (entry.lanes.size || entry.onces.size) return true;
+    return (
+      this.actions.size > 0 ||
+      this.stopping.size > 0 ||
+      this.opening.size > 0 ||
+      this.serverReads.size > 0
+    );
+  }
+  private async tryRecycle() {
+    const state = this.recycling;
+    if (!state || state.checking) return;
+    clearTimeout(state.timer);
+    if (this.recycleEnded(state)) return;
+    const server = state.target;
+    state.checking = true;
+    try {
+      const takes = this.sharedTakes;
+      if (!this.busy() && !(await this.hasShells(server))) {
+        // Checked again with no await before the close: work that took the
+        // server during the shell check, even work already finished, may
+        // have left a shell the check did not see.
+        if (
+          this.recycling === state &&
+          this.server === server &&
+          this.sharedTakes === takes &&
+          !this.busy()
+        ) {
+          this.recycling = undefined;
+          this.server = undefined;
+          this.closingSharedServer = server;
+          void this.waitForSharedExit(server).catch(() => {});
+          this.dropStalePreviews();
+          return;
+        }
+      }
+    } catch {
+      // Tried again later.
+    } finally {
+      state.checking = false;
+    }
+    if (!this.recycleEnded(state) && !this.disposed)
+      state.timer = setTimeout(() => void this.tryRecycle(), RECYCLE_RETRY_MS);
+  }
+  /** A tracked thread's native subagents count too: one can keep a shell
+   * after its parent turn ends, or still be running a turn of its own. */
+  private async hasShells(server: Server) {
+    const rpc = await server.opening;
+    const tracked = [...server.threads.keys()];
+    const descendants = await Promise.all(
+      tracked.map((parent) => spawned(rpc, parent)),
+    );
+    const children = descendants.flat();
+    if (children.some((child) => child.status?.type === "active")) return true;
+    const threads = [...tracked, ...children.map((child) => child.id)];
+    for (const threadId of threads) {
+      const page = await rpc
+        .request<{ data: unknown[] }>("thread/backgroundTerminals/list", {
+          threadId,
+          limit: 1,
+        })
+        .catch((error) => {
+          // Codex closes a thread left idle, which ends its shells.
+          if (message(error) === `thread not found: ${threadId}`)
+            return { data: [] };
+          throw error;
+        });
+      if (page.data.length) return true;
+    }
+    return false;
   }
   private close() {
     for (const server of this.ownServers.values()) void server.rpc.close();
@@ -1861,6 +2003,17 @@ export class CodexRuntime {
     agent: Readonly<{ protection?: unknown; config?: unknown }>,
   ): Promise<{ servers: readonly McpInherited[]; taken: readonly string[] }> {
     if (agent.protection || this.target) return { servers: [], taken: [] };
+    const read = this.readInheritedMcp(agent);
+    this.serverReads.add(read);
+    try {
+      return await read;
+    } finally {
+      this.serverReads.delete(read);
+    }
+  }
+  private async readInheritedMcp(
+    agent: Readonly<{ protection?: unknown; config?: unknown }>,
+  ): Promise<{ servers: readonly McpInherited[]; taken: readonly string[] }> {
     const server = this.shared();
     await server.opening;
     const cwd = await this.workspace(config(agent.config).workspace);
@@ -1928,6 +2081,7 @@ export class CodexRuntime {
     return server;
   }
   private shared() {
+    this.sharedTakes++;
     if (this.server) return this.server;
     const rpc = new AppServer((call, tokens) => this.tool(call, tokens));
     watchMcpStartup(rpc);
@@ -2951,14 +3105,24 @@ export class CodexRuntime {
           const accepted = handover
             ? AbortSignal.any([lifetime, handover])
             : lifetime;
-          await runtime.run({
-            ...delivery,
-            routeConversation: async () => route,
-            ...(admitted
-              ? { session: admitted.session, sessionContext: admitted.context }
-              : {}),
-            signal: accepted,
-          });
+          await this.holding(
+            runtime,
+            runtime.run({
+              ...delivery,
+              workingUntil: (done) =>
+                delivery.workingUntil(
+                  this.holding(runtime, Promise.resolve(done)),
+                ),
+              routeConversation: async () => route,
+              ...(admitted
+                ? {
+                    session: admitted.session,
+                    sessionContext: admitted.context,
+                  }
+                : {}),
+              signal: accepted,
+            }),
+          );
         },
       );
       if (handoff.deferred && !reserved) {
@@ -3382,9 +3546,12 @@ export class CodexRuntime {
           key,
           turnSignal,
         );
-        return runtime.runOnce(
-          { delivery, key, signal: turnSignal, prompt },
-          published,
+        return this.holding(
+          runtime,
+          runtime.runOnce(
+            { delivery, key, signal: turnSignal, prompt },
+            published,
+          ),
         );
       }
       if (this.disposed) throw new Error("Codex runtime is disposed");
@@ -3459,12 +3626,10 @@ export class CodexRuntime {
           conversation,
           turnSignal,
         );
-        return await runtime.runOnce({
-          delivery,
-          key,
-          signal: turnSignal,
-          prompt,
-        });
+        return await this.holding(
+          runtime,
+          runtime.runOnce({ delivery, key, signal: turnSignal, prompt }),
+        );
       } finally {
         this.remote.delete(storageKey);
         runtime?.dispose();
@@ -3866,6 +4031,9 @@ export class CodexRuntime {
       // Messages that joined a turn that never began queue on their own.
       .finally(() => next.begin());
     lane.tail = job;
+    // The reply settles the delivery's work before Codex's last model call,
+    // so a draining remote session stays open until the turn has ended.
+    this.target?.workingUntil(job);
     this.status(request.agent.key, key, "Starting");
     // Agents can deliver follow-ups and other conversations immediately.
     void job
@@ -4079,6 +4247,18 @@ export class CodexRuntime {
     const { agent } = owner;
     const client = () =>
       appClient(agent, {
+        attentionSession: call.threadId,
+        workspaceContext:
+          community ||
+          request?.conversation.community ||
+          answering.some(
+            (taken) =>
+              taken.unaddressed ||
+              taken.conversation.community ||
+              taken.conversation.channelId !== context.channel,
+          )
+            ? {}
+            : context,
         // Each message it posts carries its thread's context size.
         contextTokens: () => contextTokens,
         // Its tool registry reviews every call, Buzz's dynamic tools included.
@@ -4454,13 +4634,6 @@ export class CodexRuntime {
       !disabled && this.ordinary(rpc) && this.hooks
         ? await nativeHookState(rpc, workspace)
         : undefined;
-    const hookAdapter =
-      !disabled && this.ordinary(rpc) ? this.hooks : undefined;
-    const bridge = hookAdapter
-      ? await openHookBridge(hookAdapter.serve, (session, event, input) =>
-          hookAdapter.run(agent.key, session, event, input),
-        )
-      : undefined;
     // Codex sets it on this thread's commands only; app-server has none.
     const credential = await rpc.toolCredential(agent);
     // Read once: what the thread is told and what its saved prompt shows
@@ -4477,10 +4650,19 @@ export class CodexRuntime {
       ),
       choices,
     );
+    // Opened last, as the caller owns closing it only once this returns: a
+    // failure after it would hold a host MCP server until the page reloads.
+    const hookAdapter =
+      !disabled && this.ordinary(rpc) ? this.hooks : undefined;
+    const bridge = hookAdapter
+      ? await openHookBridge(hookAdapter.serve, (session, event, input) =>
+          hookAdapter.run(agent.key, session, event, input),
+        )
+      : undefined;
     const params = {
       model,
       cwd: workspace,
-      developerInstructions: developerInstructions(agent, base.text),
+      developerInstructions: base.text,
       approvalPolicy: "never",
       // Matches Claude's bypassPermissions; only the owner's mentions and the
       // agent's own watches and timers start work.
@@ -4641,20 +4823,20 @@ export class CodexRuntime {
     );
     const { model, effort, summary, bridge, base, choices } = prepared;
     let { params } = prepared;
-    if (voiceInstructions) {
-      Object.assign(params.config, {
-        "realtime.type": "conversational",
-        "features.realtime_conversation": true,
-      });
-      params.developerInstructions += `\n${voiceInstructions}`;
-    }
-    // A voice seat retains its subscription; its turns use that setup.
-    const { gateway } = request;
-    const headed = this.gatewayParams(prepared, gateway);
-    let notice = request.gatewayFallback?.notice;
-    if (gateway && !headed) notice = this.unheaded();
     let threadId: string | undefined;
     try {
+      if (voiceInstructions) {
+        Object.assign(params.config, {
+          "realtime.type": "conversational",
+          "features.realtime_conversation": true,
+        });
+        params.developerInstructions += `\n${voiceInstructions}`;
+      }
+      // A voice seat retains its subscription; its turns use that setup.
+      const { gateway } = request;
+      const headed = this.gatewayParams(prepared, gateway);
+      let notice = request.gatewayFallback?.notice;
+      if (gateway && !headed) notice = this.unheaded();
       // Resume restores the thread's tools, so one started with other added
       // tools starts fresh.
       const added = this.added();
@@ -4975,6 +5157,8 @@ export class CodexRuntime {
       const loaded =
         seat?.loaded ??
         (await this.loadThread(request, entry, key, signal, server, rpc));
+      // The seat owns its retained bridge; individual turns must not close it.
+      hookBridge = seat ? undefined : loaded.bridge;
       fallback = loaded.fallback;
       if (fallback) active.folderFallback = true;
       // A typed turn on a seat's thread still runs on its own picks.
@@ -4987,7 +5171,6 @@ export class CodexRuntime {
         workspace,
         params,
         summary,
-        bridge,
         tools,
         saved,
         resuming,
@@ -5016,8 +5199,6 @@ export class CodexRuntime {
       active.elsewhere = loaded.elsewhere;
       active.model = model;
       active.effort = effort;
-      // The seat owns its retained bridge; individual turns must not close it.
-      hookBridge = seat ? undefined : bridge;
       if (request.adopted !== undefined) {
         ready();
       } else {
@@ -5183,8 +5364,8 @@ export class CodexRuntime {
         for (const event of earlyActions) reportAction(event);
         earlyActions.length = 0;
         // A conversation new to this agent: name its Solo chat meanwhile.
-        if (request.named && !saved && !server.protection && !fallback)
-          void this.offerTitle(
+        if (request.named && !saved && !server.protection && !fallback) {
+          const title = this.offerTitle(
             rpc,
             request.named,
             textOf(request.event, request.agent.name),
@@ -5194,6 +5375,9 @@ export class CodexRuntime {
             if (!entry.abort.signal.aborted)
               console.warn("Codex could not title the chat", error);
           });
+          this.serverReads.add(title);
+          void title.finally(() => this.serverReads.delete(title));
+        }
         // Empty threads have no resumable rollout until a user turn is accepted.
         if (!fallback)
           await this.save(request, entry, key, {

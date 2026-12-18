@@ -7,6 +7,7 @@ import { viewerMember } from "../relay/membership";
 import { rowUnread } from "../relay/unread";
 import type { ReadTarget } from "../relay/read-state-model";
 import type { OpenTarget } from "../navigation/targets";
+import type { ActivityState } from "../relay/activity-store";
 
 /** Notification gates: only conversations they allow count as unread. */
 export type UnreadGates = Readonly<{
@@ -17,6 +18,39 @@ export type UnreadGates = Readonly<{
 /** One community's unread, as its sidebar rows show it. `attention` counts
  * the rows' mentions, DMs and followed-thread replies. */
 export type CommunityUnread = Readonly<{ unread: boolean; attention: number }>;
+
+const LOADED = new Set<ActivityState["status"]>(["ready", "stale"]);
+
+/** A community's unread from the relay's `/buzz/v1` totals, once its list has
+ * loaded: attention is DMs, solo chats, thread rows and mentions summed (an
+ * interim rule; a reply that tags you counts in both its thread and
+ * mentions), and channels alone only make it unread. */
+export function relayCommunityUnread(
+  state: ActivityState,
+): CommunityUnread | undefined {
+  const { totals } = state;
+  if (!totals || !LOADED.has(state.status)) return;
+  const attention = totals.dm + totals.solo + totals.thread + totals.mention;
+  return { unread: attention + totals.channel > 0, attention };
+}
+
+/** What the relay's totals publish while its list has loaded, or `undefined`
+ * to leave it to the NIP-RS count. A stale list an observer waits on
+ * (`known`) publishes unknown instead of a count that may be old. */
+function relayPublication(
+  session: RelaySession,
+  known: boolean,
+): { value: CommunityUnread | undefined } | undefined {
+  if (session.relayActivity?.mode !== "on") return;
+  if (session.relayActivity.carried === false) return;
+  const state = session.relayActivity.snapshot();
+  const counted = relayCommunityUnread(state);
+  return (
+    counted && {
+      value: known && state.status === "stale" ? undefined : counted,
+    }
+  );
+}
 
 /** Observes one community session's existing unread evidence, never a new read
  * owner. `publish` gets `undefined` until confirmed mutes are known, so an
@@ -117,6 +151,14 @@ export function observeCommunityUnread(
       current = false;
       return publish(undefined);
     }
+    // The relay's totals decide while its list has loaded. The watches'
+    // contributions aren't kept then, so `current` stays false and every
+    // channel's change comes back here.
+    const relay = relayPublication(session, known);
+    if (relay) {
+      current = false;
+      return publish(relay.value, known);
+    }
     if (preferences.data?.muted !== mutedList) {
       mutedList = preferences.data?.muted;
       muted = new Set(mutedList ?? []);
@@ -211,6 +253,10 @@ export function observeCommunityUnread(
   const stopRoster = session.channels.subscribeList(roster, { traffic: false });
   const stopGates = gates?.subscribe(roster) ?? (() => {});
   const stopLive = known ? session.live.subscribe(changed) : () => {};
+  const stopRelay =
+    session.relayActivity?.mode === "on"
+      ? session.relayActivity.subscribe(changed)
+      : () => {};
   roster();
   return () => {
     if (closed) return;
@@ -219,6 +265,7 @@ export function observeCommunityUnread(
     stopRoster();
     stopGates();
     stopLive();
+    stopRelay();
     for (const { stop } of channels.values()) stop();
     channels.clear();
     watches = [];

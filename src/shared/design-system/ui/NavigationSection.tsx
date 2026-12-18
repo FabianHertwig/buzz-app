@@ -36,8 +36,8 @@ export type NavigationSectionTrailing = {
  * "in-flow" when overlap would cover the label or its controls.
  *
  * `disclosure` headings collapse their section. Their label is the feature's
- * own disclosure trigger, which keeps the row's inset as its hit area and
- * focus ring. Quiet parts, `revealActions` or any descendant marked
+ * own disclosure trigger, or a non-collapsible `[data-static-heading]` label,
+ * which keeps the row's inset as its hit area and focus ring. Quiet parts, `revealActions` or any descendant marked
  * `data-navigation-reveal` such as a chevron, appear on hover, keyboard focus,
  * and while a menu or popover from the heading is open. On touch, actions stay
  * visible beside the label. A stable trailing slot keeps its accessory mounted

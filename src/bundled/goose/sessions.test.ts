@@ -229,6 +229,8 @@ describe("AgentSessions", () => {
       expect.objectContaining({ aborted: true }),
       // It has made no model call yet.
       undefined,
+      undefined,
+      "The ACP turn completed normally",
     );
     await goose?.mcp("session-1", "tools/list");
     expect(ada).toHaveBeenCalledOnce();

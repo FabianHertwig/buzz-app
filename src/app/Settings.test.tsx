@@ -64,6 +64,7 @@ vi.mock("../bundled/icons", () => ({
   ]),
 }));
 vi.mock("../bundled/readmes", () => ({
+  bundledPluginLinks: new Map(),
   bundledReadmes: new Map([
     [
       "buzz.channels",
@@ -475,19 +476,11 @@ it.each([false, true])("groups plugins (Essentials=%s)", async (essentials) => {
           .getByRole("button", { name: /^View .* details$/ })
           .getAttribute("aria-label"),
       ),
-  ).toEqual(
-    essentials
-      ? [
-          "View Channels details",
-          "View Voice Notes details",
-          "View Messages details",
-        ]
-      : [
-          "View Channels details",
-          "View Messages details",
-          "View Voice Notes details",
-        ],
-  );
+  ).toEqual([
+    "View Channels details",
+    "View Messages details",
+    "View Voice Notes details",
+  ]);
   expect(within(content).getAllByRole("article")).toHaveLength(5);
   expect(
     within(content).getByText("Channels", { exact: true }),
@@ -500,13 +493,6 @@ it.each([false, true])("groups plugins (Essentials=%s)", async (essentials) => {
       selector: "span:not(.sr-only)",
     }),
   ).toBeNull();
-  if (essentials) {
-    const name = within(content).getByText("Voice Notes");
-    const marker = within(name.parentElement as HTMLElement).getByRole("img", {
-      name: "Essential",
-    });
-    expect(marker.previousElementSibling?.tagName.toLowerCase()).toBe("svg");
-  }
   expect(
     within(content).queryAllByRole("region", { name: "Essentials" }),
   ).toHaveLength(0);
@@ -528,7 +514,7 @@ it.each([false, true])("groups plugins (Essentials=%s)", async (essentials) => {
   expect(
     within(content).getByRole("button", { name: "View Voice Notes details" }),
   ).toHaveAccessibleDescription(
-    `Record voice notes and play them in conversations.${essentials ? " Essential" : ""}`,
+    "Record voice notes and play them in conversations. Communication, Bundled, By Buzz",
   );
   expect(
     within(content).getByRole("button", { name: "View Invoices details" }),
@@ -558,10 +544,8 @@ it.each([false, true])("groups plugins (Essentials=%s)", async (essentials) => {
     }),
   ).toBeNull();
 
-  fireEvent.click(within(content).getByRole("tab", { name: "Essentials" }));
-  expect(within(content).queryAllByRole("article")).toHaveLength(
-    essentials ? 3 : 0,
-  );
+  fireEvent.click(within(content).getByRole("tab", { name: "Browse" }));
+  expect(within(content).getByText("No plugins to show")).toBeVisible();
   await waitFor(() =>
     expect(within(content).queryByText("Invoices")).toBeNull(),
   );
@@ -569,13 +553,10 @@ it.each([false, true])("groups plugins (Essentials=%s)", async (essentials) => {
     name: "Search plugins",
   });
   fireEvent.change(search, { target: { value: "  BUZZ.CODEX  " } });
-  expect(within(content).queryAllByRole("article")).toHaveLength(
-    essentials ? 1 : 0,
-  );
-  if (essentials) expect(within(content).getByText("Codex")).toBeVisible();
+  expect(within(content).queryAllByRole("article")).toHaveLength(0);
 
-  fireEvent.click(within(content).getByRole("tab", { name: "All plugins" }));
-  expect(within(content).getAllByRole("article")).toHaveLength(1);
+  fireEvent.click(within(content).getByRole("tab", { name: "Installed" }));
+  expect(search).toHaveValue("");
   fireEvent.change(search, { target: { value: "Reconcile" } });
   expect(within(content).getAllByRole("article")).toHaveLength(1);
   await waitFor(() =>
@@ -587,7 +568,7 @@ it.each([false, true])("groups plugins (Essentials=%s)", async (essentials) => {
   expect(within(content).queryAllByRole("article")).toHaveLength(0);
   expect(within(content).getByText("No plugins match")).toBeVisible();
   const clearFilters = within(content).getByRole("button", {
-    name: "Clear filters",
+    name: "Clear search",
   });
   clearFilters.focus();
   fireEvent.click(clearFilters);
@@ -675,35 +656,26 @@ it("opens each plugin's existing metadata and controls in a detail aside", () =>
   if (!artwork) throw new Error("Expected bundled plugin artwork");
   fireEvent.error(artwork);
   expect(bundledCard.querySelector("img")).toBeNull();
-  expect(bundledCard.querySelectorAll("svg")).toHaveLength(3);
   expect(within(bundledCard).queryByText("Buzz")).toBeNull();
-  expect(
-    within(bundledCard).getByText("Channels").nextElementSibling,
-  ).toHaveAttribute("aria-hidden", "true");
   expect(screen.queryByRole("button", { name: "Disable Channels" })).toBeNull();
   const rowRequired = screen.getByRole("button", { name: "Required" });
   expect(rowRequired).toBeDisabled();
-  expect(rowRequired).toHaveAttribute("data-variant", "outline");
-  expect(rowRequired).toHaveAttribute("data-size", "sm");
   expect(screen.queryByText("buzz.channels")).toBeNull();
 
   fireEvent.click(bundledCard);
   const bundled = screen.getByRole("complementary", {
     name: "Channels details",
   });
-  expect(bundled.parentElement).toContainElement(
+  expect(
     screen.getByRole("navigation", { name: "Settings sections" }),
-  );
+  ).toBeVisible();
   expect(within(bundled).queryByText("Buzz")).toBeNull();
   expect(within(bundled).getByText("buzz.channels")).toBeVisible();
   expect(within(bundled).queryByText("Signature")).toBeNull();
-  const badge = within(bundled).getByText("Made by Buzz");
-  expect(badge).toBeVisible();
-  expect(badge.parentElement?.parentElement).toContainElement(
+  expect(within(bundled).getByText("Core")).toBeVisible();
+  expect(
     within(bundled).getByRole("heading", { name: "Channels" }),
-  );
-  expect(badge.nextElementSibling).toHaveTextContent("Essentials");
-  expect(badge.nextElementSibling).toHaveAttribute("class", badge.className);
+  ).toBeVisible();
   expect(within(bundled).getByText("messaging")).not.toHaveAttribute(
     "data-essential",
   );
@@ -711,14 +683,9 @@ it("opens each plugin's existing metadata and controls in a detail aside", () =>
   expect(
     within(bundled).getByText("messaging").closest("tr"),
   ).toHaveTextContent("Tags");
-  expect(badge.parentElement).not.toContainElement(
-    within(bundled).getByText("messaging"),
-  );
   expect(within(bundled).queryByText("Installed")).toBeNull();
   const required = within(bundled).getByRole("button", { name: "Required" });
   expect(required).toBeDisabled();
-  expect(required).toHaveAttribute("data-variant", "outline");
-  expect(required).toHaveAttribute("data-size", "sm");
   fireEvent.click(required);
   expect(plugins.change).not.toHaveBeenCalled();
   const details = within(bundled).getByRole("table", { name: "Details" });
@@ -742,15 +709,14 @@ it("opens each plugin's existing metadata and controls in a detail aside", () =>
   const externalCard = screen.getByRole("button", {
     name: "View External helper details",
   });
-  const externalAuthor = within(externalCard).getByText("publisher-public-key");
+  const externalAuthor = within(externalCard).getByText(
+    "By publisher-public-key",
+  );
   expect(externalCard.querySelector("img")).toBeNull();
-  expect(externalAuthor.parentElement?.querySelector("svg")).toBeNull();
+  expect(externalAuthor).toBeVisible();
   const rowAction = screen.getByRole("button", {
     name: "Disable External helper",
   });
-  expect(rowAction).toHaveAttribute("data-variant", "subtle");
-  expect(rowAction).toHaveAttribute("data-size", "sm");
-  expect(externalCard).not.toContainElement(rowAction);
   fireEvent.click(rowAction);
   expect(plugins.change).toHaveBeenCalledWith("disable", "example.helper");
   expect(
@@ -765,8 +731,6 @@ it("opens each plugin's existing metadata and controls in a detail aside", () =>
   expect(
     within(external).queryByRole("heading", { name: "Status" }),
   ).toBeNull();
-  expect(disable).toHaveAttribute("data-variant", "subtle");
-  expect(disable).toHaveAttribute("data-size", "sm");
   expect(within(external).queryByRole("switch")).toBeNull();
   vi.mocked(plugins.change).mockClear();
   fireEvent.click(disable);
@@ -775,7 +739,7 @@ it("opens each plugin's existing metadata and controls in a detail aside", () =>
     expect(within(external).getByText(value)).toBeVisible();
   expect(within(external).getAllByText("publisher-public-key")).toHaveLength(2);
   expect(within(external).getByText("Installed")).toBeVisible();
-  expect(within(external).queryByText("Made by Buzz")).toBeNull();
+  expect(within(external).queryByText("Core")).toBeNull();
   expect(within(external).getByText("tasks")).toBeVisible();
   expect(within(external).queryByText("Essentials")).toBeNull();
 
@@ -792,12 +756,9 @@ it("opens each plugin's existing metadata and controls in a detail aside", () =>
   const enable = within(
     screen.getByRole("complementary", { name: "External helper details" }),
   ).getByRole("button", { name: "Enable" });
-  expect(enable).toHaveAttribute("data-variant", "prominent");
-  expect(enable).toHaveAttribute("data-size", "sm");
   const rowEnable = screen.getByRole("button", {
     name: "Enable External helper",
   });
-  expect(rowEnable).toHaveAttribute("data-variant", "prominent");
   fireEvent.click(rowEnable);
   expect(plugins.change).toHaveBeenLastCalledWith("enable", "example.helper");
   fireEvent.click(enable);
@@ -806,20 +767,18 @@ it("opens each plugin's existing metadata and controls in a detail aside", () =>
   helper.publisher = "";
   snapshot.busy = true;
   fireEvent.click(externalCard);
-  expect(within(externalCard).queryByText("publisher-public-key")).toBeNull();
+  expect(within(externalCard).queryByText(/publisher-public-key/)).toBeNull();
   expect(screen.queryByText("Unknown author")).toBeNull();
   const pending = within(
     screen.getByRole("complementary", { name: "External helper details" }),
   ).getByRole("button", { name: "Enable" });
   expect(pending).toHaveAttribute("aria-disabled", "true");
-  expect(pending).toHaveAttribute("data-variant", "prominent");
   vi.mocked(plugins.change).mockClear();
   fireEvent.click(pending);
   const pendingRow = screen.getByRole("button", {
     name: "Enable External helper",
   });
   expect(pendingRow).toHaveAttribute("aria-disabled", "true");
-  expect(pendingRow).toHaveAttribute("data-variant", "prominent");
   fireEvent.click(pendingRow);
   expect(plugins.change).not.toHaveBeenCalled();
 });
@@ -1075,18 +1034,16 @@ function reviewPluginFixture(
   );
   const view = render(content());
   const showSettings = (show: boolean) => view.rerender(content(show));
-  fireEvent.click(screen.getByRole("button", { name: "Manage plugins" }));
+  if (!extra.pluginsPage)
+    fireEvent.click(screen.getByRole("button", { name: "Manage plugins" }));
   return { external, snapshot, publish, manager, view, showSettings };
 }
 
-it("keeps bundled plugins free of manual-plugin menus in rows and details", () => {
+it("keeps plugin management in external plugin details", () => {
   reviewPluginFixture();
   expect(
-    screen.queryByRole("button", { name: "More actions for Alphabet bundled" }),
+    screen.queryByRole("button", { name: /^More actions for / }),
   ).toBeNull();
-  expect(
-    screen.getByRole("button", { name: "More actions for Zebra external" }),
-  ).toBeVisible();
   fireEvent.click(
     screen.getByRole("button", { name: "View Alphabet bundled details" }),
   );
@@ -1099,7 +1056,7 @@ it("keeps bundled plugins free of manual-plugin menus in rows and details", () =
   expect(within(pane).queryByText("Review access")).toBeNull();
 });
 
-it("confirms rollback from either menu and retains failures for retry", async () => {
+it("confirms rollback in plugin details and retains failures for retry", async () => {
   const user = userEvent.setup();
   const { external, manager } = reviewPluginFixture();
   external.previous = "previous";
@@ -1117,12 +1074,7 @@ it("confirms rollback from either menu and retains failures for retry", async ()
   expect(
     screen.getByRole("button", { name: "More plugin actions" }),
   ).toHaveFocus();
-  await user.click(
-    screen.getByRole("button", { name: "Close plugin details" }),
-  );
-  await user.click(
-    screen.getByRole("button", { name: "More actions for Zebra external" }),
-  );
+  await user.click(screen.getByRole("button", { name: "More plugin actions" }));
   await user.click(await screen.findByRole("menuitem", { name: "Roll back" }));
   vi.mocked(manager.change).mockResolvedValueOnce(false);
   await user.click(screen.getByRole("button", { name: "Roll back" }));
@@ -1138,7 +1090,41 @@ it("confirms rollback from either menu and retains failures for retry", async ()
   expect(screen.queryByRole("alertdialog")).toBeNull();
 });
 
-it("sorts Essentials first and names alphabetically", () => {
+it.each(["all", "core"] as const)(
+  "shows every bundled plugin with Essentials first in %s",
+  (activePluginTab) => {
+    const { snapshot, publish } = reviewPluginFixture({
+      pluginsPage: true,
+      activePluginTab,
+      onMarketplaceCategory: () => {},
+    });
+    const bundled = snapshot.configuration.catalog.plugins[0];
+    if (!bundled) throw new Error("Missing bundled fixture");
+    snapshot.configuration.catalog.plugins = ["A", "B", "C", "D", "E", "Z"].map(
+      (name) => ({
+        ...bundled,
+        manifest: {
+          ...bundled.manifest,
+          name,
+          id: `example.${name.toLowerCase()}`,
+          discovery: {
+            category: "agents",
+            tags: name === "Z" ? [" Essentials "] : [],
+          },
+        },
+      }),
+    );
+    act(publish);
+    const rows = screen.getAllByRole("button", { name: /^View .* details$/ });
+    expect(rows).toHaveLength(6);
+    expect(rows[0]).toHaveAccessibleName("View Z details");
+    expect(
+      screen.queryByRole("button", { name: "Explore all · Core 6 plugins" }),
+    ).toBeNull();
+  },
+);
+
+it("sorts names alphabetically regardless of legacy Essentials tags", () => {
   const { snapshot, publish, external } = reviewPluginFixture();
   const bundled = snapshot.configuration.catalog.plugins[0];
   if (!bundled) throw new Error("Missing bundled fixture");
@@ -1176,14 +1162,14 @@ it("sorts Essentials first and names alphabetically", () => {
       .getAllByRole("button", { name: /^View .* details$/ })
       .map((button) => button.getAttribute("aria-label")),
   ).toEqual([
+    "View Builderlab details",
     "View Codex details",
     "View Goose details",
-    "View Builderlab details",
     "View Zebra external details",
   ]);
 });
 
-it("features bundled Core plugins once, preserving filters and controls", async () => {
+it("lists Core-tagged bundled plugins in their categories and filters them like other plugins", async () => {
   const { snapshot, publish, manager, external } = reviewPluginFixture();
   const bundled = snapshot.configuration.catalog.plugins[0];
   if (!bundled) throw new Error("Missing bundled fixture");
@@ -1218,33 +1204,13 @@ it("features bundled Core plugins once, preserving filters and controls", async 
   };
   act(publish);
   let content = screen.getByRole("tabpanel");
-  const featured = screen.getByRole("region", { name: "Core plugins" });
-  await waitFor(() => expect(featured).toBeVisible());
-  expect(content).not.toContainElement(featured);
-  const tabs = screen.getByRole("tablist", { name: "Plugin filters" });
-  expect(
-    featured.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  expect(
-    tabs.compareDocumentPosition(content) & Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  expect(
-    within(featured)
-      .getAllByRole("button", { name: /^View .* details$/ })
-      .map((b) => b.getAttribute("aria-label")),
-  ).toEqual([
-    "View Channels details",
-    "View Agents details",
-    "View Profiles details",
-  ]);
-  expect(
-    screen.getAllByRole("button", { name: "View Agents details" }),
-  ).toHaveLength(1);
-  expect(within(featured).queryByText("Zebra external")).toBeNull();
-  const trigger = within(featured).getByRole("button", {
+  expect(screen.queryByRole("region", { name: "Core plugins" })).toBeNull();
+  const trigger = within(content).getByRole("button", {
     name: "View Agents details",
   });
-  expect(trigger).toHaveAccessibleDescription("A Core plugin. Essential");
+  expect(trigger).toHaveAccessibleDescription(
+    "A Core plugin. Agents, Bundled, By Buzz",
+  );
   fireEvent.click(trigger);
   expect(
     screen.getByRole("complementary", { name: "Agents details" }),
@@ -1252,45 +1218,51 @@ it("features bundled Core plugins once, preserving filters and controls", async 
   fireEvent.click(screen.getByRole("button", { name: "Close plugin details" }));
   expect(trigger).toHaveFocus();
   fireEvent.click(
-    within(featured).getByRole("button", { name: "Disable Agents" }),
+    within(content).getByRole("button", { name: "Disable Agents" }),
   );
   expect(manager.change).toHaveBeenCalledWith("disable", "buzz.agents");
   expect(
-    within(featured).getByRole("button", { name: "Required" }),
+    within(content).getByRole("button", { name: "Required" }),
   ).toBeDisabled();
-  fireEvent.click(screen.getByRole("tab", { name: "Essentials" }));
-  content = screen.getByRole("tabpanel");
-  expect(within(featured).queryAllByRole("article")).toHaveLength(3);
-  expect(within(content).queryAllByRole("article")).toHaveLength(0);
-  const search = screen.getByRole("searchbox", { name: "Search plugins" });
-  fireEvent.change(search, { target: { value: "Profiles" } });
-  expect(within(content).queryAllByRole("article")).toHaveLength(0);
-  expect(within(featured).queryAllByRole("article")).toHaveLength(3);
-  expect(
-    within(featured).getByRole("button", { name: "View Profiles details" }),
-  ).toBeVisible();
-  fireEvent.change(search, { target: { value: "no-match" } });
-  expect(within(content).getByText("No other plugins match")).toBeVisible();
-  expect(within(featured).queryAllByRole("article")).toHaveLength(3);
-  fireEvent.click(trigger);
-  fireEvent.click(screen.getByRole("button", { name: "Close plugin details" }));
-  expect(trigger).toHaveFocus();
-  fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
-  content = screen.getByRole("tabpanel");
   snapshot.configuration.catalog = {
     ...snapshot.configuration.catalog,
-    plugins: core,
+    plugins: [
+      ...core.map((plugin) =>
+        plugin.manifest.id === "buzz.agents"
+          ? { ...plugin, enabled: false }
+          : plugin,
+      ),
+      external,
+    ],
   };
   act(publish);
-  expect(within(content).getByText("No other plugins")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Clear filters" })).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Browse" }));
+  const bundledPanel = screen.getByRole("tabpanel");
+  expect(
+    within(bundledPanel).getByRole("button", { name: "Enable Agents" }),
+  ).toBeVisible();
+  expect(within(bundledPanel).queryByText("Profiles")).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Installed" }));
+  content = screen.getByRole("tabpanel");
+  expect(
+    within(content).queryByRole("button", { name: "View Agents details" }),
+  ).toBeNull();
+  expect(
+    within(content).getByRole("button", { name: "View Profiles details" }),
+  ).toBeVisible();
+  const search = screen.getByRole("searchbox", { name: "Search plugins" });
+  fireEvent.change(search, { target: { value: "no-match" } });
+  expect(within(content).getByText("No plugins match")).toBeVisible();
+  expect(within(content).queryAllByRole("article")).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(search).toHaveFocus();
 });
 
 it("omits filter tab semantics when the catalog is unavailable", () => {
   const { cards } = registry([]);
   render(<Settings {...host} cards={cards} />);
   fireEvent.click(screen.getByRole("button", { name: "Manage plugins" }));
-  expect(screen.queryByRole("tablist", { name: "Plugin filters" })).toBeNull();
+  expect(screen.queryByRole("tablist", { name: "Plugins" })).toBeNull();
   expect(screen.queryByRole("tabpanel", { hidden: true })).toBeNull();
 });
 
@@ -1310,9 +1282,7 @@ it("keeps external Essentials tags from granting curated markers or priority", (
     name: "Zebra external details",
   });
   expect(details.querySelector("[data-essential]")).toBeNull();
-  expect(
-    within(details).getByText("Essentials").closest("tr"),
-  ).toHaveTextContent("Tags");
+  expect(within(details).queryByText("Essentials")).toBeNull();
 });
 
 it("shows persistent failures without announcing them again when filtering", () => {
@@ -1683,6 +1653,7 @@ function pluginSectionsFixture(
   decisions?: DecisionsService,
   manager?: object,
   credentials?: Parameters<typeof Settings>[0]["credentials"],
+  pluginsPage = false,
 ) {
   // Two plugins declare the same slot id.
   const secrets = (label: string) => [
@@ -1776,6 +1747,8 @@ function pluginSectionsFixture(
         onPluginDetailsClosed={onPluginDetailsClosed}
         onPluginImportClosed={onPluginImportClosed}
         credentials={credentials}
+        pluginsPage={pluginsPage}
+        activePluginTab="installed"
         identity={readyIdentity}
         navigationPane
       />
@@ -1809,6 +1782,7 @@ function pluginSectionsFixture(
   };
 }
 type Visit = {
+  route?: { version: 1; params: { marketplace: true; slug?: string } };
   entryId?: string;
   traversal?: true;
   pluginId?: string;
@@ -2011,6 +1985,57 @@ const linkedImport = (id: string, install = Promise.resolve(true)) => ({
     })),
     discard: vi.fn(async () => {}),
   },
+});
+
+it("keeps a URL import attributed to its link despite marketplace route metadata", async () => {
+  const id = "example.notes";
+  const sha256 = "c".repeat(64);
+  const url = "https://plugins.example.org/notes.json";
+  pluginHost(
+    {
+      imports: {
+        discard: vi.fn(async () => {}),
+        url: async () => ({
+          token: "notes",
+          commit: null,
+          warnings: [],
+          source: url,
+          candidates: [
+            {
+              path: ".",
+              revision: sha256,
+              manifest: { id, name: "Notes", apiVersion: 1 },
+            },
+          ],
+        }),
+      },
+    },
+    {
+      route: { version: 1, params: { marketplace: true } },
+      pluginImport: { id, url, sha256 },
+    },
+  );
+  expect(await screen.findByText(/Requested by A link/)).toBeVisible();
+});
+
+it("leaves bundled plugins usable when restoring a listing without a publisher catalog", () => {
+  const fixture = pluginSectionsFixture(
+    registry([]).cards,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  render(
+    fixture.view("plugins", undefined, {
+      traversal: true,
+      route: { version: 1, params: { marketplace: true, slug: "notes" } },
+    }),
+  );
+  expect(screen.queryByRole("dialog", { name: "Plugin details" })).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "View Codex details" }),
+  ).toBeVisible();
 });
 
 it("shows the list on Back to a visit that closed its details", () => {
@@ -2783,13 +2808,9 @@ it("renders a bundled plugin's README below its status, never an external one's"
       .getAllByRole("heading", { level: 3 })
       .map((heading) => heading.textContent),
   ).toEqual(["Getting started", "Details"]);
-  // The title is not repeated; the summary stays beneath the author badge.
   expect(within(bundled).getAllByText("Channels")).toHaveLength(1);
-  const summary = within(bundled).getByText("One-line description.");
-  expect(summary).toBeVisible();
-  expect(summary.parentElement).toContainElement(
-    within(bundled).getByText("Made by Buzz"),
-  );
+  expect(within(bundled).getByText("One-line description.")).toBeVisible();
+  expect(within(bundled).getByText("Core")).toBeVisible();
   expect(within(about).getByText("Hold conversations.")).toBeVisible();
   expect(
     within(about).getByRole("heading", { name: "Getting started", level: 3 }),
@@ -3038,7 +3059,7 @@ it("announces the selected plugin's failure only once", () => {
   expect(screen.getAllByText("Activation failed")).toHaveLength(2);
 });
 
-it("describes plugin rows with their supporting copy, publisher and curated marker", () => {
+it("describes plugin rows with their supporting copy and publisher", () => {
   const fixture = reviewPluginFixture();
   Object.assign(fixture.external.manifest, {
     description: "Works with agents",
@@ -3050,10 +3071,10 @@ it("describes plugin rows with their supporting copy, publisher and curated mark
   act(() => fixture.publish());
   expect(
     screen.getByRole("button", { name: "View Zebra external details" }),
-  ).toHaveAccessibleDescription("Works with agents publisher-key");
+  ).toHaveAccessibleDescription("Works with agents Agents, By publisher-key");
   expect(
     screen.getByRole("button", { name: "View Alphabet bundled details" }),
-  ).toHaveAccessibleDescription("Essential");
+  ).toHaveAccessibleDescription("Agents, Bundled, By Buzz");
 });
 
 it("restores the Plugins region when the closed detail row was filtered out", () => {
@@ -3162,12 +3183,12 @@ it.each(["buzz.moderation", "buzz.relay-staff"])(
       f.snapshot.configuration.catalog.plugins = [restricted];
       f.publish();
     });
+    fireEvent.click(screen.getByRole("tab", { name: "Browse" }));
     const user = userEvent.setup();
     const action = screen.getByRole("button", {
       name: "Enable Restricted plugin",
     });
     expect(action).toHaveAttribute("aria-disabled", "true");
-    expect(action).toHaveAttribute("data-variant", "outline");
     expect(action).toHaveAttribute("aria-busy", "true");
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     expect(action).toHaveAccessibleDescription("Checking access…");
@@ -3191,7 +3212,6 @@ it.each(["buzz.moderation", "buzz.relay-staff"])(
       name: "Enable",
     });
     expect(enable).toHaveAttribute("aria-disabled", "true");
-    expect(enable).toHaveAttribute("data-variant", "outline");
     expect(enable).toHaveAccessibleDescription("Checking access…");
     expect(enable).toHaveAttribute("aria-describedby", "plugin-detail-access");
     await user.hover(enable);
@@ -3639,7 +3659,6 @@ it("shows a URL-installed plugin's pinned file instead of offering a folder or G
   });
   expect(updates).toHaveTextContent("https://plugins.example.org/zebra.json");
   expect(updates).toHaveTextContent(`SHA-256: ${sha256}`);
-  expect(updates).toHaveTextContent(/plugin marketplace or a new install link/);
   expect(screen.queryByText(/No saved source/)).toBeNull();
   expect(
     screen.queryByRole("button", { name: "Check for updates" }),
@@ -3701,12 +3720,13 @@ it("recommends managed plugins in Settings and points to them from navigation", 
   expect(
     screen.getByRole("button", { name: /Manage plugins/ }),
   ).toHaveTextContent("1 recommended plugin");
+  fireEvent.click(screen.getByRole("tab", { name: "Browse" }));
   const group = screen.getByRole("region", {
     name: "Recommended by Example Org",
   });
   fireEvent.click(
     within(group).getByRole("button", {
-      name: "Review and install example.managed0",
+      name: "Install example.managed0",
     }),
   );
   const dialog = await screen.findByRole("dialog", {
@@ -3755,9 +3775,11 @@ it("offers Review update for a managed plugin whose pinned commit changed", () =
   expect(
     screen.getByRole("button", { name: /Manage plugins/ }),
   ).toHaveTextContent("1 recommended plugin");
+  fireEvent.click(screen.getByRole("tab", { name: "Browse" }));
   expect(
     screen.getByRole("button", { name: "Review update example.external" }),
   ).toBeVisible();
+  fireEvent.click(screen.getByRole("tab", { name: "Installed" }));
   expect(
     screen.getByRole("button", { name: "View Zebra external details" }),
   ).toHaveAccessibleDescription(/Managed by Example Org/);
@@ -3821,12 +3843,10 @@ it("routes a managed plugin's updates through the managed review instead of the 
   ).toBeVisible();
   expect(
     within(details).queryByRole("button", {
-      name: /Check for updates|^Update/,
+      name: "Check for updates",
     }),
   ).toBeNull();
-  fireEvent.click(
-    within(details).getByRole("button", { name: "Review update" }),
-  );
+  fireEvent.click(within(details).getByRole("button", { name: "Update" }));
   const dialog = await screen.findByRole("dialog", {
     name: "Update Zebra external",
   });
@@ -4794,6 +4814,7 @@ it("shows the credential a link names in that plugin's details once, not on Back
     undefined,
     undefined,
     credentials,
+    true,
   );
   const { rerender } = render(
     fixture.view("plugins", undefined, { entryId: "p1" }),
@@ -4802,8 +4823,16 @@ it("shows the credential a link names in that plugin's details once, not on Back
   rerender(fixture.view("plugins", undefined, linked));
   const set = await screen.findByRole("button", { name: "Set Codex API key" });
   // The row takes focus, never one of its actions.
-  const shown = set.closest("[tabindex='-1']");
-  await waitFor(() => expect(shown).toHaveFocus());
+  const dialog = await screen.findByRole("dialog", { name: "Plugin details" });
+  expect(dialog).toContainElement(set);
+  await waitFor(() => {
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toContainElement(set);
+    expect(document.activeElement).not.toContainElement(
+      screen.getByRole("heading", { name: "Credentials" }),
+    );
+  });
+  expect(set).not.toHaveFocus();
   expect(status).toHaveBeenCalledExactlyOnceWith({
     id: "buzz.codex",
     revision: "bundled",
@@ -4820,10 +4849,13 @@ it("shows the credential a link names in that plugin's details once, not on Back
     name: "Set Codex API key",
   });
   expect(again).not.toHaveFocus();
-  // Only the Settings content itself stays focusable, not this row.
-  expect(again.closest("[tabindex='-1']")).toHaveAttribute(
-    "id",
-    "settings-content",
+  await waitFor(() =>
+    expect(
+      within(screen.getByRole("dialog", { name: "Plugin details" })).getByRole(
+        "heading",
+        { name: "Codex" },
+      ),
+    ).toHaveFocus(),
   );
   expect(credentials.open).not.toHaveBeenCalled();
 });

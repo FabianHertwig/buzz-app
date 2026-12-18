@@ -1,4 +1,4 @@
-import { useRef, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { useKnownAgentPubkeys } from "../agents/use-known";
 import {
   LinkDismissContext,
@@ -12,7 +12,7 @@ import type { RelaySession } from "../relay/session";
 import { angleLink, linkAt } from "./link-forms";
 import { parseMediaTimeReply } from "./media-timecode";
 import { validateMessageEdit } from "./message-edit";
-import { httpsUrl } from "./preview-links";
+import { previewUrl } from "./preview-links";
 import { lastEditableMessage } from "./useMessageEdit";
 
 const sourceOf = (row: ChannelMessage) => row.sourceContent ?? row.content;
@@ -75,6 +75,14 @@ function Dismissable({
   );
   const current = useRef(row);
   current.current = row;
+  // Unmounted, the scope no longer sees edits, so `current` may be stale.
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
   useSyncExternalStore(
     session.outbox?.subscribe ?? noSubscribe,
     session.outbox?.snapshot ?? noSnapshot,
@@ -96,7 +104,10 @@ function Dismissable({
           try {
             const rewrite = () => {
               const latest = current.current;
-              if (!lastEditableMessage(session, [latest], latest.authorId))
+              if (
+                !live.current ||
+                !lastEditableMessage(session, [latest], latest.authorId)
+              )
                 throw new Error("This message can’t be edited right now.");
               const base = sourceOf(latest);
               const target =
@@ -104,7 +115,7 @@ function Dismissable({
                   ? linkAt(
                       drawnText(latest, latest.content),
                       link.at,
-                      (url) => httpsUrl(url) === link.url,
+                      (url) => previewUrl(url) === link.url,
                     )
                   : link;
               const next = target && angleLink(base, target);

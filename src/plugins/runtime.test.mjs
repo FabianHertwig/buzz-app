@@ -2,8 +2,10 @@ import { Context } from "@deepseek-ai/cordis";
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 import { setImmediate as settle } from "node:timers/promises";
-import { PluginRuntime } from "./runtime.ts";
+import { DRAIN_LIMIT_MS, PluginRuntime } from "./runtime.ts";
 import { PagesService } from "../features/pages/service.ts";
+import { IdentityNamesService } from "../features/identity-names/service.ts";
+import { defaultNamingPolicy } from "../features/identity-names/testing.ts";
 
 afterEach(() => vi.useRealTimers());
 
@@ -286,8 +288,21 @@ test("enabled plugin stays active across catalog refreshes and cleans up on disa
   }));
   h.runtime.reconcile(desired([plugin()]));
   await h.wait((s) => s["example.page"]?.status === "active");
-  h.runtime.reconcile(desired([plugin()]));
+  // A new saved source with the same code, such as a removed saved commit,
+  // keeps the plugin running.
+  const source = {
+    repository: "https://example.com/plugins.git",
+    reference: "main",
+    path: ".",
+  };
+  h.runtime.reconcile(
+    desired([
+      { ...plugin(), updateSource: { ...source, commit: "a".repeat(40) } },
+    ]),
+  );
+  h.runtime.reconcile(desired([{ ...plugin(), updateSource: source }]));
   assert.equal(starts, 1);
+  assert.equal(cleanups, 0);
   h.runtime.reconcile(desired([plugin("example.page", "one", false)]));
   await h.dispose();
   assert.equal(cleanups, 1);
@@ -371,6 +386,8 @@ test("replacement and rapid disable/enable wait for async cleanup", async () => 
       ctx.pages.register({ id: "main", title: "Main", component: Page });
     },
   }));
+  // A plugin with no agent work to drain swaps as before.
+  h.runtime.drainReplaced(() => undefined);
   h.runtime.reconcile(desired([plugin()]));
   await h.wait((s) => s["example.page"]?.status === "active");
   h.runtime.reconcile(desired([plugin("example.page", "two")]));
@@ -385,6 +402,144 @@ test("replacement and rapid disable/enable wait for async cleanup", async () => 
       s["example.page"].revision === "three",
   );
   assert.deepEqual(started, ["one", "three"]);
+  await h.dispose();
+});
+
+function draining() {
+  const stopped = [];
+  const work = new Map();
+  const h = harness(async (p) => ({
+    apply(ctx) {
+      ctx.effect(() => () => stopped.push(p.revision));
+      ctx.pages.register({ id: "main", title: p.revision, component: Page });
+    },
+  }));
+  h.runtime.drainReplaced((id) => work.get(id)?.promise);
+  const active = (revision) =>
+    h.wait(
+      (s) =>
+        s["example.page"]?.status === "active" &&
+        s["example.page"].revision === revision,
+    );
+  return { h, stopped, work, active };
+}
+
+test("a replaced plugin with agent work stays loaded beside the new revision until the work ends", async () => {
+  const { h, stopped, work, active } = draining();
+  h.runtime.reconcile(desired([plugin()]));
+  await active("one");
+  const one = deferred();
+  work.set("example.page", one);
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  await active("two");
+  // Only the active revision's contributions show.
+  assert.deepEqual(
+    h.pages.snapshot().map((page) => page.title),
+    ["two"],
+  );
+  assert.deepEqual(stopped, []);
+  one.resolve();
+  await vi.waitFor(() => assert.deepEqual(stopped, ["one"]));
+
+  // Turning the plugin off ends a draining revision at once.
+  work.set("example.page", deferred());
+  h.runtime.reconcile(desired([plugin("example.page", "three")]));
+  await active("three");
+  assert.deepEqual(stopped, ["one"]);
+  h.runtime.reconcile(desired([]));
+  await vi.waitFor(() =>
+    assert.deepEqual(stopped.sort(), ["one", "three", "two"]),
+  );
+  await h.dispose();
+});
+
+test("an update that changes the plugin's host access stops the old revision at once", async () => {
+  const { h, stopped, work, active } = draining();
+  const declared = (revision, host) => ({
+    ...plugin("example.page", revision),
+    manifest: { ...plugin().manifest, host },
+  });
+  h.runtime.reconcile(
+    desired([declared("one", { agentInstructionReads: true })]),
+  );
+  await active("one");
+  work.set("example.page", deferred());
+  h.runtime.reconcile(desired([declared("two", {})]));
+  await active("two");
+  assert.deepEqual(stopped, ["one"]);
+  // A revision still draining from an earlier update stops too.
+  h.runtime.reconcile(desired([declared("three", {})]));
+  await active("three");
+  h.runtime.reconcile(
+    desired([declared("four", { agentInstructionReads: true })]),
+  );
+  await active("four");
+  await vi.waitFor(() =>
+    assert.deepEqual(stopped.sort(), ["one", "three", "two"]),
+  );
+  await h.dispose();
+});
+
+test("rolling back to a draining revision replaces that copy", async () => {
+  const { h, stopped, work, active } = draining();
+  h.runtime.reconcile(desired([plugin()]));
+  await active("one");
+  work.set("example.page", deferred());
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  await active("two");
+  work.delete("example.page");
+  h.runtime.reconcile(desired([plugin("example.page", "one")]));
+  await active("one");
+  assert.deepEqual(stopped.sort(), ["one", "two"]);
+  assert.deepEqual(
+    h.pages.snapshot().map((page) => page.title),
+    ["one"],
+  );
+  await h.dispose();
+});
+
+test("a draining revision does not hold the new revision's host reservations", async () => {
+  const work = deferred();
+  const h = harness(async () => ({
+    inject: ["identityNames"],
+    apply: (ctx) => ctx.identityNames.register(defaultNamingPolicy),
+  }));
+  new IdentityNamesService(h.root);
+  h.runtime.drainReplaced((id) =>
+    id === "example.page" ? work.promise : undefined,
+  );
+  h.runtime.reconcile(desired([plugin()]));
+  await h.wait((s) => s["example.page"]?.status === "active");
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  const { "example.page": two } = await h.wait(
+    (s) =>
+      s["example.page"]?.revision === "two" &&
+      (s["example.page"].status === "active" || s["example.page"].error),
+  );
+  assert.equal(two.error, null);
+  // Another plugin still cannot take the reservation.
+  h.runtime.reconcile(
+    desired([plugin("example.page", "two"), plugin("example.other")]),
+  );
+  await h.wait((s) => s["example.other"]?.error);
+  assert.match(h.states["example.other"].error, /already registered/);
+  work.resolve();
+  await h.dispose();
+});
+
+test("a draining revision stops at the limit", async () => {
+  const { h, stopped, work, active } = draining();
+  h.runtime.reconcile(desired([plugin()]));
+  await active("one");
+  work.set("example.page", deferred());
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  await active("two");
+  vi.advanceTimersByTime(DRAIN_LIMIT_MS - 1);
+  await settle();
+  assert.deepEqual(stopped, []);
+  vi.advanceTimersByTime(1);
+  await vi.waitFor(() => assert.deepEqual(stopped, ["one"]));
   await h.dispose();
 });
 

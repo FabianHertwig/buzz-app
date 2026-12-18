@@ -1,5 +1,9 @@
 import { useNamePreference } from "../../features/profiles/name-preference";
-import { useMentionDirectory } from "./useMentionDirectory";
+import {
+  useMentionDirectory,
+  useProfileEvents,
+  withCurrentHandles,
+} from "./useMentionDirectory";
 import { useMentionArchives } from "../../features/messages/use-mention-archives";
 import {
   useCallback,
@@ -38,6 +42,7 @@ import { typedPublicKey } from "../../shared/identity/public-key";
 import { useNamesRevision } from "../../features/identity-names/react";
 import { splitChecked } from "../../features/search/checked-first";
 import {
+  namesPending,
   useVerifiedNames,
   withVerifiedNames,
   type VerifiedPerson,
@@ -67,6 +72,7 @@ function sameMentionFields(a: ChannelSummary, b: ChannelSummary) {
   return true;
 }
 const none: readonly Person[] = [];
+const subscribeNone = () => () => {};
 // Derived once per cached candidate list (see mentionCandidates), so a
 // keystroke reuses labels and keys instead of renaming every member.
 const labeled = new WeakMap<
@@ -326,13 +332,16 @@ export function useMentionChoices(
       fixed,
       query,
     );
+  // A closed chooser shows no names, so it must not re-render for every
+  // profile the community loads; each render still reads the current ones.
+  const watchProfiles = open ? session.profiles.subscribe : subscribeNone;
   const profiles = useSyncExternalStore(
-    session.profiles.subscribe,
+    watchProfiles,
     session.profiles.snapshot,
     session.profiles.snapshot,
   );
   const unnamed = useSyncExternalStore(
-    session.profiles.subscribe,
+    watchProfiles,
     () => session.profiles.unnamed?.(),
     () => session.profiles.unnamed?.(),
   );
@@ -382,24 +391,36 @@ export function useMentionChoices(
   const key = JSON.stringify([channelId, invite, query, open, !!roster]);
   const same = installed?.session === session && installed.key === key;
   const carried = same ? installed.people : none;
+  // Shown rows stay while later pages load. They are kept as read and named
+  // again here, so a rename drops their old names from selection.
+  const events = useProfileEvents(
+    session,
+    carried.length ? [...directory.people, ...carried] : directory.people,
+    open,
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new profile event can change a name or handle.
+  const read = useMemo(() => {
+    const known = new Set(directory.people.map((person) => person.pubkey));
+    return withCurrentHandles(
+      session,
+      carried.length
+        ? [
+            ...directory.people,
+            ...carried.filter((person) => !known.has(person.pubkey)),
+          ]
+        : directory.people,
+    );
+  }, [session, directory.people, carried, events]);
   // Searched people the community verified carry their verified names.
-  const verified = useVerifiedNames(session, directory.people, {
+  const verified = useVerifiedNames(session, read, {
     key: query,
     settled: !directory.loading,
   });
   const preference = useNamePreference();
-  const searched = useMemo(
-    () => withVerifiedNames(directory.people, verified, profiles, preference),
-    [directory.people, verified, profiles, preference],
+  const people = useMemo(
+    () => withVerifiedNames(read, verified, profiles, preference),
+    [read, verified, profiles, preference],
   );
-  const people = useMemo(() => {
-    if (!carried.length) return searched;
-    const known = new Set(searched.map((person) => person.pubkey));
-    return [
-      ...searched,
-      ...carried.filter((person) => !known.has(person.pubkey)),
-    ];
-  }, [searched, carried]);
   // Of the owner's agents from other communities, only an exact public key
   // changes which are offered, so other keystrokes keep the choice set.
   const typedKey = typedPublicKey(query);
@@ -679,7 +700,7 @@ export function useMentionChoices(
         rows,
         people: [
           ...carried,
-          ...people.filter(
+          ...read.filter(
             (person) =>
               addedKeys.has(person.pubkey) &&
               !carried.some((kept) => kept.pubkey === person.pubkey),
@@ -688,12 +709,15 @@ export function useMentionChoices(
       });
     }
   }
+  // Directory people still waiting for their verified names may be
+  // namesakes, so their page is not yet complete.
   const complete =
     !held &&
     !directory.loading &&
     !directory.error &&
     !directory.more &&
-    !directory.tooShort;
+    !directory.tooShort &&
+    !namesPending(session, directory.people);
   return useMemo(() => {
     const evidence = { pending, missingNames, complete };
     const live = byKey(candidates);

@@ -113,11 +113,12 @@ it("restores saved approval and closes only the session on unload", async () => 
   expect(pairing.mock.calls.map((call) => call[0])).not.toContain("revoke");
 });
 
-it.each(["revoked", "proof", "viewer", "scope", "widened scope"])(
+it.each(["missing", "revoked", "proof", "viewer", "scope", "widened scope"])(
   "refuses %s resume before connection",
   async (reason) => {
     const connect = vi.fn(async () => transport());
     const pairing = vi.fn(async (operation: string) => {
+      if (reason === "missing") return null;
       if (operation === "get") return savedPairing;
       if (reason === "revoked") return null;
       if (reason === "proof") throw new Error("Invalid pairing proof");
@@ -135,12 +136,32 @@ it.each(["revoked", "proof", "viewer", "scope", "widened scope"])(
       reason === "viewer" ? "other-viewer" : "viewer",
     );
     await vi.waitFor(() =>
-      expect(connection.snapshot().error).toContain("Cannot restore"),
+      expect(connection.snapshot().error).toMatch(/start setup again/),
     );
+    // Revoking could remove a different app's working approval.
+    expect(connection.snapshot().error).not.toMatch(/revoke/i);
+    // The request names itself, unverified, so the advice doesn't repeat it.
+    expect(connection.snapshot().error).not.toContain(request.client);
     expect(connect).not.toHaveBeenCalled();
     expect(connection.snapshot().pending).toBeUndefined();
   },
 );
+
+it("shows its own advice when a restore is aborted mid-connect", async () => {
+  const connection = createExternalApps();
+  connection.bind({
+    connect: async () => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    },
+    deny: async () => {},
+    pairing: async () => savedPairing,
+  });
+  connection.open(resumeRequest, "viewer");
+  await vi.waitFor(() =>
+    expect(connection.snapshot().error).toMatch(/agent is running/),
+  );
+  expect(connection.snapshot().error).not.toMatch(/aborted/);
+});
 
 it("closes a resume result that arrives after revoke", async () => {
   const result = deferred<HostMcpServer>();
@@ -168,7 +189,9 @@ it("closes a resume result that arrives after revoke", async () => {
 
 it("closes a failed resume without revoking saved approval", async () => {
   const server = transport();
-  server.authorize.mockRejectedValueOnce(new Error("Callback lost"));
+  server.authorize.mockRejectedValueOnce(
+    new Error("Buzz approval is cancelled"),
+  );
   const pairing = vi.fn(async (_operation: string) => savedPairing);
   const connection = createExternalApps();
   connection.bind({
@@ -178,8 +201,10 @@ it("closes a failed resume without revoking saved approval", async () => {
   });
   connection.open(resumeRequest, "viewer");
   await vi.waitFor(() =>
-    expect(connection.snapshot().error).toContain("Cannot restore"),
+    expect(connection.snapshot().error).toMatch(/agent is running/),
   );
+  // The saved approval stays valid, so the alert must not call it cancelled.
+  expect(connection.snapshot().error).not.toMatch(/cancelled/);
   expect(server.close).toHaveBeenCalled();
   expect(pairing.mock.calls.map((call) => call[0])).not.toContain("revoke");
 });

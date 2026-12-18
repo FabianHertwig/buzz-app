@@ -122,8 +122,13 @@ export type {
 export type {
   SidebarCardBodyProps,
   SidebarCardContribution,
+  SidebarCardConversation,
   SidebarCardMenuAction,
+  SidebarCardRowAction,
+  SidebarCardRowActionMenuItem,
   SidebarCardRowProps,
+  SidebarCardState,
+  SidebarCardStateSource,
   SidebarSectionAction,
   SidebarSectionContribution,
   SidebarSectionRow,
@@ -140,6 +145,7 @@ export type {
 export type {
   UrlPluginUpdateOffer,
   PluginUpdateBatchOutcome,
+  PluginUpdateBatchResult,
 } from "./url-update-batch";
 export type {
   SidebarRestriction,
@@ -155,6 +161,7 @@ export type {
 } from "../features/panels/service";
 export type { PanelSplit } from "../features/panels/usePanelSplit";
 export type { MarkdownProps } from "../features/messages/PluginMarkdown";
+export type { MessageBubbleProps } from "../features/messages/MessageBubble";
 export type { MessageBodyProps } from "../features/messages/PluginMessageBody";
 export type { SmallCardProps } from "../features/messages/SmallCard";
 export type { ImageViewerProps } from "../features/messages/ImageViewer";
@@ -213,6 +220,7 @@ export type {
   MessageAction,
   IdentityMark,
   ConversationKind,
+  ThreadBroadcastPolicy,
   ComposerDefault,
   DetailsPolicy,
   DetailsPolicyContext,
@@ -294,6 +302,11 @@ export type {
   OpenFailure,
 } from "../features/navigation/controller";
 export type {
+  NavigationToolbarControl,
+  NavigationToolbarContentProps,
+  NavigationToolbar,
+} from "../features/navigation/toolbar";
+export type {
   OpenTarget,
   NavigationScope,
   JsonValue,
@@ -323,6 +336,9 @@ export type {
   AgentAvatarSource,
   AgentHandle,
   AgentInstructions,
+  AgentInstructionBlock,
+  AgentInstructionBlocks,
+  AgentInstructionSection,
   AgentType,
   AgentSession,
   AgentSessions,
@@ -336,11 +352,16 @@ export type {
   TurnResult,
 } from "../features/agents/service";
 export type {
+  ConversationFolderFallback,
   HarnessConversation,
   HarnessKit,
   HarnessPrompt,
   HarnessScope,
 } from "../features/agent-harness/kit";
+export type {
+  TurnFolder,
+  TurnFolderErrorCode,
+} from "../features/agents/turn-folder-fallback";
 
 export type { ArtifactStorage } from "../features/artifact-storage/service";
 export type { ChannelCreationErrorCode } from "../features/channel-templates/errors";

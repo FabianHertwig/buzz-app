@@ -329,7 +329,8 @@ export function createChannelLifecycle({
         visibility = record;
         emit({ status: "ready", hidden: freezeArray([...new Set(hidden)]) });
       }
-    } else if (!visibility) emit({ status: "ready", hidden: freezeArray([]) });
+    } else if (!visibility && snapshot.hidden.length > 0)
+      emit({ status: "ready", hidden: freezeArray([]) });
     if (snapshot.status !== "ready")
       emit({ status: "ready", hidden: snapshot.hidden });
     return snapshot.hidden;

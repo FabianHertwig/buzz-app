@@ -22,8 +22,15 @@ afterEach(() => {
 function mount(
   owner: RelaySession,
   url = source,
-  metadata?: typeof dimensions,
-  thumbnail?: string,
+  {
+    metadata,
+    thumbnail,
+    preview,
+  }: {
+    metadata?: typeof dimensions | undefined;
+    thumbnail?: string;
+    preview?: string | undefined;
+  } = {},
 ) {
   return render(
     <AttachmentImage
@@ -35,6 +42,7 @@ function mount(
       }}
       source={url}
       thumbnail={thumbnail}
+      preview={preview}
     />,
   );
 }
@@ -83,10 +91,14 @@ it("keeps compact geometry through decoding and unavailable sources", async () =
   expect(view.getByRole("status")).toHaveStyle(square);
 });
 
-for (const metadata of [undefined, { width: 700, height: 900 }]) {
-  it(`retains learned geometry across media disposal with ${metadata ? "wrong" : "missing"} metadata, but still decodes pixels`, async () => {
+for (const [metadata, preview] of [
+  [undefined, undefined],
+  [{ width: 700, height: 900 }, undefined],
+  [undefined, "https://image.test/one.medium.webp"],
+] as const) {
+  it(`retains learned geometry across media disposal with ${metadata ? "wrong" : "missing"} metadata${preview ? " for a timeline copy" : ""}, but still decodes pixels`, async () => {
     const owner = session();
-    const first = mount(owner, source, metadata);
+    const first = mount(owner, source, { metadata, preview });
     const pending = decode(first);
     expect(first.getByRole("link")).not.toHaveAttribute("data-image-ready");
     await pending.release();
@@ -96,7 +108,7 @@ for (const metadata of [undefined, { width: 700, height: 900 }]) {
     });
     first.unmount();
     createMediaPreparation().dispose();
-    const next = mount(owner, source, metadata);
+    const next = mount(owner, source, { metadata, preview });
     expect(next.getByRole("link")).toHaveStyle({
       width: "360px",
       aspectRatio: "360 / 30",
@@ -225,7 +237,7 @@ const thumbnailOf = (view: ReturnType<typeof render>) =>
   view.container.querySelector<HTMLImageElement>("img[data-thumbnail]");
 
 it("shows the thumbnail once it loads and drops it when the original decodes", async () => {
-  const view = mount(session(), relaySource, undefined, relayThumbnail);
+  const view = mount(session(), relaySource, { thumbnail: relayThumbnail });
   const thumbnail = thumbnailOf(view);
   expect(thumbnail).toHaveAttribute("src", relayThumbnail);
   expect(thumbnail).toHaveAttribute("loading", "lazy");
@@ -264,20 +276,21 @@ it("requests no thumbnail for third-party images", () => {
 
 it("requests no thumbnail for a re-adopted original", async () => {
   const owner = session();
-  const first = mount(owner, relaySource, undefined, relayThumbnail);
+  const first = mount(owner, relaySource, { thumbnail: relayThumbnail });
   await decode(first).release();
   const original = first.container.querySelector("img");
   first.unmount();
-  const next = mount(owner, relaySource, undefined, relayThumbnail);
+  const next = mount(owner, relaySource, { thumbnail: relayThumbnail });
   expect(next.container.querySelector("img")).toBe(original);
   expect(next.container.querySelectorAll("img")).toHaveLength(1);
   expect(thumbnailOf(next)).toBeNull();
 });
 
-it("draws the timeline copy while its link keeps the full image", () => {
+it("draws the timeline copy while its link keeps the full image", async () => {
+  const owner = session();
   const view = render(
     <AttachmentImage
-      session={session()}
+      session={owner}
       attachment={{ url: source, kind: "image" }}
       source={source}
       preview="https://image.test/one.medium.webp"
@@ -288,6 +301,9 @@ it("draws the timeline copy while its link keeps the full image", () => {
     "https://image.test/one.medium.webp",
   );
   expect(view.container.querySelector("a")).toHaveAttribute("href", source);
+  // The copy's size isn't remembered as the original's.
+  await decode(view).release();
+  expect(imageDimensions(owner, source)).toBeUndefined();
 });
 
 it.each([
@@ -298,17 +314,21 @@ it.each([
   ],
   ["decode", (view: ReturnType<typeof render>) => decode(view).fail()],
 ])(
-  "draws the full image when the timeline copy fails to %s",
+  "draws the full image when the timeline copy fails to %s, and keeps its size while the copy retries",
   async (_, fail) => {
-    const view = render(
-      <AttachmentImage
-        session={session()}
-        attachment={{ url: source, kind: "image" }}
-        source={source}
-        preview="https://image.test/one.medium.webp"
-      />,
-    );
+    const owner = session();
+    const preview = "https://image.test/one.medium.webp";
+    const view = mount(owner, source, { preview });
     await fail(view);
     expect(view.container.querySelector("img")).toHaveAttribute("src", source);
+    await decode(view).release();
+    const shape = view.getByRole("link").getAttribute("style");
+    expect(shape).toBeTruthy();
+    view.unmount();
+    createMediaPreparation().dispose();
+    const next = mount(owner, source, { preview });
+    expect(next.container.querySelector("img")).toHaveAttribute("src", preview);
+    // The row keeps the shape it had, so the messages below don't move.
+    expect(next.getByRole("link").getAttribute("style")).toBe(shape);
   },
 );

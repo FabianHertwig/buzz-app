@@ -104,7 +104,7 @@ export async function forwardedTurn(
   }
   // Interrupted, or the route moved on, which revokes it natively.
   const halt = new AbortController();
-  const stop = () => halt.abort(new Error(changed));
+  const stop = () => halt.abort(new Error("The turn has ended"));
   if (signal.aborted) stop();
   signal.addEventListener("abort", stop, { once: true });
   void generation.revoked.then(stop);
@@ -157,7 +157,18 @@ export async function forwardedTurn(
         systemPrompt,
         ...(mcp ? { mcp } : {}),
         ...(subagents ? { subagents: true } : {}),
-        tools: turn.tools,
+        tools: (conversation, message, workSignal, context, pinned, reason) =>
+          turn.tools(
+            conversation,
+            message,
+            AbortSignal.any([
+              workSignal ?? AbortSignal.abort(new Error("The turn has ended")),
+              halt.signal,
+            ]),
+            context,
+            pinned,
+            reason,
+          ),
         choice: turn.choice,
         ...(load === undefined
           ? {

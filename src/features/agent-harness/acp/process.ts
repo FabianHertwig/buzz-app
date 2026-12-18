@@ -136,7 +136,9 @@ export class AcpProcess {
   private readonly loading = new Set<string>();
   private readonly calls = new Map<number, Pending>();
   private requests = 0;
-  private buffer = "";
+  private readonly parts: string[] = [];
+  private reading = false;
+  private nested: string[] | undefined;
   private stderr = "";
   private alive = true;
   private code: number | null | undefined;
@@ -717,12 +719,45 @@ export class AcpProcess {
     this.stderr = (this.stderr + data).slice(-STDERR_LIMIT);
   }
   private read(data: string) {
-    this.buffer += data;
-    let newline = this.buffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
-      newline = this.buffer.indexOf("\n");
+    // A notification can synchronously produce more stdout. Finish the
+    // current chunk (including its partial line) before consuming it.
+    if (this.reading) {
+      this.nested ??= [];
+      this.nested.push(data);
+      return;
+    }
+    this.reading = true;
+    try {
+      this.readChunk(data);
+      if (this.nested) for (const chunk of this.nested) this.readChunk(chunk);
+    } finally {
+      this.reading = false;
+      this.nested = undefined;
+    }
+  }
+  private readChunk(data: string) {
+    // A history export can span hundreds of chunks. Keep the pieces until
+    // the newline so each search and copy covers only new input.
+    let start = 0;
+    while (start < data.length) {
+      const newline = data.indexOf("\n", start);
+      if (newline < 0) {
+        const tail = data.slice(start);
+        // A slice can keep a whole export alive. JSON copies just the tail
+        // and preserves a surrogate pair split across chunks.
+        this.parts.push(
+          start > tail.length ? JSON.parse(JSON.stringify(tail)) : tail,
+        );
+        return;
+      }
+      let line = data.slice(start, newline);
+      start = newline + 1;
+      if (this.parts.length) {
+        this.parts.push(line);
+        line = this.parts.join("");
+        this.parts.length = 0;
+      }
+      line = line.trim();
       if (!line) continue;
       let message: Wire;
       try {
@@ -730,7 +765,16 @@ export class AcpProcess {
       } catch {
         continue;
       }
-      this.handle(message);
+      if (message === null) continue;
+      try {
+        this.handle(message);
+      } catch (error) {
+        // A failed callback must not discard later replies in this chunk.
+        console.error(
+          `${this.hooks.label} could not handle an ACP message`,
+          error,
+        );
+      }
     }
   }
   private handle(message: Wire) {
@@ -805,16 +849,16 @@ export class AcpProcess {
     const request = { id, method, params };
     const signal =
       session?.signal ?? AbortSignal.abort(new Error("The turn has ended"));
+    const current = session?.current();
     const context = session?.contextTokens;
-    const response = (await (pinned === undefined
-      ? tools(session?.conversation, request, signal, context)
-      : tools(
-          session?.conversation,
-          request,
-          signal,
-          context,
-          pinned,
-        ))) as Wire;
+    const response = (await tools(
+      session?.conversation,
+      request,
+      signal,
+      context,
+      pinned,
+      session?.normalCompletionReason,
+    )) as Wire;
     const call = (params ?? {}) as {
       name?: unknown;
       arguments?: { final?: unknown };
@@ -829,7 +873,10 @@ export class AcpProcess {
     // turn answered or finished.
     const caller = call._meta?.["agent-session-id"];
     const fromParent =
-      session !== undefined && (caller === undefined || caller === session.id);
+      session !== undefined &&
+      !signal.aborted &&
+      current?.() &&
+      (caller === undefined || caller === session.id);
     if (worked && fromParent && ANSWERS.has(String(call.name)))
       session.answered();
     // goose names the ACP tool call behind an MCP call in its `_meta`.

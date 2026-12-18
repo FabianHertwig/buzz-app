@@ -22,6 +22,7 @@ import {
   verifyNativeStored,
 } from "./native";
 import { ApiPaused } from "./http-admission";
+import { RelayReadTooLarge } from "./errors";
 import { keypair, message, nativeSignatureChecks, signed } from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
@@ -274,6 +275,20 @@ it.each([
   async (extensions, expected) => {
     discovery = extensions;
     expect((await connectNativeTransport(community)).directMessageAgents).toBe(
+      expected,
+    );
+  },
+);
+it.each([
+  [{}, undefined],
+  [{ supported_extensions: ["nip-cl"] }, undefined],
+  [{ supported_extensions: "buzz-membership-authority" }, undefined],
+  [{ supported_extensions: ["buzz-membership-authority"] }, true],
+])(
+  "reads authority-signed rosters only where its relay supports NIP-MA: %o",
+  async (extensions, expected) => {
+    discovery = extensions;
+    expect((await connectNativeTransport(community)).membershipAuthority).toBe(
       expected,
     );
   },
@@ -622,6 +637,14 @@ it("cancellation fences a late native response and prevents undispatched work", 
     gate.resolve({ body: [] });
   }
   await expect(request).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("reports a native query response that crosses the host byte limit", async () => {
+  const transport = await connectNativeTransport(community);
+  respond = () => Promise.reject("Relay response is too large");
+  await expect(
+    transport.query([{ kinds: [39002], "#d": ["channel"], limit: 1 }]),
+  ).rejects.toBeInstanceOf(RelayReadTooLarge);
 });
 
 it("restores uncertain native delivery and retries the exact signed event without signing it again", async () => {

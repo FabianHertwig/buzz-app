@@ -1,3 +1,4 @@
+import { openPluginView } from "./plugin-settings.mjs";
 import { pauseClock } from "./clock.mjs";
 import { communitySwitcher, selectCommunity } from "./navigation.mjs";
 import { pluginAction } from "./plugin-settings.mjs";
@@ -778,6 +779,42 @@ test.describe("inline thread alerts", () => {
     ).toEqual({ status: "opened" });
     await expect(reply).toBeFocused();
   });
+
+  test("a key pressed while an inline thread's alerted mention loads keeps focus where the person put it", async ({
+    page,
+    app,
+  }) => {
+    const root = app.append("primary", "beta", "My prior thread", false);
+    await ready(page, app);
+    const incoming = liveMessage(app, "Held inline mention", {
+      replyTo: root.id,
+    });
+    await expect.poll(() => systemCount(page)).toBe(1);
+    const thread = page.getByRole("dialog", { name: "Thread", exact: true });
+    const header = thread.getByRole("button", {
+      name: "Move to side panel",
+      exact: true,
+    });
+    // Hold message reads so the thread cannot place its reply yet.
+    app.relay.holdContent();
+    try {
+      await page.evaluate(() => window.notificationEvents[0].onclick());
+      await expect(header).toBeVisible();
+      await header.focus();
+      await page.keyboard.press("Shift");
+    } finally {
+      app.relay.releaseContent();
+    }
+    await expect(
+      thread.locator(`[data-message-id="${incoming.id}"]`),
+    ).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.fixtureNavigation.snapshot().status),
+      )
+      .toBe("opened");
+    await expect(header).toBeFocused();
+  });
 });
 
 test("an installed producer shares policy and OS click navigation, including after producer disable", async ({
@@ -800,6 +837,7 @@ test("an installed producer shares policy and OS click navigation, including aft
       section: "plugins",
     }),
   );
+  await openPluginView(page, "Installed plugins");
   await pluginAction(page, "Notification fixture").click();
   expect(
     await page.evaluate((input) => window.fixtureNotify(input), {

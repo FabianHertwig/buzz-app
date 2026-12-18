@@ -226,6 +226,8 @@ const OUTPUT_LIMIT = 20_000;
 
 /** The plugin's one view of Codex on this computer. */
 export class CodexSetup {
+  /** Called once Buzz's copy switched to a new release. */
+  switched: () => void = () => {};
   private state: SetupState = {
     status: undefined,
     checking: false,
@@ -489,6 +491,7 @@ export class CodexSetup {
       releases.use(latest).then(() => {
         this.pending = undefined;
         this.set({ notice: undefined });
+        this.switched();
       }),
       "Switching",
     );

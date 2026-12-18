@@ -9,7 +9,11 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
-import { readView, writeView } from "../../shared/view-state";
+import {
+  readView,
+  viewScopePurgeToken,
+  writeView,
+} from "../../shared/view-state";
 import type { PanelOpening } from "../../features/panels/service";
 import type { ChannelDrawerOpening } from "./useChannelPanels";
 import {
@@ -42,6 +46,8 @@ export type ConversationTab =
       focusRequest?: number | undefined;
       /** Each new value reveals `messageId` again; set only by openings at it. */
       revealRequest?: number | undefined;
+      /** Counts the tab's reveals and never resets, so each one is new. */
+      revealSequence?: number | undefined;
       /** Transient visual cue when an opening reuses this tab. */
       attentionRequest?: number | undefined;
       /** Each opening that names a read time asks for its divider anew. */
@@ -52,6 +58,8 @@ export type ConversationTab =
       rootId?: string | undefined;
       /** A name given to the tab, shown instead of its root's text. */
       name?: string | undefined;
+      /** A saved coordinate, not evidence that the viewer can read its channel. */
+      fromLayout?: true | undefined;
     };
 export type TabPane = "main" | "side";
 export const tabPane = (tab: ConversationTab): TabPane =>
@@ -241,6 +249,10 @@ function withThread(
       ? `${baseId}:${crypto.randomUUID()}`
       : baseId);
   const prior = existing?.kind === "thread" ? existing : undefined;
+  const revealSequence =
+    intent === "reveal"
+      ? Math.max(prior?.revealSequence ?? 0, prior?.revealRequest ?? 0) + 1
+      : prior?.revealSequence;
   const next: ConversationTab = {
     id,
     kind: "thread",
@@ -262,17 +274,20 @@ function withThread(
       intent === "focus" || (attention && intent === undefined)
         ? (prior?.focusRequest ?? 0) + 1
         : prior?.focusRequest,
-    // An opening at a read time asks for its line, not an earlier reveal.
+    // An earlier reveal belongs to its message: an opening at another message,
+    // or at a read time, does not carry it.
     revealRequest:
       intent === "reveal"
-        ? (prior?.revealRequest ?? 0) + 1
-        : unreadSince === undefined
+        ? revealSequence
+        : unreadSince === undefined && prior?.messageId === messageId
           ? prior?.revealRequest
           : undefined,
+    revealSequence,
     // Detail visits need the source thread in the other pane.
     pane: prior && !relocate ? tabPane(prior) : pane,
     rootId: prior?.rootId,
     name: prior?.name,
+    fromLayout: prior?.fromLayout,
     unreadRequest:
       unreadSince === undefined ? undefined : { readThrough: unreadSince },
   };
@@ -287,16 +302,15 @@ function withThread(
 // Pages mount and unmount during navigation; their tab descriptors belong to
 // the community session. Weak ownership retires them with that session.
 const sessions = new WeakMap<RelaySession, ReturnType<typeof createTabStore>>();
-// History outlives a relay session. Retain only dismissal identities per
-// account/community, never layout, panel objects, editors or callbacks.
+// History outlives a relay session. Keep its dismissal identities separate
+// from the durable thread-tab layout; neither retains live view objects.
 type Retirement = Pick<State, "routedVisits" | "detailVisits">;
 const visitOwners = new Map<string, { channels: Record<string, Retirement> }>();
 const forgetVisits = (scope: string) => {
   visitOwners.delete(scope);
 };
 // A thread tab's name lasts until the tab is closed, across channel switches
-// and restarts, unlike the layout: a thread's tab takes its name again when
-// it reopens. One record per account/community keeps the 256 newest names,
+// and restarts. One record per account/community keeps the 256 newest names,
 // keyed `<channel>:<root>`, "" for a cleared one, oldest first. Leaving the
 // community clears it with its other view state.
 type ThreadTab = Extract<ConversationTab, { kind: "thread" }>;
@@ -388,8 +402,327 @@ function withSavedNames(
   }
   return restored ? { ...next, tabs } : next;
 }
+// Only Messages thread-tab coordinates are saved. The main pane starts on
+// the conversation unless a visit addresses a tab. No opening's focus, reveal
+// or reply requests are saved. Older readers ignore this separate view key.
+const THREAD_LAYOUTS = "thread-tab-layout.v1";
+const MAX_LAYOUTS = 32;
+const MAX_PANE_THREADS = 32;
+const validChannelId = (id: unknown): id is string =>
+  typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/.test(id);
+const validEventId = (id: unknown): id is string =>
+  typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
+type ThreadRef = [channelId: string, rootId: string, anchor?: string];
+type ThreadLayout = {
+  main: ThreadRef[];
+  side: ThreadRef[];
+  sideSelected: string;
+  sideOpen: boolean;
+};
+const validRef = (ref: unknown): ref is ThreadRef =>
+  Array.isArray(ref) &&
+  (ref.length === 2 || (ref.length === 3 && validEventId(ref[2]))) &&
+  validChannelId(ref[0]) &&
+  validEventId(ref[1]);
+const threadId = (channelId: string, rootId: string) =>
+  `thread:${channelId}:${rootId}`;
+const refId = ([channelId, rootId]: ThreadRef) => threadId(channelId, rootId);
+const readRefs = (refs: unknown): ThreadRef[] =>
+  Array.isArray(refs) ? refs.slice(0, MAX_PANE_THREADS).filter(validRef) : [];
+const hasThreads = (layout: ThreadLayout) =>
+  layout.main.length > 0 || layout.side.length > 0;
+/** A layout's threads by id. */
+const layoutRefs = (layout: ThreadLayout | undefined) =>
+  new Map(
+    (["side", "main"] as const).flatMap((pane) =>
+      (layout?.[pane] ?? []).map((ref) => [refId(ref), ref] as const),
+    ),
+  );
+function readLayouts(scope: string) {
+  const stored = readView<unknown>(scope, THREAD_LAYOUTS, undefined);
+  const layouts = new Map<string, ThreadLayout>();
+  if (Array.isArray(stored))
+    for (const entry of stored.slice(-2 * MAX_LAYOUTS)) {
+      if (!Array.isArray(entry) || !validChannelId(entry[0])) continue;
+      const layout = entry[1] as Partial<ThreadLayout> | undefined;
+      if (typeof layout?.sideOpen !== "boolean") continue;
+      const side = readRefs(layout.side);
+      // Empty layouts are read too: they keep closed tabs from coming back.
+      layouts.set(entry[0], {
+        main: readRefs(layout.main),
+        side,
+        sideSelected:
+          typeof layout.sideSelected === "string" ? layout.sideSelected : "",
+        sideOpen: side.length ? layout.sideOpen : empty.paneOpen,
+      });
+    }
+  return layouts;
+}
+/** Each pane keeps its first threads, and the side pane its selected one. */
+function layoutOf(
+  main: readonly ThreadRef[],
+  side: readonly ThreadRef[],
+  selected: string,
+  sideOpen: boolean,
+): ThreadLayout {
+  const kept = side.slice(0, MAX_PANE_THREADS);
+  const chosen = side.find((ref) => refId(ref) === selected);
+  if (chosen && !kept.includes(chosen)) kept[MAX_PANE_THREADS - 1] = chosen;
+  return {
+    main: main.slice(0, MAX_PANE_THREADS),
+    side: kept,
+    sideSelected: selectedTabId(selected, kept.map(refId)),
+    sideOpen: kept.length ? sideOpen : empty.paneOpen,
+  };
+}
+function threadLayout(state: State): ThreadLayout | undefined {
+  const refs = {
+    main: new Map<string, ThreadRef>(),
+    side: new Map<string, ThreadRef>(),
+  };
+  let selected = "";
+  for (const tab of state.tabs) {
+    if (tab.kind !== "thread") continue;
+    const rootId = rootOfTab(tab);
+    if (!validChannelId(tab.channelId) || !validEventId(rootId)) continue;
+    const id = threadId(tab.channelId, rootId);
+    const pane = tabPane(tab);
+    // Prefer a side copy if provisional coordinates coincide; a thread is
+    // saved only once. The normal reader still verifies provisional roots.
+    if (pane === "main" && refs.side.has(id)) continue;
+    if (pane === "side") refs.main.delete(id);
+    const ref: ThreadRef = [tab.channelId, rootId];
+    // Without a verified root, keep the original message for the normal
+    // reader to resolve. A verified thread reopens at its root instead.
+    if (!tab.rootId && tab.messageId !== rootId && validEventId(tab.messageId))
+      ref.push(tab.messageId);
+    refs[pane].set(id, ref);
+    if (pane === "side" && tab.id === state.selected) selected = id;
+  }
+  if (!refs.main.size && !refs.side.size) return undefined;
+  return layoutOf(
+    [...refs.main.values()],
+    [...refs.side.values()],
+    selected,
+    state.paneOpen,
+  );
+}
+/** The threads `after` keeps in `before`'s order: a longest common
+ * subsequence, so the others are the ones that moved. */
+function inOrder(before: readonly string[], after: readonly string[]) {
+  const width = after.length + 1;
+  const longest = new Array<number>((before.length + 1) * width).fill(0);
+  const at = (i: number, j: number) => longest[i * width + j] ?? 0;
+  for (let i = before.length - 1; i >= 0; i--)
+    for (let j = after.length - 1; j >= 0; j--)
+      longest[i * width + j] =
+        before[i] === after[j]
+          ? at(i + 1, j + 1) + 1
+          : Math.max(at(i + 1, j), at(i, j + 1));
+  const kept = new Set<string>();
+  let i = 0;
+  let j = 0;
+  while (i < before.length && j < after.length)
+    if (before[i] === after[j]) {
+      kept.add(after[j] as string);
+      i++;
+      j++;
+    } else if (at(i + 1, j) >= at(i, j + 1)) i++;
+    else j++;
+  return kept;
+}
+/** Applies one window's change, from `base` to `mine`, to the layout saved
+ * since, which another window on the profile may have changed. Only the
+ * threads the change opened, closed or moved are applied, and the side
+ * pane's selection and visibility only if it changed them. */
+function rebased(
+  saved: ThreadLayout,
+  base: ThreadLayout | undefined,
+  mine: ThreadLayout | undefined,
+): ThreadLayout {
+  const panes = ["side", "main"] as const;
+  const was = layoutRefs(base);
+  const now = layoutRefs(mine);
+  const stored = layoutRefs(saved);
+  const placed = new Set<string>();
+  for (const pane of panes) {
+    // Reordering within a pane must not pull a neighbour back from the
+    // other pane. Only an explicit change of pane can do that.
+    const before = (base?.[pane] ?? []).map(refId);
+    const after = (mine?.[pane] ?? []).map(refId);
+    const here = new Set(saved[pane].map(refId));
+    const kept = inOrder(
+      before.filter((id) => here.has(id)),
+      after.filter((id) => here.has(id)),
+    );
+    for (const id of after) {
+      const crossed = !before.includes(id);
+      if (
+        !was.has(id) ||
+        (stored.has(id) && crossed) ||
+        (here.has(id) && !kept.has(id))
+      )
+        placed.add(id);
+    }
+  }
+  // The saved threads stay where they are, without the ones this change
+  // closed or will place.
+  const result = { side: [] as ThreadRef[], main: [] as ThreadRef[] };
+  const seen = new Set<string>();
+  for (const pane of panes)
+    for (const ref of saved[pane]) {
+      const id = refId(ref);
+      if (seen.has(id) || placed.has(id) || (was.has(id) && !now.has(id)))
+        continue;
+      seen.add(id);
+      // New coordinates for a kept thread, such as its verified root's.
+      const current = now.get(id);
+      result[pane].push(
+        current && JSON.stringify(current) !== JSON.stringify(was.get(id))
+          ? current
+          : ref,
+      );
+    }
+  // An opened or moved thread goes before the next thread this window shows
+  // after it, or last.
+  for (const pane of panes) {
+    const order = mine?.[pane] ?? [];
+    const ids = order.map(refId);
+    order.forEach((ref, index) => {
+      if (!placed.has(ids[index] as string)) return;
+      const present = result[pane].map(refId);
+      const next = ids.slice(index + 1).find((id) => present.includes(id));
+      result[pane].splice(
+        next ? present.indexOf(next) : present.length,
+        0,
+        ref,
+      );
+    });
+  }
+  const sideIds = result.side.map(refId);
+  const picked = mine?.sideSelected ?? "";
+  const choice = picked !== (base?.sideSelected ?? "") ? picked : "";
+  const shown = (layout: ThreadLayout | undefined) =>
+    !!layout?.side.length && layout.sideOpen;
+  return layoutOf(
+    result.main,
+    result.side,
+    [choice, saved.sideSelected, picked].find((id) => sideIds.includes(id)) ??
+      "",
+    !saved.side.length || (!!mine?.side.length && shown(base) !== shown(mine))
+      ? (mine?.sideOpen ?? empty.paneOpen)
+      : saved.sideOpen,
+  );
+}
+function restoreLayouts(scope: string, channels: Record<string, State>) {
+  const layouts = readLayouts(scope);
+  if (!layouts.size) return;
+  const names = savedNames(scope);
+  for (const [channelId, layout] of layouts) {
+    if (!hasThreads(layout)) continue;
+    const key = keyOf("messages", channelId);
+    const unique = new Map<string, ThreadTab>();
+    for (const pane of ["side", "main"] as const)
+      for (const [target, root, anchor] of layout[pane]) {
+        const id = threadId(target, root);
+        if (unique.has(id)) continue;
+        const name = names.get(`${target}:${root}`);
+        unique.set(id, {
+          id,
+          kind: "thread",
+          channelId: target,
+          messageId: anchor ?? root,
+          pane,
+          fromLayout: true,
+          name: typeof name === "string" && name ? name : undefined,
+        });
+      }
+    const tabs = [...unique.values()];
+    const sideIds = tabs
+      .filter((tab) => tab.pane === "side")
+      .map(({ id }) => id);
+    channels[key] = {
+      ...(channels[key] ?? empty),
+      tabs,
+      selected: sideIds.length
+        ? selectedTabId(layout.sideSelected, sideIds)
+        : empty.selected,
+      paneOpen: layout.sideOpen,
+    };
+  }
+}
+/** Threads this change renamed, as a reader does when it verifies a tab's
+ * root: each old thread id, with that thread's new coordinates. A rename
+ * replaces a thread this window no longer shows with one it did not show. */
+function verifiedRoots(
+  previous: State,
+  next: State,
+  base: ThreadLayout | undefined,
+  mine: ThreadLayout | undefined,
+) {
+  const was = layoutRefs(base);
+  const now = layoutRefs(mine);
+  const tabs = new Map(previous.tabs.map((tab) => [tab.id, tab] as const));
+  const renames = new Map<string, ThreadRef>();
+  for (const tab of next.tabs) {
+    const prior = tabs.get(tab.id);
+    if (tab.kind !== "thread" || prior?.kind !== "thread") continue;
+    const from = threadId(prior.channelId, rootOfTab(prior));
+    const to = now.get(threadId(tab.channelId, rootOfTab(tab)));
+    if (to && was.has(from) && !now.has(from) && !was.has(refId(to)))
+      renames.set(from, to);
+  }
+  return renames;
+}
+/** `layout` with each renamed thread at its new coordinates, in its place. */
+function renamed(
+  layout: ThreadLayout,
+  renames: ReadonlyMap<string, ThreadRef>,
+): ThreadLayout {
+  if (!renames.size) return layout;
+  const rename = (ref: ThreadRef) => renames.get(refId(ref)) ?? ref;
+  const selected = renames.get(layout.sideSelected);
+  return {
+    ...layout,
+    main: layout.main.map(rename),
+    side: layout.side.map(rename),
+    sideSelected: selected ? refId(selected) : layout.sideSelected,
+  };
+}
+function saveLayout(scope: string, key: string, previous: State, next: State) {
+  if (
+    previous.tabs === next.tabs &&
+    previous.selected === next.selected &&
+    previous.paneOpen === next.paneOpen
+  )
+    return;
+  const [page, channelId] = JSON.parse(key) as [string, string];
+  if (page !== "messages" || !validChannelId(channelId)) return;
+  const base = threadLayout(previous);
+  const mine = threadLayout(next);
+  if (JSON.stringify(mine) === JSON.stringify(base)) return;
+  const layouts = readLayouts(scope);
+  const saved = layouts.get(channelId);
+  // Other windows on the profile save here too, so apply only this change.
+  // With no saved layout (never saved, or dropped for newer conversations),
+  // save this window's. A verified root renames a thread rather than opening
+  // one, so it never reopens, moves or selects a tab another window changed.
+  const renames = verifiedRoots(previous, next, base, mine);
+  const layout = saved
+    ? rebased(renamed(saved, renames), base && renamed(base, renames), mine)
+    : (mine ?? layoutOf([], [], "", empty.paneOpen));
+  layouts.delete(channelId);
+  layouts.set(channelId, layout);
+  // Empty layouts keep closed tabs closed without pushing out saved tabs.
+  const records = [...layouts];
+  writeView(scope, THREAD_LAYOUTS, [
+    ...records.filter(([, record]) => !hasThreads(record)).slice(-MAX_LAYOUTS),
+    ...records.filter(([, record]) => hasThreads(record)).slice(-MAX_LAYOUTS),
+  ]);
+}
 function createTabStore(scope?: string) {
   const owner = { channels: (scope && visitOwners.get(scope)?.channels) || {} };
+  const purge = scope ? viewScopePurgeToken(scope) : undefined;
   let channels: Record<string, State> = Object.fromEntries(
     Object.entries(owner.channels).map(([key, visits]) => [
       key,
@@ -397,6 +730,9 @@ function createTabStore(scope?: string) {
     ]),
   );
   if (scope) {
+    // Restore before the page applies its first visit. A routed or later
+    // deliberate selection always wins over a saved one.
+    if (purge !== undefined) restoreLayouts(scope, channels);
     visitOwners.set(scope, owner);
     retainTabVisits(scope, forgetVisits);
   }
@@ -457,17 +793,26 @@ function createTabStore(scope?: string) {
       const previous = channels[key] ?? empty;
       const changed = change(previous);
       if (changed === previous) return;
-      const next = scope
-        ? withSavedNames(scope, previous, changed, () =>
+      // A replaced session may still change its own in-memory store. It
+      // cannot write view state after replacement or a scope purge, including
+      // a leave in another window that cannot reach this window's owner map.
+      const currentScope =
+        scope && visitOwners.get(scope) === owner ? scope : undefined;
+      const durableScope =
+        currentScope &&
+        purge !== undefined &&
+        viewScopePurgeToken(currentScope) === purge
+          ? currentScope
+          : undefined;
+      const next = durableScope
+        ? withSavedNames(durableScope, previous, changed, () =>
             Object.entries(channels).flatMap(([other, state]) =>
               other === key ? [] : state.tabs,
             ),
           )
         : changed;
       channels = { ...channels, [key]: next };
-      // A stale session may still update its own store, but cannot overwrite
-      // the successor's retirement metadata. Records are copy-on-write.
-      if (scope && visitOwners.get(scope) === owner)
+      if (currentScope)
         owner.channels = {
           ...owner.channels,
           [key]: {
@@ -475,6 +820,7 @@ function createTabStore(scope?: string) {
             detailVisits: next.detailVisits,
           },
         };
+      if (durableScope) saveLayout(durableScope, key, previous, next);
       for (const listener of listeners) listener();
     },
   };
@@ -509,8 +855,19 @@ export function channelTabs(session: RelaySession, navigation?: Navigation) {
   const threads = (channelId: string) => {
     const state = stateOf(channelId);
     const visible = store.visible(keyOf("messages", channelId));
-    const selected = sideSelection(state);
-    return state.tabs.flatMap((tab) =>
+    const tabs = state.tabs.filter(
+      (tab) =>
+        tab.kind !== "thread" ||
+        !tab.fromLayout ||
+        (!session.channels.revoked?.(tab.channelId) &&
+          session.channels
+            .list()
+            .channels.some(
+              (channel) => channel.id === tab.channelId && !channel.cached,
+            )),
+    );
+    const selected = sideSelection({ ...state, tabs });
+    return tabs.flatMap((tab) =>
       tab.kind === "thread" && tab.channelId === channelId
         ? [
             {
@@ -626,7 +983,13 @@ export function useChannelTabState(
   cached = false,
 ) {
   const store = storeOf(session);
-  const channels = useSyncExternalStore(store.subscribe, store.snapshot);
+  const key = keyOf(page, channelId ?? "");
+  // This workspace's own state only: another channel's tab or visit change, such
+  // as a prune after navigating, leaves it, and everything it renders, alone.
+  const state = useSyncExternalStore(
+    store.subscribe,
+    () => store.snapshot()[key] ?? empty,
+  );
   useLayoutEffect(() => {
     if (!navigation?.snapshot().retainedVisits) return;
     const prune = () => {
@@ -637,7 +1000,6 @@ export function useChannelTabState(
     return navigation.subscribe(prune);
   }, [navigation, store]);
   const snapshot = store.snapshot;
-  const key = keyOf(page, channelId ?? "");
   const presented = useRef<{
     session: RelaySession;
     cached: boolean;
@@ -685,7 +1047,6 @@ export function useChannelTabState(
   }, [session, store, key, cached]);
   // Retain descriptors across navigation, but protect only a mounted workspace.
   useLayoutEffect(() => store.mount(key), [key, store]);
-  const state = channels[key] ?? empty;
   const update = useCallback(
     (change: (previous: State) => State) => store.update(key, change),
     [key, store],
@@ -1184,6 +1545,7 @@ export function useChannelTabState(
   return useMemo(
     () => ({
       ...state,
+      storeKey: key,
       selection: selectionOf(state),
       // Synchronous actions need the selection before React rerenders.
       getSelected,
@@ -1213,6 +1575,7 @@ export function useChannelTabState(
     }),
     [
       state,
+      key,
       getSelected,
       getMainSelected,
       getSelection,

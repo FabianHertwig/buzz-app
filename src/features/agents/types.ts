@@ -1,6 +1,11 @@
 import type { ArtifactSummaryReader } from "../relay/artifact-summaries";
 import type { VerifiedProfileAuthority } from "../relay/verified-profile";
-import type { PublishOptions } from "../../buzz-mcp/client";
+import type {
+  BuzzEvent,
+  PublishOptions,
+  Template,
+} from "../../buzz-mcp/client";
+import type { Reply } from "../../buzz-mcp/tools";
 import type { AgentMessageDelivery } from "./message-delivery";
 import type { MemoryDelete, MemoryWrite } from "../../buzz-mcp/memory-write";
 import type {
@@ -31,6 +36,7 @@ import type {
   ProtectionBinding,
 } from "../agent-protection/service";
 import type { StepOrigin } from "./local-activity";
+import type { TurnFolderErrorCode } from "./turn-folder-fallback";
 import type { SettingsSchema, Subject } from "./agent-config";
 import type { Mode } from "./agent-start";
 import type { ConfigBase, Side } from "./community-config";
@@ -75,7 +81,7 @@ import type {
   TimerState,
   TimerWatch,
 } from "./attention";
-import type { AttentionSpend } from "./attention-spend";
+import type { AttentionActivity, AttentionSpend } from "./attention-spend";
 import type {
   ClassifierAvailability,
   Shown,
@@ -345,6 +351,67 @@ export type AgentInstructions = Readonly<{
 }>;
 /** Instructions for one turn, with the plugin that gave them. */
 export type TurnInstructions = Readonly<{ plugin: string; text: string }>;
+/** One instruction block an agent's next turn carries. `text` is what the
+ * owner wrote or a plugin gave; `section` is that text framed as the turn
+ * carries it. */
+export type AgentInstructionBlock = Readonly<
+  { text: string; section: string } & (
+    | {
+        /** The Solo chat's Canvas. An agent-written one ranks below the base
+         * instructions. */
+        kind: "canvas";
+        writer: "owner" | "agent";
+      }
+    /** The agent's own instructions, from its settings. */
+    | { kind: "agent" }
+    /** The `<team>` sections for the teams it is on. */
+    | {
+        kind: "team";
+        teams: readonly Readonly<{ id: string; name: string }>[];
+      }
+    /** Its `core` memory, which it keeps itself. */
+    | { kind: "memory" }
+    /** Standing instructions an active plugin gives every turn
+     * (`addInstructions`), or those a plugin gave this conversation. */
+    | {
+        kind: "plugin" | "conversation";
+        plugin: Readonly<{ id: string; name: string }>;
+      }
+  )
+>;
+/** A base instructions section that is not its default text here. */
+export type AgentInstructionSection = Readonly<{ id: string; title: string }>;
+/** The instruction blocks the owner's agent's next turn in one conversation
+ * carries. `elsewhere`: it builds its turns where it runs, so this device
+ * cannot show them. */
+export type AgentInstructionBlocks =
+  | Readonly<{ place: "elsewhere" }>
+  | Readonly<{
+      place: "here";
+      /** The populated blocks, in the order its prompt carries them. */
+      blocks: readonly AgentInstructionBlock[];
+      /** A Solo chat: its turns carry its Canvas when it has one. */
+      solo: boolean;
+      /** Whether the Canvas could be read: false when a Solo chat's Canvas
+       * did not load in the time a turn waits for it. */
+      canvasKnown: boolean;
+      /** Its `core` memory: null for none (its turns then carry a prompt to
+       * start one, not a block), undefined when it could not be read. */
+      memory: string | null | undefined;
+      /** Its base Buzz instructions here. */
+      base: Readonly<{
+        /** The sections the owner changed (`off: false`) or turned off. */
+        owner: readonly (AgentInstructionSection & { off: boolean })[];
+        /** The sections the plugin that manages this conversation replaced. */
+        plugin?: Readonly<{
+          id: string;
+          name: string;
+          sections: readonly AgentInstructionSection[];
+        }>;
+        /** The full base instructions as its turns here carry them. */
+        text: string;
+      }>;
+    }>;
 /** A plugin's text for one section of the base prompt in a conversation it
  * manages, and whether a prompt built now uses it. */
 export type ConversationSection = Readonly<{
@@ -521,6 +588,44 @@ export type Workspaces = Readonly<{
 /** A section in the owner's sidebar order: a workspace as `group:<id>`, or a
  * built-in section by its key, such as `dms`. */
 export type WorkspaceOrderEntry = Readonly<{ key: string; name: string }>;
+export type AgentWorkspaceTools = Readonly<{
+  list(
+    signal?: AbortSignal,
+  ): Promise<readonly Readonly<{ id: string; name: string }>[]>;
+  conversations(
+    workspace: string,
+    includeArchived: boolean,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceInventory>;
+  locate(
+    channel: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceSummary | null>;
+  defaults(
+    workspace: string,
+    chat: WorkspaceChat,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceDefaults>;
+  prepare(
+    workspace: string,
+    audience: WorkspaceAudience,
+    channelId: string,
+    signal?: AbortSignal,
+  ): Promise<(id: string) => Promise<WorkspacePlacement>>;
+  move(
+    id: string,
+    workspace: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<WorkspacePlacement>;
+  create(name: string, signal?: AbortSignal): Promise<string>;
+  rename(workspace: string, name: string, signal?: AbortSignal): Promise<void>;
+  remove(workspace: string, signal?: AbortSignal): Promise<void>;
+  order(
+    keys: readonly string[] | undefined,
+    signal?: AbortSignal,
+  ): Promise<readonly WorkspaceOrderEntry[]>;
+}>;
+
 /** The agent as `run` holds it. A run's handle works for as long as the
  * agent exists; one from `Agents.handle` fails each call while `handle`
  * would not return it, and for good once the agent's type or its plugin is
@@ -621,48 +726,8 @@ export type AgentHandle = Readonly<{
   /** The owner's thread tabs on this device in the agent's community;
    * undefined while it is not connected. */
   tabs(): ReturnType<typeof channelTabs> | undefined;
-  /** On a run's handle only: the owner's sidebar workspaces. */
-  workspaces?: Readonly<{
-    list(
-      signal?: AbortSignal,
-    ): Promise<readonly Readonly<{ id: string; name: string }>[]>;
-    conversations(
-      workspace: string,
-      includeArchived: boolean,
-      signal?: AbortSignal,
-    ): Promise<WorkspaceInventory>;
-    locate(
-      channel: string,
-      signal?: AbortSignal,
-    ): Promise<WorkspaceSummary | null>;
-    defaults(
-      workspace: string,
-      chat: WorkspaceChat,
-      signal?: AbortSignal,
-    ): Promise<WorkspaceDefaults>;
-    prepare(
-      workspace: string,
-      audience: WorkspaceAudience,
-      channelId: string,
-      signal?: AbortSignal,
-    ): Promise<(id: string) => Promise<WorkspacePlacement>>;
-    move(
-      id: string,
-      workspace: string | undefined,
-      signal?: AbortSignal,
-    ): Promise<WorkspacePlacement>;
-    create(name: string, signal?: AbortSignal): Promise<string>;
-    rename(
-      workspace: string,
-      name: string,
-      signal?: AbortSignal,
-    ): Promise<void>;
-    remove(workspace: string, signal?: AbortSignal): Promise<void>;
-    order(
-      keys: readonly string[] | undefined,
-      signal?: AbortSignal,
-    ): Promise<readonly WorkspaceOrderEntry[]>;
-  }>;
+  /** Opens the owner's sidebar workspaces from a private conversation. */
+  workspaces?(channel: string | undefined): AgentWorkspaceTools;
   /** On a run's handle only: Buzz settings on this device. */
   settings?: DeviceSettings;
   /** On a run's handle only: the owner's Bestie in its community; undefined
@@ -710,6 +775,8 @@ export type AgentAttention = Readonly<{
   show(slug: string, interest?: string): Promise<Shown>;
   interests(search?: string): readonly string[];
   watches(filter?: WatchFilter): readonly WatchSummary[];
+  /** Recent lifecycle metadata on this device, including removed objects. */
+  recentActivity?(): Promise<readonly AttentionActivity[]>;
   /** The wakes its watches and timers have running, queued or held now:
    * running first, then queued oldest first, then held. One its watch's
    * change, removal or pause voided is left out. They live in memory, in this
@@ -719,6 +786,11 @@ export type AgentAttention = Readonly<{
    * which counts as used. Returns the wake as it was; throws an
    * AttentionError when refused. */
   cancelWake(id: string, interest?: string): WakeSummary;
+  /** As `cancelWake`, but a skipped timer occurrence that is saved is
+   * returned only once the skip is saved, or another copy moved the timer
+   * on; when that can't be established soon, it throws an AttentionError to
+   * be tried again. */
+  cancelWakeSaved?(id: string, interest?: string): Promise<WakeSummary>;
   /** Replaces, or with `null` removes, one object; returns it as shown after
    * the write, and whether an object was at `slug` in the record the write
    * was applied to. Throws an AttentionError when refused. */
@@ -831,7 +903,11 @@ export type StandaloneTurn<Config = unknown> = Readonly<{
   prompt(): Promise<string | undefined>;
 }>;
 /** How a standalone turn ended. */
-export type TurnResult = Readonly<{ ok: boolean; error?: string }>;
+export type TurnResult = Readonly<{
+  ok: boolean;
+  error?: string;
+  errorCode?: TurnFolderErrorCode;
+}>;
 /** Where a turn lives: its channel, at the top level or in the thread of
  * the message `root`. */
 export type TurnPlace = Readonly<
@@ -860,13 +936,15 @@ export type Delivery<Config = unknown> = Readonly<{
     }>,
     signal?: AbortSignal,
   ): Promise<RoutedInvocation | undefined>;
-  /** The native adapter calls this after authority and conversation checks. */
+  /** The native adapter calls this after authority and conversation checks.
+   * Its request signal cancels admission without stopping the agent. */
   prepareSession?(
     placement: Readonly<{
       source: AgentSessionSource;
       conversation: AgentSessionSource;
     }>,
     deferred?: boolean,
+    requestSignal?: AbortSignal,
   ): Promise<
     Readonly<{ session: AgentSessionAssociation; context?: string }> | undefined
   >;
@@ -902,9 +980,10 @@ export type Delivery<Config = unknown> = Readonly<{
   signal: AbortSignal;
   /** Keeps the run counted as working after `run` returns, until `done`
    * settles, for a type that hands its work off and returns early. `done`
-   * resolving `{ ok: false, error }` fails the request, and with
-   * `signedOut: true` says it failed because the harness was signed out
-   * (`AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
+   * resolving `{ ok: false, error }` fails the request (with `errorCode`
+   * carrying a path-free `TurnFolderErrorCode`, and `signedOut: true` saying
+   * it failed because the harness was signed out,
+   * `AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
    * owner's Stop ended its turn. */
   workingUntil(done: PromiseLike<unknown>): void;
   /** Optional presentation evidence supplied by the harness, not inferred by the UI. */
@@ -1439,10 +1518,42 @@ export type RemoteAgentType = Readonly<{
     /** Calls `listener` when `session()` may answer differently. */
     subscribe?(listener: () => void): () => void;
   }>;
+  /** Lets its agents call the plugin tools named here that also set
+   * `hosted`, through `callHostedTool`. Without it they call none. */
+  tools?: Readonly<{
+    names: readonly string[];
+    /** Signs `event` as the agent, with its owner's attestation, and posts
+     * it. `operation` names the post: asked again with the same one, it
+     * resolves with the same event and posts nothing more. */
+    publish(
+      input: Readonly<{
+        pubkey: string;
+        community: string;
+        operation: string;
+        event: Template;
+        signal: AbortSignal;
+      }>,
+    ): Promise<BuzzEvent>;
+  }>;
   /** Stops it and deletes its key. An agent already gone counts as removed. */
   remove(
     input: Readonly<{ pubkey: string; community: string; signal: AbortSignal }>,
   ): Promise<void>;
+}>;
+/** A plugin tool call a hosted agent made, as its provider reports it. The
+ * provider, never the agent, names the turn the call came from and its
+ * conversation: `channel`, and `root` for a thread's, which for a turn a
+ * top-level message started is that message's own id. Without `root` the
+ * conversation is the whole channel, as a DM's is. `id` names the call
+ * across retries and restarts. */
+export type HostedToolCall = Readonly<{
+  id: string;
+  turn: string;
+  pubkey: string;
+  channel: string;
+  root?: string;
+  name: string;
+  args: Readonly<Record<string, unknown>>;
 }>;
 /** A hosted agent's attention as its provider shows it to the owner:
  * `shown` false when the provider shows none to this owner, as when it denies
@@ -1979,6 +2090,11 @@ export type Agents = {
   /** Calls `listener` when a turn this copy of the app runs for the agent
    * reports a new step, as its harness names them. */
   subscribeSteps(agent: AgentKey, listener: () => void): () => void;
+  /** Whether any local agent has a turn working now, of any kind: mentions,
+   * watches, timers and plugin wakes. Feature-detect. */
+  isWorking?(): boolean;
+  /** Calls `listener` when `isWorking` changes. Feature-detect. */
+  subscribeWorking?(listener: () => void): () => void;
   /** Gives each `interrupted` agent again the turns it was working on, each
    * once its community connects. */
   resumeInterrupted(): void;
@@ -2033,6 +2149,26 @@ export type Agents = {
     agent: AgentKey,
     signal?: AbortSignal,
   ): Promise<string | null | undefined>;
+  /** Set when `instructionBlocks` and `subscribeInstructions` exist. */
+  readonly instructionReads?: true;
+  /** The instruction blocks the owner's agent `pubkey` (local to this
+   * device) carries into its next turn in a conversation: a channel, or a
+   * thread when `root` is set. Reads the Solo chat's Canvas and the agent's
+   * `core` memory on each call. Undefined when `pubkey` is not one of the
+   * owner's agents or is not ready here. Needs `host.agentInstructionReads`
+   * in the manifest, and rejects without it: the blocks hold the agent's
+   * memory, the owner's Canvas and other plugins' instructions. */
+  instructionBlocks?(
+    pubkey: string,
+    place: Readonly<{ channelId: string; root?: string }>,
+  ): Promise<AgentInstructionBlocks | undefined>;
+  /** Calls `listener` when the blocks may have changed: an agent's settings
+   * or teams, or a plugin turning on or off. A Canvas, memory or base
+   * instructions edit, or what a plugin sets for one conversation, may not
+   * call it: read again when the owner opens your view. It stops when your
+   * plugin does. Needs `host.agentInstructionReads`, and throws without
+   * it. */
+  subscribeInstructions?(listener: () => void): () => void;
   /** Where agent types keep what they save for an agent, such as its
    * sessions. Every program that runs this machine's agents shares it, so
    * keep each agent's state under its own `key`, which is its membership's
@@ -2117,8 +2253,10 @@ export type Agents = {
    * leaves its channels and is removed from its provider before this resolves.
    * One on another device is deleted there. An agent here leaves every
    * community it is in this way, one at a time; one whose community cannot
-   * be reached stays, and the rejection names it. */
-  remove(agent: AgentKey): Promise<void>;
+   * be reached stays, and the rejection names it. Resolves with the channels
+   * it couldn't check, for an agent here. */
+  // biome-ignore lint/suspicious/noConfusingVoidType: fakes and hosted agents resolve with nothing
+  remove(agent: AgentKey): Promise<AgentRemoval | void>;
   /** The communities the owner's agent `pubkey` is in on this device, as
    * Delete leaves them: each one's origin, whether it is connected, and
    * whether a Delete or Remove there started and hasn't finished. */
@@ -2171,6 +2309,13 @@ export type Agents = {
    * the agent is hosted here and set up, its provider offers it and has a
    * session. Each read stops with the agent's community connection. */
   hostedAttention(agent: AgentKey): HostedAttentionRead | undefined;
+  /** Runs a hosted agent's call of a plugin tool as that agent, for the
+   * plugin that registered its type. It rejects unless the type's provider
+   * names the tool, the tool sets `hosted`, the signed-in viewer owns the
+   * agent, and the agent is in the call's channel; the tool's client stops
+   * when any of that changes. A call repeated by `id` joins the first one
+   * while it runs, and rejects when it differs from it. */
+  callHostedTool(call: HostedToolCall, signal?: AbortSignal): Promise<Reply>;
   /** Session controls are available only in the copy holding this agent. */
   sessionState(agent: AgentKey, place: SessionPlace): SessionState;
   session(
@@ -2332,3 +2477,8 @@ export type AgentCommunities = Pick<
   Communities,
   "snapshot" | "subscribe" | "open"
 >;
+
+/** What a finished Delete couldn't check: channels where another key's roster
+ * lists the agent and the owner can no longer read the channel, so the owner
+ * can't remove it there (by id). */
+export type AgentRemoval = Readonly<{ unchecked: readonly string[] }>;
