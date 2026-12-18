@@ -1056,6 +1056,8 @@ function ThreadMessages({
   const [pinnedIds, setPinnedIds] = useState<ReadonlyMap<string, number>>(
     () => new Map(),
   );
+  const [focusedMessageId, setFocusedMessageId] = useState<string>();
+  const [focusedActivityId, setFocusedActivityId] = useState<string>();
   const keepRowMounted = useCallback((id: string) => {
     let released = false;
     setPinnedIds((ids) => new Map(ids).set(id, (ids.get(id) ?? 0) + 1));
@@ -3578,8 +3580,18 @@ function ThreadMessages({
         id,
     );
   previousTopLevelIds.current = topLevelItemIds;
-  const topLevelOwner = (id: string | undefined) =>
-    id ? (tree.parents.get(id) ?? id) : undefined;
+  const groupOwnerById = new Map<string, string>();
+  for (const item of topLevel.items) {
+    if (!item.group) continue;
+    for (const id of item.group.ids) {
+      groupOwnerById.set(id, item.row.id);
+    }
+  }
+  const topLevelOwner = (id: string | undefined) => {
+    if (!id) return undefined;
+    const owner = tree.parents.get(id) ?? id;
+    return groupOwnerById.get(owner) ?? owner;
+  };
   const pinnedTopLevelIds = new Set<string>();
   const pinId = (id: string | undefined) => {
     const owner = topLevelOwner(id);
@@ -3589,16 +3601,15 @@ function ThreadMessages({
   pinId(messageId);
   pinId(replyParent);
   pinId(olderAnchor.current?.id);
+  pinId(olderAnchor.current?.groupId);
+  if (olderAnchor.current?.ancestors) {
+    for (const ancestor of olderAnchor.current.ancestors) pinId(ancestor);
+  }
   pinId(sent);
   pinId(remounted.current?.id);
   for (const id of pinnedIds.keys()) pinId(id);
-  if (pinnedIds.size) {
-    for (const item of topLevel.items) {
-      if (item.group?.ids.some((id) => pinnedIds.has(id))) {
-        pinnedTopLevelIds.add(item.row.id);
-      }
-    }
-  }
+  pinId(focusedMessageId);
+  pinId(focusedActivityId);
   if (navigation && returning) {
     const place = navigation.position(THREAD_PLACE) as ThreadPlace | undefined;
     if (place?.anchor) {
@@ -3615,6 +3626,10 @@ function ThreadMessages({
     pinId(
       activeElement.closest<HTMLElement>("[data-message-id]")?.dataset
         .messageId,
+    );
+    pinId(
+      activeElement.closest<HTMLElement>("[data-activity-group-id]")?.dataset
+        .activityGroupId,
     );
   }
   const virtualItemIds = hasOlderPageStatus
@@ -3879,7 +3894,33 @@ function ThreadMessages({
           data-positioning={positioning || undefined}
           data-jump-visible={showJumpToLatest || undefined}
           data-trailing={trailing ? "" : undefined}
-          onFocus={(event) => revealSheetFocus(event.target)}
+          onFocus={(event) => {
+            const target = event.target;
+            if (
+              target instanceof HTMLElement &&
+              listRef.current?.contains(target)
+            ) {
+              setFocusedMessageId(
+                target.closest<HTMLElement>("[data-message-id]")?.dataset
+                  .messageId,
+              );
+              setFocusedActivityId(
+                target.closest<HTMLElement>("[data-activity-group-id]")?.dataset
+                  .activityGroupId,
+              );
+            } else {
+              setFocusedMessageId(undefined);
+              setFocusedActivityId(undefined);
+            }
+            revealSheetFocus(event.target);
+          }}
+          onBlur={(event) => {
+            const next = event.relatedTarget;
+            if (!(next instanceof Node) || !listRef.current?.contains(next)) {
+              setFocusedMessageId(undefined);
+              setFocusedActivityId(undefined);
+            }
+          }}
           onScroll={(event) => {
             if (!positioned.current) return;
             const element = event.currentTarget;

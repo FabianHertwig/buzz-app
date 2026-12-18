@@ -106,6 +106,7 @@ function makeMessage(
   createdAt: number,
   replyParentId?: string,
   attachments: ChannelMessage["attachments"] = [],
+  extra?: Partial<ChannelMessage>,
 ): ChannelMessage {
   return {
     id: makeId(index),
@@ -119,6 +120,7 @@ function makeMessage(
     reactions: [],
     replyCount: 0,
     ...(replyParentId ? { replyParentId } : {}),
+    ...extra,
   };
 }
 
@@ -870,4 +872,127 @@ it("keeps top-level and nested replies mounted while active media or dialogs hol
   expect(
     list.querySelector(`[data-message-id="${nestedMediaReply.id}"]`),
   ).toBeNull();
+});
+
+it("tracks focused replies reactively and keeps them mounted across scroll eviction until focus leaves", async () => {
+  const root = makeMessage(1, "Thread root", 1);
+  const replies = Array.from({ length: 500 }, (_, index) =>
+    makeMessage(index + 2, `Reply #${index + 1}`, 10 + index),
+  );
+  const focusedReply = replies[1];
+  const ordinaryReply = replies[2];
+  if (!focusedReply || !ordinaryReply) {
+    throw new Error("Expected fixture replies");
+  }
+  const harness = createHarness(root, replies);
+
+  const { container } = render(
+    <ThreadPanel
+      active
+      session={harness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={root.id}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  await settleVirtualizer();
+
+  const region = screen.getByRole("region", { name: "Thread messages" });
+  Object.defineProperty(region, "scrollHeight", {
+    configurable: true,
+    get: () => 30_000,
+  });
+  const list = container.querySelector("ol");
+  if (!list) throw new Error("Expected virtualized list");
+
+  act(() => {
+    fireEvent.wheel(region);
+    region.scrollTop = 60;
+    fireEvent.scroll(region);
+  });
+  await settleVirtualizer();
+
+  const focusedNode = list.querySelector<HTMLElement>(
+    `[data-message-id="${focusedReply.id}"]`,
+  );
+  expect(focusedNode).not.toBeNull();
+
+  act(() => {
+    focusedNode?.focus();
+  });
+  expect(document.activeElement).toBe(focusedNode);
+
+  act(() => {
+    region.scrollTop = 15_000;
+    fireEvent.scroll(region);
+  });
+  await settleVirtualizer();
+
+  expect(
+    list.querySelector(`[data-message-id="${ordinaryReply.id}"]`),
+  ).toBeNull();
+  expect(list.querySelector(`[data-message-id="${focusedReply.id}"]`)).toBe(
+    focusedNode,
+  );
+  expect(document.activeElement).toBe(focusedNode);
+
+  act(() => {
+    focusedNode?.blur();
+  });
+  await settleVirtualizer();
+
+  expect(
+    list.querySelector(`[data-message-id="${focusedReply.id}"]`),
+  ).toBeNull();
+});
+
+it("pins the disclosure item when targeting a non-first member of an off-screen top-level group", async () => {
+  const root = makeMessage(1, "Thread root", 1);
+  const replies = Array.from({ length: 500 }, (_, index) =>
+    makeMessage(
+      index + 2,
+      `Reply #${index + 1}`,
+      10 + index,
+      undefined,
+      [],
+      index === 250 || index === 251 ? { audience: "agents" } : undefined,
+    ),
+  );
+  const firstGrouped = replies[250];
+  const secondGrouped = replies[251];
+  const ordinaryNeighbor = replies[240];
+  if (!firstGrouped || !secondGrouped || !ordinaryNeighbor) {
+    throw new Error("Expected fixture replies");
+  }
+  const harness = createHarness(root, replies);
+
+  const { container } = render(
+    <ThreadPanel
+      active
+      session={harness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={secondGrouped.id}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  await settleVirtualizer();
+
+  const list = container.querySelector("ol");
+  if (!list) throw new Error("Expected virtualized list");
+
+  expect(
+    list.querySelector(`[data-message-id="${ordinaryNeighbor.id}"]`),
+  ).toBeNull();
+  expect(
+    list.querySelector(`[data-activity-group-id="${firstGrouped.id}"]`),
+  ).not.toBeNull();
+  expect(
+    list.querySelector(`[data-message-id="${secondGrouped.id}"]`),
+  ).not.toBeNull();
 });
