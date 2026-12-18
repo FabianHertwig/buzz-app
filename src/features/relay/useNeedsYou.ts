@@ -1,5 +1,10 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { type NeedsYou, needsYou, nothingNeedsYou } from "./inbox";
+import {
+  type NeedsYou,
+  needsYou,
+  needsYouExcept,
+  nothingNeedsYou,
+} from "./inbox";
 import type { RelaySession } from "./session";
 
 /** Observe only confirmed preferences; optimistic menu intents do not quiet unread. */
@@ -18,11 +23,16 @@ export function useConfirmedMute(session: RelaySession, channelId: string) {
 export function useNeedsYou(
   session: RelaySession,
   channelId: string,
+  /** Threads that speak for themselves elsewhere, left out of the count. */
+  except?: ReadonlySet<string>,
 ): NeedsYou {
   const muted = useConfirmedMute(session, channelId);
   const get = useCallback(
-    () => needsYou(session.unread.inbox(), channelId),
-    [session, channelId],
+    () =>
+      except
+        ? needsYouExcept(session.unread.inbox(), channelId, except)
+        : needsYou(session.unread.inbox(), channelId),
+    [session, channelId, except],
   );
   const needs = useSyncExternalStore(session.unread.subscribeInbox, get, get);
   return muted ? nothingNeedsYou : needs;

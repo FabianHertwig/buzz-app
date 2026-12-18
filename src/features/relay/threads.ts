@@ -248,6 +248,25 @@ export function createThreadView({
   let rootUnavailable = false;
   // The relay's answer lacked the opened message or its root.
   let missing = false;
+  // A root this device sent that the relay has not accepted (still sending,
+  // or failed and waiting for retry): the relay has nothing to read for it
+  // yet. The outbox shows it, with its retry, until it is accepted.
+  let awaitingRoot: string | undefined;
+  function sendingRoot() {
+    if (exact || subthreadId || !canAccess()) return undefined;
+    const id = rootId ?? messageId;
+    return local
+      ?.snapshot()
+      .find(
+        (item) =>
+          item.event.id === id &&
+          item.delivery !== "accepted" &&
+          item.delivery !== "seen" &&
+          isThreadContent(item.event) &&
+          inChannel(item.event, channelId) &&
+          !threadReference(item.event),
+      )?.event.id;
+  }
   let targetStatus: ThreadSnapshot["targetStatus"] = exact
     ? "loading"
     : undefined;
@@ -950,6 +969,16 @@ export function createThreadView({
       return;
     }
     if (!replace && !snapshot.canLoadMore) return;
+    // A root still on its way to the relay would read as missing: show it
+    // from the outbox, and read once the relay accepts it (`localChanged`).
+    const sending = replace ? sendingRoot() : undefined;
+    if (sending) {
+      awaitingRoot = sending;
+      rootId = sending;
+      publish({ status: "ready", canLoadMore: false, error: undefined });
+      return;
+    }
+    awaitingRoot = undefined;
     // A retry stays as quiet as the failure it follows.
     const wasFailed = !!failed || retryingRecovery;
     const background =
@@ -1419,6 +1448,11 @@ export function createThreadView({
       return Promise.resolve();
     },
     localChanged() {
+      if (awaitingRoot && !sendingRoot()) {
+        awaitingRoot = undefined;
+        void run(true);
+        return;
+      }
       const next = localOperations();
       if (
         next.length !== localInputs.length ||

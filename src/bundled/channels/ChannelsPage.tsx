@@ -207,6 +207,7 @@ import type {
 import { readView, writeView } from "../../shared/view-state";
 import { useChannelLabels } from "./useChannelLabels";
 import { useComposerSent } from "./useComposerSent";
+import { showNavThread } from "../../features/channel-navigation/nav-thread";
 import { useSidebarPreferences } from "./useSidebarPreferences";
 import { channelHasUnread } from "./useSidebarFilters";
 import { inFieldOutsideComposer } from "./conversation-rows";
@@ -2505,6 +2506,11 @@ function ChannelWorkspace({
     inlineRoot && inlineChannelId && !hasThreadTab(inlineChannelId, inlineRoot)
       ? inlineRoot
       : undefined;
+  // The nav marks the thread shown beside the feed as selected.
+  useEffect(() => {
+    showNavThread(inlineChannelId, inlineThread);
+    return () => showNavThread(undefined, undefined);
+  }, [inlineChannelId, inlineThread]);
   // Another conversation's thread, which a link to it opened over this one.
   const linkedInlineThread =
     !!inlineThread && !!inlineChannelId && inlineChannelId !== currentId;

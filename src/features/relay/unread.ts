@@ -79,7 +79,24 @@ export type UnreadSnapshot = Readonly<{
     /** Ordinary messages the row counts because each was marked unread:
      * that intent shows even where mute quiets ordinary arrivals. */
     markedCount: number;
+    /** Of `observedCount` and `attentionCount`: replies in threads the
+     * viewer follows, which an expanded channel row lists apart from its
+     * main feed. */
+    followedThreadCount?: number;
+    followedThreadAttentionCount?: number;
   }>;
+}>;
+/** A thread the viewer started, replied in or follows, from retained
+ * evidence. */
+export type FollowedThread = Readonly<{
+  channelId: string;
+  rootId: string;
+  authorId: string;
+  /** The root's text, for the nav row's name. */
+  preview: string;
+  createdAt: number;
+  /** The newest retained message in the chat, root included. */
+  lastActiveAt: number;
 }>;
 /** Whether a channel's sidebar row shows unread. Opening a channel quiets
  * its row (`row`); a muted channel still shows its mentions and messages
@@ -107,8 +124,16 @@ export function rowUnread(
   snapshot: UnreadSnapshot,
   dm: boolean,
   muted: boolean,
+  feedOnly = false,
 ) {
-  const { observedCount, attentionCount } = snapshot.row ?? snapshot;
+  const shown = snapshot.row ?? snapshot;
+  // An expanded channel lists its followed threads apart: its row is the
+  // feed's.
+  const side = feedOnly ? snapshot.row : undefined;
+  const observedCount =
+    (shown.observedCount ?? 0) - (side?.followedThreadCount ?? 0);
+  const attentionCount =
+    (shown.attentionCount ?? 0) - (side?.followedThreadAttentionCount ?? 0);
   return (
     snapshot.manual !== "none" ||
     !!snapshot.row?.markedCount ||
@@ -220,6 +245,15 @@ export interface UnreadCapability {
   ): MessageAttention;
   subscribe(target: ReadTarget, listener: () => void): () => void;
   activity(channelId: string): ThreadActivitySnapshot;
+  /** The channel's threads the viewer follows, newest activity first: every
+   * synced follow and every thread the viewer wrote or replied in, with
+   * retained evidence for preview and last activity. A followed root held
+   * nowhere is fetched once. Null while evidence is unknown. Re-read it when
+   * the channel's `subscribe`, `subscribeSync` or `subscribeFollowedThreads`
+   * fires. Older hosts may omit it. */
+  followedThreads?(channelId: string): readonly FollowedThread[] | null;
+  /** Fires when a fetched root changes what `followedThreads` lists. */
+  subscribeFollowedThreads?(listener: () => void): () => void;
   subscribeActivity(channelId: string, listener: () => void): () => void;
   /** The channel's unread messages from retained evidence, at most `limit`
    * (default 200, rounded down, at most 500; below 1 lists none). Reads no
@@ -853,6 +887,12 @@ export function createUnread({
   // `channel:root` of every thread the viewer wrote or replied in, from
   // retained messages and lookup witnesses: the automatic follow.
   const ownThreads = new Set<string>();
+  // Followed roots no evidence holds, fetched by id for the followed list:
+  // "pending" while in flight, then the root, or null when it isn't a live
+  // message in its channel (deleted, unreachable, or the fetch failed). Misses
+  // stay cached, so snapshots never refetch them; a reset clears them.
+  const followedRootLookups = new Map<string, RelayEvent | null | "pending">();
+  const followedListeners = new Set<() => void>();
   // Relay lookups for parents the sampled window cannot decide. They are kept
   // apart from counted evidence: fetched events never count, never fill the
   // window and survive its overflow reset, because whether the viewer wrote or
@@ -1480,7 +1520,9 @@ export function createUnread({
       attention = 0,
       rowCount = 0,
       rowAttention = 0,
-      rowMarked = 0;
+      rowMarked = 0,
+      followedCount = 0,
+      followedAttention = 0;
     const rowThreads = new Set<string>();
     const dm = isDm(target.channelId);
     let latest: RelayEvent | undefined, oldest: RelayEvent | undefined;
@@ -1494,6 +1536,8 @@ export function createUnread({
       )
         latest = event;
       if (!inTarget(entry, target)) continue;
+      const followed =
+        target.kind === "channel" && followedThreadOf(target.channelId, entry);
       want(entry, dm);
       if (!isUnread(entry, state, dm)) continue;
       count++;
@@ -1511,7 +1555,11 @@ export function createUnread({
         continue;
       rowCount++;
       if (category(entry, dm)) rowAttention++;
-      else if (reads.localUnread(`msg:${event.id}`)) rowMarked++;
+      // Under the row's own cut, so subtracting them leaves the feed's.
+      if (followed) {
+        followedCount++;
+        if (category(entry, dm)) followedAttention++;
+      } else if (reads.localUnread(`msg:${event.id}`)) rowMarked++;
       if (entry.rootId && activityEvidence(entry)) rowThreads.add(entry.rootId);
     }
     const manual = reads.localUnread(key)
@@ -1552,6 +1600,12 @@ export function createUnread({
               attentionCount: rowAttention,
               threadCount: rowThreads.size,
               markedCount: rowMarked,
+              ...(followedCount
+                ? {
+                    followedThreadCount: followedCount,
+                    followedThreadAttentionCount: followedAttention,
+                  }
+                : {}),
             }),
           }
         : {}),
@@ -1568,6 +1622,9 @@ export function createUnread({
     a.row?.attentionCount === b.row?.attentionCount &&
     a.row?.threadCount === b.row?.threadCount &&
     a.row?.markedCount === b.row?.markedCount &&
+    a.row?.followedThreadCount === b.row?.followedThreadCount &&
+    a.row?.followedThreadAttentionCount ===
+      b.row?.followedThreadAttentionCount &&
     a.coverage === b.coverage &&
     a.freshness === b.freshness &&
     a.manual === b.manual &&
@@ -1757,6 +1814,107 @@ export function createUnread({
         mention.preview === other.preview
       );
     });
+  /** Whether an entry is a reply in a thread the viewer follows: those
+   * threads list under their channel, apart from its feed. */
+  function followedThreadOf(channelId: string, entry: Evidence) {
+    if (!entry.parentId || entry.broadcast) return false;
+    const id = entry.threadRootId ?? entry.rootId;
+    return !!id && followingRoot(channelId, id);
+  }
+  /** `following` without the access check: an explicit choice, otherwise
+   * writing or replying anywhere in the thread. */
+  function followingRoot(channelId: string, rootId: string) {
+    const key = conversationKey(channelId, rootId);
+    return choices().get(key) ?? ownThreads.has(key);
+  }
+  function lookupFollowedRoot(channelId: string, rootId: string) {
+    if (followedRootLookups.has(rootId)) return;
+    followedRootLookups.set(rootId, "pending");
+    const signal = AbortSignal.any([
+      lifetime.signal,
+      AbortSignal.timeout(10000),
+    ]);
+    void reader
+      .read([{ kinds: [9], ids: [rootId], limit: 1 }], {
+        signal,
+        priority: "background",
+      })
+      .then(
+        (events) =>
+          events.find(
+            (event) => event.id === rootId && channelOf(event) === channelId,
+          ) ?? null,
+        () => null,
+      )
+      .then((event) => {
+        if (closed || followedRootLookups.get(rootId) !== "pending") return;
+        followedRootLookups.set(rootId, event);
+        for (const listener of [...followedListeners]) listener();
+      });
+  }
+  /** A followed root's event, wherever it is held, or undefined while it is
+   * being fetched or isn't a message. */
+  function heldRoot(channelId: string, rootId: string) {
+    const event = byId.get(rootId)?.event ?? lookupEvents.get(rootId);
+    if (event) return event;
+    const looked = followedRootLookups.get(rootId);
+    if (looked === undefined) lookupFollowedRoot(channelId, rootId);
+    return looked && looked !== "pending" ? looked : undefined;
+  }
+  function followedThreads(
+    channelId: string,
+  ): readonly FollowedThread[] | null {
+    if (closed || !allowed(channelId) || !known.has(channelId)) return null;
+    indexEvidence();
+    const entries = byChannel.get(channelId) ?? [];
+    const last = new Map<string, number>();
+    // A message is a thread once it has a reply: writing a top-level message
+    // follows it, but lists nothing until someone answers.
+    const replied = new Set<string>();
+    const heldRoots = new Set<string>();
+    for (const entry of entries) {
+      const id = entry.parentId
+        ? (entry.threadRootId ?? entry.rootId)
+        : entry.event.id;
+      if (!id || !followingRoot(channelId, id)) continue;
+      if (entry.parentId) replied.add(id);
+      else heldRoots.add(id);
+      last.set(id, Math.max(last.get(id) ?? 0, entry.event.created_at));
+    }
+    const followed = new Set(replied);
+    // Explicit follows sync and never age out, so a thread stays listed until
+    // it is unfollowed, even after its evidence leaves the window. A held root
+    // with no reply is still just a message.
+    const prefix = `${channelId}:`;
+    for (const [key, on] of choices()) {
+      const id = key.slice(prefix.length);
+      if (
+        on &&
+        key.startsWith(prefix) &&
+        (!heldRoots.has(id) || replied.has(id))
+      )
+        followed.add(id);
+    }
+    const roots: RelayEvent[] = [];
+    for (const rootId of followed) {
+      const event = heldRoot(channelId, rootId);
+      if (event) roots.push(event);
+    }
+    return freezeArray(
+      roots
+        .map((event) =>
+          Object.freeze({
+            channelId,
+            rootId: event.id,
+            authorId: event.pubkey,
+            preview: previewBody(event.content, messageAudience(event)),
+            createdAt: event.created_at,
+            lastActiveAt: last.get(event.id) ?? event.created_at,
+          }),
+        )
+        .sort((a, b) => b.lastActiveAt - a.lastActiveAt),
+    );
+  }
   function activity(channelId: string) {
     const previous = activitySnapshots.get(channelId);
     if (previous && !activityDirty.delete(channelId)) return previous;
@@ -2542,6 +2700,7 @@ export function createUnread({
     });
   }
   function resetLookups() {
+    followedRootLookups.clear();
     lookups.clear();
     lookupEvents.clear();
     queued.clear();
@@ -3330,6 +3489,11 @@ export function createUnread({
       };
     },
     activity,
+    followedThreads,
+    subscribeFollowedThreads(listener) {
+      followedListeners.add(listener);
+      return () => followedListeners.delete(listener);
+    },
     subscribeActivity: addActivityListener,
     messages,
     sync,

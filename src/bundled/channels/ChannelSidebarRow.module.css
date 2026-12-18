@@ -409,3 +409,24 @@
     margin-inline-end: calc(var(--row-action-reserve) + var(--space-1));
   }
 }
+
+/* A channel's followed threads, listed under its row on the name's edge. */
+.threads {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* A thread's last activity in See all: the row's size, a quieter color. */
+.threadTime {
+  color: var(--text-metadata);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* "See all" reads as an action, not one more thread. */
+[data-thread-see-all] {
+  --text-navigation: var(--text-subtle);
+}
+/* The pop-out list's title, on the rows' edge. */
+.threadsHeading {
+  padding-inline: var(--space-2);
+}

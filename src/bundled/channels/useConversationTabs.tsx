@@ -76,6 +76,11 @@ import {
   type useChannelTabState,
 } from "./useChannelTabState";
 import tabStyles from "./ChannelTabs.module.css";
+import {
+  readThreadName,
+  threadNameKey,
+  useThreadNamesRevision,
+} from "./thread-names";
 
 function threadTabLabelSource(content: string) {
   const end = /[\uD800-\uDBFF]/.test(content.charAt(PREVIEW_SOURCE_LIMIT - 1))
@@ -960,9 +965,13 @@ export function useConversationTabs({
     [],
   );
   // Several open threads stay distinguishable by their original message.
+  // A name given from the nav shows on the thread's open tab too.
+  useThreadNamesRevision(scope);
   function threadLabel(tab: Extract<Tab, { kind: "thread" }>, name?: string) {
-    if (tab.name) return tab.name;
     const rootId = rootOfTab(tab);
+    const saved = readThreadName(scope, threadNameKey(tab.channelId, rootId));
+    const own = saved ?? tab.name;
+    if (own) return own;
     const root = queries.channels
       .window(tab.channelId)
       .rows.find((row) => row.id === rootId);

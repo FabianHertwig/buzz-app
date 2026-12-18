@@ -19,7 +19,19 @@ type UnreadSnapshot = ReturnType<RelaySession["unread"]["snapshot"]>;
 
 /** What the channel's row shows: opening it quiets the row (`row`) while
  * its messages and threads stay unread elsewhere. */
-const shown = (snapshot: UnreadSnapshot) => snapshot.row ?? snapshot;
+const shown = (snapshot: UnreadSnapshot, feedOnly = false) => {
+  const row = snapshot.row;
+  if (!row) return snapshot;
+  if (!feedOnly || !row.followedThreadCount) return row;
+  // An expanded channel lists its followed threads under it: its own row speaks
+  // only for the main feed.
+  return {
+    ...row,
+    observedCount: row.observedCount - row.followedThreadCount,
+    attentionCount:
+      row.attentionCount - (row.followedThreadAttentionCount ?? 0),
+  };
+};
 
 /** Bold tracks ordinary backlog, the quiet "something's new" signal. It never
  * feeds a count, an order or a cue; those read `needsYou`. An ordinary message
@@ -28,8 +40,9 @@ export function ordinaryUnread(
   snapshot: UnreadSnapshot,
   dm: boolean,
   muted = false,
+  feedOnly = false,
 ) {
-  const { observedCount, attentionCount } = shown(snapshot);
+  const { observedCount, attentionCount } = shown(snapshot, feedOnly);
   const count = observedCount ?? 0;
   return (
     snapshot.manual !== "none" ||
@@ -43,6 +56,7 @@ export function useUnreadState(
   session: RelaySession,
   channelId: string,
   dm: boolean,
+  feedOnly = false,
 ) {
   const target = useMemo(
     () => ({ kind: "channel" as const, channelId }),
@@ -58,10 +72,10 @@ export function useUnreadState(
   );
   const snapshot = useSyncExternalStore(subscribe, get, get);
   const muted = useConfirmedMute(session, channelId);
-  const { observedCount: count } = shown(snapshot);
+  const { observedCount: count } = shown(snapshot, feedOnly);
   const manual = snapshot.manual !== "none";
-  const unread = rowUnread(snapshot, dm, muted);
-  const ordinary = ordinaryUnread(snapshot, dm, muted);
+  const unread = rowUnread(snapshot, dm, muted, feedOnly);
+  const ordinary = ordinaryUnread(snapshot, dm, muted, feedOnly);
   return { snapshot, count, manual, unread, ordinary, muted };
 }
 
@@ -75,6 +89,8 @@ export function UnreadBadge({
   labelUnread = "ordinary",
   preserveUnread = false,
   unreadDot = false,
+  feedOnly = false,
+  threadRoots,
 }: {
   session: RelaySession;
   channelId: string;
@@ -87,6 +103,11 @@ export function UnreadBadge({
   preserveUnread?: boolean;
   /** Draw the dot for any unread: a Solo tile has no text to bold. */
   unreadDot?: boolean;
+  /** The channel lists its followed threads under it: count the main feed only. */
+  feedOnly?: boolean;
+  /** With `feedOnly`, the listed threads' roots: their needs count on their own
+   * rows, not the channel's. */
+  threadRoots?: ReadonlySet<string> | undefined;
 }) {
   const {
     snapshot,
@@ -95,8 +116,12 @@ export function UnreadBadge({
     unread: quietUnread,
     ordinary,
     muted,
-  } = useUnreadState(session, channelId, dm);
-  const needs = useNeedsYou(session, channelId);
+  } = useUnreadState(session, channelId, dm, feedOnly);
+  const needs = useNeedsYou(
+    session,
+    channelId,
+    feedOnly ? threadRoots : undefined,
+  );
   // Solo emphasizes every unread message, and needing you is always unread:
   // a reply you follow can need you before any message is counted.
   const unread =

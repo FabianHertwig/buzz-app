@@ -142,6 +142,25 @@ export function needsYou(inbox: InboxSnapshot, channelId: string): NeedsYou {
   return needsYouByChannel(inbox).get(channelId) ?? nothingNeedsYou;
 }
 
+/** `needsYou` without the threads rooted at `roots`, such as the threads
+ * an expanded channel lists under its row. */
+export function needsYouExcept(
+  inbox: InboxSnapshot,
+  channelId: string,
+  roots: ReadonlySet<string>,
+): NeedsYou {
+  if (roots.size === 0) return needsYou(inbox, channelId);
+  let count = 0;
+  for (const item of inbox.items)
+    if (
+      item.channelId === channelId &&
+      hasUnread(item) &&
+      !(item.rootId && roots.has(item.rootId))
+    )
+      count += Math.max(item.unreadCount, 1);
+  return count ? waitingNeedsYou(count) : nothingNeedsYou;
+}
+
 const needsYouChannelCache = new WeakMap<InboxSnapshot, ReadonlySet<string>>();
 /** The conversations that need you, for ordering. */
 export function needsYouChannels(inbox: InboxSnapshot) {

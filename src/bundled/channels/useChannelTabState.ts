@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
-import { readView, writeView } from "../../shared/view-state";
+import { readThreadName, saveThreadName, threadNameKey } from "./thread-names";
 import type { PanelOpening } from "../../features/panels/service";
 import type { ChannelDrawerOpening } from "./useChannelPanels";
 import {
@@ -293,47 +293,13 @@ const visitOwners = new Map<string, { channels: Record<string, Retirement> }>();
 const forgetVisits = (scope: string) => {
   visitOwners.delete(scope);
 };
-// A thread tab's name lasts until the tab is closed, across channel switches
-// and restarts, unlike the layout: a thread's tab takes its name again when
-// it reopens. One record per account/community keeps the 256 newest names,
-// keyed `<channel>:<root>`, "" for a cleared one, oldest first. Leaving the
-// community clears it with its other view state.
+// A thread tab's name is the thread's local name (thread-names.ts): its nav
+// row shows the same one, and it lasts after the tab closes, so the thread
+// takes its name again wherever it shows.
 type ThreadTab = Extract<ConversationTab, { kind: "thread" }>;
-const NAMES = "tab-names";
-const MAX_NAMES = 256;
-const nameKey = (tab: ThreadTab) => `${tab.channelId}:${rootOfTab(tab)}`;
-const savedNames = (scope: string) => {
-  const names = readView<unknown>(scope, NAMES, undefined);
-  return new Map(
-    names && typeof names === "object" && !Array.isArray(names)
-      ? Object.entries(names)
-      : [],
-  );
-};
-/** A thread's saved name, "" once cleared, or undefined if never named. */
-const readThreadTabName = (scope: string, key: string) => {
-  const name = savedNames(scope).get(key);
-  return typeof name === "string" ? name : undefined;
-};
-/** Saves a name as the newest; undefined forgets it. */
-const saveThreadTabName = (
-  scope: string,
-  key: string,
-  name: string | undefined,
-) => {
-  const names = savedNames(scope);
-  const existed = names.delete(key);
-  if (name !== undefined) names.set(key, name);
-  if (existed || name !== undefined)
-    writeView(scope, NAMES, Object.fromEntries([...names].slice(-MAX_NAMES)));
-};
-function withSavedNames(
-  scope: string,
-  previous: State,
-  next: State,
-  /** The session's other workspaces' tabs, read only when a thread leaves. */
-  elsewhere: () => readonly ConversationTab[],
-): State {
+const nameKey = (tab: ThreadTab) =>
+  threadNameKey(tab.channelId, rootOfTab(tab));
+function withSavedNames(scope: string, previous: State, next: State): State {
   if (next.tabs === previous.tabs) return next;
   let restored = false;
   const tabs = next.tabs.map((tab) => {
@@ -345,8 +311,7 @@ function withSavedNames(
     if (prior && nameKey(prior) === key) {
       // A cleared name is kept as "" so a stale provisional name cannot
       // replace it later.
-      if (prior.name !== tab.name)
-        saveThreadTabName(scope, key, tab.name ?? "");
+      if (prior.name !== tab.name) saveThreadName(scope, key, tab.name ?? "");
       return tab;
     }
     if (tab.name) {
@@ -355,10 +320,9 @@ function withSavedNames(
       // its tab. Another copy's newer name or clear of the provisional root
       // wins over this tab's.
       if (prior) {
-        const saved = readThreadTabName(scope, key);
-        const name =
-          saved ?? readThreadTabName(scope, nameKey(prior)) ?? tab.name;
-        if (saved === undefined) saveThreadTabName(scope, key, name);
+        const saved = readThreadName(scope, key);
+        const name = saved ?? readThreadName(scope, nameKey(prior)) ?? tab.name;
+        if (saved === undefined) saveThreadName(scope, key, name);
         if (name !== tab.name) {
           restored = true;
           return { ...tab, name: name || undefined };
@@ -366,25 +330,11 @@ function withSavedNames(
       }
       return tab;
     }
-    const name = readThreadTabName(scope, key);
+    const name = readThreadName(scope, key);
     if (!name) return tab;
     restored = true;
     return { ...tab, name };
   });
-  // A thread no tab shows any more forgets its name: a closed tab, a
-  // provisional tab merged into its root's tab or retargeted to its root.
-  // Another tab of the same thread, in any workspace, keeps it.
-  const held = (tabs: readonly ConversationTab[]) =>
-    new Set(
-      tabs.flatMap((tab) => (tab.kind === "thread" ? [nameKey(tab)] : [])),
-    );
-  const kept = held(next.tabs);
-  const released = [...held(previous.tabs)].filter((key) => !kept.has(key));
-  if (released.length) {
-    const open = held(elsewhere());
-    for (const key of released)
-      if (!open.has(key)) saveThreadTabName(scope, key, undefined);
-  }
   return restored ? { ...next, tabs } : next;
 }
 function createTabStore(scope?: string) {
@@ -443,7 +393,7 @@ function createTabStore(scope?: string) {
     },
     /** A thread's saved name, "" once cleared, or undefined if never named. */
     savedName: (tab: ThreadTab) =>
-      scope ? readThreadTabName(scope, nameKey(tab)) : undefined,
+      scope ? readThreadName(scope, nameKey(tab)) : undefined,
     snapshot: () => channels,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -456,13 +406,7 @@ function createTabStore(scope?: string) {
       const previous = channels[key] ?? empty;
       const changed = change(previous);
       if (changed === previous) return;
-      const next = scope
-        ? withSavedNames(scope, previous, changed, () =>
-            Object.entries(channels).flatMap(([other, state]) =>
-              other === key ? [] : state.tabs,
-            ),
-          )
-        : changed;
+      const next = scope ? withSavedNames(scope, previous, changed) : changed;
       channels = { ...channels, [key]: next };
       // A stale session may still update its own store, but cannot overwrite
       // the successor's retirement metadata. Records are copy-on-write.

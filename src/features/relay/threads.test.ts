@@ -1412,3 +1412,36 @@ it("re-folds for local operations and profiles only when the thread's own change
   operations = [...operations];
   thread.localChanged();
 });
+
+it("shows a just-sent root from the outbox and reads once the relay accepts it", async () => {
+  const mine = message(viewer, "a", "Side chat", 6);
+  let operations: OutgoingEvent[] = [{ event: mine, delivery: "sending" }];
+  const reads: ReadFilter[][] = [];
+  const thread = createThreadView({
+    channelId: "a",
+    messageId: mine.id,
+    relayAuthor: relay.pubkey,
+    reader: {
+      read: async (filters) => {
+        reads.push([...filters]);
+        return [];
+      },
+    } as RelayReader,
+    seed: undefined,
+    local: { snapshot: () => operations, subscribe: () => () => {} },
+    canAccess: () => true,
+    canRefresh: () => true,
+    visible: (events) => events,
+    notify: (listener) => listener(),
+  });
+  await thread.view.refresh();
+  // Nothing is read for a root the relay hasn't accepted, so it isn't missing.
+  expect(reads).toHaveLength(0);
+  expect(thread.view.snapshot().missing).toBeUndefined();
+  expect(thread.view.snapshot().root?.id).toBe(mine.id);
+  // Accepted: the thread reads it from the relay.
+  operations = [{ event: mine, delivery: "accepted" }];
+  thread.localChanged();
+  await flush();
+  expect(reads.length).toBeGreaterThan(0);
+});

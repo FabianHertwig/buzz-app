@@ -25,6 +25,15 @@ import {
   ClockIcon,
   DotsThreeIcon,
 } from "../../shared/design-system/icons/index";
+import type { FollowedThread } from "../../features/relay/unread";
+import { useShownThread } from "../../features/channel-navigation/nav-thread";
+import {
+  ChannelThreadRows,
+  useFollowedThreads,
+  useThreadsExpanded,
+} from "./ChannelThreads";
+import groupStyles from "../../features/channel-navigation/RegionChannelGroup.module.css";
+import { SoloDisclosure } from "../../features/channel-navigation/SoloDisclosure";
 import { channelIcon } from "../../features/channels/channel-icon";
 import { ChannelActivityPopover } from "./ChannelActivityPopover";
 import { channelDurationLabel } from "./ChannelDurationField";
@@ -118,13 +127,30 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
     working,
   );
   const solo = channel.channelType === "solo";
+  // Every conversation in Messages (channel, DM or chat) lists the threads
+  // you started, replied in or follow under its row.
+  const tiled = useContext(SidebarCardDisplayContext) === "icons";
+  const threadsHere = !tiled;
+  const threads = useFollowedThreads(session, channel.id);
+  const [expandedChoice, toggleExpanded] = useThreadsExpanded(
+    session.scope,
+    channel.id,
+  );
+  const expanded = threadsHere && threads.length > 0 && expandedChoice;
+  const threadRoots = useMemo(
+    () => new Set(threads.map((thread) => thread.rootId)),
+    [threads],
+  );
   // Solo is bold for any unread, as a DM is, and for anything that needs you:
   // its row has no count, so bold is the only cue the edge pill can lead to.
+  // An expanded channel is bold for its main feed only: its threads show
+  // below.
   const backlog = useOrdinaryUnread(
     session,
     channel.id,
     channel.channelType === "dm" || solo,
     muted,
+    expanded,
   );
   const needs = useNeedsYou(session, channel.id);
   const ordinary = backlog || (solo && needs.waiting);
@@ -136,6 +162,11 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
       waiting={waiting}
       ordinary={ordinary}
       muted={muted}
+      threads={
+        threadsHere
+          ? { threads, roots: threadRoots, expanded, toggle: toggleExpanded }
+          : undefined
+      }
     />
   );
 });
@@ -146,6 +177,7 @@ function useOrdinaryUnread(
   channelId: string,
   dm: boolean,
   muted: boolean,
+  feedOnly: boolean,
 ) {
   const target = useMemo(
     () => ({ kind: "channel" as const, channelId }),
@@ -156,8 +188,8 @@ function useOrdinaryUnread(
     [session, target],
   );
   const get = useCallback(
-    () => ordinaryUnread(session.unread.snapshot(target), dm, muted),
-    [session, target, dm, muted],
+    () => ordinaryUnread(session.unread.snapshot(target), dm, muted, feedOnly),
+    [session, target, dm, muted, feedOnly],
   );
   return useSyncExternalStore(subscribe, get, get);
 }
@@ -192,12 +224,22 @@ function ChannelSidebarItemCore({
   waiting,
   ordinary,
   muted,
+  threads,
 }: ItemProps & {
   waiting: boolean;
   agents: readonly string[];
   agentProfiles: ReadonlyMap<string, Profile>;
   ordinary: boolean;
   muted: boolean;
+  /** The channel's followed threads, when its row lists them. */
+  threads?:
+    | {
+        threads: readonly FollowedThread[];
+        roots: ReadonlySet<string>;
+        expanded: boolean;
+        toggle: () => void;
+      }
+    | undefined;
 }) {
   const dm =
     channel.channelType === "dm"
@@ -216,6 +258,14 @@ function ChannelSidebarItemCore({
         ? ("channel" as const)
         : ("solo" as const)
       : undefined;
+  const expandable = !!threads?.threads.length;
+  // An open thread listed under the row carries the fill; its channel
+  // doesn't.
+  const shownThread = useShownThread(channel.id);
+  const threadOpen =
+    !!threads?.expanded &&
+    shownThread !== undefined &&
+    threads.roots.has(shownThread);
   // Each row keeps only a detached trigger bound to the sidebar's shared
   // MenuRoot, preserving native keyboard focus without per-row roots/popups.
   const menuAction = useMemo(
@@ -371,6 +421,8 @@ function ChannelSidebarItemCore({
                   session={session}
                   channelId={channel.id}
                   dm={channel.channelType === "dm"}
+                  feedOnly={!!threads?.expanded}
+                  threadRoots={threads?.roots}
                 />
               )}
             </span>
@@ -440,7 +492,7 @@ function ChannelSidebarItemCore({
           select
         );
       }}
-      selected={selected}
+      selected={threadOpen ? undefined : selected}
       held={held}
       presenceDescription={
         dm && "count" in dm
@@ -457,6 +509,56 @@ function ChannelSidebarItemCore({
       {...(onHideDm ? { onHideDm } : {})}
     />
   );
+  // A channel that lists threads heads them the way a Team row heads its
+  // group: the disclosure takes the icon's place and the threads sit beneath.
+  // Arrow keys on the row open and close them.
+  const threadsId = `threads-${channel.id}`;
+  const headedRow =
+    threads && expandable ? (
+      // biome-ignore lint/a11y/noStaticElementInteractions: Arrow keys bubble from the row button, which keeps focus and its role.
+      <div
+        className={groupStyles.teamRow}
+        data-thread-channel={channel.id}
+        onKeyDown={(event) => {
+          if (
+            (event.target as Element).matches?.("button[data-channel-id]") &&
+            ((event.key === "ArrowRight" && !threads.expanded) ||
+              (event.key === "ArrowLeft" && threads.expanded))
+          ) {
+            event.preventDefault();
+            threads.toggle();
+          }
+        }}
+      >
+        {plainRow}
+        <div className={groupStyles.teamRowSlot}>
+          <SoloDisclosure
+            label={`${threads.expanded ? "Hide" : "Show"} threads in ${channel.name}`}
+            expanded={threads.expanded}
+            summary=""
+            controls={threadsId}
+            onToggle={threads.toggle}
+          />
+        </div>
+        <div
+          id={threadsId}
+          className={groupStyles.teamRowBody}
+          hidden={!threads.expanded}
+        >
+          {threads.expanded && (
+            <ChannelThreadRows
+              session={session}
+              channelId={channel.id}
+              channelName={channel.name}
+              threads={threads.threads}
+              onOpenThread={onOpenThread}
+            />
+          )}
+        </div>
+      </div>
+    ) : (
+      plainRow
+    );
   // Part of the host row: contributions wrap or hide the group with it.
   const row =
     sectionKey &&
@@ -466,10 +568,10 @@ function ChannelSidebarItemCore({
         channelId={channel.id}
         tiled={tiled}
       >
-        {plainRow}
+        {headedRow}
       </TeamRowChannelGroup>
     ) : (
-      plainRow
+      headedRow
     );
   const rendered =
     sectionKey && rowContributions ? (
