@@ -12980,6 +12980,13 @@ describe("a classified muted-channels watch", () => {
     await settle();
     expect(jev.decide).not.toHaveBeenCalled();
     expect(f.run).not.toHaveBeenCalled();
+    // Confirmed again, it is classified and wakes the agent once.
+    f.native.query.mockResolvedValue([]);
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    await vi.waitFor(() => expect(f.run).toHaveBeenCalledOnce());
+    await settle();
+    expect(jev.decide).toHaveBeenCalledOnce();
+    expect(f.run).toHaveBeenCalledOnce();
   });
 
   it("lists a job parked for the mutes as held, keeps a restart from discarding it, and never runs it once cancelled", {

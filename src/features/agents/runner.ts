@@ -3772,6 +3772,14 @@ export class AgentRunners {
       EventWatch["classifier"]
     >;
     const kinds = trigger.type === "source" ? [] : trigger.watch.kinds;
+    // Events whose mutes went unknown while classifying: parked again for
+    // them, as they were already heard.
+    const deferred = new Set<RelayEvent>();
+    const confirmed = (event: RelayEvent) => {
+      if (trigger.type === "source" || !this.parked(agent, job)) return true;
+      deferred.add(event);
+      return false;
+    };
     const outcomes = Promise.all(
       inputs
         .map((input) =>
@@ -3788,7 +3796,8 @@ export class AgentRunners {
               live() &&
               (trigger.type === "source" ||
                 !("event" in input) ||
-                watchMatches(trigger.watch, input.event, this.muted(agent))),
+                (confirmed(input.event) &&
+                  watchMatches(trigger.watch, input.event, this.muted(agent)))),
           ),
         )
         .map((outcome) =>
@@ -3810,6 +3819,18 @@ export class AgentRunners {
         unreserve();
         // Cancelled with wake_cancel while its classifier ran.
         if (this.cancelled.has(job)) return;
+        if (trigger.type === "watch" && deferred.size) runner.parked.push(job);
+        else if (trigger.type === "catch-up" && deferred.size)
+          runner.parked.push({
+            ...job,
+            trigger: {
+              ...trigger,
+              events: trigger.events.filter(({ event }) => deferred.has(event)),
+            },
+          });
+        // Known again before it settled: it goes on now.
+        if (deferred.size && !this.parked(agent, job))
+          this.mutesChanged((other) => other.key === agent.key);
         if (trigger.type === "watch" || trigger.type === "source") {
           const [result] = results;
           if (result)
