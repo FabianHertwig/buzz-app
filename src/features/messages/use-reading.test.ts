@@ -228,7 +228,9 @@ function setup({
 function row(id: string, top: number, bottom: number) {
   const element = document.createElement("div");
   element.dataset.messageId = id;
-  if (id === "membership") element.dataset.membershipRow = "";
+  if (id === "membership" || id === "conversion")
+    element.dataset.membershipRow = "";
+  if (id === "conversion") element.dataset.conversionRow = "";
   if (id === "huddle") element.dataset.huddleRow = "";
   vi.spyOn(element, "getBoundingClientRect").mockReturnValue(
     new DOMRect(0, top, 400, bottom - top),
@@ -608,6 +610,15 @@ it.each(["membership", "huddle"])(
     ]);
   },
 );
+
+it("reads the conversion line, a person's message drawn as a note", () => {
+  const h = setup();
+  h.setRows([row("membership", 10, 50), row("conversion", 100, 140)]);
+  h.mutation();
+  vi.advanceTimersToNextFrame();
+  vi.advanceTimersByTime(300);
+  expect(h.dwelled()?.observe).toHaveBeenCalledExactlyOnceWith(["conversion"]);
+});
 
 it("releases the old channel and session on rerender and only observes the current lease", () => {
   const h = setup();

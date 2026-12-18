@@ -128,6 +128,11 @@ export interface Outbox {
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ): string;
+  /** Settles once the save of a send queued in this window has finished:
+   * resolved when it is in storage, rejected when the save failed. A send
+   * queued earlier, or unknown here, resolves at once.
+   * Older hosts may omit this method. */
+  saved?(id: string): Promise<void>;
   /** `send`, but while the relay cannot answer the checks that precede
    * publication, such as the read that confirms the people a message
    * addresses are still members, the event stays `sending` and the checks
@@ -570,6 +575,8 @@ export function createOutbox(
   // Each save writes every visible record, so a later success also saves the
   // operations an earlier failure left only in memory.
   let savesPending = 0;
+  /** The save of each send queued here, until it settles. */
+  const saves = new Map<string, Promise<void>>();
   let saveFailed = false;
   const ownership = new Map<string, Promise<void>>();
   function locked<T>(id: string, run: () => Promise<T>): Promise<T> {
@@ -1444,8 +1451,12 @@ export function createOutbox(
     });
     // Count the send from now: its save starts only once storage is ready.
     savesPending++;
+    const saving = intent.then(() => {});
+    saving.catch(() => {});
+    saves.set(event.id, saving);
     const counted = () => {
       savesPending--;
+      if (saves.get(event.id) === saving) saves.delete(event.id);
     };
     void intent.then(counted, counted);
     void intent.catch(() => {
@@ -1745,6 +1756,7 @@ export function createOutbox(
       recovery?: OutboxRecovery,
       active?: () => boolean,
     ) => enqueue(input, recovery, active, { hold }).id,
+    saved: (id: string) => saves.get(id) ?? Promise.resolve(),
     sendWaiting: (
       input: OutboxInput,
       recovery?: OutboxRecovery,

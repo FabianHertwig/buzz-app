@@ -1704,6 +1704,7 @@ export function createRelaySession(
   );
   /** Recency's reclassification subscriptions; see unread below. */
   const stopActivityQuiet: (() => void)[] = [];
+  let resettleConversions = () => {};
   /** When the last full channel-list read completed, whatever started it. */
   let rosterReadAt = 0;
   const channels = createChannelStore(
@@ -1803,6 +1804,18 @@ export function createRelaySession(
   });
   // A conversion notice saved before its conversion, then stranded by a restart.
   const prove = details.capability.conversionProof;
+  // Channels are listed: a proof refused for want of access can be read now.
+  let listed = false;
+  stopActivityQuiet.push(
+    channels.queries.subscribeList(
+      () => {
+        if (listed || channels.queries.list().status !== "ready") return;
+        listed = true;
+        details.retryConversionProofs();
+      },
+      { traffic: false },
+    ),
+  );
   if (writes?.outbox && transport && prove) {
     const settle = settleConversionNotices(
       writes.outbox,
@@ -1812,6 +1825,8 @@ export function createRelaySession(
     // The proof needs this channel listed and the relay reachable; ask again
     // as the list fills in and after a reconnect. Nothing undecided is no read.
     const attempt = () => void settle.again().catch(() => {});
+    // A reconnect need not change the list.
+    resettleConversions = attempt;
     stopActivityQuiet.push(
       channels.queries.subscribeList(attempt, { traffic: false }),
       settle.stop,
@@ -5348,6 +5363,10 @@ export function createRelaySession(
       // The relay's list reads `since` on every reconnect: a resumed
       // stream's replay never reaches its rows.
       relayBinding?.reconnect();
+      // Held conversion notices and unproven conversion lines were waiting
+      // for the relay to answer.
+      resettleConversions();
+      details.retryConversionProofs();
       // Only while this same connection is still up.
       if (generation === liveGeneration && memoryConnected)
         void (continuous ? reminders?.resume() : reminders?.recover());

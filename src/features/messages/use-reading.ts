@@ -204,7 +204,10 @@ export function useReading({
       const bounds = row.getBoundingClientRect();
       return (
         !covered(bounds, covers) &&
-        row.dataset.membershipRow === undefined &&
+        // A membership note is never unread; the conversion line is a
+        // person's message drawn as one, and is.
+        (row.dataset.membershipRow === undefined ||
+          row.dataset.conversionRow !== undefined) &&
         row.dataset.huddleRow === undefined &&
         // A held root keeps its box but is out of sight.
         !row.closest("[data-held-root]") &&

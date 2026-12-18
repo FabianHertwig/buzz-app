@@ -1,13 +1,18 @@
 import type { EventData } from "./events";
 import type { Outbox } from "./outbox";
 
+/** What the converter did, before the channel's name. One wording for the
+ * fallback message and the line newer builds show in its place. */
+export const CONVERSION_TEXT =
+  "changed this conversation to a private channel: ";
+
 /** The converter's ordinary message that explains a group DM becoming a
  * channel. Builds that know the `conversion` tag show it as a quiet line;
  * older ones show this text under the converter's name. */
 export function conversionNotice(id: string, command: string, name: string) {
   return {
     kind: 9,
-    content: `I changed this conversation to a private channel: ${name}`,
+    content: `I ${CONVERSION_TEXT}${name}`,
     tags: [
       ["h", id],
       ["conversion", command, name],
@@ -25,8 +30,9 @@ export function conversionNoticeClaim(event: Pick<EventData, "kind" | "tags">) {
 
 /** A notice held in this window, with the controls of its hold. */
 type HeldNotice = { id: string; release(): void; refuse(): void };
-/** Longer than a publication can stay in flight after its caller left. */
-const IN_FLIGHT_MS = 30_000;
+/** Longer than a publication can stay in flight after its caller left, or
+ * than a conversion published just before a restart takes to be readable. */
+export const IN_FLIGHT_MS = 30_000;
 type Settler = { adopt(notice: HeldNotice): void };
 const settlers = new WeakMap<object, Settler>();
 
@@ -48,17 +54,20 @@ export function adoptConversionNotice(
  * over with `adoptConversionNotice`. A notice whose conversion landed is sent;
  * one whose conversion did not is dropped; only that definite answer drops
  * one. A relay that cannot answer yet leaves it for the next `again`, and so
- * does a missing conversion that could still be in flight. */
+ * does a missing conversion that could still be in flight: for `IN_FLIGHT_MS`
+ * after a notice was handed over or restored, a missing conversion is asked
+ * about again, not taken as an answer. */
 export function settleConversionNotices(
   outbox: Pick<Outbox, "ready" | "snapshot" | "retry" | "dismiss">,
   viewer: string,
-  prove: (channelId: string, command: string) => Promise<string | undefined>,
+  prove: (
+    channelId: string,
+    command: string,
+  ) => Promise<{ by: string } | undefined>,
 ) {
-  // Restored notices have no hold in this window; adopted ones bring theirs
-  // and the time they were handed over.
-  let undecided:
-    | Map<string, (HeldNotice & { since: number }) | undefined>
-    | undefined;
+  // Each with the time it was restored or handed over. Restored notices have
+  // no hold in this window; adopted ones bring theirs.
+  let undecided: Map<string, { since: number; hold?: HeldNotice }> | undefined;
   let recheck: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   let running: Promise<boolean> | undefined;
@@ -74,13 +83,13 @@ export function settleConversionNotices(
           conversionNoticeClaim(item.event) &&
           !undecided.has(item.event.id)
         )
-          undecided.set(item.event.id, undefined);
+          undecided.set(item.event.id, { since: Date.now() });
     }
     if (!undecided.size) return true;
     const queued = new Map(
       outbox.snapshot().map((item) => [item.event.id, item]),
     );
-    for (const [id, live] of [...undecided]) {
+    for (const [id, { since, hold: live }] of [...undecided]) {
       const item = queued.get(id);
       const claim = item && conversionNoticeClaim(item.event);
       if (
@@ -94,11 +103,11 @@ export function settleConversionNotices(
       }
       let by: string | undefined;
       try {
-        by = await prove(claim.channelId, claim.command);
+        by = (await prove(claim.channelId, claim.command))?.by;
       } catch {
         continue;
       }
-      const wait = live && !by ? live.since + IN_FLIGHT_MS - Date.now() : 0;
+      const wait = by ? 0 : since + IN_FLIGHT_MS - Date.now();
       if (wait > 0) {
         recheck ??= setTimeout(() => {
           recheck = undefined;
@@ -127,7 +136,7 @@ export function settleConversionNotices(
   settlers.set(outbox, {
     adopt(notice) {
       undecided ??= new Map();
-      undecided.set(notice.id, { ...notice, since: Date.now() });
+      undecided.set(notice.id, { since: Date.now(), hold: notice });
       // A pass already running may have read the list before this joined it.
       void (running ?? Promise.resolve())
         .catch(() => {})

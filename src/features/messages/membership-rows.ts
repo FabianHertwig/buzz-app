@@ -1,3 +1,4 @@
+import { CONVERSION_TEXT } from "../relay/conversion-notice";
 import type {
   ChannelMessage,
   MembershipChange,
@@ -240,9 +241,7 @@ export function conversionDescription(
           ? "You"
           : (resolveName?.(author, fallback) ?? fallback),
     },
-    {
-      text: ` changed this conversation to a private channel, ${row.conversion?.name ?? ""}`,
-    },
+    { text: ` ${CONVERSION_TEXT}${row.conversion?.name ?? ""}` },
   ];
   return {
     targets: [author],
@@ -257,7 +256,10 @@ export function conversionDescription(
 export function conversionClaims(rows: readonly ChannelMessage[]) {
   const claims: { command: string; by: string }[] = [];
   for (const row of rows) {
-    if (!row.conversion) continue;
+    // Only an event id can name a stored command; anything else proves
+    // nothing and must not use up the few proofs asked for.
+    if (!row.conversion || !/^[0-9a-f]{64}$/.test(row.conversion.command))
+      continue;
     if (
       !claims.some(
         (claim) =>
@@ -273,15 +275,30 @@ export function conversionClaims(rows: readonly ChannelMessage[]) {
 
 /** The earliest loaded message a stored conversion command proves: signed by
  * the converter and naming their command. Any other message carrying the tag
- * stays an ordinary message. */
+ * stays an ordinary message. The name is the one the command signed, never
+ * the message's own. */
 export function conversionLine(
   rows: readonly ChannelMessage[],
-  proven: ReadonlyMap<string, string>,
+  proven: ReadonlyMap<string, Readonly<{ by: string; name: string }>>,
 ) {
-  return proven.size
-    ? rows.find(
-        (row) =>
-          row.conversion && proven.get(row.conversion.command) === row.authorId,
-      )?.id
-    : undefined;
+  for (const row of proven.size ? rows : []) {
+    const proof = row.conversion && proven.get(row.conversion.command);
+    if (proof?.by === row.authorId) return { id: row.id, name: proof.name };
+  }
+  return undefined;
+}
+
+/** `rows` with the proven conversion line marked by its signed name, so every
+ * reader of the timeline treats it as a note (`isNoteRow`), not a message. */
+export function withConversionLine<Row extends ChannelMessage>(
+  rows: readonly Row[],
+  line: Readonly<{ id: string; name: string }> | undefined,
+): readonly Row[] {
+  return line
+    ? rows.map((row) =>
+        row.id === line.id && row.conversion
+          ? { ...row, conversion: { ...row.conversion, name: line.name } }
+          : row,
+      )
+    : rows;
 }

@@ -31,7 +31,6 @@ export const MembershipRow = memo(function MembershipRow({
   media,
   agentPubkeys,
   day,
-  conversion = false,
   resolveName: scopedName,
   onOpenLink,
   canOpenLink,
@@ -43,14 +42,14 @@ export const MembershipRow = memo(function MembershipRow({
   media(url: string, size?: MediaSize): string | undefined;
   agentPubkeys?: ReadonlySet<string> | undefined;
   day: boolean;
-  /** The row is the channel's verified conversion line, not a membership change. */
-  conversion?: boolean;
   resolveName?: (pubkey: string, fallback: string) => string;
   onOpenLink?: ((url: string) => boolean) | undefined;
   canOpenLink?: ((target: string) => boolean) | undefined;
 }) {
   const globalName = useIdentityNames(names);
   const resolveName = scopedName ?? globalName;
+  // The channel's proven conversion line, not a membership change.
+  const conversion = !!row.conversion?.name;
   const { targets, parts, title } = conversion
     ? conversionDescription(row, profiles, viewer, resolveName)
     : membershipDescription(
@@ -60,7 +59,12 @@ export const MembershipRow = memo(function MembershipRow({
         resolveName,
       );
   return (
-    <div data-message-id={row.id} data-membership-row="">
+    <div
+      data-message-id={row.id}
+      data-membership-row=""
+      // A person's message underneath: it is read like one.
+      data-conversion-row={conversion ? "" : undefined}
+    >
       {day && <DayDivider createdAt={row.createdAt} />}
       <div className={styles.membership} data-highlight-surface="">
         <span className={styles.membershipAvatars} aria-hidden="true">

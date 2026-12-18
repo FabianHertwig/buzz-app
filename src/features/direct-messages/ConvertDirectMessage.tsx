@@ -1,7 +1,14 @@
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { ComponentProps } from "react";
 import type { ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
+import { AlreadyConverted } from "../relay/channel-details";
 import {
   canonicalDetailsName,
   detailsDraftErrors,
@@ -106,6 +113,20 @@ export function ConvertDirectMessage({
     pending.refuse();
     void session.outbox?.dismiss(pending.id).catch(() => {});
   };
+  // Someone else converted it while this dialog was open. An attempt of our
+  // own, in flight or uncertain, settles itself.
+  const channels = session.channels;
+  const stillDirectMessage = useSyncExternalStore(
+    (changed) => channels.subscribeList(changed, { traffic: false }),
+    () => (channels.get?.(id)?.channelType ?? "dm") === "dm",
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only the conversation changing, or our own attempt ending, decides
+  useEffect(() => {
+    if (stillDirectMessage || busy || completed.current || notice.current)
+      return;
+    notify(new AlreadyConverted().message, "info");
+    setOpen(false);
+  }, [stillDirectMessage, busy]);
   const convert = async () => {
     const controller = lifetime.current;
     const run = session.channelDetails.convertDirectMessage;
@@ -125,7 +146,7 @@ export function ConvertDirectMessage({
     setBusy(true);
     setError("");
     try {
-      const command = await run(id, channelName, active, (command) => {
+      const command = await run(id, channelName, active, async (command) => {
         // A second attempt signs a new command; its notice replaces the first.
         dropNotice();
         if (!outbox.sendHeld) return;
@@ -144,6 +165,10 @@ export function ConvertDirectMessage({
           release,
           refuse,
         };
+        // In storage before the conversion is published, so stopping in
+        // between cannot lose the explanation. A device that cannot save
+        // still converts; its notice then lives only as long as this window.
+        await outbox.saved?.(notice.current.id).catch(() => {});
       });
       if (notice.current) notice.current.release();
       // Already converted by an earlier attempt, or a host without held sends.
@@ -167,7 +192,13 @@ export function ConvertDirectMessage({
       // notice held: converting again checks, then releases or replaces it,
       // and leaving hands it to the check against the stored conversion.
       if (reason instanceof PublishRejected) dropNotice();
-      if (!active.aborted)
+      if (active.aborted) return;
+      // Nothing is left to convert: leave, don't offer a button that can
+      // only repeat the refusal.
+      if (reason instanceof AlreadyConverted) {
+        notify(reason.message, "info");
+        setOpen(false);
+      } else
         setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       if (!controller.signal.aborted) setBusy(false);

@@ -1987,6 +1987,21 @@ it("fails a send whose hold never settles at its delivery deadline", async () =>
   });
   expect(h.publish).not.toHaveBeenCalled();
 });
+it("reports when a held send is in storage, so work that depends on it can wait", async () => {
+  const storage = memoryStorage();
+  const h = setup(storage);
+  await h.open();
+  const id = heldSend(h, () => new Promise<void>(() => {}));
+  // Queued in memory at once; the save follows.
+  expect(h.outbox.snapshot().map(({ event }) => event.id)).toEqual([id]);
+  expect(await storage.load()).toEqual([]);
+  assert.exists(h.outbox.saved);
+  await h.outbox.saved(id);
+  expect((await storage.load()).map(({ event }) => event.id)).toEqual([id]);
+  // Nothing pending for it any more, and nothing for an unknown send.
+  await h.outbox.saved(id);
+  await h.outbox.saved("unknown");
+});
 async function restoredHeld() {
   const storage = memoryStorage();
   const first = setup(storage);

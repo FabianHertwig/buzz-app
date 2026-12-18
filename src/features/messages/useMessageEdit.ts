@@ -22,25 +22,25 @@ export function lastEditableMessage(
 ): ChannelMessage | undefined {
   if (!session.viewer || !session.outbox?.supports(40003)) return;
   const pending = session.outbox.snapshot();
-  return [...rows]
-    .reverse()
-    .find(
-      (row) =>
-        row.authorId === authorId &&
-        !row.membership &&
-        !row.agentEnvelope &&
-        !row.diff &&
-        (!row.delivery ||
-          row.delivery === "accepted" ||
-          row.delivery === "seen") &&
-        !pending.some(
-          (item) =>
-            (targets(item, 40003, row.id) &&
-              item.delivery !== "accepted" &&
-              item.delivery !== "seen") ||
-            targets(item, 5, row.id),
-        ),
-    );
+  return [...rows].reverse().find(
+    (row) =>
+      row.authorId === authorId &&
+      !row.membership &&
+      // A conversion notice is shown as a line, not as its text.
+      !row.conversion &&
+      !row.agentEnvelope &&
+      !row.diff &&
+      (!row.delivery ||
+        row.delivery === "accepted" ||
+        row.delivery === "seen") &&
+      !pending.some(
+        (item) =>
+          (targets(item, 40003, row.id) &&
+            item.delivery !== "accepted" &&
+            item.delivery !== "seen") ||
+          targets(item, 5, row.id),
+      ),
+  );
 }
 
 const source = (row: ChannelMessage) => row.sourceContent ?? row.content;

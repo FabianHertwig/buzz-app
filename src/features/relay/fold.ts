@@ -681,10 +681,8 @@ export function foldMessages(
         ...(pluginRequest ? { pluginRequest: { id: pluginRequest } } : {}),
         ...(conversionTag?.[1] && conversionTag[2]
           ? {
-              conversion: {
-                command: conversionTag[1],
-                name: conversionTag[2].slice(0, 120),
-              },
+              // The name is read from the stored conversion, not this tag.
+              conversion: { command: conversionTag[1] },
             }
           : {}),
         ...(() => {

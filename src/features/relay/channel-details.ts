@@ -54,24 +54,40 @@ export interface ChannelDetailsCapability {
    * members. One way. Present only when the relay supports it. Resolves with
    * the id of the viewer's conversion command; repeating it after an uncertain
    * result checks first and never converts twice. `signed` runs with that id
-   * after signing and before publishing, so intent that depends on the
-   * conversion can be saved first. */
+   * after signing and is awaited before publishing, so intent that depends
+   * on the conversion can be saved first. Rejects with `AlreadyConverted`
+   * when the conversation became a channel some other way. */
   convertDirectMessage?(
     id: string,
     name: string,
     signal?: AbortSignal,
-    signed?: (command: string) => void,
+    signed?: (command: string) => void | Promise<void>,
   ): Promise<string>;
   /** Who converted this channel from a group DM with the stored command
-   * `command`; undefined when that command proves nothing. A proof is read
-   * once, then remembered: a stored event never changes. */
+   * `command`, and the name they signed; undefined when that command proves
+   * nothing. A proof is read once, then remembered: a stored event never
+   * changes. */
   conversionProof?(
     id: string,
     command: string,
     signal?: AbortSignal,
-  ): Promise<string | undefined>;
+  ): Promise<ConversionProof | undefined>;
+  /** Changes when a proof that was missing or could not be read is worth
+   * asking for again: after a reconnect, and once channels are listed.
+   * Read it with `subscribe`. */
+  conversionProofEpoch?(): number;
   snapshot(id: string): DetailsAttempt | undefined;
   subscribe(listener: () => void): () => void;
+}
+/** What a stored conversion command proves: its signer and the channel name
+ * they gave. */
+export type ConversionProof = Readonly<{ by: string; name: string }>;
+/** The conversation is a channel already, and not by this attempt. Nothing
+ * is left to convert, so trying again cannot help. */
+export class AlreadyConverted extends PublishRejected {
+  constructor(reason?: string) {
+    super("This conversation was already converted to a channel.", reason);
+  }
 }
 const uncertain =
   "The change may have been saved. Check its status before trying again.";
@@ -236,7 +252,7 @@ export function createChannelDetails({
     channelId: string,
     name: string,
     caller?: AbortSignal,
-    onSigned?: (command: string) => void,
+    onSigned?: (command: string) => void | Promise<void>,
   ) {
     const id = lifecycleChannelId(channelId);
     if (!writer || !reader)
@@ -305,10 +321,7 @@ export function createChannelDetails({
             before.channelType === "stream" && before.details.name === name
               ? await command()
               : undefined;
-          if (!done)
-            throw new Error(
-              "This conversation was already converted to a channel.",
-            );
+          if (!done) throw new AlreadyConverted();
           acceptDiscovery([before.metadata]);
           return done;
         }
@@ -325,7 +338,8 @@ export function createChannelDetails({
           !verifyEvent(signed)
         )
           throw new Error("Signer changed the channel details command.");
-        onSigned?.(signed.id);
+        await onSigned?.(signed.id);
+        signal.throwIfAborted();
         try {
           await signer.publish(signed, signal);
           const after = await state();
@@ -340,10 +354,7 @@ export function createChannelDetails({
             // Refused because another member converted it first: say so.
             const now = await state().catch(() => undefined);
             throw now && now.channelType !== "dm"
-              ? new PublishRejected(
-                  "This conversation was already converted to a channel.",
-                  error.reason,
-                )
+              ? new AlreadyConverted(error.reason)
               : error;
           }
           throw new Error(
@@ -355,7 +366,8 @@ export function createChannelDetails({
       caller,
     );
   }
-  const proofs = new Map<string, Promise<string | undefined>>();
+  const proofs = new Map<string, Promise<ConversionProof | undefined>>();
+  let proofEpoch = 0;
   function conversionProof(
     channelId: string,
     command: string,
@@ -383,10 +395,12 @@ export function createChannelDetails({
           { signal, fresh: true },
         );
         const event = events.find((item) => item.id === command);
+        const name = event?.tags.find(([key]) => key === "name")?.[1];
         return event &&
+          name &&
           convertsDirectMessage(event) &&
           event.tags.some(([key, value]) => key === "h" && value === id)
-          ? event.pubkey
+          ? { by: event.pubkey, name }
           : undefined;
       },
       caller,
@@ -404,7 +418,9 @@ export function createChannelDetails({
   }
   const capability: ChannelDetailsCapability = Object.freeze({
     available: !!reader && !!writer,
-    ...(reader ? { conversionProof } : {}),
+    ...(reader
+      ? { conversionProof, conversionProofEpoch: () => proofEpoch }
+      : {}),
     ...(directMessageConversion && reader && writer
       ? { convertDirectMessage }
       : {}),
@@ -633,6 +649,12 @@ export function createChannelDetails({
   };
   return {
     capability,
+    /** The relay can answer again: unproven conversions are worth re-reading. */
+    retryConversionProofs() {
+      if (closed) return;
+      proofEpoch++;
+      emit();
+    },
     cancel,
     // Cache clearing cannot prove that an already sent command failed.
     clear: cancel,
