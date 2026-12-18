@@ -861,6 +861,11 @@ export function createAgentClient(
         ...(intent.picture ? { picture: intent.picture } : {}),
       };
     },
+    /** The sign-in this client's requests go out as now, if it has one. */
+    credential: () =>
+      session.snapshot().status === "signed-in"
+        ? session.credential()
+        : undefined,
     /** The agent's next plugin tool call that waits for this owner's app,
      * if any. `claimId` names the attempt: repeat it when the answer was
      * lost, and use a new one after an answer. A call whose lease ran out

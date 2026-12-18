@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Agent, Agents } from "../../../features/agents/types";
 import type { RelayData } from "../../../features/relay/service";
+import type { Credential } from "../session";
 import { createTestSession, deferred } from "../test-helpers";
 import type { AgentClient, ToolCallClaim } from "./client";
 import { createHostedTools } from "./hosted-tools";
@@ -69,8 +70,17 @@ async function fixture() {
   const settleToolCall = vi.fn<AgentClient["settleToolCall"]>(async () => true);
   const callHostedTool = vi.fn<Agents["callHostedTool"]>(async () => "done");
   const publishToolMessage = vi.fn<AgentClient["publishToolMessage"]>();
+  // The sign-in at the agent's own server, when it is not the one in view.
+  const server: { credential?: Credential | null } = {};
+  const credential = () =>
+    server.credential === undefined
+      ? session.snapshot().status === "signed-in"
+        ? session.credential()
+        : undefined
+      : (server.credential ?? undefined);
   // One client per server, as the plugin keeps them.
   const client = {
+    credential,
     ...serve(claimToolCall),
     settleToolCall,
     publishToolMessage,
@@ -124,7 +134,12 @@ async function fixture() {
   let connection = connect();
   const watchers = new Set<() => void>();
   const relay = {
-    snapshot: () => ({ status: "ready", cached: false, session: connection }),
+    snapshot: () => ({
+      status: "ready",
+      cached: false,
+      origin: "https://community.example",
+      session: connection,
+    }),
     subscribe: (watcher: () => void) => {
       watchers.add(watcher);
       return () => watchers.delete(watcher);
@@ -153,6 +168,9 @@ async function fixture() {
     start,
     reconnect,
     clientFor,
+    server,
+    serve,
+    credential,
     discover,
     listed,
     grants,
@@ -314,6 +332,86 @@ it("learns what each agent may call from its server's answers, before any call",
   stop();
 });
 
+it("offers no tool for an agent whose community is not in view", async () => {
+  const h = await fixture();
+  const other = {
+    ...agent,
+    key: "other-key",
+    pubkey: "cd".repeat(32),
+    relay: "wss://other.example",
+  } as Agent;
+  h.listed.push(other);
+  h.grants.set(agent.pubkey, ["example_tool"]);
+  h.grants.set(other.pubkey, ["example_tool"]);
+  const elsewhere = { pubkey: other.pubkey, community: other.relay };
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(0);
+  // Its server answered, but its calls are claimed only while it has a turn
+  // in view, which a community that is not in view never shows.
+  expect(h.claimToolCall).toHaveBeenCalledWith(
+    elsewhere,
+    expect.any(String),
+    expect.any(AbortSignal),
+  );
+  expect(h.tools.namesFor(elsewhere)).toEqual([]);
+  await vi.advanceTimersByTimeAsync(130_000);
+  expect(h.tools.namesFor(elsewhere)).toEqual([]);
+  expect(
+    h.tools.namesFor({ pubkey: agent.pubkey, community: agent.relay }),
+  ).toEqual(["example_tool"]);
+  stop();
+});
+
+it("drops an agent's tools when the sign-in at its own server ends or changes", async () => {
+  const h = await fixture();
+  const account = h.session.credential().account;
+  h.server.credential = { revision: "first", account };
+  h.grants.set(agent.pubkey, ["example_tool"]);
+  const target = { pubkey: agent.pubkey, community: agent.relay };
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.tools.namesFor(target)).toEqual(["example_tool"]);
+  // The sign-in in view stays; only the agent's server signs out.
+  h.server.credential = null;
+  expect(h.tools.namesFor(target)).toEqual([]);
+  // A new sign-in there starts with nothing until its own answer.
+  h.server.credential = { revision: "second", account };
+  expect(h.tools.namesFor(target)).toEqual([]);
+  // An answer to the earlier sign-in arrives late and restores nothing.
+  const late = deferred<undefined>();
+  h.claimToolCall.mockReturnValueOnce(late.promise);
+  await vi.advanceTimersByTimeAsync(2000);
+  h.server.credential = { revision: "third", account };
+  late.resolve(undefined);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.tools.namesFor(target)).toEqual([]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.tools.namesFor(target)).toEqual(["example_tool"]);
+  stop();
+});
+
+it("asks an agent again when the sign-in that its server refused has changed", async () => {
+  const h = await fixture();
+  const account = h.session.credential().account;
+  h.server.credential = { revision: "first", account };
+  h.claimToolCall.mockRejectedValueOnce(
+    Object.assign(new Error("missing"), { status: 404 }),
+  );
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(h.claimToolCall).toHaveBeenCalledTimes(1);
+  h.server.credential = { revision: "second", account };
+  h.turns.push({
+    agent: agent.pubkey,
+    state: "working",
+    timestamp: Date.now(),
+  });
+  h.activate();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.claimToolCall).toHaveBeenCalledTimes(2);
+  stop();
+});
+
 it("claims again when the connection changes, and runs the call only after its stopped run has ended", async () => {
   const h = await fixture();
   // Like Agents: a call that still runs is joined under its id, whichever
@@ -429,6 +527,7 @@ it("asks each agent's own community's server, and a server without the routes st
   } as Agent;
   h.listed.push(other);
   const old = {
+    credential: h.credential,
     claimToolCall: vi.fn<AgentClient["claimToolCall"]>(async () => {
       throw Object.assign(new Error("missing"), { status: 404 });
     }),
@@ -576,6 +675,7 @@ it("settles with the server that issued the lease when the community's server ch
   expect(h.callHostedTool).toHaveBeenCalledTimes(1);
   // The community's server changes while the tool runs.
   const later = {
+    credential: h.credential,
     claimToolCall: vi.fn<AgentClient["claimToolCall"]>(async () => ({})),
     settleToolCall: vi.fn<AgentClient["settleToolCall"]>(async () => true),
     publishToolMessage: vi.fn<AgentClient["publishToolMessage"]>(),
