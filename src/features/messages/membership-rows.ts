@@ -1,4 +1,4 @@
-import { CONVERSION_TEXT } from "../relay/conversion-notice";
+import { CONVERSION_TEXT } from "../relay/channel-details-protocol";
 import type {
   ChannelMessage,
   MembershipChange,
@@ -265,38 +265,30 @@ export function conversionDescription(
   };
 }
 
-/** The few distinct conversion commands loaded messages name. Bounded, so
- * tagged messages cannot ask for unlimited proofs. */
+/** The first few loaded messages that say they explain a conversion.
+ * Bounded, so tagged messages cannot ask for unlimited proofs. */
 export function conversionClaims(rows: readonly ChannelMessage[]) {
-  const claims: { command: string; by: string }[] = [];
+  const claims: string[] = [];
   for (const row of rows) {
-    // Only an event id can name a stored command; anything else proves
-    // nothing and must not use up the few proofs asked for.
-    if (!row.conversion || !/^[0-9a-f]{64}$/.test(row.conversion.command))
-      continue;
-    if (
-      !claims.some(
-        (claim) =>
-          claim.command === row.conversion?.command &&
-          claim.by === row.authorId,
-      )
-    )
-      claims.push({ command: row.conversion.command, by: row.authorId });
+    // Only a stored message can be the one a conversion carries; a local
+    // or malformed id proves nothing and must not use up the few proofs.
+    if (!row.conversion || !/^[0-9a-f]{64}$/.test(row.id)) continue;
+    claims.push(row.id);
     if (claims.length === 3) break;
   }
   return claims;
 }
 
-/** The earliest loaded message a stored conversion command proves: signed by
- * the converter and naming their command. Any other message carrying the tag
- * stays an ordinary message. The name is the one the command signed, never
- * the message's own. */
+/** The earliest loaded message a stored conversion proves: the one message
+ * the converter signed into it. Any other message carrying the tag stays an
+ * ordinary message. The name is the one the conversion signed, never the
+ * message's own. */
 export function conversionLine(
   rows: readonly ChannelMessage[],
   proven: ReadonlyMap<string, Readonly<{ by: string; name: string }>>,
 ) {
   for (const row of proven.size ? rows : []) {
-    const proof = row.conversion && proven.get(row.conversion.command);
+    const proof = row.conversion && proven.get(row.id);
     if (proof?.by === row.authorId) return { id: row.id, name: proof.name };
   }
   return undefined;

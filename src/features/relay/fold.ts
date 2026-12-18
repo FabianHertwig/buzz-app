@@ -571,7 +571,7 @@ export function foldMessages(
         ? event.tags.filter(([name]) => name === "conversion")
         : [];
     const conversionTag =
-      conversions.length === 1 && conversions[0]?.length === 3
+      conversions.length === 1 && conversions[0]?.length === 2
         ? conversions[0]
         : undefined;
     const summary = parseSummary(summaries.get(event.id));
@@ -666,12 +666,8 @@ export function foldMessages(
             : {};
         })(),
         ...(pluginRequest ? { pluginRequest: { id: pluginRequest } } : {}),
-        ...(conversionTag?.[1] && conversionTag[2]
-          ? {
-              // The name is read from the stored conversion, not this tag.
-              conversion: { command: conversionTag[1] },
-            }
-          : {}),
+        // The name is read from the stored conversion, not this tag.
+        ...(conversionTag?.[1] ? { conversion: {} } : {}),
         ...(() => {
           const source = edits[0] ?? event;
           if (source.pubkey !== event.pubkey) return {};

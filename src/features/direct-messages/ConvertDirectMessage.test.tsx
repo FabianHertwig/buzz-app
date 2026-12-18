@@ -12,7 +12,11 @@ import userEvent from "@testing-library/user-event";
 import { finalizeEvent, getPublicKey, type EventTemplate } from "nostr-tools";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import { createChannelDetails } from "../relay/channel-details";
-import { validateDetailsTemplate } from "../relay/channel-details-protocol";
+import {
+  conversionNoticeTemplate,
+  directMessageConversionTemplate,
+  validateDetailsTemplate,
+} from "../relay/channel-details-protocol";
 import type { ChannelMessage, ChannelSummary } from "../relay/contracts";
 import type { RelayEvent } from "../relay/events";
 import { PublishRejected } from "../relay/outbox";
@@ -26,12 +30,6 @@ import {
 import { continuesMessageGroup, isNoteRow } from "../messages/message-grouping";
 import { lastEditableMessage } from "../messages/useMessageEdit";
 import { useConversionLine } from "../messages/useConversionLine";
-import {
-  conversionNotice,
-  IN_FLIGHT_MS,
-  postConversionNotice,
-  settleConversionNotices,
-} from "../relay/conversion-notice";
 import { foldMessages } from "../relay/fold";
 import {
   canConvertDirectMessage,
@@ -54,7 +52,7 @@ afterEach(() => {
 function setup(
   supported = true,
   uncertain = false,
-  { refuse = false, saving }: { refuse?: boolean; saving?: Promise<void> } = {},
+  { refuse = false, messages = true } = {},
 ) {
   let type = "dm";
   let name = "Group DM (3)";
@@ -65,17 +63,28 @@ function setup(
       relayKey,
     );
   const read = vi.fn(
-    async (filters: readonly { kinds?: readonly number[] }[]) =>
-      filters[0]?.kinds?.includes(9002)
-        ? stored
-        : [
-            record(39000, [["name", name], ["t", type], ["private"]]),
-            record(39001, type === "dm" ? [] : [["p", viewer, "owner"]]),
-            record(
-              39002,
-              [viewer, ...others].map((member) => ["p", member]),
+    async (
+      filters: readonly { kinds?: readonly number[]; "#e"?: string[] }[],
+    ) => {
+      const [filter] = filters;
+      if (filter?.kinds?.includes(9002))
+        return stored.filter(
+          (event) =>
+            !filter["#e"] ||
+            event.tags.some(
+              ([tag, value]) =>
+                tag === "e" && filter["#e"]?.includes(value ?? ""),
             ),
-          ],
+        );
+      return [
+        record(39000, [["name", name], ["t", type], ["private"]]),
+        record(39001, type === "dm" ? [] : [["p", viewer, "owner"]]),
+        record(
+          39002,
+          [viewer, ...others].map((member) => ["p", member]),
+        ),
+      ];
+    },
   );
   const sign = vi.fn(async (template: EventTemplate) =>
     // A plain copy: the service hands over a structured clone.
@@ -101,6 +110,7 @@ function setup(
   const details = createChannelDetails({
     reader: { read } as never,
     writer: { sign, publish },
+    messages: messages ? { sign } : undefined,
     viewer,
     relayAuthor,
     directMessageConversion: supported,
@@ -109,46 +119,6 @@ function setup(
   });
   const owner = createRelaySession(null);
   dispose.push(details.dispose, owner.dispose);
-  const send = vi.fn((_input: EventTemplate | object) => "sent");
-  // A held send: queued now, published only once its hold resolves.
-  const held: { input: EventTemplate; published: boolean }[] = [];
-  const dismiss = vi.fn(async (_id: string) => {});
-  const sendHeld = (
-    input: EventTemplate,
-    hold: (id: string) => Promise<void>,
-  ) => {
-    const entry = { input, published: false };
-    const id = `held-${held.push(entry) - 1}`;
-    void hold(id).then(
-      () => {
-        entry.published = true;
-      },
-      () => {},
-    );
-    return id;
-  };
-  const outbox = {
-    supports: () => true,
-    ready: async () => {},
-    snapshot: () =>
-      held.map(({ input }, index) => ({
-        held: true as const,
-        delivery: "sending" as const,
-        event: { ...input, id: `held-${index}`, pubkey: viewer },
-      })),
-    send,
-    sendHeld,
-    ...(saving
-      ? {
-          sendHeldWithReceipt: (
-            input: EventTemplate,
-            hold: (id: string) => Promise<void>,
-          ) => ({ id: sendHeld(input, hold), persisted: saving }),
-        }
-      : {}),
-    retry: vi.fn(),
-    dismiss,
-  };
   // The dialog watches the list for the conversation changing under it.
   let listed: ChannelSummary["channelType"] = "dm";
   const listeners = new Set<() => void>();
@@ -160,23 +130,20 @@ function setup(
       return () => listeners.delete(listener);
     },
   };
+  // No outbox: the notice is never queued or sent on its own.
   const session = {
     ...owner.session,
     viewer,
     relayAuthor,
     channelDetails: details.capability,
     channels,
-    outbox,
+    outbox: undefined,
   } as unknown as Parameters<typeof ConvertDirectMessage>[0]["session"];
-  const prove = details.capability.conversionProof;
-  if (prove)
-    dispose.push(settleConversionNotices(outbox as never, viewer, prove).stop);
   return {
     session,
+    sign,
     publish,
-    send,
-    held,
-    dismiss,
+    stored,
     details: details.capability,
     list(next: ChannelSummary["channelType"]) {
       listed = next;
@@ -187,6 +154,19 @@ function setup(
 
 const dm = (members: readonly string[]): ChannelSummary =>
   ({ id, name: "Group DM", channelType: "dm", members }) as ChannelSummary;
+/** A conversion command carrying its signed notice, as the service builds it. */
+const conversion = (
+  name = "launch",
+  change: (notice: EventTemplate) => EventTemplate = (notice) => notice,
+  by = key,
+) => {
+  const notice = finalizeEvent(
+    change({ ...conversionNoticeTemplate(id, name), created_at: 100 }),
+    by,
+  );
+  return { notice, command: directMessageConversionTemplate(id, name, notice) };
+};
+const hex = (digit: string) => digit.repeat(64);
 
 it("offers conversion for a group DM only where the relay supports it", () => {
   const { session } = setup();
@@ -197,71 +177,160 @@ it("offers conversion for a group DM only where the relay supports it", () => {
   expect(
     canConvertDirectMessage(setup(false).session, dm([viewer, ...others])),
   ).toBe(false);
+  // The conversion carries the viewer's message, so it needs one signed.
+  expect(
+    canConvertDirectMessage(
+      setup(true, false, { messages: false }).session,
+      dm([viewer, ...others]),
+    ),
+  ).toBe(false);
 });
 
-it("converts a group DM in place and posts the converter's notice", async () => {
+it("converts a group DM in place with one write that carries the converter's notice", async () => {
   const user = userEvent.setup();
-  const { session, publish, held, details } = setup();
+  const { session, sign, publish, details } = setup();
   const close = vi.fn();
   render(<ConvertDirectMessage session={session} id={id} close={close} />);
   const convert = screen.getByRole("button", { name: "Convert to channel" });
   expect(convert).toBeDisabled();
   await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
   await user.click(convert);
-  await waitFor(() => expect(held[0]?.published).toBe(true));
+  await waitFor(() => expect(close).toHaveBeenCalled());
+  // The notice is signed first, then the conversion that carries it; only
+  // the conversion is published.
+  expect(sign.mock.calls.map(([template]) => template.kind)).toEqual([9, 9002]);
+  expect(publish).toHaveBeenCalledOnce();
   const command = publish.mock.calls[0]?.[0];
-  expect(command?.tags).toEqual([
+  assert.exists(command);
+  const notice = JSON.parse(command.content);
+  expect(notice).toMatchObject({
+    kind: 9,
+    pubkey: viewer,
+    content: "I changed this conversation to a private channel: launch",
+    tags: [
+      ["h", id],
+      ["conversion", "launch"],
+    ],
+  });
+  expect(command.tags).toEqual([
     ["h", id],
     ["name", "launch"],
     ["about", ""],
     ["channel_type", "stream"],
+    ["e", notice.id],
   ]);
-  expect(held[0]?.input).toMatchObject({
-    kind: 9,
-    tags: [
-      ["h", id],
-      ["conversion", command?.id, "launch"],
-    ],
-  });
-  // The stored command proves its signer converted this channel.
-  expect(await details.conversionProof?.(id, command?.id ?? "")).toEqual({
+  // The stored conversion proves its signer wrote that message.
+  expect(await details.conversionProof?.(id, notice.id)).toEqual({
     by: viewer,
     name: "launch",
   });
+  expect(await details.conversionProof?.(id, hex("c"))).toBeUndefined();
+});
+
+it("admits a conversion only with exactly its own notice", () => {
+  const good = conversion();
+  expect(() => validateDetailsTemplate(good.command)).not.toThrow();
+  const refused: EventTemplate[] = [
+    // No notice, or a conversion that names another message.
+    { ...good.command, content: "" },
+    { ...good.command, tags: good.command.tags.slice(0, 4) },
+    {
+      ...good.command,
+      tags: [...good.command.tags.slice(0, 4), ["e", hex("0")]],
+    },
+    // A notice for another name or another channel.
+    {
+      ...good.command,
+      tags: good.command.tags.map((tag) =>
+        tag[0] === "name" ? ["name", "other"] : tag,
+      ),
+    },
+    conversion("launch", (notice) => ({
+      ...notice,
+      tags: [["h", id.replace(/1/g, "2")], notice.tags[1] ?? []],
+    })).command,
+    // A notice that mentions, replies, attaches or runs long.
+    ...[
+      ["p", others[0] ?? ""],
+      ["e", hex("0")],
+      ["imeta", "url https://example.com/a.png"],
+    ].map(
+      (extra) =>
+        conversion("launch", (notice) => ({
+          ...notice,
+          tags: [...notice.tags, extra],
+        })).command,
+    ),
+    conversion("launch", (notice) => ({
+      ...notice,
+      content: "x".repeat(2049),
+    })).command,
+    conversion("launch", (notice) => ({ ...notice, kind: 1 })).command,
+    // Anything after the notice.
+    { ...good.command, tags: [...good.command.tags, ["visibility", "open"]] },
+  ];
+  // The limit counts bytes: a name in a four-byte script at the longest a
+  // channel name may be still converts, and a longer notice does not.
+  const emoji = "😀".repeat(120);
+  expect(() =>
+    validateDetailsTemplate(conversion(emoji).command),
+  ).not.toThrow();
+  refused.push(
+    conversion("launch", (notice) => ({
+      ...notice,
+      content: "😀".repeat(513),
+    })).command,
+  );
+  for (const command of refused)
+    expect(() => validateDetailsTemplate(command), command.content).toThrow();
+  // Only a conversion has content.
+  expect(() =>
+    validateDetailsTemplate({
+      ...good.command,
+      tags: good.command.tags.slice(0, 3),
+    }),
+  ).toThrow();
+});
+
+it("proves nothing from a conversion that carries someone else's message", async () => {
+  const { stored, details } = setup();
+  // Signed by the viewer, carrying a notice another member signed.
+  const theirs = conversion("launch", undefined, new Uint8Array(32).fill(4));
+  stored.push(finalizeEvent({ ...theirs.command, created_at: 100 }, key));
+  expect(await details.conversionProof?.(id, theirs.notice.id)).toBeUndefined();
 });
 
 it("shows the conversion line only for the proven converter's message", () => {
   const row = (rowId: string, authorId: string) =>
-    ({
-      id: rowId,
-      authorId,
-      conversion: { command: "c".repeat(64) },
-    }) as ChannelMessage;
-  const rows = [row("spoof", others[0] ?? ""), row("real", viewer)];
-  const proven = new Map([["c".repeat(64), { by: viewer, name: "launch" }]]);
-  expect(conversionLine(rows, proven)).toEqual({ id: "real", name: "launch" });
+    ({ id: rowId, authorId, conversion: {} }) as ChannelMessage;
+  const rows = [row(hex("a"), others[0] ?? ""), row(hex("b"), viewer)];
+  const proven = new Map([[hex("b"), { by: viewer, name: "launch" }]]);
+  expect(conversionLine(rows, proven)).toEqual({
+    id: hex("b"),
+    name: "launch",
+  });
   expect(conversionLine(rows, new Map())).toBeUndefined();
+  // A proof for another author's message is not theirs to show.
+  expect(
+    conversionLine(rows, new Map([[hex("a"), { by: viewer, name: "launch" }]])),
+  ).toBeUndefined();
 });
 
 it("names the channel from the stored conversion, never from the message's own tag", () => {
-  const command = "c".repeat(64);
   const event = finalizeEvent(
-    {
-      ...conversionNotice(id, command, "wrong-name"),
-      created_at: 100,
-    },
+    { ...conversionNoticeTemplate(id, "wrong-name"), created_at: 100 },
     key,
   );
   const [row] = foldMessages(id, relayAuthor, [event]);
   assert.exists(row);
   // The tag's name is not even kept.
-  expect(row.conversion).toEqual({ command });
+  expect(row.conversion).toEqual({});
   const line = conversionLine(
     [row],
-    new Map([[command, { by: viewer, name: "launch" }]]),
+    new Map([[event.id, { by: viewer, name: "launch" }]]),
   );
   expect(line).toEqual({ id: event.id, name: "launch" });
-  // One wording, with a colon, in the line and in the fallback message.
+  // One wording, with a colon, in the line and in the message's own text.
   const [marked] = withConversionLine([row], line);
   assert.exists(marked);
   expect(conversionDescription(marked, new Map(), viewer).text).toBe(
@@ -271,63 +340,19 @@ it("names the channel from the stored conversion, never from the message's own t
   expect(withConversionLine([row], undefined)).toEqual([row]);
   expect(isNoteRow(row)).toBe(false);
   expect(isNoteRow(marked)).toBe(true);
-  expect(conversionNotice(id, command, "launch").content).toBe(
-    "I changed this conversation to a private channel: launch",
-  );
-});
-
-it("publishes the conversion only once its notice is in storage", async () => {
-  const user = userEvent.setup();
-  let stored = () => {};
-  const saving = new Promise<void>((resolve) => {
-    stored = resolve;
-  });
-  const { session, publish, held } = setup(true, false, { saving });
-  render(<ConvertDirectMessage session={session} id={id} close={() => {}} />);
-  await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
-  await user.click(screen.getByRole("button", { name: "Convert to channel" }));
-  // Signed and queued, but its save is still running: nothing is published.
-  await waitFor(() => expect(held).toHaveLength(1));
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(publish).not.toHaveBeenCalled();
-  stored();
-  await waitFor(() => expect(publish).toHaveBeenCalledOnce());
-  await waitFor(() => expect(held[0]?.published).toBe(true));
-});
-
-it("converts nothing when its notice cannot be saved, and offers another try", async () => {
-  const user = userEvent.setup();
-  const saving = Promise.reject(new Error("disk full"));
-  saving.catch(() => {});
-  const { session, publish, held, dismiss } = setup(true, false, { saving });
-  const close = vi.fn();
-  render(<ConvertDirectMessage session={session} id={id} close={close} />);
-  await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
-  await user.click(screen.getByRole("button", { name: "Convert to channel" }));
-  expect(await screen.findByText(/nothing was converted/)).toBeVisible();
-  // The conversion cannot be undone, so it was never published.
-  expect(publish).not.toHaveBeenCalled();
-  expect(held[0]?.published).toBe(false);
-  expect(dismiss).toHaveBeenCalledWith("held-0");
-  // Still open, with the button ready for another attempt.
-  expect(close).not.toHaveBeenCalled();
-  expect(
-    screen.getByRole("button", { name: "Convert to channel" }),
-  ).toBeEnabled();
 });
 
 it("closes when another member converted first, leaving no button that repeats the refusal", async () => {
   const user = userEvent.setup();
-  const { session, held, dismiss } = setup(true, false, { refuse: true });
+  const { session, publish } = setup(true, false, { refuse: true });
   const close = vi.fn();
   render(<ConvertDirectMessage session={session} id={id} close={close} />);
   await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
   await user.click(screen.getByRole("button", { name: "Convert to channel" }));
   await waitFor(() => expect(close).toHaveBeenCalled());
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  // Refused, so its notice is dropped, not posted.
-  expect(held[0]?.published).toBe(false);
-  expect(dismiss).toHaveBeenCalledWith("held-0");
+  // Refused whole: the notice went nowhere else.
+  expect(publish).toHaveBeenCalledOnce();
 });
 
 it("closes when the conversation becomes a channel while the dialog is open", async () => {
@@ -340,190 +365,68 @@ it("closes when the conversation becomes a channel while the dialog is open", as
   expect(publish).not.toHaveBeenCalled();
 });
 
-it("after a restart, sends a saved notice whose conversion landed and drops one whose did not", async () => {
-  const saved = (eventId: string, command: string) => ({
-    held: true as const,
-    delivery: "failed" as const,
-    event: {
-      id: eventId,
-      pubkey: viewer,
-      created_at: 1,
-      kind: 9,
-      content: "",
-      tags: [
-        ["h", id],
-        ["conversion", command, "launch"],
-      ],
-    },
-  });
-  const send = vi.fn((_input: EventTemplate) => "fresh");
-  const dismiss = vi.fn(async (_id: string) => {});
-  const settle = settleConversionNotices(
-    {
-      ready: async () => {},
-      snapshot: () => [
-        saved("landed", "c".repeat(64)),
-        saved("lost", "d".repeat(64)),
-      ],
-      send,
-      dismiss,
-    },
-    viewer,
-    async (_channel, command) =>
-      command === "c".repeat(64) ? { by: viewer } : undefined,
-  );
-  vi.useFakeTimers();
-  // The landed one is sent at once, as a new copy: the saved one may be
-  // older than the relay takes, and was never published. The missing one may
-  // still be in flight from just before the restart, so it is kept and asked
-  // about again.
-  expect(await settle.again()).toBe(false);
-  expect(send.mock.calls.map(([sent]) => sent.tags)).toEqual([
-    [
-      ["h", id],
-      ["conversion", "c".repeat(64), "launch"],
-    ],
-  ]);
-  expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual(["landed"]);
-  await vi.advanceTimersByTimeAsync(IN_FLIGHT_MS);
-  expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual([
-    "landed",
-    "lost",
-  ]);
-  settle.stop();
-});
-
-it("after a restart, sends a notice whose conversion shows up on a later read", async () => {
-  const send = vi.fn((_input: EventTemplate) => "fresh");
-  const dismiss = vi.fn(async (_id: string) => {});
-  let landed = false;
-  const settle = settleConversionNotices(
-    {
-      ready: async () => {},
-      snapshot: () => [
-        {
-          held: true as const,
-          delivery: "failed" as const,
-          event: {
-            id: "late",
-            pubkey: viewer,
-            created_at: 1,
-            kind: 9,
-            content: "",
-            tags: [
-              ["h", id],
-              ["conversion", "c".repeat(64), "launch"],
-            ],
-          },
-        },
-      ],
-      send,
-      dismiss,
-    },
-    viewer,
-    async () => (landed ? { by: viewer } : undefined),
-  );
-  // The first read finds no conversion yet: neither sent nor dropped.
-  expect(await settle.again()).toBe(false);
-  expect(send).not.toHaveBeenCalled();
-  expect(dismiss).not.toHaveBeenCalled();
-  // A refresh, once the relay has it, sends it exactly once.
-  landed = true;
-  expect(await settle.again()).toBe(true);
-  expect(await settle.again()).toBe(true);
-  expect(send).toHaveBeenCalledOnce();
-  expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual(["late"]);
-  settle.stop();
-});
-
-it("posts a new copy of a notice whose held attempt timed out before the conversion was confirmed", () => {
-  const command = "c".repeat(64);
-  const template = conversionNotice(id, command, "launch");
-  const queued = (eventId: string, delivery: "sending" | "failed") => ({
-    held: true as const,
-    delivery,
-    event: { ...template, id: eventId, pubkey: viewer, created_at: 1 },
-  });
-  const run = (items: ReturnType<typeof queued>[]) => {
-    const send = vi.fn((_input: EventTemplate) => "fresh");
-    const dismiss = vi.fn(async (_id: string) => {});
-    const hold = { id: "held", release: vi.fn(), refuse: vi.fn() };
-    postConversionNotice(
-      { snapshot: () => items, send, dismiss } as never,
-      template,
-      hold,
-    );
-    return { send, dismiss, hold };
-  };
-  // Still held: releasing it is all it needs.
-  const live = run([queued("held", "sending")]);
-  expect(live.hold.release).toHaveBeenCalledOnce();
-  expect(live.send).not.toHaveBeenCalled();
-  expect(live.dismiss).not.toHaveBeenCalled();
-  // Timed out while held: releasing would send nothing, so a copy replaces it.
-  const expired = run([queued("held", "failed")]);
-  expect(expired.hold.release).not.toHaveBeenCalled();
-  expect(expired.hold.refuse).toHaveBeenCalledOnce();
-  expect(expired.send).toHaveBeenCalledExactlyOnceWith(template);
-  expect(expired.dismiss).toHaveBeenCalledExactlyOnceWith("held");
-  // A copy already on its way is the one: no second line.
-  const copied = run([
-    queued("held", "failed"),
-    { ...queued("fresh", "sending"), held: undefined as never },
-  ]);
-  expect(copied.send).not.toHaveBeenCalled();
-  expect(copied.dismiss).toHaveBeenCalledExactlyOnceWith("held");
-});
-
-it("still posts the notice when the dialog closes on an uncertain conversion that landed", async () => {
+it("checks, without converting twice, when the answer to a conversion was lost", async () => {
   const user = userEvent.setup();
-  const { session, held, dismiss } = setup(true, true);
-  render(<ConvertDirectMessage session={session} id={id} close={() => {}} />);
+  const { session, publish, stored } = setup(true, true);
+  const close = vi.fn();
+  const converted = vi.fn();
+  render(
+    <ConvertDirectMessage
+      session={session}
+      id={id}
+      close={close}
+      onConverted={converted}
+    />,
+  );
   await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
   await user.click(screen.getByRole("button", { name: "Convert to channel" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "may have gone through",
   );
-  // Uncertain: saved and held, neither published nor dropped.
-  expect(held).toHaveLength(1);
-  expect(held[0]?.published).toBe(false);
-  await user.click(screen.getByRole("button", { name: "Cancel" }));
-  await waitFor(() => expect(held[0]?.published).toBe(true));
-  expect(dismiss).not.toHaveBeenCalled();
+  // It did: converting again finds the stored conversion and its notice.
+  await user.click(screen.getByRole("button", { name: "Convert to channel" }));
+  await waitFor(() => expect(close).toHaveBeenCalled());
+  expect(publish).toHaveBeenCalledOnce();
+  expect(stored).toHaveLength(1);
+  // Reported as the viewer's own conversion, not somebody else's.
+  expect(converted).toHaveBeenCalledOnce();
 });
 
-it("still posts the notice when a retry under another name finds it already converted", async () => {
+it("says it is already converted when a retry uses another name", async () => {
   const user = userEvent.setup();
-  const { session, held, dismiss, publish } = setup(true, true);
+  const { session, publish } = setup(true, true);
   const close = vi.fn();
-  render(<ConvertDirectMessage session={session} id={id} close={close} />);
+  const converted = vi.fn();
+  render(
+    <ConvertDirectMessage
+      session={session}
+      id={id}
+      close={close}
+      onConverted={converted}
+    />,
+  );
   const name = screen.getByRole("textbox", { name: /Name/ });
   await user.type(name, "launch");
   await user.click(screen.getByRole("button", { name: "Convert to channel" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "may have gone through",
   );
-  expect(held[0]?.published).toBe(false);
-  // The first attempt did convert it. Trying again under another name is
-  // told so, which says nothing against the first attempt's notice.
   await user.clear(name);
   await user.type(name, "other");
   await user.click(screen.getByRole("button", { name: "Convert to channel" }));
   await waitFor(() => expect(close).toHaveBeenCalled());
   expect(publish).toHaveBeenCalledOnce();
-  await waitFor(() => expect(held[0]?.published).toBe(true));
-  expect(dismiss).not.toHaveBeenCalled();
+  expect(converted).not.toHaveBeenCalled();
 });
 
 it("keeps the conversion line out of message groups and Up-arrow edit", () => {
-  const command = "c".repeat(64);
   const fold = (content: string, at: number, tags: string[][]) =>
     foldMessages(id, relayAuthor, [
       finalizeEvent({ kind: 9, content, tags, created_at: at }, key),
     ])[0];
   const notice = fold("I changed…", 100, [
     ["h", id],
-    ["conversion", command, "launch"],
+    ["conversion", "launch"],
   ]);
   const next = fold("welcome", 130, [["h", id]]);
   assert.exists(notice);
@@ -546,25 +449,26 @@ it("keeps the conversion line out of message groups and Up-arrow edit", () => {
   expect(lastEditableMessage(composer, [notice])).toBeUndefined();
 });
 
-it("asks proofs only for real command ids, so junk tags cannot mask the line", () => {
-  const row = (rowId: string, command: string) =>
+it("asks proofs only for a few stored messages, so tagged messages cannot ask without limit", () => {
+  const row = (rowId: string, tagged = true) =>
     ({
       id: rowId,
       authorId: others[0],
-      conversion: { command },
+      ...(tagged ? { conversion: {} } : {}),
     }) as ChannelMessage;
-  const real = { ...row("real", "c".repeat(64)), authorId: viewer };
-  const claims = conversionClaims([
-    row("a", "not-an-id"),
-    row("b", "C".repeat(64)),
-    row("c", "c".repeat(63)),
-    real,
-  ]);
-  expect(claims).toEqual([{ command: "c".repeat(64), by: viewer }]);
+  expect(
+    conversionClaims([
+      row("local-draft"),
+      row(hex("a"), false),
+      row(hex("b")),
+      row(hex("c")),
+      row(hex("d")),
+      row(hex("e")),
+    ]),
+  ).toEqual([hex("b"), hex("c"), hex("d")]);
 });
 
 it("asks again for an unproven conversion line when the relay can answer", async () => {
-  const command = "c".repeat(64);
   let epoch = 0;
   const listeners = new Set<() => void>();
   let online = false;
@@ -583,7 +487,7 @@ it("asks again for an unproven conversion line when the relay can answer", async
     },
   } as unknown as Parameters<typeof useConversionLine>[0];
   const rows = [
-    { id: "real", authorId: viewer, conversion: { command } } as ChannelMessage,
+    { id: hex("c"), authorId: viewer, conversion: {} } as ChannelMessage,
   ];
   const { result } = renderHook(() => useConversionLine(session, id, rows));
   await waitFor(() => expect(conversionProof).toHaveBeenCalledOnce());
@@ -595,6 +499,6 @@ it("asks again for an unproven conversion line when the relay can answer", async
     for (const listener of listeners) listener();
   });
   await waitFor(() =>
-    expect(result.current).toEqual({ id: "real", name: "launch" }),
+    expect(result.current).toEqual({ id: hex("c"), name: "launch" }),
   );
 });

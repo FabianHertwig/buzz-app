@@ -7,18 +7,18 @@ import { conversionClaims, conversionLine } from "./membership-rows";
 const none: ReadonlyMap<string, ConversionProof> = new Map();
 const idle = () => () => {};
 
-/** The message to show as the channel's conversion line, with the name its
- * command signed, once the stored
- * conversion command it names proves its author converted this channel.
- * Until then, and for any other tagged message, it is an ordinary message. */
+/** The message to show as the channel's conversion line, with the name the
+ * conversion signed, once a stored conversion by its author is found to
+ * carry it. Until then, and for any other tagged message, it is an ordinary
+ * message. */
 export function useConversionLine(
   session: Pick<RelaySession, "channelDetails">,
   channelId: string,
   rows: readonly ChannelMessage[],
 ) {
   const claims = useMemo(() => conversionClaims(rows), [rows]);
-  // Stable while the same commands are loaded, so scrolling asks nothing new.
-  const key = claims.map(({ command }) => command).join(",");
+  // Stable while the same notices are loaded, so scrolling asks nothing new.
+  const key = claims.join(",");
   const [proven, setProven] = useState<{
     key: string;
     by: ReadonlyMap<string, ConversionProof>;
@@ -36,11 +36,11 @@ export function useConversionLine(
     if (!key || !prove) return;
     const controller = new AbortController();
     void Promise.all(
-      key.split(",").map(async (command) => {
-        const proof = await prove(channelId, command, controller.signal).catch(
+      key.split(",").map(async (notice) => {
+        const proof = await prove(channelId, notice, controller.signal).catch(
           () => undefined,
         );
-        return proof ? ([command, proof] as const) : undefined;
+        return proof ? ([notice, proof] as const) : undefined;
       }),
     ).then((found) => {
       if (!controller.signal.aborted)

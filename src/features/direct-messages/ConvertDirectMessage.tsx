@@ -13,13 +13,7 @@ import {
   canonicalDetailsName,
   detailsDraftErrors,
 } from "../relay/channel-details-protocol";
-import {
-  adoptConversionNotice,
-  conversionNotice,
-  postConversionNotice,
-} from "../relay/conversion-notice";
 import { viewerMember } from "../relay/membership";
-import { PublishRejected } from "../relay/outbox";
 import { channelIcon } from "../channels/channel-icon";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
@@ -84,37 +78,10 @@ export function ConvertDirectMessage({
   useEffect(() => {
     const controller = new AbortController();
     lifetime.current = controller;
-    return () => {
-      controller.abort();
-      leave.current();
-    };
+    return () => controller.abort();
   }, []);
 
-  // The notice is saved before the conversion is published and held until the
-  // relay confirms it, so a restart in between still posts it (or drops it).
-  const notice = useRef<{
-    id: string;
-    release(): void;
-    refuse(): void;
-  }>(undefined);
-  // Leaving with the result unknown: the stored conversion decides, not us.
-  const handOffNotice = () => {
-    const pending = notice.current;
-    notice.current = undefined;
-    if (pending && session.outbox)
-      adoptConversionNotice(session.outbox, pending);
-  };
-  const leave = useRef(handOffNotice);
-  leave.current = handOffNotice;
-  const dropNotice = () => {
-    const pending = notice.current;
-    notice.current = undefined;
-    if (!pending) return;
-    pending.refuse();
-    void session.outbox?.dismiss(pending.id).catch(() => {});
-  };
-  // Someone else converted it while this dialog was open. An attempt of our
-  // own, in flight or uncertain, settles itself.
+  // Someone else converted it while this dialog was open.
   const channels = session.channels;
   const stillDirectMessage = useSyncExternalStore(
     (changed) => channels.subscribeList(changed, { traffic: false }),
@@ -122,88 +89,32 @@ export function ConvertDirectMessage({
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: only the conversation changing, or our own attempt ending, decides
   useEffect(() => {
-    if (stillDirectMessage || busy || completed.current || notice.current)
-      return;
+    if (stillDirectMessage || busy || completed.current) return;
     notify(new AlreadyConverted().message, "info");
     setOpen(false);
   }, [stillDirectMessage, busy]);
   const convert = async () => {
     const controller = lifetime.current;
     const run = session.channelDetails.convertDirectMessage;
-    const outbox = session.outbox;
     if (!controller || controller.signal.aborted || signal?.aborted || busy)
       return;
     setEdited(true);
     if (nameError || !run) return;
-    if (!outbox?.supports(9)) {
-      setError("Messages can’t be sent on this connection. Try again later.");
-      return;
-    }
     const active = AbortSignal.any([
       controller.signal,
       ...(signal ? [signal] : []),
     ]);
     setBusy(true);
     setError("");
-    // Whether the held notice belongs to the command this attempt signed. One
-    // left by an earlier attempt names a command whose result is unknown.
-    let signedHere = false;
     try {
-      const command = await run(id, channelName, active, async (command) => {
-        // A second attempt signs a new command with its own notice. The
-        // first one's conversion may still have landed: the stored
-        // conversion decides whether its notice is sent.
-        handOffNotice();
-        if (!outbox.sendHeld) return;
-        let release = () => {};
-        let refuse = () => {};
-        const confirmed = new Promise<void>((resolve, reject) => {
-          release = resolve;
-          refuse = () => reject(new Error("Not converted."));
-        });
-        confirmed.catch(() => {});
-        const template = conversionNotice(id, command, channelName);
-        const receipt = outbox.sendHeldWithReceipt?.(template, () => confirmed);
-        notice.current = {
-          id: receipt?.id ?? outbox.sendHeld(template, () => confirmed),
-          release,
-          refuse,
-        };
-        signedHere = true;
-        // In storage before the conversion is published, so stopping in
-        // between cannot lose the explanation. A save that fails stops here:
-        // the conversion cannot be undone, and its notice would never send.
-        try {
-          await receipt?.persisted;
-        } catch {
-          dropNotice();
-          throw new Error(
-            "Couldn’t save on this device, so nothing was converted. Try again.",
-          );
-        }
-      });
-      // Converted. Without a notice of this attempt, an earlier attempt
-      // converted it or the host has no held sends; one whose held attempt
-      // timed out meanwhile is posted again.
-      postConversionNotice(
-        outbox,
-        conversionNotice(id, command, channelName),
-        notice.current,
-      );
-      notice.current = undefined;
+      // One write: the relay stores the conversion and the message that
+      // explains it together, or neither.
+      await run(id, channelName, active);
       if (active.aborted) return;
       notify("Converted to channel.", "success");
       completed.current = true;
       setOpen(false);
     } catch (reason) {
-      // Only a refusal means no conversion. An uncertain result keeps the
-      // notice held: converting again checks, then releases or replaces it,
-      // and leaving hands it to the check against the stored conversion.
-      // A refusal answers only for the command signed here. Finding the
-      // conversation already converted says nothing about an earlier
-      // attempt's command, which may be the one that converted it.
-      if (reason instanceof PublishRejected && signedHere) dropNotice();
-      else if (reason instanceof AlreadyConverted) handOffNotice();
       if (active.aborted) return;
       // Nothing is left to convert: leave, don't offer a button that can
       // only repeat the refusal.
@@ -221,9 +132,7 @@ export function ConvertDirectMessage({
     <Dialog
       open={open}
       onOpenChange={(open) => {
-        if (open) return;
-        handOffNotice();
-        setOpen(false);
+        if (!open) setOpen(false);
       }}
       onOpenChangeComplete={(open) => {
         if (open) return;
@@ -239,13 +148,7 @@ export function ConvertDirectMessage({
       description="Change this conversation to a private channel. It keeps its history and members. People added later can read the full history. This can’t be undone."
       actions={
         <>
-          <Button
-            onClick={() => {
-              handOffNotice();
-              setOpen(false);
-            }}
-            disabled={busy}
-          >
+          <Button onClick={() => setOpen(false)} disabled={busy}>
             Cancel
           </Button>
           <Button

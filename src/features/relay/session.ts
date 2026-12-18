@@ -186,7 +186,6 @@ import {
   type OutboxStorage,
   type OutgoingEvent,
 } from "./outbox";
-import { settleConversionNotices } from "./conversion-notice";
 import { relayPartition, transportPartition } from "./partition";
 import { communityGifs } from "./gifs";
 import { createThreadFollowSync } from "./follow-manager";
@@ -1754,7 +1753,6 @@ export function createRelaySession(
   );
   /** Recency's reclassification subscriptions; see unread below. */
   const stopActivityQuiet: (() => void)[] = [];
-  let resettleConversions = () => {};
   /** When the last full channel-list read completed, whatever started it. */
   let rosterReadAt = 0;
   const channels = createChannelStore(
@@ -1847,6 +1845,8 @@ export function createRelaySession(
   const details = createChannelDetails({
     reader: transport && !options.cachedOnly ? requests.reader : undefined,
     writer: transport?.channelDetails,
+    // Signed, never queued: the conversion carries it to the relay.
+    messages: writer?.kinds && !writer.kinds.includes(9) ? undefined : writer,
     labels: transport?.channelIdentity === true,
     directMessageConversion: transport?.directMessageConversion === true,
     viewer: transport?.viewer ?? "",
@@ -1854,8 +1854,6 @@ export function createRelaySession(
     canAccess: (id) => !closed && channels.canParticipate(id),
     acceptDiscovery: (events) => channels.acceptDiscovery(events),
   });
-  // A conversion notice saved before its conversion, then stranded by a restart.
-  const prove = details.capability.conversionProof;
   // Channels are listed: a proof refused for want of access can be read now.
   let listed = false;
   stopActivityQuiet.push(
@@ -1868,23 +1866,6 @@ export function createRelaySession(
       { traffic: false },
     ),
   );
-  if (writes?.outbox && transport && prove) {
-    const settle = settleConversionNotices(
-      writes.outbox,
-      transport.viewer,
-      prove,
-    );
-    // The proof needs this channel listed and the relay reachable; ask again
-    // as the list fills in and after a reconnect. Nothing undecided is no read.
-    const attempt = () => void settle.again().catch(() => {});
-    // A reconnect need not change the list.
-    resettleConversions = attempt;
-    stopActivityQuiet.push(
-      channels.queries.subscribeList(attempt, { traffic: false }),
-      settle.stop,
-    );
-    attempt();
-  }
   const lifecycle = createChannelLifecycle({
     reader: transport && !options.cachedOnly ? requests.reader : undefined,
     writer: transport?.channelLifecycle,
@@ -5810,9 +5791,7 @@ export function createRelaySession(
       // The relay's list reads `since` on every reconnect: a resumed
       // stream's replay never reaches its rows.
       relayBinding?.reconnect();
-      // Held conversion notices and unproven conversion lines were waiting
-      // for the relay to answer.
-      resettleConversions();
+      // Unproven conversion lines were waiting for the relay to answer.
       details.retryConversionProofs();
       // Only while this same connection is still up.
       if (generation === liveGeneration && memoryConnected)
