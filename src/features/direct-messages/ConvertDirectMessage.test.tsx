@@ -294,6 +294,27 @@ it("publishes the conversion only once its notice is in storage", async () => {
   await waitFor(() => expect(held[0]?.published).toBe(true));
 });
 
+it("converts nothing when its notice cannot be saved, and offers another try", async () => {
+  const user = userEvent.setup();
+  const saving = Promise.reject(new Error("disk full"));
+  saving.catch(() => {});
+  const { session, publish, held, dismiss } = setup(true, false, { saving });
+  const close = vi.fn();
+  render(<ConvertDirectMessage session={session} id={id} close={close} />);
+  await user.type(screen.getByRole("textbox", { name: /Name/ }), "launch");
+  await user.click(screen.getByRole("button", { name: "Convert to channel" }));
+  expect(await screen.findByText(/nothing was converted/)).toBeVisible();
+  // The conversion cannot be undone, so it was never published.
+  expect(publish).not.toHaveBeenCalled();
+  expect(held[0]?.published).toBe(false);
+  expect(dismiss).toHaveBeenCalledWith("held-0");
+  // Still open, with the button ready for another attempt.
+  expect(close).not.toHaveBeenCalled();
+  expect(
+    screen.getByRole("button", { name: "Convert to channel" }),
+  ).toBeEnabled();
+});
+
 it("closes when another member converted first, leaving no button that repeats the refusal", async () => {
   const user = userEvent.setup();
   const { session, held, dismiss } = setup(true, false, { refuse: true });

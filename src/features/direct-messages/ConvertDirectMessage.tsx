@@ -165,9 +165,16 @@ export function ConvertDirectMessage({
           refuse,
         };
         // In storage before the conversion is published, so stopping in
-        // between cannot lose the explanation. A device that cannot save
-        // still converts; its notice then lives only as long as this window.
-        await receipt?.persisted.catch(() => {});
+        // between cannot lose the explanation. A save that fails stops here:
+        // the conversion cannot be undone, and its notice would never send.
+        try {
+          await receipt?.persisted;
+        } catch {
+          dropNotice();
+          throw new Error(
+            "Couldn’t save on this device, so nothing was converted. Try again.",
+          );
+        }
       });
       if (notice.current) notice.current.release();
       // Already converted by an earlier attempt, or a host without held sends.
