@@ -239,3 +239,48 @@ test("removing a row from the keyboard keeps focus in the popover", async ({
   ]);
   await expect(remove("Notify partners on Monday")).toBeFocused();
 });
+
+test("a sent chip's long list scrolls from the keyboard", async ({
+  page,
+  app,
+}) => {
+  const published = [];
+  await page.route("**/api/relay/primary/sign", (route) =>
+    route.fulfill({ json: app.sign(route.request().postDataJSON()) }),
+  );
+  await page.route("**/api/relay/primary/publish", async (route) => {
+    const event = route.request().postDataJSON();
+    published.push(event);
+    await route.fulfill({ json: { accepted: true, event_id: event.id } });
+  });
+  await open(page, app);
+  const composer = page.getByRole("textbox", {
+    name: "Message #Alpha",
+    exact: true,
+  });
+  await composer.click();
+  await composer.pressSequentially("Before launch: ");
+  await page.getByRole("button", { name: "Attach checklist" }).click();
+  await expect(
+    composer.getByRole("button", { name: "Checklist, 24 items" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect
+    .poll(() => published.filter((event) => event.kind === 9).length)
+    .toBe(1);
+
+  // The draft is empty now, so the only such chip is the sent one.
+  const sent = page.getByRole("button", { name: "Checklist, 24 items" });
+  await sent.focus();
+  await page.keyboard.press("Enter");
+  const popover = page.getByRole("dialog", { name: "Checklist" });
+  await expect(popover).toBeFocused();
+  const last = popover.getByText("Step 24", { exact: true });
+  await expect(last).not.toBeInViewport();
+  await page.keyboard.press("Tab");
+  await expect(
+    popover.getByRole("list", { name: "Checklist items" }),
+  ).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(last).toBeInViewport();
+});

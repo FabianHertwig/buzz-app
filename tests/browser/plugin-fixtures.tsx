@@ -335,6 +335,34 @@ const chipsFixture: BundledPlugin = {
           note: "That feels long. Do we have a faster path?",
         },
       ];
+      // A checklist long enough to scroll its list.
+      ctx.conversation.registerAccessory({
+        id: "checklist",
+        title: "Checklist",
+        chip: {},
+        component: ({ chips }) =>
+          chips ? (
+            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+              <button
+                type="button"
+                style={{ width: "auto", padding: "2px 10px" }}
+                disabled={chips.list.length > 0}
+                onClick={() =>
+                  chips.insert({
+                    id: "launch-checklist",
+                    label: "Checklist",
+                    items: Array.from({ length: 24 }, (_, index) => ({
+                      id: `step-${index + 1}`,
+                      text: `Step ${index + 1}`,
+                    })),
+                  })
+                }
+              >
+                Attach checklist
+              </button>
+            </div>
+          ) : null,
+      });
       ctx.conversation.registerAccessory({
         id: "comments",
         title: "Comments",

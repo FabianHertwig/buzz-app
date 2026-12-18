@@ -175,7 +175,14 @@ export function PluginChip({
       >
         <PopoverTitle>{token.label}</PopoverTitle>
         {items.length > 0 && (
-          <ul className={styles.items}>
+          <ul
+            className={styles.items}
+            // A read-only list has nothing else to focus, so keyboard users
+            // reach it to scroll the rows past its height.
+            {...(edit
+              ? {}
+              : { tabIndex: 0, "aria-label": `${token.label} items` })}
+          >
             {items.map((item, index) => (
               <li key={item.id} className={styles.item}>
                 <div className={styles.itemContent}>
