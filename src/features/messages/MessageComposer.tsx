@@ -6736,6 +6736,9 @@ function Composer({
           </div>
           {editing.target && (
             <AsideChipRow
+              // A new chip document remounts the row, so a popover left open
+              // from one edit never acts on the next edit's chips.
+              key={`${chipGeneration}:${replacing?.id ?? ""}`}
               tokens={kept}
               registry={extensions?.accessories}
               edit={accessoryCommands.keptEdit}
