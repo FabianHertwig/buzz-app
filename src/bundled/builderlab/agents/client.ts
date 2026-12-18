@@ -235,12 +235,16 @@ export function createAgentClient(
     path: string,
     body: unknown,
     signal: AbortSignal,
+    /** Throws when the request must no longer go out. Reading the sign-in
+     * can take a while, so it runs after that, right before sending. */
+    still?: () => void,
   ): Promise<Record<string, unknown>> {
     signal.throwIfAborted();
     const credential = await remoteCredential(
       signal,
       path === "cancel-agent-turn",
     );
+    still?.();
     let response: HostResponse;
     try {
       response = await session.request(credential, {
@@ -942,12 +946,14 @@ export function createAgentClient(
     /** Gives Beekeeper the call's result under `lease`. False when the lease
      * no longer holds, as after it ran out or the agent's turn stopped: a
      * later claim of the call, if any, settles it. Repeating a settlement
-     * whose answer was lost is safe. */
+     * whose answer was lost is safe. `still` throws when the result must
+     * no longer be sent, as after the call's deadline. */
     async settleToolCall(
       agent: Readonly<{ pubkey: string; community: string }>,
       call: Pick<ToolCallClaim, "id" | "lease">,
       result: Readonly<{ text: string; isError: boolean }>,
       signal: AbortSignal,
+      still?: () => void,
     ): Promise<boolean> {
       try {
         await request(
@@ -961,6 +967,7 @@ export function createAgentClient(
             is_error: result.isError,
           },
           signal,
+          still,
         );
         return true;
       } catch (error) {
@@ -972,7 +979,8 @@ export function createAgentClient(
     /** Has Beekeeper sign `event` as the agent and post it once for
      * `operation`: asked again with the same operation and event, it answers
      * the first signed event and posts nothing more. Rejects while Beekeeper
-     * cannot yet confirm the post; ask again later with the same input. */
+     * cannot yet confirm the post; ask again later with the same input.
+     * `still` throws when the message must no longer be sent. */
     async publishToolMessage(
       input: Readonly<{
         pubkey: string;
@@ -981,6 +989,7 @@ export function createAgentClient(
         event: Template;
       }>,
       signal: AbortSignal,
+      still?: () => void,
     ): Promise<BuzzEvent> {
       const result = await request(
         "publish-hosted-review-callback",
@@ -991,6 +1000,7 @@ export function createAgentClient(
           event: input.event,
         },
         signal,
+        still,
       );
       const { event } = result;
       if (result.status === "confirmed" && event && typeof event === "object")

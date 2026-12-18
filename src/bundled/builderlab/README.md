@@ -127,7 +127,8 @@ the plugin knows what an agent may call before its first call. The list is
 kept per agent and community and ends with the sign-in or connection that
 gave it, also when only the sign-in at the agent's own server ends. It is
 empty for an agent whose community is not selected, whose calls are not
-claimed; an agent Beekeeper does not serve is not asked again and has none. A tool's image without text is reported as an
+claimed; an agent Beekeeper does not serve is not asked again and has none. A running tool's post and its result are not sent
+after the call's deadline. A tool's image without text is reported as an
 error, because Beekeeper takes text only. A server without these routes is not asked
 again for that sign-in.
 Beekeeper accepts an owner proof only from the Buzz key bound to the signed-in

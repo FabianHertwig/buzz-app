@@ -100,16 +100,26 @@ async function fixture() {
   const roster = {
     channels: [{ id: "channel-1" }] as object[],
     state: "verified",
+    coverage: undefined as "partial" | undefined,
   };
   const rosterWatchers = new Set<() => void>();
-  const discover = (channels: object[], state = "verified") => {
+  const discover = (
+    channels: object[],
+    state = "verified",
+    coverage?: "partial",
+  ) => {
     roster.channels = channels;
     roster.state = state;
+    roster.coverage = coverage;
     for (const watcher of rosterWatchers) watcher();
   };
   const connect = () => ({
     channels: {
-      list: () => ({ status: "ready", channels: roster.channels }),
+      list: () => ({
+        status: "ready",
+        channels: roster.channels,
+        ...(roster.coverage ? { coverage: roster.coverage } : {}),
+      }),
       subscribeList: (watcher: () => void) => {
         rosterWatchers.add(watcher);
         return () => rosterWatchers.delete(watcher);
@@ -211,6 +221,7 @@ it("runs a claimed call as its agent and settles it under the claim's lease", as
     expect.objectContaining({ id: "call-1", lease: "lease-1" }),
     { text: "done", isError: false },
     expect.any(AbortSignal),
+    expect.any(Function),
   );
   stop();
 });
@@ -238,6 +249,7 @@ it("repeats a lost claim under its id and settles a long call with its newest le
     expect.objectContaining({ lease: "lease-2" }),
     { text: "linked", isError: false },
     expect.any(AbortSignal),
+    expect.any(Function),
   );
   stop();
 });
@@ -253,6 +265,7 @@ it("reports a tool failure, and leaves a call that sign-out stopped for a later 
     expect.objectContaining({ lease: "lease-1" }),
     { text: "No task here", isError: true },
     expect.any(AbortSignal),
+    expect.any(Function),
   );
 
   const reply = deferred<string>();
@@ -455,6 +468,7 @@ it("claims again when the connection changes, and runs the call only after its s
     expect.objectContaining({ lease: "lease-2" }),
     { text: "done", isError: false },
     expect.any(AbortSignal),
+    expect.any(Function),
   );
   stop();
 });
@@ -515,6 +529,56 @@ it("asks again for an unconfirmed message with the same operation until it is co
   const asked = h.publishToolMessage.mock.calls.length;
   await vi.advanceTimersByTimeAsync(60_000);
   expect(h.publishToolMessage).toHaveBeenCalledTimes(asked);
+});
+
+it("sends no post and no result of a running tool after its call's deadline, also when the timer is late", async () => {
+  const h = await fixture();
+  const reply = deferred<string>();
+  h.callHostedTool.mockReturnValueOnce(reply.promise);
+  h.claimToolCall.mockResolvedValueOnce(claimed("lease-1"));
+  const event = { kind: 9, content: "Done", tags: [["h", "channel-1"]] };
+  h.publishToolMessage.mockResolvedValue({
+    ...event,
+    id: "posted",
+    pubkey: agent.pubkey,
+  } as never);
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.callHostedTool).toHaveBeenCalledTimes(1);
+  // The device sleeps past the deadline: its wall clock moves and no timer
+  // has run yet.
+  vi.setSystemTime(Date.now() + 200_000);
+  const post = (operation: string) =>
+    h.tools.remote.publish({
+      pubkey: agent.pubkey,
+      community: agent.relay,
+      operation,
+      event,
+      signal: new AbortController().signal,
+    });
+  await expect(post("call-1:0")).rejects.toThrow("The tool call is over.");
+  expect(h.publishToolMessage).not.toHaveBeenCalled();
+  // A message the host queued has its own lifetime.
+  await post("message:example.plugin:1");
+  expect(h.publishToolMessage).toHaveBeenCalledTimes(1);
+  reply.resolve("done");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.settleToolCall).not.toHaveBeenCalled();
+  stop();
+});
+
+it("waits for a channel that a roster cut short does not list", async () => {
+  const h = await fixture();
+  h.discover([], "verified", "partial");
+  h.claimToolCall.mockResolvedValueOnce(claimed("lease-1"));
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(h.callHostedTool).not.toHaveBeenCalled();
+  expect(h.settleToolCall).not.toHaveBeenCalled();
+  h.discover([{ id: "channel-1" }], "verified", "partial");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.callHostedTool).toHaveBeenCalledTimes(1);
+  stop();
 });
 
 it("asks each agent's own community's server, and a server without the routes stops only its own agents", async () => {
@@ -689,6 +753,7 @@ it("settles with the server that issued the lease when the community's server ch
     expect.objectContaining({ lease: "lease-1" }),
     { text: "done", isError: false },
     expect.any(AbortSignal),
+    expect.any(Function),
   );
   stop();
 });
@@ -714,6 +779,7 @@ it("waits for the connection to find the call's channel before it runs the tool"
     expect.objectContaining({ lease: "lease-1" }),
     { text: "done", isError: false },
     expect.any(AbortSignal),
+    expect.any(Function),
   );
   // The device sleeps past the deadline while a call waits: the monotonic
   // clock stood still, and the call is over all the same.
@@ -793,6 +859,7 @@ it("waits for a run that an earlier activation of the plugin left to end", async
     expect.objectContaining({ lease: "lease-2" }),
     { text: "done", isError: false },
     expect.any(AbortSignal),
+    expect.any(Function),
   );
   stop();
 });
