@@ -41,6 +41,7 @@ function world(setup: Record<string, Community>) {
   const held = new Set<() => void>();
   const lists = new Map<string, Set<() => void>>();
   const lookups: string[] = [];
+  const lookupSignals: AbortSignal[] = [];
   let finishLookup = () => {};
   const lookupHeld = new Promise<void>((resolve) => {
     finishLookup = resolve;
@@ -51,8 +52,12 @@ function world(setup: Record<string, Community>) {
     return {
       channels: {
         ...(community().lookup && {
-          async resolve(ids: readonly string[]) {
+          async resolve(
+            ids: readonly string[],
+            options?: { signal?: AbortSignal },
+          ) {
             lookups.push(origin);
+            if (options?.signal) lookupSignals.push(options.signal);
             if (community().lookup === "fails")
               throw new Error("Lookup failed");
             if (community().lookup === "held") await lookupHeld;
@@ -156,6 +161,7 @@ function world(setup: Record<string, Community>) {
     communities,
     reads,
     lookups,
+    lookupSignals,
     /** A held channel lookup answers. */
     finishLookup: () => finishLookup(),
     /** Listeners following each session's channel list. */
@@ -281,6 +287,59 @@ it("reads nothing after a cancelled channel lookup answers", async () => {
   t.finishLookup();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(t.reads).toEqual([]);
+});
+
+it.each(["live", "disconnected"] as const)(
+  "answers from a %s replacement of the session its channel lookup ran in",
+  async (replacement) => {
+    const first = world({
+      [here]: { channels: [], lookup: "held", answer: "absent" },
+      [there]: { channels: ["general"], answer: "found" },
+    });
+    const next = world({
+      [here]: {
+        channels: ["general"],
+        answer: "found",
+        ...(replacement === "disconnected" && {
+          session: "disconnected" as const,
+        }),
+      },
+    });
+    let replaced = false;
+    const communities: LinkCommunities = {
+      ...first.communities,
+      retained: (partition) =>
+        (replaced && partition.communityOrigin === here
+          ? next
+          : first
+        ).communities.retained(partition),
+    };
+    const lookup = look(communities);
+    await vi.waitFor(() => expect(first.lookups).toEqual([here]));
+    replaced = true;
+    first.held();
+    first.finishLookup();
+    await expect(lookup).resolves.toMatchObject({
+      here: replacement === "live" ? "found" : "incomplete",
+    });
+    // Nothing is read through the session that was replaced.
+    expect(first.reads).not.toContain(here);
+    expect(next.reads).toEqual(replacement === "live" ? [here] : []);
+  },
+);
+
+it("ends a channel lookup still running at the deadline", async () => {
+  vi.useFakeTimers();
+  const t = world({
+    [here]: { channels: [], lookup: "held" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  const lookup = look(t.communities);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(t.lookupSignals.map((signal) => signal.aborted)).toEqual([false]);
+  await vi.advanceTimersByTimeAsync(1_000);
+  await expect(lookup).resolves.toMatchObject({ here: "incomplete" });
+  expect(t.lookupSignals.map((signal) => signal.aborted)).toEqual([true]);
 });
 
 it("tells a failed read apart from a verified absence", async () => {

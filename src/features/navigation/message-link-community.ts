@@ -189,6 +189,9 @@ export function lookUpLink(
     const watched = new Map<RelaySession, () => void>();
     let here: LinkAnswer | "reading" | undefined;
     let done = false;
+    // Ending the lookup, by its answer or its deadline, ends its requests.
+    const ended = new AbortController();
+    const live = AbortSignal.any([signal, ended.signal]);
     const watch = (relay: RelaySnapshot | undefined) => {
       const session = usable(relay);
       if (session && !watched.has(session))
@@ -198,12 +201,13 @@ export function lookUpLink(
         );
     };
     const read = (session: RelaySession, record: (a: LinkAnswer) => void) =>
-      void readLinkedMessage(session, link, signal, readMs).then((answer) => {
+      void readLinkedMessage(session, link, live, readMs).then((answer) => {
         record(answer);
         evaluate();
       });
     function finish(lookup: LinkLookup) {
       done = true;
+      ended.abort();
       clearTimeout(deadline);
       stopHeld();
       for (const stop of watched.values()) stop();
@@ -230,21 +234,28 @@ export function lookUpLink(
           // open: look the channel up, as opening it does, before missing.
           here = "reading";
           session.channels
-            .resolve([link.channelId], { signal, priority: "foreground" })
+            .resolve([link.channelId], { signal: live, priority: "foreground" })
             .then(
               () => {
-                if (done || signal.aborted) return;
-                if (
-                  listing(communities.retained(scope), link.channelId) ===
-                  "listed"
-                )
+                if (done || live.aborted) return;
+                const relay = communities.retained(scope);
+                const current = usable(relay);
+                if (current !== session) {
+                  // The lookup answered for a session since replaced: ask
+                  // its replacement afresh, or say this community couldn't.
+                  here = current ? undefined : "incomplete";
+                  return evaluate();
+                }
+                const state = listing(relay, link.channelId);
+                if (state === "listed")
                   return read(session, (answer) => {
                     here = answer;
                   });
-                here = "absent";
+                here = state === "unlisted" ? "absent" : "incomplete";
                 evaluate();
               },
               () => {
+                if (done) return;
                 here = "incomplete";
                 evaluate();
               },
