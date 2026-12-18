@@ -579,7 +579,47 @@ async fn admit_app_data(
 }
 
 const PARALLEL_VERIFY_MIN: usize = 16;
+const MAX_VERIFY_WORKERS: usize = 8;
+const MAX_CONCURRENT_VERIFY_CALLS: usize = 4;
+const MAX_VERIFY_CLAIMS: usize = 4096;
+const MAX_VERIFY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SAFE_INTEGER: u64 = (1u64 << 53) - 1;
+
+static VERIFY_CALL_SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+static ACTIVE_VERIFY_HELPERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct VerifyHelperSlot;
+
+impl VerifyHelperSlot {
+    fn try_acquire(limit: usize) -> Option<Self> {
+        let mut current = ACTIVE_VERIFY_HELPERS.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match ACTIVE_VERIFY_HELPERS.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for VerifyHelperSlot {
+    fn drop(&mut self) {
+        ACTIVE_VERIFY_HELPERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn verify_call_slots() -> &'static tokio::sync::Semaphore {
+    VERIFY_CALL_SLOTS.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_VERIFY_CALLS))
+}
 
 fn verify_parallel<T: Sync, F: Fn(&T) -> bool + Sync>(items: &[T], check: F) -> Vec<bool> {
     let len = items.len();
@@ -589,35 +629,82 @@ fn verify_parallel<T: Sync, F: Fn(&T) -> bool + Sync>(items: &[T], check: F) -> 
     let cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    if len < PARALLEL_VERIFY_MIN || cores <= 1 {
+    let max_helpers = cores.saturating_sub(1).min(MAX_VERIFY_WORKERS);
+    if len < PARALLEL_VERIFY_MIN || max_helpers == 0 {
         return items.iter().map(&check).collect();
     }
-    let workers = cores.min(len.div_ceil(PARALLEL_VERIFY_MIN / 2));
+    let workers = (max_helpers + 1).min(len.div_ceil(PARALLEL_VERIFY_MIN / 2));
     if workers <= 1 {
         return items.iter().map(&check).collect();
     }
     let chunk_size = len.div_ceil(workers);
-    let mut results = vec![false; len];
-    let mut input_chunks = items.chunks(chunk_size);
-    let mut output_chunks = results.chunks_mut(chunk_size);
-    let first_in = input_chunks.next();
-    let first_out = output_chunks.next();
+    let results: Vec<std::sync::atomic::AtomicBool> = (0..len)
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
+    let results_ref = results.as_slice();
+    let mut inline_ranges = Vec::new();
+    let mut start = 0usize;
     std::thread::scope(|scope| {
-        for (input_chunk, output_chunk) in input_chunks.zip(output_chunks) {
+        while start < len {
+            let end = (start + chunk_size).min(len);
+            let range = (start, end);
+            start = end;
+            if inline_ranges.is_empty() {
+                inline_ranges.push(range);
+                continue;
+            }
+            let Some(slot) = VerifyHelperSlot::try_acquire(max_helpers) else {
+                inline_ranges.push(range);
+                continue;
+            };
             let check = &check;
-            scope.spawn(move || {
-                for (item, slot) in input_chunk.iter().zip(output_chunk.iter_mut()) {
-                    *slot = check(item);
-                }
-            });
+            let spawned = std::thread::Builder::new()
+                .name("relay-verify".into())
+                .spawn_scoped(scope, move || {
+                    let _slot = slot;
+                    for index in range.0..range.1 {
+                        results_ref[index]
+                            .store(check(&items[index]), std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            if spawned.is_err() {
+                inline_ranges.push(range);
+            }
         }
-        if let (Some(input_chunk), Some(output_chunk)) = (first_in, first_out) {
-            for (item, slot) in input_chunk.iter().zip(output_chunk.iter_mut()) {
-                *slot = check(item);
+        for (chunk_start, chunk_end) in inline_ranges {
+            for index in chunk_start..chunk_end {
+                results_ref[index]
+                    .store(check(&items[index]), std::sync::atomic::Ordering::Relaxed);
             }
         }
     });
     results
+        .into_iter()
+        .map(std::sync::atomic::AtomicBool::into_inner)
+        .collect()
+}
+
+fn signature_claims_bytes(claims: &[SignatureClaim]) -> usize {
+    claims.iter().fold(0usize, |acc, claim| {
+        acc.saturating_add(claim.id.len())
+            .saturating_add(claim.pubkey.len())
+            .saturating_add(claim.sig.len())
+    })
+}
+
+fn event_claims_bytes(events: &[EventClaim]) -> usize {
+    events.iter().fold(0usize, |acc, event| {
+        let tag_bytes = event
+            .tags
+            .iter()
+            .flat_map(|tag| tag.iter())
+            .fold(0usize, |sum, item| sum.saturating_add(item.len()));
+        acc.saturating_add(event.id.len())
+            .saturating_add(event.pubkey.len())
+            .saturating_add(event.sig.len())
+            .saturating_add(event.content.len())
+            .saturating_add(tag_bytes)
+    })
 }
 
 /// An incoming event's signature claim: the webview checks shape and that `id`
@@ -632,6 +719,16 @@ pub(crate) struct SignatureClaim {
 /// BIP-340 checks off the webview's main thread; one result per claim, in order.
 #[tauri::command]
 pub(crate) async fn relay_verify_signatures(claims: Vec<SignatureClaim>) -> Result<Vec<bool>> {
+    if claims.len() > MAX_VERIFY_CLAIMS {
+        return Err("Signature verification request has too many claims".into());
+    }
+    if signature_claims_bytes(&claims) > MAX_VERIFY_BYTES {
+        return Err("Signature verification request is too large".into());
+    }
+    let _permit = verify_call_slots()
+        .acquire()
+        .await
+        .map_err(|_| "Signature verification could not complete")?;
     tauri::async_runtime::spawn_blocking(move || verify_parallel(&claims, signs))
         .await
         .map_err(|_| "Signature verification could not complete".into())
@@ -723,6 +820,16 @@ fn verify_event_claim(claim: &EventClaim) -> bool {
 /// NIP-01 SHA-256 ID and BIP-340 checks off the webview's main thread; one result per event, in order.
 #[tauri::command]
 pub(crate) async fn relay_verify_events(events: Vec<EventClaim>) -> Result<Vec<bool>> {
+    if events.len() > MAX_VERIFY_CLAIMS {
+        return Err("Event verification request has too many events".into());
+    }
+    if event_claims_bytes(&events) > MAX_VERIFY_BYTES {
+        return Err("Event verification request is too large".into());
+    }
+    let _permit = verify_call_slots()
+        .acquire()
+        .await
+        .map_err(|_| "Event verification could not complete")?;
     tauri::async_runtime::spawn_blocking(move || verify_parallel(&events, verify_event_claim))
         .await
         .map_err(|_| "Event verification could not complete".into())

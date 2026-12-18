@@ -5464,6 +5464,87 @@ async fn parallel_native_signature_and_event_verification_preserve_order_and_rej
     assert_eq!(event_results, expected);
 }
 
+#[tokio::test]
+async fn verify_commands_handle_boundary_sizes_and_reject_oversized_batches() {
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::key::Keys;
+
+    let keys = Keys::generate();
+    let make_event = |index: usize, valid: bool| -> EventClaim {
+        let signed = EventBuilder::new(Kind::Custom(9), format!("msg-{index}"))
+            .custom_created_at(nostr::types::Timestamp::from(1_700_000_000 + index as u64))
+            .tags([Tag::parse(["h", "general"]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let mut claim: EventClaim =
+            serde_json::from_value(serde_json::to_value(&signed).unwrap()).unwrap();
+        if !valid {
+            claim.sig = "0".repeat(128);
+        }
+        claim
+    };
+
+    for count in [0usize, 15, 16, 17] {
+        let events: Vec<EventClaim> = (0..count).map(|i| make_event(i, i % 3 != 0)).collect();
+        let sigs: Vec<SignatureClaim> = events
+            .iter()
+            .map(|e| SignatureClaim {
+                id: e.id.clone(),
+                pubkey: e.pubkey.clone(),
+                sig: e.sig.clone(),
+            })
+            .collect();
+        let expected: Vec<bool> = (0..count).map(|i| i % 3 != 0).collect();
+        assert_eq!(relay_verify_signatures(sigs).await.unwrap(), expected);
+        assert_eq!(relay_verify_events(events).await.unwrap(), expected);
+    }
+
+    let sample_sig = SignatureClaim {
+        id: "a".repeat(64),
+        pubkey: "b".repeat(64),
+        sig: "c".repeat(128),
+    };
+    let too_many_sigs: Vec<SignatureClaim> = (0..=MAX_VERIFY_CLAIMS)
+        .map(|_| SignatureClaim {
+            id: sample_sig.id.clone(),
+            pubkey: sample_sig.pubkey.clone(),
+            sig: sample_sig.sig.clone(),
+        })
+        .collect();
+    assert!(relay_verify_signatures(too_many_sigs).await.is_err());
+
+    let too_large_sig = vec![SignatureClaim {
+        id: "a".repeat(MAX_VERIFY_BYTES + 1),
+        pubkey: "b".repeat(64),
+        sig: "c".repeat(128),
+    }];
+    assert!(relay_verify_signatures(too_large_sig).await.is_err());
+
+    let too_many_events: Vec<EventClaim> = (0..=MAX_VERIFY_CLAIMS)
+        .map(|_| EventClaim {
+            id: "a".repeat(64),
+            pubkey: "b".repeat(64),
+            created_at: 1,
+            kind: 9,
+            tags: Vec::new(),
+            content: String::new(),
+            sig: "c".repeat(128),
+        })
+        .collect();
+    assert!(relay_verify_events(too_many_events).await.is_err());
+
+    let too_large_event = vec![EventClaim {
+        id: "a".repeat(64),
+        pubkey: "b".repeat(64),
+        created_at: 1,
+        kind: 9,
+        tags: Vec::new(),
+        content: "x".repeat(MAX_VERIFY_BYTES + 1),
+        sig: "c".repeat(128),
+    }];
+    assert!(relay_verify_events(too_large_event).await.is_err());
+}
+
 #[test]
 #[ignore = "benchmark: run with cargo test --release bench_parallel_native_verification -- --ignored --nocapture"]
 fn bench_parallel_native_verification() {

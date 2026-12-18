@@ -1153,4 +1153,92 @@ mod tests {
         ));
         assert!(pong_stream.next().await.is_some());
     }
+
+    #[tokio::test]
+    async fn loopback_tls_socket_delivers_event_burst_eose_and_mid_burst_close_in_order() {
+        let community = community(true).await;
+        community.fi.sign_out_for_test();
+        let expected_events: Vec<String> = (0..75)
+            .map(|i| format!(r#"["EVENT","sub",{{"seq":{i}}}]"#))
+            .collect();
+        let eose = r#"["EOSE","sub"]"#.to_string();
+        let tail_events: Vec<String> = (75..80)
+            .map(|i| format!(r#"["EVENT","sub",{{"seq":{i}}}]"#))
+            .collect();
+
+        let server_events = expected_events.clone();
+        let server_eose = eose.clone();
+        let server_tail = tail_events.clone();
+        let server = community.serve_socket(move |mut relay| async move {
+            for frame in server_events {
+                relay.send(Message::Text(frame.into())).await.unwrap();
+            }
+            relay.send(Message::Text(server_eose.into())).await.unwrap();
+            for frame in server_tail {
+                relay.send(Message::Text(frame.into())).await.unwrap();
+            }
+            relay
+                .send(Message::Close(Some(
+                    tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                        code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                        reason: "burst complete".into(),
+                    },
+                )))
+                .await
+                .unwrap();
+        });
+
+        let (mut socket, _, unsigned, _) = upgrade(
+            &community.fi,
+            &community.host,
+            &relay(&community),
+            uuid::Uuid::new_v4().to_string(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let (_tx, mut rx) = mpsc::channel(4);
+        let mut emitted = Vec::new();
+        let outcome = pump_socket(
+            &mut socket,
+            &mut rx,
+            &community.fi,
+            &community.host,
+            None,
+            unsigned,
+            |ev| {
+                emitted.push(ev);
+                true
+            },
+        )
+        .await;
+        server.await.unwrap();
+
+        assert_eq!(outcome.refused, None);
+        assert_eq!(outcome.closing, Some((1000, "burst complete".to_string())));
+
+        let mut delivered = Vec::new();
+        let mut saw_batch = false;
+        for event in emitted {
+            match event {
+                SocketEvent::Text { data } => delivered.push(data),
+                SocketEvent::TextBatch { frames } => {
+                    assert!(frames.len() <= MAX_TEXT_BATCH_FRAMES);
+                    saw_batch = true;
+                    delivered.extend(frames);
+                }
+                _ => panic!("unexpected socket event"),
+            }
+        }
+        let mut expected = expected_events;
+        expected.push(eose);
+        expected.extend(tail_events);
+        assert_eq!(delivered, expected);
+        assert!(
+            saw_batch,
+            "expected >64 EVENT burst over loopback TLS to coalesce into at least one TextBatch"
+        );
+    }
 }
