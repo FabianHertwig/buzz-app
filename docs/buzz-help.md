@@ -1038,6 +1038,7 @@ off or quit Buzz to end access.
 ### Buzz asks for FFmpeg when I upload a file
 
 On macOS or Windows, select **Install** when a video, voice note or audio file needs FFmpeg.
+If FFmpeg can’t start on macOS, select **Repair** to reinstall it with Homebrew and retry the upload.
 For a HEIC photo, select **Install or update** to get FFmpeg 8 or newer.
 Buzz uses Homebrew on macOS and Windows App Installer (winget) on Windows. Approve any system prompt. When installation
 finishes, Buzz retries the selected file automatically.
