@@ -23,6 +23,7 @@ const claimed = (lease: string, root: string | null = "root-1") =>
     args: { action: "report" },
     lease,
     deadline: performance.now() + 120_000,
+    deadlineAt: Date.now() + 120_000,
     leaseExpiresAt: Date.now() + 30_000,
   }) satisfies ToolCallClaim;
 
@@ -415,21 +416,24 @@ it("does not start a call that timed out, and stops a tool at the call's deadlin
       ...claimed("lease-1"),
       deadline: performance.now(),
     })
-    .mockResolvedValueOnce({
+    .mockImplementationOnce(async () => ({
       ...claimed("lease-2"),
       id: "call-2",
-      deadline: performance.now() + 5000,
-    });
+      deadline: performance.now() + 3000,
+    }));
   const stop = h.start();
   await vi.advanceTimersByTimeAsync(0);
   expect(h.callHostedTool).not.toHaveBeenCalled();
-  // A correction of the device's clock does not move a call's deadline.
+  // A correction of the device's clock does not end the time to ask in.
   const mono = performance.now();
   vi.setSystemTime(Date.now() + 3_600_000);
   expect(performance.now()).toBe(mono);
   await vi.advanceTimersByTimeAsync(2000);
   expect(h.callHostedTool).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1000);
   expect(stopped?.aborted).toBe(false);
+  // A clock set back does not give the call more time.
+  vi.setSystemTime(Date.now() - 3_600_000);
   await vi.advanceTimersByTimeAsync(3000);
   expect(stopped?.aborted).toBe(true);
   expect(h.settleToolCall).not.toHaveBeenCalled();
@@ -442,6 +446,7 @@ it("does not start a call that timed out, and stops a tool at the call's deadlin
     ...claimed("lease-3"),
     id: "call-3",
     deadline: performance.now() + 500,
+    deadlineAt: Date.now() + 500,
   }));
   await vi.advanceTimersByTimeAsync(20_000);
   expect(h.settleToolCall).toHaveBeenCalledTimes(1);
@@ -540,6 +545,19 @@ it("waits for the connection to find the call's channel before it runs the tool"
     { text: "done", isError: false },
     expect.any(AbortSignal),
   );
+  // The device sleeps past the deadline while a call waits: the monotonic
+  // clock stood still, and the call is over all the same.
+  h.discover([{ id: "channel-1", cached: true }], "pending");
+  h.claimToolCall.mockImplementationOnce(async () => ({
+    ...claimed("lease-2"),
+    id: "call-2",
+    deadlineAt: Date.now() + 120_000,
+  }));
+  await vi.advanceTimersByTimeAsync(2000);
+  vi.setSystemTime(Date.now() + 3_600_000);
+  h.discover([{ id: "channel-1" }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.callHostedTool).toHaveBeenCalledTimes(1);
   stop();
 });
 

@@ -79,8 +79,17 @@ export type ToolCallClaim = Readonly<{
   /** When Beekeeper stops offering the call, as a `performance.now()` time:
    * a change of the device's clock during the call does not move it. */
   deadline: number;
+  /** The same deadline in Unix milliseconds on this device's clock. The
+   * monotonic clock stops while the device sleeps; this one does not. */
+  deadlineAt: number;
   leaseExpiresAt: number;
 }>;
+/** The time a claimed call has left, in milliseconds. The call is over when
+ * either clock says so: a clock set back cannot extend it, and sleep ends it. */
+export const toolCallTimeLeft = (
+  claim: Pick<ToolCallClaim, "deadline" | "deadlineAt">,
+) =>
+  Math.min(claim.deadline - performance.now(), claim.deadlineAt - Date.now());
 /** Beekeeper names a community by its HTTPS origin in tool call routes. */
 const communityOrigin = (community: string) =>
   `https://${communityHost(community)}`;
@@ -882,6 +891,13 @@ export function createAgentClient(
             !Number.isFinite(row.remaining_ms)))
       )
         throw new Error("Builderlab returned an invalid tool call.");
+      // The time left does not depend on this device's clock agreeing with
+      // Beekeeper's. Counting from before the request never overstates it.
+      // An older provider gives only the absolute time.
+      const deadline =
+        typeof row.remaining_ms === "number"
+          ? asked + Math.max(0, row.remaining_ms)
+          : performance.now() + row.deadline_ms - Date.now();
       return {
         id: row.id as string,
         turn: row.turn as string,
@@ -890,13 +906,8 @@ export function createAgentClient(
         name: row.name as string,
         args: args as Record<string, unknown>,
         lease: row.lease as string,
-        // The time left does not depend on this device's clock agreeing with
-        // Beekeeper's. Counting from before the request never overstates it.
-        // An older provider gives only the absolute time.
-        deadline:
-          typeof row.remaining_ms === "number"
-            ? asked + Math.max(0, row.remaining_ms)
-            : performance.now() + row.deadline_ms - Date.now(),
+        deadline,
+        deadlineAt: Date.now() + deadline - performance.now(),
         leaseExpiresAt: row.lease_expires_at_ms,
       };
     },

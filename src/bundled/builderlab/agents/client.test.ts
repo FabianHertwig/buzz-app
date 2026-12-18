@@ -1212,6 +1212,7 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
     args: { action: "report" },
     lease: "lease-1",
     deadline: expect.any(Number),
+    deadlineAt: expect.any(Number),
     leaseExpiresAt: 1800000030000,
   });
   expect(sent()).toEqual([

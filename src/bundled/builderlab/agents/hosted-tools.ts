@@ -10,6 +10,7 @@ import {
   isRetryableAgentRead,
   type AgentClient,
   type ToolCallClaim,
+  toolCallTimeLeft,
 } from "./client";
 
 /** Between claims while an agent has nothing waiting. */
@@ -171,7 +172,7 @@ export function createHostedTools(
         if (
           key.startsWith(`${agent.key}:`) &&
           state.signal === active.signal &&
-          state.claim.deadline > performance.now()
+          toolCallTimeLeft(state.claim) > 0
         )
           return true;
       const connection = relay.snapshot();
@@ -198,7 +199,7 @@ export function createHostedTools(
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
         const { claim } = state;
         // Beekeeper refuses a result after the call's deadline.
-        if (performance.now() >= claim.deadline) return;
+        if (toolCallTimeLeft(claim) <= 0) return;
         try {
           const settled = await state.client.settleToolCall(
             { pubkey: agent.pubkey, community: agent.relay },
@@ -264,7 +265,7 @@ export function createHostedTools(
       active: NonNullable<typeof scope>,
     ) {
       const { claim, signal } = state;
-      const left = claim.deadline - performance.now();
+      const left = toolCallTimeLeft(claim);
       // Stopped, or timed out at Beekeeper, while it waited: the tool must
       // not act for a call that is over.
       if (signal.aborted || left <= 0) return;
@@ -276,7 +277,7 @@ export function createHostedTools(
         await discovered(claim.channel, active, live);
         // A device that slept past the deadline can resume here before the
         // overdue timer runs.
-        if (performance.now() >= claim.deadline) return;
+        if (toolCallTimeLeft(claim) <= 0) return;
         const reply = await agents.callHostedTool(
           {
             id: claim.id,
