@@ -28,7 +28,9 @@ export type DeviceSetting<K extends string = string> = Readonly<{
   /** False once its owner has stopped, when a write would change nothing. */
   live?(): boolean;
   /** Calls `listener` after the value changes, from anywhere: this registry,
-   * the setting's own controls, or another window. Returns an unsubscribe. */
+   * the setting's own controls, or another window. Returns an unsubscribe.
+   * Hears only its own setting: never subscribe to the device settings
+   * from inside it. */
   subscribe(listener: () => void): () => void;
 }>;
 export type SettingState<K extends string = string> = Readonly<{
@@ -276,10 +278,10 @@ export function createDeviceSettings<const K extends string>(
   // snapshot of the subscribers. A subscriber that replaces its subscription
   // during a change never joins a source again, so a source can't call it
   // back in the same change, and one added during a change hears the next.
-  // `nested`: subscribed by a source as it was joined, so the source owns it
-  // and stops it when it is stopped. Those alone don't keep the sources
-  // joined, or a source that follows these settings would keep itself
-  // joined forever.
+  // `nested`: subscribed while a join ran, so by a source's own code, which
+  // must end it when the source is stopped. Those alone don't keep the
+  // sources joined, or a source that follows these settings would keep
+  // itself joined forever.
   const subscribers = new Set<{ listener: () => void; nested: boolean }>();
   // Settings that share an owner share its subscribe: join each once, and
   // follow added settings as they come and go.
@@ -421,6 +423,9 @@ export function createDeviceSettings<const K extends string>(
     subscribe(listener: () => void): () => void {
       if (typeof listener !== "function")
         throw new TypeError("subscribe takes a function");
+      // A source handing back the registry's own listener would only feed
+      // every change to itself: the registry already tells everyone.
+      if (listener === heard) return () => {};
       const subscriber = { listener, nested: joining };
       if (!open) {
         open = true;

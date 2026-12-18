@@ -543,47 +543,59 @@ it("tells once after the join when a source subscribes to these settings as it i
   stop();
 });
 
-it("stops, with one report, a source that subscribes to these settings with its own listener", async () => {
-  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.stubGlobal("reportError", undefined);
-  let settings: ReturnType<typeof createDeviceSettings<"example.size">>;
-  const choice = fake();
-  const owners = new Set<() => void>();
-  // Its subscribe hands the registry's own listener back to the registry.
-  const selfish = addedSetting("example.selfish", {
-    ...choice.setting,
-    write: (next) => {
-      choice.setting.write(next);
-      for (const listener of owners) listener();
-    },
-    subscribe: (listener) => {
-      owners.add(listener);
-      const stop = settings.subscribe(listener);
-      return () => {
-        owners.delete(listener);
-        stop();
-      };
-    },
-  });
-  settings = createDeviceSettings([size], {
-    entries: () => [selfish],
-    subscribe: () => () => {},
-  });
-  const changed = vi.fn();
-  const stop = settings.subscribe(changed);
-  settings.set("example.selfish", "two");
-  expect(changed.mock.calls.length).toBeLessThanOrEqual(1002);
-  expect(
-    reported.mock.calls.filter(([error]) =>
+it.each([
+  ["its own listener", false],
+  ["a wrapper of its listener", true],
+] as const)(
+  "stops a source that subscribes to these settings with %s",
+  async (_, wrapped) => {
+    const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("reportError", undefined);
+    let settings: ReturnType<typeof createDeviceSettings<"example.size">>;
+    const choice = fake();
+    const owners = new Set<() => void>();
+    // Its subscribe hands the registry's listener back to the registry.
+    const selfish = addedSetting("example.selfish", {
+      ...choice.setting,
+      write: (next) => {
+        choice.setting.write(next);
+        for (const listener of owners) listener();
+      },
+      subscribe: (listener) => {
+        owners.add(listener);
+        const stop = settings.subscribe(wrapped ? () => listener() : listener);
+        return () => {
+          owners.delete(listener);
+          stop();
+        };
+      },
+    });
+    settings = createDeviceSettings([size], {
+      entries: () => [selfish],
+      subscribe: () => () => {},
+    });
+    const changed = vi.fn();
+    const stop = settings.subscribe(changed);
+    settings.set("example.selfish", "two");
+    const rounds = reported.mock.calls.filter(([error]) =>
       String((error as Error)?.message).includes("1000 rounds"),
-    ),
-  ).toHaveLength(1);
-  expect(
-    reported.mock.calls.filter(([error]) => error instanceof RangeError),
-  ).toHaveLength(0);
-  stop();
-  expect(owners.size).toBe(0);
-  await Promise.resolve();
-  vi.unstubAllGlobals();
-  reported.mockRestore();
-});
+    );
+    if (wrapped) {
+      // Undetectable: the budget stops it, with one report.
+      expect(changed.mock.calls.length).toBeLessThanOrEqual(1002);
+      expect(rounds).toHaveLength(1);
+    } else {
+      // Its own listener is refused: one change, one delivery.
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(rounds).toHaveLength(0);
+    }
+    expect(
+      reported.mock.calls.filter(([error]) => error instanceof RangeError),
+    ).toHaveLength(0);
+    stop();
+    expect(owners.size).toBe(0);
+    await Promise.resolve();
+    vi.unstubAllGlobals();
+    reported.mockRestore();
+  },
+);
