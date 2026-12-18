@@ -121,7 +121,11 @@ its stopped run has ended, also when the plugin was disabled and enabled
 between the two. The tool starts once the connection has read the call's
 channel, because Agents refuses a channel it has only from cache. A tool
 that stays pending after its call timed out does not keep the plugin asking.
-Activity is not observed for a server without the routes. A tool's image without text is reported as an
+Activity is not observed for a server without the routes. Each claim answer
+can list the tools its agent may call, with or without a call waiting, so
+the plugin knows what an agent may call before its first call. The list is
+kept per agent and community and ends with the sign-in or connection that
+gave it; an agent Beekeeper does not serve is not asked again and has none. A tool's image without text is reported as an
 error, because Beekeeper takes text only. A server without these routes is not asked
 again for that sign-in.
 Beekeeper accepts an owner proof only from the Buzz key bound to the signed-in

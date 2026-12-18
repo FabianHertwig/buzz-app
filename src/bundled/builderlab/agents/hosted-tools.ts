@@ -9,6 +9,7 @@ import type { BuilderlabSession, Credential } from "../session";
 import {
   isRetryableAgentRead,
   type AgentClient,
+  communityOrigin,
   type ToolCallClaim,
   toolCallTimeLeft,
 } from "./client";
@@ -80,6 +81,17 @@ export function createHostedTools(
   // Beekeeper decides which tools its agents may call and names one in each
   // claim, so the names the host checks are the ones claims have carried.
   const names: string[] = [];
+  // What each agent may call under the present sign-in and connection, by
+  // agent key: Beekeeper's list from its last claim answer, or for an older
+  // Beekeeper the names its claims have carried. One agent's list says
+  // nothing of another's, and none outlives the sign-in that gave it.
+  const allowed = new Map<string, readonly string[]>();
+  const allowedKey = (community: string, pubkey: string) =>
+    JSON.stringify([communityOrigin(community), pubkey]);
+  /** The tools `agent` may call now; none until Beekeeper has said so. Its
+   * community is named by relay URL or by HTTPS origin, alike. */
+  const namesFor = (agent: Readonly<{ pubkey: string; community: string }>) =>
+    allowed.get(allowedKey(agent.community, agent.pubkey)) ?? [];
   const remote: NonNullable<RemoteAgentType["tools"]> = {
     names,
     async publish({ signal, ...input }) {
@@ -145,10 +157,22 @@ export function createHostedTools(
         else stop();
       }
     }
-    // Servers without tool call routes, each with the sign-in that found it
-    // so; they are not asked again under that sign-in. One server lacking
-    // the routes says nothing of another community's.
-    const absent = new WeakMap<ToolClient, Credential>();
+    // Agents whose server answered that it has no tool calls for them, each
+    // with the server and sign-in that said so; they are not asked again
+    // under that sign-in. Beekeeper answers so for a server without the
+    // routes and for an agent it does not serve, so one agent's answer says
+    // nothing of another's.
+    const absent = new Map<
+      string,
+      Readonly<{ client: ToolClient; credential: Credential }>
+    >();
+    const lacks = (agent: Agent, active: NonNullable<typeof scope>) => {
+      const found = absent.get(agent.key);
+      return (
+        found?.credential === active.credential &&
+        found.client === clientFor(agent.relay)
+      );
+    };
     // The scope each agent's claim loop serves. A loop of an ended scope
     // leaves only after its request rejects, so it must not hold off the next.
     const claiming = new Map<string, NonNullable<typeof scope>>();
@@ -158,7 +182,7 @@ export function createHostedTools(
     function wanted(agent: Agent, active: NonNullable<typeof scope>) {
       if (
         active !== scope ||
-        absent.get(clientFor(agent.relay)) === active.credential ||
+        lacks(agent, active) ||
         !agents
           .snapshot()
           .agents.some((entry) => entry.key === agent.key && served(entry))
@@ -375,18 +399,26 @@ export function createHostedTools(
           // become known, or change, while this loop lives.
           const client = clientFor(agent.relay);
           try {
-            const found = await client.claimToolCall(
+            const { claim: found, tools } = await client.claimToolCall(
               { pubkey: agent.pubkey, community: agent.relay },
               claimId,
               signal,
             );
             claimId = crypto.randomUUID();
             delay = IDLE_MS;
+            const key = allowedKey(agent.relay, agent.pubkey);
+            if (tools) allowed.set(key, tools);
+            else if (found && !allowed.get(key)?.includes(found.name))
+              allowed.set(key, [...(allowed.get(key) ?? []), found.name]);
             if (found) run(agent, found, client, active);
           } catch (error) {
             signal.throwIfAborted();
             if ((error as { status?: unknown } | null)?.status === 404) {
-              absent.set(client, active.credential);
+              absent.set(agent.key, {
+                client,
+                credential: active.credential,
+              });
+              allowed.delete(allowedKey(agent.relay, agent.pubkey));
               // Its agents may have been the last reason to observe activity.
               sync();
               return;
@@ -412,11 +444,7 @@ export function createHostedTools(
       observe(
         agents
           .snapshot()
-          .agents.some(
-            (agent) =>
-              served(agent) &&
-              absent.get(clientFor(agent.relay)) !== active.credential,
-          )
+          .agents.some((agent) => served(agent) && !lacks(agent, active))
           ? active.activity
           : undefined,
       );
@@ -444,6 +472,7 @@ export function createHostedTools(
         stopActivity = undefined;
         observe();
         scope = undefined;
+        allowed.clear();
         if (credential && next) {
           controller = new AbortController();
           scope = {
@@ -473,9 +502,10 @@ export function createHostedTools(
       observe();
       controller?.abort();
       scope = undefined;
+      allowed.clear();
     };
   }
 
-  return { remote, start };
+  return { remote, namesFor, start };
 }
 export type HostedTools = ReturnType<typeof createHostedTools>;

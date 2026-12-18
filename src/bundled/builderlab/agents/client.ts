@@ -84,6 +84,13 @@ export type ToolCallClaim = Readonly<{
   deadlineAt: number;
   leaseExpiresAt: number;
 }>;
+/** What Beekeeper answers a claim with. `tools` names the tools this agent
+ * may call under this sign-in, whether or not a call waits; an older
+ * Beekeeper gives none. */
+export type ToolCallReply = Readonly<{
+  claim?: ToolCallClaim;
+  tools?: readonly string[];
+}>;
 /** The time a claimed call has left, in milliseconds. The call is over when
  * either clock says so: a clock set back cannot extend it, and sleep ends it. */
 export const toolCallTimeLeft = (
@@ -91,7 +98,7 @@ export const toolCallTimeLeft = (
 ) =>
   Math.min(claim.deadline - performance.now(), claim.deadlineAt - Date.now());
 /** Beekeeper names a community by its HTTPS origin in tool call routes. */
-const communityOrigin = (community: string) =>
+export const communityOrigin = (community: string) =>
   `https://${communityHost(community)}`;
 
 export type RemoteAgentModel = Readonly<{
@@ -862,18 +869,25 @@ export function createAgentClient(
       agent: Readonly<{ pubkey: string; community: string }>,
       claimId: string,
       signal: AbortSignal,
-    ): Promise<ToolCallClaim | undefined> {
+    ): Promise<ToolCallReply> {
       const community = communityOrigin(agent.community);
       const asked = performance.now();
-      const { claim } = await request(
+      const { claim, tools: listed } = await request(
         "claim-hosted-review-call",
         { community, pubkey: agent.pubkey, claim_id: claimId },
         signal,
       );
-      if (claim === null || claim === undefined) return undefined;
-      const row = claim as Record<string, unknown>;
       const text = (value: unknown): value is string =>
         typeof value === "string" && !!value;
+      if (
+        listed !== undefined &&
+        !(Array.isArray(listed) && listed.every(text))
+      )
+        throw new Error("Builderlab returned an invalid tool list.");
+      const tools =
+        listed === undefined ? {} : { tools: [...listed] as string[] };
+      if (claim === null || claim === undefined) return tools;
+      const row = claim as Record<string, unknown>;
       const { args } = row;
       if (
         ![row.id, row.turn, row.channel, row.name, row.lease].every(text) ||
@@ -899,16 +913,19 @@ export function createAgentClient(
           ? asked + Math.max(0, row.remaining_ms)
           : performance.now() + row.deadline_ms - Date.now();
       return {
-        id: row.id as string,
-        turn: row.turn as string,
-        channel: row.channel as string,
-        ...(text(row.root) ? { root: row.root } : {}),
-        name: row.name as string,
-        args: args as Record<string, unknown>,
-        lease: row.lease as string,
-        deadline,
-        deadlineAt: Date.now() + deadline - performance.now(),
-        leaseExpiresAt: row.lease_expires_at_ms,
+        ...tools,
+        claim: {
+          id: row.id as string,
+          turn: row.turn as string,
+          channel: row.channel as string,
+          ...(text(row.root) ? { root: row.root } : {}),
+          name: row.name as string,
+          args: args as Record<string, unknown>,
+          lease: row.lease as string,
+          deadline,
+          deadlineAt: Date.now() + deadline - performance.now(),
+          leaseExpiresAt: row.lease_expires_at_ms,
+        },
       };
     },
     /** Gives Beekeeper the call's result under `lease`. False when the lease

@@ -1205,15 +1205,17 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
   };
   vi.mocked(h.host.request).mockResolvedValueOnce(response({ claim }));
   expect(await h.client.claimToolCall(agent, "claim-1", h.signal)).toEqual({
-    id: "call-1",
-    turn: "turn-1",
-    channel: "channel-1",
-    name: "example_tool",
-    args: { action: "report" },
-    lease: "lease-1",
-    deadline: expect.any(Number),
-    deadlineAt: expect.any(Number),
-    leaseExpiresAt: 1800000030000,
+    claim: {
+      id: "call-1",
+      turn: "turn-1",
+      channel: "channel-1",
+      name: "example_tool",
+      args: { action: "report" },
+      lease: "lease-1",
+      deadline: expect.any(Number),
+      deadlineAt: expect.any(Number),
+      leaseExpiresAt: 1800000030000,
+    },
   });
   expect(sent()).toEqual([
     "claim-hosted-review-call",
@@ -1233,19 +1235,25 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
   const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() - 3_600_000);
   const timed = await h.client.claimToolCall(agent, "claim-4", h.signal);
   clock.mockRestore();
-  expect(timed?.deadline).toBeGreaterThanOrEqual(before + 90_000);
-  expect(timed?.deadline).toBeLessThanOrEqual(performance.now() + 90_000);
+  expect(timed.claim?.deadline).toBeGreaterThanOrEqual(before + 90_000);
+  expect(timed.claim?.deadline).toBeLessThanOrEqual(performance.now() + 90_000);
   // An older provider gives only the absolute time.
   vi.mocked(h.host.request).mockResolvedValueOnce(
     response({ claim: { ...claim, deadline_ms: Date.now() + 60_000 } }),
   );
   const dated = await h.client.claimToolCall(agent, "claim-5", h.signal);
-  expect(dated?.deadline).toBeGreaterThan(performance.now() + 59_000);
-  expect(dated?.deadline).toBeLessThanOrEqual(performance.now() + 60_000);
-  vi.mocked(h.host.request).mockResolvedValueOnce(response({ claim: null }));
-  expect(await h.client.claimToolCall(agent, "claim-2", h.signal)).toBe(
-    undefined,
+  expect(dated.claim?.deadline).toBeGreaterThan(performance.now() + 59_000);
+  expect(dated.claim?.deadline).toBeLessThanOrEqual(performance.now() + 60_000);
+  // With no call waiting, the answer still names what the agent may call.
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({ claim: null, tools: ["example_tool"] }),
   );
+  expect(await h.client.claimToolCall(agent, "claim-2", h.signal)).toEqual({
+    tools: ["example_tool"],
+  });
+  // An older provider names none.
+  vi.mocked(h.host.request).mockResolvedValueOnce(response({ claim: null }));
+  expect(await h.client.claimToolCall(agent, "claim-6", h.signal)).toEqual({});
   // A claim issued for another agent never runs as this one.
   vi.mocked(h.host.request).mockResolvedValueOnce(
     response({ claim: { ...claim, pubkey: "ef".repeat(32) } }),

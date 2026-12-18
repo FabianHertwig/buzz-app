@@ -49,14 +49,32 @@ async function fixture() {
     },
   }));
   await session.signIn();
-  const claimToolCall = vi.fn<AgentClient["claimToolCall"]>(
-    async () => undefined,
-  );
+  // The server's queue: the call a claim request finds, if any.
+  const claimToolCall = vi.fn<
+    (
+      ...args: Parameters<AgentClient["claimToolCall"]>
+    ) => Promise<ToolCallClaim | undefined>
+  >(async () => undefined);
+  // The tools the server says each agent may call; an older one says none.
+  const grants = new Map<string, readonly string[]>();
+  const serve = (queue: typeof claimToolCall) => ({
+    claimToolCall: async (
+      ...args: Parameters<AgentClient["claimToolCall"]>
+    ) => {
+      const claim = await queue(...args);
+      const tools = grants.get(args[0].pubkey);
+      return { ...(claim ? { claim } : {}), ...(tools ? { tools } : {}) };
+    },
+  });
   const settleToolCall = vi.fn<AgentClient["settleToolCall"]>(async () => true);
   const callHostedTool = vi.fn<Agents["callHostedTool"]>(async () => "done");
   const publishToolMessage = vi.fn<AgentClient["publishToolMessage"]>();
   // One client per server, as the plugin keeps them.
-  const client = { claimToolCall, settleToolCall, publishToolMessage };
+  const client = {
+    ...serve(claimToolCall),
+    settleToolCall,
+    publishToolMessage,
+  };
   const clientFor = vi.fn((_community: string) => client);
   const tools = createHostedTools(clientFor);
   const turns: { agent: string; state: string; timestamp: number }[] = [];
@@ -137,6 +155,7 @@ async function fixture() {
     clientFor,
     discover,
     listed,
+    grants,
     turns,
     activate,
     release,
@@ -164,7 +183,11 @@ it("runs a claimed call as its agent and settles it under the claim's lease", as
     expect.any(AbortSignal),
   );
   // The host runs only tools the provider names; the claim named this one.
+  // A server that lists no tools grants an agent the ones its claims name.
   expect(h.tools.remote.names).toEqual(["example_tool"]);
+  expect(
+    h.tools.namesFor({ pubkey: agent.pubkey, community: agent.relay }),
+  ).toEqual(["example_tool"]);
   expect(h.settleToolCall).toHaveBeenCalledExactlyOnceWith(
     { pubkey: agent.pubkey, community: agent.relay },
     expect.objectContaining({ id: "call-1", lease: "lease-1" }),
@@ -242,6 +265,53 @@ it("stops asking a server that has no tool call routes", async () => {
   expect(h.release).toHaveBeenCalledTimes(1);
   stop();
   expect(h.release).toHaveBeenCalledTimes(1);
+});
+
+it("learns what each agent may call from its server's answers, before any call", async () => {
+  const h = await fixture();
+  const other = {
+    ...agent,
+    key: "other-key",
+    pubkey: "cd".repeat(32),
+  } as Agent;
+  h.listed.push(other);
+  h.grants.set(agent.pubkey, ["example_tool"]);
+  // The same server serves one agent and not the other.
+  h.claimToolCall.mockImplementation(async (who) => {
+    if (who.pubkey === other.pubkey)
+      throw Object.assign(new Error("missing"), { status: 404 });
+    return undefined;
+  });
+  const first = { pubkey: agent.pubkey, community: agent.relay };
+  expect(h.tools.namesFor(first)).toEqual([]);
+  const stop = h.start();
+  await vi.advanceTimersByTimeAsync(0);
+  // An answer with no call waiting is enough, under either name of the
+  // community.
+  expect(h.callHostedTool).not.toHaveBeenCalled();
+  expect(h.tools.namesFor(first)).toEqual(["example_tool"]);
+  expect(
+    h.tools.namesFor({ ...first, community: "https://community.example" }),
+  ).toEqual(["example_tool"]);
+  // One agent's answer says nothing of another's, nor ends its claims.
+  expect(
+    h.tools.namesFor({ pubkey: other.pubkey, community: other.relay }),
+  ).toEqual([]);
+  await vi.advanceTimersByTimeAsync(4000);
+  const asked = (pubkey: string) =>
+    h.claimToolCall.mock.calls.filter(([who]) => who.pubkey === pubkey).length;
+  expect(asked(other.pubkey)).toBe(1);
+  expect(asked(agent.pubkey)).toBeGreaterThan(1);
+  // The server withdraws the tool, then the sign-in ends.
+  h.grants.set(agent.pubkey, []);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.tools.namesFor(first)).toEqual([]);
+  h.grants.set(agent.pubkey, ["example_tool"]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(h.tools.namesFor(first)).toEqual(["example_tool"]);
+  h.session.signOut();
+  expect(h.tools.namesFor(first)).toEqual([]);
+  stop();
 });
 
 it("claims again when the connection changes, and runs the call only after its stopped run has ended", async () => {
@@ -506,7 +576,7 @@ it("settles with the server that issued the lease when the community's server ch
   expect(h.callHostedTool).toHaveBeenCalledTimes(1);
   // The community's server changes while the tool runs.
   const later = {
-    claimToolCall: vi.fn<AgentClient["claimToolCall"]>(async () => undefined),
+    claimToolCall: vi.fn<AgentClient["claimToolCall"]>(async () => ({})),
     settleToolCall: vi.fn<AgentClient["settleToolCall"]>(async () => true),
     publishToolMessage: vi.fn<AgentClient["publishToolMessage"]>(),
   };
