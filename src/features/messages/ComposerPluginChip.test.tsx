@@ -152,6 +152,32 @@ it("names a row's remove control by what it says, not its markup", async () => {
   ).toBeInTheDocument();
 });
 
+it("tells apart rows whose remove controls would share a name", async () => {
+  const user = userEvent.setup();
+  const twice: PluginToken = {
+    ...token,
+    items: [
+      { id: "a", text: "> The same passage\nFirst note" },
+      { id: "b", text: "> The same passage\nSecond note" },
+      { id: "c", text: "> Another passage\nThird note" },
+    ],
+  };
+  setup({ chip: twice });
+  await user.click(
+    screen.getByRole("button", { name: "Launch plan, 3 items" }),
+  );
+  await screen.findByRole("dialog", { name: "Launch plan" });
+  expect(
+    screen
+      .getAllByRole("button", { name: /^Remove: / })
+      .map((button) => button.getAttribute("aria-label")),
+  ).toEqual([
+    "Remove: The same passage (1 of 3)",
+    "Remove: The same passage (2 of 3)",
+    "Remove: Another passage",
+  ]);
+});
+
 it("removes the chip with its last item, returning the caret, even once its plugin is gone", async () => {
   const user = userEvent.setup();
   const only: PluginToken = {

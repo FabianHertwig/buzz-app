@@ -120,6 +120,7 @@ export function PluginChip({
       console.warn(`Chip ${token.owner} failed to hear a removal`, error);
     }
   };
+  const spoken = spokenItems(items.map((item) => item.text));
   return (
     <PopoverRoot open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -148,7 +149,7 @@ export function PluginChip({
         <PopoverTitle>{token.label}</PopoverTitle>
         {items.length > 0 && (
           <ul className={styles.items}>
-            {items.map((item) => (
+            {items.map((item, index) => (
               <li key={item.id} className={styles.item}>
                 <div className={styles.itemContent}>
                   {RenderItem ? (
@@ -163,7 +164,7 @@ export function PluginChip({
                   <IconButton
                     icon={<XIcon />}
                     size="xs"
-                    aria-label={`Remove: ${spokenItem(item.text)}`}
+                    aria-label={`Remove: ${spoken[index]}`}
                     onClick={() => removeItem(item)}
                   />
                 )}
@@ -239,7 +240,19 @@ function spokenItem(text: string) {
         each.replace(/^\s*(?:>\s*|[-*+]\s+|#{1,6}\s+)+/, "").trim(),
       )
       .find(Boolean) ?? "";
-  return line.length > 80 ? `${line.slice(0, 79)}…` : line || "item";
+  const chars = Array.from(line);
+  return chars.length > 80 ? `${chars.slice(0, 79).join("")}…` : line || "item";
+}
+
+/** Each row's name for its remove control; rows that would share one are
+ * told apart by their place in the list. */
+function spokenItems(texts: readonly string[]) {
+  const names = texts.map(spokenItem);
+  return names.map((name, index) =>
+    names.indexOf(name) !== names.lastIndexOf(name)
+      ? `${name} (${index + 1} of ${names.length})`
+      : name,
+  );
 }
 
 const none = () => noEntries;
