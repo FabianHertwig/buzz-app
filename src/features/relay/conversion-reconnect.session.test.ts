@@ -7,8 +7,14 @@ import {
   message,
   metadata,
   roster,
+  type Scripted,
   scriptedTransport,
+  signed,
 } from "./testing";
+import {
+  conversionNoticeTemplate,
+  directMessageConversionTemplate,
+} from "./channel-details-protocol";
 
 const viewer = keypair(),
   relay = keypair();
@@ -17,7 +23,7 @@ afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
 });
 
-it("asks again for unproven conversion lines once channels are listed, and after each reconnect", async () => {
+it("proves a conversion line once channels are listed, and again after a reconnect", async () => {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   let live!: LiveCallbacks;
   const owner = createRelaySession({
@@ -29,35 +35,79 @@ it("asks again for unproven conversion lines once channels are listed, and after
     },
   });
   owners.push(owner);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const peer = keypair();
+  const notice = signed(peer, {
+    ...conversionNoticeTemplate(id, "launch"),
+    created_at: 100,
+  });
+  const stored = signed(
+    peer,
+    directMessageConversionTemplate(id, "launch", notice),
+  );
+  const channel = [
+    roster(relay, id, [viewer.pubkey, peer.pubkey], 20),
+    metadata(relay, id, "launch", 20, [["t", "stream"], ["private"]]),
+  ];
   const details = owner.session.channelDetails;
-  const epoch = () => details?.conversionProofEpoch?.();
-  expect(epoch()).toBe(0);
+  // As a timeline does: ask, and ask again whenever the service says to.
+  let proven: unknown;
+  const ask = () =>
+    details
+      ?.conversionProof?.(id, notice.id)
+      .then((proof) => {
+        proven = proof;
+      })
+      .catch(() => {});
+  details?.subscribe?.(() => void ask());
+  // The relay's stored conversions, answered by the test.
+  const conversions = () =>
+    wire.pending.filter(
+      (entry) =>
+        !entry.signal?.aborted &&
+        entry.filters.some((filter) => filter.kinds?.includes(9002)),
+    );
+  const answer = async (reply: (entry: Scripted) => void) => {
+    await vi.waitFor(() => expect(conversions()).not.toHaveLength(0));
+    for (const entry of conversions()) {
+      wire.pending.splice(wire.pending.indexOf(entry), 1);
+      reply(entry);
+    }
+    await flush();
+  };
+  const list = async () => {
+    const listing = () =>
+      wire.pending.findIndex(
+        (entry) =>
+          !entry.signal?.aborted &&
+          !entry.filters.some(
+            (filter) => filter["#d"] || filter.kinds?.includes(9002),
+          ),
+      );
+    await vi.waitFor(() => expect(listing()).not.toBe(-1));
+    wire.pending.splice(listing(), 1)[0]?.respond(channel);
+  };
+
+  // Asked before the relay can answer: nothing is proven.
+  void ask();
+  await answer((entry) => entry.fail(new Error("offline")));
+  expect(proven).toBeUndefined();
 
   live.state({ status: "connected", routes: [] });
   live.established();
-  await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
-  wire.next().respond([]);
-  await vi.waitFor(() =>
-    expect(owner.session.channels.list().status).toBe("ready"),
-  );
-  // Listed: a proof refused for want of access is worth another read.
-  await vi.waitFor(() => expect(epoch()).toBeGreaterThan(0));
-  await flush();
-  const listed = epoch() ?? 0;
+  await list();
+  // Listed: the line is asked for again, and the relay still cannot answer.
+  await answer((entry) => entry.fail(new Error("offline")));
+  expect(proven).toBeUndefined();
 
   live.state({ status: "retrying", routes: [] });
   live.state({ status: "connected", routes: [] });
   live.established();
-  const roster = () =>
-    wire.pending.findIndex(
-      (entry) =>
-        !entry.signal?.aborted && !entry.filters.some((filter) => filter["#d"]),
-    );
-  await vi.waitFor(() => expect(roster()).not.toBe(-1));
-  wire.pending.splice(roster(), 1)[0]?.respond([]);
-  await flush();
-  // The list did not change, and the reconnect still asks.
-  await vi.waitFor(() => expect(epoch()).toBeGreaterThan(listed));
+  await list();
+  await answer((entry) => entry.respond([stored]));
+  await vi.waitFor(() =>
+    expect(proven).toEqual({ by: peer.pubkey, name: "launch" }),
+  );
 });
 
 it("alerts on a message by channel rules once the conversation's change has arrived", () => {
