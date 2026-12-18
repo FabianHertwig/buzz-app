@@ -21253,11 +21253,8 @@ it("checks a hosted tool call against the names its provider gives that agent", 
     eligible.has(pubkey) ? ["notes_add"] : [],
   );
   // The type-wide list names the tool, and must not stand in for an agent.
-  const { plugin, service, remote, roster, call, request } = await toolCaller(
-    undefined,
-    ["notes_add"],
-    namesFor,
-  );
+  const { plugin, service, remote, roster, call, publish, request } =
+    await toolCaller(undefined, ["notes_add"], namesFor);
   remote.provision.mockResolvedValueOnce({ pubkey: sibling });
   await service.create({ type: "example/cloud", name: "Sea" });
   roster.members.push(sibling);
@@ -21274,11 +21271,22 @@ it("checks a hosted tool call against the names its provider gives that agent", 
     plugin.agents.callHostedTool({ ...request, id: "call-2", pubkey: sibling }),
   ).toThrow(/cannot call/);
   expect(call).toHaveBeenCalledTimes(1);
-  // The provider's answer is read at each check, so it can end.
+  // The answer can end. A call that runs then posts nothing more, and a new
+  // one is refused.
+  const gate = deferred<void>();
+  call.mockImplementationOnce(async (client) => {
+    await gate.promise;
+    await client.publish({ kind: 9, content: "late", tags: [] });
+    return "posted";
+  });
+  const running = plugin.agents.callHostedTool({ ...request, id: "call-3" });
   eligible.clear();
+  gate.resolve();
+  await expect(running).rejects.toThrow(/unavailable/);
+  expect(publish).not.toHaveBeenCalled();
   expect(plugin.agents.hostedToolNames(hostedKey)).toEqual([]);
   expect(() =>
-    plugin.agents.callHostedTool({ ...request, id: "call-3" }),
+    plugin.agents.callHostedTool({ ...request, id: "call-4" }),
   ).toThrow(/cannot call/);
   // A local agent, or one nobody has, has none.
   await service.create({ type: "example/echo", name: "Echo" });

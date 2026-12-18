@@ -6241,6 +6241,7 @@ export class AgentsService extends Service implements Agents {
         this.bindingOf(now) === binding &&
         this.types().find((entry) => entry.key === now.type)?.remote?.tools ===
           provider &&
+        hostedToolNames(provider, now).includes(call.name) &&
         !now.unfinished &&
         now.type === agent.type &&
         now.owner === binding.viewer &&
