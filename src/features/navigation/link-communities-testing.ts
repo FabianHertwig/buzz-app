@@ -39,6 +39,7 @@ export function linkWorld(
   const held = new Set<() => void>();
   const lists = new Map<string, Set<() => void>>();
   const live = new Map<string, Set<() => void>>();
+  const threads = new Map<string, Set<() => void>>();
   const lookups: string[] = [];
   const lookupSignals: AbortSignal[] = [];
   let finishLookup = (_failure?: Error) => {};
@@ -101,12 +102,13 @@ export function linkWorld(
         reads.push(origin);
         // The ready replacement service restores the directory before
         // confirming membership. The real session's exact read cannot use
-        // a channel whose membership is still cached.
-        const answer = community().cachedList
-          ? "absent"
-          : (community().answer ?? "absent");
-        const snapshot =
-          answer === "found"
+        // a channel whose membership is still cached. A read answers anew
+        // when the test says this community answered.
+        const snapshot = () => {
+          const answer = community().cachedList
+            ? "absent"
+            : (community().answer ?? "absent");
+          return answer === "found"
             ? {
                 status: "ready",
                 target: { id: messageId, channelId },
@@ -135,9 +137,15 @@ export function linkWorld(
                     replies: [],
                     canLoadMore: true,
                   };
+        };
         return {
-          snapshot: () => snapshot,
-          subscribe: () => () => {},
+          snapshot,
+          subscribe(listener: () => void) {
+            const set = threads.get(origin) ?? new Set();
+            set.add(listener);
+            threads.set(origin, set);
+            return () => set.delete(listener);
+          },
           refresh: async () => {},
           dispose() {},
         };
@@ -189,6 +197,10 @@ export function linkWorld(
     following: (origin: string) => lists.get(origin)?.size ?? 0,
     rosterChanged(origin: string) {
       for (const listener of live.get(origin) ?? []) listener();
+    },
+    /** A community's reads in progress answer again, from its setup. */
+    answered(origin: string) {
+      for (const listener of [...(threads.get(origin) ?? [])]) listener();
     },
     /** A session's channel list changed. */
     listed(origin: string) {

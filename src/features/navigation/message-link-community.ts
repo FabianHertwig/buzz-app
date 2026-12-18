@@ -481,7 +481,9 @@ type Here = () => Promise<OpenResult> | boolean | undefined;
 type Placing = Readonly<{
   /** Presents the link in its own community once that holds the message. */
   here: Here;
-  /** Opens it in another community; `navigation.open` by default. */
+  /** Places it in another community by itself, when only that one holds
+   * it; `navigation.open` by default. A choice the person makes from the
+   * notice opens through `navigation` itself. */
   open?: (target: OpenTarget) => unknown;
   /** Present it here too when this community couldn't be checked and no
    * other holds it, so its visit recovers once this community reconnects,
@@ -656,9 +658,10 @@ export function createMessageLinkRouting(
         kind: found.length ? "choose" : complete ? "missing" : "unchecked",
         open: found.map((origin) => ({
           name: name(origin),
+          // The person's choice is theirs, not the caller's placement.
           open: () => {
             notices.clear(id);
-            void open(relocated(target, origin));
+            void navigation.open(relocated(target, origin));
           },
         })),
         unheld: unheld.map(name),

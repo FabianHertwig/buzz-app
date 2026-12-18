@@ -1,6 +1,7 @@
 import { takeSignInRequest } from "../identity/sign-in-requests";
 import { createInviteIntent } from "../communities/invite-intent";
 import { afterEach, expect, it, vi } from "vitest";
+import { linkRouting } from "./link-communities-testing";
 import type { ClientSnapshot } from "../communities/service";
 import {
   bindDeepLinks,
@@ -1563,12 +1564,34 @@ it.each([
   },
 );
 
-it("uses the newer desktop link when the same visit recovers during the shell read", async () => {
-  const l = lookups();
-  const t = harness(ready, [messageLink], l.messageLinks);
+/** The app's message link routing over communities whose sessions answer
+ * as `setup` says, opening where the harness navigates. */
+function routedHarness(
+  setup: Parameters<typeof linkRouting>[0],
+  pending: string[] = [],
+) {
+  let routing: ReturnType<typeof linkRouting> | undefined;
+  const t = harness(ready, pending, {
+    route: (...args) => routing?.links.route(...args) ?? false,
+    cancel: () => routing?.links.cancel(),
+  });
+  routing = linkRouting(setup, t.host.navigation, viewer);
+  return { ...t, routing };
+}
+
+it("opens the newer desktop link when the same visit recovers during the shell read, even if the older lookup answers last", async () => {
+  const setup: Parameters<typeof linkRouting>[0] = {
+    [origin]: { channels: ["general", "other"], answer: "absent" },
+    [elsewhere]: { channels: ["general"], answer: "hang" },
+  };
+  const t = routedHarness(setup);
   try {
-    await vi.waitFor(() => expect(l.routed).toHaveLength(1));
-    l.messageLinks.cancel.mockClear();
+    await settle();
+    t.arrive(messageLink);
+    // The older link waits on the other community's read.
+    await vi.waitFor(() =>
+      expect(t.routing.reads).toEqual([origin, elsewhere]),
+    );
     let deliver = () => {};
     t.take.mockImplementationOnce(
       () =>
@@ -1577,19 +1600,72 @@ it("uses the newer desktop link when the same visit recovers during the shell re
         }),
     );
     for (const fn of t.watchers) fn();
-    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(2));
-    const before = t.controller.navigation.snapshot().attempt;
+    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(3));
     const retry = t.controller.navigation.retry();
-    const after = t.controller.navigation.snapshot().attempt;
-    t.controller.complete(after, { status: "opened" });
+    t.controller.complete(t.controller.navigation.snapshot().attempt, {
+      status: "opened",
+    });
     await retry;
-    expect(after.id).not.toBe(before.id);
-    expect(after.entry.id).toBe(before.entry.id);
     deliver();
     await settle();
-    expect(l.routed.map(({ url }) => url)).toEqual([messageLink, otherLink]);
-    expect(l.messageLinks.cancel).toHaveBeenCalledOnce();
+    const newer = {
+      kind: "conversation",
+      channelId: "other",
+      scope: { viewer, communityOrigin: origin },
+    };
+    expect(t.host.navigation.snapshot().entry.target).toMatchObject(newer);
+    // The older lookup's community answers last, and changes nothing.
+    setup[elsewhere] = { channels: ["general"], answer: "found" };
+    t.routing.answered(elsewhere);
+    await settle();
+    expect(t.host.navigation.snapshot().entry.target).toMatchObject(newer);
+    expect(t.routing.notices.snapshot()).toBeUndefined();
   } finally {
+    t.routing.links.dispose();
+    t.stop();
+  }
+});
+
+it("keeps the person's community choice over a link the shell was still reading", async () => {
+  const t = routedHarness({
+    [origin]: {
+      channels: ["general"],
+      session: "disconnected",
+      name: "Primary",
+    },
+    [elsewhere]: { channels: ["general"], answer: "found", name: "Secondary" },
+  });
+  try {
+    await settle();
+    t.arrive(messageLink);
+    await vi.waitFor(() =>
+      expect(t.routing.notices.snapshot()?.kind).toBe("choose"),
+    );
+    let deliver = () => {};
+    t.take.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deliver = () => resolve(["buzz://channel/other"]);
+        }),
+    );
+    for (const fn of t.watchers) fn();
+    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(3));
+    t.routing.notices
+      .snapshot()
+      ?.open.find(({ name }) => name === "Secondary")
+      ?.open();
+    t.become({ selected: elsewhere });
+    const chosen = t.host.navigation.snapshot().entry.target;
+    expect(chosen).toMatchObject({
+      scope: { communityOrigin: elsewhere },
+      channelId: "general",
+      messageId: message,
+    });
+    deliver();
+    await settle();
+    expect(t.host.navigation.snapshot().entry.target).toEqual(chosen);
+  } finally {
+    t.routing.links.dispose();
     t.stop();
   }
 });
