@@ -1,3 +1,4 @@
+import { telemetryEmitter } from "../telemetry/emitter";
 import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
 import { assert, afterEach, expect, it, vi } from "vitest";
 import {
@@ -106,6 +107,7 @@ it("publishes the unchanged signed event bytes through the host's /events reques
     "https://relay.test/events",
     JSON.stringify(event),
     controller.signal,
+    "foreground",
   );
 });
 it("starts every read and still sends a message while task writes fill the lane", async () => {
@@ -524,7 +526,16 @@ it("the broker advertises and supplies writes through the same connection", asyn
     event,
     new AbortController().signal,
   );
-  await transport.writer.publish(signedEvent, new AbortController().signal);
+  const samples = vi.fn();
+  const offRequest = telemetryEmitter.subscribe("requests", samples);
+  try {
+    await transport.writer.publish(signedEvent, new AbortController().signal);
+    expect(samples).toHaveBeenCalledWith(
+      expect.objectContaining({ operation: "publish", outcome: "ok" }),
+    );
+  } finally {
+    offRequest();
+  }
   expect(fetcher.mock.calls.map((call) => call[0])).toEqual([
     "/api/relay/session",
     "/api/relay/sign",
@@ -1029,6 +1040,7 @@ it("searches profile names through the host's signed /profiles/search request", 
     "https://relay.test/profiles/search",
     JSON.stringify({ query: "wes", limit: 40, page: 2 }),
     controller.signal,
+    "foreground",
   );
   // An older relay's missing route keeps its status for the NIP-50 fallback.
   reply = Response.json({ error: "not found" }, { status: 404 });

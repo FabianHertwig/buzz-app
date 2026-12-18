@@ -3,6 +3,12 @@ function sameStrings(a: readonly string[], b: readonly string[]): boolean {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
 }
+import { telemetryEmitter } from "../telemetry/emitter.ts";
+import { startRequest } from "../telemetry/requests.ts";
+import type {
+  LivePhaseEvent,
+  RequestOutcome,
+} from "../telemetry/relay-events.ts";
 import {
   VERIFIED_PROFILE_MAX_SYNCS,
   verifiedProfileFilter,
@@ -587,6 +593,24 @@ export function subscribeRelayTraffic(
   if (configuredRelayPolicy) communityDestination(url);
   const log = getLogger("relay-ws");
   const peer = relayLabel(url);
+  let phase:
+    | {
+        emit: (event: LivePhaseEvent) => void;
+        start: number;
+        auth?: number;
+        kind: "connect" | "reconnect";
+      }
+    | undefined;
+  const requestTimings = new Map<
+    string,
+    { timing: NonNullable<ReturnType<typeof startRequest>>; bytes: number }
+  >();
+  const finishTiming = (id: string, outcome: RequestOutcome) => {
+    const value = requestTimings.get(id);
+    if (!value) return;
+    requestTimings.delete(id);
+    value.timing.finish(outcome, value.bytes);
+  };
   let closed = false;
   let socket: LiveSocket | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -837,6 +861,27 @@ export function subscribeRelayTraffic(
       }
     }
     routeSnapshots = next;
+    if (
+      phase?.auth !== undefined &&
+      (replayStopped || replayQueue.size === 0) &&
+      [...routes.values()].every((route) => route.status !== "pending")
+    ) {
+      const completed = phase;
+      const auth = phase.auth;
+      phase = undefined;
+      completed.emit({
+        version: 1,
+        type: "livePhase",
+        community: relayOrigin(url),
+        kind: completed.kind,
+        authMs: Math.max(0, Math.round(auth - completed.start)),
+        coverageMs: Math.max(0, Math.round(performance.now() - auth)),
+        routes: next.size,
+        routeErrors: [...next.values()].filter(
+          (route) => route.status === "error" || route.status === "limited",
+        ).length,
+      });
+    }
     callbacks.state(
       Object.freeze({
         status:
@@ -866,11 +911,51 @@ export function subscribeRelayTraffic(
   const send = (value: unknown) => {
     if (!closed && socket?.readyState === 1) {
       const raw = JSON.stringify(value);
-      socket.send(raw);
+      let trackedId: string | undefined;
+      if (Array.isArray(value)) {
+        const command = value[0];
+        const id =
+          command === "AUTH" || command === "EVENT" ? value[1]?.id : value[1];
+        if (typeof id === "string") {
+          if (command === "CLOSE") finishTiming(id, "aborted");
+          else if (
+            (command === "REQ" || command === "AUTH" || command === "EVENT") &&
+            telemetryEmitter.hasListeners("requests")
+          ) {
+            finishTiming(id, "aborted");
+            const timing = startRequest({
+              community: relayOrigin(url),
+              operation:
+                command === "REQ"
+                  ? "query"
+                  : command === "AUTH"
+                    ? "auth"
+                    : "publish",
+              priority:
+                command === "EVENT" && value[1]?.kind !== 45010
+                  ? "foreground"
+                  : "background",
+            });
+            if (timing) {
+              requestTimings.set(id, { timing, bytes: 0 });
+              trackedId = id;
+            }
+          }
+        }
+      }
+      try {
+        socket.send(raw);
+      } catch (error) {
+        if (trackedId) finishTiming(trackedId, "network");
+        throw error;
+      }
       logSocketFrame(peer, "→", raw, value);
     }
   };
-  const requests = createSocketPublications(() => queueMicrotask(pump));
+  const requests = createSocketPublications(
+    () => queueMicrotask(pump),
+    finishTiming,
+  );
   function closeWire(route: Route) {
     clearTimeout(route.deadline);
     if (route.wire) {
@@ -1517,12 +1602,14 @@ export function subscribeRelayTraffic(
       }
       wires.set(wire, route);
       route.deadline = setTimeout(() => {
-        if (wires.get(wire) === route)
+        if (wires.get(wire) === route) {
+          finishTiming(wire, "timeout");
           fail(
             route,
             "Live subscription setup timed out; retry available",
             true,
           );
+        }
       }, setupTimeoutMs);
       active++;
       if (route.id === "observer" || route.id === "control")
@@ -1682,6 +1769,9 @@ export function subscribeRelayTraffic(
       : undefined;
   }
   function clearSocket() {
+    phase = undefined;
+    for (const id of requestTimings.keys())
+      finishTiming(id, closed ? "aborted" : "network");
     const liveUntil = deliveredUntil();
     if (liveUntil !== undefined) {
       // EOSE on this connection is the only evidence a route was live. A
@@ -1829,6 +1919,14 @@ export function subscribeRelayTraffic(
           liveSlowRetryDelay(++authFailures),
         );
     };
+    const emitPhase = telemetryEmitter.capture("livePhase", relayOrigin(url));
+    phase = emitPhase
+      ? {
+          emit: emitPhase,
+          start: performance.now(),
+          kind: generation > 1 ? "reconnect" : "connect",
+        }
+      : undefined;
     let ws: LiveSocket;
     try {
       log.info(`${peer} connecting`);
@@ -2033,6 +2131,31 @@ export function subscribeRelayTraffic(
         }
         logSocketFrame(peer, "←", event.data, data);
         if (!Array.isArray(data)) return;
+        if (typeof data[1] === "string" && requestTimings.size) {
+          const timing = requestTimings.get(data[1]);
+          if (timing) {
+            timing.bytes += new TextEncoder().encode(event.data).byteLength;
+            // Publication OK validation and timeout/cancel settlement belong to
+            // socket-requests. AUTH OKs and read completions remain owned here.
+            if (
+              data[0] === "EOSE" ||
+              (data[0] === "OK" &&
+                (data[1] === authId || data[1] === presenceReceipt?.id)) ||
+              data[0] === "CLOSED"
+            )
+              finishTiming(
+                data[1],
+                data[0] === "EOSE" || (data[0] === "OK" && data[2] === true)
+                  ? "ok"
+                  : (typeof data[3] === "string" &&
+                        data[3].startsWith("rate-limited:")) ||
+                      (typeof data[2] === "string" &&
+                        data[2].startsWith("rate-limited:"))
+                    ? "rate_limited"
+                    : "network",
+              );
+          }
+        }
         if (
           probe &&
           data[1] === probe &&
@@ -2112,6 +2235,7 @@ export function subscribeRelayTraffic(
           clearTimeout(deadline);
           authenticated = true;
           federated = ws.federated === true;
+          if (phase) phase.auth = performance.now();
           heardAt = provenAt = tickedAt = Date.now();
           authFailures = 0;
           policyRecovery = true;
@@ -2776,7 +2900,10 @@ export function subscribeRelayTraffic(
           };
           // Once sent, retain the correlated receipt even if the caller leaves:
           // a late quota refusal still belongs to the shared host cooldown.
-          const receiptTimeout = setTimeout(() => finish(false), 10000);
+          const receiptTimeout = setTimeout(() => {
+            finishTiming(event.id, "timeout");
+            finish(false);
+          }, 10000);
           presenceReceipt = { id: event.id, finish };
           try {
             admission.presenceSent();

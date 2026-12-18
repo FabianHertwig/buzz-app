@@ -1,3 +1,4 @@
+import { telemetryEmitter } from "../telemetry/emitter";
 import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
 import { getLogger, setLogLevel } from "../developer/logging";
 import { runtimePerformance } from "../developer/runtime-performance";
@@ -5125,11 +5126,13 @@ it.each([
   }
 });
 
-it.each(["abort", "dispose", "disconnect"])(
+it.each(["abort", "dispose", "disconnect", "timeout"])(
   "settles queued versus sent publications on %s without replay",
   async (action) => {
     vi.useFakeTimers();
     for (const dispatched of [false, true]) {
+      const samples = vi.fn();
+      const off = telemetryEmitter.subscribe("requests", samples);
       const h = setup([]);
       try {
         const event = message(h.key, "a", "outgoing", 1700000000);
@@ -5139,8 +5142,29 @@ it.each(["abort", "dispose", "disconnect"])(
         if (dispatched) await h.first.auth();
         if (action === "abort") cancel.abort();
         else if (action === "dispose") h.owner.dispose();
+        else if (action === "timeout") await vi.advanceTimersByTimeAsync(10000);
         else h.first.close();
         expect(await result).toMatchObject({ sent: dispatched });
+        const publications = () =>
+          samples.mock.calls
+            .map(([entry]) => entry)
+            .filter((entry) => entry.operation === "publish");
+        expect(publications()).toEqual(
+          dispatched
+            ? [
+                expect.objectContaining({
+                  outcome:
+                    action === "timeout"
+                      ? "timeout"
+                      : action === "disconnect"
+                        ? "network"
+                        : "aborted",
+                }),
+              ]
+            : [],
+        );
+        await h.first.receive(["OK", event.id, true, "late"]);
+        expect(publications()).toHaveLength(dispatched ? 1 : 0);
         if (action === "disconnect") {
           await vi.advanceTimersByTimeAsync(500);
           const next = h.sockets[1];
@@ -5151,6 +5175,7 @@ it.each(["abort", "dispose", "disconnect"])(
         }
       } finally {
         h.owner.dispose();
+        off();
       }
     }
   },

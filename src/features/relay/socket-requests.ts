@@ -22,16 +22,25 @@ export class SocketRequestError extends Error {
     super(message);
   }
 }
+type PublicationOutcome =
+  | "ok"
+  | "timeout"
+  | "aborted"
+  | "rate_limited"
+  | "network";
 type Publication = {
   event: VerifiedEvent;
   sent: boolean;
   /** Checked at dispatch: false holds the publication queued. */
   ready?: (() => boolean) | undefined;
-  finish(receipt?: string, error?: Error): void;
+  finish(receipt?: string, error?: Error, outcome?: PublicationOutcome): void;
 };
 /** Correlation only. The live owner supplies auth, socket, cooldown and recovery;
  * the existing outbox owns retry. Never replay publications on reconnect. */
-export function createSocketPublications(wake: () => void) {
+export function createSocketPublications(
+  wake: () => void,
+  settled?: (id: string, outcome: PublicationOutcome) => void,
+) {
   const pending = new Map<string, Publication>();
   return {
     async publish(
@@ -65,6 +74,7 @@ export function createSocketPublications(wake: () => void) {
           job.finish(
             undefined,
             new SocketRequestError("Publication cancelled", job.sent),
+            "aborted",
           );
         // Includes time queued before authentication or shared quota admission.
         const timer = setTimeout(
@@ -72,6 +82,7 @@ export function createSocketPublications(wake: () => void) {
             job.finish(
               undefined,
               new SocketRequestError("Publication timed out", job.sent),
+              "timeout",
             ),
           10000,
         );
@@ -79,11 +90,12 @@ export function createSocketPublications(wake: () => void) {
           event,
           sent: false,
           ready,
-          finish(receipt, error) {
+          finish(receipt, error, outcome = error ? "network" : "ok") {
             if (pending.get(event.id) !== job) return;
             pending.delete(event.id);
             clearTimeout(timer);
             signal.removeEventListener("abort", abort);
+            if (job.sent) settled?.(event.id, outcome);
             if (error) reject(error);
             else resolve(receipt ?? "");
             wake();
@@ -159,6 +171,7 @@ export function createSocketPublications(wake: () => void) {
             publicationRefusal(data[3]),
             rejected ? data[3] : undefined,
           ),
+          data[3].startsWith("rate-limited:") ? "rate_limited" : "network",
         );
       }
       return true;

@@ -1,3 +1,10 @@
+import { telemetryEmitter } from "../telemetry/emitter";
+import {
+  httpOutcome,
+  requestFailure,
+  requestOperation,
+  startRequest,
+} from "../telemetry/requests";
 import {
   artifactIncrementalCapability,
   artifactIncrementalFailure,
@@ -167,6 +174,7 @@ export async function nativeRelayRequest(
   path: string,
   body?: unknown,
   signal?: AbortSignal,
+  priority: "foreground" | "background" = "foreground",
 ): Promise<Response> {
   const bounded = AbortSignal.any([
     ...(signal ? [signal] : []),
@@ -175,6 +183,13 @@ export async function nativeRelayRequest(
   bounded.throwIfAborted();
   const activityRead =
     body === undefined && ACTIVITY_READS.some((read) => path.startsWith(read));
+  const telemetry = telemetryEmitter.hasListeners("requests")
+    ? startRequest({
+        community: communityDestination(community).url,
+        operation: requestOperation(path),
+        priority,
+      })
+    : undefined;
   const id =
     (body !== undefined && CANCELLABLE_READS.has(path)) || activityRead
       ? crypto.randomUUID()
@@ -198,6 +213,10 @@ export async function nativeRelayRequest(
     // The shared admission slot stays held until native work settles: at
     // once for a cancelled read, otherwise within its timeout.
     bounded.throwIfAborted();
+    telemetry?.finish(
+      httpOutcome(result.status),
+      new TextEncoder().encode(result.body).byteLength,
+    );
     const response = nativeResponse(result);
     // Only a signed request speaks for the session, as native decides
     // (`signed_http` in relay.rs): every POST and the viewer's own activity
@@ -207,6 +226,7 @@ export async function nativeRelayRequest(
       await announceRefusal(community, response);
     return response;
   } catch (error) {
+    telemetry?.finish(requestFailure(bounded.aborted ? bounded.reason : error));
     bounded.throwIfAborted();
     if (path === "/query" && error === "Relay response is too large")
       throw new RelayReadTooLarge();
@@ -441,7 +461,7 @@ export function nativeRelaySigner(community: string): Signer {
         }),
       );
     },
-    request(url, body, signal) {
+    request(url, body, signal, priority) {
       const target = new URL(url);
       if (target.origin !== origin || target.search || target.hash)
         throw new Error("Relay request changed community");
@@ -450,6 +470,7 @@ export function nativeRelaySigner(community: string): Signer {
         target.pathname,
         JSON.parse(body),
         signal,
+        priority,
       );
     },
     upload: (file, signal, progress, usage) =>
