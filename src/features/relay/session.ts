@@ -1,4 +1,4 @@
-import { threadReference } from "./thread-reference";
+import { threadChannel, threadReference } from "./thread-reference";
 import type { LocalAgentSource } from "../agents/local-activity";
 // FOUNDATION: One relay session owns reads, local intent, delivery and shared views.
 import { mergeLegacyWorkspaces } from "./workspace-migration";
@@ -304,6 +304,30 @@ function isOwnReadStateFilter(filter: ReadFilter, viewer: string | undefined) {
 }
 
 /** Compose once per relay/viewer. Plugins get one interface; the host owns disposal. */
+type AgentMessageAddress = Readonly<{
+  channel: string;
+  root?: string | undefined;
+  replyTo?: string | undefined;
+}>;
+
+function checkAgentMessageAddress(
+  { channel, root, replyTo }: AgentMessageAddress,
+  event: (id: string) => EventData | undefined,
+) {
+  if (!root) return replyTo ? "invalid" : "verified";
+  const inChannel = (item: EventData) =>
+    (item.kind === 9 || item.kind === 40002) && threadChannel(item) === channel;
+  const head = event(root);
+  if (head && (!inChannel(head) || threadReference(head))) return "invalid";
+  const parent = replyTo ? event(replyTo) : undefined;
+  if (
+    parent &&
+    (!inChannel(parent) || threadReference(parent)?.rootId !== root)
+  )
+    return "invalid";
+  return head && (!replyTo || parent) ? "verified" : "missing";
+}
+
 export function createRelaySession(
   transport: ReadTransport | null,
   options: ChannelStoreOptions & {
@@ -625,6 +649,9 @@ export function createRelaySession(
   }
   function retainedEvent(id: string) {
     return retainedThreadEvent(id) ?? retainedChannelEvent(id);
+  }
+  function localAgentAddressEvent(id: string) {
+    return recent.peek(id)?.event ?? retainedEvent(id) ?? unread.event(id);
   }
   const canReadRemote = (id: string) =>
     !options.cachedOnly && canAccess(id) && !channels.queries.get?.(id)?.cached;
@@ -4293,13 +4320,10 @@ export function createRelaySession(
       {
         channel,
         root,
-        replyTo,
       }: Readonly<{
         channel: string;
         root?: string | undefined;
-        replyTo?: string | undefined;
       }>,
-      admission?: true,
     ): "allowed" | "denied" | "unknown" {
       if (closed || revoking || cacheClearing || options.cachedOnly)
         return "unknown";
@@ -4329,25 +4353,44 @@ export function createRelaySession(
         !["owner", "admin", "member", "bot"].includes(entries[0]?.[3] ?? "")
       )
         return "denied";
-      if (!root) return summary.channelType === "forum" ? "denied" : "allowed";
-      // A committed root/parent proof names immutable signed events. They need
-      // not still be in the history cache after restarting the app.
-      if (!admission) return "allowed";
-      const event = (id: string) =>
-        recent.peek(id)?.event ?? retainedEvent(id) ?? unread.event(id);
-      const inChannel = (item: EventData) =>
-        (item.kind === 9 || item.kind === 40002) &&
-        item.tags.filter(([name]) => name === "h").length === 1 &&
-        item.tags.some(([name, id]) => name === "h" && id === channel);
-      const head = event(root);
-      if (!head) return "unknown";
-      if (!inChannel(head) || threadReference(head)) return "denied";
-      if (!replyTo) return "allowed";
-      const parent = event(replyTo);
-      if (!parent) return "unknown";
-      return inChannel(parent) && threadReference(parent)?.rootId === root
-        ? "allowed"
-        : "denied";
+      return !root && summary.channelType === "forum" ? "denied" : "allowed";
+    },
+    agentMessageAddress(route: AgentMessageAddress) {
+      return checkAgentMessageAddress(route, localAgentAddressEvent);
+    },
+    async recoverAgentMessageAddress(
+      route: AgentMessageAddress,
+      signal: AbortSignal,
+    ) {
+      const { channel, root, replyTo } = route;
+      const known = new Map(
+        [root, replyTo].flatMap((id) => {
+          const event = id && localAgentAddressEvent(id);
+          return event ? [[event.id, event] as const] : [];
+        }),
+      );
+      const local = checkAgentMessageAddress(route, (id) => known.get(id));
+      if (local !== "missing") return local;
+      const ids = [root, replyTo].filter(
+        (id): id is string => !!id && !known.has(id),
+      );
+      const events = await relayRead(
+        [
+          {
+            kinds: [9, 40002],
+            "#h": [channel],
+            ids,
+            limit: ids.length,
+            consistency: "strong",
+          },
+        ],
+        { signal, priority: "background" },
+      );
+      signal.throwIfAborted();
+      for (const event of events) {
+        if (ids.includes(event.id)) known.set(event.id, event);
+      }
+      return checkAgentMessageAddress(route, (id) => known.get(id));
     },
     /** An owned bounded thread reader. Dispose on close; the session retains access/lifetime authority. */
     thread(

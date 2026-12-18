@@ -63,6 +63,8 @@ export function appClient(
     signal?: AbortSignal;
     /** Exact request cancellation exposed to added tools. */
     callSignal?: AbortSignal;
+    /** The call signal's explicitly supported normal-completion reason. */
+    normalCompletionReason?: string;
     protectionContext?(): Promise<unknown>;
     /** Retain a file-backed native snapshot until the exact tool check settles. */
     captureProtectionContext?(): Promise<{ value: unknown; release(): void }>;
@@ -126,6 +128,9 @@ export function appClient(
   const readArtifactSummaries = agent.artifactSummaries;
   const client: BuzzClient = {
     ...(signal ? { signal } : {}),
+    ...(options.callSignal && options.normalCompletionReason
+      ? { normalCompletionReason: options.normalCompletionReason }
+      : {}),
     ...(options.contextTokens ? { contextTokens: options.contextTokens } : {}),
     ...(agent.settle
       ? {

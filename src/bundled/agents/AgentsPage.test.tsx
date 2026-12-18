@@ -433,6 +433,7 @@ function setup(
     hostedInstructions: () => undefined,
     hostedAttention: () => undefined,
     callHostedTool: () => Promise.reject(new Error("unused")),
+    hostedToolNames: () => [],
     interrupt: vi.fn(async () => false),
     assignConversationFolder: vi.fn(async () => "/folder"),
     conversationFolder: () => undefined,

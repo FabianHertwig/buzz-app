@@ -9,6 +9,7 @@ use crate::{
     automatic::{keeps_access_and_publisher, Action, Change},
     err,
     imports::{self, Candidate, PreparedImport},
+    managed::Managed,
     publisher_for_hash, Catalog, GitSource, InstallSource, Manager, PluginInfo, Registry, Result,
 };
 use std::{
@@ -23,7 +24,8 @@ use std::{
 pub const ENV: &str = "BUZZ_AUTOMATIC_PLUGIN_UPDATES";
 /// For each listed plugin a person rolled back, the revision they rolled back from, which
 /// an update with no review never installs. Written only by Roll back of a listed plugin, in
-/// the profile's storage root, which protected workers can't write.
+/// the profile's storage root, which protected workers can't write. A mark holds only while
+/// the plugin's registry row still shows that Roll back (see [`rolled_back_from`]).
 const ROLLED_BACK: &str = "rolled-back-plugins.json";
 /// How often each listed plugin's source is read, as often as update checks run.
 const INTERVAL: Duration = Duration::from_secs(60 * 60);
@@ -115,8 +117,9 @@ fn due_now(session: &Session, checked: &HashMap<String, Instant>, plugin: &Plugi
 }
 
 /// Whether a listed plugin is due for a read. Cheap enough to ask on every catalog read.
-pub(crate) fn due(session: &Session, catalog: &Catalog) -> bool {
-    if session.listed.is_empty() {
+/// Never while Buzz can't tell whether `managed` decides their updates (see [`apply`]).
+pub(crate) fn due(session: &Session, managed: &Managed, catalog: &Catalog) -> bool {
+    if session.listed.is_empty() || !matches!(managed, Managed::Ready { .. } | Managed::Absent) {
         return false;
     }
     let Ok(checked) = session.checked.lock() else {
@@ -140,6 +143,37 @@ pub(crate) fn fetch(manager: &Manager, source: &GitSource) -> Result<PreparedImp
 
 type Fetch<'a> = dyn Fn(&Manager, &GitSource) -> Result<PreparedImport> + 'a;
 
+/// The listed plugins to read now that no managed policy decides, each marked as read, so
+/// its next read waits an hour.
+fn take_due<'a>(
+    manager: &Manager,
+    catalog: &'a Catalog,
+) -> Result<Vec<(&'a PluginInfo, Result<&'a GitSource>)>> {
+    let session = &manager.same_source;
+    let mut checked = session.checked.lock().map_err(err)?;
+    let due = catalog
+        .plugins
+        .iter()
+        .filter_map(|plugin| Some((plugin, eligible(session, plugin)?)))
+        .filter(|(plugin, _)| due_now(session, &checked, plugin))
+        .collect::<Vec<_>>();
+    let mut unmanaged = vec![];
+    for (plugin, eligible) in due {
+        let id = &plugin.manifest.id;
+        // A managed policy's entry decides this plugin's updates instead. While Buzz can't
+        // tell whether it has one, such as while the policy loads at startup, nothing
+        // applies and the hour doesn't start, so it is read once Buzz can tell.
+        let Some(names) = manager.managed_names(id) else {
+            continue;
+        };
+        checked.insert(id.clone(), Instant::now());
+        if !names {
+            unmanaged.push((plugin, eligible));
+        }
+    }
+    Ok(unmanaged)
+}
+
 pub(crate) fn apply(manager: &Manager, fetch: &Fetch) -> Result<Vec<Change>> {
     let session = &manager.same_source;
     let Ok(_running) = session.running.try_lock() else {
@@ -149,27 +183,9 @@ pub(crate) fn apply(manager: &Manager, fetch: &Fetch) -> Result<Vec<Change>> {
         return Ok(vec![]);
     }
     let catalog = manager.catalog()?;
-    let due = {
-        let mut checked = session.checked.lock().map_err(err)?;
-        let due = catalog
-            .plugins
-            .iter()
-            .filter_map(|plugin| Some((plugin, eligible(session, plugin)?)))
-            .filter(|(plugin, _)| due_now(session, &checked, plugin))
-            .collect::<Vec<_>>();
-        for (plugin, _) in &due {
-            checked.insert(plugin.manifest.id.clone(), Instant::now());
-        }
-        due
-    };
     let mut changes = vec![];
-    for (plugin, eligible) in due {
+    for (plugin, eligible) in take_due(manager, &catalog)? {
         let id = &plugin.manifest.id;
-        // A managed policy's entry decides this plugin's updates instead. While Buzz
-        // can't tell whether it has one, nothing applies.
-        if manager.managed_names(id) != Some(false) {
-            continue;
-        }
         match eligible.and_then(|source| apply_one(manager, plugin, source, fetch)) {
             Ok(Some(change)) => changes.push(change),
             Ok(None) => {}
@@ -187,6 +203,22 @@ fn rolled_back(manager: &Manager) -> Result<BTreeMap<String, String>> {
     }
 }
 
+/// The revision `id` was rolled back from, while its registry row shows that Roll back.
+/// Roll back leaves the row with no previous revision and every later install gives it one,
+/// so a mark is out of force once the plugin moves on, and one that a failed save left
+/// beside an unchanged row never takes force; the registry decides, whatever the mark file
+/// holds after a failed write or a restart.
+fn rolled_back_from(
+    manager: &Manager,
+    id: &str,
+    previous: Option<&String>,
+) -> Result<Option<String>> {
+    if previous.is_some() {
+        return Ok(None);
+    }
+    Ok(rolled_back(manager)?.remove(id))
+}
+
 fn write_rolled_back(manager: &Manager, marks: &BTreeMap<String, String>) -> Result<()> {
     atomic_write(
         &manager.root.join(ROLLED_BACK),
@@ -194,8 +226,22 @@ fn write_rolled_back(manager: &Manager, marks: &BTreeMap<String, String>) -> Res
     )
 }
 
+/// Clears `id`'s mark once the registry no longer shows its Roll back: after an install
+/// moves the plugin on, or after Remove, whose next fresh install has no previous revision
+/// either. Best effort, as the registry save has already committed.
+pub(crate) fn forget_roll_back(manager: &Manager, id: &str) {
+    let cleared = rolled_back(manager).and_then(|mut marks| match marks.remove(id) {
+        Some(_) => write_rolled_back(manager, &marks),
+        None => Ok(()),
+    });
+    if let Err(reason) = cleared {
+        eprintln!("Could not clear the roll back of plugin {id}: {reason}");
+    }
+}
+
 /// Before Roll back of `id` from `revision` saves, under the registry lock. A listed
-/// plugin's later updates with no review never install `revision` again.
+/// plugin's later updates with no review never install `revision` while it stays on the
+/// version it rolled back to.
 pub(crate) fn remember_roll_back(manager: &Manager, id: &str, revision: &str) -> Result<()> {
     if !manager.same_source.listed.contains(id) {
         return Ok(());
@@ -239,7 +285,11 @@ fn apply_one(
     if candidate.revision == installed.revision {
         return Ok(None);
     }
-    if rolled_back(manager)?.get(id) == Some(&candidate.revision) {
+    let rolled_back_from_candidate = |previous: Option<&String>| {
+        rolled_back_from(manager, id, previous)
+            .map(|revision| revision.as_ref() == Some(&candidate.revision))
+    };
+    if rolled_back_from_candidate(installed.previous.as_ref())? {
         eprintln!(
             "Plugin {id} at commit {tip} is the version you rolled back from; the update waits for review"
         );
@@ -255,8 +305,8 @@ fn apply_one(
         return Ok(None);
     }
     // A read can take a minute. Under the registry lock, recheck that the plugin is as it
-    // was, with the same publisher, that nothing else now decides its updates, and that no
-    // agent work started using it.
+    // was, with the same publisher, that nothing else now decides its updates, that no
+    // agent work started using it, and that it wasn't rolled back from this version.
     let check = |registry: &Registry| -> Result<Option<bool>> {
         if manager.managed_names(id) != Some(false) {
             return Ok(None);
@@ -267,6 +317,9 @@ fn apply_one(
         let Some(current) = registry.installed.get(id) else {
             return Ok(None);
         };
+        if rolled_back_from_candidate(current.previous.as_ref())? {
+            return Ok(None);
+        }
         let checks = current
             .manifest
             .updates
@@ -284,15 +337,10 @@ fn apply_one(
             && checks)
             .then_some(false))
     };
-    // The plugin moved on from the version it was rolled back from.
+    // The plugin moved on from the version it was rolled back from, so the mark is already
+    // out of force; this only tidies the file, also for Buzz versions that read it alone.
     let forget_roll_back = || {
-        let cleared = rolled_back(manager).and_then(|mut marks| match marks.remove(id) {
-            Some(_) => write_rolled_back(manager, &marks),
-            None => Ok(()),
-        });
-        if let Err(reason) = cleared {
-            eprintln!("Could not clear the roll back of plugin {id}: {reason}");
-        }
+        forget_roll_back(manager, id);
         Ok(())
     };
     // The install retires the plugin's credential requests before its locked check, so
@@ -418,6 +466,10 @@ mod tests {
             plain(&self.hosted.path(), &["update-ref", reference, commit], b"");
         }
     }
+    fn due(manager: &Manager) -> bool {
+        let catalog = manager.catalog().unwrap();
+        manager.same_source_updates_due(&manager.managed(&catalog), &catalog)
+    }
     fn info(manager: &Manager) -> PluginInfo {
         manager
             .catalog()
@@ -483,7 +535,7 @@ mod tests {
         manager.on_retire(move |_| *count.lock().unwrap() += 1);
         let busy = || BTreeSet::from([ID.to_owned()]);
         manager.hold_same_source_updates(busy());
-        assert!(!manager.same_source_updates_due(&manager.catalog().unwrap()));
+        assert!(!due(&manager));
         assert!(fixture.apply_in(&manager, &|_| {}).is_empty());
         assert_eq!(fixture.reads.get(), 0);
         // Work that starts while the source is read holds the update too.
@@ -530,6 +582,81 @@ mod tests {
             .unwrap();
         assert!(fixture.code().contains("// 3"));
         assert_eq!(fixture.apply().len(), 1);
+        assert!(fixture.code().contains("// 2"));
+    }
+
+    #[test]
+    fn a_roll_back_that_lands_before_the_install_holds_it() {
+        let mut fixture = Fixture::new();
+        fixture.hosted.commit("main", &files("2", UPDATES));
+        let mut manager = fixture.manager();
+        // After the read, before the install takes the registry lock, the person installs
+        // version 2 through review and rolls it back.
+        let (home, url, listed) = (
+            fixture.home.path().to_path_buf(),
+            fixture.hosted.url(),
+            fixture.listed.clone(),
+        );
+        let once = std::sync::Once::new();
+        manager.on_retire(move |_| {
+            once.call_once(|| {
+                let mut person = Manager::open(Some(home.clone()), "default", false).unwrap();
+                person.same_source = Session::new(listed.clone());
+                let prepared =
+                    imports::prepare_local_git(&url, "main", "plugins/one", false).unwrap();
+                prepared
+                    .install(&person, &prepared.preview.token, "plugins/one")
+                    .unwrap();
+                person.change("rollback", ID).unwrap();
+            });
+        });
+        assert!(fixture.apply_in(&manager, &|_| {}).is_empty());
+        assert!(fixture.code().contains("// 1"));
+        assert!(fixture.apply().is_empty());
+        assert!(fixture.code().contains("// 1"));
+    }
+
+    #[test]
+    fn a_roll_back_mark_holds_only_while_the_registry_shows_the_roll_back() {
+        let mut fixture = Fixture::new();
+        fixture.hosted.commit("main", &files("2", UPDATES));
+        assert_eq!(fixture.apply().len(), 1);
+        let second = info(&fixture.manager()).revision;
+        let manager = fixture.manager();
+        manager.change("rollback", ID).unwrap();
+        fixture.hosted.commit("main", &files("3", UPDATES));
+        assert_eq!(fixture.apply().len(), 1);
+        // The install saved, but clearing the mark failed.
+        write_rolled_back(&manager, &BTreeMap::from([(ID.to_owned(), second)])).unwrap();
+        // The plugin moved on, so version 2 comes back with the branch.
+        fixture.hosted.commit("main", &files("2", UPDATES));
+        assert_eq!(fixture.apply().len(), 1);
+        assert!(fixture.code().contains("// 2"));
+        // Remove ends a Roll back too: a fresh reviewed install has no previous revision,
+        // like a Roll back, but holds nothing.
+        manager.change("rollback", ID).unwrap();
+        manager.change("remove", ID).unwrap();
+        fixture.hosted.commit("main", &files("3", UPDATES));
+        fixture.install("main");
+        fixture.hosted.commit("main", &files("2", UPDATES));
+        assert_eq!(fixture.apply().len(), 1);
+        assert!(fixture.code().contains("// 2"));
+    }
+
+    #[test]
+    fn a_policy_buzz_cannot_read_yet_leaves_the_read_due() {
+        let mut fixture = Fixture::new();
+        fixture.hosted.commit("main", &files("2", UPDATES));
+        let policy = fixture.home.path().join(crate::managed::FILE_NAME);
+        fs::write(&policy, "{").unwrap();
+        let manager = fixture.manager();
+        assert!(!due(&manager));
+        assert!(fixture.apply_in(&manager, &|_| {}).is_empty());
+        assert_eq!(fixture.reads.get(), 0);
+        // Once Buzz can tell that no policy names the plugin, it updates in the same hour.
+        fs::remove_file(&policy).unwrap();
+        assert!(due(&manager));
+        assert_eq!(fixture.apply_in(&manager, &|_| {}).len(), 1);
         assert!(fixture.code().contains("// 2"));
     }
 
@@ -614,18 +741,17 @@ mod tests {
     fn a_read_is_due_once_per_interval_and_never_while_paused() {
         let fixture = Fixture::new();
         let manager = fixture.manager();
-        let catalog = manager.catalog().unwrap();
-        assert!(manager.same_source_updates_due(&catalog));
+        assert!(due(&manager));
         let fetch = |_: &Manager, source: &GitSource| {
             imports::prepare_local_git(&source.repository, &source.reference, &source.path, true)
         };
         apply(&manager, &fetch).unwrap();
-        assert!(!manager.same_source_updates_due(&catalog));
+        assert!(!due(&manager));
 
         let mut paused =
             Manager::open(Some(fixture.home.path().to_path_buf()), "default", true).unwrap();
         paused.same_source = Session::new(fixture.listed.clone());
-        assert!(!paused.same_source_updates_due(&catalog));
+        assert!(!due(&paused));
         let refuse = |_: &Manager, _: &GitSource| -> Result<PreparedImport> {
             panic!("a paused run reads nothing")
         };

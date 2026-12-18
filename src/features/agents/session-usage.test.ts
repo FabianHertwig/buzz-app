@@ -70,6 +70,16 @@ it("fills in the wake of the sessions a harness saved one for, its revision cove
     [{ id: "a", wake: "timer/hourly" }],
   );
   expect(other[0]?.revision).not.toBe(filled[0]?.revision);
+  // A session read again unchanged is handed on as it was filled in, until
+  // its wake changes.
+  const unchanged = [session("a")];
+  const daily = [{ id: "a", wake: "timer/daily" }];
+  const [once] = await withWakes(unchanged, daily);
+  expect((await withWakes(unchanged, daily))[0]).toBe(once);
+  const [hourly] = await withWakes(unchanged, [
+    { id: "a", wake: "timer/hourly" },
+  ]);
+  expect(hourly).toEqual(other[0]);
 });
 
 it("returns the sessions as they are when none has a saved start", async () => {

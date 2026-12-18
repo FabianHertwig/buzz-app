@@ -316,14 +316,19 @@ if that desktop app is up and running.
   the link as `<…>`.
 - **Thread replies.** Select **Also send to channel** beside Send when writing a
   direct reply to show it in the channel as well as in the thread.
-- **Thread titles.** In a channel’s **…** menu, choose **Compact rows** (the
-  default) or **Gutter marks** for title-only thread roots. This choice is
-  local to your device and channel. Hover a mark to preview its title rows.
-  Click a preview row to open its thread, or press Escape to dismiss the card.
-  Membership changes between titles share one notice beside the marks.
-  Click a mark to see the titles and notices in order. Click the mark again
-  or press Escape to close the rows.
-  Command- or Control-click a single mark to open it directly.
+- **Thread titles and agent relays.** In a channel or conversation **…**
+  menu, choose **Compact rows** (the default) or **Gutter marks** for
+  title-only thread roots and verified agent relays (including first-level
+  thread replies). This choice is local to your device and channel. In **Gutter
+  marks**, adjacent titles and relays share one mark with a combined count.
+  Hover a mark to preview its rows; click a title preview to open its thread or
+  a relay preview to expand that message inline, or press Escape to dismiss the
+  card. Membership changes between marks share one notice beside the marks.
+  Click a mark to see its rows and notices in order with relay bodies
+  collapsed, then click a relay row to expand or fold it in place, or a title
+  row to open its thread. Click the mark again or press Escape to close the
+  rows. Command- or Control-click a single title mark to open its thread, or a
+  single relay mark to expand its message inline.
   With **Gutter marks**, newly arriving messages briefly pop out beside their
   mark (in full when short, or as a two-line preview when longer or with
   attachments) before tucking back into the mark. Hover or focus the card or

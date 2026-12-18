@@ -7957,6 +7957,14 @@ it("keeps ordinary routed sends in the subthread branch and preserves an explici
     text: "Source",
     reply: root,
   });
+  await expect(
+    callTool(client, context, "send", {
+      audience: "everyone",
+      text: "Wrong channel",
+      channel: "elsewhere",
+      reply: root,
+    }),
+  ).rejects.toThrow("The reply's parent is in a different channel.");
   expect(published.map((event) => event.tags)).toEqual([
     [
       ["h", "chan"],

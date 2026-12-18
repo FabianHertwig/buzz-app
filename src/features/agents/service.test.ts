@@ -3420,6 +3420,7 @@ describe("guarded plugin wakes", () => {
       receipt: { operationId, status: "confirmed", wakeStatus: "pending" },
     };
     const journal = vi.spyOn(messageStorage, "messageJournal").mockReturnValue({
+      hasAddress: async () => false,
       get: async () => saved,
       change: async (key, update) => {
         if (key.join() !== saved?.key.join()) return;
@@ -20632,6 +20633,7 @@ const hostedChannel = "22222222-2222-2222-2222-222222222222";
 async function toolCaller(
   options?: Parameters<typeof setup>[0],
   names = ["notes_add"],
+  namesFor?: (agent: { pubkey: string; community: string }) => string[],
 ) {
   const fixture = await setup(options);
   const { type, remote } = cloud();
@@ -20670,7 +20672,10 @@ async function toolCaller(
   );
   fixture.plugin.agents.register({
     ...type,
-    remote: { ...remote, tools: { names, publish } },
+    remote: {
+      ...remote,
+      tools: { names, publish, ...(namesFor ? { namesFor } : {}) },
+    },
   });
   await fixture.service.create({ type: "example/cloud", name: "Sky" });
   const call = vi.fn(
@@ -20696,11 +20701,13 @@ async function toolCaller(
     name: "notes_add",
     args: { text: "hi" },
   };
-  return { ...fixture, roster, rosterChanged, publish, call, request };
+  return { ...fixture, remote, roster, rosterChanged, publish, call, request };
 }
 
 it("runs a hosted agent's tool call as that agent in its provider's conversation", async () => {
   const { plugin, call, publish, request } = await toolCaller();
+  // A provider without per-agent names gives each agent its type's.
+  expect(plugin.agents.hostedToolNames(hostedKey)).toEqual(["notes_add"]);
   await expect(plugin.agents.callHostedTool(request)).resolves.toBe(
     `noted as ${hostedKey}`,
   );
@@ -20743,6 +20750,7 @@ it("runs a hosted agent's tool call as that agent in its provider's conversation
 function hostedJournal() {
   const rows = new Map<string, MessageDeliveryRow>();
   const journal = vi.spyOn(messageStorage, "messageJournal").mockReturnValue({
+    hasAddress: async () => false,
     get: async (key) => rows.get(key.join()),
     change: async (key, update) => {
       const next = update(rows.get(key.join()));
@@ -20901,15 +20909,12 @@ it("answers a caller's posting access to an exact conversation from applied stat
     extend: ({ native, session }) => {
       Object.assign(native, { signMessage: vi.fn(), postMessage: vi.fn() });
       Object.assign(session, {
-        agentMessageAccess: (
-          caller: string,
-          route: { channel: string; root?: string | undefined },
-        ) =>
+        agentMessageAccess: (caller: string, route: { channel: string }) =>
           route.channel !== hostedChannel || !members.has(caller)
             ? "denied"
-            : route.root && !threads.has(route.root)
-              ? "unknown"
-              : "allowed",
+            : "allowed",
+        agentMessageAddress: (route: { root: string }) =>
+          threads.has(route.root) ? "verified" : "missing",
       });
     },
   });
@@ -21151,7 +21156,10 @@ it("posts a hosted agent's queued message through its provider and confirms it b
     {
       extend: ({ native, session }) => {
         Object.assign(native, { signMessage, postMessage: vi.fn() });
-        Object.assign(session, { agentMessageAccess: () => "allowed" });
+        Object.assign(session, {
+          agentMessageAccess: () => "allowed",
+          agentMessageAddress: () => "verified",
+        });
       },
     },
   );
@@ -21236,6 +21244,54 @@ it("refuses a provider's post that differs from the hosted tool's event", async 
   await expect(plugin.agents.callHostedTool(request)).rejects.toThrow(
     /different event/,
   );
+});
+
+it("checks a hosted tool call against the names its provider gives that agent", async () => {
+  const sibling = "d".repeat(64);
+  const eligible = new Set([hostedKey]);
+  const namesFor = vi.fn(({ pubkey }: { pubkey: string }) =>
+    eligible.has(pubkey) ? ["notes_add"] : [],
+  );
+  // The type-wide list names the tool, and must not stand in for an agent.
+  const { plugin, service, remote, roster, call, publish, request } =
+    await toolCaller(undefined, ["notes_add"], namesFor);
+  remote.provision.mockResolvedValueOnce({ pubkey: sibling });
+  await service.create({ type: "example/cloud", name: "Sea" });
+  roster.members.push(sibling);
+  expect(plugin.agents.hostedToolNames(hostedKey)).toEqual(["notes_add"]);
+  expect(namesFor).toHaveBeenLastCalledWith({
+    pubkey: hostedKey,
+    community: "wss://relay.example.test",
+  });
+  expect(plugin.agents.hostedToolNames(sibling)).toEqual([]);
+  await expect(plugin.agents.callHostedTool(request)).resolves.toBe(
+    `noted as ${hostedKey}`,
+  );
+  expect(() =>
+    plugin.agents.callHostedTool({ ...request, id: "call-2", pubkey: sibling }),
+  ).toThrow(/cannot call/);
+  expect(call).toHaveBeenCalledTimes(1);
+  // The answer can end. A call that runs then posts nothing more, and a new
+  // one is refused.
+  const gate = deferred<void>();
+  call.mockImplementationOnce(async (client) => {
+    await gate.promise;
+    await client.publish({ kind: 9, content: "late", tags: [] });
+    return "posted";
+  });
+  const running = plugin.agents.callHostedTool({ ...request, id: "call-3" });
+  eligible.clear();
+  gate.resolve();
+  await expect(running).rejects.toThrow(/unavailable/);
+  expect(publish).not.toHaveBeenCalled();
+  expect(plugin.agents.hostedToolNames(hostedKey)).toEqual([]);
+  expect(() =>
+    plugin.agents.callHostedTool({ ...request, id: "call-4" }),
+  ).toThrow(/cannot call/);
+  // A local agent, or one nobody has, has none.
+  await service.create({ type: "example/echo", name: "Echo" });
+  expect(plugin.agents.hostedToolNames(bot)).toEqual([]);
+  expect(plugin.agents.hostedToolNames("f".repeat(64))).toEqual([]);
 });
 
 it("refuses a hosted tool call outside what its provider, tool and channel allow", async () => {

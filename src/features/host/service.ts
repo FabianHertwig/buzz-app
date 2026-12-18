@@ -25,6 +25,11 @@ export type HostFileStat = Readonly<{
   ctimeMs: number;
   fileId: string;
 }>;
+export type HostFilePage = Readonly<{
+  bytes: Uint8Array;
+  size: number;
+  prefixSha256?: string;
+}>;
 export type HostCopyOptions = Readonly<{
   keepMtime?: boolean;
   noClobber?: boolean;
@@ -391,12 +396,15 @@ export interface Host {
    * replaced). `host.files`. */
   stat?: (path: string) => Promise<HostFileStat>;
   /** Bytes `start` to `end` of a file, at most 32 MiB, with its size measured
-   * after the read. `host.files`. */
+   * after the read. With `verifiedPrefix`, checks the SHA-256 of `0..start`
+   * and returns a new prefix hash through the last complete line in the page.
+   * Verified reads are limited to files up to 50 MiB. `host.files`. */
   readFilePage?: (
     path: string,
     start: number,
     end: number,
-  ) => Promise<Readonly<{ bytes: Uint8Array; size: number }>>;
+    verifiedPrefix?: string,
+  ) => Promise<HostFilePage>;
   /** The names directly in the folder `dir`, which must not be a link.
    * `host.files`. */
   listEntries?: (dir: string) => Promise<readonly string[]>;
@@ -1005,12 +1013,18 @@ export class HostService extends Service implements Host, HostFileWrites {
     return this.files<HostFileStat>("plugin_host_stat", { path });
   }
 
-  async readFilePage(path: string, start: number, end: number) {
+  async readFilePage(
+    path: string,
+    start: number,
+    end: number,
+    verifiedPrefix?: string,
+  ): Promise<HostFilePage> {
     const data = new Uint8Array(
       await this.files<ArrayBuffer>("plugin_host_read_file_page", {
         path,
         start,
         end,
+        verifiedPrefix,
       }),
     );
     // The host puts the size after the bytes, as 8 little-endian bytes.
@@ -1018,7 +1032,17 @@ export class HostService extends Service implements Host, HostFileWrites {
     const size = Number(
       new DataView(data.buffer, data.byteOffset + at, 8).getBigUint64(0, true),
     );
-    return { bytes: data.subarray(0, at), size };
+    if (verifiedPrefix === undefined)
+      return { bytes: data.subarray(0, at), size };
+    const hashAt = at - 32;
+    if (hashAt < 0) throw new Error("Missing transcript prefix hash");
+    return {
+      bytes: data.subarray(0, hashAt),
+      size,
+      prefixSha256: Array.from(data.subarray(hashAt, at), (byte) =>
+        byte.toString(16).padStart(2, "0"),
+      ).join(""),
+    };
   }
 
   privateFolder(name: string) {

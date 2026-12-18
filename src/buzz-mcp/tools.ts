@@ -62,7 +62,10 @@ import {
 } from "../features/relay/verified-profile";
 import { imageType } from "../features/relay/attachment-limits";
 import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
-import { threadReference } from "../features/relay/thread-reference";
+import {
+  threadChannel,
+  threadReference,
+} from "../features/relay/thread-reference";
 import {
   editedTags,
   quoted as quotedValue,
@@ -2564,6 +2567,8 @@ class Tools {
   async threadTags(parent: string, channel: string) {
     const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     const target = parent === anchor ? undefined : await this.event(parent);
+    if (target && threadChannel(target) !== channel)
+      throw new Error("The reply's parent is in a different channel.");
     if (anchor && sourceRoot) {
       const subthreadTags = [
         ["e", sourceRoot, "", "root"],
@@ -2581,7 +2586,16 @@ class Tools {
           "Could not verify that the reply's parent is in the routed subthread.",
         );
     }
-    return [["e", target ? rootOf(target) : parent, "", "reply"]];
+    if (!target && routedChannel && channel !== routedChannel)
+      throw new Error("The reply's thread is in a different channel.");
+    return [
+      [
+        "e",
+        target ? (threadReference(target)?.rootId ?? target.id) : parent,
+        "",
+        "reply",
+      ],
+    ];
   }
 
   /** Whether `target`, in `channel`, sits in the session's routed subthread:
@@ -2593,7 +2607,7 @@ class Tools {
       !anchor ||
       !sourceRoot ||
       channel !== routedChannel ||
-      tag(target, "h") !== channel ||
+      threadChannel(target) !== channel ||
       threadReference(target)?.rootId !== sourceRoot
     )
       return false;
