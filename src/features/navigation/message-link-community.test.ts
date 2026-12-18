@@ -887,6 +887,33 @@ it.each([
   },
 );
 
+it("looks a capped roster's omitted channel up again on Try again, and opens it here once the lookup answers", async () => {
+  const setup: Record<string, Community> = {
+    [here]: {
+      channels: ["other"],
+      coverage: "partial",
+      roster: "verified",
+      lookup: "fails",
+      answer: "found",
+    },
+    [there]: { channels: ["general"], answer: "absent" },
+  };
+  const r = routing(setup);
+  r.links.route(href, scope, r.local);
+  await vi.waitFor(() =>
+    expect(r.notices.snapshot()).toMatchObject({
+      kind: "unchecked",
+      retry: expect.any(Function),
+    }),
+  );
+  expect(r.shown()).toEqual(home);
+  setup[here] = { ...setup[here], lookup: "public" };
+  r.notices.snapshot()?.retry?.();
+  await vi.waitFor(() => expect(r.shown()).toMatchObject(at(here)));
+  expect(r.lookups).toEqual([here, here]);
+  expect(r.notices.snapshot()).toBeUndefined();
+});
+
 it("never looks up a channel another community's capped roster omits", async () => {
   const r = routing({
     [here]: { channels: ["general"], answer: "absent" },
