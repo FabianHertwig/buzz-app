@@ -564,8 +564,9 @@ type Runner = {
    * PENDING_LIMIT, when the last one came instead: its catch-up rereads all
    * it saw until its checkpoint passes that. */
   readonly pending: Map<string, Set<string> | number>;
-  /** Of those, the ones at or before their watch's checkpoint, which its
-   * history read starts past: its catch-up rechecks them first. */
+  /** The registration each of those waits for, and of what it waited on, the
+   * events at or before its checkpoint, which its history read starts past:
+   * its catch-up rechecks them first. */
   readonly recheck: Map<
     string,
     { object: AttentionObject; events: RelayEvent[] }
@@ -1085,7 +1086,9 @@ export class AgentRunners {
           runner.classifying > 0 ||
           runner.later.length > 0 ||
           runner.parked.some((job) => this.stillCurrent(runner, job)) ||
-          [...runner.recheck.keys()].some((slug) => this.owed(runner, slug)) ||
+          [...runner.recheck.keys()].some(
+            (slug) => !!this.owed(runner, slug)?.length,
+          ) ||
           runner.waiting.size > 0 ||
           runner.queues.mention.length > 0 ||
           runner.queues.watch.length > 0,
@@ -2429,6 +2432,15 @@ export class AgentRunners {
           retriesChanged = true;
         }
       if (retriesChanged) this.host.watchReadFailuresChanged();
+      // A watch paused, rearmed or deleted owes nothing it waited on.
+      for (const slug of new Set([
+        ...runner.pending.keys(),
+        ...runner.recheck.keys(),
+      ]))
+        if (runner.recheck.get(slug)?.object !== attention?.[slug]) {
+          runner.pending.delete(slug);
+          runner.recheck.delete(slug);
+        }
       // Mentions need no attention, so only watches wait for the relay set.
       const waits = (stream: Stream) =>
         held || (!!agent?.attentionPending && !stream.mentions);
@@ -3424,9 +3436,11 @@ export class AgentRunners {
       if (retried instanceof Set && retried.delete(event.id) && !retried.size)
         runner.pending.delete(slug);
       const kept = runner.recheck.get(slug);
-      const events = kept?.events.filter((other) => other !== event);
-      if (kept && events?.length) runner.recheck.set(slug, { ...kept, events });
-      else runner.recheck.delete(slug);
+      if (kept)
+        runner.recheck.set(slug, {
+          ...kept,
+          events: kept.events.filter((other) => other !== event),
+        });
       this.waitOnMutes(runner, event, waits.get(event));
       if (this.hasSeen(runner, event.id, channel)) continue;
       this.markSeen(runner, event.id, channel);
@@ -3973,15 +3987,20 @@ export class AgentRunners {
     slugs: readonly string[] = [],
   ) {
     for (const slug of slugs) {
+      const object = this.host.agent(runner.key)?.attention[slug];
+      if (!object) continue;
+      // What an earlier registration of the slug waited on is not its own.
+      if (runner.recheck.get(slug)?.object !== object)
+        runner.pending.delete(slug);
+      const events = this.owed(runner, slug) ?? [];
       const checkpoint = this.checkpoints[streamKey(runner.key, slug)];
-      if (checkpoint && event.created_at <= checkpoint.through) {
-        const object = this.host.agent(runner.key)?.attention[slug];
-        if (object) {
-          const events = this.owed(runner, slug) ?? [];
-          if (!events.includes(event)) events.push(event);
-          runner.recheck.set(slug, { object, events });
-        }
-      }
+      if (
+        checkpoint &&
+        event.created_at <= checkpoint.through &&
+        !events.includes(event)
+      )
+        events.push(event);
+      runner.recheck.set(slug, { object, events });
       const ids = runner.pending.get(slug) ?? new Set<string>();
       if (typeof ids !== "number") ids.add(event.id);
       runner.pending.set(

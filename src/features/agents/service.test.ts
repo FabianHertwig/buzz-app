@@ -17906,6 +17906,35 @@ describe("a muted-channels watch", () => {
     await settle();
     expect(f.muted()).toEqual(["delivered", "owed"]);
   });
+  it("forgets what a watch paused before its mutes were read waited on: resumed, it hears only new messages and polls every 30 seconds", async () => {
+    const f = await muting(false, ["Date", "setInterval", "clearInterval"]);
+    const reads = () =>
+      vi
+        .mocked(f.session.readRemote)
+        .mock.calls.filter(([[filter]]) => !filter?.["#p"] && !filter?.["#h"])
+        .length;
+    const watch = { ...chat["watch/chat"], channels: "muted" as const };
+    f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+    f.post("same second", f.now);
+    f.post("waited");
+    await settle();
+    await f.service.save(bot, {
+      attention: { "watch/muted": { ...watch, enabled: false } },
+    });
+    await settle();
+    await f.service.save(bot, { attention: { "watch/muted": watch } });
+    await settle();
+    f.prefer({ status: "ready", data: { muted: [channel] } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const before = reads();
+    for (let tick = 0; tick < 4; tick++)
+      await vi.advanceTimersByTimeAsync(5_000);
+    expect(reads()).toBe(before);
+    f.post("new", nowSeconds());
+    await vi.waitFor(() => expect(f.muted()).toEqual(["new"]));
+    await settle();
+    expect(f.muted()).toEqual(["new"]);
+  });
   it("goes back to polling every 30 seconds once the last event it waited on replays", async () => {
     const f = await muting(false, ["Date", "setInterval", "clearInterval"]);
     // The muted-channels watch's reads, of no one channel.
