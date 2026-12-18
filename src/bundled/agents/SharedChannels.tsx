@@ -12,9 +12,11 @@ import { SwitchPreferenceRow } from "../../shared/design-system/ui/SwitchPrefere
 export function AgentSharedChannels({
   agent,
   agents,
+  changingHarness,
 }: {
   agent: Agent;
   agents: Agents;
+  changingHarness: boolean;
 }) {
   const onRevision = useContext(SettingsRevision);
   const [saving, setSaving] = useState(false);
@@ -43,9 +45,13 @@ export function AgentSharedChannels({
       <SettingsGroup>
         <SwitchPreferenceRow
           label="Minimize my mentions"
-          description="Send your top-level messages tagging this agent as minimized in channels with other people. DMs, Solo chats, and thread replies are unchanged."
+          description={
+            changingHarness
+              ? "Save or discard your harness change before updating these settings."
+              : "Send your top-level messages tagging this agent as minimized in channels with other people. DMs, Solo chats, and thread replies are unchanged."
+          }
           checked={minimizeMentions}
-          disabled={saving}
+          disabled={saving || changingHarness}
           onCheckedChange={(checked) =>
             void save({ minimizeMentions: checked, keepExpandedForOwner })
           }
@@ -55,7 +61,7 @@ export function AgentSharedChannels({
             label="Keep expanded for me"
             description="Show these minimized mention messages in full for you while everyone else sees them minimized."
             checked={keepExpandedForOwner}
-            disabled={saving}
+            disabled={saving || changingHarness}
             onCheckedChange={(checked) =>
               void save({ minimizeMentions, keepExpandedForOwner: checked })
             }

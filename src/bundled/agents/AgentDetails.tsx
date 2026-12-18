@@ -682,6 +682,7 @@ export function AgentDetails({
                     agents.setSharedChannels && (
                       <AgentSharedChannels
                         key={agent.key}
+                        changingHarness={!!settings.settingsHost.pendingSave}
                         agent={agent}
                         agents={agents}
                       />
