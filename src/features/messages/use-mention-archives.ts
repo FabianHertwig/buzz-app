@@ -19,3 +19,28 @@ export function useMentionArchives(
   }, [session, demand, snapshot.status]);
   return snapshot;
 }
+/** The archived keys alone, for a surface that renders nothing else from the
+ * snapshot: reads come and go without a render. With `demand`, a background
+ * read starts whenever none has settled. */
+export function useArchivedKeys(
+  session: Pick<ComposerSession, "archives">,
+  demand: boolean,
+) {
+  const archives = session.archives;
+  const subscribe = archives?.subscribe ?? noop;
+  const archived = useSyncExternalStore(
+    subscribe,
+    () => (archives?.snapshot() ?? unavailable).archived,
+    () => unavailable.archived,
+  );
+  // `ensure` reads only from idle, so other statuses need no render.
+  const idle = useSyncExternalStore(
+    subscribe,
+    () => archives?.snapshot().status === "idle",
+    () => false,
+  );
+  useEffect(() => {
+    if (demand && idle) void archives?.ensure({ background: true });
+  }, [archives, demand, idle]);
+  return archived;
+}

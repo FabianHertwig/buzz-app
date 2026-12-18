@@ -138,7 +138,6 @@ import { conversationHistory } from "./history";
 import { buzzHome } from "./setup";
 import {
   contextText,
-  developerInstructions,
   rootOf,
   sessionName,
   sessionPlace,
@@ -1248,13 +1247,13 @@ export class CodexRuntime {
       );
       const { bridge } = prepared;
       let { params } = prepared;
-      // Through the gateway where the agent's turns go, under the control's
-      // own context and the thread's Buzz session.
-      const gateway =
-        control?.kind === "eligible" ? control.gateway : undefined;
-      const headed = this.gatewayParams(prepared, gateway);
-      if (gateway && !headed) notice = this.unheaded();
       try {
+        // Through the gateway where the agent's turns go, under the control's
+        // own context and the thread's Buzz session.
+        const gateway =
+          control?.kind === "eligible" ? control.gateway : undefined;
+        const headed = this.gatewayParams(prepared, gateway);
+        if (gateway && !headed) notice = this.unheaded();
         if (gateway && headed) {
           const bound = continueSession(gateway.route, thread.gateway);
           if (bound.persist) {
@@ -4228,6 +4227,18 @@ export class CodexRuntime {
     const { agent } = owner;
     const client = () =>
       appClient(agent, {
+        attentionSession: call.threadId,
+        workspaceContext:
+          community ||
+          request?.conversation.community ||
+          answering.some(
+            (taken) =>
+              taken.unaddressed ||
+              taken.conversation.community ||
+              taken.conversation.channelId !== context.channel,
+          )
+            ? {}
+            : context,
         // Each message it posts carries its thread's context size.
         contextTokens: () => contextTokens,
         // Its tool registry reviews every call, Buzz's dynamic tools included.
@@ -4603,13 +4614,6 @@ export class CodexRuntime {
       !disabled && this.ordinary(rpc) && this.hooks
         ? await nativeHookState(rpc, workspace)
         : undefined;
-    const hookAdapter =
-      !disabled && this.ordinary(rpc) ? this.hooks : undefined;
-    const bridge = hookAdapter
-      ? await openHookBridge(hookAdapter.serve, (session, event, input) =>
-          hookAdapter.run(agent.key, session, event, input),
-        )
-      : undefined;
     // Codex sets it on this thread's commands only; app-server has none.
     const credential = await rpc.toolCredential(agent);
     // Read once: what the thread is told and what its saved prompt shows
@@ -4626,10 +4630,19 @@ export class CodexRuntime {
       ),
       choices,
     );
+    // Opened last, as the caller owns closing it only once this returns: a
+    // failure after it would hold a host MCP server until the page reloads.
+    const hookAdapter =
+      !disabled && this.ordinary(rpc) ? this.hooks : undefined;
+    const bridge = hookAdapter
+      ? await openHookBridge(hookAdapter.serve, (session, event, input) =>
+          hookAdapter.run(agent.key, session, event, input),
+        )
+      : undefined;
     const params = {
       model,
       cwd: workspace,
-      developerInstructions: developerInstructions(agent, base.text),
+      developerInstructions: base.text,
       approvalPolicy: "never",
       // Matches Claude's bypassPermissions; only the owner's mentions and the
       // agent's own watches and timers start work.
@@ -4790,20 +4803,20 @@ export class CodexRuntime {
     );
     const { model, effort, summary, bridge, base, choices } = prepared;
     let { params } = prepared;
-    if (voiceInstructions) {
-      Object.assign(params.config, {
-        "realtime.type": "conversational",
-        "features.realtime_conversation": true,
-      });
-      params.developerInstructions += `\n${voiceInstructions}`;
-    }
-    // A voice seat retains its subscription; its turns use that setup.
-    const { gateway } = request;
-    const headed = this.gatewayParams(prepared, gateway);
-    let notice = request.gatewayFallback?.notice;
-    if (gateway && !headed) notice = this.unheaded();
     let threadId: string | undefined;
     try {
+      if (voiceInstructions) {
+        Object.assign(params.config, {
+          "realtime.type": "conversational",
+          "features.realtime_conversation": true,
+        });
+        params.developerInstructions += `\n${voiceInstructions}`;
+      }
+      // A voice seat retains its subscription; its turns use that setup.
+      const { gateway } = request;
+      const headed = this.gatewayParams(prepared, gateway);
+      let notice = request.gatewayFallback?.notice;
+      if (gateway && !headed) notice = this.unheaded();
       // Resume restores the thread's tools, so one started with other added
       // tools starts fresh.
       const added = this.added();
@@ -5124,6 +5137,8 @@ export class CodexRuntime {
       const loaded =
         seat?.loaded ??
         (await this.loadThread(request, entry, key, signal, server, rpc));
+      // The seat owns its retained bridge; individual turns must not close it.
+      hookBridge = seat ? undefined : loaded.bridge;
       fallback = loaded.fallback;
       if (fallback) active.folderFallback = true;
       // A typed turn on a seat's thread still runs on its own picks.
@@ -5136,7 +5151,6 @@ export class CodexRuntime {
         workspace,
         params,
         summary,
-        bridge,
         tools,
         saved,
         resuming,
@@ -5165,8 +5179,6 @@ export class CodexRuntime {
       active.elsewhere = loaded.elsewhere;
       active.model = model;
       active.effort = effort;
-      // The seat owns its retained bridge; individual turns must not close it.
-      hookBridge = seat ? undefined : bridge;
       if (request.adopted !== undefined) {
         ready();
       } else {

@@ -3,6 +3,7 @@ import type { MessageDeliveryRow } from "./message-delivery";
 
 type Key = MessageDeliveryRow["key"];
 type DueEntry = { operation: Key };
+type DueIndex = "due" | "address-due";
 // Plugin collections always use a JSON tuple as their name. Stable clears
 // all artifact metadata for the removed scope, including this host journal.
 const collection = "host:agent-messages";
@@ -14,15 +15,28 @@ const operationKey = ([scope, ...operation]: Key): [
   string,
   string[],
 ] => [scope, collection, ["operation", ...operation]];
-const dueKey = ({ key: [, ...operation], retryAt }: MessageDeliveryRow) => [
-  "due",
+const addressKey = (
+  scope: string,
+  { channel, root, replyTo }: MessageDeliveryRow["route"],
+) => [scope, collection, ["address", channel, root ?? "", replyTo ?? ""]];
+// Stable can read queued receipts but must not drain messages without proof.
+const dueKey = ({
+  key: [, ...operation],
+  retryAt,
+  receipt,
+}: MessageDeliveryRow) => [
+  receipt.waitingForAddress ? "address-due" : "due",
   retryAt ?? 0,
   ...operation,
 ];
-const dueRange = (scope: string, now = Number.MAX_SAFE_INTEGER) =>
+const dueRange = (
+  scope: string,
+  index: DueIndex,
+  now = Number.MAX_SAFE_INTEGER,
+) =>
   IDBKeyRange.bound(
-    [scope, collection, ["due"]],
-    [scope, collection, ["due", now, []]],
+    [scope, collection, [index]],
+    [scope, collection, [index, now, []]],
   );
 
 function saveRow(
@@ -35,6 +49,18 @@ function saveRow(
   if (previous?.pending) store.delete([scope, collection, dueKey(previous)]);
   if (row.pending)
     store.put({ scope, collection, key: dueKey(row), operation: row.key });
+  if (
+    row.pending &&
+    row.route.root &&
+    !row.receipt.waitingForAddress &&
+    (!previous || previous.receipt.waitingForAddress)
+  )
+    store.put({
+      scope,
+      collection,
+      key: addressKey(scope, row.route)[2],
+      value: true,
+    });
 }
 
 function admitPending(
@@ -43,9 +69,10 @@ function admitPending(
   finish: (row: MessageDeliveryRow) => void,
   fail: (error: unknown) => void,
 ) {
-  const count = store.count(dueRange(row.partition));
-  count.onsuccess = () => {
-    if (count.result >= MAX_PENDING)
+  const ready = store.count(dueRange(row.partition, "due"));
+  const waiting = store.count(dueRange(row.partition, "address-due"));
+  waiting.onsuccess = () => {
+    if (ready.result + waiting.result >= MAX_PENDING)
       return fail(new Error("The caller-signed message queue is full"));
     saveRow(store, row, undefined);
     finish(row);
@@ -54,14 +81,19 @@ function admitPending(
 
 function readDueRows(
   store: IDBObjectStore,
-  range: IDBKeyRange,
+  scope: string,
+  now: number,
   finish: (rows: MessageDeliveryRow[]) => void,
   fail: (error: unknown) => void,
 ) {
-  const request = store.getAll(range, DRAIN_BATCH);
-  request.onsuccess = () => {
+  const ready = store.getAll(dueRange(scope, "due", now), DRAIN_BATCH);
+  const waiting = store.getAll(
+    dueRange(scope, "address-due", now),
+    DRAIN_BATCH,
+  );
+  waiting.onsuccess = () => {
     const rows: MessageDeliveryRow[] = [];
-    const due: DueEntry[] = request.result;
+    const due: DueEntry[] = [...ready.result, ...waiting.result];
     for (const { operation } of due) {
       const read = store.get(operationKey(operation));
       read.onsuccess = () => {
@@ -125,6 +157,11 @@ function messageTransactions(factory: IDBFactory) {
 function agentMessageStorage(factory: IDBFactory) {
   const transaction = messageTransactions(factory);
   return {
+    hasAddress: (scope: string, route: MessageDeliveryRow["route"]) =>
+      transaction<boolean>("readonly", (store, finish) => {
+        const request = store.get(addressKey(scope, route));
+        request.onsuccess = () => finish(request.result?.value === true);
+      }),
     get: (key: Key) =>
       transaction<MessageDeliveryRow | undefined>(
         "readonly",
@@ -161,7 +198,7 @@ function agentMessageStorage(factory: IDBFactory) {
       ),
     due: (scope: string, now: number) =>
       transaction<MessageDeliveryRow[]>("readonly", (store, finish, fail) =>
-        readDueRows(store, dueRange(scope, now), finish, fail),
+        readDueRows(store, scope, now, finish, fail),
       ),
   };
 }

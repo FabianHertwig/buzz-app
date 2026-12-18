@@ -773,6 +773,24 @@
       "caption": "Share spoken updates alongside written messages."
     }
   ],
+  "buzz.webhooks": [
+    {
+      "file": "buzz.webhooks.webp",
+      "caption": "Spot a Datadog warning and see which service is affected."
+    },
+    {
+      "file": "buzz.webhooks--02.webp",
+      "caption": "Check the urgency and source of a PagerDuty incident."
+    },
+    {
+      "file": "buzz.webhooks--03.webp",
+      "caption": "See when response times return to normal."
+    },
+    {
+      "file": "buzz.webhooks--04.webp",
+      "caption": "Follow the alert, incident and recovery in one channel."
+    }
+  ],
   "buzz.workflows": [
     {
       "file": "buzz.workflows--02.webp",

@@ -370,6 +370,8 @@ type Job = {
   sourceCurrent?: () => boolean;
   /** The id wake_list gave it; its copies keep it, from queue to turn. */
   wake?: string;
+  /** Links the admitted fire to its eventual harness handoff. */
+  attentionFire?: string;
   guardedWake?: {
     current(): boolean;
     accepted(): void;
@@ -859,8 +861,11 @@ export type RunnerHost = RunnerHandleHost & {
   woke?(
     key: AgentKey,
     object: AttentionObject,
+    wake: string | undefined,
     events?: readonly RelayEvent[],
   ): void;
+  attentionFired?(key: AgentKey, object: AttentionObject, wake: string): void;
+  attentionCompleted?(key: AgentKey, object: AttentionObject): void;
   /** A run of the agent ended, with everything it handed to `workingUntil`. */
   finished(key: AgentKey): void;
   /** A harness's title for the conversation a mention started; may name a Solo chat. */
@@ -887,6 +892,7 @@ export class AgentRunners {
     revision: string | undefined,
   ) {
     let remove = false;
+    let firstCompletion = false;
     // Its completion is saved here first, as run state: a removal that its
     // attention's store then refuses never runs the producer again.
     await this.host.change(key, (record) => {
@@ -899,6 +905,8 @@ export class AgentRunners {
           .get(key)
           ?.queues.watch.some((job) => job.matched?.object === object);
       remove = !pending && !this.failedSources.has(object);
+      firstCompletion = !sourceCompleted(record.sourceRuns, object);
+      if (!firstCompletion) return record;
       return {
         ...record,
         sourceRuns: {
@@ -907,6 +915,7 @@ export class AgentRunners {
         },
       };
     });
+    if (firstCompletion) this.host.attentionCompleted?.(key, object);
     if (remove)
       await this.host.change(
         key,
@@ -916,6 +925,7 @@ export class AgentRunners {
             : record,
         false,
         { slug: object.slug, head: revision },
+        { actor: "automatic", reason: "Source completed" },
       );
   }
 
@@ -4399,6 +4409,12 @@ export class AgentRunners {
     void this.drain(runner);
     return true;
   }
+
+  private recordFire(key: AgentKey, job: Job) {
+    if (!job.matched || job.attentionFire || !this.host.attentionFired) return;
+    job.attentionFire = crypto.randomUUID();
+    this.host.attentionFired(key, job.matched.object, job.attentionFire);
+  }
   /** Drops the queued mentions. `forget` forgets the resumed ones saved as
    * working too; otherwise they stay saved for the copy that runs the agent. */
   private dropMentions(runner: Runner, forget = false) {
@@ -4586,6 +4602,9 @@ export class AgentRunners {
         continue;
       runner.activityClaimed = true;
       for (const queued of runner.queues.mention) this.showWork(runner, queued);
+      for (const queued of runner.queues.watch)
+        if (!queued.attentionFire && this.current(runner, agent, queued))
+          this.recordFire(runner.key, queued);
       if (this.startHolds > 0) break;
       const next = this.next(runner, agent);
       if (!next) break;
@@ -4761,6 +4780,11 @@ export class AgentRunners {
       trigger.type === "mention"
         ? (title: string) => this.host.named(agent, trigger.event, title)
         : undefined;
+    if (trigger.type === "timer") {
+      this.recordFire(agent.key, job);
+      if (trigger.spent && job.matched)
+        this.host.attentionCompleted?.(agent.key, job.matched.object);
+    }
     let attempted = false;
     let rootRefused = false;
     const woke = () => {
@@ -4769,6 +4793,7 @@ export class AgentRunners {
         this.host.woke?.(
           agent.key,
           job.matched.object,
+          job.attentionFire,
           trigger.type === "watch"
             ? [trigger.event]
             : trigger.type === "catch-up"
@@ -4900,14 +4925,17 @@ export class AgentRunners {
         | undefined;
       const prepareSession: NonNullable<
         import("./types").Delivery["prepareSession"]
-      > = async (placement, deferred = false) => {
+      > = async (placement, deferred = false, requestSignal) => {
+        const deadline = deferred ? lifetime : signal;
         admission ??=
           this.host.prepareSession?.(
             agent,
             type,
             addressed(job.trigger) ? job.trigger : (anchor ?? job.trigger),
             placement,
-            deferred ? lifetime : signal,
+            requestSignal
+              ? AbortSignal.any([deadline, requestSignal])
+              : deadline,
           ) ?? Promise.resolve(undefined);
         const admitted = await admission;
         if (admitted) job.work?.associate(admitted.session);
@@ -5181,6 +5209,7 @@ export class AgentRunners {
                 : record,
             false,
             { slug: object.slug, head: job.matched?.revision },
+            { actor: "automatic", reason: "Final timer turn completed" },
           );
       })
       .catch((error) =>

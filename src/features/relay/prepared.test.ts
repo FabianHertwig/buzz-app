@@ -605,6 +605,62 @@ it("a reaction without a channel tag follows its target when its channel reopens
     store.dispose();
   }
 });
+it("a row mentioning another channel's row stays out of that channel's window", async () => {
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const store = createRelaySession(
+    {
+      ...scripted.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { prepared: true, maxWindows: 2 },
+  );
+  const queries = store.session.channels;
+  const open = async (id: string, events: RelayEvent[] = []) => {
+    queries.ensure(id);
+    const read = scripted.pending.find(
+      (entry) => entry.filters[0]?.["#h"]?.[0] === id,
+    );
+    if (read) {
+      scripted.pending.splice(scripted.pending.indexOf(read), 1);
+      read.respond([...events, ...empty(id)]);
+    }
+    await flush();
+  };
+  const preview = () =>
+    queries.list().channels.find((row) => row.id === "a")?.preview;
+  const inA = message(alice, "a", "in a", 10);
+  const inB = message(alice, "b", "in b", 10);
+  const mention = message(alice, "a", "mentions b", 20, [
+    ["e", inB.id, "", "mention"],
+  ]);
+  try {
+    queries.ensureList();
+    scripted.next().respond(discovery(["a", "b", "c"]));
+    await flush();
+    await open("b", [inB]);
+    await open("a", [inA]);
+    live.receive([mention]);
+    expect(queries.window("b").rows.map((row) => row.id)).toEqual([inB.id]);
+    live.receive([
+      signed(alice, {
+        kind: 5,
+        content: "",
+        created_at: 21,
+        tags: [["e", mention.id]],
+      }),
+    ]);
+    expect(preview()).toBe("in a");
+    await open("c");
+    await open("b");
+    expect(preview()).toBe("in a");
+  } finally {
+    store.dispose();
+  }
+});
 describe("a channel-less reaction and its removal", () => {
   async function opened() {
     const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
@@ -660,7 +716,17 @@ describe("a channel-less reaction and its removal", () => {
       await open("d");
       await open("b");
     };
-    return { store, live, reaction, removal, reactions, reopenB, inA, inB };
+    return {
+      store,
+      live,
+      reaction,
+      removal,
+      reactions,
+      open,
+      reopenB,
+      inA,
+      inB,
+    };
   }
   it("stays removed when its channel reopens", async () => {
     const t = await opened();
@@ -671,6 +737,18 @@ describe("a channel-less reaction and its removal", () => {
       t.live.receive([t.removal]);
       expect(t.reactions("b", t.inB)).toEqual([]);
       await t.reopenB();
+      expect(t.reactions("b", t.inB)).toEqual([]);
+    } finally {
+      t.store.dispose();
+    }
+  });
+  it("stays removed when it arrives with its removal in one batch", async () => {
+    const t = await opened();
+    try {
+      await t.open("c");
+      await t.open("d");
+      t.live.receive([t.removal, t.reaction]);
+      await t.open("b");
       expect(t.reactions("b", t.inB)).toEqual([]);
     } finally {
       t.store.dispose();

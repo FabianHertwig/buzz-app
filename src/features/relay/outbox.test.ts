@@ -458,14 +458,19 @@ it.each([40010, 40011])(
     expect(setup(storage).outbox.snapshot()).toEqual([]);
   },
 );
-it("never publishes when durable storage fails and reports that failure on the shared event", async () => {
+it("rejects the held receipt when local storage fails and never publishes the event", async () => {
   const h = setup({
     load: () => [],
     save: () => {
       throw new Error("disk full");
     },
   });
-  const id = h.send();
+  assert.exists(h.outbox.sendHeldWithReceipt);
+  const { id, persisted } = h.outbox.sendHeldWithReceipt(
+    { kind: 9, content: "held", tags: [["h", "c"]] },
+    () => Promise.resolve(),
+  );
+  await expect(persisted).rejects.toThrow("disk full");
   await flush();
   expect(h.outbox.snapshot()[0]).toMatchObject({
     event: { id },
@@ -1916,6 +1921,44 @@ function heldSend(
   assert.exists(h.outbox.sendHeld);
   return h.outbox.sendHeld({ kind: 9, content, tags: [["h", "c"]] }, hold);
 }
+it("resolves a held receipt on local journal commit with every relay delivery slot occupied", async () => {
+  const storage = memoryStorage();
+  let commit: (() => void) | undefined;
+  const h = setup({
+    ...storage,
+    async save(records) {
+      if (records.some(({ held }) => held)) {
+        await new Promise<void>((resolve) => {
+          commit = resolve;
+        });
+      }
+      await storage.save(records);
+    },
+  });
+  await h.open();
+  const others = [h.send("one"), h.send("two"), h.send("three")];
+  for (const _ of others) await h.signNext();
+  expect(h.publications.map(({ event }) => event.id)).toEqual(others);
+
+  assert.exists(h.outbox.sendHeldWithReceipt);
+  const hold = vi.fn(() => new Promise<void>(() => {}));
+  const { id, persisted } = h.outbox.sendHeldWithReceipt(
+    { kind: 9, content: "held", tags: [["h", "c"]] },
+    hold,
+  );
+  const settled = vi.fn();
+  void persisted.then(settled, settled);
+  await flush();
+  assert.exists(commit);
+  expect(settled).not.toHaveBeenCalled();
+
+  commit();
+  await persisted;
+  const saved = (await storage.load()).find(({ event }) => event.id === id);
+  expect(saved?.held).toBe(true);
+  expect(hold).not.toHaveBeenCalled();
+  expect(h.publications.map(({ event }) => event.id)).toEqual(others);
+});
 it("publishes a held send only after its hold, without delaying other sends", async () => {
   const h = setup();
   await h.open();

@@ -7,8 +7,10 @@ import {
   useState,
 } from "react";
 import { LinkLabelContext } from "../../features/conversation/LinkLabelContext";
-import type { LinkPreviewProps } from "../../features/conversation/contracts";
-import { SmallCard } from "../../features/messages/SmallCard";
+import type {
+  CardSizes,
+  LinkPreviewProps,
+} from "../../features/conversation/contracts";
 import type { PanelProps } from "../../features/panels/service";
 import { usePanelTabTitle } from "../../features/panels/PanelWorkspace";
 import { CodeFile, type LineRange } from "../diffs/CodeFile";
@@ -127,14 +129,31 @@ export function CodeLinkLabel({ url }: { url: string }) {
 
 /** How many of a link's lines a large rail card shows; the panel shows them all. */
 export const RAIL_LINES = 9;
+/** How many a small rail card shows, under a bar of one line. */
+export const SMALL_LINES = 3;
+
+const lineSpan = ({ start, end }: LineRange) => end - start + 1;
+
+/** A line link can draw either size. Code is a picture of the thing, so it
+ * prefers large, unless its lines fit the small slot, where a large card
+ * would be mostly empty. Read from the URL alone: the host asks once,
+ * before the file is read. */
+export function codeCardSizes(url: string): CardSizes {
+  const lines = parseCodeLink(url)?.lines;
+  return {
+    small: true,
+    large: { aspect: 1.6 },
+    prefer: lines && lineSpan(lines) <= SMALL_LINES ? "small" : "large",
+  };
+}
 
 const shortRef = (ref: string) => (isCommit(ref) ? ref.slice(0, 7) : ref);
 const linesLabel = ({ start, end }: LineRange) =>
   end > start ? `${start}–${end}` : `${start}`;
 
-/** A line link's card in the message's preview rail. Large shows the first
- * lines, highlighted; small is the host's card. Either opens the file in the
- * panel at those lines. */
+/** A line link's card in the message's preview rail: a bar naming the file,
+ * then its first lines, highlighted, as many as the size holds. Either size
+ * opens the file in the panel at those lines. */
 export function CodeRailCard({
   url,
   open,
@@ -191,25 +210,21 @@ function RailCard({
     ? `${link.repository} · ${shortRef(read.ref)}`
     : link.repository;
   const title = `${name}:${linesLabel(lines)}`;
-  if (!large)
-    return (
-      <SmallCard
-        url={url}
-        open={open}
-        dismiss={dismiss}
-        loading={code === undefined}
-        icon={<FileCodeIcon size={20} aria-hidden="true" />}
-        title={title}
-        caption={code instanceof Error ? code.message : where}
-      />
-    );
   const count = read ? lineCount(read.text) : 0;
   const shown = read && {
     start: lines.start,
-    end: Math.min(lines.end, count, lines.start + RAIL_LINES - 1),
+    end: Math.min(
+      lines.end,
+      count,
+      lines.start + (large ? RAIL_LINES : SMALL_LINES) - 1,
+    ),
   };
   return (
-    <div className={styles.railCard}>
+    <div
+      className={styles.railCard}
+      data-size={large ? undefined : "small"}
+      data-lines={large ? undefined : Math.min(lineSpan(lines), SMALL_LINES)}
+    >
       <a
         className={styles.railLink}
         href={url}
@@ -238,8 +253,12 @@ function RailCard({
           <span className={styles.railTitle}>{title}</span>
           <span className={styles.railWhere}>{where}</span>
         </span>
-        {/* A picture inside the link: no tab stop or region of its own. */}
-        <span className={styles.railCode} inert>
+        {/* Code is a picture inside the link: no tab stop or region of its
+            own. A notice stays in the link's name, to say why there's none. */}
+        <span
+          className={styles.railCode}
+          inert={Boolean(read && shown && lines.start <= count)}
+        >
           {code instanceof Error ? (
             <span className={styles.notice}>{code.message}</span>
           ) : read && shown && lines.start <= count ? (

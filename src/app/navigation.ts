@@ -344,8 +344,14 @@ export function useAppNavigation(
     failure,
   ]);
   const owner = useMemo(
-    () => ({ attempt: state.attempt, page, waiting, failure }),
-    [state.attempt, page, waiting, failure],
+    () => ({
+      attempt: state.attempt,
+      page,
+      community: client.selected,
+      waiting,
+      failure,
+    }),
+    [state.attempt, page, client.selected, waiting, failure],
   );
   // The page's request reaches only its subscribers, not the whole shell.
   const [presented] = useState(() => {
@@ -640,14 +646,35 @@ export function useAppNavigation(
     retained && !retained.presentation.request.signal.aborted
       ? retained.presentation.request
       : undefined;
-  const requestFor = (presentation: ReturnType<typeof presented.get>) =>
+  // A new visit to the page on screen leaves the page its last request, already
+  // withdrawn, until the layout effect above presents the next one in the same
+  // commit: the page renders once for the visit, not first without a request.
+  const handingOver = (
+    presentation: NonNullable<ReturnType<typeof presented.get>>,
+  ) =>
+    !settings &&
+    !waiting &&
+    !failure &&
+    !!page &&
+    presentation.owner.page === page &&
+    presentation.owner.community === client.selected &&
+    !projection &&
+    !retained?.projection &&
+    !parkedWorkspace &&
+    !restoringWorkspace;
+  const requestFor = (
+    presentation: ReturnType<typeof presented.get>,
+    sameInstance = false,
+  ) =>
     presentation?.owner === owner
       ? presentation.request
       : join && settings && !waiting && !failure
         ? settingsBeneath(settingsView.current, state.attempt)
         : !settings && sameWorkspaceVisit
           ? retainedRequest
-          : undefined;
+          : sameInstance && presentation && handingOver(presentation)
+            ? presentation.request
+            : undefined;
   const workspacePage = covered
     ? retainedRequest && retained?.owner.page
     : page;
@@ -659,7 +686,8 @@ export function useAppNavigation(
     covered && retainedRequest ? retained?.projection : projection;
   const workspaceRequestFor = (
     presentation: ReturnType<typeof presented.get>,
-  ) => (covered ? retainedRequest : requestFor(presentation));
+    sameInstance = false,
+  ) => (covered ? retainedRequest : requestFor(presentation, sameInstance));
   useEffect(() => {
     if (state.attempt.signal.aborted) return;
     if (failure) {

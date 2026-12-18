@@ -7,7 +7,7 @@ import {
   type ActivityStore,
   type ActivityStoreOptions,
 } from "./activity-store";
-import type { ActivityStorage } from "./activity-storage";
+import type { ActivityFlagStorage, ActivityStorage } from "./activity-storage";
 
 export const CHANNEL = "a5f83450-f4a9-41a6-8190-73d99d534a8e";
 export const DM = "0d1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
@@ -116,15 +116,29 @@ export const applied = (count: number, rows: WireRow[] = []) => ({
 
 export function memoryStorage(
   initial?: unknown,
-): ActivityStorage & { value: unknown } {
+  initialFlags?: unknown,
+): ActivityStorage & {
+  value: unknown;
+  flagValue: unknown;
+  flags: ActivityFlagStorage;
+} {
   const storage = {
     value: initial,
+    flagValue: initialFlags,
     load: () => storage.value,
     save: (value: unknown) => {
       storage.value = JSON.parse(JSON.stringify(value));
+      return true;
     },
     clear: () => {
       storage.value = undefined;
+    },
+    flags: {
+      load: () => storage.flagValue,
+      save: (value: unknown) => {
+        storage.flagValue = JSON.parse(JSON.stringify(value));
+        return true;
+      },
     },
   };
   return storage;
@@ -141,16 +155,26 @@ export const firstPage = (
   ...extra,
 });
 
-/** Holds every write until `release`; `waiting` says one is held. */
+/** Holds every write until `release`; `waiting` says one is held, and
+ * `arrived` resolves once one is. */
 export function holdWrites(relay: ReturnType<typeof scriptedRelay>) {
   const request = relay.host.request;
   const held: (() => void)[] = [];
+  const arrivals: (() => void)[] = [];
   relay.host.request = async (path, body, signal) => {
-    if (body !== undefined) await new Promise<void>((go) => held.push(go));
+    if (body !== undefined)
+      await new Promise<void>((go) => {
+        held.push(go);
+        for (const arrived of arrivals.splice(0)) arrived();
+      });
     return request(path, body, signal);
   };
   return {
     waiting: () => held.length > 0,
+    arrived: () =>
+      held.length > 0
+        ? Promise.resolve()
+        : new Promise<void>((arrived) => arrivals.push(arrived)),
     release: () => {
       for (const go of held.splice(0)) go();
     },
@@ -166,7 +190,10 @@ const stores = new Set<ActivityStore>();
 
 /** A store `disposeStores` disposes, so its retry timers stop with the test. */
 export function createTestStore(options: ActivityStoreOptions) {
-  const store = createActivityStore(options);
+  const store = createActivityStore({
+    postWriteSyncDebounceMs: 0,
+    ...options,
+  });
   stores.add(store);
   return store;
 }

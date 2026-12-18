@@ -286,8 +286,21 @@ test("enabled plugin stays active across catalog refreshes and cleans up on disa
   }));
   h.runtime.reconcile(desired([plugin()]));
   await h.wait((s) => s["example.page"]?.status === "active");
-  h.runtime.reconcile(desired([plugin()]));
+  // A new saved source with the same code, such as a removed saved commit,
+  // keeps the plugin running.
+  const source = {
+    repository: "https://example.com/plugins.git",
+    reference: "main",
+    path: ".",
+  };
+  h.runtime.reconcile(
+    desired([
+      { ...plugin(), updateSource: { ...source, commit: "a".repeat(40) } },
+    ]),
+  );
+  h.runtime.reconcile(desired([{ ...plugin(), updateSource: source }]));
   assert.equal(starts, 1);
+  assert.equal(cleanups, 0);
   h.runtime.reconcile(desired([plugin("example.page", "one", false)]));
   await h.dispose();
   assert.equal(cleanups, 1);

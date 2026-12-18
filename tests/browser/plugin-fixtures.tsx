@@ -1215,14 +1215,17 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             </p>
           ),
         });
-        // A web-card stand-in the composer draws for a draft, as tall as one.
+        // A web-card stand-in the composer draws for a draft, filling its slot.
         ctx.conversation.registerLinkPreview({
           id: "pages",
           title: "Pages",
           matches: (url) => new URL(url).host === "pages.example",
           drafts: true,
           component: ({ url, dismiss }) => (
-            <p data-page-card style={{ width: "24rem", height: "98px" }}>
+            <p
+              data-page-card
+              style={{ width: "100%", height: "100%", margin: 0 }}
+            >
               <a href={url}>Page {new URL(url).pathname}</a>
               {dismiss ? (
                 <button

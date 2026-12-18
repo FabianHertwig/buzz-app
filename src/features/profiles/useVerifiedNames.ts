@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { PROFILE_CACHE_BASE } from "../relay/budget";
 import type { ProfileQueries } from "../relay/profile-directory";
 import {
@@ -57,6 +57,16 @@ function foundFor(
   lookups.set(profiles, { authority, found, stop });
   return found;
 }
+type Signed = { signedAt?: number | undefined; headId?: string | undefined };
+/** How two reads of a person's head compare when both found one, however
+ * late either arrived: later signed wins, and a tie goes to the lower id, as
+ * the relay orders them. */
+function signedOrder(a: Signed | undefined, b: Signed | undefined) {
+  if (a?.signedAt === undefined || b?.signedAt === undefined) return undefined;
+  if (a.signedAt !== b.signedAt) return Math.sign(a.signedAt - b.signedAt);
+  if (!a.headId || !b.headId || a.headId === b.headId) return 0;
+  return a.headId < b.headId ? 1 : -1;
+}
 /** Whether a shared head outranks a search's answer from `revision`: one is
  * held now, or a later one arrived, even if the shared cache evicted it. */
 function superseded(
@@ -97,7 +107,9 @@ export function useVerifiedNames(
     profiles.subscribe,
     () => profiles.verifiedRevision?.() ?? 0,
   );
-  const [revision, setRevision] = useState(0);
+  // A lookup that lands here or in another reader (a pending mention) names
+  // the rows, so names and `namesPending` read the same answers.
+  const landed = useSyncExternalStore(subscribeLookups, () => lookupVersion);
   const subjects = people
     .flatMap(({ pubkey, isAgent }) => (isAgent ? [] : [pubkey]))
     .join(",");
@@ -134,18 +146,7 @@ export function useVerifiedNames(
         // Nothing was checked, or not by this authority: ask again later.
         if (controller.signal.aborted || result?.authority !== authority)
           return;
-        const at = Date.now();
-        for (const pubkey of wanted) {
-          found.delete(pubkey);
-          // A shared head that arrived during the read answers instead.
-          if (!superseded(profiles, pubkey, asked))
-            found.set(pubkey, { profile: result.profiles.get(pubkey), at });
-        }
-        for (const pubkey of found.keys()) {
-          if (found.size <= PROFILE_CACHE_BASE) break;
-          found.delete(pubkey);
-        }
-        setRevision((value) => value + 1);
+        rememberVerified(profiles, result, wanted, asked);
       }
     })();
     return () => controller.abort();
@@ -161,7 +162,97 @@ export function useVerifiedNames(
         named.set(pubkey, profile);
     }
     return named.size ? named : none;
-  }, [profiles, authority, subjects, revision, heads]);
+  }, [profiles, authority, subjects, landed, heads]);
+}
+
+let lookupVersion = 0;
+const lookupListeners = new Set<() => void>();
+/** Re-renders when any name `searchedNames` reads may have changed: the
+ * authority, a shared head or a lookup. */
+export function useNamesRevision(profiles: ProfileQueries) {
+  const authority = useSyncExternalStore(profiles.subscribe, () =>
+    profiles.verifiedAuthority?.(),
+  );
+  const heads = useSyncExternalStore(
+    profiles.subscribe,
+    () => profiles.verifiedRevision?.() ?? 0,
+  );
+  const landed = useSyncExternalStore(subscribeLookups, () => lookupVersion);
+  return useMemo(() => [authority, heads, landed], [authority, heads, landed]);
+}
+/** Notifies when a lookup lands, for lists filtered by `searchedNames`. */
+export function subscribeLookups(listener: () => void) {
+  lookupListeners.add(listener);
+  return () => void lookupListeners.delete(listener);
+}
+
+/**
+ * Keeps a read's answers for `wanted`, asked at shared `revision`, where these
+ * lookups and `verifiedName` find them, so a search read elsewhere (a pending
+ * mention) names the chooser's rows too. A shared head that arrived during
+ * the read answers instead.
+ */
+export function rememberVerified(
+  profiles: ProfileQueries,
+  result: {
+    authority: VerifiedProfileAuthority;
+    profiles: ReadonlyMap<string, VerifiedProfile>;
+    /** When each subject's evidence was obtained; an answer known since
+     * outranks it. */
+    at?: ReadonlyMap<string, number>;
+  },
+  wanted: readonly string[],
+  revision: number,
+) {
+  if (result.authority !== profiles.verifiedAuthority?.()) return;
+  const found = foundFor(profiles, result.authority);
+  const now = Date.now();
+  for (const pubkey of wanted) {
+    const at = result.at?.get(pubkey) ?? now;
+    const held = found.get(pubkey);
+    const order = signedOrder(result.profiles.get(pubkey), held?.profile);
+    if (order === undefined ? (held?.at ?? -Infinity) > at : order < 0)
+      continue;
+    found.delete(pubkey);
+    if (!superseded(profiles, pubkey, revision))
+      found.set(pubkey, { profile: result.profiles.get(pubkey), at });
+  }
+  for (const pubkey of found.keys()) {
+    if (found.size <= PROFILE_CACHE_BASE) break;
+    found.delete(pubkey);
+  }
+  lookupVersion += 1;
+  for (const listener of lookupListeners) listener();
+}
+
+/**
+ * Whether some of `people` still wait for their verified names under the
+ * current authority: neither the shared profiles nor these lookups have
+ * answered for them lately, or a search answered since their lookup. Until
+ * then a namesake check over them is incomplete.
+ */
+export function namesPending(
+  session: VerifiedNamesSession,
+  people: readonly { pubkey: string; isAgent?: boolean | undefined }[],
+) {
+  const { profiles } = session;
+  const authority = profiles.verifiedAuthority?.();
+  if (!authority || !session.directMessages?.verified) return false;
+  const current = lookups.get(profiles);
+  const known = profiles.snapshot();
+  const searched = session.directMessages.searched;
+  const now = Date.now();
+  return people.some(
+    ({ pubkey, isAgent }) =>
+      !isAgent &&
+      !known.get(pubkey)?.verified &&
+      !profiles.verifiedHeld?.(pubkey) &&
+      (!(
+        current?.authority === authority &&
+        now - (current.found.get(pubkey)?.at ?? -Infinity) < FRESH_MS
+      ) ||
+        !!searched?.(pubkey, authority)),
+  );
 }
 
 /** A person's verified name as these lookups or the shared profiles hold it
@@ -184,12 +275,46 @@ export function verifiedName(profiles: ProfileQueries, pubkey: string) {
  */
 export function searchedNames(
   profiles: ProfileQueries,
-  person: { pubkey: string; name: string; username?: string | undefined },
+  person: {
+    pubkey: string;
+    name: string;
+    username?: string | undefined;
+    /** Names a search found them by at shared `revision` and time `at`,
+     * kept while `authority` stands and no newer shared head or lookup
+     * replaces them. */
+    searchedAs?: {
+      authority: VerifiedProfileAuthority;
+      revision: number;
+      at: number;
+      /** When the head the names come from was signed. */
+      signedAt?: number | undefined;
+      headId?: string | undefined;
+      names: readonly string[];
+    };
+  },
 ) {
   const verified = verifiedName(profiles, person.pubkey);
+  const searched = person.searchedAs;
+  const authority = profiles.verifiedAuthority?.();
+  const current = lookups.get(profiles);
+  const entry =
+    current?.authority === authority
+      ? current?.found.get(person.pubkey)
+      : undefined;
+  const order = signedOrder(entry?.profile, searched);
+  const outdated =
+    !!entry &&
+    !!searched &&
+    (order === undefined ? entry.at >= searched.at : order > 0);
   return [
     person.name,
     person.username,
+    ...(searched &&
+    searched.authority === authority &&
+    !superseded(profiles, person.pubkey, searched.revision) &&
+    !outdated
+      ? searched.names
+      : []),
     verified?.displayName,
     verified?.fullName,
     verified?.username,
@@ -200,7 +325,8 @@ export function searchedNames(
 export type VerifiedPerson<T> = T & {
   /** The verified full name, shown beside the row's detail. */
   fullName?: string | undefined;
-  /** The profile name and handle the search found them by, kept as match keys. */
+  /** The profile name and handle the search found them by, and the verified
+   * display name, kept as match keys whichever name labels them. */
   profileNames?: readonly string[] | undefined;
 };
 
@@ -228,7 +354,7 @@ export function withVerifiedNames<
       name: verifiedLabel(verified, preference),
       username: verified.username,
       ...(verified.fullName ? { fullName: verified.fullName } : {}),
-      profileNames: [person.name, person.username].filter(
+      profileNames: [person.name, person.username, verified.displayName].filter(
         (name): name is string => !!name,
       ),
     };

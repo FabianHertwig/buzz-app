@@ -198,8 +198,12 @@ it("shows the verified name each row is not, and matches every verified name", (
       [
         key(4),
         {
-          name: preference === "full-name" ? "Cy Test" : "cy",
-          verified: { displayName: "cy", username: "cy", fullName: "Cy Test" },
+          name: preference === "full-name" ? "Cy Test" : "Cyan",
+          verified: {
+            displayName: "Cyan",
+            username: "cy",
+            fullName: "Cy Test",
+          },
         },
       ],
     ]);
@@ -236,7 +240,8 @@ it("shows the verified name each row is not, and matches every verified name", (
     });
     expect(byFullName.get(key(4))).toMatchObject({
       otherName: "@cy",
-      aliases: expect.arrayContaining(["Cy Test", "cy"]),
+      // The display name still finds them under a full-name label.
+      aliases: expect.arrayContaining(["Cy Test", "cy", "Cyan"]),
     });
   } finally {
     setNamePreference("username");

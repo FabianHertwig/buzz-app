@@ -30,7 +30,9 @@ import { removeStandaloneSessions } from "./standalone-sessions";
 import {
   attentionSpend,
   attentionWakes,
+  pruneAttentionActivity,
   removeAttentionWakes,
+  type RemovalSource,
 } from "./attention-spend";
 import { appClient, readFile } from "../../buzz-mcp/app-client";
 import { respond } from "../../buzz-mcp/rpc";
@@ -141,13 +143,21 @@ import { type AgentBinding, agentBinding, liveOf } from "./agent-binding";
 import { ownerReads, readyAgentReads, type AgentReads } from "./reads";
 import { type CancelTurnStatus, ControlUnanswered } from "./agent-control";
 import { AgentInbox } from "./inbox";
-import { createToolOperation, type AgentToolProvider } from "./tool-operation";
+import {
+  callAddedTool,
+  createToolOperation,
+  nativeToolClient,
+  type AgentToolProvider,
+} from "./tool-operation";
+import type { BuzzClient } from "../../buzz-mcp/client";
+import type { Reply } from "../../buzz-mcp/tools";
 import {
   AgentMessageOutbox,
   messageQueues,
   readAgentMessageReceipt,
   type AgentMessageDelivery,
 } from "./message-delivery";
+import { messageRoute } from "./message-delivery-intent";
 import {
   assignConversationFolder as assignFolder,
   ALREADY_STARTED,
@@ -349,6 +359,7 @@ import {
 import type {
   Agent,
   AgentAddedTab,
+  AgentRemoval,
   AgentAvatarSource,
   AgentChange,
   AgentCommunities,
@@ -373,6 +384,7 @@ import type {
   HostedAttention,
   HostedAttentionRead,
   HostedInstructions,
+  HostedToolCall,
   Models,
   ModelSettings,
   NewAgent,
@@ -1060,7 +1072,7 @@ export class AgentsService extends Service implements Agents {
    * the state. */
   private unarchiving: Set<AgentKey>;
   /** Each Delete running, by pubkey, so pressing it again joins it. */
-  private deleting = new Map<string, Promise<void>>();
+  private deleting = new Map<string, Promise<AgentRemoval>>();
   /** Why each hosted agent's provider couldn't remove it after its Delete
    * archived it, by session scope, then pubkey. */
   private stranded = new Map<string, Map<string, string>>();
@@ -1394,6 +1406,8 @@ export class AgentsService extends Service implements Agents {
           signal,
         );
       },
+      recentAttention: (key) =>
+        attentionWakes(this.storage, key).recentActivity(),
       savedAttention: (key) => this.records[key]?.attention ?? EMPTY,
       member: (agent, event) => this.member(agent, event),
       reads: (agent, event) => this.reads(agent, event),
@@ -1564,7 +1578,7 @@ export class AgentsService extends Service implements Agents {
         if (!member) throw new Error("No such agent on this device");
         return this.recordOf(member);
       },
-      change: async (key, apply, checked, revision) => {
+      change: async (key, apply, checked, revision, removal) => {
         const record = await this.change(
           key,
           () => {
@@ -1577,6 +1591,7 @@ export class AgentsService extends Service implements Agents {
           "agent",
           checked,
           revision,
+          removal,
         );
         if (!record) throw new Error("No such agent on this device");
         return record;
@@ -1897,8 +1912,8 @@ export class AgentsService extends Service implements Agents {
           agents: templateAgents(template, this.allTeams(), here),
         }));
       },
-      workspaces: (agent) =>
-        createAgentWorkspaces(agent, {
+      workspaces: (agent, channel) =>
+        createAgentWorkspaces(agent, channel, {
           native,
           bindingOf: (target) => this.bindingOf(target),
           liveMember: (key) => this.liveMember(key),
@@ -1945,9 +1960,20 @@ export class AgentsService extends Service implements Agents {
       flatChannel: (agent, channel) =>
         flatChannel(this.relay(agent.key), agent, channel),
       remembered: (key, slug, body) => this.coreMemory.wrote(key, slug, body),
-      woke: (key, object, events) => {
+      attentionFired: (key, object, wake) => {
+        void attentionWakes(this.storage, key).activity(object, {
+          event: "fired",
+          wake,
+        });
+      },
+      attentionCompleted: (key, object) => {
+        void attentionWakes(this.storage, key).activity(object, {
+          event: "completed",
+        });
+      },
+      woke: (key, object, wake, events) => {
         const at = Math.floor(Date.now() / 1000);
-        void attentionWakes(this.storage, key).add(object.slug);
+        void attentionWakes(this.storage, key).add(object.slug, wake);
         this.history(
           key,
           object,
@@ -2081,6 +2107,12 @@ export class AgentsService extends Service implements Agents {
       this.watch();
       void this.refresh();
       this.updateClassifier();
+      // Age out lifecycle metadata even for agents with no more watches.
+      void pruneAttentionActivity(storage, Date.now());
+      const prune = setInterval(
+        () => void pruneAttentionActivity(storage, Date.now()),
+        86_400_000,
+      );
       // Wakes each runner, which starts any timer that is due. After a sleep,
       // each live socket must answer a probe first (`online`), whichever of
       // this tick and the relay's own wake tick runs first.
@@ -2095,6 +2127,7 @@ export class AgentsService extends Service implements Agents {
       }, TIMER_TICK_MS);
       return () => {
         clearInterval(tick);
+        clearInterval(prune);
         // A list still being read is stale: it must not reopen communities.
         this.settleList(++this.listed);
         for (const stop of stops) stop();
@@ -2170,6 +2203,14 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         "Hosted attention needs a read function, and session and subscribe must be functions when given",
       );
+    const hostedTools = remote?.tools;
+    if (
+      hostedTools !== undefined &&
+      (!Array.isArray(hostedTools?.names) ||
+        hostedTools.names.some((name) => typeof name !== "string") ||
+        typeof hostedTools.publish !== "function")
+    )
+      throw new Error("Hosted tools need names and a publish function");
     const voice = (type as unknown as AgentType).voice;
     const models = type.models;
     const pluginId = this.ctx.pluginOwner?.id;
@@ -3143,8 +3184,10 @@ export class AgentsService extends Service implements Agents {
     for (const tool of tools) {
       if (messageQueues.has(tool)) continue;
       messageQueues.set(tool, (client, channel, input, check) => {
+        const hosted = this.hostedClients.get(client);
         const checkCaller = () => {
           check();
+          if (hosted) return hosted();
           const agent = this.ready(client.key);
           if (
             !channel ||
@@ -3176,8 +3219,56 @@ export class AgentsService extends Service implements Agents {
     );
   }
 
+  /** The agent with this key that a connected community's records list and
+   * this device does not run. A queued message outlives the view, so this
+   * does not ask which community is selected. Until its type's plugin is
+   * active, a hosted agent shows as one on another device. */
+  private listedCaller(caller: AgentKey) {
+    for (const origin of this.bound.keys()) {
+      const agent = this.listedAgents(origin).find(
+        (entry) => entry.key === caller,
+      );
+      if (agent) return agent;
+    }
+    return undefined;
+  }
+
+  private hostedCaller(caller: AgentKey) {
+    const agent = this.listedCaller(caller);
+    return agent?.place === "hosted" ? agent : undefined;
+  }
+
+  /** Whether the caller's record is listed and can still be a hosted agent:
+   * it is one, or its type is not installed yet to tell. */
+  private maybeHostedCaller(caller: AgentKey) {
+    const agent = this.listedCaller(caller);
+    return (
+      !!agent &&
+      (agent.place === "hosted" ||
+        !this.types().some((type) => type.key === agent.type))
+    );
+  }
+
+  /** A set-up hosted agent whose provider posts for it. */
+  private hostedSender(caller: AgentKey) {
+    const agent = this.hostedCaller(caller);
+    const provider =
+      agent &&
+      !agent.unfinished &&
+      this.types().find((entry) => entry.key === agent.type)?.remote?.tools;
+    return agent && provider ? { agent, provider } : undefined;
+  }
+
+  /** Whether the agent records of the operation's community are read, so
+   * that a hosted caller missing from them is gone. */
+  private hostedCallersKnown(partition: string) {
+    for (const [origin, { binding }] of this.bound)
+      if (binding?.scope === partition) return this.listings.has(origin);
+    return false;
+  }
+
   private messageOperation(plugin: string, caller: AgentKey) {
-    const member = this.liveMember(caller);
+    const member = this.liveMember(caller) ?? this.hostedSender(caller)?.agent;
     const origin = member && originOf(member.relay);
     if (
       !member ||
@@ -3189,7 +3280,8 @@ export class AgentsService extends Service implements Agents {
   }
 
   private messageSender(operation: { partition: string; caller: AgentKey }) {
-    const member = this.liveMember(operation.caller);
+    const hosted = this.hostedSender(operation.caller);
+    const member = this.liveMember(operation.caller) ?? hosted?.agent;
     const binding = member && this.bindingOf(member);
     if (
       !member ||
@@ -3197,20 +3289,15 @@ export class AgentsService extends Service implements Agents {
       binding.scope !== operation.partition ||
       binding.controller.signal.aborted ||
       this.communities.snapshot().viewer !== binding.viewer ||
-      !runnersOf(this).runs(member.key)
+      !(hosted || runnersOf(this).runs(member.key))
     )
       return;
-    return { member, binding };
+    return { member, binding, provider: hosted?.provider };
   }
 
   private messageAccess(
     operation: ReturnType<AgentsService["messageOperation"]>,
-    route: {
-      channel: string;
-      root: string | undefined;
-      replyTo: string | undefined;
-    },
-    admission?: true,
+    route: { channel: string; root: string | undefined },
   ) {
     const { caller } = operation;
     if (pluginInstalled(this.ctx, operation.plugin) === false) return "denied";
@@ -3220,7 +3307,9 @@ export class AgentsService extends Service implements Agents {
       this.listed === this.listSettled &&
       !this.reclaiming.has(caller) &&
       !this.reclaiming.has(pubkeyOf(caller)) &&
-      !this.liveMember(caller)
+      !this.liveMember(caller) &&
+      !this.maybeHostedCaller(caller) &&
+      this.hostedCallersKnown(operation.partition)
     )
       return "denied";
     const sender = this.messageSender(operation);
@@ -3234,18 +3323,78 @@ export class AgentsService extends Service implements Agents {
     return sender.binding.session.agentMessageAccess(
       sender.member.pubkey,
       route,
-      admission,
     );
   }
 
   private readonly messageOutbox = new AgentMessageOutbox({
     holdWakeClaim: () => runnersOf(this).holdWakeClaim(),
-    access: (operation, route, admission) => {
-      const access = this.messageAccess(operation, route, admission);
+    access: (operation, route) => {
+      const access = this.messageAccess(operation, route);
       return access === "unavailable" ? "unknown" : access;
     },
-    sign: (operation, template) => {
+    address: (operation, route) =>
+      this.messageSender(operation)?.binding.session.agentMessageAddress(
+        route,
+      ) ?? "missing",
+    recoverAddress: (operation, route, signal) => {
       const sender = this.messageSender(operation);
+      if (!sender)
+        throw new Error("The message's calling agent is unavailable");
+      return sender.binding.session.recoverAgentMessageAddress(route, signal);
+    },
+    postsWhenSigning: (operation) => !!this.hostedSender(operation.caller),
+    sign: async (operation, template, id, allowed) => {
+      const sender = this.messageSender(operation);
+      if (sender?.provider) {
+        const { member, binding, provider } = sender;
+        // The provider posts here, so it must also stop when access ends.
+        const ended = new AbortController();
+        const recheck = () => {
+          if (!allowed()) ended.abort();
+        };
+        const stops = [
+          this.subscribe(recheck),
+          binding.session.channels.subscribeList(recheck),
+          this.addedTools.subscribe(recheck),
+          this.ctx.pluginStatus.subscribe(recheck),
+        ];
+        // One provider that never answers must not hold the community's
+        // other queued messages. The operation names the post for a retry.
+        const stop = AbortSignal.any([
+          binding.controller.signal,
+          ended.signal,
+          AbortSignal.timeout(PROVIDER_POST_MS),
+        ]);
+        const stopped = new Promise<never>((_, reject) => {
+          const fail = () => reject(stop.reason);
+          if (stop.aborted) fail();
+          else stop.addEventListener("abort", fail, { once: true });
+        });
+        stopped.catch(() => {});
+        const posted = eventDto(
+          await (async () => {
+            try {
+              recheck();
+              stop.throwIfAborted();
+              return await Promise.race([
+                stopped,
+                provider.publish({
+                  pubkey: member.pubkey,
+                  community: member.relay,
+                  operation: `message:${operation.plugin}:${id}`,
+                  event: { ...template, tags: template.tags ?? [] },
+                  signal: stop,
+                }),
+              ]);
+            } finally {
+              for (const off of stops) off();
+            }
+          })(),
+        );
+        if (!postedAs(posted, member.pubkey, template))
+          throw new Error("The provider posted a different message");
+        return posted;
+      }
       const native = this.native;
       if (!sender || !native?.signMessage)
         throw new Error("The caller's signer is unavailable");
@@ -3261,8 +3410,17 @@ export class AgentsService extends Service implements Agents {
         sender.binding.controller.signal,
       );
     },
-    post: (operation, event, canDispatch) => {
+    post: async (operation, event, canDispatch) => {
       const sender = this.messageSender(operation);
+      // Its provider posted it while signing; only a read settles it.
+      if (sender?.provider)
+        return (await readAgentMessageReceipt(
+          sender.binding.session,
+          event,
+          sender.binding.controller.signal,
+        ))
+          ? "confirmed"
+          : "unknown";
       const native = this.native;
       if (!sender || !native?.postMessage)
         throw new Error("The caller's signer is unavailable");
@@ -3290,6 +3448,23 @@ export class AgentsService extends Service implements Agents {
         )
           throw new Error("The message receipt's account changed");
         return receipt;
+      },
+      postingAccess: (caller, { channel, root, replyTo }) => {
+        check();
+        const operation = this.messageOperation(owner.id, caller);
+        const route = messageRoute({ channel, root, replyTo });
+        const access = this.messageAccess(operation, route);
+        if (access === "unavailable") return "unknown";
+        if (access !== "allowed" || !root) return access;
+        const address =
+          this.messageSender(operation)?.binding.session.agentMessageAddress(
+            route,
+          );
+        return address === "verified"
+          ? "allowed"
+          : address === "invalid"
+            ? "denied"
+            : "unknown";
       },
       wake: (caller, id, recipient, wake, options) => {
         check();
@@ -3345,6 +3520,7 @@ export class AgentsService extends Service implements Agents {
     core: (key) => this.core(key),
     added: () => this.tools(),
     repositories: repositoriesContext,
+    storage: () => executionStorage(this.storage),
   });
   readonly ui: NonNullable<Agents["ui"]> = Object.freeze({
     Transcript: TranscriptPanel,
@@ -5969,6 +6145,164 @@ export class AgentsService extends Service implements Agents {
       },
     };
   }
+  /** Hosted tool calls by agent and call id, while this copy of Buzz runs. */
+  private readonly hostedClients = new WeakMap<BuzzClient, () => void>();
+  private readonly hostedCalls = new Map<
+    string,
+    { call: string; result: Promise<Reply> }
+  >();
+  callHostedTool(call: HostedToolCall, signal?: AbortSignal): Promise<Reply> {
+    const owner = this.ctx.pluginOwner;
+    const { agent, remote, binding } = this.hosted(call.pubkey);
+    const type = this.types().find((entry) => entry.key === agent.type);
+    const provider = remote.tools;
+    const tool = this.tools().find((entry) => entry.name === call.name);
+    if (!owner || type?.pluginId !== owner.id)
+      throw new Error("Only the agent's provider reports its tool calls");
+    if (
+      !provider ||
+      !tool?.hosted ||
+      // An operation acts for the owner, which a hosted agent may not.
+      tool.operation ||
+      !provider.names.includes(call.name) ||
+      [call.id, call.turn, call.channel, call.root ?? call.channel].some(
+        (part) => typeof part !== "string" || !part,
+      )
+    )
+      throw new Error(`Hosted agents cannot call ${call.name}`);
+    const key = JSON.stringify([agent.key, call.id]);
+    const exact = JSON.stringify([
+      call.turn,
+      call.channel,
+      call.root ?? null,
+      call.name,
+      call.args,
+    ]);
+    const prior = this.hostedCalls.get(key);
+    if (prior) {
+      if (prior.call !== exact)
+        throw new Error("This call differs from the first one with its id");
+      return prior.result;
+    }
+    const ended = new AbortController();
+    const lifetime = AbortSignal.any([
+      ...(signal ? [signal] : []),
+      binding.controller.signal,
+      ended.signal,
+    ]);
+    const channels = binding.session.channels;
+    const available = () => {
+      const now = this.state.agents.find(
+        (entry) => entry.pubkey === call.pubkey && entry.place === "hosted",
+      );
+      const summary =
+        channels.list().channels.find((item) => item.id === call.channel) ??
+        channels.get?.(call.channel);
+      return (
+        !!now &&
+        this.bindingOf(now) === binding &&
+        this.types().find((entry) => entry.key === now.type)?.remote?.tools ===
+          provider &&
+        !now.unfinished &&
+        now.type === agent.type &&
+        now.owner === binding.viewer &&
+        this.communities.snapshot().viewer === binding.viewer &&
+        this.ctx.pluginStatus.isActive(owner.id, owner.revision) &&
+        this.addedTools.snapshot().includes(tool) &&
+        !!summary &&
+        !summary.cached &&
+        hasMember(summary.members, agent.pubkey)
+      );
+    };
+    const check = () => {
+      lifetime.throwIfAborted();
+      let current = false;
+      try {
+        current = available();
+      } finally {
+        // Any failed check ends the call, so the tool sees its signal.
+        if (!current) ended.abort();
+      }
+      if (!current)
+        throw new Error("The hosted agent's conversation is unavailable");
+    };
+    const recheck = () => {
+      try {
+        check();
+      } catch {
+        // `check` ended the call.
+      }
+    };
+    // The agent list, the channel roster and each plugin can change apart.
+    const stops = [
+      this.subscribe(recheck),
+      channels.subscribeList(recheck),
+      this.addedTools.subscribe(recheck),
+      this.ctx.pluginStatus.subscribe(recheck),
+    ];
+    const stop = () => {
+      for (const off of stops) off();
+    };
+    const unavailable = () =>
+      Promise.reject(new Error("A hosted agent has none on this device"));
+    let posts = 0;
+    const client: BuzzClient = {
+      signal: lifetime,
+      pubkey: agent.pubkey,
+      key: agent.key,
+      owner: agent.owner,
+      // The owner's connection reads more than the agent may.
+      query: unavailable,
+      publish: async (event) => {
+        check();
+        const operation = `${call.id}:${posts++}`;
+        const posted = await provider.publish({
+          pubkey: agent.pubkey,
+          community: agent.relay,
+          operation,
+          event,
+          signal: lifetime,
+        });
+        // A repeated call reuses its operations; an earlier run's post for
+        // one must not pass as this event.
+        if (!postedAs(posted, agent.pubkey, event))
+          throw new Error("The provider posted a different event");
+        return posted;
+      },
+      upload: unavailable,
+      media: unavailable,
+      read: unavailable,
+      memories: unavailable,
+      remember: unavailable,
+    };
+    this.hostedClients.set(client, check);
+    nativeToolClient(client, { signal: lifetime, check });
+    const context = Object.freeze({
+      channel: call.channel,
+      ...(call.root ? { root: call.root } : { wholeChannel: true }),
+      hosted: Object.freeze({ call: call.id, turn: call.turn }),
+    });
+    const result = (async () => {
+      try {
+        check();
+        return await callAddedTool(client, context, tool, {
+          args: structuredClone(call.args) as Record<string, unknown>,
+        });
+      } finally {
+        stop();
+        ended.abort();
+      }
+    })();
+    this.hostedCalls.set(key, { call: exact, result });
+    // Only a running call is joined. A later repeat runs the tool again, and
+    // its posts keep their operations, so the provider posts nothing twice.
+    const settle = () => {
+      if (this.hostedCalls.get(key)?.result === result)
+        this.hostedCalls.delete(key);
+    };
+    result.then(settle, settle);
+    return result;
+  }
   /** Stops the hosted agent's turn in `place`; false when none was running. */
   async interrupt(
     pubkey: AgentKey,
@@ -6552,10 +6886,12 @@ export class AgentsService extends Service implements Agents {
     return this.retypePlan(identity, kinds.get(identity.type), kind).preview;
   }
 
-  async remove(key: AgentKey): Promise<void> {
+  async remove(key: AgentKey): Promise<AgentRemoval | undefined> {
     const pubkey = pubkeyOf(key);
-    if (!this.identities.some((identity) => identity.pubkey === pubkey))
-      return this.removeHosted(pubkey);
+    if (!this.identities.some((identity) => identity.pubkey === pubkey)) {
+      await this.removeHosted(pubkey);
+      return undefined;
+    }
     const running = this.deleting.get(pubkey);
     if (running) return running;
     const work = this.removeLocal(pubkey).finally(() =>
@@ -6621,13 +6957,14 @@ export class AgentsService extends Service implements Agents {
     const here = rows.filter((member) => originOf(member.relay) === shown);
     const left: Member[] = [];
     const reasons: string[] = [];
+    const unchecked: string[] = [];
     let offline = false;
     for (const member of [
       ...rows.filter((row) => !here.includes(row)),
       ...here,
     ]) {
       if (left.length && here.includes(member)) continue;
-      const departed = await this.depart(member, true);
+      const departed = await this.depart(member, true, unchecked);
       if (departed === "done") continue;
       left.push(member);
       if (departed === "offline") offline = true;
@@ -6664,6 +7001,7 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         `${identity.name} was deleted, but Buzz couldn't clear it as your Bestie in ${failed.join(", ")}. Open Bestie to choose another.`,
       );
+    return { unchecked };
   }
   /** Archives the config channel in the agent's home community, which it is
    * no longer a member of. Nothing to do when its config never synced. */
@@ -6692,6 +7030,8 @@ export class AgentsService extends Service implements Agents {
   private async depart(
     member: Member,
     deleting = false,
+    /** Collects channels Delete couldn't check, for its result. */
+    unchecked?: string[],
   ): Promise<"done" | "offline" | { failed: string }> {
     const native = this.native;
     const binding = this.bindingOf(member);
@@ -6707,7 +7047,7 @@ export class AgentsService extends Service implements Agents {
         ]);
         // Only an owner proves ownership with a proof issued now; its key,
         // still here, force-republishes its own profile naming that owner.
-        await leaveCommunity(
+        const skipped = await leaveCommunity(
           binding.session,
           pubkey,
           signal,
@@ -6728,6 +7068,7 @@ export class AgentsService extends Service implements Agents {
               }
             : undefined,
         );
+        unchecked?.push(...skipped);
         await unshare(binding.session, binding.viewer, pubkey, signal);
         await deleteAgentRecord(
           binding.session,
@@ -6736,13 +7077,17 @@ export class AgentsService extends Service implements Agents {
           signal,
         );
         await this.leaveAttention(binding, pubkey, signal);
-        if (deleting && member.key === pubkey) {
-          // Home can reconnect while another community's departure awaits,
-          // before its new coordinator is up.
-          const config = this.communityConfigs.get(binding.origin);
-          if (config) await config.remove(pubkey, signal);
-          else if (Object.keys(this.configBinding(member)).length)
-            throw new Error("Its home's config coordinator isn't up");
+        if (member.key === pubkey) {
+          if (deleting) {
+            // Home can reconnect while another community's departure awaits,
+            // before its new coordinator is up.
+            const config = this.communityConfigs.get(binding.origin);
+            if (config) await config.remove(pubkey, signal);
+            else if (Object.keys(this.configBinding(member)).length)
+              throw new Error("Its home's config coordinator isn't up");
+          } else {
+            await removeAttentionWakes(this.storage, member.key);
+          }
         }
       } catch (error) {
         console.warn(
@@ -6820,6 +7165,7 @@ export class AgentsService extends Service implements Agents {
       throw new Error("Only an agent whose Delete started can be forgotten");
     await native.holdRemoval(member);
     try {
+      if (key === member.pubkey) await removeAttentionWakes(this.storage, key);
       await native.remove(member);
       this.setArchiveUnchecked(key, false);
       this.unlist(originOf(member.relay) ?? "", member.pubkey);
@@ -6971,6 +7317,8 @@ export class AgentsService extends Service implements Agents {
           timers: __,
           attentionEnabled: ___,
           attentionStorage: ____,
+          attentionHistory: _____,
+          sourceRuns: ______,
           ...rest
         } = saved;
         return { ...rest, attention: {} };
@@ -7874,6 +8222,7 @@ export class AgentsService extends Service implements Agents {
     writer?: "agent" | "owner",
     checked?: boolean,
     revision?: Revision,
+    removal?: RemovalSource,
   ): Promise<AgentRecord | null> {
     // An unreadable record is removed only at the revision shown when the
     // change was asked for, never at one that replaced it since, even while
@@ -7884,6 +8233,17 @@ export class AgentsService extends Service implements Agents {
       try {
         let base = this.records[key];
         const onRelay = !!writer && base?.attentionStorage === "relay";
+        const source: RemovalSource | undefined =
+          writer === "owner" ? { actor: "owner" } : removal;
+        const recordRemoval = async (slug: string, revision?: string) => {
+          const prior = base?.attention[slug];
+          if (prior && source)
+            await attentionWakes(this.storage, key).activity(prior, {
+              event: "removed",
+              ...source,
+              ...(revision ? { revision } : {}),
+            });
+        };
         const skipped = base?.skipped ?? {};
         /** Reads the set fresh (Writing attention, steps 1 and 2): what it
          * found shows, even when the change then fails. */
@@ -7946,7 +8306,12 @@ export class AgentsService extends Service implements Agents {
                 : base;
           }
           const changes = next ? attentionChanges(base, next) : [];
-          const replaced = await publishChanges(relay.io, set, changes);
+          const replaced = await publishChanges(
+            relay.io,
+            set,
+            changes,
+            source && recordRemoval,
+          );
           // Kept with earlier writes: the live view can be behind this read.
           if (replaced.size) {
             const at = Date.now();
@@ -7978,6 +8343,9 @@ export class AgentsService extends Service implements Agents {
           }
         }
         await this.commit(key, base, next);
+        if (!onRelay && source && base && next && next !== base)
+          for (const slug of Object.keys(base.attention))
+            if (!next.attention[slug]) await recordRemoval(slug);
         saved?.(next);
         this.update();
         return next;
@@ -9851,7 +10219,8 @@ async function importedTeamId(team: OldTeam, scope: string) {
 
 /** As harness Delete does: leaves every channel, then archives the identity so
  * it drops out of member lists and mention suggestions. Rejects unless each is
- * confirmed. */
+ * confirmed. Resolves with the channels it couldn't check (see
+ * `removeAgentFromChannels`). */
 async function leaveCommunity(
   session: RelaySession,
   pubkey: string,
@@ -9859,8 +10228,9 @@ async function leaveCommunity(
   leave: (channelId: string) => Promise<unknown>,
   owner?: OwnerConsent,
 ) {
-  await removeAgentFromChannels(session, pubkey, signal, leave);
+  const result = await removeAgentFromChannels(session, pubkey, signal, leave);
   await archiveAgent(session, pubkey, signal, owner);
+  return result?.unchecked ?? [];
 }
 /** `text` ending as a sentence, to go inside a longer message. */
 function sentence(text: string) {
@@ -9893,6 +10263,33 @@ function listed(channels: RelaySession["channels"], signal: AbortSignal) {
     off = channels.subscribeList(check);
     check();
   });
+}
+
+/** How long the host waits for a provider to post one queued message. */
+const PROVIDER_POST_MS = 60_000;
+
+/** Whether `posted` is `template` signed by `pubkey`; a provider may add tags. */
+function postedAs(
+  posted: Readonly<{
+    pubkey: string;
+    kind: number;
+    content: string;
+    tags: readonly (readonly string[])[];
+  }>,
+  pubkey: string,
+  template: Readonly<{
+    kind: number;
+    content: string;
+    tags?: readonly (readonly string[])[];
+  }>,
+) {
+  const tags = new Set(posted.tags.map((tag) => JSON.stringify(tag)));
+  return (
+    posted.pubkey === pubkey &&
+    posted.kind === template.kind &&
+    posted.content === template.content &&
+    (template.tags ?? []).every((tag) => tags.has(JSON.stringify(tag)))
+  );
 }
 
 /** The membership's community, as its owner knows it. */

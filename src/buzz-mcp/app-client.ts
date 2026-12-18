@@ -3,7 +3,13 @@
 // memory is read back through the owner's own session, to whom it is
 // encrypted.
 import { relayOrigin } from "../features/communities/destination";
-import type { BuzzClient, Memories, PublishOptions, Template } from "./client";
+import type {
+  BuzzClient,
+  Context,
+  Memories,
+  PublishOptions,
+  Template,
+} from "./client";
 import { nativeToolClient } from "../features/agents/tool-operation";
 import { prepareAttachment } from "../features/messages/prepare-attachment";
 import { imageType } from "../features/relay/attachment-limits";
@@ -39,6 +45,8 @@ export function appClient(
     /** The file at `path`, absolute, `~/…` or relative to the agent's working
      * directory. */
     read(path: string): Promise<Uint8Array>;
+    /** The calling session's place. An empty context denies workspace access. */
+    workspaceContext?: Pick<Context, "channel">;
     relayAuthor?: string | undefined;
     /** As `BuzzClient.verifiedProfileAuthority`; the agent's community's by
      * default. */
@@ -70,6 +78,8 @@ export function appClient(
     nativeCall?: () => void;
     /** The calling session's context size, as `BuzzClient.contextTokens`. */
     contextTokens?: () => number | undefined;
+    /** The session that made the tool call, for unaddressed Attention removals. */
+    attentionSession?: string | undefined;
   }>,
 ): BuzzClient {
   const check = () => {
@@ -106,7 +116,12 @@ export function appClient(
   const routedSubthread = agent.isRoutedSubthread ?? agent.isTaskThread;
   const quietOwnerMentions = agent.quietOwnerMentions;
   const plugins = agent.plugins;
-  const { settings, workspaces } = agent;
+  const { settings, workspaces: workspaceTools } = agent;
+  const workspaceContext = options.workspaceContext;
+  const workspaces =
+    workspaceTools && workspaceContext
+      ? () => workspaceTools(workspaceContext.channel)
+      : undefined;
   const signal = options.callSignal ?? options.signal;
   const readArtifactSummaries = agent.artifactSummaries;
   const client: BuzzClient = {
@@ -169,13 +184,13 @@ export function appClient(
       workspaces: {
         list: async () => {
           check();
-          const result = await workspaces.list(options.signal);
+          const result = await workspaces().list(options.signal);
           check();
           return result;
         },
         conversations: async (workspace: string, includeArchived: boolean) => {
           check();
-          const result = await workspaces.conversations(
+          const result = await workspaces().conversations(
             workspace,
             includeArchived,
             signal,
@@ -185,13 +200,13 @@ export function appClient(
         },
         locate: async (channel: string) => {
           check();
-          const result = await workspaces.locate(channel, signal);
+          const result = await workspaces().locate(channel, signal);
           check();
           return result;
         },
         defaults: async (workspace: string, chat: WorkspaceChat) => {
           check();
-          const result = await workspaces.defaults(
+          const result = await workspaces().defaults(
             workspace,
             chat,
             options.signal,
@@ -205,7 +220,7 @@ export function appClient(
           channelId: string,
         ) => {
           check();
-          const file = await workspaces.prepare(
+          const file = await workspaces().prepare(
             workspace,
             audience,
             channelId,
@@ -221,29 +236,29 @@ export function appClient(
         },
         move: async (id: string, workspace?: string) => {
           check();
-          const result = await workspaces.move(id, workspace, options.signal);
+          const result = await workspaces().move(id, workspace, options.signal);
           check();
           return result;
         },
         create: async (name: string) => {
           check();
-          const result = await workspaces.create(name, options.signal);
+          const result = await workspaces().create(name, options.signal);
           check();
           return result;
         },
         rename: async (workspace: string, name: string) => {
           check();
-          await workspaces.rename(workspace, name, options.signal);
+          await workspaces().rename(workspace, name, options.signal);
           check();
         },
         remove: async (workspace: string) => {
           check();
-          await workspaces.remove(workspace, options.signal);
+          await workspaces().remove(workspace, options.signal);
           check();
         },
         order: async (keys?: readonly string[]) => {
           check();
-          const result = await workspaces.order(keys, options.signal);
+          const result = await workspaces().order(keys, options.signal);
           check();
           return result;
         },
@@ -287,6 +302,14 @@ export function appClient(
         check();
         return agent.attention.watches(filter);
       },
+      ...(agent.attention.recentActivity && {
+        recentActivity: async () => {
+          check();
+          const result = (await agent.attention.recentActivity?.()) ?? [];
+          check();
+          return result;
+        },
+      }),
       wakes: (filter) => {
         check();
         return agent.attention.wakes(filter);
@@ -301,9 +324,21 @@ export function appClient(
         check();
         return result;
       },
-      write: async (slug, value, options) => {
+      write: async (slug, value, write) => {
         check();
-        const result = await agent.attention.write(slug, value, options, check);
+        const removal = write.removal;
+        const unaddressed =
+          value === null && !removal?.channel && !removal?.session;
+        const session = unaddressed && options.attentionSession?.slice(0, 256);
+        const attributed = session
+          ? { ...write, removal: { ...removal, session } }
+          : write;
+        const result = await agent.attention.write(
+          slug,
+          value,
+          attributed,
+          check,
+        );
         check();
         return result;
       },

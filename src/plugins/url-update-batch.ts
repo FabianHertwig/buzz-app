@@ -1,3 +1,4 @@
+import { comparePackagePin } from "./installed-packages";
 import type { PluginInstallOrigin, UrlPluginInstallSource } from "./installer";
 import type { PluginManager } from "./manager";
 import type {
@@ -97,27 +98,22 @@ async function reviewRow(
       reason: "A plugin can't request its own update in a batch.",
     };
   const installed = installedById(plugins.snapshot().configuration, offer.id);
-  const saved = installed?.updateSource;
+  const pin = comparePackagePin(installed, offer.sha256);
   const name = installed?.manifest.name ?? offer.id;
-  if (
-    installed?.source !== "external" ||
-    installed.error ||
-    !saved ||
-    !("url" in saved) ||
-    saved.sha256 !== offer.installedSha256 ||
-    installed.revision !== offer.installedSha256
-  )
+  if (!installed || pin?.installed.sha256 !== offer.installedSha256)
     return {
       offer,
       name,
       reason:
-        "The installed plugin changed or isn't a pinned package. Check for updates again.",
+        installed?.hasSignature || installed?.publisher != null
+          ? "This download is unsigned and can't replace a signed plugin."
+          : "The installed plugin changed or isn't a pinned package. Check for updates again.",
     };
-  if (saved.sha256 === offer.sha256)
+  if (pin.current)
     return { offer, name, reason: "This package is already installed." };
   const baseline = {
     id: offer.id,
-    installed: { ...saved },
+    installed: { ...pin.installed },
     sha256: offer.sha256,
   };
   try {
@@ -128,7 +124,7 @@ async function reviewRow(
       (candidate) => candidate,
     );
     // Also validate the stored URL before the UI presents the old origin.
-    new URL(saved.url);
+    new URL(pin.installed.url);
     return { offer, installed, baseline, candidate };
   } catch (error) {
     return { offer, name, reason: reasonOf(error) };
@@ -167,18 +163,9 @@ async function applyRow(
             await plugins.readCurrentConfiguration(),
             row.offer.id,
           );
-          const source = installed?.updateSource;
           const old = row.baseline.installed;
-          const unchanged =
-            installed?.source === "external" &&
-            !installed.error &&
-            !installed.hasSignature &&
-            installed.publisher == null &&
-            installed.revision === old.sha256 &&
-            source &&
-            "url" in source &&
-            source.url === old.url &&
-            source.sha256 === old.sha256;
+          const pin = comparePackagePin(installed, old.sha256);
+          const unchanged = pin?.current && pin.installed.url === old.url;
           return {
             row,
             status: unchanged ? "not-updated" : "unconfirmed",
@@ -189,14 +176,8 @@ async function applyRow(
           plugins.snapshot().configuration,
           row.offer.id,
         );
-        const source = installed?.updateSource;
-        if (
-          installed?.revision !== row.offer.sha256 ||
-          !source ||
-          !("url" in source) ||
-          source.sha256 !== row.offer.sha256 ||
-          source.url !== new URL(row.offer.url).href
-        )
+        const pin = comparePackagePin(installed, row.offer.sha256);
+        if (!pin?.current || pin.installed.url !== new URL(row.offer.url).href)
           throw new Error("Check Manage plugins for the installed version.");
         return { row, status: "updated" };
       },

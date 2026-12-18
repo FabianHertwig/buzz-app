@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { withRevision } from "../../features/agents/session-usage";
 import type { HostProcessOptions } from "../../features/host/service";
 import manifest from "./manifest.json";
 import type { Wire } from "./rpc";
@@ -138,6 +140,16 @@ it("titles a thread by its event's content when the turn has no Request line", (
 
 it("keeps only threads Buzz started for this agent", () => {
   const work = record(1000, 1, 0, 1);
+  for (const header of ["", "[Buzz turn context abc, part 1 of 2]\n"]) {
+    const context = message(
+      0,
+      "developer",
+      `<buzz.instructions>${header}You are Sol (pubkey ${agent}).\n</buzz.instructions>`,
+    );
+    expect(
+      rolloutUsage("t", [context, prompt, work].join("\n"), [], sol),
+    ).toBeDefined();
+  }
   // A teammate's thread names the agent only in its team section.
   expect(
     rolloutUsage(
@@ -393,6 +405,127 @@ it("remembers settled threads across restarts in the usage cache", async () => {
   const sessions = await run(second);
   expect(second).toEqual([]);
   expect(sessions[0]?.observations).toHaveLength(1);
+});
+
+it("reads a growing rollout on from where it stopped, and whole again once rewritten", async () => {
+  home = mkdtempSync(join(tmpdir(), "codex-usage-"));
+  const path = join(home, "mine.jsonl");
+  const thread = {
+    id: "mine",
+    name: "Buzz #dev · Sol",
+    path,
+    updatedAt: Date.now() / 1000,
+  };
+  const spawn = processes((params) => ({
+    data: params.parentThreadId ? [] : [thread],
+    nextCursor: null,
+  }));
+  const whole: string[] = [];
+  const host = {
+    spawn,
+    readFile: async (file: string) => {
+      whole.push(basename(file));
+      return new Uint8Array(await readFile(file));
+    },
+    readFilePage: async (
+      file: string,
+      start: number,
+      end: number,
+      prefix?: string,
+    ) => {
+      const contents = await readFile(file);
+      const hash = createHash("sha256").update(contents.subarray(0, start));
+      if (hash.copy().digest("hex") !== prefix)
+        throw new Error("Transcript prefix changed");
+      const bytes = contents.subarray(start, end);
+      return {
+        bytes,
+        size: contents.length,
+        prefixSha256: hash
+          .update(bytes.subarray(0, bytes.lastIndexOf(10) + 1))
+          .digest("hex"),
+      };
+    },
+  };
+  // Each write moves the thread's update time, as Codex reports a change.
+  const write = (change: () => void) => {
+    change();
+    thread.updatedAt += 60;
+  };
+  const read = async (fileHost: Parameters<typeof readUsage>[0] = host) => {
+    const [session] = await readUsage(
+      fileHost,
+      { ...sol, name: "Sol" },
+      hour - HOUR,
+      new AbortController().signal,
+    );
+    const expected = rolloutUsage(
+      "mine",
+      await readFile(path, "utf8"),
+      [],
+      sol,
+    );
+    // The same as a read of the whole file, revision included.
+    expect(session).toEqual(expected && (await withRevision(expected)));
+    return session;
+  };
+  write(() =>
+    writeFileSync(
+      path,
+      [
+        instructions(),
+        model(2, "gpt-6.1-sol"),
+        prompt,
+        record(1000, 4, 0, 2),
+        '{"partial',
+      ].join("\n"),
+    ),
+  );
+  await read();
+  // Its partial line finished, a response under the model already set, a
+  // model change, a line that is not JSON, and a partial line again.
+  write(() =>
+    appendFileSync(
+      path,
+      `":1}\n${record(2000, 5, 0, 1)}\n${model(3000, "gpt-6-luna")}\n${record(4000, 9, 3, 1)}\n{oops\n${record(5000, 1, 0, 1).slice(0, 20)}`,
+    ),
+  );
+  const grown = await read();
+  expect(whole).toEqual(["mine.jsonl"]);
+  expect(grown?.observations.map((entry) => entry.model)).toEqual([
+    "gpt-6.1-sol",
+    "gpt-6.1-sol",
+    "gpt-6-luna",
+  ]);
+  expect(grown?.gaps).toEqual(["1 rollout line unreadable"]);
+  expect(await read()).toBe(grown);
+  // Rewritten: read whole.
+  write(() =>
+    writeFileSync(
+      path,
+      [instructions(), prompt, record(1000, 7, 0, 7)].join("\n"),
+    ),
+  );
+  expect((await read())?.observations).toHaveLength(1);
+  expect(whole).toEqual(["mine.jsonl", "mine.jsonl"]);
+
+  const pad = `${JSON.stringify({ text: "x".repeat(8192) })}\n`;
+  const middle = record(2000, 6, 0, 2);
+  const history = `${instructions()}\n${prompt}\n${pad}${middle}\n${pad}`;
+  write(() => writeFileSync(path, history));
+  await read();
+  const beforeRewrite = whole.length;
+  write(() =>
+    writeFileSync(path, history.replace(middle, record(2000, 6, 0, 8))),
+  );
+  expect((await read())?.observations[0]?.tokens.output).toBe(8);
+  expect(whole).toHaveLength(beforeRewrite + 1);
+
+  write(() => appendFileSync(path, `${record(3000, 9, 0, 7)}\n`));
+  expect(
+    (await read({ spawn, readFile: host.readFile }))?.observations,
+  ).toHaveLength(2);
+  expect(whole).toHaveLength(beforeRewrite + 2);
 });
 
 it("lists the agent's threads by update, stopping at the first page past the period", async () => {
