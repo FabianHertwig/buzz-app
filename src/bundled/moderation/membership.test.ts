@@ -170,7 +170,6 @@ it("applies authoritative live rosters without refetching", async () => {
     [remainingMember],
   );
   expect(membership.snapshot().role).toBeUndefined();
-  expect(membership.snapshot().self).toBeUndefined();
   expect(canManageMembership(membership.snapshot())).toBe(false);
 
   release();
