@@ -409,6 +409,10 @@ if that desktop app is up and running.
   a selected contact or the agents you tagged in your latest message. It may
   also leave recipients empty. Typing, clearing or choosing recipients keeps
   your choice; an agent-only chat still needs an agent before it can send.
+- **Quoting.** Select message text and press **Q**, or choose **Quote highlight**
+  from the message menu, to quote it into the composer. The quote starts with a
+  **From** link to the original message. Turn that off on this device in
+  **Settings → Shortcuts → Quote selected text → Include link to the message**.
 - **Schedule send.** Where the community supports it, the clock button beside
   the formatting button posts the message later, even if your devices are off
   then. It suggests in an hour, this time tomorrow or this time next week, or
@@ -1041,7 +1045,7 @@ Hosted agents and agents on other devices are not counted. Only you see it.
 Saved is a bundled plugin, off by default in new profiles. Turn it on in **Settings → Plugins →
 Manage plugins**, then open **Saved** from the sidebar's **Plugins** card.
 
-Hover a message and choose the bookmark, or right-click it and choose
+Hover a message and choose the bookmark, or choose **Quote highlight**
 **Save**, to keep it in **Saved**. Choose the bookmark again to remove it. **⋯ → Remind me** saves it with a due time, which notifies you when
 it arrives; its **Add a note or custom time…** opens a small form to add a
 note and pick any time. **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
