@@ -26081,15 +26081,21 @@ it("restores a formatted queued edit's chip as a chip, keeping its formatting", 
     await within(h.input()).findByRole("button", { name: "#123: Draft" }),
   ).toBeVisible();
   expect(h.input().querySelector("strong")).toHaveTextContent("Heads up:");
-  h.submit();
+  // Change the word beside the chip, then save through the composer.
+  act(() => {
+    const at = h.input().value.indexOf("see");
+    expect(at).toBeGreaterThan(0);
+    h.input().focus();
+    h.input().setSelectionRange(at, at + "see".length);
+  });
+  act(() => h.input().insertText("read"));
+  await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
   await waitFor(() =>
-    expect(within(queue).queryByRole("button", { name: "Save" })).toBeNull(),
+    expect(saved()[0]?.text).toMatch(/^\*\*Heads up:\*\* read #123&#58; Draft/),
   );
-  await waitFor(() =>
-    expect(saved()[0]?.tokens).toEqual([
-      { kind: "plugin", ...issue, owner: "test/fixture" },
-    ]),
-  );
+  expect(saved()[0]?.tokens).toEqual([
+    { kind: "plugin", ...issue, owner: "test/fixture" },
+  ]);
   expect(saved()[0]?.tokensText).toBe(tokensTextDigest(saved()[0]?.text));
 });
 

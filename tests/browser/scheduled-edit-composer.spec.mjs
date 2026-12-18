@@ -289,5 +289,11 @@ test.describe("a scheduled message with a chip", () => {
         kept,
       );
       expect(JSON.stringify(inner.tags)).not.toContain("Hidden launch context");
+      // A kept chip is bound to the edited text, not the text it was scheduled with.
+      if (kept)
+        expect(inner.tags).toContainEqual([
+          "buzz-tokens-text",
+          createHash("sha256").update(inner.content).digest("hex"),
+        ]);
     });
 });
