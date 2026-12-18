@@ -3,8 +3,9 @@
 //! meters the call. The request names no model, so the route's default
 //! transcribes. It bills the community, so a call without one is not sent.
 //! A call may ask for a longer cap than the route's default (30 seconds);
-//! the route answers with the cap it granted, which may be less.
-use super::{Connected, Failure};
+//! the route answers with the cap it granted, which may be less. A call may
+//! also ask for a transcription delay; without one the route's default applies.
+use super::{Connected, Delay, Failure};
 use serde::Deserialize;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -79,6 +80,7 @@ pub(super) async fn connect(
     offer: &str,
     community: Option<&str>,
     max_seconds: Option<u32>,
+    delay: Option<Delay>,
     timeout: Duration,
 ) -> Result<Answer, Refused> {
     let failed = |reason| Err(Refused::Failed(reason));
@@ -103,6 +105,9 @@ pub(super) async fn connect(
             return failed(Failure::InvalidRequest);
         }
         body["max_seconds"] = max_seconds.into();
+    }
+    if let Some(delay) = delay {
+        body["delay"] = serde_json::json!(delay);
     }
     let body = body.to_string();
     let post = client.post(endpoint);

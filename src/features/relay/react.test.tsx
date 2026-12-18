@@ -137,6 +137,86 @@ it("keeps the roster through preview and activity changes only while ready", () 
   expect(result.current).toBe(retried);
 });
 
+it("keeps the roster through a discovery commit that changes no channel unless asked for asOf", () => {
+  let list: ChannelList = { status: "loading", channels: [] };
+  const listeners = new Set<() => void>();
+  const queries = {
+    list: () => list,
+    subscribeList(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    ensureList: () => {},
+  } as unknown as ChannelQueries;
+  const publish = (next: ChannelList) => {
+    list = next;
+    for (const listener of listeners) listener();
+  };
+  let renders = 0;
+  let stamped = 0;
+  const { result } = renderHook(() => {
+    renders++;
+    return useChannelRoster(queries);
+  });
+  renderHook(() => {
+    stamped++;
+    return useChannelRoster(queries, { asOf: true });
+  });
+  const channels = [{ id: "c", name: "general" }];
+  const first = { status: "ready" as const, channels, asOf: 1, rosterAsOf: 1 };
+  act(() => publish(first));
+  const before = { renders, stamped };
+  // A discovery refresh or complete roster read that changed nothing.
+  const refreshed = { ...first, asOf: 2, rosterAsOf: 2 };
+  act(() => publish(refreshed));
+  expect(result.current).toBe(first);
+  expect(renders).toBe(before.renders);
+  expect(stamped).toBe(before.stamped + 1);
+  // A real change still replaces the snapshot, with the newest stamps.
+  const renamed = { ...refreshed, channels: [{ id: "c", name: "renamed" }] };
+  act(() => publish({ ...renamed, asOf: 3 }));
+  expect(result.current.channels).toBe(renamed.channels);
+  expect(result.current.asOf).toBe(3);
+});
+
+it("replaces the roster when a channel gains or loses a field that is not activity", () => {
+  let list: ChannelList = { status: "loading", channels: [] };
+  const listeners = new Set<() => void>();
+  const queries = {
+    list: () => list,
+    subscribeList(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    ensureList: () => {},
+  } as unknown as ChannelQueries;
+  const publish = (next: ChannelList) => {
+    list = next;
+    for (const listener of listeners) listener();
+  };
+  const { result } = renderHook(() => useChannelRoster(queries));
+  const named = {
+    status: "ready" as const,
+    channels: [{ id: "c", name: "general", preview: "hi" }],
+  };
+  act(() => publish(named));
+  const described = {
+    ...named,
+    channels: [{ id: "c", name: "general", preview: "hi", description: "d" }],
+  };
+  act(() => publish(described));
+  expect(result.current).toBe(described);
+  const bare = { ...named, channels: [{ id: "c", name: "general" }] };
+  act(() => publish(bare));
+  expect(result.current).toBe(bare);
+  const quiet = {
+    ...bare,
+    channels: [{ id: "c", name: "general", preview: "later" }],
+  };
+  act(() => publish(quiet));
+  expect(result.current).toBe(bare);
+});
+
 it("keeps activity changes with a rank only when the selected channels' ranking changes", () => {
   let list: ChannelList = { status: "loading", channels: [] };
   const listeners = new Set<() => void>();

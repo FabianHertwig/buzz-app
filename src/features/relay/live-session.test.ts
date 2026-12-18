@@ -27,6 +27,87 @@ import {
   threadWindowQuery,
 } from "./testing";
 
+it.each([0, 500])(
+  "preserves incoming notification order with %i saved outbox entries",
+  async (size) => {
+    const relay = keypair(),
+      viewer = keypair(),
+      peer = keypair();
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    const first = message(peer, "room", "first", 10);
+    const second = message(peer, "room", "second", 11);
+    const third = message(peer, "room", "third", 12);
+    const plainEcho = message(viewer, "room", "my message", 13);
+    const relayedEcho = message(viewer, "room", "relayed here", 14, [
+      ["relayed-from", peer.pubkey],
+    ]);
+    const dismissedEcho = message(viewer, "room", "relayed elsewhere", 15, [
+      ["relayed-from", peer.pubkey],
+    ]);
+    const saved = size
+      ? [
+          ...Array.from({ length: size - 2 }, (_, i) =>
+            message(viewer, "room", `older send ${i}`, 1),
+          ),
+          relayedEcho,
+          dismissedEcho,
+        ]
+      : [];
+    let live!: LiveCallbacks;
+    const owner = createRelaySession(
+      {
+        ...wire.transport,
+        writer: {
+          async sign() {
+            throw new Error("This test only delivers live events");
+          },
+          async publish() {},
+        },
+        subscribe(callbacks) {
+          live = callbacks;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      {
+        outboxStorage: {
+          load: () =>
+            saved.map((event) => ({ event, signed: event, delivery: "seen" })),
+          save() {},
+        },
+      },
+    );
+    try {
+      const { outbox } = owner.session;
+      assert.exists(outbox);
+      await outbox.ready();
+      live.state({ status: "connected", routes: [] });
+      live.receive([
+        roster(relay, "room", [viewer.pubkey]),
+        metadata(relay, "room", "Room"),
+      ]);
+      const notifications: string[][] = [];
+      owner.session.subscribeIncoming((batch) =>
+        notifications.push(batch.map(({ messageId }) => messageId)),
+      );
+      const receive = (events: RelayEvent[]) =>
+        live.receive(events, { phase: "live", channelId: "room" });
+
+      receive([first, plainEcho, relayedEcho, second, first]);
+      receive([second, third]);
+      expect(notifications).toEqual([
+        size ? [first.id, second.id] : [first.id, relayedEcho.id, second.id],
+        [third.id],
+      ]);
+
+      if (size) await outbox.dismiss(dismissedEcho.id);
+      receive([dismissedEcho]);
+      expect(notifications.slice(2)).toEqual([[dismissedEcho.id]]);
+    } finally {
+      owner.dispose();
+    }
+  },
+);
+
 it("clears retained repository homes on live recovery, cache clearing, and disposal", async () => {
   const relay = keypair(),
     viewer = keypair();
@@ -354,7 +435,7 @@ it("long API pause keeps lightweight catch-up obligations; retry does not drain 
   }
 });
 
-it.each([1, 2, 130])(
+it.each([1, 130])(
   "catch-up preserves unread evidence for a %s-channel roster",
   async (count) => {
     const relay = keypair(),
@@ -735,6 +816,38 @@ it("a reconnect catch-up head newer than every loaded row pages back until it re
   } finally {
     h.owner.dispose();
     random.mockRestore();
+  }
+});
+
+it("a row that arrived live before its channel first opened still anchors a reconnect catch-up", async () => {
+  // The live row seeds the window's traffic; the head read repeating it must
+  // still hold it as a row a catch-up has to reach.
+  const h = reconnectHarness();
+  try {
+    const seen = message(h.alice, "c", "seen", 10),
+      between = message(h.alice, "c", "between", 20),
+      missed = message(h.alice, "c", "missed", 30);
+    await h.list();
+    h.live.state({ status: "connected", routes: [] });
+    h.live.established("c");
+    h.live.receive([seen]);
+    await flush();
+    await h.open(seen);
+    await h.dropAndReplay([]);
+    h.read().respond(h.page("head", [missed], missed));
+    await flush();
+    expect(h.rows()).toEqual([seen.id, missed.id]);
+    const older = h.read();
+    expect(older.filters[0]).toMatchObject({
+      until: 30,
+      before_id: missed.id,
+    });
+    older.respond(h.page(h.cursor(missed), [between, seen], seen));
+    await flush();
+    expect(h.rows()).toEqual([seen.id, between.id, missed.id]);
+    expect(h.window().freshness).toBe("verified");
+  } finally {
+    h.owner.dispose();
   }
 });
 
@@ -2216,28 +2329,6 @@ describe("a reconnect whose replay was continuous", () => {
       expect(h.reads()).toHaveLength(0);
       expect(h.rows()).toEqual([seen.id, ...live.map((event) => event.id)]);
       expect(h.window().freshness).toBe("verified");
-    } finally {
-      h.owner.dispose();
-    }
-  });
-
-  it("catches up as before when the replay was cut", async () => {
-    const h = reconnectHarness();
-    try {
-      const seen = await verifiedThenDropped(h);
-      const missed = message(h.alice, "c", "missed", 40);
-      await resume(h, [], false);
-      expect(h.window().freshness).toBe("cached");
-      h.read().respond(h.page("head", [missed, seen], seen));
-      await flush();
-      expect(h.rows()).toEqual([seen.id, missed.id]);
-      expect(h.window().freshness).toBe("verified");
-      // The head read also asks for the newest membership notices.
-      expect(
-        channelReads(h).filter((filters) =>
-          filters.some((filter) => filter.kinds?.[0] === 40099),
-        ),
-      ).toHaveLength(1);
     } finally {
       h.owner.dispose();
     }

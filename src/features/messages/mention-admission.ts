@@ -1,7 +1,11 @@
+import { createContext } from "react";
 import type { ChannelSummary } from "../relay/contracts";
 import type { ComposerSession } from "./composer-session";
 import type { MentionRecipient } from "./mention-draft";
 import { agentUnavailable } from "../agents/choices";
+import { knownAgentPubkeys } from "../agents/known";
+import { canAddToDirectMessage } from "../channel-members/members";
+import { ONLY_AGENTS_JOIN } from "../relay/direct-message-policy";
 
 /** The shared forward-looking rule applied to mention recipients: archived
  * here or being deleted ({@link agentUnavailable}). */
@@ -32,10 +36,73 @@ export function allowsOutsideMentions(
     : (!roster || channel.channelType === "dm") && !inviteAgents;
 }
 
+/** The DM a page shows only while its members stay as they are (Bestie's
+ * one-to-one chat): a tag there adds no one, and adding happens in the DM
+ * itself. */
+export const FixedDirectMessage = createContext<string | undefined>(undefined);
+
+/** Whether tagging an agent in this DM adds it, as the DM's Access dialog
+ * does. A tagged person stays a reference: who joins a DM, and with which
+ * history, is chosen there. `fixed` is the page's {@link FixedDirectMessage}. */
+export function directMessageAddsAgents(
+  session: ComposerSession,
+  channel: ChannelSummary | undefined,
+  fixed?: string,
+) {
+  return (
+    channel?.channelType === "dm" &&
+    channel.id !== fixed &&
+    !!session.directMessages.add &&
+    // Only a relay that says so adds agents alone; never on a guess.
+    session.directMessages.agentsInPlace === true &&
+    canAddToDirectMessage(
+      {
+        viewer: session.viewer,
+        relayAuthor: session.relayAuthor,
+        directMessages: { available: !!session.directMessages.available },
+      },
+      channel,
+    )
+  );
+}
+
+/** Add tagged agents to the DM `channelId` in place. The relay alone knows
+ * who is an agent, so the add names agents only: if the relay finds a person
+ * among them it changes nothing, here or in any other DM, and this fails. */
+export async function addAgentsToDirectMessage(
+  session: ComposerSession,
+  channelId: string,
+  pubkeys: readonly string[],
+  signal: AbortSignal,
+) {
+  const add = session.directMessages.add;
+  if (!add) throw new Error("This connection cannot add agents to messages.");
+  const destination = await add(channelId, pubkeys, "agents", signal).catch(
+    (error: unknown) => {
+      throw error instanceof Error && error.message === ONLY_AGENTS_JOIN
+        ? new Error("Only agents can be added to a DM by mentioning them.")
+        : error;
+    },
+  );
+  // The relay never moves this add; anything else is not this DM.
+  if (destination !== channelId)
+    throw new Error("Only agents can be added to a DM by mentioning them.");
+}
+
+/** Whether this key is an agent its profile or the viewer's agents name. */
+export function knownAgent(session: ComposerSession, pubkey: string) {
+  return knownAgentPubkeys(session.profiles.snapshot(), {
+    definitions: [],
+    identities: session.agentChoices.snapshot().identities,
+  }).has(pubkey);
+}
+
 /**
  * Whether sending names this outside key only as a reference, which adds and
- * notifies nobody. Nobody can be added to a DM. A Solo chat adds only the
- * viewer's available agents; any other outside key is a reference there too.
+ * notifies nobody. In a DM this answers for people; an agent tagged there
+ * joins when the DM adds agents ({@link directMessageAddsAgents}). A Solo chat adds
+ * only the viewer's available agents; any other outside key is a reference
+ * there too.
  * Elsewhere the sender chooses whether to add outside people.
  */
 export function outsideMentionReferences(

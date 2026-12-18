@@ -12,7 +12,7 @@ Find and mention people, agents, and teams while you write.
 
 # Mention rules
 
-`version 5` · `client contract` · `uses existing tags`
+`version 6` · `client contract` · `uses existing tags`
 
 ## Abstract
 
@@ -78,10 +78,14 @@ archived and not read-only, the choice set is:
 1. the channel's members;
 2. the agents that the client offers for mention in this channel. The desktop
    offers the viewer's own agents of this community in a stream or forum where
-   the viewer can add members, and in a DM, which adds no one: there they are
-   outside choices that are named but not notified;
+   the viewer can add members, and in a DM;
 3. the viewer's own agents from their other communities, which the client can
-   bring into this one (section 7); and
+   bring into this one (section 7), in a stream or forum where the viewer can
+   add members and in a DM that adds agents, except one whose name equals,
+   after normalization (section 3), the name of one of the viewer's unarchived
+   agents in this community: that agent already has the name here. A query that is
+   the exact public key (Terms) of such an agent still includes it, because a
+   key has no namesakes (section 5); and
 4. people and agents found by a community directory search for the current query.
 
 Solo chats MUST NOT add agents from other communities. A Solo chat composer
@@ -202,11 +206,15 @@ aliases. Partial keys, partial npubs and key fallback labels MUST NOT match.
 
 ## 4. Order (normative)
 
+The viewer's **own agents here** are the agents of this community that are the
+viewer's own (Scope and authority), not only by a verified owner claim, and not
+from their other communities (section 1, item 3).
+
 Remove choices that do not match. Sort the rest by the first rule that differs:
 
-1. Members before outside choices.
-2. Everyone in this community before the viewer's agents from their other
+1. Everyone in this community before the viewer's agents from their other
    communities.
+2. Members and the viewer's own agents here before other outside choices.
 3. **Leading** choices before the others. Only a choice whose label matches
    the query (section 3, any tier) can lead, and only its aliases decide it,
    never generated label parts such as an owner prefix or key qualifier. A
@@ -216,32 +224,48 @@ Remove choices that do not match. Sort the rest by the first rule that differs:
    digit, so `Sol 6` and `Sol-6` continue `sol` but `Solana` does not. Compare
    with the section 3 normalization. Other agents never lead, and an empty
    query leads no one. So `sol` puts the viewer's `Sol 6` above another
-   person's agent named `Sol`, but not above a person named `Sol`.
+   person's agent named `Sol`, in the channel or not, but not above a person
+   named `Sol`.
 4. Lower match.
 5. Lower best alias tier (the **base match**). This lets `Fizz` rank above
    `Fast Fizz` when both labels match at the same tier.
-6. Agents that the viewer owns before all other choices, people included.
-7. Block label, by UTF-16 code unit order of normalized labels. Agents with the
-   same values for rules 1 to 6 and the same normalized name form one **block**.
+6. The viewer's own agents here first, then other agents that the viewer owns
+   (often an old copy, the viewer's only by a verified owner claim), then all
+   other choices, people included.
+7. Members before outside choices.
+8. Block label, by UTF-16 code unit order of normalized labels. Agents with the
+   same values for rules 1 to 7 and the same normalized name form one **block**.
    A block's label is the lowest normalized label among its agents. A person, or
    an agent with a name of its own, is a block by itself.
-8. On an equal block label: a person before an agent block. Two agent blocks
+9. On an equal block label: a person before an agent block. Two agent blocks
    are ordered by normalized name, and two people by key.
-9. Inside a block:
-   1. the viewer's own agents before agents that are the viewer's only by a
-      verified owner claim (often an old copy);
-   2. more recent explicit choice in this channel first;
-   3. managed agents first;
-   4. presence: online, then away, then unknown.
-10. Normalized label, by UTF-16 code unit order.
-11. Key.
+10. Inside a block:
+    1. more recent explicit choice in this channel first;
+    2. managed agents first;
+    3. presence: online, then away, then unknown.
+11. Normalized label, by UTF-16 code unit order.
+12. Key.
 
 Every rule is a key of one choice, so the order is the same for any input order.
-A person or another name never sorts between two agents of one block. Ownership
-and recency never override membership. Ownership overrides match only through
-rule 3, and recency never does. Recency is the
-client's memory of explicit selections in this channel. The desktop keeps it in
-memory for 100 channels and 100 keys each.
+A person or another name never sorts between two agents of one block. So a bare
+`@` lists the viewer's own agents here (members first), then the other members,
+then outside choices, then the viewer's agents from other communities.
+Ownership overrides membership only for the viewer's own agents here, and never
+for a copy owned only by a verified owner claim. Ownership overrides match only
+through rule 3, and recency never overrides either. Recency is the client's
+memory of explicit selections in this channel. The desktop keeps it in memory
+for 100 channels and 100 keys each.
+
+**Saved teams** (desktop behavior; not in the fixtures). A saved team row ranks
+as one of the viewer's own agents here named by the team name, for rules 1 to 5
+only: it leads when its name equals or continues the query. A team comes before
+every choice it does not rank below on those rules, so a bare `@` lists teams
+first, then the viewer's own agents, and an equal match puts a team ahead of
+the viewer's agents. A better match still wins: `art` lists a person or agent
+named `ART` before the team `art-crew`, while `review` lists the team
+`review-crew` before another person's agent `Review Bot`. Teams that tie keep
+name order. While its search is empty, the Solo toolbar's agent menu keeps
+the agents addressed when it opened above everything, teams included.
 
 ## 5. Space or closing punctuation selects only an exact, unique name
 
@@ -271,8 +295,8 @@ has no namesakes. Nor does a saved team with the same or a longer name keep it
 from selecting. The steps below then apply as for a name.
 
 The **local** choices are the ones known without the directory search: the
-channel's members and the agents the client offers for mention (section 1, items
-1 to 3, or a Solo chat's own agent list). The client selects:
+channel's members and the agents the client offers for mention (section 1,
+items 1 to 3, or a Solo chat's own agent list). The client selects:
 
 1. the exact name among the local choices, once every member's name is known
    or known to be absent; otherwise
@@ -282,6 +306,17 @@ channel's members and the agents the client offers for mention (section 1, items
 
 In both cases the choice must be shown and can still be chosen. Check against
 the whole set, not only the shown rows.
+
+Both steps apply this precedence. When a local choice in this community
+(section 1, item 1 or 2) has an alias or label equal to the query, the viewer's
+agents from their other communities (item 3) cannot be the exact name.
+Otherwise, when one of those agents has one, directory results cannot. So a
+member named `Jitter` selects although the viewer's agent `Jitter` from
+another community is also a choice. When nothing local in this community is
+named `Jitter`, that agent selects at once: a directory result named `Jitter`
+cannot make it ambiguous. In step 2, a local choice in this community and a
+directory result with the same name are still namesakes. Every choice's longer
+names still continue the query.
 
 Local choices show before directory results (section 6), so a unique local name
 selects at once: directory results cannot make it ambiguous, whether or not the
@@ -350,9 +385,9 @@ for the pending name already settles the directory for every query extending
 it (section 6), so no search is waiting and the Space that completes the
 longer name selects it: `@mira Exam` returned to prose, then `ple ` selects
 `Mira Example`. In a
-DM, or in a Solo chat when the person is not one of the viewer's agents, a
-pending name that resolves to someone outside the destination returns to
-prose, since the chooser's "Will not be notified" row was never shown. Sending while
+DM when the person is not an agent the DM adds (section 7), or in a Solo chat
+when the person is not one of the viewer's agents, a pending name that
+resolves to someone outside the destination returns to prose, since the chooser's "Will not be notified" row was never shown. Sending while
 a mention is pending waits for it, through such an extension; if a mention the
 send waited for returns to prose, the client MUST NOT send in that same action,
 since the user saw the name held and would notify no one: it keeps the draft,
@@ -389,9 +424,32 @@ resulting signed notification tags.
 These rules keep a row from moving under the user's pointer or keyboard.
 
 - Members and offered agents SHOULD show without waiting for the directory.
+- The viewer's agents from their other communities (section 1, item 3) SHOULD
+  show only while the viewer's agents in this community are known from a
+  complete read, so that, once those are known, the name exception in section 1
+  does not disable a shown row. A failed or partial read is not evidence: it
+  may omit the agent here that has the name. Until such a read, a query that
+  matches (section 3) a name of one of the viewer's agents from other
+  communities holds them, and directory people with them, so those agents
+  still show before directory people. Its names are the ones its row has
+  without the directory search, including aliases cached in this community,
+  such as the profile name of an agent archived here; its exact public key
+  (Terms) holds it too, even when the name exception leaves it out of name
+  queries: only that read shows whether the key is one of the viewer's agents
+  here, which then has its row here. While the read runs, the agent list is
+  still loading (section 5), and a chooser SHOULD show that it is loading, not
+  that nothing matches, even when its agent list is otherwise ready; the same
+  holds while inviting agents waits for that list. Once it fails, the full
+  choice set stays unknown for that query: only the local step of section 5
+  applies, over the local choices the client has, a chooser SHOULD NOT say
+  that nothing matches, and a retry reads again. A client SHOULD start
+  loading the viewer's agents here when a composer that offers such agents
+  opens, so that this wait is rare.
 - A shown row MUST NOT move while the query and the open chooser stay the same.
   New rows are added only at the bottom. Directory people come after the rows
-  already shown.
+  already shown. Offered agents (section 1, item 2) that load after the list
+  is shown are added too, before the viewer's agents from other communities
+  and the directory people added with them.
 - A row that becomes unavailable stays in place and is disabled. Enter and Tab
   MUST NOT select it or fall through to Send.
 - A client MAY show at most 50 rows and ask the user to type more.
@@ -470,12 +528,23 @@ A sent message marks each key named only by a reference, so readers can tell
 it notified nobody. A thread reply's copy in the channel is not marked: it
 carries every name as a reference, including the people the reply notified.
 
-A DM has fixed participants, so there is no choice to make. The client MUST NOT
-ask. It sends outside keys in a DM as references, which do not notify them. The
-chooser row says so before the user picks the person. The draft says so too:
-the person's chip is muted, and a notice above the composer names them. The
-notice has no control, because nothing can be decided. A New message's composer
-does the same for anyone who is not one of its recipients.
+In a DM, only agents can be added from a tag, in place, as its Access dialog
+does. Each outside agent gets the same row and switch. Switched on, the row
+reads "*name* will be added to this DM when you send. It will see the DM's full
+history." The viewer's own agents take the switch too, because a DM add can't
+be undone. The agents switched on are added together: the relay adds all of
+them or none, and refuses the add if anyone named is a person. Where the DM
+adds no one, such as the relay's moderation DM, a relay that doesn't add agents
+in place, or a DM the viewer isn't in, the row says "You can't add members
+here" and has no switch.
+
+The client MUST NOT offer to add outside people in a DM: who joins a DM, and
+with which history, is chosen in its Access dialog. It sends them as
+references, which do not notify them. The chooser row says so before the user
+picks the person. The draft says so too: the person's chip is muted, and a
+notice above the composer names them. The notice has no control, because
+nothing can be decided. A New message's composer does the same for anyone who
+is not one of its recipients.
 
 A Solo chat MUST NOT ask either, in any Solo chat composer. A composer that
 invites agents adds the viewer's available agents that the draft names. Every
@@ -539,14 +608,14 @@ each choice supplies its own label.
 | `matching` | Section 3. `expected` is the tier of `label` for `query` (0 to 3), or `null` when it does not match. |
 | `peopleSearch` | Section 3 people search, with tier 4 on. `expected` is the tier (0 to 4), or `null`. Mention choosers must not match a case here that `matching` does not. |
 | `ranking` | Sections 3 and 4. `expected` is the full ordered key list. |
-| `space` | Section 5 exact name among one complete choice set. The local-first step is tested only in the desktop UI tests. `expected` is a key or `null`. |
+| `space` | Section 5 step 2 over one complete choice set, with its precedence. Members, choices with `offered` (section 1, item 2) and choices with `elsewhere` (item 3) are local; other non-members are directory results. The local-first step is tested only in the desktop UI tests. `expected` is a key or `null`. |
 | `query` | Section 2 syntax. `expected` is `{start, end, query}` or `null`. |
 | `admission` | Section 2 multi-word rule. `expected` is a boolean. |
 | `tags.write` | Section 8 writer. `expected` is the ordered `p` and `mention` tags, or an error class: `not_member`, `invalid`, or `too_many`. The sender is a member in addition to `members`. |
 | `tags.read` | Section 8 reader. `expected` is `{mentions, references}`. |
 
 Choice defaults: `label` is `name`, `aliases` is `[name]`, and `agent`, `owned`,
-`attested` (owned only by a verified owner claim) and `managed` are false. `elsewhere` (the host of another community) is absent. `history` maps a key to recency (higher is newer).
+`attested` (owned only by a verified owner claim), `managed` and `offered` are false. `elsewhere` (the host of another community) is absent. `history` maps a key to recency (higher is newer).
 `presence` maps a key to `online` or `away`; a missing key is unknown.
 
 Section 6 and the decisions in section 7 are interaction rules. Test them with

@@ -1,4 +1,5 @@
 import type { PluginModule } from "../plugins/api";
+import { hostOnlyComponent } from "../plugins/provenance";
 import { PluginRequestCard } from "./PluginRequestCard";
 
 export const inject = [
@@ -8,24 +9,22 @@ export const inject = [
   "pluginReviewHold",
 ];
 export const apply: PluginModule["apply"] = (ctx) => {
-  const plugins = ctx.pluginManagement.manager();
   const authorizeGit = async (repository: string) => {
     const connection = ctx.relay.snapshot();
     return connection.status === "ready"
       ? ((await connection.session.authorizeGit?.(repository)) ?? null)
       : null;
   };
+  const plugins = ctx.pluginManagement.manager();
+  const holdReview = () => ctx.pluginReviewHold.hold();
   ctx.conversation.registerMessage({
     id: "plugin-request",
     title: "Plugin request",
     matches: (message) => !!message.pluginRequest,
-    component: ({ message }) => (
-      <PluginRequestCard
-        message={message}
-        plugins={plugins}
-        authorizeGit={authorizeGit}
-        holdReview={() => ctx.pluginReviewHold.hold()}
-      />
+    // Called, not rendered, so the renderer's own props hold only `message`;
+    // plugins can't read this renderer's component.
+    component: hostOnlyComponent(({ message }) =>
+      PluginRequestCard({ message, plugins, authorizeGit, holdReview }),
     ),
   });
 };

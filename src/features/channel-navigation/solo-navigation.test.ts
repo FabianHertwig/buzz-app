@@ -5,7 +5,9 @@ import { createRelaySession } from "../relay/session";
 import type { ConfigurationState } from "../../plugins/types";
 import { createSoloRegionFixture } from "./solo-navigation-testing";
 import { prepareSoloMove } from "./solo-navigation";
-import { afterEach, expect, it, vi } from "vitest";
+import type { SoloWorkspaceCreateAction } from "./solo-navigation-contract";
+import { afterEach, assert, expect, it, vi } from "vitest";
+import { createElement } from "react";
 
 function deferred() {
   let resolve = () => {};
@@ -529,6 +531,17 @@ it("matches disabled plugins by exact id without misclassifying an uninstalled p
   expect([...snapshot.managed]).toEqual(["owned", "shared", "prefix"]);
 });
 
+it("gives plugins only the plugin manager's snapshot and subscribe", () => {
+  const h = fixture();
+  const service = h.root.extend({
+    pluginOwner: { id: "example", revision: "one" },
+  }).soloNavigation as unknown as Record<string, unknown>;
+  const plugins = service.plugins as Record<string, unknown>;
+  expect(Object.keys(plugins).sort()).toEqual(["snapshot", "subscribe"]);
+  expect(plugins.installImport).toBeUndefined();
+  expect(plugins.change).toBeUndefined();
+});
+
 it("keeps disabled chats ordinary through loading, re-enable, and reconnect", async () => {
   const h = fixture();
   const active = {
@@ -951,4 +964,54 @@ it("allows explicit recovery reveal with cached connection coordinates while ref
   h.service.reveal("shared");
   expect(reveal).toHaveBeenCalledOnce();
   stop();
+});
+
+it("lists workspace create actions from running plugins by order, then plugin and action IDs", async () => {
+  const h = fixture();
+  const run = () => {};
+  const icon = createElement("svg");
+  let removeLate = () => {};
+  const plugin = (id: string, apply: (ctx: typeof h.root) => void) =>
+    h.root.extend({ pluginOwner: { id, revision: "one" } }).plugin(apply);
+  const notes = plugin("notes", (ctx) => {
+    const navigation = ctx.soloNavigation;
+    assert(navigation?.workspaceCreateActions === true);
+    const register = (action: SoloWorkspaceCreateAction) =>
+      navigation.registerWorkspaceCreateAction?.(action);
+    register({ id: "new-doc", label: "New doc", icon, run });
+    expect(() => register({ id: "", label: "New", icon, run })).toThrow();
+    expect(() =>
+      register({ id: "x", label: "New", icon: "" as never, run }),
+    ).toThrow();
+    expect(() =>
+      register({ id: "x", label: "New", icon, run, order: Number.NaN }),
+    ).toThrow();
+  });
+  const meetings = plugin("meetings", (ctx) => {
+    ctx.soloNavigation?.registerWorkspaceCreateAction?.({
+      id: "new-notes",
+      label: "New meeting notes",
+      icon,
+      run,
+    });
+    removeLate =
+      ctx.soloNavigation?.registerWorkspaceCreateAction?.({
+        id: "late",
+        label: "Late",
+        icon,
+        order: 1,
+        run,
+      }) ?? removeLate;
+  });
+  await Promise.all([notes.await(), meetings.await()]);
+  const keys = () => h.service.createActions().map((action) => action.key);
+  expect(keys()).toEqual([
+    "meetings/new-notes",
+    "notes/new-doc",
+    "meetings/late",
+  ]);
+  removeLate();
+  expect(keys()).toEqual(["meetings/new-notes", "notes/new-doc"]);
+  await notes.dispose();
+  expect(keys()).toEqual(["meetings/new-notes"]);
 });

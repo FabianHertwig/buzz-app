@@ -88,8 +88,9 @@ test("chat row menus open Share with the chat's people and restore focus", async
   await expect(
     dialog.getByRole("searchbox", { name: "Search people and channels" }),
   ).toBeFocused();
-  const agentGroup = dialog.getByRole("region", {
-    name: "Agents",
+  await dialog.getByRole("tab", { name: "Agents · 2" }).click();
+  const agentGroup = dialog.getByRole("tabpanel", {
+    name: "Agents · 2",
     exact: true,
   });
   await expect(agentGroup.getByText("Blossom", { exact: true })).toBeVisible();
@@ -110,7 +111,7 @@ test.describe("Berd-style Solo project organization", () => {
   }) => {
     await page.goto(app.origin);
     await newChat(page);
-    const editor = page.locator('#new-chat-prompt [role="textbox"]');
+    const editor = page.locator('[data-new-chat-prompt] [role="textbox"]');
     await editor.fill("Keep this unsent idea");
     const original = await editor.elementHandle();
     await page
@@ -158,7 +159,7 @@ test.describe("Berd-style Solo project organization", () => {
     // Stable identity: after reload an unread count joins the accessible label.
     const row = sidebar.locator(`[data-solo-destination-id="${id}"]`);
     await row.click({ button: "right" });
-    await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+    await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
     await page
       .getByRole("menuitem", { name: "Create new…", exact: true })
       .click();
@@ -216,7 +217,7 @@ test.describe("Berd-style Solo project organization", () => {
 
     const beta = sidebar.getByRole("button", { name: "Beta", exact: true });
     await beta.click({ button: "right" });
-    await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+    await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
     await page
       .getByRole("menuitemradio", { name: "Work", exact: true })
       .click();
@@ -345,7 +346,7 @@ test("dragging a chat between a workspace and Solo saves and reloads like Move t
   }
   await page.clock.install();
   await chat("Alpha").click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })
     .click();
@@ -649,7 +650,7 @@ test("Share opens View only and posts a link without promoting or moving the Sol
 test("explicit conversion moves the same conversation from Solo to Messages and keeps history", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await newChat(page);
   const sidebar = page.getByRole("navigation", {
@@ -749,12 +750,6 @@ test("explicit conversion moves the same conversation from Solo to Messages and 
       ratio: 1,
     });
     await expect(convert).toBeInViewport({ ratio: 1 });
-    if (testInfo.project.name === "chromium")
-      await dialog.screenshot({
-        path: testInfo.outputPath(
-          `SOLO_CONVERSION_DISCLOSURE_${mode}_${width}.png`,
-        ),
-      });
     await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
     await expect(
       page.getByRole("button", { name: "Chat actions", exact: true }),
@@ -838,7 +833,8 @@ test("explicit conversion moves the same conversation from Solo to Messages and 
 test("View-only Solo conversion preserves access and restores focus after its chat header is replaced", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   app.setChannelMetadata(id, [
     ["name", "Alpha"],
     ["t", "stream"],
@@ -908,12 +904,6 @@ test("View-only Solo conversion preserves access and restores focus after its ch
     await expect(
       dialog.getByRole("button", { name: "Convert to channel", exact: true }),
     ).toBeInViewport({ ratio: 1 });
-    if (testInfo.project.name === "chromium")
-      await dialog.screenshot({
-        path: testInfo.outputPath(
-          `SOLO_CONVERSION_PRIVATE_WARNING_${mode}_${width}.png`,
-        ),
-      });
     await access.click();
     await page.getByRole("option", { name: "View only", exact: true }).click();
     await expect(dialog).not.toHaveAccessibleDescription(retainedWarning);
@@ -954,26 +944,11 @@ test("View-only Solo conversion preserves access and restores focus after its ch
     const popup = page.locator(".buzz-select-popup");
     await expect(popup).toHaveCSS("filter", "blur(0px)");
     await expect(popup).toHaveCSS("opacity", "1");
-    if (testInfo.project.name === "chromium") {
-      const boxes = await Promise.all([
-        dialog.boundingBox(),
-        popup.boundingBox(),
-      ]);
-      expect(boxes.every(Boolean)).toBe(true);
-      const left = Math.min(...boxes.map((box) => box.x));
-      const top = Math.min(...boxes.map((box) => box.y));
-      await page.screenshot({
-        clip: {
-          x: left,
-          y: top,
-          width: Math.max(...boxes.map((box) => box.x + box.width)) - left,
-          height: Math.max(...boxes.map((box) => box.y + box.height)) - top,
-        },
-        path: testInfo.outputPath(
-          `SOLO_CONVERSION_ACCESS_${mode}_${width}.png`,
-        ),
-      });
-    }
+    const boxes = await Promise.all([
+      dialog.boundingBox(),
+      popup.boundingBox(),
+    ]);
+    expect(boxes.every(Boolean)).toBe(true);
     await page.keyboard.press("Escape");
     await expect(access).toBeFocused();
     await dialog.getByRole("button", { name: "Cancel" }).click();
@@ -1258,6 +1233,9 @@ test("unified chat naming and lifetime retain host focus and save only explicit 
     exact: true,
   });
   await expect(inlineName).toBeFocused();
+  // The field stays read-only until the chat's details load; typing earlier
+  // is dropped, and the load then selects the whole name again.
+  await expect(inlineName).toBeEditable();
   await expect
     .poll(() =>
       inlineName.evaluate((input) => [
@@ -1282,6 +1260,7 @@ test("unified chat naming and lifetime retain host focus and save only explicit 
   expect(rename.tags.some(([key]) => key === "ttl")).toBe(false);
   await inlineRow.dblclick();
   await expect(inlineName).toBeFocused();
+  await expect(inlineName).toBeEditable();
   await page.keyboard.type("Discard this");
   await inlineName.press("Escape");
   await expect(inlineName).toHaveCount(0);

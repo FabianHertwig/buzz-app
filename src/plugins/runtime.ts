@@ -2,7 +2,7 @@ import type { Context, Fiber } from "@deepseek-ai/cordis";
 import type { PluginModule } from "./api";
 import type { PluginInfo } from "./types";
 import { withTimeout } from "./timeout.ts";
-import { bundledOwner } from "./provenance";
+import { bundledOwner, issuedOwner } from "./provenance";
 import type {} from "./status";
 
 export type PluginState = {
@@ -21,6 +21,32 @@ type Entry = {
   predecessor: Promise<void>;
 };
 
+/** The longest an older revision stays loaded beside its replacement while
+ * its agent work drains. */
+export const DRAIN_LIMIT_MS = 60 * 60_000;
+
+/** Whether two revisions hold the same host access. A draining revision
+ * keeps its own grants, so it may stay loaded only when the update changes
+ * none of them. */
+function sameAccess(left: PluginInfo, right: PluginInfo) {
+  return (
+    left.source === right.source &&
+    canonical(left.manifest.host) === canonical(right.manifest.host)
+  );
+}
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value && typeof value === "object")
+    return `{${Object.keys(value)
+      .sort()
+      .map(
+        (key) =>
+          `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`,
+      )
+      .join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
 // Cordis 4.0.2 erases its FiberState const enum from the published JavaScript.
 // Keep the version-specific values here, at the lifecycle adapter boundary.
 const cordisState = { active: 2, failed: 3, disposed: 4 } as const;
@@ -29,6 +55,9 @@ const cordisState = { active: 2, failed: 3, disposed: 4 } as const;
 export class PluginRuntime {
   private readonly root: Context;
   private readonly entries = new Map<string, Entry>();
+  /** Replaced revisions that stay loaded until their agent work ends. */
+  private readonly draining = new Set<Entry>();
+  private drain: ((id: string) => Promise<void> | undefined) | undefined;
   private states: PluginStates = {};
   private closed = false;
 
@@ -54,6 +83,15 @@ export class PluginRuntime {
           : undefined;
       },
       on: (id) => id in this.states,
+      name: (id) =>
+        id in this.states
+          ? this.entries.get(id)?.plugin.manifest.name
+          : undefined,
+      list: () =>
+        Object.entries(this.states).flatMap(([id, { status }]) => {
+          const source = this.entries.get(id)?.plugin.source;
+          return source ? [{ id, source, status }] : [];
+        }),
       subscribe: this.subscribe,
       settled: () =>
         !configuring() &&
@@ -83,6 +121,16 @@ export class PluginRuntime {
   private publish() {
     for (const listener of this.listeners) listener();
   }
+  /** Lets a replaced plugin's work finish: `drain(id)` returns a promise
+   * that settles when the work ends, or nothing when there is none. While
+   * it is pending, the old revision stays loaded beside the new one, up to
+   * `DRAIN_LIMIT_MS`. */
+  drainReplaced(drain: (id: string) => Promise<void> | undefined) {
+    this.drain = drain;
+    return () => {
+      if (this.drain === drain) this.drain = undefined;
+    };
+  }
 
   // The manager chooses desired plugins; this adapter owns only their execution.
   reconcile(plugins: readonly PluginInfo[], retryId?: string) {
@@ -98,13 +146,29 @@ export class PluginRuntime {
         !(id === retryId && entry.failed)
       )
         continue;
+      const drained =
+        next &&
+        sameAccess(entry.plugin, next) &&
+        !entry.cancelled &&
+        this.states[id]?.status === "active" &&
+        this.states[id]?.revision === entry.plugin.revision
+          ? this.drain?.(id)
+          : undefined;
+      if (drained) this.retire(entry, drained);
       // Keep the entry as a teardown barrier: rapid disable/enable must also wait.
-      void this.stop(entry).catch(() => {});
+      else void this.stop(entry).catch(() => {});
       if (id in this.states) {
         const { [id]: _removed, ...rest } = this.states;
         this.states = rest;
         this.publish();
       }
+    }
+    // Turning a plugin off ends its draining revisions too, and so does an
+    // update to host access that they don't share.
+    for (const entry of this.draining) {
+      const next = wanted.get(entry.plugin.manifest.id);
+      if (!next || !sameAccess(entry.plugin, next))
+        void this.stop(entry).catch(() => {});
     }
     for (const [id, plugin] of wanted) {
       const previous = this.entries.get(id);
@@ -114,11 +178,21 @@ export class PluginRuntime {
         previous.plugin.revision === plugin.revision
       )
         continue;
+      // A draining copy of the same revision (a quick roll back) shares its
+      // contribution keys, so it stops before the new copy starts.
+      const replaced = [...this.draining].filter(
+        (other) =>
+          other.plugin.manifest.id === id &&
+          other.plugin.revision === plugin.revision,
+      );
+      if (previous && !this.draining.has(previous)) replaced.push(previous);
       const entry: Entry = {
         plugin,
         cancelled: false,
         failed: false,
-        predecessor: previous ? this.stop(previous) : Promise.resolve(),
+        predecessor: Promise.all(
+          replaced.map((other) => this.stop(other)),
+        ).then(() => {}),
       };
       this.entries.set(id, entry);
       this.update(entry, "starting", null);
@@ -166,19 +240,31 @@ export class PluginRuntime {
         this.timeoutMs,
       );
       if (entry.cancelled) return;
-      const owner = Object.freeze({
-        id: entry.plugin.manifest.id,
-        revision: entry.plugin.revision,
-        agentHooks: Object.freeze([
-          ...(entry.plugin.manifest.host?.agentHooks ?? []),
-        ]),
-        agentExecution: Object.freeze([
-          ...(entry.plugin.manifest.host?.agentExecution ?? []),
-        ]),
-        agentPromptSections: Object.freeze([
-          ...(entry.plugin.manifest.host?.agentPromptSections ?? []),
-        ]),
-      });
+      const owner = issuedOwner(
+        Object.freeze({
+          id: entry.plugin.manifest.id,
+          revision: entry.plugin.revision,
+          agentHooks: Object.freeze([
+            ...(entry.plugin.manifest.host?.agentHooks ?? []),
+          ]),
+          agentExecution: Object.freeze([
+            ...(entry.plugin.manifest.host?.agentExecution ?? []),
+          ]),
+          agentPromptSections: Object.freeze([
+            ...(entry.plugin.manifest.host?.agentPromptSections ?? []),
+          ]),
+          webhookGateway: entry.plugin.manifest.host?.webhookGateway === true,
+          deviceSettingWrites:
+            entry.plugin.manifest.host?.deviceSettingWrites === true,
+          secretSlots: Object.freeze(
+            (entry.plugin.manifest.host?.secrets ?? [])
+              .slice(0, 16)
+              .map((slot) => slot.id),
+          ),
+          agentInstructionReads:
+            entry.plugin.manifest.host?.agentInstructionReads === true,
+        }),
+      );
       // The loader runs only the host's own module for a bundled source.
       const scope = this.root.extend({
         pluginOwner:
@@ -242,6 +328,26 @@ export class PluginRuntime {
     }
   }
 
+  /** Keeps a replaced revision loaded until `drained` settles or the limit
+   * passes. Its contributions leave every snapshot at once, since only the
+   * new revision is active. */
+  private retire(entry: Entry, drained: Promise<void>) {
+    entry.cancelled = true;
+    entry.unwatch?.();
+    this.draining.add(entry);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, DRAIN_LIMIT_MS);
+    });
+    void Promise.race([drained.catch(() => {}), limit])
+      .then(() => {
+        clearTimeout(timer);
+        return this.stop(entry);
+      })
+      .catch(() => {})
+      .finally(() => this.draining.delete(entry));
+  }
+
   private stop(entry: Entry): Promise<void> {
     entry.cancelled = true;
     entry.unwatch?.();
@@ -254,7 +360,9 @@ export class PluginRuntime {
 
   async dispose() {
     this.closed = true;
-    const cleanup = [...this.entries.values()].map((entry) => this.stop(entry));
+    const cleanup = [...this.entries.values(), ...this.draining].map((entry) =>
+      this.stop(entry),
+    );
     this.states = {};
     this.publish();
     await Promise.all(cleanup);

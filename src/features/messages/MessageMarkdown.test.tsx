@@ -280,6 +280,13 @@ second
         "<table><thead><tr><th>a     b</th></tr></thead><tbody><tr><td>c   d</td></tr></tbody></table>" +
         '<p><code>a    b</code></p><pre><code tabindex="-1">one\n  two\n</code>',
     );
+    expect(
+      render(
+        "## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\ntext",
+      ),
+    ).toContain(
+      "<h2>Two</h2><h3>Three</h3><h4>Four</h4><h5>Five</h5><h6>Six</h6><p>text</p>",
+    );
   });
 
   it("renders inline and fenced code without parsing markdown inside it", () => {

@@ -1,8 +1,9 @@
 import {
   memo,
   useLayoutEffect,
+  useMemo,
+  useReducer,
   useRef,
-  useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
@@ -18,14 +19,20 @@ import { useTargetOpener } from "./opener";
 
 type HostToolProps = Omit<ComposerToolProps, keyof TargetOpener>;
 
-export function ComposerTools({
+const order = (tool: ComposerTool) =>
+  Number.isFinite(tool.order) ? (tool.order ?? 0) : 0;
+
+export const ComposerTools = memo(function ComposerTools({
   registry,
   renderLeading,
+  placement,
   ...props
 }: HostToolProps & {
   registry: ContributionReader<ComposerTool>;
   /** Host layout for tools ordered before the default group; preserves DOM order. */
   renderLeading?: (tools: ReactNode) => ReactNode;
+  /** The tools this instance draws: the tool row's, or those placed beside Send. */
+  placement?: "send" | undefined;
 }) {
   const tools = useSyncExternalStore(
     registry.subscribe,
@@ -33,11 +40,15 @@ export function ComposerTools({
     registry.snapshot,
   );
   // Activation/re-enable order must not shuffle the visual or keyboard order.
-  const order = (tool: ComposerTool) =>
-    Number.isFinite(tool.order) ? (tool.order ?? 0) : 0;
-  const sorted = [...tools].sort(
-    (a, b) =>
-      order(a) - order(b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  const sorted = useMemo(
+    () =>
+      tools
+        .filter((tool) => tool.placement === placement)
+        .sort(
+          (a, b) =>
+            order(a) - order(b) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+        ),
+    [tools, placement],
   );
   const render = (tool: Contribution<ComposerTool>) => (
     <ContributionBoundary
@@ -54,7 +65,7 @@ export function ComposerTools({
       {sorted.filter((tool) => order(tool) >= 0).map(render)}
     </>
   );
-}
+});
 // Props are stable across keystrokes when the host passes stable commands.
 const OwnedTool = memo(function OwnedTool({
   tool,
@@ -68,26 +79,36 @@ const OwnedTool = memo(function OwnedTool({
   useLayoutEffect(() => {
     current.current = props;
   });
-  const [commands, setCommands] =
-    useState<
-      Pick<
-        ComposerToolProps,
-        | "insertText"
-        | "insertMention"
-        | "insertMentions"
-        | "replaceRecipients"
-        | "replaceRecipientsIfEmpty"
-        | "insertResource"
-        | "focus"
-        | "capture"
-      >
-    >();
-  useLayoutEffect(() => {
-    let live = true;
-    let release: (() => void) | undefined;
+  // Made during render, so the tool draws on its first render instead of
+  // after a second commit. A set works only between its commit and cleanup;
+  // a reveal after cleanup renders a fresh set, so retired ones stay retired.
+  const [generation, renew] = useReducer((count: number) => count + 1, 0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new generation replaces a retired set.
+  const { commands, lifetime } = useMemo(() => {
+    const lifetime: {
+      live: boolean;
+      retired: boolean;
+      release: (() => void) | undefined;
+    } = {
+      live: false,
+      retired: false,
+      release: undefined,
+    };
     const active = () =>
-      live && registry.snapshot().includes(tool) && !current.current.disabled;
-    setCommands({
+      lifetime.live &&
+      registry.snapshot().includes(tool) &&
+      !current.current.disabled;
+    const commands: Pick<
+      ComposerToolProps,
+      | "insertText"
+      | "insertMention"
+      | "insertMentions"
+      | "replaceRecipients"
+      | "replaceRecipientsIfEmpty"
+      | "insertResource"
+      | "focus"
+      | "capture"
+    > = {
       capture: (Capture) => {
         if (!active() || !current.current.capture) return false;
         const cancel = current.current.capture((props) => (
@@ -97,10 +118,10 @@ const OwnedTool = memo(function OwnedTool({
           />
         ));
         if (!cancel) return false;
-        release = cancel;
+        lifetime.release = cancel;
         return () => {
           cancel();
-          if (release === cancel) release = undefined;
+          if (lifetime.release === cancel) lifetime.release = undefined;
         };
       },
       insertText: (text) =>
@@ -122,16 +143,22 @@ const OwnedTool = memo(function OwnedTool({
       focus: () => {
         if (active()) current.current.focus();
       },
-    });
-    return () => {
-      live = false;
-      release?.();
     };
-  }, [tool, registry]);
+    return { commands, lifetime };
+  }, [tool, registry, generation]);
+  useLayoutEffect(() => {
+    if (lifetime.retired) return renew();
+    lifetime.live = true;
+    return () => {
+      lifetime.live = false;
+      lifetime.retired = true;
+      lifetime.release?.();
+      lifetime.release = undefined;
+    };
+  }, [lifetime]);
   const opener = useTargetOpener(registry, tool);
   const Tool = tool.component;
   // A host that cannot attach withholds capture, so capture tools hide.
-  if (!commands) return null;
   const { capture, ...rest } = commands;
   return (
     <Tool

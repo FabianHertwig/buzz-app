@@ -73,13 +73,9 @@ export function FadingLabel({
   useLayoutEffect(() => {
     const element = label.current;
     if (!element) return;
-    flushLabels([element]);
-    const mutations = new MutationObserver(() => scheduleLabelFlush(element));
-    mutations.observe(element, {
-      characterData: true,
-      childList: true,
-      subtree: true,
-    });
+    // Queue into the shared microtask batch so mounting 100+ sidebar rows
+    // performs one read-then-write layout pass instead of N interleaved thrashes.
+    scheduleLabelFlush(element);
     const observer =
       typeof ResizeObserver === "undefined"
         ? undefined
@@ -89,7 +85,6 @@ export function FadingLabel({
     return () => {
       pendingLabels.delete(element);
       observedLabels.delete(element);
-      mutations.disconnect();
       if (observer) {
         if (typeof observer.unobserve === "function")
           observer.unobserve(element);
@@ -97,6 +92,11 @@ export function FadingLabel({
       }
     };
   }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure when label content changes without a per-row MutationObserver.
+  useLayoutEffect(() => {
+    const element = label.current;
+    if (element) scheduleLabelFlush(element);
+  }, [children]);
   return (
     <span ref={label} className={`${styles.label} ${className ?? ""}`}>
       {children}

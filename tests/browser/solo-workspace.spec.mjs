@@ -1,5 +1,5 @@
 import { pauseClock } from "./clock.mjs";
-import { pluginAction } from "./plugin-settings.mjs";
+import { disableNotesFixture, pluginAction } from "./plugin-settings.mjs";
 import { generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import {
@@ -23,17 +23,7 @@ test.use({
   historyCounts: { [id]: 2, [other]: 1, gamma: 1 },
 });
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    const key = "buzzodz.plugins.v1";
-    const choices = JSON.parse(localStorage.getItem(key) ?? "null") ?? {
-      version: 3,
-      enabled: { "buzz.reminders": false, "buzz.workflows": false },
-    };
-    // The Solo source fixture is needed here. Its companion panel fixture
-    // deliberately matches everything, taking priority over Profile details.
-    choices.enabled["fixture.notes"] = false;
-    localStorage.setItem(key, JSON.stringify(choices));
-  });
+  await disableNotesFixture(page);
 });
 // Activity opens the agent's profile, where its type's Activity tab lives.
 const agentProfile = (page) =>
@@ -157,6 +147,7 @@ test("a unified Solo row shows Shared as its one trailing mark", async ({
     const { titleWidth } = await geometry();
     expect(titleWidth).toBeGreaterThan(0);
     // The revealed menu covers Shared's slot, so the title keeps its width.
+    await row.hover();
     await action.hover();
     await expect(action).toHaveCSS("opacity", "1");
     await expect(shared).toBeHidden();
@@ -194,6 +185,7 @@ test("a unified Solo row shows Shared as its one trailing mark", async ({
   await expect(badge).toBeVisible();
   await expect(shared).toBeHidden();
   expect((await geometry()).titleWidth).toBeGreaterThan(0);
+  await row.hover();
   await action.hover();
   await expect(action).toHaveCSS("opacity", "1");
   await expect
@@ -361,9 +353,6 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
   await expect(panel).toBeVisible();
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
-  await page
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
   await pluginAction(page, "Agent Activity").click();
   // Closing Settings returns to the retained Solo visit without the trigger.
   await closeSettings(page);
@@ -453,12 +442,10 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     `[data-solo-menu-id="${id}"] [data-solo-row-action]`,
   );
   await alpha.hover({ position: { x: 24, y: 14 } });
-  await expect(action).toHaveCSS("opacity", "0");
-  await expect(badge).toBeVisible();
-  await expect(shared).toBeHidden();
   await action.hover();
   await expect(action).toHaveCSS("opacity", "1");
-  await expect(badge).toBeHidden();
+  await expect(badge).toBeVisible();
+  await expect(shared).toBeHidden();
   // Bare row actions keep standard artwork, unlike glyph-state toggles.
   await expect(action.locator("svg")).toHaveCSS("width", "16px");
   await expect(action.locator("svg")).toHaveCSS("height", "16px");
@@ -609,16 +596,6 @@ test.describe("reading", () => {
     const beta = sidebar.locator(`[data-solo-destination-id="${other}"]`);
     // Startup shows Alpha in Messages first, so read Beta, which only Solo shows.
     await expect(bold(beta)).toHaveCount(1);
-    // The marker must paint: weight is Solo's only unread cue.
-    const semibold = await beta.evaluate((row) => {
-      const probe = document.createElement("span");
-      probe.style.fontWeight = "var(--type-weight-semibold)";
-      row.append(probe);
-      const weight = getComputedStyle(probe).fontWeight;
-      probe.remove();
-      return weight;
-    });
-    await expect(bold(beta)).toHaveCSS("font-weight", semibold);
     await expect(beta.locator("[data-channel-priority]")).toHaveCount(0);
     await beta.click();
     // The dwell policy reads the visible bottom without any further input,

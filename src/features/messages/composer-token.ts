@@ -10,9 +10,11 @@ export type ComposerToken = Readonly<
   ) & { readonly [key: string]: JsonValue | undefined }
 >;
 
-/** Copy only bounded JSON. A provider cannot retain mutable editor metadata or
- * turn a token into a recipient through a label, prototype or callback. */
-export function composerToken(value: unknown): ComposerToken | undefined {
+/** The chip kinds this build reads; `composerToken` checks each one's shape. */
+const KINDS: readonly string[] = ["folder", "skill"];
+
+/** Bounded JSON with the fields every chip has, whatever its kind. */
+function envelope(value: unknown) {
   try {
     const json = JSON.stringify(value);
     if (!json || new TextEncoder().encode(json).length > 8192) return;
@@ -21,6 +23,8 @@ export function composerToken(value: unknown): ComposerToken | undefined {
       !token ||
       typeof token !== "object" ||
       Array.isArray(token) ||
+      typeof token.kind !== "string" ||
+      !/^[a-z][a-z0-9-]*$/.test(token.kind) ||
       typeof token.id !== "string" ||
       !token.id ||
       token.id.length > 4096 ||
@@ -31,23 +35,37 @@ export function composerToken(value: unknown): ComposerToken | undefined {
       /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(token.label)
     )
       return;
-    if (token.kind === "skill") {
-      if (
-        typeof token.target !== "string" ||
-        !/^[0-9a-f]{64}$/.test(token.target)
-      )
-        return;
-    } else if (token.kind !== "folder") return;
-    const freeze = (item: object) => {
-      for (const nested of Object.values(item))
-        if (nested && typeof nested === "object") freeze(nested);
-      Object.freeze(item);
-    };
-    freeze(token);
-    return token as ComposerToken;
+    return token as { kind: string; [key: string]: unknown };
   } catch {
     return;
   }
+}
+
+/** A well-formed chip of a kind a newer build writes. Readers drop it and
+ * keep the text it stands for, so the chips this build knows still work
+ * beside it. */
+export function foreignToken(value: unknown) {
+  const token = envelope(value);
+  return !!token && !KINDS.includes(token.kind);
+}
+
+/** Copy only bounded JSON. A provider cannot retain mutable editor metadata or
+ * turn a token into a recipient through a label, prototype or callback. */
+export function composerToken(value: unknown): ComposerToken | undefined {
+  const token = envelope(value);
+  if (!token || !KINDS.includes(token.kind)) return;
+  if (
+    token.kind === "skill" &&
+    (typeof token.target !== "string" || !/^[0-9a-f]{64}$/.test(token.target))
+  )
+    return;
+  const freeze = (item: object) => {
+    for (const nested of Object.values(item))
+      if (nested && typeof nested === "object") freeze(nested);
+    Object.freeze(item);
+  };
+  freeze(token);
+  return token as unknown as ComposerToken;
 }
 
 /** The text a chip stands for in the draft and the sent message; the chip

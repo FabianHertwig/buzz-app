@@ -14,6 +14,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { EventTemplate } from "nostr-tools";
 import { App } from "./App";
 import { createServices, type AppServices } from "./services";
+import { firstRunCredential } from "../bundled/builderlab/oauth/first-run";
 import type { JoinPolicy } from "../features/communities/join-policy";
 import type { RelayEvent } from "../features/relay/events";
 import {
@@ -37,28 +38,35 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
     onmessage = () => {};
   },
 }));
-vi.mock("../bundled", async () => ({
-  bundledPlugins: [
-    {
-      manifest: { id: "buzz.channels", name: "Channels", apiVersion: 1 },
-      module: await import("../bundled/channels"),
-    },
-  ],
+// Named, so a test that loads the app again loads these from the same modules.
+const mocked = vi.hoisted(() => ({
+  bundled: async () => ({
+    bundledPlugins: [
+      {
+        manifest: { id: "buzz.channels", name: "Channels", apiVersion: 1 },
+        module: await import("../bundled/channels"),
+      },
+    ],
+  }),
+  // The NIP-FI sign-in, whose seeded account below never sends anywhere.
+  firstRun: async (
+    importOriginal: () => Promise<
+      typeof import("../bundled/builderlab/oauth/first-run")
+    >,
+  ) => ({
+    ...(await importOriginal()),
+    firstRunCredential: vi.fn(async () => ({
+      revision: "private-token",
+      account: {
+        subject: "user",
+        email: "a@example.com",
+        canUseRemoteAgents: false,
+      },
+    })),
+  }),
 }));
-// The NIP-FI sign-in, whose seeded account below never sends anywhere.
-vi.mock("../bundled/builderlab/oauth/first-run", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("../bundled/builderlab/oauth/first-run")
-  >()),
-  firstRunCredential: vi.fn(async () => ({
-    revision: "private-token",
-    account: {
-      subject: "user",
-      email: "a@example.com",
-      canUseRemoteAgents: false,
-    },
-  })),
-}));
+vi.mock("../bundled", mocked.bundled);
+vi.mock("../bundled/builderlab/oauth/first-run", mocked.firstRun);
 // jsdom has no IndexedDB.
 vi.mock("../features/relay/outbox-storage", () => ({
   browserOutboxStorage: () => ({ load: () => [], save: () => {} }),
@@ -241,10 +249,11 @@ async function firstRunWithAddress(
   user: ReturnType<typeof userEvent.setup>,
   address = "relay-b.example",
   code = "",
+  app = { App, createServices },
 ) {
-  const current = createServices();
+  const current = app.createServices();
   services = current;
-  render(<App services={current} />);
+  render(<app.App services={current} />);
   await act(async () => {
     await vi.advanceTimersByTimeAsync(15_000);
   });
@@ -356,8 +365,16 @@ it("closing the handed-off dialog clears the intent and stays on the restored co
 });
 
 /** First run with its handed-off dialog closed: the restored community's page. */
-async function onRestoredCommunity(user: ReturnType<typeof userEvent.setup>) {
-  const { current, dialog } = await firstRunWithAddress(user);
+async function onRestoredCommunity(
+  user: ReturnType<typeof userEvent.setup>,
+  app?: Parameters<typeof firstRunWithAddress>[3],
+) {
+  const { current, dialog } = await firstRunWithAddress(
+    user,
+    undefined,
+    undefined,
+    app,
+  );
   await user.click(within(dialog).getByRole("button", { name: "Back" }));
   await waitFor(() => expect(joinDialog()).toBeNull());
   return current;
@@ -774,6 +791,70 @@ it("a refused handed-off code keeps the dialog open with the refusal and stays o
   });
 });
 
+it("an invite link opened with no identity reaches first run through the app's services: it names the community, signs in only when asked, and keeps the code for the join", async () => {
+  relays[relayB] = { self: keypair().pubkey, admitted: false };
+  const launched = [appInvite];
+  const native = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "deep_link_take") return launched.splice(0);
+    // This build's Builderlab hosts relay-b.
+    if (command === "federated_identity_servers")
+      return [
+        {
+          status: "signed-out",
+          authority: {
+            id: "example",
+            identityOrigin: "https://builderlab.example",
+            apiBasePath: "/api/goose/",
+            signIn: "on-demand",
+            organization: null,
+            communityHosts: ["relay-b.example"],
+          },
+          revision: "",
+          email: null,
+          failure: null,
+          expiresAt: null,
+          expiring: false,
+          cleanup: false,
+        },
+      ];
+    return native?.(command, args);
+  });
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  const current = createServices();
+  services = current;
+  render(<App services={current} />);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(15_000);
+  });
+  expect(
+    await screen.findByRole("heading", { name: "You’re invited" }),
+  ).toBeVisible();
+  expect(screen.getByText("relay-b.example")).toBeVisible();
+  // The link alone looked the community up; no sign-in, key or dialog yet.
+  expect(firstRunCredential).not.toHaveBeenCalled();
+  expect(current.identity?.snapshot().status).toBe("missing");
+  expect(current.navigation.snapshot().entry.target.join).toBeUndefined();
+  expect(
+    requests.filter((r) => r.community === relayB).map((r) => r.path),
+  ).toEqual(["/", "/api/join-policy"]);
+  await user.click(screen.getByRole("button", { name: "I’m new to Buzz" }));
+  // The account's saved community opens the app, and the invite, with its
+  // code, goes on to the join dialog as a typed invite link does.
+  const dialog = await screen.findByRole("dialog", {
+    name: "Join a community",
+  });
+  expect(firstRunCredential).toHaveBeenCalledTimes(1);
+  expect(within(dialog).getByLabelText("Community URL")).toHaveValue(relayB);
+  expect(
+    current.invites.state(
+      current.navigation.snapshot().entry.target,
+      member.pubkey,
+    ),
+  ).toMatchObject({ community: relayB, code, viewer: member.pubkey });
+  expect(inviteRequests()).toEqual([]);
+});
+
 /** Open a join from the app with a code and wait for its dialog. */
 async function openCoded(current: AppServices, invite: string) {
   act(() =>
@@ -950,7 +1031,14 @@ it("a new visit after Back from a join releases that join's code", async () => {
 async function backAndForward(current: AppServices) {
   const shown = current.navigation.snapshot().entry;
   act(() => current.navigation.back());
-  await waitFor(() => expect(joinDialog()).toBeNull());
+  // History traverses after this returns, and Forward before Back has landed
+  // does nothing. The dialog's title is no sign of it: its profile step is not
+  // named "Join a community".
+  await waitFor(() => {
+    expect(current.navigation.snapshot().entry.id).not.toBe(shown.id);
+    expect(joinDialog()).toBeNull();
+    expect(profileStep()).toBeNull();
+  });
   act(() => current.navigation.forward());
   await waitFor(() =>
     expect(current.navigation.snapshot().entry.id).toBe(shown.id),
@@ -1136,3 +1224,56 @@ it("finishing a join leaves an older opening edited to another community", async
     ).getByLabelText("Community URL"),
   ).toHaveValue("https://relay-c.example");
 });
+
+// Kept last: it loads the app's modules again, as a build with a relay policy.
+it.each([
+  ["submitted by the app", true],
+  ["left for the viewer to Continue", false],
+])(
+  "an invite to a relay the build policy blocks, %s, is refused in the dialog before any request",
+  async (_, submitted) => {
+    vi.stubEnv(
+      "VITE_BUZZ_RELAY_POLICY",
+      JSON.stringify({
+        pinned: "relay-a.example",
+        allowlist: ["relay-b.example"],
+      }),
+    );
+    // A build reads its policy once, as its modules load.
+    vi.resetModules();
+    vi.doMock("../bundled", mocked.bundled);
+    vi.doMock("../bundled/builderlab/oauth/first-run", mocked.firstRun);
+    const app = { ...(await import("./App")), ...(await import("./services")) };
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const current = await onRestoredCommunity(user, app);
+    const blocked = "https://relay-c.example";
+    act(() =>
+      current.invites.open(
+        { community: blocked, code: "", submitted },
+        member.pubkey,
+      ),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Join a community",
+    });
+    if (!submitted) {
+      expect(within(dialog).getByLabelText("Community URL")).toHaveValue(
+        blocked,
+      );
+      await user.click(
+        within(dialog).getByRole("button", { name: "Continue" }),
+      );
+    }
+    // The refusal ends the address step, so nothing is left to send later.
+    expect(
+      await within(dialog).findByText(
+        "This relay is not allowed by this build's relay policy.",
+      ),
+    ).toBeInTheDocument();
+    expect(requests.filter((r) => r.community === blocked)).toEqual([]);
+    expect(current.communities.snapshot()).toMatchObject({
+      memberships: [{ id: relayA }],
+      selected: relayA,
+    });
+  },
+);

@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
+import { ReadError } from "../relay/errors";
 import { createRelaySession } from "../relay/session";
 import { eventDto, type RelayEvent } from "../relay/events";
 import type { LiveCallbacks } from "../relay/live";
@@ -309,6 +310,21 @@ it("workflow views start lazy and purge to unavailable before any channel/operat
   expect(definitions.snapshot().status).toBe("ready");
   expect(history.snapshot().status).toBe("idle");
 });
+it("retries a transient definition read failure quietly", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const h = setup();
+  h.emit([roster(relay, channelId, [viewer.pubkey], 1)]);
+  const definitions = h.session.workflows.definitions(channelId);
+  const loading = definitions.refresh();
+  await vi.waitFor(() => expect(h.pending).toHaveLength(1));
+  h.next().fail(new ReadError("unavailable", "Relay read failed (503)", 503));
+  await vi.waitFor(() => expect(h.pending).toHaveLength(1));
+  expect(definitions.snapshot().status).toBe("loading");
+  h.next().respond([definition]);
+  await loading;
+  expect(definitions.snapshot().status).toBe("ready");
+  vi.restoreAllMocks();
+});
 it("authoritative revocation clears all saved and structured data before callbacks, rejects late results and denies fresh views", async () => {
   const h = setup();
   h.emit([roster(relay, channelId, [viewer.pubkey], 1)]);
@@ -506,6 +522,58 @@ it("existing backend permits workflow commands without lifecycle metadata while 
   );
   expect(sign).toHaveBeenCalledTimes(1);
   expect(publish).toHaveBeenCalledTimes(1);
+});
+
+it("a relay refusal reaches the session's run operation; the journal keeps fixed copy", async () => {
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let incoming!: (events: readonly RelayEvent[]) => void;
+  let saved = "";
+  const publish = vi.fn(async () => {
+    throw new PublishRejected(
+      "Workflow is disabled or inactive",
+      "forbidden: workflow is disabled or inactive",
+    );
+  });
+  const owner = createRelaySession(
+    {
+      ...wire.transport,
+      writer: {
+        kinds: [46020],
+        sign: async (template) => signed(viewer, template),
+        publish,
+      },
+      workflows: { runs: async () => ({ runs: [], next: null }) },
+      subscribe(callbacks) {
+        incoming = callbacks.receive;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      outboxStorage: {
+        load: async () => [],
+        save: async (rows) => {
+          saved = JSON.stringify(rows);
+        },
+      },
+    },
+  );
+  owners.push(owner);
+  incoming([roster(relay, channelId, [viewer.pubkey], 1)]);
+  const operation = owner.session.workflows.trigger({
+    ...reference,
+    yaml: definition.content,
+    revision: definition.id,
+    createdAt: 10,
+  });
+  await vi.waitFor(() =>
+    expect(owner.session.workflows.operations.snapshot()[0]).toMatchObject({
+      eventId: operation,
+      outcome: "rejected",
+      error: "Workflow is disabled or inactive",
+    }),
+  );
+  await vi.waitFor(() => expect(saved).toContain("Workflow command rejected"));
+  expect(saved).not.toContain("disabled or inactive");
 });
 
 it("session fresh definition read resolves a lost save, while ordinary echo does not", async () => {

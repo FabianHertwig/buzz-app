@@ -48,15 +48,28 @@ import {
   useMarkdownAsTypedPreference,
 } from "../features/messages/markdown-input-preference";
 import {
+  setEmoticonPreference,
+  useEmoticonPreference,
+} from "../features/messages/emoticon-preference";
+import {
   setUnreadFirstPreference,
   useUnreadFirstPreference,
 } from "../features/search/unread-first-preference";
+import {
+  setNewChannelsPrivatePreference,
+  useNewChannelsPrivatePreference,
+} from "../features/channels/new-channel-privacy-preference";
 import {
   setMessageSortPreference,
   useMessageSortPreference,
 } from "../features/search/message-sort-preference";
 import { macWebKit } from "../features/messages/mac-webkit";
+import { smoothWheelPreference } from "../features/messages/smooth-wheel-preference";
 import { SwitchPreferenceRow } from "../shared/design-system/ui/SwitchPreferenceRow";
+import {
+  setOpenLinksInBrowser,
+  useOpenLinksInBrowser,
+} from "../features/browser/link-preference";
 import {
   setClockPreference,
   useClockPreference,
@@ -105,19 +118,27 @@ export function AppearanceSettings({
   appearance,
   active = true,
   autocorrectAvailable = macWebKit(),
+  smoothWheelAvailable = macWebKit(),
   communities,
 }: {
   appearance: Appearance;
   active?: boolean;
   /** Only Mac WebKit applies the composer's autocorrect attribute. */
   autocorrectAvailable?: boolean;
+  /** Only Mac WebKit jumps a whole mouse-wheel notch at once. */
+  smoothWheelAvailable?: boolean;
   communities?: Pick<Communities, "relay"> | undefined;
 }) {
   const followUp = useFollowUpBehaviorPreference();
   const details = useDetailsDisplayPreference();
   const autocorrect = useMessageAutocorrectPreference();
+  const smoothWheel = smoothWheelPreference.usePreference();
+  const smoothWheelError = smoothWheelPreference.useSaveError();
   const markdownAsTyped = useMarkdownAsTypedPreference();
+  const emoticons = useEmoticonPreference();
   const unreadFirst = useUnreadFirstPreference();
+  const linksInBrowser = useOpenLinksInBrowser();
+  const newChannelsPrivate = useNewChannelsPrivatePreference();
   const messageSort = useMessageSortPreference();
   const clock = useClockPreference();
   const names = useNamePreference();
@@ -351,6 +372,14 @@ export function AppearanceSettings({
               setClockPreference({ localTimeDetails })
             }
           />
+          {smoothWheelAvailable && (
+            <SwitchPreferenceRow
+              label="Smooth mouse-wheel scrolling"
+              description="Mouse-wheel scrolling through messages glides instead of jumping. Trackpad scrolling is unchanged, and Reduce motion turns this off."
+              checked={smoothWheel}
+              onCheckedChange={smoothWheelPreference.set}
+            />
+          )}
         </SettingsGroup>
       </div>
       <div className="mt-section-gap">
@@ -573,6 +602,12 @@ export function AppearanceSettings({
                 />
               }
             />
+            <SwitchPreferenceRow
+              label="Open links in your browser"
+              description="Web links that would open in a Buzz panel, such as GitHub pages and apps, open in your default browser instead. Buzz message links still open here."
+              checked={linksInBrowser.enabled}
+              onCheckedChange={setOpenLinksInBrowser}
+            />
             {autocorrectAvailable && (
               <SwitchPreferenceRow
                 label="Allow automatic spelling correction"
@@ -583,9 +618,42 @@ export function AppearanceSettings({
             )}
             <SwitchPreferenceRow
               label="Disable formatting while typing"
-              description="Bold, code, lists and other Markdown stay as plain characters until you send, and the formatting toolbar and shortcuts are turned off."
+              description="Bold, code, lists and other Markdown stay as plain characters until you send. Pasted text arrives without formatting, and the formatting toolbar and shortcuts are turned off."
               checked={markdownAsTyped.enabled}
               onCheckedChange={setMarkdownAsTypedPreference}
+            />
+            <SwitchPreferenceRow
+              label="Convert emoticons to emoji"
+              description="An emoticon typed as its own word, such as :D or <3, becomes its emoji when you press Space or Enter."
+              checked={emoticons.enabled}
+              onCheckedChange={setEmoticonPreference}
+            />
+            <SwitchPreferenceRow
+              label="Start new channels as private"
+              description="New channel opens with Private turned on, so only members you add have access. You can still turn it off before creating a channel."
+              checked={newChannelsPrivate.enabled}
+              onCheckedChange={setNewChannelsPrivatePreference}
+              feedback={
+                newChannelsPrivate.unsaved && (
+                  <>
+                    <p role="alert">
+                      This choice is active, but could not be saved on this
+                      device.
+                    </p>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() =>
+                        setNewChannelsPrivatePreference(
+                          newChannelsPrivate.enabled,
+                        )
+                      }
+                    >
+                      Retry saving channel privacy preference
+                    </Button>
+                  </>
+                )
+              }
             />
             <SwitchPreferenceRow
               label="Show unread first in search"
@@ -688,6 +756,20 @@ export function AppearanceSettings({
             </Button>
           </ToastNotice>
         )}
+        {active && smoothWheelError && (
+          <ToastNotice
+            title="Scrolling preference wasn’t saved"
+            description={smoothWheelError}
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => smoothWheelPreference.set(smoothWheel)}
+            >
+              Retry saving smooth scrolling
+            </Button>
+          </ToastNotice>
+        )}
         {active && markdownAsTyped.unsaved && (
           <ToastNotice
             title="Formatting preference wasn’t saved"
@@ -701,6 +783,34 @@ export function AppearanceSettings({
               }
             >
               Retry saving formatting preference
+            </Button>
+          </ToastNotice>
+        )}
+        {active && emoticons.unsaved && (
+          <ToastNotice
+            title="Emoticon preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device. Try again."
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setEmoticonPreference(emoticons.enabled)}
+            >
+              Retry saving emoticon preference
+            </Button>
+          </ToastNotice>
+        )}
+        {active && linksInBrowser.unsaved && (
+          <ToastNotice
+            title="Link preference wasn’t saved"
+            description="This choice is active, but could not be saved on this device. Try again."
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => setOpenLinksInBrowser(linksInBrowser.enabled)}
+            >
+              Retry saving link preference
             </Button>
           </ToastNotice>
         )}

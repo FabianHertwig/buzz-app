@@ -451,9 +451,9 @@ test("measurement specs list no engine journeys, alone or beside functional spec
   assert.ok(repeatableLines(journeys).length < journeys.length);
 });
 
-test("browser repetitions get one shard per five journeys, at most sixteen", () => {
+test("browser repetitions get one shard per ten journeys, at most sixteen", () => {
   assert.deepEqual(
-    [0, 1, 5, 6, 18, 40, 41, 80, 81, 200].map(browserShards),
+    [0, 1, 10, 11, 36, 80, 81, 160, 161, 400].map(browserShards),
     [1, 1, 1, 2, 4, 8, 9, 16, 16, 16],
   );
 });
@@ -950,12 +950,12 @@ test("predicted browser lane time is the slowest engine's slowest shard, with jo
   const close = (actual, expected) =>
     assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} ≠ ${expected}`);
   assert.equal(browserLaneSeconds([0, 0], 0), 0);
-  // One shard: 105 s, then ten repetitions of 20 s on two workers at 1.11×.
-  close(browserLaneSeconds([10, 20], 5), 105 + 1.11 * 100);
-  // A sixth journey adds a shard; the slowest runs 1.22× their mean.
-  close(browserLaneSeconds([10, 20], 6), 105 + 1.11 * 1.22 * 50);
+  // One shard: 105 s, then five repetitions of 20 s on two workers at 1.11×.
+  close(browserLaneSeconds([10, 20], 10), 105 + 1.11 * 50);
+  // An eleventh journey adds a shard; the slowest runs 1.22× their mean.
+  close(browserLaneSeconds([10, 20], 11), 105 + 1.11 * 1.22 * 25);
   // Shards stop at sixteen, so each takes more of a larger selection.
-  close(browserLaneSeconds([0, 160], 160), 105 + 1.11 * 1.22 * 50);
+  close(browserLaneSeconds([0, 320], 320), 105 + 1.11 * 1.22 * 50);
 });
 
 test("predicted Vitest lane time follows the summed files on two workers or the slowest file", () => {

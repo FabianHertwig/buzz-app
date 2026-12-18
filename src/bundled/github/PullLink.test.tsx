@@ -56,6 +56,8 @@ function fakeStates(initial?: PullState | "failed") {
     observe: () => () => {},
     readAt: () => undefined,
     read: () => Promise.reject(new Error("Links do not read")),
+    diff: () => Promise.reject(new Error("Links do not read")),
+    diffDrops: () => 0,
     unwatch,
     set(next: PullState | "failed" | undefined) {
       value = next;
@@ -255,9 +257,11 @@ function renderers() {
       registerChatMenu: () => {},
       registerMessageAction: () => {},
       registerLink: register("buzz.github"),
+      registerLinkPreview: () => {},
     },
     relay: {},
     agents: { addTool: () => {} },
+    effect: () => () => {},
     inject: () => {},
     provide: () => {},
   } as never);
@@ -285,7 +289,7 @@ const message = (
     </ToastProvider>,
   );
 
-it("takes repository, pull request, issue and commit links from Links, which keeps the rest of GitHub and stands in without it", async () => {
+it("takes repository, pull request, issue, commit and file links from Links, which keeps the rest of GitHub and stands in without it", async () => {
   const { links, github } = renderers();
   expect(resolveLink(pull, [links, github])).toBe(github);
   for (const url of [issue, `${issue}?q=1`, `${issue}/`, issueCased])
@@ -296,11 +300,11 @@ it("takes repository, pull request, issue and commit links from Links, which kee
   for (const url of [
     "https://github.com/block/buzz-app",
     "https://github.com/block/buzz-app/commit/abcdef1",
+    "https://github.com/block/buzz-app/blob/main/README.md",
   ])
     expect(resolveLink(url, [links, github])).toBe(github);
   for (const url of [
     "https://github.com/block",
-    "https://github.com/block/buzz-app/blob/main/README.md",
     `${issue}#issuecomment-1`,
     `${issue}/timeline`,
   ])
@@ -320,7 +324,6 @@ it("takes repository, pull request, issue and commit links from Links, which kee
   const anchor = screen.getByRole("link", { name: "Fix the lab" });
   expect(anchor).toHaveAttribute("href", pull);
   expect(anchor).toHaveAttribute("data-link-renderer", "buzz.github/pull");
-  expect(anchor.className).toBe(inlineStyles.link);
   expect(icon(both.container)).toHaveAttribute("data-pr-state", "unknown");
   await waitFor(() =>
     expect(icon(both.container)).toHaveAttribute("data-pr-state", "open"),
@@ -428,6 +431,24 @@ it("names a pasted pull request link by its repository and number, then the titl
   expect(fetch).toHaveBeenCalledWith(
     "https://api.github.com/repos/block/buzz-app/pulls/8",
     expect.anything(),
+  );
+});
+
+it("names a pasted link to a pull request's changes as the pull request", async () => {
+  const { links, github } = renderers();
+  const raw = "https://github.com/block/buzz-app/pull/8/changes";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(JSON.stringify({ title: "Fix the lab", state: "open" })),
+    ),
+  );
+  pasted([links, github], raw);
+  const anchor = screen.getByRole("link", { name: "buzz-app#8" });
+  expect(anchor).toHaveAttribute("href", raw);
+  await waitFor(() =>
+    expect(anchor).toHaveAccessibleName("buzz-app#8 · Fix the lab"),
   );
 });
 

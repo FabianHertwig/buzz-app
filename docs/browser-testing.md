@@ -29,7 +29,8 @@ screenshot filmstrip, because macOS leaks the surfaces WebKit uses for them and
 crashes the login session after about 1,000 traced WebKit tests.
 `BUZZ_WEBKIT_TRACE_SCREENSHOTS=1` turns them back on for one diagnostic run.
 Never use it in a loop or with `--repeat-each`; the leak lasts until you log
-out. CI keeps the filmstrip.
+out. CI functional journeys skip it too; failure screenshots and DOM snapshots
+remain.
 
 ## Compare Docs index reads
 
@@ -66,6 +67,10 @@ dataset and the older read path. The fixture uses an in-memory relay.
   `source-fixture.mjs` instead. For a server with its own middleware, use
   `vite-server.mjs`.
 - Unexpected network requests, console errors and page errors fail the test.
+- Browser tests run with reduced motion. To test an animation, opt in with
+  `test.use({ reducedMotion: "no-preference" })`. For one test in a file
+  that otherwise doesn't need motion, call
+  `page.emulateMedia({ reducedMotion: "no-preference" })` before it navigates.
 - Fixture builds enable Channel Settings → Diagnostics by default. Set
   `diagnostics: false` to exercise release behavior. Except with `developmentReact`,
   builds check that Diagnostics-only text is present when enabled and absent
@@ -107,11 +112,16 @@ plain `--repeat-each` doesn't repeat them.
 
 CI runs one serial measurement job, the functional journeys sharded across
 Linux runners per engine, and the `@media-recorder` WebKit cases on macOS.
-Functional journeys use three workers on eight-core PR runners and two on
+`browser_bundles` prebuilds the shared `default` and `pluginFixtures` Vite
+bundles once per revision in parallel with `browser_fixture` and ships them to
+the sharded browser and flake-check runners with `revision` and `SHA256SUMS`
+verification (`BUZZ_BROWSER_BUNDLES_DIR`); tests that need other compile-time
+flags still build on demand. `BUZZ_BROWSER_BUNDLES_DIR` assumes a clean
+checkout of `HEAD`, so leave it unset while editing locally.
+Functional journeys use four workers on eight-core PR runners and two on
 standard runners. Measurements remain serial. To reproduce a denser functional
-run locally, use `BUZZ_BROWSER_WORKERS=3 bin/pnpm test:browser:ci --project chromium --no-deps`
+run locally, use
+`BUZZ_BROWSER_WORKERS=4 bin/pnpm test:browser:ci --project chromium --no-deps`
 (or `--project webkit`).
-`CI required` fails if any of them fails, is skipped or is cancelled. An
-integration test checks that the shards cover every functional test exactly
-once, so update it with the matrix. For slow-test runs, see
-[performance](performance.md).
+`CI required` fails if any of them fails, is skipped or is cancelled. For
+slow-test runs, see [performance](performance.md).

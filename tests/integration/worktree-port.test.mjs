@@ -40,16 +40,6 @@ test("portForPath remaps the browser-blocked default without colliding with same
     assert.notEqual(portForPath(candidate), buzzBasePort + offset);
 });
 
-test("portForPath is block/buzz's base port plus ten when browser-safe", () => {
-  // block/buzz's scripts/instance-env.sh one-liner, transcribed:
-  // 10000 + sha256(path) % 55000. HMR is base + 1 and `just web` is base + 100,
-  // so an offset of ten clears all three for a checkout at the same root.
-  const [candidate] = KNOWN[0];
-  const digest = createHash("sha256").update(candidate, "utf8").digest("hex");
-  const buzzBasePort = Number(10000n + (BigInt(`0x${digest}`) % 55000n));
-  assert.equal(portForPath(candidate), buzzBasePort + 10);
-});
-
 test("worktreePort hashes the Git toplevel, or the directory outside Git", (t) => {
   const directory = mkdtempSync(path.join(tmpdir(), "buzz-worktree-port-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

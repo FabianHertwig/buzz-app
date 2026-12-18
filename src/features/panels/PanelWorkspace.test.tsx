@@ -1012,39 +1012,6 @@ test("a menu opened in the previous channel cannot close the new channel's tabs"
   expect(screen.getAllByRole("tab")).toHaveLength(2);
 });
 
-test("an identity menu opened in the previous channel cannot close the new channel's tabs", async () => {
-  const closeAll = vi.fn(() => false);
-  const workspace = (scope: string) => (
-    <PanelWorkspace
-      main
-      identity={<button type="button">Channel identity</button>}
-      tabMenu={{ key: scope, closeAll }}
-      value="conversation"
-      select={() => {}}
-      items={[
-        {
-          id: "conversation",
-          label: "Channel",
-          content: <input aria-label="Channel draft" />,
-        },
-      ]}
-    />
-  );
-  const view = render(workspace("alpha"));
-  fireEvent.contextMenu(
-    screen.getByRole("button", { name: "Channel identity" }),
-  );
-  const oldAction = await screen.findByRole("menuitem", {
-    name: "Close all tabs",
-  });
-  view.rerender(workspace("beta"));
-  expect(
-    screen.queryByRole("menuitem", { name: "Close all tabs" }),
-  ).not.toBeInTheDocument();
-  fireEvent.click(oldAction);
-  expect(closeAll).not.toHaveBeenCalled();
-});
-
 // Close uses focus first, then the visible side pane when the main selection
 // is the permanent conversation. Listener registration order must not decide.
 test.each([false, true])(

@@ -523,9 +523,12 @@ describe("device-local startup", () => {
           update() {},
           retry() {},
           dispose() {},
-          syncVerifiedProfiles(filter, sink) {
-            syncs.push({ subjects: filter["#d"], sink });
-            return () => {};
+          syncVerifiedProfiles(filters, sink) {
+            syncs.push({
+              subjects: filters.flatMap((filter) => filter["#d"]),
+              sink,
+            });
+            return () => undefined;
           },
         }),
       },
@@ -849,29 +852,6 @@ describe("device-local startup", () => {
     ).toEqual([0, 30382]);
   });
 
-  it("restores names a previous session loaded", async () => {
-    const storage = disk();
-    const stranger = keypair();
-    const first = setup(storage);
-    await first.owner.restore();
-    const reply = first.query.getMockImplementation();
-    first.query.mockImplementation(async (filters) =>
-      filters.some((filter) => filter.kinds?.includes(0))
-        ? [profile(stranger, { name: "Stranger" })]
-        : (reply?.(filters) ?? []),
-    );
-    await first.owner.session.profiles.ensure([stranger.pubkey]);
-    await vi.waitFor(
-      async () => expect(await storage.readProfiles?.()).toHaveLength(1),
-      { timeout: 3000 },
-    );
-    const next = setup(storage, true);
-    await next.owner.restore();
-    expect(
-      next.owner.session.profiles.snapshot().get(stranger.pubkey)?.name,
-    ).toBe("Stranger");
-  });
-
   it("restores statuses a previous session showed, with the names", async () => {
     const storage = disk();
     const stranger = keypair();
@@ -915,6 +895,9 @@ describe("device-local startup", () => {
     );
     const next = setup(storage, true);
     await next.owner.restore();
+    expect(
+      next.owner.session.profiles.snapshot().get(stranger.pubkey)?.name,
+    ).toBe("Stranger");
     expect(
       next.owner.session.statuses.snapshot().get(stranger.pubkey)?.text,
     ).toBe("Heads down");

@@ -254,7 +254,7 @@ it.each([
       ...agents,
       configHistory: () => ({
         ...history,
-        settings: { agentType: "test", schema: {} },
+        settings: { agentType: "test", schema: {}, owner: "o" },
       }),
     };
     render(<AgentConfigHistoryRow agents={checked} pubkey="a" />);

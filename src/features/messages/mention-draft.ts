@@ -10,6 +10,8 @@ export type MentionRecipient = Readonly<{
   name: string;
   /** A recipient selected in the editor. Automatic and legacy spans omit it. */
   explicit?: true;
+  /** The chooser offered this recipient as an agent. */
+  agent?: true;
 }>;
 export type DraftRecipient = MentionRecipient &
   Readonly<{ start: number; end: number }>;
@@ -32,8 +34,14 @@ export function withHumanMentionSelection<T>(event: Event, select: () => T): T {
 export function editorMention({
   pubkey,
   name,
+  agent,
 }: MentionRecipient): MentionRecipient {
-  return { pubkey, name, ...(humanMentionSelection ? { explicit: true } : {}) };
+  return {
+    pubkey,
+    name,
+    ...(humanMentionSelection ? { explicit: true } : {}),
+    ...(agent === true ? { agent } : {}),
+  };
 }
 
 export const hasHumanMentionSelection = () => humanMentionSelection;
@@ -155,12 +163,13 @@ export function mentionDraft(value: unknown): MentionDraft {
     ...(doc ? { document: document as ComposerSnapshot } : {}),
     recipients: safe
       .slice(0, 32)
-      .map(({ pubkey, name, start, end, explicit }) => ({
+      .map(({ pubkey, name, start, end, explicit, agent }) => ({
         pubkey,
         name,
         start,
         end,
         ...(explicit === true ? { explicit } : {}),
+        ...(agent === true ? { agent } : {}),
       })),
   };
 }

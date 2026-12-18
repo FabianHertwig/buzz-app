@@ -9,7 +9,10 @@ import { useWorkflowAgentMentions } from "./useWorkflowAgentMentions";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { WorkflowDefinition } from "../../features/workflows/types";
-import { useChannelList, useRelayConnection } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useRelayConnection,
+} from "../../features/relay/react";
 import {
   ArrowsClockwiseIcon,
   LightningIcon,
@@ -80,7 +83,7 @@ export function WorkflowCommunity({
   viewer: string;
 }) {
   const capability = session.workflows;
-  const channels = useChannelList(session.channels);
+  const channels = useChannelRoster(session.channels);
   const eligible = channels.channels.filter(
     (item) => !item.huddle && !item.metadataPending,
   );

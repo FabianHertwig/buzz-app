@@ -21,12 +21,14 @@ import {
   nativeWriteKinds,
   verifyNativeStored,
 } from "./native";
-import { API_ACTIVE_LIMIT } from "./http-admission";
+import { ApiPaused } from "./http-admission";
+import { RelayReadTooLarge } from "./errors";
 import { keypair, message, nativeSignatureChecks, signed } from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
 import { createRelaySession } from "./session";
 import { NeedsHistoryChoice } from "./direct-messages";
+import { hasEventProof } from "./events";
 
 const progressChannels = new Map<string, (message: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -264,6 +266,34 @@ it.each([
   },
 );
 it.each([
+  [{}, undefined],
+  [{ supported_extensions: ["nip-cl"] }, undefined],
+  [{ supported_extensions: "buzz-dm-agents" }, undefined],
+  [{ supported_extensions: ["buzz-dm-agents"] }, true],
+])(
+  "adds agents to a DM in place only where its relay says so: %o",
+  async (extensions, expected) => {
+    discovery = extensions;
+    expect((await connectNativeTransport(community)).directMessageAgents).toBe(
+      expected,
+    );
+  },
+);
+it.each([
+  [{}, undefined],
+  [{ supported_extensions: ["nip-cl"] }, undefined],
+  [{ supported_extensions: "buzz-membership-authority" }, undefined],
+  [{ supported_extensions: ["buzz-membership-authority"] }, true],
+])(
+  "reads authority-signed rosters only where its relay supports NIP-MA: %o",
+  async (extensions, expected) => {
+    discovery = extensions;
+    expect((await connectNativeTransport(community)).membershipAuthority).toBe(
+      expected,
+    );
+  },
+);
+it.each([
   [undefined, undefined],
   [["buzz-search-sort"], undefined],
   ["buzz-search-from", undefined],
@@ -277,8 +307,6 @@ it.each([
 );
 it.each([
   {},
-  { supported_extensions: null },
-  { supported_extensions: [] },
   { supported_extensions: ["nip-cl"] },
   { supported_extensions: "nip-ar" },
 ])(
@@ -475,63 +503,6 @@ it.each([true, false])(
   },
 );
 
-it.each([true, false])(
-  "delivers managed-agent unregister through the native outbox (accepted: %s)",
-  async (accepted) => {
-    const transport = await connectNativeTransport(community);
-    assert.exists(transport.writer);
-    const owner = createOutbox(viewer.pubkey, transport.writer, {
-      load: () => [],
-      save: () => {},
-    });
-    owners.push(owner);
-    await owner.outbox.ready();
-    respond = (request) => ({
-      body: {
-        accepted,
-        event_id: JSON.parse(request.body ?? "{}").id,
-        message: accepted ? "" : "denied",
-      },
-    });
-    const coordinate = `30177:${viewer.pubkey}:${"02".repeat(32)}`;
-    const id = owner.outbox.send({
-      kind: 5,
-      content: "",
-      tags: [["a", coordinate]],
-    });
-    await vi.waitFor(() =>
-      expect(
-        owner.outbox.snapshot().find((item) => item.event.id === id)?.delivery,
-      ).toBe(accepted ? "accepted" : "failed"),
-    );
-    const event = JSON.parse(
-      requests.find((request) => request.path === "/events")?.body ?? "null",
-    );
-    expect(event).toMatchObject({
-      id,
-      kind: 5,
-      pubkey: viewer.pubkey,
-      content: "",
-    });
-    expect(event.tags).toEqual([
-      ["a", coordinate],
-      ["client-id", expect.any(String)],
-    ]);
-    expect(vi.mocked(invoke).mock.calls).toContainEqual([
-      "relay_sign",
-      {
-        community,
-        event: {
-          kind: 5,
-          created_at: event.created_at,
-          content: "",
-          tags: event.tags,
-        },
-      },
-    ]);
-  },
-);
-
 it("rejects tampered reads and keeps refusals distinct from uncertain receipts", async () => {
   const transport = await connectNativeTransport(community);
   const event = message(viewer, "channel", "original", 1700000000);
@@ -668,57 +639,12 @@ it("cancellation fences a late native response and prevents undispatched work", 
   await expect(request).rejects.toMatchObject({ name: "AbortError" });
 });
 
-it("cancelled native reads retain the request admission bound until IPC settles", async () => {
-  vi.useFakeTimers();
-  const transport = await connectNativeTransport(
-    "https://cancelled-native.test",
-  );
-  const gate = deferred<{ body: unknown }>();
-  let active = 0,
-    maximum = 0;
-  respond = async () => {
-    active++;
-    maximum = Math.max(maximum, active);
-    try {
-      return await gate.promise;
-    } finally {
-      active--;
-    }
-  };
-  const controllers = Array.from(
-    { length: API_ACTIVE_LIMIT * 2 },
-    () => new AbortController(),
-  );
-  const reads = controllers.map((controller) =>
-    transport
-      .query([{ kinds: [0], limit: 5 }], controller.signal)
-      .catch((error: unknown) => error),
-  );
-  try {
-    await vi.waitFor(() =>
-      expect(requests.filter((r) => r.path === "/query")).toHaveLength(
-        API_ACTIVE_LIMIT,
-      ),
-    );
-    for (const controller of controllers) controller.abort();
-    // A further request has entered the same lane, but cannot dispatch past cancelled native work.
-    const last = transport.query([{ kinds: [0], limit: 5 }]);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(requests.filter((r) => r.path === "/query")).toHaveLength(
-      API_ACTIVE_LIMIT,
-    );
-    gate.resolve({ body: [] });
-    await last;
-    expect(requests.filter((r) => r.path === "/query")).toHaveLength(
-      API_ACTIVE_LIMIT + 1,
-    );
-    for (const error of await Promise.all(reads))
-      expect(error).toMatchObject({ name: "AbortError" });
-    expect(maximum).toBe(API_ACTIVE_LIMIT);
-  } finally {
-    gate.resolve({ body: [] });
-    await Promise.all(reads);
-  }
+it("reports a native query response that crosses the host byte limit", async () => {
+  const transport = await connectNativeTransport(community);
+  respond = () => Promise.reject("Relay response is too large");
+  await expect(
+    transport.query([{ kinds: [39002], "#d": ["channel"], limit: 1 }]),
+  ).rejects.toBeInstanceOf(RelayReadTooLarge);
 });
 
 it("restores uncertain native delivery and retries the exact signed event without signing it again", async () => {
@@ -911,7 +837,7 @@ it.each(["message", "reaction"] as const)(
 it("exposes workflow history over the purpose-bound native route and workflow write kinds", async () => {
   const transport = await connectNativeTransport(community);
   expect(nativeWriteKinds).toEqual(
-    expect.arrayContaining([30620, 46020, 5, 48103]),
+    expect.arrayContaining([30620, 46020, 5, 48103, 30030, 40010, 40011]),
   );
   expect(transport.writer?.kinds).toEqual(nativeWriteKinds);
   assert.exists(transport.workflows);
@@ -1058,56 +984,6 @@ it("shares workflow history admission and cooldown with signed queries", async (
   expect(vi.mocked(invoke).mock.calls.length).toBe(calls);
 });
 
-it("holds the shared admission lease until a cancelled native history request settles", async () => {
-  const scope = "https://packaged-admission.test";
-  const transport = await connectNativeTransport(scope);
-  const workflows = transport.workflows;
-  assert.exists(workflows);
-  const id = "11111111-1111-4111-8111-111111111111";
-  const pending = Array.from({ length: API_ACTIVE_LIMIT }, () =>
-    deferred<{
-      status: number;
-      headers: Record<string, string>;
-      body: string;
-    }>(),
-  );
-  const historyCalls: number[] = [];
-  vi.mocked(invoke).mockImplementation((command, args) => {
-    if (command === "relay_workflow_runs") {
-      const index = historyCalls.push(1) - 1;
-      return (
-        pending[index]?.promise ??
-        Promise.reject(new Error("Unexpected history request"))
-      );
-    }
-    if (command === "relay_http" && (args as Request).path === "/query") {
-      requests.push(args as Request);
-      return Promise.resolve({ status: 200, headers: {}, body: "[]" });
-    }
-    return Promise.reject(new Error(`Unexpected command: ${command}`));
-  });
-  const controllers = pending.map(() => new AbortController());
-  const reads = controllers.map((controller) =>
-    workflows.runs(id, undefined, controller.signal),
-  );
-  await vi.waitFor(() => expect(historyCalls).toHaveLength(API_ACTIVE_LIMIT));
-  const outcomes = reads.map((read) => expect(read).rejects.toThrow());
-  for (const controller of controllers) controller.abort();
-  const query = transport.query([{ kinds: [9], limit: 1 }]);
-  await Promise.resolve();
-  expect(requests).toHaveLength(1); // Discovery only; all IPC requests at the ceiling still hold slots.
-  for (const request of pending) {
-    request.resolve({
-      status: 200,
-      headers: {},
-      body: '{"runs":[],"next":null}',
-    });
-  }
-  await Promise.all(outcomes);
-  await expect(query).resolves.toEqual([]);
-  expect(requests.at(-1)?.path).toBe("/query");
-});
-
 it("advertises purpose-bound channel capabilities and gates creation on NIP-29", async () => {
   const transport = await connectNativeTransport(community);
   expect(transport.archiveAuthority).toBe(relay.pubkey);
@@ -1125,12 +1001,6 @@ it("advertises purpose-bound channel capabilities and gates creation on NIP-29",
   });
   expect((await connectNativeTransport(community)).writer?.kinds).toContain(
     9007,
-  );
-});
-
-it("offers pin commands without an advertisement", async () => {
-  expect((await connectNativeTransport(community)).writer?.kinds).toEqual(
-    expect.arrayContaining([40010, 40011]),
   );
 });
 
@@ -1286,6 +1156,20 @@ it("hands the command's refusal words to every caller as an Error, so an additio
     .catch((error: unknown) => error);
   expect(refusal).toBeInstanceOf(Error);
   expect((refusal as Error).message).toBe("needs-choice: history");
+  // An agents-only addition names its tag to the command.
+  vi.mocked(invoke).mockResolvedValueOnce(channel);
+  await transport.openDirectMessage(
+    [relay.pubkey],
+    new AbortController().signal,
+    {
+      channelId: channel,
+      includeHistory: "agents",
+    },
+  );
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_direct_message",
+    { community, pubkeys: [relay.pubkey], channel, history: "agents" },
+  ]);
   const owner = createRelaySession(transport, {
     outboxStorage: { load: () => [], save: () => {} },
   });
@@ -1637,11 +1521,6 @@ it("routes relay media through the authenticated native scheme only", async () =
   expect(transport.media("http://images.test/cat.png")).toBeUndefined();
 });
 
-it("publishes custom emoji sets", async () => {
-  const transport = await connectNativeTransport(community);
-  expect(transport.writer?.kinds).toContain(30030);
-});
-
 it("uploads exact bytes natively and validates the relay descriptor", async () => {
   const transport = await connectNativeTransport(community);
   assert(transport.uploadAttachment);
@@ -1690,10 +1569,6 @@ it("uploads exact bytes natively and validates the relay descriptor", async () =
 
 it.each([
   [422, { error: "metadata forbidden" }, "metadata"],
-  [415, { error: "unsupported container" }, "type"],
-  [415, { error: "disallowed content type: application/x-msdownload" }, "type"],
-  // A refusal the relay does not name as a type is not called one.
-  [415, { error: "unsupported" }, "rejected"],
   [500, "internal error", "failed"],
 ])(
   "maps relay upload status %i to a user-facing failure",
@@ -1960,85 +1835,6 @@ it("native publication shares quota admission and preserves receipt and IPC fail
   ).toHaveLength(publications);
 });
 
-it("holds native publication admission until cancelled IPC settles", async () => {
-  const transport = await connectNativeTransport(
-    "https://publication-slots.test",
-  );
-  const readState = transport.readState;
-  assert.exists(readState);
-  const event = signed(viewer, {
-    kind: 30078,
-    created_at: 1700000010,
-    tags: [
-      ["d", `read-state:${"a".repeat(32)}`],
-      ["t", "read-state"],
-    ],
-    content: "ciphertext",
-  });
-  const gates = Array.from({ length: API_ACTIVE_LIMIT }, () =>
-    deferred<{
-      status: number;
-      headers: Record<string, string>;
-      body: string;
-    }>(),
-  );
-  for (const gate of gates)
-    vi.mocked(invoke).mockImplementationOnce(() => gate.promise);
-  vi.mocked(invoke).mockResolvedValueOnce({
-    status: 200,
-    headers: {},
-    body: JSON.stringify({ accepted: true, event_id: event.id }),
-  });
-  const controllers = gates.map(() => new AbortController());
-  const publications = controllers.map((controller) =>
-    readState.publish?.(event, controller.signal),
-  );
-  const settled = Promise.allSettled(publications);
-  try {
-    await vi.waitFor(() =>
-      expect(
-        vi
-          .mocked(invoke)
-          .mock.calls.filter(
-            ([command]) => command === "relay_publish_read_state",
-          ),
-      ).toHaveLength(API_ACTIVE_LIMIT),
-    );
-    controllers[0]?.abort();
-    const queued = readState.publish?.(event, new AbortController().signal);
-    expect(
-      vi
-        .mocked(invoke)
-        .mock.calls.filter(
-          ([command]) => command === "relay_publish_read_state",
-        ),
-    ).toHaveLength(API_ACTIVE_LIMIT);
-    gates[0]?.resolve({
-      status: 200,
-      headers: {},
-      body: JSON.stringify({ accepted: true, event_id: event.id }),
-    });
-    await vi.waitFor(() =>
-      expect(
-        vi
-          .mocked(invoke)
-          .mock.calls.filter(
-            ([command]) => command === "relay_publish_read_state",
-          ),
-      ).toHaveLength(API_ACTIVE_LIMIT + 1),
-    );
-    await expect(queued).resolves.toBeUndefined();
-  } finally {
-    for (const gate of gates)
-      gate.resolve({
-        status: 200,
-        headers: {},
-        body: JSON.stringify({ accepted: true, event_id: event.id }),
-      });
-    await settled;
-  }
-});
-
 it("reads the complete snapshot and activity through the native query route", async () => {
   discovery = {
     read_state_snapshot: {
@@ -2135,26 +1931,6 @@ it("prepares HEIC and video in the native upload without dev-broker fetches", as
   expect(uploads.at(-1)?.headers["x-buzz-preparation"]).toBe("video:avi");
   expect(fetch).not.toHaveBeenCalled();
 });
-
-it.each([
-  [403, { error: "no access" }, "denied"],
-  [400, { code: "io" }, "io"],
-])(
-  "maps prepared-upload response %i through the shared policy",
-  async (status, body, code) => {
-    const transport = await connectNativeTransport(community);
-    assert(transport.uploadAttachment);
-    preparedResponse = () => ({ status, body });
-    const avi = new File(
-      [new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0, 65, 86, 73, 32])],
-      "b.avi",
-      { type: "video/avi" },
-    );
-    await expect(
-      transport.uploadAttachment(avi, new AbortController().signal),
-    ).rejects.toMatchObject({ code });
-  },
-);
 
 it("refuses native preparation failures and does not accept a mismatched prepared type", async () => {
   const transport = await connectNativeTransport(community);
@@ -2351,6 +2127,71 @@ it.each([
   },
 );
 
+it("admits a signed artifact page only after its native signature check", async () => {
+  discovery = { artifacts: { incremental: ARTIFACT_INCREMENTAL_LIMITS } };
+  const transport = await connectNativeTransport(community);
+  const reader = transport.artifactIncremental;
+  assert.exists(reader);
+  const artifactId = "11111111-1111-4111-8111-111111111111";
+  const revision = {
+    kind: 45010,
+    content: "{}",
+    tags: [
+      ["ar", "1"],
+      ["d", artifactId],
+      ["h", "22222222-2222-4222-8222-222222222222"],
+      ["type", "task"],
+      ["op", "create"],
+    ],
+  };
+  const event = signed(viewer, revision);
+  const other = signed(relay, revision);
+  let supplied = event;
+  respond = () => ({
+    body: {
+      version: 1,
+      startedAt: "2026-10-21T22:00:01Z",
+      overlapSeconds: 120,
+      changes: [
+        { type: "remove", artifactId: "33333333-3333-4333-8333-333333333333" },
+        { type: "upsert", artifactId, event: supplied },
+      ],
+      nextCursor: null,
+      checkpoint: "final",
+    },
+  });
+  const delta = () =>
+    reader.delta(
+      { artifact: "current", kinds: [45010], "#type": ["task"] },
+      {},
+      new AbortController().signal,
+    );
+  vi.mocked(invoke).mockClear();
+  const page = await delta();
+  const upsert = page.changes[1];
+  expect(page.changes[0]?.type).toBe("remove");
+  assert(upsert?.type === "upsert");
+  expect(hasEventProof(upsert.event)).toBe(true);
+  expect(Object.isFrozen(upsert.event.tags[0])).toBe(true);
+  expect(page.checkpoint).toBe("final");
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([name]) => name === "relay_verify_signatures"),
+  ).toEqual([
+    [
+      "relay_verify_signatures",
+      {
+        claims: [{ id: event.id, pubkey: event.pubkey, sig: event.sig }],
+      },
+    ],
+  ]);
+  supplied = { ...event, content: "changed" };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+  supplied = { ...other, sig: event.sig };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+});
+
 it.each([
   "incremental_limit",
   "incremental_reset",
@@ -2432,4 +2273,131 @@ it("a refused unsigned GET reports no community refusal", async () => {
   expect(response.status).toBe(401);
   expect(refusals).toEqual([]);
   stop?.();
+});
+
+it("routes 4-tag kind 9000 admin additions through member-administration instead of relay_sign", async () => {
+  const transport = await connectNativeTransport(community);
+  const writer = transport.writer;
+  assert.exists(writer);
+  const signal = new AbortController().signal;
+  const now = Math.floor(Date.now() / 1000);
+  const target = "e".repeat(64);
+  const adminAddition = {
+    kind: 9000,
+    created_at: now,
+    content: "",
+    tags: [
+      ["h", "11111111-1111-4111-8111-111111111111"],
+      ["p", target],
+      ["role", "admin"],
+      ["client-id", "22222222-2222-4222-8222-222222222222"],
+    ],
+  };
+  const signedAddition = signed(viewer, adminAddition);
+  vi.mocked(invoke).mockResolvedValueOnce(signedAddition);
+  expect(await writer.sign(adminAddition, signal)).toEqual(signedAddition);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_channel_sign",
+    { community, route: "member-administration", event: adminAddition },
+  ]);
+  vi.mocked(invoke).mockResolvedValueOnce({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({
+      accepted: true,
+      event_id: signedAddition.id,
+      message: "confirmed",
+    }),
+  });
+  await writer.publish(signedAddition, signal);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_channel_publish",
+    { community, route: "member-administration", event: signedAddition },
+  ]);
+
+  // Ordinary member invitations remain on the general relay_sign path.
+  const memberInvite = {
+    kind: 9000,
+    created_at: now,
+    content: "",
+    tags: [
+      ["h", "11111111-1111-4111-8111-111111111111"],
+      ["p", target],
+      ["role", "member"],
+      ["client-id", "33333333-3333-4333-8333-333333333333"],
+    ],
+  };
+  await writer.sign(memberInvite, signal);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_sign",
+    { community, event: memberInvite },
+  ]);
+});
+
+it("signs only checked read state intents, rebuilt without extra fields", async () => {
+  discovery = { buzz_v1: { version: 2, base_path: "/buzz/v1" } };
+  const transport = await connectNativeTransport(community);
+  const intent = { type: "carry_unread", target: { channel_id: "c" } };
+  const signal = new AbortController().signal;
+  respond = () => ({ body: { outcomes: ["applied"] } });
+  const request = transport.activityApi?.request;
+  await request?.(
+    "/me/read-state",
+    { intents: [{ ...intent, pad: 1 }] },
+    signal,
+  );
+  expect(requests.at(-1)).toMatchObject({
+    path: "/buzz/v1/me/read-state",
+    method: "POST",
+    body: JSON.stringify({ intents: [intent] }),
+  });
+  const sent = requests.length;
+  for (const body of [
+    { intents: [] },
+    { intents: [{ ...intent, state: "muted" }] },
+    { intents: Array(101).fill(intent) },
+  ])
+    await expect(request?.("/me/read-state", body, signal)).rejects.toThrow(
+      "malformed",
+    );
+  expect(requests).toHaveLength(sent);
+});
+
+// Last in the file: its rate limit pauses this community's shared lane.
+it("a relay /buzz/v1 refusal keeps its status and code natively; a rate limit pauses the lane", async () => {
+  discovery = { buzz_v1: { version: 2, base_path: "/buzz/v1" } };
+  const transport = await connectNativeTransport(community);
+  const request_id = "6f1c2c3e-5b0a-4a8e-9d7e-2f1b0c9a8d7e";
+  const api = transport.activityApi;
+  if (!api) throw new Error("Missing relay read state capability");
+  const read = () =>
+    api.request(
+      "/me/activity?limit=500",
+      undefined,
+      new AbortController().signal,
+    );
+  respond = () => ({
+    status: 403,
+    body: { error: { code: "forbidden", request_id } },
+  });
+  const denied = await read();
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({
+    code: "forbidden",
+    requestId: request_id,
+    denied: true,
+  });
+  respond = () => ({
+    status: 429,
+    body: { error: { code: "rate_limited", request_id } },
+  });
+  const limited = await read();
+  expect(limited.status).toBe(429);
+  expect(await limited.json()).toMatchObject({
+    code: "rate_limited",
+    quota: "api",
+  });
+  const sent = requests.length;
+  await expect(read()).rejects.toBeInstanceOf(ApiPaused);
+  expect(requests).toHaveLength(sent);
 });

@@ -78,6 +78,7 @@ export function IdentityBadge({
   const details = useRef<HTMLElement>(null);
   const [overflowing, setOverflowing] = useState(false);
   useLayoutEffect(() => {
+    if (!back) return;
     const element = details.current;
     if (!element) return;
     const measure = () =>
@@ -87,10 +88,25 @@ export function IdentityBadge({
       typeof ResizeObserver === "undefined"
         ? undefined
         : new ResizeObserver(measure);
-    // Content can grow without changing the bounded scrollport's own size.
-    for (const box of [element, ...element.children]) observer?.observe(box);
-    return () => observer?.disconnect();
-  });
+    const observeAll = () => {
+      observer?.disconnect();
+      // Content can grow without changing the bounded scrollport's own size.
+      for (const box of [element, ...element.children]) observer?.observe(box);
+    };
+    observeAll();
+    const mutations =
+      typeof MutationObserver === "undefined"
+        ? undefined
+        : new MutationObserver(() => {
+            observeAll();
+            measure();
+          });
+    mutations?.observe(element, { childList: true });
+    return () => {
+      mutations?.disconnect();
+      observer?.disconnect();
+    };
+  }, [back]);
   const tilt = useIdentityTilt();
   const { x: pointerX, y: pointerY, reducedMotion } = tilt;
   return (

@@ -4,18 +4,29 @@ import {
 } from "../../features/messages/composer-session";
 import {
   allowsOutsideMentions,
+  directMessageAddsAgents,
   mentionChannel,
   outsideMentionReferences,
 } from "../../features/messages/mention-admission";
 import type { MentionRecipient } from "../../features/messages/mention-draft";
 import type { MentionRoster } from "../../features/messages/draft-mention-roster";
 import type { Agent } from "../../features/agents/service";
-import { mentionCandidates } from "./mention-candidates";
+import {
+  elsewhereMatches,
+  mentionCandidates,
+  offeredElsewhere,
+} from "./mention-candidates";
 import { continuingNames } from "./mention-ranking";
 import { namedCandidates, spaceMention } from "./use-mention-choices";
 import { teamBlocksSpace } from "./use-team-mentions";
 import { MENTION_RESOLVE_TIMEOUT_MS } from "../../features/conversation/completion";
 import { searchable } from "../../shared/search-debounce";
+import {
+  namesPending,
+  rememberVerified,
+  verifiedName,
+  withVerifiedNames,
+} from "../../features/profiles/useVerifiedNames";
 import {
   PROFILE_CACHE_BASE,
   profileRosterRoom,
@@ -23,6 +34,7 @@ import {
 import {
   fetchMentionDirectoryPage,
   type MentionDirectoryPage,
+  withCurrentHandles,
 } from "./useMentionDirectory";
 
 /** What the chooser knew about its destination when Space was typed. */
@@ -34,8 +46,10 @@ export type SpaceMentionScope = {
   selected: readonly MentionRecipient[];
   /** Current saved names, also read after asynchronous directory resolution. */
   teamNames?: (() => readonly string[]) | undefined;
-  /** The owner's agents in their other communities, as the chooser offers them. */
+  /** The owner's agents in their other communities (`Agents.joinable()`). */
   elsewhere?: readonly Pick<Agent, "pubkey" | "name" | "relay">[] | undefined;
+  /** The page's `FixedDirectMessage`, where a tag adds no one. */
+  fixed?: string | undefined;
 };
 
 /**
@@ -44,8 +58,8 @@ export type SpaceMentionScope = {
  * text to prose; or, when only longer known names continue the name over the
  * complete choice set, those names, each resolvable under the same rule
  * (`continued`). The words typed after the chip may complete one of them, and
- * the host asks that one. A truncated page, a namesake, a team block, a DM
- * outsider, any failure, the caller's abort or the timeout is null.
+ * the host asks that one. A truncated page, a namesake, a team block, a
+ * person outside a DM, any failure, the caller's abort or the timeout is null.
  */
 export type SpaceMentionResolution =
   | MentionRecipient
@@ -98,6 +112,7 @@ async function resolve(
     selected,
     elsewhere,
     teamNames,
+    fixed,
   }: SpaceMentionScope,
   name: string,
   signal: AbortSignal,
@@ -129,14 +144,26 @@ async function resolve(
         "background",
       )
       .catch(() => {});
-  if (invite) {
+  // The chooser holds the owner's agents from other communities until a
+  // complete read lists the owner's agents here, for a name one of them
+  // matches; invited agents may be partial.
+  const elsewhereNamed = elsewhereMatches(
+    session,
+    channelId,
+    inviteAgents,
+    roster,
+    elsewhere,
+    fixed,
+    name,
+  );
+  if (invite || elsewhereNamed) {
     const release = session.agentChoices.retain();
     try {
       session.agentChoices.ensure(true);
       await settled(
         session.agentChoices.subscribe,
         session.agentChoices.snapshot,
-        (agents) => !agents.pending || agents.status === "ready",
+        (agents) => !agents.pending || (invite && agents.status === "ready"),
         signal,
       );
     } finally {
@@ -146,21 +173,24 @@ async function resolve(
   const kit = fullSession(session)?.channelKit;
   if (teamBlocksSpace(kit?.snapshot() ?? { entries: [] }, name, teamNames?.()))
     return null;
-  const local = new Set(
-    mentionCandidates(
-      session,
-      channelId,
-      inviteAgents,
-      roster,
-      undefined,
-      elsewhere,
-    ).map((c) => c.recipient.pubkey),
-  );
   const profiles = session.profiles.snapshot();
   const unnamed = session.profiles.unnamed?.();
   const missingNames = channel?.members?.some(
     (key) => !profiles.has(key) && !unnamed?.has(key),
   );
+  // Directory people named as the chooser names them: by the verified names
+  // the shared profiles or lookups hold now.
+  const named = (people: MentionDirectoryPage["people"]) =>
+    withVerifiedNames(
+      withCurrentHandles(session, people),
+      new Map(
+        people.flatMap(({ pubkey }) => {
+          const verified = verifiedName(session.profiles, pubkey);
+          return verified ? [[pubkey, verified] as const] : [];
+        }),
+      ),
+      session.profiles.snapshot(),
+    );
   const decide = (
     people: MentionDirectoryPage["people"],
     complete: boolean,
@@ -170,14 +200,32 @@ async function resolve(
       teamBlocksSpace(kit?.snapshot() ?? { entries: [] }, query, teamNames?.())
     )
       return null;
+    // Someone not yet named may be a namesake, as when a read failed or the
+    // authority changed since it.
+    if (namesPending(session, people)) return null;
+    // Read when deciding, as the chooser does on each render: a library read
+    // that lands during the directory lookup offers its agents here too.
+    const offered = offeredElsewhere(session, elsewhere, query);
+    const local = new Set(
+      mentionCandidates(
+        session,
+        channelId,
+        inviteAgents,
+        roster,
+        undefined,
+        offered,
+        fixed,
+      ).map((c) => c.recipient.pubkey),
+    );
     const choices = namedCandidates(
       session,
       channelId,
       inviteAgents,
       roster,
       selected,
-      people,
-      elsewhere,
+      named(people),
+      offered,
+      fixed,
     );
     const pubkey = spaceMention(choices, local, query, {
       pending: false,
@@ -186,11 +234,12 @@ async function resolve(
     });
     const choice = choices.find((c) => c.recipient.pubkey === pubkey);
     if (choice) {
-      // A DM adds nobody and a Solo chat only the viewer's agents, and the
-      // chooser row that says "Will not be notified" was never shown: a chip
-      // must not promise a notification.
+      // A DM adds only agents and a Solo chat only the viewer's agents, and
+      // the chooser row that says "Will not be notified" was never shown: a
+      // chip must not promise a notification.
       if (
         !members.includes(choice.recipient.pubkey) &&
+        !(choice.agent && directMessageAddsAgents(session, channel, fixed)) &&
         outsideMentionReferences(
           channel,
           session.agentChoices.snapshot().identities,
@@ -198,7 +247,9 @@ async function resolve(
         )
       )
         return null;
-      return choice.recipient;
+      return choice.agent
+        ? { ...choice.recipient, agent: true }
+        : choice.recipient;
     }
     if (!complete) return null;
     // Over the complete set a longer name is the first thing the rule checks,
@@ -218,6 +269,9 @@ async function resolve(
   // directory, as it does in the chooser.
   const direct = decide([], false, name);
   if (direct) return direct;
+  // A failed read keeps them held, and directory people with them: the full
+  // choice set stays unknown, as in the chooser.
+  if (elsewhereNamed && !session.agentChoices.snapshot().complete) return null;
   // Where outside people only become references, the directory still names
   // namesakes of members, as the chooser shows them.
   const outside =
@@ -230,6 +284,23 @@ async function resolve(
   const page = await fetchMentionDirectoryPage(session, name, signal);
   // A truncated page may hide a namesake, as it does for Space in the chooser.
   if (signal.aborted || page.more) return null;
+  // Namesakes are checked under the verified names the chooser shows. The
+  // answers are kept where the chooser finds them, so a retry reads nothing.
+  if (namesPending(session, page.people)) {
+    const shared = session.profiles.snapshot();
+    const unverified = page.people.flatMap(({ pubkey, isAgent }) =>
+      isAgent ||
+      shared.get(pubkey)?.verified ||
+      session.profiles.verifiedHeld?.(pubkey)
+        ? []
+        : [pubkey],
+    );
+    const revision = session.profiles.verifiedRevision?.() ?? 0;
+    const lookup = await session.directMessages.verified?.(unverified, signal);
+    if (signal.aborted) return null;
+    if (lookup)
+      rememberVerified(session.profiles, lookup, unverified, revision);
+  }
   return decide(page.people, true, name);
 }
 

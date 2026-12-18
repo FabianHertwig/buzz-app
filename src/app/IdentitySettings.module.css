@@ -81,6 +81,34 @@
   gap: var(--space-3);
   margin-left: auto;
 }
+/* Recent sign-in events: a closed disclosure under the account's actions.
+   Each label leads; its time sits beside it, or wraps below when the row is
+   narrow or the text is enlarged; any detail takes its own line. */
+.signInEvents {
+  min-width: 0;
+  padding-inline: var(--space-4);
+  overflow-wrap: anywhere;
+}
+.signInEvents summary {
+  width: fit-content;
+  cursor: pointer;
+}
+.signInEventList {
+  display: grid;
+  gap: var(--space-half);
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.signInEvent {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: var(--space-3);
+}
+.signInEventDetail {
+  flex-basis: 100%;
+}
 .accountCard {
   display: grid;
   min-width: 0;

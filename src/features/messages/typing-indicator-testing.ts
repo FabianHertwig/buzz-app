@@ -24,7 +24,7 @@ export function fixture() {
       listeners.delete(listener);
     };
   };
-  const profiles = new Map([
+  let profiles: ReadonlyMap<string, object> = new Map([
     [agent, { name: "Agent" }],
     [human, { name: "Human" }],
     [
@@ -38,12 +38,18 @@ export function fixture() {
     { id: root, content: "First task" },
     { id: secondRoot, content: "Second task" },
   ];
-  const ensure = vi.fn();
+  const ensure = vi.fn(async (..._args: unknown[]) => {});
+  let evictions = 0;
   const session = {
     viewer: "viewer",
     typing: { snapshot: () => typing, subscribe },
     agentActivity: { snapshot: () => activity, subscribe },
-    profiles: { snapshot: () => profiles, subscribe, ensure },
+    profiles: {
+      snapshot: () => profiles,
+      subscribe,
+      ensure,
+      evictions: () => evictions,
+    },
     agentChoices: { snapshot: () => library, subscribe },
     channels: {
       window: () => ({ rows }),
@@ -54,6 +60,18 @@ export function fixture() {
   return {
     session,
     ensure,
+    evict() {
+      act(() => {
+        evictions += 1;
+        for (const listener of listeners) listener();
+      });
+    },
+    publishProfile(pubkey: string, profile: object) {
+      act(() => {
+        profiles = new Map([...profiles, [pubkey, profile]]);
+        for (const listener of listeners) listener();
+      });
+    },
     update(entries: readonly TypingEntry[], patch: Partial<Snapshot> = {}) {
       act(() => {
         typing = entries;

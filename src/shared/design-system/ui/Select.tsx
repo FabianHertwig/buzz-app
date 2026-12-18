@@ -1,5 +1,6 @@
 import { PreferenceRow } from "./PreferenceRow";
 import {
+  type ComponentProps,
   Fragment,
   useId,
   useLayoutEffect,
@@ -10,6 +11,16 @@ import { Field } from "./Field";
 import { Select as BaseSelect } from "@base-ui/react/select";
 import { CheckIcon, CaretDownIcon } from "../icons/index";
 import { Button } from "./Button";
+import {
+  bool,
+  derive,
+  node,
+  oneOf,
+  pluginProps,
+  records,
+  str,
+  valueFn,
+} from "../plugin-props";
 
 export type SelectGroup = {
   label: string;
@@ -321,3 +332,41 @@ export function Select({
     control
   );
 }
+
+function pluginOptions(value: unknown): SelectGroup["options"] {
+  return records(value).flatMap((option) => {
+    const value = str(option.value);
+    const label = str(option.label);
+    if (value === undefined || label === undefined) return [];
+    return [
+      {
+        value,
+        label,
+        description: node(option.description),
+        disabled: option.disabled === true,
+      },
+    ];
+  });
+}
+
+export const plugin = pluginProps<ComponentProps<typeof Select>>()({
+  label: str.or(""),
+  value: str.or(""),
+  onValueChange: valueFn.or(() => {}),
+  // Grouped options win, even when empty; otherwise one unlabelled group of `options`.
+  groups: derive(["groups", "options"], (props): SelectGroup[] =>
+    Array.isArray(props.groups)
+      ? records(props.groups).map((group) => ({
+          label: str(group.label) ?? "",
+          separator: group.separator === true,
+          options: pluginOptions(group.options),
+        }))
+      : [{ label: "", options: pluginOptions(props.options) }],
+  ),
+  variant: oneOf("field", "preference", "compact").or("field"),
+  description: node,
+  error: node,
+  disabled: bool.or(false),
+  placeholder: str,
+  name: str,
+});

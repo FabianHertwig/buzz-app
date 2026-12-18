@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SessionUsage } from "../../features/agents/service";
+import { withRevision } from "../../features/agents/session-usage";
 import { manifestProcesses } from "./claude-testing";
 import { readUsage, sessionUsage } from "./usage";
 
@@ -497,22 +499,23 @@ it("reads again only the files changed since the last read", async () => {
     join(project, "one.jsonl"),
     `\n${reply(2000, "m3", usage(7, 8))}`,
   );
+  const previousTime = new Date(Math.floor(Date.now() / 1000) * 1000);
+  utimesSync(join(project, "one.jsonl"), previousTime, previousTime);
   const [one] = await read();
-  expect(reads).toEqual(["one.jsonl"]);
+  expect(new Set(reads)).toEqual(new Set(["one.jsonl"]));
   expect(one?.observations.map((entry) => entry.tokens.input)).toEqual([
     1, 7, 3,
   ]);
-  // Until it is older than a listing looks back, it is read on every open.
-  const then = new Date(Date.now() - 2 * HOUR);
-  utimesSync(join(project, "one.jsonl"), then, then);
   reads.length = 0;
   // Sessions started since: only the agent's own is read.
   write("two.jsonl", `${threadPrompt()}\n${reply(HOUR, "m2", usage(5, 6))}`);
   write("theirs-too.jsonl", threadPrompt(other));
   expect(await ids()).toEqual(["two", "one"]);
   expect(reads).toEqual(["two.jsonl"]);
-  // A transcript deleted since is gone, not remembered.
+  // A transcript deleted since is remembered, subagents included.
+  rmSync(join(project, "one.jsonl"));
   rmSync(join(project, "one/subagents/agent-x.jsonl"));
+  reads.length = 0;
   const sessions = await readUsage(
     host,
     "~/.buzz",
@@ -521,39 +524,361 @@ it("reads again only the files changed since the last read", async () => {
     0,
     new AbortController().signal,
   );
-  expect(sessions.find((session) => session.id === "one")?.gaps).toEqual([
-    "A subagent’s transcript is gone",
+  const kept = sessions.find((session) => session.id === "one");
+  expect(kept?.gaps).toEqual([]);
+  expect(kept?.observations.map((entry) => entry.tokens.input)).toEqual([
+    1, 7, 3,
   ]);
+  expect(reads).toEqual([]);
+  // The same path again, as if it only grew: read whole, since where the
+  // deleted file's read stopped is not kept with its usage.
+  write(
+    "one.jsonl",
+    `${threadPrompt()}\n${spawned}\n${reply(1000, "m1", usage(1, 2))}\n${reply(2000, "m3", usage(7, 8))}\n${reply(3000, "m4", usage(9, 9))}\n`,
+  );
+  utimesSync(join(project, "one.jsonl"), previousTime, previousTime);
+  expect((await read()).map(inputs)).toEqual([[5], [1, 7, 9, 3]]);
+  expect(reads).toEqual(["one.jsonl"]);
 });
 
-it("reads everything again after the clock is set back", async () => {
+/** A transcript in a new home, each write moving its time as the listing
+ * sees a change by it; each `read` is checked against a whole read of it. */
+function growingTranscript() {
   home = mkdtempSync(join(tmpdir(), "claude-usage-"));
-  const file = join(home, ".claude/projects/-Users-me--buzz/one.jsonl");
-  mkdirSync(dirname(file), { recursive: true });
-  const old = (path: string) => {
-    const then = new Date(Date.now() - 2 * HOUR);
-    utimesSync(path, then, then);
+  const project = join(home, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  const path = join(project, "one.jsonl");
+  const host = desktop(home);
+  let written = Date.now() - HOUR;
+  const write = (change: (path: string) => void) => {
+    change(path);
+    written += 1000;
+    utimesSync(path, new Date(written), new Date(written));
   };
-  writeFileSync(file, `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`);
-  old(file);
-  const reads: string[] = [];
-  const host = desktop(home, reads);
-  const read = () =>
-    readUsage(host, "~/.buzz", agent, [], 0, new AbortController().signal);
+  const read = async (standalone: string[] = []) => {
+    const found = await readUsage(
+      host,
+      "~/.buzz",
+      agent,
+      [],
+      0,
+      new AbortController().signal,
+      standalone,
+    );
+    const whole = sessionUsage(
+      "one",
+      readFileSync(path, "utf8"),
+      new Map(),
+      agent,
+      false,
+      standalone.length > 0,
+    );
+    // The same as a read of the whole file, revision included.
+    expect(found).toEqual(whole ? [await withRevision(whole)] : []);
+    return found[0];
+  };
+  return { host, write, read };
+}
+
+it("reads a growing transcript on from where it stopped, and whole again once rewritten", async () => {
+  const { host, write, read } = growingTranscript();
+  const opening = `${threadPrompt()}\n${JSON.stringify({
+    type: "user",
+    timestamp: at(500),
+    message: { role: "user", content: "x".repeat(8000) },
+  })}`;
+  const second = reply(2000, "m2", usage(3, 4));
+  write((path) =>
+    writeFileSync(
+      path,
+      `${opening}\n${reply(1000, "m1", usage(1, 2))}\n${second.slice(0, 40)}`,
+    ),
+  );
+  const first = await read();
+  expect(await read()).toBe(first);
+  // Its partial line finished, a streamed request's usage repeated, a line
+  // that is not JSON, and a partial line again.
+  write((path) =>
+    appendFileSync(
+      path,
+      `${second.slice(40)}\n${reply(3000, "m1", usage(5, 6))}\n{oops\n${reply(4000, "m4", usage(7, 8)).slice(0, 30)}`,
+    ),
+  );
+  const grown = await read();
+  expect(host.native.readFile).toHaveBeenCalledTimes(1);
+  expect(inputs(grown)).toEqual([5, 3]);
+  expect(grown?.gaps).toEqual(["1 transcript line unreadable"]);
+  // Rewritten shorter, then rewritten as long with other usage before where
+  // the last read stopped: each is read whole.
+  write((path) =>
+    writeFileSync(path, `${opening}\n${reply(1000, "m1", usage(9, 9))}\n`),
+  );
   await read();
-  // Written while the clock was ahead, so older than any later window.
-  appendFileSync(file, `\n${reply(2000, "m2", usage(3, 4))}`);
-  old(file);
-  reads.length = 0;
-  const now = Date.now();
-  const clock = vi.spyOn(Date, "now").mockReturnValue(now - HOUR);
-  try {
-    const [one] = await read();
-    expect(reads).toEqual(["one.jsonl"]);
-    expect(one?.observations).toHaveLength(2);
-  } finally {
-    clock.mockRestore();
-  }
+  write((path) =>
+    writeFileSync(
+      path,
+      `${opening}\n${reply(1000, "m1", usage(8, 8))}\n${reply(5000, "m5", usage(2, 2))}\n`,
+    ),
+  );
+  expect(inputs(await read())).toEqual([8, 2]);
+  expect(host.native.readFile).toHaveBeenCalledTimes(3);
+
+  // A replacement can preserve both ends of the old prefix and still rewrite
+  // usage in the middle before it appends more data.
+  const pad = `${JSON.stringify({ type: "padding", text: "x".repeat(8192) })}\n`;
+  const history = `${opening}\n${pad}${reply(2000, "m2", usage(3, 4))}\n${pad}`;
+  write((path) => writeFileSync(path, history));
+  await read();
+  write((path) => {
+    const rewritten = history.replace(
+      reply(2000, "m2", usage(3, 4)),
+      reply(2000, "m2", usage(8, 4)),
+    );
+    writeFileSync(
+      `${path}.replacement`,
+      `${rewritten}${reply(6000, "m6", usage(7, 1))}\n`,
+    );
+    renameSync(`${path}.replacement`, path);
+  });
+  expect(inputs(await read())).toEqual([8, 7]);
+  expect(host.native.readFile).toHaveBeenCalledTimes(5);
+});
+
+it("reads a growing transcript on from its first prompt's start, not a later prompt's", async () => {
+  const { host, write, read } = growingTranscript();
+  // A first prompt without Buzz context.
+  const prompt = JSON.stringify({
+    type: "user",
+    timestamp: at(0),
+    message: { role: "user", content: "x".repeat(8000) },
+  });
+  write((path) =>
+    writeFileSync(path, `${prompt}\n${reply(1000, "m1", usage(1, 2))}\n`),
+  );
+  await read(["one"]);
+  // A later prompt with Buzz context does not make it a Buzz session.
+  const later = `${threadPrompt()}\n${reply(2000, "m2", usage(3, 4))}\n`;
+  write((path) => appendFileSync(path, later));
+  expect(inputs(await read(["one"]))).toEqual([1, 3]);
+  expect(host.native.readFile).toHaveBeenCalledTimes(1);
+  expect(await read()).toBeUndefined();
+});
+
+it("opens after a restart only the files changed since, and skips old ones", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  const write = (path: string, content: string, ago: number) => {
+    writeFileSync(join(project, path), content);
+    const then = new Date(Date.now() - ago);
+    utimesSync(join(project, path), then, then);
+  };
+  write(
+    "one.jsonl",
+    `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`,
+    HOUR,
+  );
+  write(
+    "two.jsonl",
+    `${threadPrompt()}\n${reply(1000, "m2", usage(3, 4))}`,
+    HOUR,
+  );
+  write(
+    "old.jsonl",
+    `${threadPrompt()}\n${reply(1000, "m0", usage(9, 9))}`,
+    Date.now() - Date.UTC(2026, 8, 1),
+  );
+  const store = new Map<
+    string,
+    Map<string, { stamp: string; value: unknown }>
+  >();
+  const cache = {
+    load: async <T>(harness: string, prefix: string) =>
+      new Map(
+        [...(store.get(harness) ?? [])]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, saved]) => [key, saved as { stamp: string; value: T }]),
+      ),
+    save: (harness: string, key: string, stamp: string, value: unknown) => {
+      const entries = store.get(harness) ?? new Map();
+      entries.set(key, { stamp, value });
+      store.set(harness, entries);
+    },
+  };
+  const since = Date.UTC(2026, 9, 16);
+  const run = async (reads: string[]) => {
+    vi.resetModules();
+    const fresh = await import("./usage");
+    return fresh.readUsage(
+      { ...desktop(base, reads), usage: cache },
+      "~/.buzz",
+      agent,
+      [],
+      since,
+      new AbortController().signal,
+    );
+  };
+  const first: string[] = [];
+  await run(first);
+  expect(first.sort()).toEqual(["one.jsonl", "two.jsonl"]);
+  appendFileSync(
+    join(project, "two.jsonl"),
+    `\n${reply(2000, "m3", usage(5, 6))}`,
+  );
+  const second: string[] = [];
+  const sessions = await run(second);
+  expect(second).toEqual(["two.jsonl"]);
+  expect(sessions.map((session) => session.id).sort()).toEqual(["one", "two"]);
+});
+
+it("searches from its own time when a wider read joins a narrower listing", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  const write = (path: string, id: string, ago: number) => {
+    writeFileSync(
+      join(project, path),
+      `${threadPrompt()}\n${reply(1000, id, usage(1, 2))}`,
+    );
+    const then = new Date(Date.UTC(2026, 9, 16, 9) - ago);
+    utimesSync(join(project, path), then, then);
+  };
+  write("new.jsonl", "m1", 0);
+  const { readUsage: read } = await import("./usage");
+  const host = desktop(base);
+  const since = (ago: number) =>
+    read(
+      host,
+      "~/.buzz",
+      agent,
+      [],
+      Date.UTC(2026, 9, 16, 9) - ago,
+      new AbortController().signal,
+    );
+  await since(100 * HOUR);
+  // Copied in with its old time kept, after the wide read listed.
+  write("old.jsonl", "m0", 50 * HOUR);
+  const [, wide] = await Promise.all([since(2 * HOUR), since(100 * HOUR)]);
+  expect(wide.map((session) => session.id).sort()).toEqual(["new", "old"]);
+});
+
+it("restores each community's cache once, after a read without one, and saves only to the reader's", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(
+    join(project, "one.jsonl"),
+    `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`,
+  );
+  writeFileSync(
+    join(project, "gone.jsonl"),
+    `${threadPrompt()}\n${reply(1000, "m2", usage(3, 4))}`,
+  );
+  const cacheOf = () => {
+    const entries = new Map<string, { stamp: string; value: unknown }>();
+    return {
+      entries,
+      load: async <T>(_harness: string, prefix: string) =>
+        new Map(
+          [...entries]
+            .filter(([key]) => key.startsWith(prefix))
+            .map(([key, saved]) => [key, saved as { stamp: string; value: T }]),
+        ),
+      save: (_harness: string, key: string, stamp: string, value: unknown) => {
+        entries.set(key, { stamp, value });
+      },
+    };
+  };
+  const ours = cacheOf();
+  const theirs = cacheOf();
+  let module = await import("./usage");
+  let host = desktop(base);
+  const read = (cache?: ReturnType<typeof cacheOf>) =>
+    module.readUsage(
+      { ...host, ...(cache ? { usage: cache } : {}) },
+      "~/.buzz",
+      agent,
+      [],
+      0,
+      new AbortController().signal,
+    );
+  await read(ours);
+  rmSync(join(project, "gone.jsonl"));
+  // After a restart, a transcript read first, without a cache.
+  vi.resetModules();
+  module = await import("./usage");
+  host = desktop(base);
+  await read();
+  const ids = async (cache?: ReturnType<typeof cacheOf>) =>
+    (await read(cache)).map((session) => session.id).sort();
+  expect(await ids(ours)).toEqual(["gone", "one"]);
+  const saved = new Map(ours.entries);
+  await read(theirs);
+  appendFileSync(
+    join(project, "one.jsonl"),
+    `\n${reply(2000, "m3", usage(5, 6))}`,
+  );
+  await read(theirs);
+  expect(ours.entries).toEqual(saved);
+});
+
+it("restores once for agents read together after a restart, reading and saving nothing again", async () => {
+  const base = mkdtempSync(join(tmpdir(), "claude-usage-"));
+  home = base;
+  const project = join(base, ".claude/projects/-Users-me--buzz");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(
+    join(project, "one.jsonl"),
+    `${threadPrompt()}\n${reply(1000, "m1", usage(1, 2))}`,
+  );
+  writeFileSync(
+    join(project, "gone.jsonl"),
+    `${threadPrompt(other)}\n${reply(1000, "m2", usage(3, 4))}`,
+  );
+  const entries = new Map<string, { stamp: string; value: unknown }>();
+  const cache = {
+    // As IndexedDB answers: later.
+    load: async <T>(_harness: string, prefix: string) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return new Map(
+        [...entries]
+          .filter(([key]) => key.startsWith(prefix))
+          .map(([key, saved]) => [key, saved as { stamp: string; value: T }]),
+      );
+    },
+    save: vi.fn(
+      (_harness: string, key: string, stamp: string, value: unknown) => {
+        entries.set(key, { stamp, value });
+      },
+    ),
+  };
+  const run = async (reads: string[]) => {
+    vi.resetModules();
+    const fresh = await import("./usage");
+    const host = { ...desktop(base, reads), usage: cache };
+    const read = (who: string) =>
+      fresh.readUsage(
+        host,
+        "~/.buzz",
+        who,
+        [],
+        0,
+        new AbortController().signal,
+      );
+    return Promise.all([read(agent), read(other)]);
+  };
+  await run([]);
+  rmSync(join(project, "gone.jsonl"));
+  cache.save.mockClear();
+  const reads: string[] = [];
+  const [mine, theirs] = await run(reads);
+  expect(reads).toEqual([]);
+  expect(cache.save).not.toHaveBeenCalled();
+  expect(mine.map((session) => session.id)).toEqual(["one"]);
+  expect(theirs.map((session) => session.id)).toEqual(["gone"]);
 });
 
 it("files a session under the agent its opening context names", async () => {
@@ -681,7 +1006,12 @@ it("starts no more subagent reads once the read is stopped", async () => {
 it("fails rather than undercount when a search fails partway", async () => {
   const native = manifestProcesses(tmpdir());
   native.workspace.mockResolvedValue("/Users/me/.buzz");
-  native.list.mockResolvedValue(["s.jsonl", "t.jsonl"]);
+  native.list.mockResolvedValue(
+    new Map([
+      ["s.jsonl", Date.now()],
+      ["t.jsonl", Date.now()],
+    ]),
+  );
   native.starts.mockResolvedValue({
     found: new Map([["s.jsonl", ["Channel: dm", `Agent: ${agent}`]]]),
     failed: new Map([["t.jsonl", "Permission denied"]]),
@@ -702,6 +1032,18 @@ it("fails rather than undercount when a search fails partway", async () => {
  * `reads` collects the paths read within the project. */
 function desktop(home: string, reads: string[] = []) {
   const native = manifestProcesses(home);
+  const readPage = native.readPage.getMockImplementation();
+  native.readPage.mockImplementation((path, ...range) => {
+    reads.push(path.replace(/^\.\/[^/]+\//, ""));
+    if (!readPage) throw new Error("no page reads");
+    return readPage(path, ...range);
+  });
+  const readVerifiedPage = native.readVerifiedPage.getMockImplementation();
+  native.readVerifiedPage.mockImplementation((path, ...range) => {
+    reads.push(path.replace(/^\.\/[^/]+\//, ""));
+    if (!readVerifiedPage) throw new Error("no verified page reads");
+    return readVerifiedPage(path, ...range);
+  });
   native.readFile.mockImplementation(async (path: string) => {
     reads.push(path.replace(/^~\/\.claude\/projects\/[^/]+\//, ""));
     try {

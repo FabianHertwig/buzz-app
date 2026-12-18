@@ -7,8 +7,10 @@ import {
   useEffect,
   useState,
   type ReactNode,
+  type ComponentProps,
 } from "react";
 import { useReadyImage } from "../useReadyImage";
+import { oneOf, pluginProps, str } from "../plugin-props";
 
 /** The host may supply artwork for recognized sources; unknown images keep normal loading. */
 export const AvatarArtworkContext = createContext<
@@ -147,3 +149,26 @@ export function Avatar({
     </span>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof Avatar>>()({
+  src: str,
+  alt: str.or(""),
+  fallback: str.from("fallback", "alt").or(""),
+  size: oneOf("tiny", "compact", "small", "default", "large", "fill").or(
+    "default",
+  ),
+  shape: oneOf("circle", "squircle").or("circle"),
+  fallbackSurface: oneOf(
+    "subtle",
+    "panel",
+    "accent",
+    "categorical-purple",
+    "categorical-blue",
+    "categorical-green",
+    "categorical-amber",
+  )
+    .from("surface")
+    .or("subtle"),
+  statusBadge: oneOf("online", "away", "offline").from("status"),
+  statusBadgeSize: oneOf("default", "small").from("statusSize").or("default"),
+});

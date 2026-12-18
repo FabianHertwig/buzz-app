@@ -2,7 +2,9 @@ import type { EventTemplate } from "nostr-tools";
 import { byteSize } from "./budget.ts";
 import type { RelayEvent } from "./events.ts";
 
+export const ARTIFACT_RELAY_CONTENT_BYTES = 256 * 1024;
 export const ARTIFACT_MAX_FRAME_BYTES = 512 * 1024;
+export const ARTIFACT_MAX_EVENT_BYTES = ARTIFACT_MAX_FRAME_BYTES - 16;
 export const ARTIFACT_SAVE_LIMIT_ERROR =
   "This revision exceeds the community’s save limit.";
 

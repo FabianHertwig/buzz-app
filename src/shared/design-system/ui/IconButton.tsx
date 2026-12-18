@@ -1,5 +1,6 @@
 import type { ComponentProps, ReactElement } from "react";
 import { Button, type ButtonProps } from "./Button";
+import { bool, element, fn, oneOf, pluginProps, str } from "../plugin-props";
 
 type IconButtonVariant =
   | NonNullable<ButtonProps["variant"]>
@@ -81,3 +82,17 @@ export function IconButton({
     </Button>
   );
 }
+
+/** Without an icon, the adapter shows the name on a plain button. */
+export const plugin = pluginProps<IconButtonProps>()({
+  icon: element,
+  "aria-label": str.or(""),
+  title: str,
+  onClick: fn,
+  variant: oneOf("ghost", "subtle", "prominent", "destructive").or("ghost"),
+  size: oneOf("xs", "sm", "md").or("sm"),
+  loading: bool.or(false),
+  disabled: bool.or(false),
+  "aria-pressed": bool,
+  "aria-expanded": bool,
+});

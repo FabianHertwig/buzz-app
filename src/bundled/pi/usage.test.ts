@@ -243,6 +243,33 @@ it("includes launcherSessionId on SessionUsage only when present on the place", 
   expect(withoutId).not.toHaveProperty("launcherSessionId");
 });
 
+it("reads four conversations at once", async () => {
+  let open = 0;
+  let most = 0;
+  const request = vi.fn(async (method: string) => {
+    open += 1;
+    most = Math.max(most, open);
+    await new Promise((done) => setTimeout(done, 1));
+    open -= 1;
+    return method === "recorded"
+      ? { models: {} }
+      : { entries: [answer(2, usage(1)), ask(1, "hi")] };
+  });
+  const sessions = await readUsage(
+    { request } as never,
+    "agent",
+    Array.from({ length: 10 }, (_, conversation) => ({
+      conversation,
+      channelId: "chan",
+      at: 3000,
+    })),
+    0,
+    new AbortController().signal,
+  );
+  expect(sessions).toHaveLength(10);
+  expect(most).toBe(4);
+});
+
 it("keeps a community usage origin when Activity moves to another source", () => {
   const first = record(1, "first");
   const shared = {

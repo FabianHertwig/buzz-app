@@ -1,15 +1,26 @@
 // The token use of an agent's Claude Code sessions, read from the transcripts
 // Claude Code keeps on this computer. Claude Code owns the files; nothing here
-// writes them. What each file said is kept while the app runs, so a later read
-// opens only the files changed since.
+// writes them. What each file said is kept, so a later read opens only the
+// files changed since, and files older than the read are not opened. A
+// changed file is read on from where its last read stopped while it has only
+// grown, as Claude Code appends to it.
 import { promptSections } from "../../features/agents/activity-transcript";
 import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
-import { limited, withRevision } from "../../features/agents/session-usage";
+import {
+  limited,
+  revisions,
+  type UsageCache,
+  withRevision,
+} from "../../features/agents/session-usage";
+import {
+  readGrowing,
+  type TranscriptTails,
+} from "../../features/agents/transcript-tail";
 import { READ_LIMIT } from "../../buzz-mcp/app-client";
-import { readProject } from "./history";
+import { keep, type Project, readProject } from "./history";
 import type { ClaudeNative } from "./native";
 import { type SessionsPlace, workspaceProject } from "./transcript";
 
@@ -53,12 +64,14 @@ const promptText = (content: unknown) =>
         .map((block) => str(object(block)?.text))
         .join("\n");
 
+/** Whether the entry is a prompt, not one the harness or a subagent made. */
+const prompted = (entry: Json) =>
+  entry.type === "user" && !entry.isMeta && !entry.isSidechain;
+
 /** Where the session started in Buzz and for which agent, from its first
  * prompt's context; undefined when Buzz did not start it. */
 export function buzzStart(entries: readonly Json[]) {
-  const first = entries.find(
-    (entry) => entry.type === "user" && !entry.isMeta && !entry.isSidechain,
-  );
+  const first = entries.find(prompted);
   const context = promptSections(
     promptText(object(first?.message)?.content),
   ).find((section) => section.tag === "context")?.body;
@@ -147,54 +160,90 @@ const spawned = (entries: readonly Json[]) =>
     return /^[\w-]+$/.test(agentId) ? [`agent-${agentId}`] : [];
   });
 
+/** What a digester has taken in so far. */
+type Digesting = {
+  /** Where its first prompt says it was started, once that prompt is read;
+   * the prompt itself is not kept. */
+  opening?: Readonly<{ start: ReturnType<typeof buzzStart> }> | undefined;
+  title?: string | undefined;
+  unreadable: number;
+  times?: { first: number; last: number } | undefined;
+  seen: Map<string, UsageObservation>;
+  unkeyed: Set<string>;
+  names: string[];
+};
+
 /** A file's digest, built from its text in order: whole, or a page of whole
- * lines at a time. */
-function digester() {
-  let first: Json | undefined;
-  let title: string | undefined;
-  let unreadable = 0;
-  let times: { first: number; last: number } | undefined;
-  const seen = new Map<string, UsageObservation>();
-  const unkeyed = new Set<string>();
-  const names: string[] = [];
+ * lines at a time, carrying on from `from` when given. */
+function digester(
+  from?: Readonly<Digesting>,
+  preview?: ReturnType<typeof lines>,
+) {
+  const state: Digesting = {
+    ...from,
+    unreadable: from?.unreadable ?? 0,
+    times: from?.times && { ...from.times },
+    seen: new Map(from?.seen),
+    unkeyed: new Set(from?.unkeyed),
+    names: [...(from?.names ?? [])],
+  };
+  let digest: Digest | undefined;
+  const add = ({ entries, unreadable }: ReturnType<typeof lines>) => {
+    if (!entries.length && !unreadable) return;
+    digest = undefined;
+    state.unreadable += unreadable;
+    for (const entry of entries) {
+      state.opening ??= prompted(entry)
+        ? { start: buzzStart([entry]) }
+        : undefined;
+      const at = Date.parse(str(entry.timestamp));
+      if (at > 0) {
+        state.times ??= { first: at, last: at };
+        state.times.first = Math.min(state.times.first, at);
+        state.times.last = Math.max(state.times.last, at);
+      }
+      if (entry.type === "ai-title" && str(entry.aiTitle).trim())
+        state.title = str(entry.aiTitle).trim();
+    }
+    observe(entries, state.seen, state.unkeyed);
+    state.names.push(...spawned(entries));
+  };
+  if (preview) add(preview);
   return {
     add(text: string) {
-      const read = lines(text);
-      unreadable += read.unreadable;
-      for (const entry of read.entries) {
-        if (entry.type === "user" && !entry.isMeta && !entry.isSidechain)
-          first ??= entry;
-        const at = Date.parse(str(entry.timestamp));
-        if (at > 0) {
-          times ??= { first: at, last: at };
-          times.first = Math.min(times.first, at);
-          times.last = Math.max(times.last, at);
-        }
-        if (entry.type === "ai-title" && str(entry.aiTitle).trim())
-          title = str(entry.aiTitle).trim();
-      }
-      observe(read.entries, seen, unkeyed);
-      names.push(...spawned(read.entries));
+      add(lines(text));
     },
     /** Counts a line left unread. */
     skip() {
-      unreadable += 1;
+      state.unreadable += 1;
+      digest = undefined;
+    },
+    /** A valid final line counts for this read. Apply it to a snapshot until
+     * it is terminated, so the next read can process it again. */
+    preview(text: string) {
+      const read = lines(text);
+      if (!read.entries.length) return undefined;
+      return digester(state, read);
     },
     digest(): Digest {
-      return {
-        start: buzzStart(first ? [first] : []),
+      const { opening, title, unreadable, times, seen, unkeyed, names } = state;
+      digest ??= {
+        start: opening?.start,
         ...(title ? { title } : {}),
         unreadable,
-        ...(times && { times }),
-        observations: [...seen].map(
+        ...(times && { times: { ...times } }),
+        observations: Array.from(
+          seen,
           ([key, value]) =>
             [unkeyed.has(key) ? undefined : key, value] as const,
         ),
-        spawned: names,
+        spawned: [...names],
       };
+      return digest;
     },
   };
 }
+type Digester = ReturnType<typeof digester>;
 
 function digest(file: string): Digest {
   const digesting = digester();
@@ -331,6 +380,8 @@ export function sessionUsage(
 
 export type UsageHost = Readonly<{
   native: ClaudeNative;
+  /** Where what the files said is kept across restarts. */
+  usage?: UsageCache;
 }>;
 
 const reader = limited(READERS);
@@ -341,6 +392,48 @@ const gone = (error: unknown) => {
   if (/no such file/i.test(message(error))) return undefined;
   throw error;
 };
+
+type Stops = TranscriptTails<Digester>;
+/** Per project, where the latest read of each transcript stopped. */
+const tails = new WeakMap<Project, Stops>();
+/** Each session as combined from its files' digests, by agent. */
+const combined = revisions<Omit<SessionUsage, "revision"> | undefined>();
+const revised = revisions<SessionUsage>();
+
+/** The digest of the transcript at `path` in `project`: read on from where
+ * its last read stopped, kept in `stops`, when the file only grew since;
+ * otherwise read whole. */
+async function readTranscript(
+  native: ClaudeNative,
+  project: string,
+  path: string,
+  stops: Stops,
+) {
+  try {
+    const read = await readGrowing(stops, path, {
+      readPage: (start, end, hash) =>
+        native.readVerifiedPage(
+          `./${project}/${path}`,
+          "~/.claude/projects",
+          start,
+          end,
+          hash,
+        ),
+      readWhole: () => native.readFile(`~/.claude/projects/${project}/${path}`),
+      limit: READ_LIMIT,
+      unread: digester,
+      readOn: (state, text, complete) => {
+        if (!complete) return state.preview(text) ?? state;
+        state.add(text);
+        return state;
+      },
+    });
+    return read.digest();
+  } catch (error) {
+    if (!/larger than 50 MB/.test(message(error))) return gone(error);
+  }
+  return digestPages(native, `./${project}/${path}`).catch(gone);
+}
 
 /** The agent's Buzz sessions in its workspace's Claude Code history, active
  * since `since`. `saved` are the session ids this app saved for it, and
@@ -354,10 +447,13 @@ export async function readUsage(
   signal: AbortSignal,
   standalone: readonly string[] = [],
 ): Promise<SessionUsage[]> {
-  const { native } = host;
+  const { native, usage } = host;
   const project = await workspaceProject(native, workspace, signal);
   if (!project) return [];
-  const current = await readProject(native, project);
+  const current = await readProject(native, project, {
+    since,
+    ...(usage && { usage }),
+  });
   signal.throwIfAborted();
   // A session it could not search may be the agent's: fail, not undercount.
   if (current.incomplete) throw current.incomplete;
@@ -368,22 +464,17 @@ export async function readUsage(
     new Set(ids.filter((id) => /^[\w-]+$/.test(id)).map((id) => `${id}.jsonl`));
   const savedNames = names(saved);
   const standaloneNames = names(standalone);
+  const stops: Stops = tails.get(current) ?? new Map();
+  tails.set(current, stops);
+  // A deleted file's digest is kept, but it is not read again.
+  for (const path of stops.keys())
+    if (!current.listed?.has(path)) stops.delete(path);
   const read = (path: string) => {
     let pending = current.digests.get(path);
     if (pending) return pending;
-    pending = reader(async () => {
-      try {
-        return digest(
-          new TextDecoder().decode(
-            await native.readFile(`~/.claude/projects/${project}/${path}`),
-          ),
-        );
-      } catch (error) {
-        if (!/larger than 50 MB/.test(message(error))) return gone(error);
-      }
-      return digestPages(native, `./${project}/${path}`).catch(gone);
-    });
+    pending = reader(() => readTranscript(native, project, path, stops));
     current.digests.set(path, pending);
+    keep(current, project, path, pending, usage);
     // A failed read is tried again next time.
     pending.catch(() => {
       if (current.digests.get(path) === pending) current.digests.delete(path);
@@ -397,9 +488,20 @@ export async function readUsage(
   const worker = async () => {
     for (let name = queue.shift(); name; name = queue.shift()) {
       signal.throwIfAborted();
+      const id = name.slice(0, -".jsonl".length);
+      // Files last written before `since` hold nothing since: they are opened
+      // only for a wider read.
+      const files = [name, ...(current.subagents.get(id) ?? [])];
+      if (
+        files.every(
+          (path) =>
+            !current.digests.has(path) &&
+            (current.files.get(path) ?? -Infinity) < since,
+        )
+      )
+        continue;
       const main = await read(name);
       if (!main) continue;
-      const id = name.slice(0, -".jsonl".length);
       const subagents = new Map<string, Digest | undefined>();
       for (const path of current.subagents.get(id) ?? []) {
         signal.throwIfAborted();
@@ -408,16 +510,18 @@ export async function readUsage(
           await read(path),
         );
       }
-      const session = combine(
-        id,
+      const saved = savedNames.has(name);
+      const alone = standaloneNames.has(name);
+      // The same digests make the same session: it is not combined or
+      // revised again.
+      const session = await combined(
         main,
-        subagents,
         agent,
-        savedNames.has(name),
-        standaloneNames.has(name),
+        [saved, alone, ...[...subagents].flat()],
+        async () => combine(id, main, subagents, agent, saved, alone),
       );
       if (session && session.lastAt >= since)
-        found.push(await withRevision(session));
+        found.push(await revised(session, "", [], () => withRevision(session)));
     }
   };
   await Promise.all(Array.from({ length: READERS }, worker));

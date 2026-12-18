@@ -7,11 +7,11 @@
 //! automatically again.
 use crate::{
     atomic_write, effective_grants, err,
-    imports::{self, PreparedImport, RequiredCommit},
+    imports::{self, Candidate, PreparedImport, RequiredCommit},
     managed::{state, Install, Managed, ManagedPlugin, ManagedSource, ManagedState, Update},
     Catalog, InstallSource, Manager, PluginInfo, Registry, Result,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
@@ -19,6 +19,9 @@ use std::{
 };
 
 const RECEIPT: &str = "managed-automatic.json";
+/// Pinned versions this Buzz refused for needing a newer one, so a later run does
+/// not fetch them again until Buzz itself changes version.
+const NEEDS_NEWER_BUZZ: &str = "managed-needs-newer-buzz.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +139,9 @@ pub(crate) fn apply(
         if !session.attempted.lock().map_err(err)?.insert(pin(&plugin)) {
             continue;
         }
+        if needs_newer_buzz(manager).contains(&pin(&plugin)) {
+            continue;
+        }
         let installed = catalog.plugins.iter().find(|p| p.manifest.id == plugin.id);
         match apply_one(manager, &plugin, installed, plan, fetch) {
             Ok(Some(change)) => changes.push(change),
@@ -202,11 +208,13 @@ fn apply_one(
         .iter()
         .find(|c| c.path == path && c.manifest.id == plugin.id)
         .ok_or("The pinned version is not this plugin")?;
+    if let Err(reason) = candidate.manifest.check_buzz_version(manager.buzz_version) {
+        remember_needs_newer_buzz(manager, &pin(plugin))?;
+        return Err(reason);
+    }
     let expected = match (plan, installed) {
         (Plan::Update, Some(installed)) => {
-            let unchanged = effective_grants(candidate.manifest.host.clone().unwrap_or_default())
-                == effective_grants(installed.manifest.host.clone().unwrap_or_default());
-            if !unchanged || candidate.publisher != installed.publisher {
+            if installed.error.is_some() || !keeps_access_and_publisher(candidate, installed) {
                 return Ok(None);
             }
             Some((installed.revision.clone(), installed.update_source.clone()))
@@ -252,6 +260,54 @@ fn apply_one(
     Ok(prepared
         .install_if(manager, path, check, record)?
         .then_some(change))
+}
+
+/// Whether `candidate` may replace `installed` with no review: it declares the same host
+/// access and has the same publisher, where an unsigned plugin's publisher is none. Signed
+/// policies' automatic updates and [`crate::same_source`] updates share this rule.
+pub(crate) fn keeps_access_and_publisher(candidate: &Candidate, installed: &PluginInfo) -> bool {
+    effective_grants(candidate.manifest.host.clone().unwrap_or_default())
+        == effective_grants(installed.manifest.host.clone().unwrap_or_default())
+        && candidate.publisher == installed.publisher
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct NeedsNewerBuzz {
+    buzz: String,
+    pins: BTreeSet<String>,
+}
+
+/// The pins this Buzz version refused. Empty when Buzz has changed version since,
+/// when it checks no version, or when the record cannot be read.
+fn needs_newer_buzz(manager: &Manager) -> BTreeSet<String> {
+    let Some(buzz) = manager.buzz_version else {
+        return BTreeSet::new();
+    };
+    fs::read(manager.root.join(NEEDS_NEWER_BUZZ))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<NeedsNewerBuzz>(&bytes).ok())
+        .filter(|record| record.buzz == buzz.to_string())
+        .map(|record| record.pins)
+        .unwrap_or_default()
+}
+
+fn remember_needs_newer_buzz(manager: &Manager, pin: &str) -> Result<()> {
+    let Some(buzz) = manager.buzz_version else {
+        return Ok(());
+    };
+    let _lock = manager.lock()?;
+    let mut pins = needs_newer_buzz(manager);
+    if pins.insert(pin.to_owned()) {
+        let record = NeedsNewerBuzz {
+            buzz: buzz.to_string(),
+            pins,
+        };
+        atomic_write(
+            &manager.root.join(NEEDS_NEWER_BUZZ),
+            &serde_json::to_vec(&record).map_err(err)?,
+        )?;
+    }
+    Ok(())
 }
 
 fn read_receipt(manager: &Manager) -> Result<BTreeSet<String>> {
@@ -481,6 +537,47 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_url_updates_respect_the_current_effective_automatic_pin() {
+        let fixture = Fixture::new();
+        let id = "example.one";
+        let old = fixture.artifact(id, "export const value = 1", "");
+        let target = fixture.artifact(id, "export const value = 2", "");
+        let prepare = |(url, sha): &(String, String)| {
+            imports::prepare_url(url, sha, fixture.artifacts.borrow()[url].clone()).unwrap()
+        };
+        let manager = fixture.manager();
+        let first = prepare(&old);
+        first.install(&manager, &first.preview.token, ".").unwrap();
+        fixture.policy(&[(id, &target, AUTO)]);
+        let reviewed = prepare(&target)
+            .review_url_update(
+                &manager,
+                imports::ReviewedUrlUpdate {
+                    id: id.into(),
+                    installed: crate::UrlSource {
+                        url: old.0.clone(),
+                        sha256: old.1.clone(),
+                    },
+                    sha256: target.1.clone(),
+                },
+            )
+            .unwrap();
+        fixture.policy(&[(id, &old, AUTO)]);
+        assert!(reviewed
+            .install(&manager, &reviewed.preview.token, ".")
+            .err()
+            .unwrap()
+            .contains("policy pins a different version"));
+        assert_eq!(info(&manager, id).unwrap().revision, old.1);
+        fixture.unsigned_policy(&[(id, &old, AUTO)]);
+        reviewed
+            .install(&manager, &reviewed.preview.token, ".")
+            .unwrap();
+        assert_eq!(info(&manager, id).unwrap().revision, target.1);
+        assert!(!info(&manager, id).unwrap().enabled);
+    }
+
+    #[test]
     fn a_plugin_the_person_changes_during_the_fetch_is_left_alone() {
         let fixture = Fixture::new();
         let v1 = fixture.artifact("example.one", "export function apply() {} // 1", "");
@@ -501,13 +598,16 @@ mod tests {
     #[test]
     fn updates_to_the_pin_only_while_access_and_publisher_stay_the_same() {
         let fixture = Fixture::new();
-        let v1 = fixture.artifact("example.one", "export function apply() {} // 1", "");
+        let grants = r#","host":{"networkOrigins":["https://api.example.com"],"secrets":[{
+            "id":"api","label":"API","origins":["https://api.example.com"],
+            "header":"authorization","scheme":"Bearer","methods":["GET"]}]}"#;
+        let v1 = fixture.artifact("example.one", "export function apply() {} // 1", grants);
         fixture.policy(&[("example.one", &v1, AUTO)]);
         fixture.apply(&fixture.manager());
         let manager = fixture.manager();
         manager.change("disable", "example.one").unwrap();
 
-        let v2 = fixture.artifact("example.one", "export function apply() {} // 2", "");
+        let v2 = fixture.artifact("example.one", "export function apply() {} // 2", grants);
         fixture.policy(&[("example.one", &v2, AUTO)]);
         let changes = fixture.apply(&manager);
         assert_eq!(changes.len(), 1);
@@ -519,7 +619,7 @@ mod tests {
         let wider = fixture.artifact(
             "example.one",
             "export function apply() {} // 3",
-            r#","host":{"files":true}"#,
+            &grants.replace("GET", r#"GET","POST"#),
         );
         fixture.policy(&[("example.one", &wider, AUTO)]);
         assert!(fixture.apply(&manager).is_empty());
@@ -568,6 +668,32 @@ mod tests {
         assert!(fixture.apply(&fixture.manager()).is_empty());
         assert_eq!(fixture.fetched.borrow().len(), 2, "a new run tries again");
         assert!(!fs::exists(manager.root.join(RECEIPT)).unwrap());
+    }
+
+    #[test]
+    fn a_pin_that_needs_a_newer_buzz_is_not_fetched_again_until_buzz_changes() {
+        let fixture = Fixture::new();
+        let newer = fixture.artifact(
+            "example.one",
+            "export function apply() {}",
+            r#","minBuzzVersion":"2.0.0""#,
+        );
+        fixture.policy(&[("example.one", &newer, AUTO)]);
+        let on = |version: &str| fixture.manager().with_buzz_version(version);
+        assert!(fixture.apply(&on("1.0.0")).is_empty());
+        assert!(fixture.apply(&on("1.0.0")).is_empty());
+        assert_eq!(
+            fixture.fetched.borrow().len(),
+            1,
+            "a later run skips the fetch"
+        );
+        assert!(info(&on("1.0.0"), "example.one").is_none());
+        // Another Buzz version tries again, and one new enough installs it.
+        assert!(fixture.apply(&on("1.1.0")).is_empty());
+        assert_eq!(fixture.fetched.borrow().len(), 2);
+        assert_eq!(fixture.apply(&on("2.0.0")).len(), 1);
+        assert_eq!(fixture.fetched.borrow().len(), 3);
+        assert!(info(&on("2.0.0"), "example.one").is_some());
     }
 
     #[test]

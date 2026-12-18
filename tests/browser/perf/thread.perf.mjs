@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
 import { test, expect, repeats, timeline } from "./runner.mjs";
+import { threadHistory } from "./thread-corpus.mjs";
 import { anchor, expectAnchor, settle, virtuaIdle } from "../timeline.mjs";
 
 // Browser-only: rich content reflows while the real dock animates. The existing
@@ -17,7 +18,7 @@ const replyCount = 120;
 const channelDraft = "Keep this channel draft while reviewing the rich thread.";
 const threadDraft = "Keep this rich thread reply draft after closing.";
 const imagePath = fileURLToPath(
-  new URL("../../../public/shell-gradient.png", import.meta.url),
+  new URL("../../fixtures/attachment-media/portrait.png", import.meta.url),
 );
 const videoPath = fileURLToPath(
   new URL("../../fixtures/message-gallery/assets/sample.mp4", import.meta.url),
@@ -38,17 +39,19 @@ function populate(app) {
     const variants = [
       "Plain text from the review conversation.",
       "**Release notes** with _emphasis_, ~~removed text~~ and `inlineCode()`.",
+      "Image attachment from the review.",
+      "Video attachment from the review.",
       "Follow-ups:\n- [x] check the image\n- [ ] review the clip\n\n| Build | Style | Result |\n| --- | ---: | --- |\n| before | 120 ms | ready |\n| after | 80 ms | ready |",
       "```typescript\nconst results = await loadMessages({ limit: 80 });\nconsole.log(results.length);\n```",
       "> Review feedback\n\nA second paragraph explains the decision.",
       "@Perf Agent 0: [Design notes](https://example.com/design) and https://example.com/review",
-      "Image attachment from the review.",
-      "Video attachment from the review.",
     ];
+    // The first image and video sit right under the unread line, where the
+    // thread opens: what the reader waits for is in the measured view.
     const media =
-      i % 8 === 6
+      i % 8 === 2
         ? ["png", "image/png"]
-        : i % 8 === 7
+        : i % 8 === 3
           ? ["mp4", "video/mp4"]
           : null;
     // Setup's search palette may preview #Alpha, which reads its newest three
@@ -65,7 +68,7 @@ function populate(app) {
           content: `Rich reply ${i}\n${variants[i % variants.length]}`,
           tags: [
             ["h", "alpha"],
-            ...(i % 8 === 5 ? [["p", getPublicKey(authors[0])]] : []),
+            ...(i % 8 === 7 ? [["p", getPublicKey(authors[0])]] : []),
             ...(nested
               ? [
                   ["e", root.id, "", "root"],
@@ -106,7 +109,7 @@ function populate(app) {
     app.histories.get("primary/alpha").push(event);
     summaries.push([event.id, participants.slice(0, 4), 4]);
   }
-  return { root, summaries };
+  return { root, replies, summaries };
 }
 
 async function transitions(dock) {
@@ -123,7 +126,7 @@ async function transitions(dock) {
 for (const phase of ["open", "close", "reopen"])
   for (let i = 1; i <= repeats; i++)
     test(`thread-${phase}-rich sample ${i}`, async ({ page, app, perf }) => {
-      const { root, summaries } = populate(app);
+      const { root, replies, summaries } = populate(app);
       await page.route("**/api/relay/primary/media?**", (route) => {
         const video = decodeURIComponent(route.request().url()).includes(
           ".mp4",
@@ -192,50 +195,49 @@ for (const phase of ["open", "close", "reopen"])
         name: "Reply to thread",
         exact: true,
       });
+      // Reported, never asserted: a build may mount any part of what it loaded.
+      const mounted = () =>
+        history.evaluate((element) => ({
+          mountedRows: element.querySelectorAll("[data-message-id]").length,
+          mountedImages: element.querySelectorAll(
+            '[aria-label="Open image attachment"]',
+          ).length,
+          mountedVideos: element.querySelectorAll("video").length,
+        }));
       async function open() {
+        const asked = app.report.queries.length;
         await trigger.click();
         await expect(history).not.toHaveAttribute("data-positioning");
-        await expect(history.locator("[data-message-id]")).toHaveCount(101);
-        await expect(
-          history.getByRole("link", {
-            name: "Open image attachment",
-            exact: true,
-          }),
-        ).toHaveCount(15);
-        await expect(
-          history.getByRole("button", { name: /^View 1 reply/ }),
-        ).toHaveCount(20);
-        // Dwell observes visible replies. The thread-wide frontier stays behind
-        // the oldest reply, so reopening also pages back to the unread line.
+        // Every reply is unread and dwell reads only the visible ones, so each
+        // opening lands on the unread line above the oldest reply.
+        expect(
+          threadHistory(app, root, replies, asked).complete,
+          "the relay was asked for every page of the thread",
+        ).toBe(true);
         await expect(
           history.locator("[data-new-messages-boundary]"),
         ).toBeInViewport();
+        // Ready is what the reader sees there: an image and a video, loaded.
+        // Media further down the thread is not waited for.
         await expect
           .poll(() =>
             history.evaluate((element) => {
               const bounds = element.getBoundingClientRect();
-              return [...element.querySelectorAll("img")].every((image) => {
-                const box = image.getBoundingClientRect();
-                return (
-                  box.bottom <= bounds.top ||
-                  box.top >= bounds.bottom ||
-                  (image.complete && image.naturalWidth > 0)
-                );
-              });
+              const shown = (selector) =>
+                [...element.querySelectorAll(selector)].filter((node) => {
+                  const box = node.getBoundingClientRect();
+                  return box.bottom > bounds.top && box.top < bounds.bottom;
+                });
+              return (
+                shown('[aria-label="Open image attachment"]').length > 0 &&
+                shown("video").length > 0 &&
+                shown("img, video").every((media) =>
+                  media.tagName === "VIDEO"
+                    ? media.readyState >= 2 && media.videoWidth > 0
+                    : media.complete && media.naturalWidth > 0,
+                )
+              );
             }),
-          )
-          .toBe(true);
-        await expect
-          .poll(() =>
-            history
-              .locator("video")
-              .evaluateAll(
-                (videos) =>
-                  videos.length === 10 &&
-                  videos.every(
-                    (video) => video.readyState >= 2 && video.videoWidth > 0,
-                  ),
-              ),
           )
           .toBe(true);
         await transitions(dock);
@@ -288,10 +290,17 @@ for (const phase of ["open", "close", "reopen"])
       const sample = await perf.measure("alpha", {
         timeoutMs: 30_000,
         act: phase === "close" ? close : open,
+        // Opening is observed in the thread, closing in the channel it leaves.
+        ...(phase === "close"
+          ? {}
+          : {
+              selector: '[aria-label="Thread messages"]',
+              ids: [root.id, ...replies.map((event) => event.id)],
+            }),
         work: {
           phase,
           replyCount,
-          mountedRows: 101,
+          ...(phase === "close" ? await mounted() : {}),
           participants: 12,
           agentParticipants: 8,
           collapsedNestedReplies: 20,
@@ -304,7 +313,8 @@ for (const phase of ["open", "close", "reopen"])
           channelBefore,
         },
       });
-      if (phase === "close") {
+      if (phase !== "close") Object.assign(sample.work, await mounted());
+      else {
         sample.work.channelAtEnd = await channelGeometry();
         await virtuaIdle(page, channel);
         sample.work.channelAfterCheck = await channelGeometry();

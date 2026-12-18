@@ -37,8 +37,11 @@ import {
 } from "../../features/conversation/Conversation";
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import type { ConversationExtensions } from "../../features/conversation/contracts";
-import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
-import { ForwardMessageProvider } from "../../features/messages/ForwardMessage";
+import type {
+  ConversationHostServices,
+  ConversationInteractions,
+} from "../../features/conversation/ConversationHost";
+import { FixedDirectMessage } from "../../features/messages/mention-admission";
 import { useComposerWrites } from "../../features/messages/composer-writes";
 import { LayerReader } from "../../features/messages/LayerReader";
 import {
@@ -354,6 +357,24 @@ export function BestieConversation({
     },
     onCloseTabs: (tabs, entries) => dismissContent(tabs, entries, "main"),
   });
+  const { openConversationLink } = secondary;
+  // The inline thread shares these handlers with the main conversation.
+  const latestLink = useRef({ openConversationLink, channelId: channel.id });
+  useLayoutEffect(() => {
+    latestLink.current = { openConversationLink, channelId: channel.id };
+  });
+  const onOpenLink = useCallback<ConversationInteractions["onOpenLink"]>(
+    (url, origin) => {
+      const { openConversationLink, channelId } = latestLink.current;
+      return openConversationLink(channelId, url, origin);
+    },
+    [],
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: panel availability follows the subscribed list.
+  const canOpenLink = useCallback(
+    (url: string) => !!host.panels.resolve(url),
+    [host, availablePanels],
+  );
   const { readingOnly } = useComposerWrites(session, channel.id, false);
   const composes = composesIn(channel, readingOnly);
   const appliedVisit = useRef<string>(undefined);
@@ -634,12 +655,10 @@ export function BestieConversation({
     />
   );
   return (
-    <ForwardMessageProvider
-      session={session}
-      scope={scope}
-      navigation={host.navigation}
-    >
-      <LinkThreadTabContext value={secondary.openLinkedThread}>
+    <LinkThreadTabContext value={secondary.openLinkedThread}>
+      {/* Bestie is a one-to-one chat: a tag here adds no one, and people
+          add to the DM itself. */}
+      <FixedDirectMessage value={channel.id}>
         <ConversationChannel
           session={session}
           scope={scope}
@@ -647,10 +666,10 @@ export function BestieConversation({
           channel={channel}
           channelName={channel.name || bestie}
           active
+          navigation={host.navigation}
           interactions={{
-            onOpenLink: (url, origin) =>
-              secondary.openConversationLink(channel.id, url, origin),
-            canOpenLink: (url) => !!host.panels.resolve(url),
+            onOpenLink,
+            canOpenLink,
             onOpenMediaReview: media.open,
           }}
           mediaReview={media.review}
@@ -782,6 +801,7 @@ export function BestieConversation({
                                   <InlineThreadSheet
                                     key={inlineThread}
                                     session={session}
+                                    channelId={channel.id}
                                     channel={channel}
                                     rootId={inlineThread}
                                     messageId={inline?.inlineMessage}
@@ -852,7 +872,7 @@ export function BestieConversation({
             </span>
           </section>
         </ConversationChannel>
-      </LinkThreadTabContext>
-    </ForwardMessageProvider>
+      </FixedDirectMessage>
+    </LinkThreadTabContext>
   );
 }

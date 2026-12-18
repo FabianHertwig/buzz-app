@@ -1,0 +1,23 @@
+name: Restore and save Rust cache
+description: Restore and save Swatinem/rust-cache keyed on the virtual workspace root Cargo.toml.
+inputs:
+  key:
+    description: Job-specific cache key prefix
+    required: true
+  save-if:
+    description: Whether to save the cache after the job
+    default: "true"
+  cache-all-crates:
+    description: Passed through to Swatinem/rust-cache
+    default: "false"
+runs:
+  using: composite
+  steps:
+    # rust-cache hashes workspace member manifests, not the virtual root
+    # Cargo.toml. Hash it here so profile or patch changes invalidate the cache
+    # instead of reusing a poisoned target/.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        key: ${{ inputs.key }}-${{ hashFiles('Cargo.toml') }}
+        cache-all-crates: ${{ inputs.cache-all-crates }}
+        save-if: ${{ inputs.save-if }}

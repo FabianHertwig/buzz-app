@@ -124,6 +124,8 @@ export class CodexLauncher {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private tick: Promise<void> | undefined;
   private disposed = false;
+  /** Releases a Codex process started here is still running, with counts. */
+  private readonly live = new Map<string, number>();
 
   constructor(private readonly host: LauncherHost) {
     this.files = homeFiles(host);
@@ -326,12 +328,26 @@ export class CodexLauncher {
   ) {
     const start = async (version: string | null) => {
       if (!version) throw new Error("not-installed: Codex is not installed");
-      return this.host.spawn("codex", {
-        ...options,
-        version,
-        env: { ...options?.env, ...env },
-        args: [...args, ...(options?.args ?? [])],
-      });
+      // Counted before the spawn, so a switch meanwhile keeps this release.
+      this.live.set(version, (this.live.get(version) ?? 0) + 1);
+      const release = () => {
+        const left = (this.live.get(version) ?? 1) - 1;
+        if (left) this.live.set(version, left);
+        else this.live.delete(version);
+      };
+      try {
+        const process = await this.host.spawn("codex", {
+          ...options,
+          version,
+          env: { ...options?.env, ...env },
+          args: [...args, ...(options?.args ?? [])],
+        });
+        void process.exited.finally(release);
+        return process;
+      } catch (error) {
+        release();
+        throw error;
+      }
     };
     if (options?.version) return start(options.version);
     const version = await this.host.managed.current("codex");
@@ -342,6 +358,13 @@ export class CodexLauncher {
       if (!/not.installed/i.test(String(error)) || now === version) throw error;
       return start(now);
     }
+  }
+
+  /** Releases still running here, which switching to a newer one must not
+   * remove: a server keeps loading helpers such as its code-mode host from
+   * its own release folder. */
+  runningReleases(): string[] {
+    return [...this.live.keys()];
   }
 
   /** `codex` and `app-server` in Buzz's home; other processes start as
@@ -399,9 +422,10 @@ export class CodexLauncher {
   async login(
     onOutput: (text: string) => void,
     signal?: AbortSignal,
+    version?: string,
   ): Promise<number | null> {
     try {
-      return await this.signIn(onOutput, signal);
+      return await this.signIn(onOutput, signal, version);
     } catch (error) {
       onOutput(`${error instanceof Error ? error.message : String(error)}\n`);
       return 1;
@@ -462,9 +486,10 @@ export class CodexLauncher {
   private async signIn(
     err: (text: string) => void,
     signal: AbortSignal | undefined,
+    pinned: string | undefined,
   ): Promise<number | null> {
     const { home, shared } = await this.prepare();
-    const version = await this.host.managed.current("codex");
+    const version = pinned ?? (await this.host.managed.current("codex"));
     if (!version) {
       err("Codex is not installed\n");
       return 127;

@@ -5,6 +5,15 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
+import {
+  bool,
+  fn,
+  node,
+  oneOf,
+  pluginProps,
+  type RawProps,
+  str,
+} from "../plugin-props";
 
 type ControlLabel = {
   "aria-labelledby": string;
@@ -170,3 +179,21 @@ export function PreferenceRow(props: PreferenceRowProps) {
     </div>
   );
 }
+
+/** `onClick` makes the row one button, which takes no feedback or control. */
+const clickable = (props: RawProps) => fn(props.onClick) !== undefined;
+const still = (props: RawProps) => !clickable(props);
+
+export const plugin = pluginProps<PreferenceRowProps>()({
+  title: node,
+  subtitle: node,
+  icon: node,
+  trailing: node,
+  tone: oneOf("default", "danger").or("default"),
+  disabled: bool.or(false),
+  onClick: fn,
+  loading: bool.or(false).when(clickable),
+  "aria-label": str.when(clickable),
+  feedback: node.when(still),
+  controlId: str.when(still),
+});

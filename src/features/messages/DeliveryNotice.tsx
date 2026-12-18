@@ -2,7 +2,7 @@ import { Button } from "../../shared/design-system/ui/Button";
 import { ArrowsClockwiseIcon } from "../../shared/design-system/icons";
 import { useEffect, useState } from "react";
 import type { ChannelMessage } from "../relay/contracts";
-import { DELIVERY_GRACE_MS, deliveryFeedback } from "./delivery";
+import { DELIVERY_GRACE_MS, deliveryFeedback, tooOldToRetry } from "./delivery";
 import styles from "./Messages.module.css";
 
 export function DeliveryNotice({
@@ -33,6 +33,7 @@ export function DeliveryNotice({
   if (!feedback) return null;
   const canRetry =
     !refused &&
+    !tooOldToRetry(row) &&
     (row.delivery === "failed" || row.delivery === "unknown") &&
     retry;
   return (

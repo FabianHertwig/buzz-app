@@ -16,6 +16,7 @@ function fake(overrides: Partial<DeviceSetting> = {}) {
     schema: { type: "string", enum: ["one", "two"] },
     read: () => ({ value }),
     write,
+    subscribe: () => () => {},
     ...overrides,
   };
   return { setting, write };
@@ -26,6 +27,7 @@ const size: DeviceSetting = {
   schema: { type: "integer", minimum: 80, maximum: 200, multipleOf: 10 },
   read: () => ({ value: 100 }),
   write: () => {},
+  subscribe: () => () => {},
 };
 
 it("lists and gets each setting with its live value and saved state", () => {
@@ -102,6 +104,7 @@ it("takes only exact values, without aliases, trimming, case or clamping", () =>
       write: (next) => {
         current = next ? 200 : 100;
       },
+      subscribe: () => () => {},
     },
   ]);
   for (const value of ["true", "on", 1, 0, null])
@@ -155,4 +158,70 @@ it("changes nothing once the setting's owner has stopped", () => {
     "Buzz is closing; the setting was not changed.",
   );
   expect(write).not.toHaveBeenCalled();
+});
+
+it("joins each owner's subscribe once and stops them all", () => {
+  const listeners = new Set<(...args: unknown[]) => void>();
+  const shared = vi.fn((listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  });
+  const { setting } = fake({ subscribe: shared });
+  const settings = createDeviceSettings([
+    setting,
+    { ...size, subscribe: shared },
+  ]);
+  const changed = vi.fn();
+  const stop = settings.subscribe(changed);
+  const again = settings.subscribe(changed);
+  expect(shared).toHaveBeenCalledTimes(2);
+  for (const listener of listeners) listener("from the owner");
+  expect(changed).toHaveBeenCalledTimes(2);
+  expect(changed).toHaveBeenCalledWith();
+  stop();
+  again();
+  expect(listeners.size).toBe(0);
+});
+
+it("reports a listener that throws and still calls the rest", () => {
+  const listeners = new Set<() => void>();
+  const settings = createDeviceSettings([
+    fake({
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    }).setting,
+  ]);
+  const failure = new Error("plugin listener");
+  const reported = vi.fn();
+  vi.stubGlobal("reportError", reported);
+  const after = vi.fn();
+  settings.subscribe(() => {
+    throw failure;
+  });
+  settings.subscribe(after);
+  try {
+    for (const listener of listeners) listener();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  expect(reported).toHaveBeenCalledExactlyOnceWith(failure);
+  expect(after).toHaveBeenCalledOnce();
+});
+
+it("can't be loosened or replaced by a caller", () => {
+  const { setting, write } = fake();
+  const settings = createDeviceSettings([setting]);
+  const { schema } = settings.get("example.choice");
+  expect(() => {
+    if (schema.type === "string") (schema.enum as string[]).push("three");
+  }).toThrow(TypeError);
+  expect(() => settings.set("example.choice", "three")).toThrow(
+    'example.choice takes "one", "two"',
+  );
+  expect(write).not.toHaveBeenCalled();
+  expect(() => {
+    (settings as { set: unknown }).set = () => {};
+  }).toThrow(TypeError);
 });

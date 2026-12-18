@@ -322,6 +322,15 @@ const RESOLVES_STRIKETHROUGH = new Set(["paragraph", "heading", "tableCell"]);
  * space, backticks too. */
 export const AUTOLINK_LITERAL = /www\.|https?:\/\//i;
 
+/** A literal autolink needs `www.`, `http://`, `https://` or, for an email,
+ * an `@`. GFM also finds one in text that an escape or a character reference
+ * makes, such as `www\.` or `&commat;`. */
+export const mayHoldAutolink = (content: string) =>
+  content.includes("@") ||
+  content.includes("\\") ||
+  content.includes("&") ||
+  AUTOLINK_LITERAL.test(content);
+
 /** The source of a block, with the code spans in it as `x`, because a `~` in
  * code cannot close strikethrough. GFM reads a backtick in a literal autolink
  * as part of the link, which can change all the code spans after it, so only

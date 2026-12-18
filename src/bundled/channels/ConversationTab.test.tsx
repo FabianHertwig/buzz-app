@@ -64,36 +64,36 @@ vi.mock("../../features/messages/ThreadPanel", () => ({
 const threadOpeners = vi.hoisted(
   () => [] as ((id: string, root: string, intent?: "reply") => void)[],
 );
-vi.mock("./ChannelBody", () => ({
-  ChannelBody: ({
-    holding,
-    inlineTarget,
-    intro,
-    marksRead,
-    onOpenThread,
-    trailing,
-  }: {
-    holding?: boolean;
-    intro?: import("react").ReactNode;
-    inlineTarget?: { messageId: string };
-    marksRead?: boolean;
-    onOpenThread(id: string, root: string, intent?: "reply"): void;
-    trailing?: { content(state: object): import("react").ReactNode };
-  }) => {
-    threadOpeners.push(onOpenThread);
-    return (
-      <div
-        data-holding={holding}
-        data-target={inlineTarget?.messageId}
-        data-marks-read={marksRead}
-      >
-        {intro}
-        Conversation content
-        {trailing?.content({ expanded: false, toggle() {} })}
-      </div>
-    );
-  },
-}));
+vi.mock("./ChannelBody", async (load) => {
+  const { ChannelBody } = await load<typeof import("./ChannelBody")>();
+  return {
+    ChannelBody: (
+      props: import("react").ComponentProps<typeof ChannelBody>,
+    ) => {
+      if (props.body) return <ChannelBody {...props} />;
+      const {
+        holding,
+        inlineTarget,
+        intro,
+        marksRead,
+        onOpenThread,
+        trailing,
+      } = props;
+      if (onOpenThread) threadOpeners.push(onOpenThread);
+      return (
+        <div
+          data-holding={holding}
+          data-target={inlineTarget?.messageId}
+          data-marks-read={marksRead}
+        >
+          {intro}
+          Conversation content
+          {trailing?.content({ expanded: false, toggle() {} })}
+        </div>
+      );
+    },
+  };
+});
 vi.mock("../../features/messages/MessageComposer", async () => {
   const { useReplyHold } = await vi.importActual<
     typeof import("../../features/messages/reply-hold")
@@ -570,8 +570,19 @@ function openingAt(rows: { id: string; threadRootId?: string }[]) {
     error: undefined,
   };
   const listeners = new Set<() => void>();
+  const settle = () => {
+    window = { ...window, status: "ready", rows };
+    for (const listener of listeners) listener();
+  };
+  const profiles = new Map();
   const session = {
+    profiles: { snapshot: () => profiles, subscribe: () => () => {} },
+    agentChoices: { snapshot: () => undefined, subscribe: () => () => {} },
     unread: unreadEvidence,
+    live: {
+      subscribe: () => () => {},
+      snapshot: () => ({ status: "ready", routes: [], heads: [] }),
+    },
     channels: {
       list: () => snapshot,
       subscribeList: () => () => {},
@@ -580,7 +591,9 @@ function openingAt(rows: { id: string; threadRootId?: string }[]) {
         listeners.add(listener);
         return () => listeners.delete(listener);
       },
-      ensure: () => {},
+      ensure: () => {
+        if (window.status === "error") settle();
+      },
       loadOlder: () => {},
     },
   } as unknown as RelaySession;
@@ -596,12 +609,13 @@ function openingAt(rows: { id: string; threadRootId?: string }[]) {
   };
   return {
     props,
-    settle() {
+    fail() {
       act(() => {
-        window = { ...window, status: "ready", rows };
+        window = { ...window, status: "error" };
         for (const listener of listeners) listener();
       });
     },
+    settle: () => act(settle),
   };
 }
 
@@ -691,6 +705,20 @@ it("a retained conversation tab gives its rows one thread opener that reaches th
   threadOpeners[0]?.("reply", "root", "reply");
   expect(latest).toHaveBeenCalledWith("reply", "root", "reply");
   expect(first).not.toHaveBeenCalled();
+});
+
+it("a conversation tab names where it lives, opening it there", () => {
+  const c = openingAt([]);
+  const open = vi.fn();
+  render(
+    <ConversationTab
+      {...c.props}
+      tab={{ id: "conversation:beta", kind: "conversation", channelId: "beta" }}
+      parent={{ label: "DM · Alice", open }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "DM · Alice" }));
+  expect(open).toHaveBeenCalledOnce();
 });
 
 it("a conversation tab opens a reply at its message as the thread", () => {
@@ -871,4 +899,79 @@ it("tells the composer when its tab is shown, apart from whether showing visits"
   expect(composer).toHaveAttribute("data-shown", "false");
   view.rerender(tab(true));
   expect(composer).toHaveAttribute("data-shown", "true");
+});
+
+it("keeps the held draft while recent messages load and releases it in the same composer in chat", () => {
+  const joined = {
+    id: "join",
+    membership: { type: "member_joined", actor: "self", target: "self" },
+  };
+  const c = openingAt([
+    ...Array.from({ length: 9 }, (_, i) => ({ id: String(i) })),
+    joined,
+  ]);
+  const view = (held: boolean) => (
+    <ReplyHold
+      id="outline"
+      target="beta"
+      held={held}
+      session={c.props.session}
+      channelId="beta"
+    >
+      <HeldReplies>
+        <ConversationTab
+          {...c.props}
+          tab={{ id: "conversation", kind: "conversation", channelId: "beta" }}
+          body={
+            held
+              ? (recent) => (
+                  <p>Recent {recent.map((row) => row.id).join(",")}</p>
+                )
+              : undefined
+          }
+        />
+      </HeldReplies>
+    </ReplyHold>
+  );
+  const page = render(view(true));
+  const composer = screen.getByText("Composer content");
+  c.fail();
+  expect(screen.getByText("Recent")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Retry messages" }));
+  expect(screen.getByText("Recent 1,2,3,4,5,6,7,8")).toBeVisible();
+  expect(composer).toHaveAttribute("data-held", "true");
+  page.rerender(view(false));
+  expect(screen.getByText("Conversation content")).toBeVisible();
+  expect(screen.getByText("Composer content")).toBe(composer);
+  expect(composer).toHaveAttribute("data-release");
+});
+
+it("keeps starting agents out of a Solo preview and shows later additions", () => {
+  const addition = { type: "member_joined", actor: "owner", target: "agent" };
+  const rows = [
+    { id: "start", membership: addition },
+    { id: "message", authorId: "owner", mentions: [], participants: [] },
+    { id: "later", membership: addition },
+  ];
+  const c = openingAt(rows);
+  const profiles = new Map([["agent", { isAgent: true }]]);
+  Object.assign(c.props.session, {
+    viewer: "owner",
+    profiles: { snapshot: () => profiles, subscribe: () => () => {} },
+  });
+  const channel = {
+    ...c.props.channel,
+    channelType: "solo" as const,
+    creator: "owner",
+  };
+  render(
+    <ConversationTab
+      {...c.props}
+      channel={channel}
+      tab={{ id: "conversation", kind: "conversation", channelId: "beta" }}
+      body={(recent) => <p>Recent {recent.map((row) => row.id).join(",")}</p>}
+    />,
+  );
+  c.settle();
+  expect(screen.getByText("Recent message,later")).toBeVisible();
 });

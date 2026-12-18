@@ -2,6 +2,13 @@
 export const isThreadContent = (event: { kind: number }) =>
   [9, 40002, 40008].includes(event.kind);
 
+export function threadChannel(event: {
+  readonly tags: readonly (readonly string[])[];
+}) {
+  const channels = event.tags.filter(([name]) => name === "h");
+  return channels.length === 1 ? channels[0]?.[1] : undefined;
+}
+
 /** NIP-10 matches relay ingest: last valid marked root/reply wins; a lone root is not a reply. */
 export function threadReference(event: {
   readonly tags: readonly (readonly string[])[];

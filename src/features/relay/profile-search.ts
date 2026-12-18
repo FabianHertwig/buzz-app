@@ -89,16 +89,18 @@ export function createProfileSearch(
     return page;
   }
   /** Takes the recent answers this authority gave for `pubkeys`: each one's
-   * head, or undefined for none. A taken answer is not given again. */
+   * head, or undefined for none. A taken answer is not given again; with
+   * `keep`, they stay until {@link take} once they are relied on. */
   function verifiedHeads(
     pubkeys: readonly string[],
     current: VerifiedProfileAuthority,
+    keep = false,
   ): ReadonlyMap<string, RelayEvent | undefined> {
     const taken = new Map<string, RelayEvent | undefined>();
     for (const pubkey of pubkeys) {
       const answer = answers.get(pubkey);
       if (!answer) continue;
-      answers.delete(pubkey);
+      if (!keep) answers.delete(pubkey);
       if (
         answer.authority === current &&
         now() - answer.at < PROFILE_SEARCH_HEADS_MS
@@ -106,6 +108,16 @@ export function createProfileSearch(
         taken.set(pubkey, answer.head);
     }
     return taken;
+  }
+  /** When the answer held for `pubkey` was given. */
+  function answeredAt(pubkey: string) {
+    return answers.get(pubkey)?.at;
+  }
+  /** Takes the kept answers in `used` that no newer search replaced. */
+  function take(used: ReadonlyMap<string, RelayEvent | undefined>) {
+    for (const [pubkey, head] of used)
+      if (answers.has(pubkey) && answers.get(pubkey)?.head === head)
+        answers.delete(pubkey);
   }
   /** Whether a search answered for `pubkey` under `current`, within
    * {@link PROFILE_SEARCH_HEADS_MS}, and {@link verifiedHeads} has not taken it.
@@ -179,7 +191,12 @@ export function createProfileSearch(
     );
     return events.filter((event) => event.kind === 0);
   }
-  return Object.assign(searchProfiles, { verifiedHeads, answered });
+  return Object.assign(searchProfiles, {
+    verifiedHeads,
+    take,
+    answered,
+    answeredAt,
+  });
 }
 export type ProfileSearch = ReturnType<typeof createProfileSearch>;
 

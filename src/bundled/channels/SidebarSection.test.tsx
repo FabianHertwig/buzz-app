@@ -176,16 +176,61 @@ it("sorts from the card's Sort submenu and turns unreads first off", async () =>
   expect(first).not.toBeChecked();
 });
 
-it("filters from the card's Filter submenu and applies a custom window", async () => {
+it("renders plugin sort modifiers as checkboxes beside Unreads first in the Sort submenu", async () => {
   const user = userEvent.setup();
-  const change = vi.fn();
-  const card = (days: number | undefined, unreads = false) => (
+  const toggle = vi.fn();
+  render(
     <SidebarSection
       sectionKey="channels"
       title="Channels"
       open
       onToggle={() => {}}
+      heightScope="sort-modifiers-menu-test"
+      sort={{ value: "alpha", change: () => {} }}
+      sortModifiers={[
+        {
+          id: "plugin:example.plugin/rows/unmuted",
+          label: "Unmuted first",
+          on: false,
+          set: toggle,
+        },
+      ]}
+    >
+      <p>Rows</p>
+    </SidebarSection>,
+  );
+  await user.click(
+    screen.getByRole("button", { name: "More actions for Channels" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
+  const sort = await screen.findByRole("menu", { name: "Sort Channels" });
+  const unmuted = within(sort).getByRole("menuitemcheckbox", {
+    name: "Unmuted first",
+  });
+  expect(unmuted).not.toBeChecked();
+  fireEvent.click(unmuted);
+  expect(toggle).toHaveBeenCalledExactlyOnceWith(true);
+});
+
+it("filters from the card's Filter submenu, applies a custom window and opens what it hides", async () => {
+  const user = userEvent.setup();
+  const change = vi.fn();
+  const select = vi.fn();
+  const toggle = vi.fn();
+  const card = (days: number | undefined, unreads = false) => (
+    <SidebarSection
+      sectionKey="channels"
+      title="Channels"
+      open={false}
+      onToggle={toggle}
       filter={{ days, unreads, change }}
+      hiddenChannels={{
+        rows: [
+          { id: "quiet", name: "Quiet channel" },
+          { id: "chat", name: "Quiet chat", channelType: "solo" },
+        ],
+        select,
+      }}
     >
       <p>Rows</p>
     </SidebarSection>
@@ -215,6 +260,9 @@ it("filters from the card's Filter submenu and applies a custom window", async (
   expect(
     within(filter).getByRole("menuitemradio", { name: "All" }),
   ).toBeChecked();
+  expect(
+    within(filter).queryByRole("menuitem", { name: "Quiet channel" }),
+  ).toBeNull();
   // The open submenu ignores pointer input until the pointer moves into it.
   fireEvent.click(
     within(filter).getByRole("menuitemradio", { name: "7 days" }),
@@ -252,7 +300,16 @@ it("filters from the card's Filter submenu and applies a custom window", async (
     within(filter).getByRole("menuitemradio", { name: "Unreads" }),
   );
   expect(change).toHaveBeenLastCalledWith("unreads");
-  await user.keyboard("{Escape}{Escape}");
+  // A Solo chat the filter hides opens without expanding the card.
+  fireEvent.click(
+    within(
+      within(filter).getByRole("group", {
+        name: "No activity in the last 30 days",
+      }),
+    ).getByRole("menuitem", { name: "Quiet chat" }),
+  );
+  expect(select).toHaveBeenLastCalledWith("chat");
+  expect(toggle).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   rerender(card(undefined, true));
   filter = await openFilter();
@@ -262,6 +319,14 @@ it("filters from the card's Filter submenu and applies a custom window", async (
   expect(
     within(filter).getByRole("menuitemradio", { name: "All" }),
   ).not.toBeChecked();
+  fireEvent.click(
+    within(
+      within(filter).getByRole("group", { name: "No unread messages" }),
+    ).getByRole("menuitem", { name: "Quiet channel" }),
+  );
+  expect(select).toHaveBeenLastCalledWith("quiet");
+  expect(toggle).toHaveBeenCalledExactlyOnceWith(true);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 });
 
 it("opens Custom from the keyboard and keeps a failed save's error in the dialog", async () => {
@@ -521,22 +586,29 @@ it.each([0, 2])(
 it("offers Move up and Move down for reorderable groups, disabled at each end", async () => {
   const user = userEvent.setup();
   const down = vi.fn();
-  render(
+  const card = (move: { up?: () => void; down?: () => void }) => (
     <SidebarSection
       sectionKey="group:work"
       title="Work"
       open
       onToggle={() => {}}
-      move={{ down }}
+      move={move}
     >
       <button type="button">General</button>
-    </SidebarSection>,
+    </SidebarSection>
   );
+  const { rerender } = render(card({ up: vi.fn() }));
   const trigger = screen.getByRole("button", { name: "More actions for Work" });
   await user.click(trigger);
   expect(
-    await screen.findByRole("menuitem", { name: "Move up" }),
+    await screen.findByRole("menuitem", { name: "Move down" }),
   ).toHaveAttribute("aria-disabled", "true");
+  // The group can move while the menu stays open.
+  rerender(card({ down }));
+  expect(screen.getByRole("menuitem", { name: "Move up" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
   await user.click(screen.getByRole("menuitem", { name: "Move down" }));
   expect(down).toHaveBeenCalledOnce();
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());

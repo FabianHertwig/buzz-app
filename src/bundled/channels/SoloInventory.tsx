@@ -42,6 +42,7 @@ import { useChannelList } from "../../features/relay/react";
 import type { RelaySession } from "../../features/relay/session";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { useRecoveryOwns } from "../../features/relay/RecoveryNotice";
+import { ComposerRecoveryNotice } from "../../features/messages/ComposerRecoveryNotice";
 import { rosterRecovering } from "../../features/relay/live-recovery";
 import type { Navigation } from "../../features/navigation/controller";
 import type { OpenTarget } from "../../features/navigation/targets";
@@ -493,6 +494,7 @@ export function SoloInventory({
       {list.status === "error" && !rosterRecovers && (
         <p role="alert">{list.error}</p>
       )}
+      {rosterRecovers && <ComposerRecoveryNotice recovery={session.recovery} />}
     </>
   );
   return (

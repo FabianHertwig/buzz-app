@@ -27,6 +27,8 @@ type ReplyHold = {
   /** Identifies a release. While set, the confirmed target's main composer takes
    * the held text when it mounts, however late its conversation loads. */
   release?: number | undefined;
+  /** The workspace's `composerDefault`, for its main composer only. */
+  composerDefault?: string | undefined;
 };
 
 type Draft = Omit<ReplyHold, "held">;
@@ -54,14 +56,17 @@ let releases = 0;
  * workspace `id`, not to the target it shows, until a release confirms one. */
 export function ReplyHold({
   id,
-  held,
+  held: requested,
   target,
   session,
   channelId,
+  composerDefault,
   children,
 }: {
   id: string;
   held: boolean;
+  /** Who the main composer starts addressed to; see ConversationWorkspaceProps. */
+  composerDefault?: string | undefined;
   /** Identifies the target shown; a release confirms only this one. */
   target: string;
   /** The target's chat, whose queued messages wait while held. */
@@ -69,6 +74,9 @@ export function ReplyHold({
   channelId: string;
   children: ReactNode;
 }) {
+  // A nested workspace inherits the send restriction, but owns its draft
+  // and releases it only once both destinations have been confirmed.
+  const held = useReplyHold().held || requested;
   const visit = `${id}\n${target}`;
   const last = workspaces.get(id);
   let release = last?.release;
@@ -88,8 +96,8 @@ export function ReplyHold({
   const hold = useMemo(() => ({ held }), [held]);
   const count = release?.count;
   const draft = useMemo(
-    () => ({ draftKey: `reply-hold:${id}`, release: count }),
-    [id, count],
+    () => ({ draftKey: `reply-hold:${id}`, release: count, composerDefault }),
+    [id, count, composerDefault],
   );
   return (
     <ReplyHoldContext value={hold}>
@@ -160,7 +168,13 @@ export function MainComposer({
   const waiting = !known && draft.release !== undefined;
   const value = useMemo(
     () =>
-      waiting ? { held: true, draftKey: draft.draftKey } : { held, ...draft },
+      waiting
+        ? {
+            held: true,
+            draftKey: draft.draftKey,
+            composerDefault: draft.composerDefault,
+          }
+        : { held, ...draft },
     [waiting, held, draft],
   );
   return (

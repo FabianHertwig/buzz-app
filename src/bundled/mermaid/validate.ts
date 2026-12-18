@@ -1,4 +1,4 @@
-import { type RenderOptions, renderAsync } from "pele/lazy";
+import type { RenderOptions } from "pele/lazy";
 import type { CodeBlockValidator } from "../../features/markdown/code-fences";
 
 // Diagrams are untrusted message content: no navigation out of the
@@ -19,6 +19,7 @@ export const mermaidValidator: CodeBlockValidator = {
   async validate(code) {
     if (!code.trim()) return "Empty mermaid code block.";
     try {
+      const { renderAsync } = await import("pele/lazy");
       await renderAsync(code, MERMAID_RENDER_OPTIONS);
       return undefined;
     } catch (error) {

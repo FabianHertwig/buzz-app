@@ -1,4 +1,11 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useInsertionEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { focusWithKeyboard } from "../../shared/design-system/useKeyboardFocusVisibility";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
 import {
@@ -287,12 +294,19 @@ export function useSidebarView(
     };
     attempt.current();
   }, []);
+  // Children retry from their layout effects, before this hook's layout
+  // effects clear an old reveal, so they compare with the committed location.
+  // A stable callback keeps navigation from rerendering every sidebar row.
+  const committed = useRef({ location, preserve });
+  useInsertionEffect(() => {
+    committed.current = { location, preserve };
+  });
   const retryReveal = useCallback(() => {
-    // Children can retry before this hook's layout effects clear an old reveal.
     const pending = reveal.current;
+    const { location, preserve } = committed.current;
     if (pending?.explicit ? pending.location === location : !preserve)
       attempt.current();
-  }, [preserve, location]);
+  }, []);
   const adjustScrollAnchor = useCallback((top: number) => {
     const viewport = list.current;
     if (

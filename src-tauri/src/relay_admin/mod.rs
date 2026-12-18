@@ -4,7 +4,7 @@
 //! outcomes without losing whether a write may have landed.
 
 pub(crate) mod attachment;
-mod net;
+pub(crate) mod net;
 pub(crate) mod route;
 mod shape;
 #[cfg(test)]
@@ -192,6 +192,16 @@ async fn dispatch(
 /// NIP-98 over the exact URL, method and body hash (the empty-body hash on
 /// bodiless calls). Only `signer` may sign.
 async fn authorization(host: &IdentityHost, signer: &str, built: &Built) -> Result<String, String> {
+    sign_nip98(host, signer, built.method, &built.url, &built.body).await
+}
+
+pub(crate) async fn sign_nip98(
+    host: &IdentityHost,
+    signer: &str,
+    method: &str,
+    url: &Url,
+    body: &[u8],
+) -> Result<String, String> {
     let event = host
         .sign(EventTemplate {
             kind: 27235,
@@ -201,12 +211,9 @@ async fn authorization(host: &IdentityHost, signer: &str, built: &Built) -> Resu
                 .as_secs(),
             content: String::new(),
             tags: vec![
-                vec!["u".into(), built.url.as_str().into()],
-                vec!["method".into(), built.method.into()],
-                vec![
-                    "payload".into(),
-                    format!("{:x}", Sha256::digest(&built.body)),
-                ],
+                vec!["u".into(), url.as_str().into()],
+                vec!["method".into(), method.into()],
+                vec!["payload".into(), hex::encode(Sha256::digest(body))],
                 vec!["nonce".into(), uuid::Uuid::new_v4().to_string()],
             ],
         })
@@ -218,13 +225,13 @@ async fn authorization(host: &IdentityHost, signer: &str, built: &Built) -> Resu
     Ok(format!("Nostr {}", STANDARD.encode(encoded)))
 }
 
-enum Read {
+pub(crate) enum Read {
     Complete(Vec<u8>),
     Interrupted,
     Oversized,
 }
 
-async fn read_capped(response: &mut reqwest::Response, cap: usize) -> Read {
+pub(crate) async fn read_capped(response: &mut reqwest::Response, cap: usize) -> Read {
     if response.content_length().is_some_and(|n| n > cap as u64) {
         return Read::Oversized;
     }
@@ -239,7 +246,7 @@ async fn read_capped(response: &mut reqwest::Response, cap: usize) -> Read {
     }
 }
 
-fn intercepted(response: &reqwest::Response) -> bool {
+pub(crate) fn intercepted(response: &reqwest::Response) -> bool {
     response.status().is_redirection()
         || response
             .headers()
@@ -340,7 +347,7 @@ async fn classify_body(
             None => Ok(Value::Null),
         };
     }
-    let envelope = shape::rejection(status, challenge, &body);
+    let envelope = shape::rejection(request, status, challenge, &body);
     let category = match status {
         404 | 405 if body.is_empty() => Category::Unsupported,
         500.. => Category::Ambiguous,

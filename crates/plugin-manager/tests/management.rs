@@ -185,6 +185,80 @@ fn fixture() -> (tempfile::TempDir, Manager, PathBuf) {
 }
 
 #[test]
+fn credential_permissions_survive_a_restart_without_changing_the_shared_registry_format() {
+    let (temp, manager, source) = fixture();
+    manager.install(&source).unwrap();
+    let registry = manager.storage_root().join("registry.json");
+    fs::write(
+        source.join("manifest.json"),
+        r#"{"id":"example.page","name":"Example","apiVersion":1,
+        "host":{"networkOrigins":["https://api.example.com"],"secrets":[{"id":"api-key",
+        "label":"Example key","origins":["https://api.example.com"],
+        "header":"authorization","scheme":"Bearer"}]}}"#,
+    )
+    .unwrap();
+    sign(&source);
+    manager.install(&source).unwrap();
+    let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    let catalog = manager.catalog().unwrap();
+    let plugin = catalog
+        .plugins
+        .iter()
+        .find(|p| p.manifest.id == "example.page")
+        .unwrap();
+    assert_eq!(
+        plugin.manifest.host.as_ref().unwrap().secrets[0].id,
+        "api-key"
+    );
+    manager.reload("example.page").unwrap();
+    // The registry omits slots. A reload dropping one must still require review.
+    let path = source.join("manifest.json");
+    let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    changed["host"]["secrets"] = serde_json::json!([]);
+    fs::write(&path, changed.to_string()).unwrap();
+    sign(&source);
+    assert!(manager.reload("example.page").is_err());
+    manager.change("enable", "example.page").unwrap();
+    assert_eq!(
+        manager
+            .host_grants("example.page", &plugin.revision)
+            .unwrap()
+            .secrets
+            .len(),
+        1
+    );
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
+    let host = &saved["installed"]["example.page"]["manifest"]["host"];
+    assert!(host.get("secrets").is_none());
+    assert_eq!(host["networkOrigins"][0], "https://api.example.com");
+}
+
+#[test]
+fn a_semicolon_path_parameter_declaration_is_refused_at_install_and_the_catalog_stays_readable() {
+    let (temp, manager, source) = fixture();
+    manager.install(&source).unwrap();
+    let before = serde_json::to_value(manager.catalog().unwrap()).unwrap();
+    let declaring = temp.path().join("declaring");
+    fs::create_dir(&declaring).unwrap();
+    fs::write(
+        declaring.join("manifest.json"),
+        r#"{"id":"example.secrets","name":"Secrets","apiVersion":1,"host":{"commands":[],
+            "networkOrigins":["https://api.example.com"],"secrets":[{"id":"api-key",
+            "label":"Example key","origins":["https://api.example.com"],
+            "header":"Authorization","scheme":"Bearer","pathPrefixes":["/v1;a/"]}]}}"#,
+    )
+    .unwrap();
+    fs::write(declaring.join("plugin.js"), "export function apply() {}").unwrap();
+    // Unsigned, under no trust policy: only the declaration itself can refuse it.
+    assert!(install_error(&manager, &declaring).contains("Invalid secret slot declaration"));
+    let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    assert_eq!(
+        serde_json::to_value(reopened.catalog().unwrap()).unwrap(),
+        before
+    );
+}
+
+#[test]
 fn unsigned_external_packages_are_rejected_without_affecting_bundled_plugins() {
     if std::env::var("BUZZ_REQUIRE_PLUGIN_SIGNATURES").as_deref() != Ok("1") {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1437,6 +1511,7 @@ fn bundled_defaults_preserve_saved_choices_and_only_channels_is_required() {
                 | "buzz.mesh-compute"
                 | "buzz.focus"
                 | "buzz.community-marketplace"
+                | "buzz.voice-jump"
                 | "buzz.drafts-and-sent"
                 | "buzz.changesets"
                 | "buzz.charts"
@@ -1496,8 +1571,14 @@ fn bundled_defaults_preserve_saved_choices_and_only_channels_is_required() {
     }
 }
 
+fn saved_overrides(root: &std::path::Path) -> serde_json::Value {
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("registry.json")).unwrap()).unwrap();
+    saved["bundledOverrides"].clone()
+}
+
 #[test]
-fn bundled_defaults_are_pinned_for_fresh_and_untouched_existing_profiles() {
+fn bundled_plugins_without_a_choice_follow_current_defaults() {
     for existing in [false, true] {
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("profiles/test");
@@ -1506,48 +1587,44 @@ fn bundled_defaults_are_pinned_for_fresh_and_untouched_existing_profiles() {
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join("registry.lock"), "").unwrap();
         }
+        let enabled = |manager: &Manager, id: &str| {
+            manager
+                .catalog()
+                .unwrap()
+                .plugins
+                .iter()
+                .find(|p| p.manifest.id == id)
+                .unwrap()
+                .enabled
+        };
         for _launch in 0..2 {
             let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
-            let catalog = manager.catalog().unwrap();
             for (id, expected) in [
                 ("buzz.reminders", existing),
                 ("buzz.workflows", existing),
                 ("buzz.bestie", !existing),
                 ("buzz.docs", false),
             ] {
-                assert_eq!(
-                    catalog
-                        .plugins
-                        .iter()
-                        .find(|p| p.manifest.id == id)
-                        .unwrap()
-                        .enabled,
-                    expected,
-                    "{id}, existing={existing}"
-                );
+                assert_eq!(enabled(&manager, id), expected, "{id}, existing={existing}");
             }
-            let saved: serde_json::Value =
-                serde_json::from_slice(&fs::read(root.join("registry.json")).unwrap()).unwrap();
-            for plugin in &catalog.plugins {
-                assert_eq!(
-                    saved["bundledOverrides"][&plugin.manifest.id],
-                    plugin.enabled
-                );
-            }
+            // Only the defaults older profiles already had are saved.
+            let expected = if existing {
+                serde_json::json!({
+                    "buzz.bestie": false, "buzz.reminders": true, "buzz.workflows": true
+                })
+            } else {
+                serde_json::json!({})
+            };
+            assert_eq!(saved_overrides(&root), expected);
         }
         let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
-        manager.change("disable", "buzz.workflows").unwrap();
-        assert!(
-            !manager
-                .catalog()
-                .unwrap()
-                .plugins
-                .iter()
-                .find(|p| p.manifest.id == "buzz.workflows")
-                .unwrap()
-                .enabled
-        );
-        manager.change("enable", "buzz.docs").unwrap();
+        // A choice that matches the default is still a choice.
+        manager.change("disable", "buzz.docs").unwrap();
+        manager.change("enable", "buzz.bestie").unwrap();
+        let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        assert!(!enabled(&reopened, "buzz.docs"));
+        assert_eq!(saved_overrides(&root)["buzz.docs"], false);
+        assert_eq!(saved_overrides(&root)["buzz.bestie"], true);
         manager.recover().unwrap();
         let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
         for (id, expected) in [
@@ -1556,20 +1633,46 @@ fn bundled_defaults_are_pinned_for_fresh_and_untouched_existing_profiles() {
             ("buzz.bestie", true),
             ("buzz.docs", false),
         ] {
-            assert_eq!(
-                reopened
-                    .catalog()
-                    .unwrap()
-                    .plugins
-                    .iter()
-                    .find(|p| p.manifest.id == id)
-                    .unwrap()
-                    .enabled,
-                expected,
-                "reset {id}"
-            );
+            assert_eq!(enabled(&reopened, id), expected, "reset {id}");
         }
+        assert_eq!(saved_overrides(&root), serde_json::json!({}));
     }
+}
+
+#[test]
+fn saved_states_matching_the_current_default_become_unset_once() {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join("profiles/test");
+    fs::create_dir_all(&root).unwrap();
+    // Releases before choices-only settings saved every plugin's state.
+    fs::write(
+        root.join("registry.json"),
+        serde_json::json!({
+            "version": 2, "bundledEnabled": true, "installed": {},
+            "bundledOverrides": {
+                "buzz.channels": true, "buzz.github": false, "buzz.docs": false,
+                "buzz.usage": true, "buzz.bestie": false, "example.unknown": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+    manager.catalog().unwrap();
+    assert_eq!(
+        saved_overrides(&root),
+        serde_json::json!({
+            "buzz.github": false, "buzz.usage": true, "buzz.bestie": false,
+            "buzz.reminders": true, "buzz.workflows": true, "example.unknown": true
+        })
+    );
+    // Later choices that match a default are kept rather than cleared again.
+    manager.change("disable", "buzz.usage").unwrap();
+    Manager::open(Some(home.path().into()), "test", false)
+        .unwrap()
+        .catalog()
+        .unwrap();
+    assert_eq!(saved_overrides(&root)["buzz.usage"], false);
 }
 
 #[test]
@@ -1622,15 +1725,13 @@ fn failed_default_snapshot_does_not_block_untouched_upgrades() {
             }
         }
         // Once storage is writable, a later read must save the same decisions.
+        // A saved Off for Workflows matches its default, so it is left unset.
         manager.catalog().unwrap();
-        let saved: serde_json::Value =
-            serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
-        assert_eq!(saved["bundledOverrides"]["buzz.reminders"], true);
-        assert_eq!(saved["bundledOverrides"]["buzz.bestie"], false);
-        assert_eq!(
-            saved["bundledOverrides"]["buzz.workflows"],
-            saved_workflows.unwrap_or(true)
-        );
+        let mut expected = serde_json::json!({ "buzz.reminders": true, "buzz.bestie": false });
+        if saved_workflows.is_none() {
+            expected["buzz.workflows"] = true.into();
+        }
+        assert_eq!(saved_overrides(&root), expected);
     }
 }
 
@@ -2061,4 +2162,46 @@ fn bundled_docs_upgrade_preserves_the_signed_external_install_and_bundled_choice
             assert!(saved["bundledOverrides"].get("com.squareup.docs").is_none());
         }
     }
+}
+
+#[test]
+fn cli_url_install_checks_the_url_and_digest_before_downloading() {
+    let home = tempfile::tempdir().unwrap();
+    let digest = "a".repeat(64);
+    // `.invalid` never resolves, so reaching the download would fail with a different error.
+    for (args, expected) in [
+        (
+            vec!["https://example.invalid/p.json"],
+            "needs the artifact's SHA-256",
+        ),
+        (
+            vec!["http://example.invalid/p.json", digest.as_str()],
+            "HTTPS plugin URL",
+        ),
+        (
+            vec!["https://example.invalid/p.json?v=1", digest.as_str()],
+            "HTTPS plugin URL",
+        ),
+        (
+            vec!["https://example.invalid/p.json", "not-a-digest"],
+            "64 hexadecimal digits",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_buzzodz"))
+            .args(["--home", home.path().to_str().unwrap(), "--profile", "test"])
+            .args(["plugin", "install"])
+            .args(&args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+    let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+    assert!(manager
+        .catalog()
+        .unwrap()
+        .plugins
+        .iter()
+        .all(|plugin| plugin.source != "external"));
 }

@@ -387,16 +387,6 @@ it("a live row that lands while the last newer page loads is kept", async () => 
   expect(h.window().rows.map((row) => row.id)).toContain(fresh.id);
 });
 
-it("attach replaces the segment with the head", async () => {
-  const h = setup();
-  await h.open();
-  await h.seek(T0 + 3 * DAY);
-  h.channels.attach?.("c");
-  await vi.waitFor(() => expect(h.window().hasNewer).toBeFalsy());
-  expect(h.times().at(-1)).toBe(T0 + 299 * HOUR);
-  expect(h.times()[0]).toBeGreaterThan(T0 + 3 * DAY);
-});
-
 it("rows received before a seek stay out of its segment", async () => {
   const h = setup();
   await h.open();

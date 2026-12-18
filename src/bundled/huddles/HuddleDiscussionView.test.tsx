@@ -259,3 +259,121 @@ it("routes internal links and signed mentions while leaving unbound or edited na
   expect(chip()).toBeUndefined();
   expect(screen.getByText(/@Taylor/)).toBeTruthy();
 });
+
+it("opens a message's thread in place and returns to the room", () => {
+  const value = discussion("failed");
+  const agent = "cd".repeat(32);
+  const root = "ef".repeat(32);
+  assert(value.rows[0]);
+  value.rows[0] = {
+    ...value.rows[0],
+    id: root,
+    delivery: "seen",
+    replyCount: 1,
+    participants: [agent],
+    mentionNames: { [agent]: "Robin" },
+  };
+  const openThread = vi.fn();
+  const closeThread = vi.fn();
+  const view = (next: HuddleDiscussion) => (
+    <HuddleDiscussionView
+      discussion={next}
+      composer={<textarea aria-label="Message this Huddle" />}
+      older={() => {}}
+      retry={() => {}}
+      recover={() => {}}
+      openThread={openThread}
+      closeThread={closeThread}
+    />
+  );
+  const mounted = render(view(value));
+  fireEvent.click(screen.getByRole("button", { name: /View thread: 1 reply/ }));
+  expect(openThread).toHaveBeenCalledWith(root);
+  mounted.rerender(
+    view({
+      ...value,
+      thread: root,
+      rows: [{ ...value.rows[0], replyCount: 0, participants: [] }],
+    }),
+  );
+  const back = screen.getByRole("button", { name: "Back to Huddle chat" });
+  expect(document.activeElement).toBe(back);
+  expect(screen.getByRole("log", { name: "Thread messages" })).toBeTruthy();
+  expect(
+    screen.queryByRole("textbox", { name: "Message this Huddle" }),
+  ).toBeNull();
+  expect(screen.queryByRole("button", { name: /View thread/ })).toBeNull();
+  fireEvent.click(back);
+  expect(closeThread).toHaveBeenCalledOnce();
+});
+
+it("leaves focus alone on mount and keeps thread recovery off the hidden composer", () => {
+  const outside = document.createElement("button");
+  document.body.append(outside);
+  outside.focus();
+  const value = discussion("failed");
+  const view = (next: HuddleDiscussion) => (
+    <HuddleDiscussionView
+      discussion={next}
+      composer={<textarea aria-label="Message this Huddle" />}
+      older={() => {}}
+      retry={() => {}}
+      recover={() => {}}
+    />
+  );
+  const mounted = render(view(value));
+  expect(document.activeElement).toBe(outside);
+  mounted.rerender(view({ ...value, thread: "ef".repeat(32) }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(document.activeElement).toBe(
+    screen.getByRole("log", { name: "Thread messages" }),
+  );
+  outside.remove();
+});
+
+it("treats same-community HTTPS /open/ links as internal in Huddle discussion and leaves other origins external", () => {
+  const origin = "https://community.example";
+  const sameLink = `${origin}/open/channel/alpha`;
+  const otherLink = "https://other.example/open/channel/alpha";
+  const openLink = vi.fn(() => true);
+  const base = discussion("failed");
+  const firstRow = base.rows[0];
+  assert.exists(firstRow);
+  const value: HuddleDiscussion = {
+    ...base,
+    communityOrigin: origin,
+    rows: [
+      {
+        ...firstRow,
+        delivery: "seen",
+        text: `${sameLink} and ${otherLink}`,
+      },
+    ],
+  };
+  render(
+    <HuddleDiscussionView
+      discussion={value}
+      composer={null}
+      older={() => {}}
+      retry={() => {}}
+      recover={() => {}}
+      openLink={openLink}
+    />,
+  );
+  const links = screen.getAllByRole("link");
+  const sameAnchor = links.find((a) => a.getAttribute("href") === sameLink);
+  const otherAnchor = links.find((a) => a.getAttribute("href") === otherLink);
+  assert.exists(sameAnchor);
+  assert.exists(otherAnchor);
+  // Middle-click opens internal links in-app and right-click does not offer Open in browser.
+  fireEvent(
+    sameAnchor,
+    new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }),
+  );
+  expect(openLink).toHaveBeenCalledWith(sameLink);
+  fireEvent.contextMenu(sameAnchor);
+  expect(screen.queryByText("Open in browser")).toBeNull();
+  // Another community's /open/ link remains an external web link.
+  fireEvent.contextMenu(otherAnchor);
+  expect(screen.getByText("Open in browser")).toBeTruthy();
+});

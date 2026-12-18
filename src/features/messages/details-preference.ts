@@ -53,7 +53,7 @@ export function setDetailsDisplayPreference(value: DetailsDisplay): void {
 }
 
 /** How your agent's latest details message shows, as a device setting. */
-export const detailsDisplaySetting: DeviceSetting = {
+export const detailsDisplaySetting = {
   key: "conversations.latest_agent_message",
   description:
     "Open your agent's latest longer message in a channel or thread in full, or show it collapsed to its opening summary with Show more like earlier ones.",
@@ -66,4 +66,5 @@ export const detailsDisplaySetting: DeviceSetting = {
         : "This choice is active, but could not be saved on this device.",
   }),
   write: (value) => setDetailsDisplayPreference(value as DetailsDisplay),
-};
+  subscribe,
+} as const satisfies DeviceSetting;

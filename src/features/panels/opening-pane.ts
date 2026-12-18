@@ -20,9 +20,13 @@ const sameConversation = (visit: OpenTarget, current: Conversation) =>
   visit.scope.viewer === current.scope.viewer &&
   visit.scope.communityOrigin === current.scope.communityOrigin;
 
+const sameViewer = (visit: Conversation, current: Conversation) =>
+  visit.scope.viewer === current.scope.viewer &&
+  visit.scope.communityOrigin === current.scope.communityOrigin;
+
 /** How `target` stands to the thread read inline over `current`: a thread
- * of that conversation that opens as a tab beside it, that thread itself, or
- * neither. */
+ * of that conversation that opens as a tab beside it, that thread itself,
+ * which may belong to another conversation (`inlineChannel`), or neither. */
 function toInline(
   current: OpenTarget | undefined,
   target: OpenTarget,
@@ -31,7 +35,7 @@ function toInline(
     current?.kind !== "conversation" ||
     !current.inline ||
     target.kind !== "conversation" ||
-    !sameConversation(target, current) ||
+    !sameViewer(target, current) ||
     !target.messageId ||
     target.inline ||
     target.detail ||
@@ -41,9 +45,12 @@ function toInline(
     target.context
   )
     return;
-  return (target.threadRootId ?? target.messageId) === current.inline
-    ? "sheet"
-    : "beside";
+  if (
+    target.channelId === (current.inlineChannel ?? current.channelId) &&
+    (target.threadRootId ?? target.messageId) === current.inline
+  )
+    return "sheet";
+  return target.channelId === current.channelId ? "beside" : undefined;
 }
 
 /** A thread's tab opened beside `current`: the visit `target` asks for,
@@ -65,6 +72,7 @@ export function besideInline(
     ...target,
     inline: current.inline,
     ...(current.inlineMessage ? { inlineMessage: current.inlineMessage } : {}),
+    ...(current.inlineChannel ? { inlineChannel: current.inlineChannel } : {}),
   };
 }
 

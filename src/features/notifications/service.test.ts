@@ -200,6 +200,32 @@ it("deduplicates in this running session and routes clicks through existing navi
   expect(t.navigation.navigation.snapshot().entry.target).toEqual(target);
   expect(t.navigation.navigation.snapshot().status).toBe("opening");
 });
+it("a message alert click asks its opening to focus the composer; a plugin alert keeps content focus", async () => {
+  const t = setup();
+  const categories = ["mention", "direct", "thread", "agent", "test.updates"];
+  for (const category of categories)
+    expect(
+      await t.service.admit(
+        category,
+        category,
+        { sourceKey: category, target },
+        () => true,
+      ),
+    ).toBe(true);
+  await flush();
+  expect(t.clicks).toHaveLength(categories.length);
+  const focus = t.clicks.map((click) => {
+    click();
+    return t.navigation.navigation.snapshot().attempt.focus;
+  });
+  expect(focus).toEqual([
+    "composer",
+    "composer",
+    "composer",
+    "composer",
+    "content",
+  ]);
+});
 it("more than 256 sequential alerts do not fill a persistent inbox or pause delivery", async () => {
   const t = setup();
   for (let i = 0; i < 300; i++) {
@@ -1388,4 +1414,41 @@ it("plugin display text is flattened and bounded, with the category text as fall
   expect(rich.body.startsWith("Call Ana <b>raw</b> bbb")).toBe(true);
   expect(Array.from(rich.body)).toHaveLength(200);
   expect(shown[1]).toMatchObject({ title: "Buzz", body: "New updates" });
+});
+
+it("reminds at most weekly when the system denies an alert, and not before or while it asks", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const start = new Date("2026-12-01T09:00:00Z").getTime();
+    vi.setSystemTime(start);
+    const t = setup({ permission: "default" });
+    await t.submit("not-asked");
+    await flush();
+    expect(t.service.snapshot().reminder).toBe(false);
+    const prompt = t.holdRequest();
+    void t.service.requestPermission();
+    await flush();
+    // macOS reports its unanswered prompt as denied.
+    t.permission("denied");
+    await t.submit("during-prompt");
+    await flush();
+    expect(t.service.snapshot().reminder).toBe(false);
+    prompt.answer("denied");
+    await flush();
+    await t.submit("first");
+    await flush();
+    expect(t.service.snapshot().reminder).toBe(true);
+    t.service.dismissReminder();
+    vi.setSystemTime(start + 6 * 24 * 60 * 60 * 1000);
+    await t.submit("same-week");
+    await flush();
+    expect(t.service.snapshot().reminder).toBe(false);
+    vi.setSystemTime(start + 7 * 24 * 60 * 60 * 1000);
+    await t.submit("next-week");
+    await flush();
+    expect(t.service.snapshot().reminder).toBe(true);
+    expect(t.platform.show).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });

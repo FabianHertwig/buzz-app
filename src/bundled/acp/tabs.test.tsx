@@ -160,6 +160,53 @@ it("won't save a value with no name or a name set twice", async () => {
   expect(saves).toHaveLength(0);
 });
 
+it("shows one error when PATH and Path are both set", async () => {
+  const { saves } = mount();
+  await userEvent.click(screen.getByRole("button", { name: "Add variable" }));
+  await userEvent.type(
+    screen.getByRole("textbox", { name: "Name of variable 3" }),
+    "Path",
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    /^`PATH` is set more than once\.$/,
+  );
+  expect(saves).toHaveLength(0);
+});
+
+it.each([
+  ["Path", "PATH"],
+  ["Path", "Path"],
+])("shows the PATH error once with rows PATH, %s and %s", async (...added) => {
+  mount();
+  for (const [row, name] of [
+    [3, added[0]],
+    [4, added[1]],
+  ] as const) {
+    await userEvent.click(screen.getByRole("button", { name: "Add variable" }));
+    await userEvent.type(
+      screen.getByRole("textbox", { name: `Name of variable ${row}` }),
+      name,
+    );
+  }
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    /^`PATH` is set more than once\.$/,
+  );
+});
+
+it("shows no error for valid settings on Windows", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  try {
+    mount();
+    for (const name of ["Command", "Workspace"])
+      expect(screen.getByRole("textbox", { name })).not.toBeInvalid();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
 it("keeps a failed confirmation in the dialog, where it can be retried", async () => {
   const { saves } = mount(undefined, start, 1);
   await userEvent.click(

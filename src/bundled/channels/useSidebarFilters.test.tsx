@@ -77,6 +77,11 @@ it("keeps the open conversation and ones that need you, and expires idle activit
   expect(rowsOf(result)).toEqual(["old", "waiting"]);
   rerender({ current: "quiet", mode: "active" });
   expect(rowsOf(result)).toEqual(["quiet", "waiting"]);
+  expect(
+    result.current
+      .find(({ key }) => key === "channels")
+      ?.hiddenRows.map(({ id }) => id),
+  ).toEqual(["fresh", "old"]);
   rerender({ current: "quiet", mode: "all" });
   expect(rowsOf(result)).toEqual(["fresh", "old", "quiet", "waiting"]);
   expect(result.current.find(({ key }) => key === "channels")?.allRows).toEqual(

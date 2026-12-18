@@ -40,6 +40,12 @@
 }
 .permission .actions {
   overflow-x: auto;
+  /* overflow-x: auto also clips vertically; keep focus-ring space without moving the strip. */
+  padding-inline: var(--space-1);
+  padding-block: var(--space-1);
+  margin-block: calc(var(--space-1) * -1);
+  margin-inline-end: calc(var(--space-1) * -1);
+  scroll-padding-inline: var(--space-1);
   margin-left: auto;
   max-width: 100%;
 }

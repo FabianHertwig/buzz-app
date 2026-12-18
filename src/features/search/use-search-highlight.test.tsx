@@ -30,7 +30,8 @@ function Picker(props: {
   open?: boolean;
   onChoose: (key: string) => void;
   followFirst?: boolean;
-  holdFirst?: boolean;
+  holdFirst?: (key: string) => boolean;
+  passOver?: (key: string) => boolean;
 }) {
   const highlight = useSearchHighlight(props);
   return (
@@ -63,11 +64,31 @@ it("chooses the first row once results stop pending after Enter", () => {
   expect(onChoose).toHaveBeenCalledOnce();
 });
 
+it("leaves passed-over rows to a move: a waiting Enter chooses the first row after them", () => {
+  const onChoose = vi.fn();
+  const props = {
+    query: "deploy on",
+    onChoose,
+    followFirst: true,
+    passOver: (key: string) => key === "filter",
+  };
+  const { rerender } = render(<Picker {...props} pending keys={["filter"]} />);
+  const field = screen.getByRole("textbox");
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(onChoose).not.toHaveBeenCalled();
+  rerender(<Picker {...props} pending={false} keys={["filter", "message"]} />);
+  expect(onChoose).toHaveBeenCalledWith("message");
+  fireEvent.keyDown(field, { key: "ArrowUp" });
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(onChoose).toHaveBeenLastCalledWith("filter");
+});
+
 it("holds Enter on a first row that may give way, unless the user moved to a row", () => {
   const onChoose = vi.fn();
   const props = { query: "release", pending: false, onChoose };
+  const holdChat = (key: string) => key === "chat";
   const { rerender } = render(
-    <Picker {...props} keys={["chat", "channel"]} holdFirst />,
+    <Picker {...props} keys={["chat", "channel"]} holdFirst={holdChat} />,
   );
   const field = screen.getByRole("textbox");
   fireEvent.keyDown(field, { key: "Enter" });
@@ -77,7 +98,12 @@ it("holds Enter on a first row that may give way, unless the user moved to a row
   expect(onChoose).toHaveBeenCalledExactlyOnceWith("task");
   // A row the user highlighted opens at once.
   rerender(
-    <Picker {...props} query="rel" keys={["chat", "channel"]} holdFirst />,
+    <Picker
+      {...props}
+      query="rel"
+      keys={["chat", "channel"]}
+      holdFirst={holdChat}
+    />,
   );
   fireEvent.keyDown(field, { key: "ArrowDown" });
   fireEvent.keyDown(field, { key: "Enter" });

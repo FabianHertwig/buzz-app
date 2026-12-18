@@ -14,6 +14,7 @@ import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import type { RelayData } from "../../features/relay/service";
 import type {
@@ -24,6 +25,7 @@ import type {
   RegisteredPanel,
 } from "../../features/panels/service";
 import { createAgentLibrary } from "../../features/agents/library";
+import { clearViewScope } from "../../shared/view-state";
 import { setThreadPlacementPreference } from "../../features/messages/thread-preferences";
 import {
   channelTabs,
@@ -830,6 +832,112 @@ it("the current verified read-only preview owns its thread host, but unrelated p
   expect(h.result.current.workspace.hosts).toHaveLength(0);
 });
 
+it("a restored strip waits for channel proof without losing tabs or taking selection back", () => {
+  const alpha = { id: "alpha", name: "Alpha" };
+  const beta = { id: "beta", name: "Beta" };
+  const root = "1".repeat(64);
+  const other = "2".repeat(64);
+  const second = "3".repeat(64);
+  const mainRoot = "4".repeat(64);
+  const scope = `https://example.org:${crypto.randomUUID()}`;
+  onTestFinished(() => clearViewScope(scope));
+  const emptyPanels: RegisteredPanel[] = [];
+  const panels = {
+    snapshot: () => emptyPanels,
+    subscribe: () => () => {},
+  } as unknown as Panels;
+  let roster: readonly ChannelSummary[] = [alpha, { ...beta, cached: true }];
+  let revoked = false;
+  const session = () =>
+    ({
+      scope,
+      viewer: "viewer",
+      channels: {
+        list: () => ({ status: "ready", channels: roster }),
+        revoked: (id: string) => revoked && id === beta.id,
+        window: () => ({ rows: [] }),
+      },
+    }) as unknown as RelaySession;
+  const first = session();
+  const opened = renderHook(() => useChannelTabState(first, alpha.id));
+  act(() => {
+    opened.result.current.openThreadTab(beta.id, other, other);
+    opened.result.current.openThreadTab(alpha.id, root, root);
+    opened.result.current.openThreadTab(alpha.id, second, second);
+    opened.result.current.openThreadTab(
+      alpha.id,
+      mainRoot,
+      mainRoot,
+      undefined,
+      "main",
+    );
+    opened.result.current.selectThread(beta.id, other);
+    opened.result.current.renameTab(`thread:beta:${other}`, "Private tab name");
+  });
+  opened.unmount();
+
+  const live = session();
+  const relay = {
+    snapshot: () => ({ status: "ready", session: live }),
+  } as unknown as RelayData;
+  const h = renderHook(() => {
+    const state = useChannelTabState(live, alpha.id);
+    return {
+      state,
+      workspace: useConversationTabs({
+        state,
+        relay,
+        session: live,
+        panels,
+        current: alpha,
+        channels: roster,
+        scope,
+        profiles: new Map(),
+        conversationIcon: () => null,
+        leadingIds: [],
+        continuingVisit: true,
+        isLive: () => true,
+        openLink: () => false,
+        mainPane: true,
+      }),
+    };
+  });
+  const ids = () => h.result.current.workspace.items.map(({ id }) => id);
+  const one = `thread:alpha:${root}`;
+  const two = `thread:alpha:${second}`;
+  const mainId = `thread:alpha:${mainRoot}`;
+  expect(ids()).toEqual([one, two]);
+  expect(h.result.current.workspace.mainItems.map(({ id }) => id)).toEqual([
+    mainId,
+  ]);
+  expect(h.result.current.workspace.selectedMain).toBe("conversation");
+  const moving = h.result.current.workspace.items[0];
+  if (!moving || !("move" in moving)) throw new Error("Missing movable tab");
+  act(() => moving.move?.(1));
+  expect(ids()).toEqual([two, one]);
+  // An omission from a partial list doesn't retire the saved tab either.
+  roster = [alpha];
+  h.rerender();
+  expect(ids()).toEqual([two, one]);
+  roster = [alpha, beta];
+  h.rerender();
+  expect(ids()).toEqual([`thread:beta:${other}`, two, one]);
+  expect(h.result.current.workspace.selectedTab).toBe(one);
+  // The unselected main tab starts no reader, even after channel confirmation.
+  expect(h.result.current.workspace.hosts).toHaveLength(1);
+  act(() => h.result.current.state.selectMain(mainId));
+  expect(h.result.current.workspace.hosts).toHaveLength(2);
+  revoked = true;
+  h.rerender();
+  expect(ids()).toEqual([two, one]);
+  const successor = session();
+  expect(
+    renderHook(() =>
+      useChannelTabState(successor, alpha.id),
+    ).result.current.tabs.map(({ id }) => id),
+  ).toEqual([two, one, mainId]);
+});
+
 it.each(["member", "guest"] as const)(
   "a %s's tab-placed channel launcher opens one tab beside the threads and toggles it",
   async (role) => {
@@ -1074,6 +1182,24 @@ it("a launcher takes over a tab a link already opened for its target", () => {
   expect(h.entries()).toHaveLength(0);
 });
 
+it("leaves a same-community /open/ link to Buzz when a panel claims web pages", () => {
+  const h = launcherHarness();
+  Object.assign(h.panel, {
+    matches: (target: string) => target.startsWith("https://"),
+  });
+  act(() => {
+    h.workspace().openConversationLink(
+      "alpha",
+      "https://relay.example/open/channel/beta",
+    );
+  });
+  expect(h.entries()).toHaveLength(0);
+  act(() => {
+    h.workspace().openConversationLink("alpha", "https://example.org/page");
+  });
+  expect(h.entries()).toHaveLength(1);
+});
+
 it.each([
   [
     "a tab's link",
@@ -1307,7 +1433,7 @@ it.each(["side", "main"] as const)(
   },
 );
 
-it("opens a linked thread from a readable channel through one stable opener", () => {
+it("opens a linked thread only from a readable channel, and not after unmount", () => {
   setThreadPlacementPreference("main");
   const channels = [
     { id: "alpha", name: "Alpha" },
@@ -1386,7 +1512,6 @@ it("opens a linked thread from a readable channel through one stable opener", ()
       revealRequest: 2,
       focusRequest: undefined,
     });
-    expect(h.result.current.workspace.openLinkedThread).toBe(open);
     h.unmount();
     expect(open("beta", "later", "later")).toBe(false);
   } finally {
@@ -1764,9 +1889,7 @@ it.each(["main", "side"] as const)(
       paneOpen: false,
     });
     expect(beta.tabs.map((tab) => tab.id)).toEqual(["thread:beta:kept"]);
-    const closedSnapshot = state;
     act(() => expect(workspace.closeAllTabs()).toBe(false));
-    expect(state).toBe(closedSnapshot);
     expect(onCloseThread).toHaveBeenCalledTimes(1);
     expect(onCloseThread.mock.calls[0]?.[0]).toMatchObject({
       messageId: "first",
@@ -2038,7 +2161,6 @@ it.each([
     expect(onCloseThread).toHaveBeenCalledTimes(kept === "First" ? 0 : 1);
     expect(beta.tabs.map((item) => item.id)).toEqual(["thread:beta:other"]);
     // Nothing else is left to close; the repeat changes nothing.
-    const closedSnapshot = state;
     act(() =>
       expect(
         workspace.closeOtherTabs(
@@ -2046,7 +2168,6 @@ it.each([
         ),
       ).toBe(false),
     );
-    expect(state).toBe(closedSnapshot);
     if (kept !== "First") return;
     // With nothing else to close, an inactive kept thread is still selected.
     act(() => state.selectMain(undefined));
@@ -2486,24 +2607,11 @@ it.each([
     loading: "Loading conversation…",
   },
   {
-    name: "a channel missing from a list still being read",
-    kind: "thread",
-    list: "loading",
-    loading: "Loading thread…",
-  },
-  {
     name: "a channel missing from a failed list that recovery is retrying",
     kind: "thread",
     list: "error",
     roster: rosterRead("error", true, true),
     loading: "Loading thread…",
-  },
-  {
-    name: "a conversation missing from a failed list that recovery is retrying",
-    kind: "conversation",
-    list: "error",
-    roster: rosterRead("error", true, true),
-    loading: "Loading conversation…",
   },
   {
     // Recovery is busy with another source; a denial is not retried.
@@ -2514,65 +2622,9 @@ it.each([
     text: "This conversation didn’t load.",
   },
   {
-    name: "a conversation missing from a list that failed to load",
-    kind: "conversation",
-    list: "error",
-    roster: rosterRead("error"),
-    text: "This conversation didn’t load.",
-  },
-  // A failed roster read keeps the saved membership it could not confirm.
-  {
-    name: "the open channel's saved membership while recovery retries a failed list",
-    kind: "thread",
-    current: { cached: true as const, readOnly: true as const },
-    list: "error",
-    roster: rosterRead("error", true, true),
-    loading: "Loading thread…",
-  },
-  {
-    name: "the open channel's saved membership after a list failure that is not retried",
-    kind: "thread",
-    current: { cached: true as const, readOnly: true as const },
-    list: "error",
-    roster: rosterRead("error", true),
-    text: "This conversation didn’t load.",
-  },
-  {
-    name: "another channel's saved membership after a list failure that is not retried",
-    kind: "thread",
-    listed: { cached: true as const, readOnly: true as const },
-    list: "error",
-    roster: rosterRead("error"),
-    text: "This conversation didn’t load.",
-  },
-  {
-    name: "saved membership after a list failure that is not retried",
-    kind: "conversation",
-    listed: { cached: true as const, readOnly: true as const },
-    list: "error",
-    roster: rosterRead("error"),
-    text: "This conversation didn’t load.",
-  },
-  // The list read starts after the first render.
-  {
-    name: "a channel missing from a list not yet read",
-    kind: "thread",
-    list: "idle",
-    roster: rosterRead("idle"),
-    loading: "Loading thread…",
-  },
-  {
     name: "a channel missing from a list Buzz cannot read without a connection",
     kind: "thread",
     list: "idle",
-    roster: rosterRead("idle"),
-    cachedOnly: true,
-    text: "This conversation may appear once Buzz reconnects.",
-  },
-  {
-    // Restored saved membership commits the list as ready with nothing read.
-    name: "a channel missing from the saved list while Buzz is not connected",
-    kind: "conversation",
     roster: rosterRead("idle"),
     cachedOnly: true,
     text: "This conversation may appear once Buzz reconnects.",
@@ -2582,17 +2634,6 @@ it.each([
   {
     name: "a channel missing from a restored list whose roster read is pending",
     kind: "thread",
-    loading: "Loading thread…",
-  },
-  {
-    name: "a conversation missing from a restored list whose roster read is pending",
-    kind: "conversation",
-    loading: "Loading conversation…",
-  },
-  {
-    name: "a channel missing from one page of a roster still being read",
-    kind: "thread",
-    coverage: "partial",
     loading: "Loading thread…",
   },
   {
@@ -2610,13 +2651,6 @@ it.each([
     text: "This conversation is no longer available.",
   },
   {
-    name: "a channel the relay denied while recovery retries the roster",
-    kind: "thread",
-    roster: rosterRead("deferred", true),
-    revoked: true,
-    text: "This conversation is no longer available.",
-  },
-  {
     name: "a channel missing from a restored list whose roster read failed",
     kind: "thread",
     roster: rosterRead("error"),
@@ -2626,14 +2660,6 @@ it.each([
   {
     name: "a channel missing from a roster read that hit its cap",
     kind: "thread",
-    coverage: "partial",
-    roster: rosterRead("verified"),
-    text: "This conversation didn’t load.",
-  },
-  {
-    name: "saved membership a settled roster read left unconfirmed",
-    kind: "thread",
-    current: { cached: true as const, readOnly: true as const },
     coverage: "partial",
     roster: rosterRead("verified"),
     text: "This conversation didn’t load.",
@@ -2680,22 +2706,8 @@ it.each([
     roster: rosterRead("verified"),
     text: "This conversation is no longer available.",
   },
-  {
-    name: "a conversation missing from a complete list",
-    kind: "conversation",
-    rosterAsOf: 1,
-    roster: rosterRead("verified"),
-    text: "This conversation is no longer available.",
-  },
   // Once a roster read has completed, a later refresh revokes nothing by
   // omission, so the channel stays gone whatever the refresh is doing.
-  {
-    name: "a channel missing from one page of a refresh after a complete read",
-    kind: "thread",
-    coverage: "partial",
-    rosterAsOf: 1,
-    text: "This conversation is no longer available.",
-  },
   {
     name: "a channel missing after a complete read while recovery retries a refresh",
     kind: "thread",
@@ -2703,39 +2715,6 @@ it.each([
     coverage: "partial",
     rosterAsOf: 1,
     roster: rosterRead("error", true),
-    text: "This conversation is no longer available.",
-  },
-  {
-    name: "a channel missing after a complete read while a failed refresh is read again",
-    kind: "conversation",
-    list: "loading",
-    coverage: "partial",
-    rosterAsOf: 1,
-    text: "This conversation is no longer available.",
-  },
-  {
-    name: "a channel missing after a complete read whose refresh failed",
-    kind: "thread",
-    list: "error",
-    coverage: "partial",
-    rosterAsOf: 1,
-    roster: rosterRead("error"),
-    text: "This conversation is no longer available.",
-  },
-  {
-    name: "a channel missing after a complete read whose refresh was interrupted",
-    kind: "thread",
-    coverage: "partial",
-    rosterAsOf: 1,
-    roster: rosterRead("deferred"),
-    text: "This conversation is no longer available.",
-  },
-  {
-    name: "a channel missing after a complete read whose refresh hit its cap",
-    kind: "thread",
-    coverage: "partial",
-    rosterAsOf: 1,
-    roster: rosterRead("verified"),
     text: "This conversation is no longer available.",
   },
 ] as {

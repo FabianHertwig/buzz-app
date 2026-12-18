@@ -113,6 +113,10 @@ export function fakeRelay(origin = "https://relay.example.test") {
     ),
   };
   let status = "connected";
+  /** A wake check's probe the socket has not answered yet. */
+  let checking = false;
+  /** Where the viewer's channel discovery is. */
+  let listStatus: "loading" | "ready" = "ready";
   /** Channels the session does not know yet, attended or not. */
   const pending = new Set<string>();
   /** Not an event of a channel the session does not know yet. */
@@ -157,8 +161,20 @@ export function fakeRelay(origin = "https://relay.example.test") {
     // Catch-up pages only through this: the relay's own page.
     readRemote: vi.fn(async (filters: readonly ReadFilter[]) => {
       const [filter] = filters;
+      // The session drops a channel's events while it knows its roster only
+      // from disk.
       if (filter?.ids)
-        return history.filter((event) => filter.ids?.includes(event.id));
+        return history.filter(
+          (event) =>
+            filter.ids?.includes(event.id) &&
+            !rows.some(
+              (row) =>
+                row.cached &&
+                event.tags.some(
+                  ([key, value]) => key === "h" && value === row.id,
+                ),
+            ),
+        );
       // As the session's reader refuses it.
       if (!filter?.kinds?.length)
         throw new Error("Relay reads need valid kinds or event IDs");
@@ -174,8 +190,12 @@ export function fakeRelay(origin = "https://relay.example.test") {
     },
     channels: {
       list: () => ({
-        status: "ready",
+        status: listStatus,
         channels: rows.map((row) => ({ ...row })),
+      }),
+      // An exact read confirms a saved roster as it is.
+      resolve: vi.fn(async (ids: readonly string[]) => {
+        for (const row of rows) if (ids.includes(row.id)) delete row.cached;
       }),
       subscribeList(listener: () => void) {
         rosterChanges.add(listener);
@@ -209,6 +229,7 @@ export function fakeRelay(origin = "https://relay.example.test") {
       // Each channel of the list is live while connected, unless `unrouted`.
       snapshot: () => ({
         status,
+        ...(checking ? { checking: true } : {}),
         routes:
           status === "connected"
             ? rows
@@ -226,6 +247,12 @@ export function fakeRelay(origin = "https://relay.example.test") {
         return () => statuses.delete(listener);
       },
     },
+    /** Sends a probe the test answers with `live`. */
+    checkLive: vi.fn(() => {
+      if (status !== "connected" || checking) return;
+      checking = true;
+      for (const listener of statuses) listener();
+    }),
     subscribeLive(listener: LiveListener, options?: { replay?: boolean }) {
       const listeners = options?.replay ? replays : live;
       listeners.add(listener);
@@ -309,6 +336,13 @@ export function fakeRelay(origin = "https://relay.example.test") {
     readsCommunity(id: string | undefined) {
       communityId = id;
     },
+    /** Sets the live socket's state, as a probe answer, a check that timed
+     * out or a reconnect does. */
+    live(next: { status?: string; checking?: boolean }) {
+      status = next.status ?? status;
+      checking = next.checking ?? checking;
+      for (const listener of statuses) listener();
+    },
     /** Drops and restores the socket inside the same session, as live.ts does. */
     recover() {
       for (const next of ["retrying", "connected"]) {
@@ -316,14 +350,36 @@ export function fakeRelay(origin = "https://relay.example.test") {
         for (const listener of statuses) listener();
       }
     },
+    /** Drops or restores the socket inside the same session. */
+    socket(next: "retrying" | "connected") {
+      status = next;
+      for (const listener of statuses) listener();
+    },
     emit: (batch: LiveBatch) => {
       for (const listener of batch.replay ? replays : [...live, ...replays])
         listener(batch);
     },
+    /** Sets where channel discovery is, as startup moves it. */
+    listing(next: "loading" | "ready") {
+      listStatus = next;
+      for (const listener of rosterChanges) listener();
+    },
+    /** Channel `id` is not listed yet, as before discovery reaches it. */
+    forget(id: string) {
+      const index = rows.findIndex((row) => row.id === id);
+      if (index >= 0) rows.splice(index, 1);
+      for (const listener of rosterChanges) listener();
+    },
+    /** Channel `id`'s roster is known only from disk, as after a reload. */
+    cache(id: string) {
+      const row = rows.find((row) => row.id === id);
+      if (row) row.cached = true;
+      for (const listener of rosterChanges) listener();
+    },
     /** The relay confirms channel `id`'s roster, with these members. */
     confirm(id: string, members: string[]) {
       const index = rows.findIndex((row) => row.id === id);
-      rows[index] = { id, name: id, members };
+      rows[index < 0 ? rows.length : index] = { id, name: id, members };
       for (const listener of rosterChanges) listener();
     },
     archives,
@@ -597,8 +653,13 @@ export function fakeNative(identities: AgentIdentity[] = []) {
     upload: vi.fn(async () => ({ url: "", sha256: "", size: 0, type: "" })),
     media: vi.fn(async () => ({ path: "", type: "", size: 0 })),
     gitAuth: vi.fn(async () => ({ url: "", header: "" })),
-    remember: vi.fn(async ({ pubkey }: Membership) =>
-      event(`m${++published}`, { pubkey }),
+    remember: vi.fn(
+      async (
+        { pubkey }: Membership,
+        _slug: string,
+        _body: string | null,
+        _after: number,
+      ) => event(`m${++published}`, { pubkey }),
     ),
     claim: vi.fn(async (_: string) => true),
     release: vi.fn(async (_: string) => {}),

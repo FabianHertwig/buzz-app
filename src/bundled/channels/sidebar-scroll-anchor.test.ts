@@ -77,3 +77,22 @@ it("keeps scroll position across row insertions above the viewport without eleme
   expect(elementsFromPoint).toHaveBeenCalled();
   anchor.dispose();
 });
+
+it("skips forced scrollTop reads on refresh while at scrollTop 0 with no anchors", () => {
+  const viewport = document.createElement("div");
+  document.body.append(viewport);
+  let reads = 0;
+  Object.defineProperty(viewport, "scrollTop", {
+    get: () => {
+      reads++;
+      return 0;
+    },
+  });
+  const anchor = sidebarScrollAnchor(viewport, () => {});
+  anchor.capture();
+  expect(reads).toBe(1);
+  anchor.refresh();
+  anchor.refresh(true);
+  expect(reads).toBe(1);
+  anchor.dispose();
+});

@@ -7,7 +7,7 @@ test.use({ historyCounts: { alpha: 0, beta: 0 } });
 test("community dialog keeps oversized actions intact, reachable and keyboard operable", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.addInitScript(() => {
     localStorage.setItem("buzz-font-scale.v1", "2");
     localStorage.setItem("buzz-appearance.v1", "dark");
@@ -21,7 +21,6 @@ test("community dialog keeps oversized actions intact, reachable and keyboard op
     .click();
   const url = page.getByRole("textbox", { name: "Community URL", exact: true });
   await expect(url).toBeFocused();
-  await page.screenshot({ path: info.outputPath("community-url-focused.png") });
   await url.fill("wss://secondary.example");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   const dialog = page.getByRole("dialog", {
@@ -62,12 +61,6 @@ test("community dialog keeps oversized actions intact, reachable and keyboard op
     for (const width of [1280, 800, 320]) {
       await page.setViewportSize({ width, height: 900 });
       await expect(action).toHaveCSS("font-size", `${14 * scale}px`);
-      if ((scale === 1 && width === 1280) || (mode === "dark" && width === 320))
-        await page.screenshot({
-          path: info.outputPath(
-            `community-profile-${scale}-${mode}-${width}.png`,
-          ),
-        });
       await expect
         .poll(() =>
           action.evaluate((button) => {
@@ -138,9 +131,6 @@ test("community dialog keeps oversized actions intact, reachable and keyboard op
         }, edge),
       )
       .toBe(true);
-    await actions.screenshot({
-      path: info.outputPath(`dialog-actions-320-200-dark-${edge}.png`),
-    });
   }
   // Tab through the real footer, not programmatically focusing the submit action.
   await dialog

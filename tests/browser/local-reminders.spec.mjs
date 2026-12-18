@@ -113,7 +113,7 @@ test("reminders set while shown survive opening and closing the image viewer", a
   await context.route("**/api/relay/primary/media?**", (route) =>
     route.fulfill({
       path: fileURLToPath(
-        new URL("../../public/shell-gradient.png", import.meta.url),
+        new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
       ),
       contentType: "image/png",
     }),

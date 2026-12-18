@@ -2,8 +2,10 @@ import { Context } from "@deepseek-ai/cordis";
 import assert from "node:assert/strict";
 import { afterEach, test, vi } from "vitest";
 import { setImmediate as settle } from "node:timers/promises";
-import { PluginRuntime } from "./runtime.ts";
+import { DRAIN_LIMIT_MS, PluginRuntime } from "./runtime.ts";
 import { PagesService } from "../features/pages/service.ts";
+import { IdentityNamesService } from "../features/identity-names/service.ts";
+import { defaultNamingPolicy } from "../features/identity-names/testing.ts";
 
 afterEach(() => vi.useRealTimers());
 
@@ -286,8 +288,21 @@ test("enabled plugin stays active across catalog refreshes and cleans up on disa
   }));
   h.runtime.reconcile(desired([plugin()]));
   await h.wait((s) => s["example.page"]?.status === "active");
-  h.runtime.reconcile(desired([plugin()]));
+  // A new saved source with the same code, such as a removed saved commit,
+  // keeps the plugin running.
+  const source = {
+    repository: "https://example.com/plugins.git",
+    reference: "main",
+    path: ".",
+  };
+  h.runtime.reconcile(
+    desired([
+      { ...plugin(), updateSource: { ...source, commit: "a".repeat(40) } },
+    ]),
+  );
+  h.runtime.reconcile(desired([{ ...plugin(), updateSource: source }]));
   assert.equal(starts, 1);
+  assert.equal(cleanups, 0);
   h.runtime.reconcile(desired([plugin("example.page", "one", false)]));
   await h.dispose();
   assert.equal(cleanups, 1);
@@ -317,6 +332,9 @@ test("a plugin's declared host access is readable only while the plugin is activ
     assert.equal(h.root.pluginStatus.promptSections("example.page"), undefined);
     // It is on before it is active.
     assert.equal(h.root.pluginStatus.on("example.page"), true);
+    assert.deepEqual(h.root.pluginStatus.list(), [
+      { id: "example.page", source: "external", status: "starting" },
+    ]);
     gate.resolve();
     await h.wait((s) => s["example.page"]?.status === "active");
     assert.deepEqual(h.root.pluginStatus.promptSections("example.page"), [
@@ -330,6 +348,7 @@ test("a plugin's declared host access is readable only while the plugin is activ
     h.runtime.reconcile(desired([{ ...declared, enabled: false }]));
     assert.equal(h.root.pluginStatus.promptSections("example.page"), undefined);
     assert.equal(h.root.pluginStatus.on("example.page"), false);
+    assert.deepEqual(h.root.pluginStatus.list(), []);
   } finally {
     gate.resolve();
     await h.dispose();
@@ -367,6 +386,8 @@ test("replacement and rapid disable/enable wait for async cleanup", async () => 
       ctx.pages.register({ id: "main", title: "Main", component: Page });
     },
   }));
+  // A plugin with no agent work to drain swaps as before.
+  h.runtime.drainReplaced(() => undefined);
   h.runtime.reconcile(desired([plugin()]));
   await h.wait((s) => s["example.page"]?.status === "active");
   h.runtime.reconcile(desired([plugin("example.page", "two")]));
@@ -381,6 +402,144 @@ test("replacement and rapid disable/enable wait for async cleanup", async () => 
       s["example.page"].revision === "three",
   );
   assert.deepEqual(started, ["one", "three"]);
+  await h.dispose();
+});
+
+function draining() {
+  const stopped = [];
+  const work = new Map();
+  const h = harness(async (p) => ({
+    apply(ctx) {
+      ctx.effect(() => () => stopped.push(p.revision));
+      ctx.pages.register({ id: "main", title: p.revision, component: Page });
+    },
+  }));
+  h.runtime.drainReplaced((id) => work.get(id)?.promise);
+  const active = (revision) =>
+    h.wait(
+      (s) =>
+        s["example.page"]?.status === "active" &&
+        s["example.page"].revision === revision,
+    );
+  return { h, stopped, work, active };
+}
+
+test("a replaced plugin with agent work stays loaded beside the new revision until the work ends", async () => {
+  const { h, stopped, work, active } = draining();
+  h.runtime.reconcile(desired([plugin()]));
+  await active("one");
+  const one = deferred();
+  work.set("example.page", one);
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  await active("two");
+  // Only the active revision's contributions show.
+  assert.deepEqual(
+    h.pages.snapshot().map((page) => page.title),
+    ["two"],
+  );
+  assert.deepEqual(stopped, []);
+  one.resolve();
+  await vi.waitFor(() => assert.deepEqual(stopped, ["one"]));
+
+  // Turning the plugin off ends a draining revision at once.
+  work.set("example.page", deferred());
+  h.runtime.reconcile(desired([plugin("example.page", "three")]));
+  await active("three");
+  assert.deepEqual(stopped, ["one"]);
+  h.runtime.reconcile(desired([]));
+  await vi.waitFor(() =>
+    assert.deepEqual(stopped.sort(), ["one", "three", "two"]),
+  );
+  await h.dispose();
+});
+
+test("an update that changes the plugin's host access stops the old revision at once", async () => {
+  const { h, stopped, work, active } = draining();
+  const declared = (revision, host) => ({
+    ...plugin("example.page", revision),
+    manifest: { ...plugin().manifest, host },
+  });
+  h.runtime.reconcile(
+    desired([declared("one", { agentInstructionReads: true })]),
+  );
+  await active("one");
+  work.set("example.page", deferred());
+  h.runtime.reconcile(desired([declared("two", {})]));
+  await active("two");
+  assert.deepEqual(stopped, ["one"]);
+  // A revision still draining from an earlier update stops too.
+  h.runtime.reconcile(desired([declared("three", {})]));
+  await active("three");
+  h.runtime.reconcile(
+    desired([declared("four", { agentInstructionReads: true })]),
+  );
+  await active("four");
+  await vi.waitFor(() =>
+    assert.deepEqual(stopped.sort(), ["one", "three", "two"]),
+  );
+  await h.dispose();
+});
+
+test("rolling back to a draining revision replaces that copy", async () => {
+  const { h, stopped, work, active } = draining();
+  h.runtime.reconcile(desired([plugin()]));
+  await active("one");
+  work.set("example.page", deferred());
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  await active("two");
+  work.delete("example.page");
+  h.runtime.reconcile(desired([plugin("example.page", "one")]));
+  await active("one");
+  assert.deepEqual(stopped.sort(), ["one", "two"]);
+  assert.deepEqual(
+    h.pages.snapshot().map((page) => page.title),
+    ["one"],
+  );
+  await h.dispose();
+});
+
+test("a draining revision does not hold the new revision's host reservations", async () => {
+  const work = deferred();
+  const h = harness(async () => ({
+    inject: ["identityNames"],
+    apply: (ctx) => ctx.identityNames.register(defaultNamingPolicy),
+  }));
+  new IdentityNamesService(h.root);
+  h.runtime.drainReplaced((id) =>
+    id === "example.page" ? work.promise : undefined,
+  );
+  h.runtime.reconcile(desired([plugin()]));
+  await h.wait((s) => s["example.page"]?.status === "active");
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  const { "example.page": two } = await h.wait(
+    (s) =>
+      s["example.page"]?.revision === "two" &&
+      (s["example.page"].status === "active" || s["example.page"].error),
+  );
+  assert.equal(two.error, null);
+  // Another plugin still cannot take the reservation.
+  h.runtime.reconcile(
+    desired([plugin("example.page", "two"), plugin("example.other")]),
+  );
+  await h.wait((s) => s["example.other"]?.error);
+  assert.match(h.states["example.other"].error, /already registered/);
+  work.resolve();
+  await h.dispose();
+});
+
+test("a draining revision stops at the limit", async () => {
+  const { h, stopped, work, active } = draining();
+  h.runtime.reconcile(desired([plugin()]));
+  await active("one");
+  work.set("example.page", deferred());
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  h.runtime.reconcile(desired([plugin("example.page", "two")]));
+  await active("two");
+  vi.advanceTimersByTime(DRAIN_LIMIT_MS - 1);
+  await settle();
+  assert.deepEqual(stopped, []);
+  vi.advanceTimersByTime(1);
+  await vi.waitFor(() => assert.deepEqual(stopped, ["one"]));
   await h.dispose();
 });
 
@@ -648,6 +807,41 @@ test("explicit retry waits for failed cleanup and leaves healthy plugins running
   } finally {
     activation.resolve();
     cleanup.resolve();
+    await h.dispose();
+  }
+});
+
+test("a plugin's webhook gateway grant reaches its owner only when declared", async () => {
+  const seen = {};
+  const h = harness(async (plugin) => ({
+    apply(ctx) {
+      seen[plugin.manifest.id] = ctx.pluginOwner.webhookGateway;
+      ctx.pages.register({ id: "main", title: "Main", component: Page });
+    },
+  }));
+  const declared = (id, host) => ({
+    ...plugin(id),
+    manifest: { ...plugin(id).manifest, host },
+  });
+  try {
+    h.runtime.reconcile(
+      desired([
+        declared("example.granted", { webhookGateway: true }),
+        declared("example.plain", { files: true }),
+        plugin("example.none"),
+      ]),
+    );
+    await h.wait((s) =>
+      ["granted", "plain", "none"].every(
+        (name) => s[`example.${name}`]?.status === "active",
+      ),
+    );
+    assert.deepEqual(seen, {
+      "example.granted": true,
+      "example.plain": false,
+      "example.none": false,
+    });
+  } finally {
     await h.dispose();
   }
 });

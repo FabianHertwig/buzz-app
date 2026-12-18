@@ -189,3 +189,33 @@ test("a slow launch says so after 20 seconds and offers Reload, then opens as us
     release();
   }
 });
+
+test("a Mac whose web engine lacks AbortSignal.any says to update macOS, and the app never starts", async ({
+  page,
+  app,
+}) => {
+  await page.addInitScript(() => {
+    // WebKit before Safari 17.4, on a Mac with the desktop shell.
+    delete AbortSignal.any;
+    window.__TAURI_INTERNALS__ = { invoke: async () => {} };
+    Object.defineProperty(navigator, "userAgent", {
+      value:
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+    });
+  });
+  // Started, the app would render and reach the relay well within idle.
+  await page.goto(app.origin, { waitUntil: "networkidle" });
+  const gate = page.getByRole("main", {
+    name: "Buzz needs a newer version of macOS",
+  });
+  await expect(gate.getByRole("alert")).toContainText("Software Update");
+  await expect(page.getByRole("status", { name: "Opening Buzz" })).toHaveCount(
+    0,
+  );
+  await expect(page.locator("#root")).toBeHidden();
+  await expect(page.locator("#root")).toBeEmpty();
+  await expect(failurePage(page)).toHaveCount(0);
+  await expect(gate.locator("details")).toContainText(
+    "Missing: AbortSignal.any",
+  );
+});

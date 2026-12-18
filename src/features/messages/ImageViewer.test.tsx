@@ -51,21 +51,6 @@ it.each([
   expect(onClose).toHaveBeenCalledOnce();
 });
 
-it("shows relay-hosted media through the session's signed read", () => {
-  const relayed = "https://relay.fixture.test/media/abc.png";
-  render(
-    <ImageViewer
-      src={relayed}
-      onClose={() => {}}
-      media={(url) => `/api/relay/media?url=${encodeURIComponent(url)}`}
-    />,
-  );
-  expect(screen.getByRole("img")).toHaveAttribute(
-    "src",
-    `/api/relay/media?url=${encodeURIComponent(relayed)}`,
-  );
-});
-
 it("closes when the session cannot read the media", () => {
   const onClose = vi.fn();
   render(

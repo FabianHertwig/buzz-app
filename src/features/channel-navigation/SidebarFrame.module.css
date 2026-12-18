@@ -8,8 +8,6 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  /* Figma specifies true Semibold for unread rows, rather than the legacy 500 alias. */
-  --type-weight-semibold: 600;
   --sidebar-padding: var(--space-2);
   --sidebar-padding-inline: var(--space-1h);
   --sidebar-padding-end: var(--sidebar-padding-inline);
@@ -114,12 +112,19 @@
     var(--sidebar-row-inset);
 }
 /* Text-only rows keep their label clear of the pill's rounded
-   edge. The label's design-system class is matched by attribute so the module
-   doesn't scope it. */
+   edge. */
 .channelList
-[data-variant="row"]:has(> [class~="navigation-item-label"]:first-child),
+[data-variant="row"]:has(
+  > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+      .navigation-item-label
+    ):first-child
+),
 .sidebarFilter
-  [data-variant="row"]:has(> [class~="navigation-item-label"]:first-child) {
+  [data-variant="row"]:has(
+    > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+        .navigation-item-label
+      ):first-child
+  ) {
   padding-inline-start: var(--space-3);
 }
 .channelList [data-variant="row"][data-inset],
@@ -173,12 +178,14 @@
   overflow: hidden;
   padding-block: var(--sidebar-page-inset);
 }
-/* Keep the underlying scroll position and give the visible page its own fade. */
-.channelList:has(.channelListPage) {
+/* Keep the underlying scroll position and give the visible page its own fade.
+   Driven by a data attribute toggled on mount instead of :has(.channelListPage)
+   so background row mutations never trigger full-sidebar :has() invalidation. */
+.channelList[data-sidebar-page-open] {
   overflow-y: hidden;
   mask-image: none;
 }
-.channelList:has(.channelListPage) > .channelListContent[inert] {
+.channelList[data-sidebar-page-open] > .channelListContent[inert] {
   visibility: hidden;
 }
 .channelListPageContent {
@@ -215,11 +222,12 @@
   color: var(--text-row-selected);
 }
 
-/* A selected destination carries its fill's ink. */
+/* A selected destination carries its fill's ink. A current row control marks
+   only itself, so its row keeps its own ink. */
 .sidebar [data-selected],
 .sidebar
   :is([data-channel-sidebar-row], [data-solo-menu-id]):has(
-    [aria-current="page"]
+    [aria-current="page"]:not([data-team-row-control])
   ) {
   --text-standard: var(--text-row-selected);
 }

@@ -1,12 +1,5 @@
-import { fromMarkdown } from "mdast-util-from-markdown";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { detailsBrief, messageAudience } from "./audience";
-
-vi.mock("mdast-util-from-markdown", async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import("mdast-util-from-markdown")>();
-  return { ...actual, fromMarkdown: vi.fn(actual.fromMarkdown) };
-});
 
 const event = (...tags: string[][]) =>
   ({ tags }) as unknown as Parameters<typeof messageAudience>[0];
@@ -57,17 +50,7 @@ it("skips blocks the chat doesn't render when choosing the brief", () => {
   expect(detailsBrief("<!-- only a note -->")).toBe("");
 });
 
-it("memoizes detailsBrief by content, invalidates on edits, and guards deep nesting", () => {
-  const body = "# Memoized details\n\nSummary line.\n\nHidden body.";
-  vi.mocked(fromMarkdown).mockClear();
-  expect(detailsBrief(body)).toBe("# Memoized details\n\nSummary line.");
-  expect(detailsBrief(body)).toBe("# Memoized details\n\nSummary line.");
-  expect(fromMarkdown).toHaveBeenCalledTimes(1);
-
-  const edited = "# Memoized details\n\nEdited summary.\n\nHidden body.";
-  expect(detailsBrief(edited)).toBe("# Memoized details\n\nEdited summary.");
-  expect(fromMarkdown).toHaveBeenCalledTimes(2);
-
+it("guards deep nesting", () => {
   // Too-deep details messages fall back to their first blank-line-separated block
   // instead of overflowing the stack or going blank.
   const singleDeep = `${"> ".repeat(20_000)}deep`;

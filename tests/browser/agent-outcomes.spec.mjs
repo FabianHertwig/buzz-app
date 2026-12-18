@@ -145,43 +145,39 @@ test("a remote failure shares its expandable history and preserves its message a
   await expect(thread.locator("[data-message-activity]")).toHaveCount(0);
   await expect(toggle).toContainText("Couldn’t finish");
   const group = thread.locator("[data-contained-history]");
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    for (const width of [800, 1440]) {
-      await page.setViewportSize({ width, height: 950 });
-      await page.evaluate((width) => {
-        document.documentElement.style.fontSize =
-          width === 800 ? "20px" : "16px";
-      }, width);
-      await toggle.focus();
-      await page.keyboard.press("Enter");
-      await expect(toggle).toBeFocused();
-      await expect(
-        group.getByText(failure.content, { exact: true }),
-      ).toBeVisible();
-      await expect(
-        group.locator(`[data-message-id="${failure.id}"]`).first(),
-      ).toBeVisible();
-      await expect(
-        group.getByRole("button", { name: "View transcript" }),
-      ).toBeVisible();
-      const collapseBox = await toggle.boundingBox();
-      const outcomeBox = await group
-        .getByText("Couldn’t finish", { exact: true })
-        .boundingBox();
-      expect(outcomeBox.y).toBeGreaterThanOrEqual(
-        collapseBox.y + collapseBox.height,
-      );
-      const box = await group.boundingBox();
-      expect(box.x).toBeGreaterThanOrEqual(0);
-      expect(box.x + box.width).toBeLessThanOrEqual(width);
-      await settle(page, threadHistory);
-      await toggle.click();
-      await expect(
-        group.getByText(failure.content, { exact: true }),
-      ).toHaveCount(0);
-      await expect(toggle).toBeFocused();
-    }
+  for (const width of [800, 1440]) {
+    await page.setViewportSize({ width, height: 950 });
+    await page.evaluate((width) => {
+      document.documentElement.style.fontSize = width === 800 ? "20px" : "16px";
+    }, width);
+    await toggle.focus();
+    await page.keyboard.press("Enter");
+    await expect(toggle).toBeFocused();
+    await expect(
+      group.getByText(failure.content, { exact: true }),
+    ).toBeVisible();
+    await expect(
+      group.locator(`[data-message-id="${failure.id}"]`).first(),
+    ).toBeVisible();
+    await expect(
+      group.getByRole("button", { name: "View transcript" }),
+    ).toBeVisible();
+    const collapseBox = await toggle.boundingBox();
+    const outcomeBox = await group
+      .getByText("Couldn’t finish", { exact: true })
+      .boundingBox();
+    expect(outcomeBox.y).toBeGreaterThanOrEqual(
+      collapseBox.y + collapseBox.height,
+    );
+    const box = await group.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    await settle(page, threadHistory);
+    await toggle.click();
+    await expect(group.getByText(failure.content, { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(toggle).toBeFocused();
   }
   await page.reload();
   await expect(toggle).toContainText("Couldn’t finish");

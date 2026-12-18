@@ -45,8 +45,11 @@ export type OpenResult = Readonly<
       reauthorize?: (reopen: () => void) => () => void;
     }
 >;
-/** Focus is per opening, never part of a saved address or history entry. */
-export type NavigationFocus = "content" | "preserve";
+/** Focus is per opening, never part of a saved address or history entry.
+ * `composer`: a conversation opening focuses its composer (a thread's reply
+ * box for a thread), not its revealed message, which it still reveals and
+ * marks. Other destinations treat it as `content`. */
+export type NavigationFocus = "content" | "preserve" | "composer";
 export type NavigationOpenOptions = {
   replace?: boolean;
   /** @deprecated For explicit Close use Navigation.dismiss, which retires visits.
@@ -98,10 +101,24 @@ export type Navigation = Readonly<{
   retry(): Promise<OpenResult>;
 }>;
 
+// What a dismissal leaves on screen, for host code only.
+const beneath = new WeakMap<
+  Navigation,
+  (visits: DismissedVisits) => NavigationEntry | undefined
+>();
+/** Host-only: the retained visit a dismissal of `visits` would leave on top,
+ * the first one beneath the visit on screen that it doesn't retire, when the
+ * history driver knows it. */
+export const visitBeneath = (
+  navigation: Navigation | undefined,
+  visits: DismissedVisits,
+) => (navigation ? beneath.get(navigation)?.(visits) : undefined);
+
 /** The host alone receives completion/cancellation authority. Plugins get Navigation. */
 export function createNavigationController(
   history: NavigationHistory,
   timeoutMs = 15_000,
+  normalizeOpen?: (target: OpenTarget) => OpenTarget | undefined,
 ) {
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1)
     throw new Error("Invalid open timeout");
@@ -445,6 +462,9 @@ export function createNavigationController(
             targetKey(withoutJoin(target)) === targetKey(snapshot.entry.target)
           )
             target = parseOpenTarget({ ...address, join: target.join });
+          const normalized = normalizeOpen?.(target);
+          if (normalized)
+            target = parseOpenTarget({ ...normalized, join: target.join });
         } catch {
           return Promise.resolve<OpenResult>({
             status: "failed",
@@ -486,10 +506,10 @@ export function createNavigationController(
             !invalidAddress &&
             targetKey(target) === targetKey(current.target)
           ) {
+            // The same address can carry new routing state.
             if (
-              target.kind === "conversation" &&
-              current.target.kind === "conversation" &&
-              target.messageLink !== current.target.messageLink
+              JSON.stringify(target) !==
+              JSON.stringify(parseOpenTarget(current.target))
             ) {
               resolving = active;
               try {
@@ -614,6 +634,11 @@ export function createNavigationController(
       );
     },
   });
+  beneath.set(navigation, (visits) =>
+    disposed || history.snapshot().invalidAddress
+      ? undefined
+      : history.beneath(visits),
+  );
   return {
     navigation,
     /** Shell-owned draft guard; native traversal bounces before presentation unmounts. */

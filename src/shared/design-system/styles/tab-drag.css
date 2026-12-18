@@ -41,9 +41,15 @@
   }
 }
 @layer utilities {
-  html[data-tab-dragging],
-  html[data-tab-dragging] * {
+  html[data-tab-dragging] {
     cursor: grabbing;
     user-select: none;
+  }
+  html[data-tab-dragging]::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 2147483647;
+    cursor: grabbing;
   }
 }

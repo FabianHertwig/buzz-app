@@ -4,11 +4,11 @@ Shows the files a local agent changed during its reply, with a diff for each.
 
 ## Getting started
 
-1. Turn it on in **Settings → Plugins**. It works in the desktop app, for agents that run on this computer in a chat with project folders.
-2. After an agent finishes a turn, a card under its last message lists the files it changed with their added and removed lines.
+1. In the desktop app, open a chat with a local agent and a project folder.
+2. After the agent replies, look for the changed files and line counts in the card below its last message.
 3. Choose a file to open its diff beside the chat.
 
----
+### How Changesets tracks files
 
 Before and after each turn, the plugin snapshots every project folder that is a Git repository: it adds the working tree to a temporary index and writes the tree. Your branch, index, and working files are untouched, but the snapshot objects are stored in the repository's object store. Run `git gc` to prune them once they are unreferenced. Snapshots take in at most 1,000 changed files, and leave out files over 5 MB.
 

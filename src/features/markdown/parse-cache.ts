@@ -15,6 +15,7 @@ import { ByteLru } from "../relay/budget.ts";
 import {
   containersTooCostly,
   lineNestsTooDeep,
+  mayHoldAutolink,
   strikethroughTooCostly,
 } from "./parse-cost.ts";
 
@@ -129,6 +130,7 @@ const commonMarkCache = new ByteLru<CommonMarkScan>(
   COMMONMARK_CACHE_ENTRIES,
   COMMONMARK_CACHE_BYTES,
 );
+const commonMarkWeights = new WeakMap<CommonMarkScan, number>();
 const gfmCache = new ByteLru<GfmParse>(GFM_CACHE_ENTRIES, GFM_CACHE_BYTES);
 const gfmTableCache = new ByteLru<Root>(
   GFM_TABLE_CACHE_ENTRIES,
@@ -207,6 +209,7 @@ export function parseCommonMark(content: string): CommonMarkScan {
   // Too-deep scans stop descending at MAX_MARKDOWN_DEPTH, so their node count
   // is incomplete and every caller bails out on `tooDeep`; never cache them.
   const weight = astWeight(content.length, nodes);
+  commonMarkWeights.set(scan, weight);
   if (!tooDeep && weight <= MAX_CACHE_ENTRY_BYTES)
     commonMarkCache.set(content, scan, weight);
   return scan;
@@ -255,8 +258,37 @@ export function measureTree(
   return { nodes, tableCells, imageCount };
 }
 
+// Over-match GFM task-list boxes, including line endings and blockquote
+// markers split across lines (e.g. "- [\n  ] done" or "> - [\n> ] done").
+const GFM_TASK_LIST = /\[(?:[xX]|[\s>]*)\]/;
+
+/** Whether `content` contains any syntax that GFM extensions (tables,
+ * strikethrough, footnotes, task lists, or literal autolinks) could parse
+ * differently from plain CommonMark. */
+function mayUseGfm(content: string): boolean {
+  return (
+    content.includes("~") ||
+    content.includes("[^") ||
+    mayHoldAutolink(content) ||
+    (content.includes("-") &&
+      (content.includes("|") || content.includes(":"))) ||
+    GFM_TASK_LIST.test(content)
+  );
+}
+
 /** Parse full GFM, with the parse's weight in the cache. */
 function measuredGfm(content: string): [GfmParse, number] {
+  if (!mayUseGfm(content)) {
+    const scan = parseCommonMark(content);
+    if (scan.tooDeep) return [TOO_DEEP_GFM, 100 + content.length];
+    const parsed: GfmParse = Object.freeze({
+      tree: scan.tree as unknown as Root,
+      tooDeep: false,
+      tableCells: 0,
+      imageCount: scan.images.length,
+    });
+    return [parsed, commonMarkWeights.get(scan) ?? MAX_CACHE_ENTRY_BYTES + 1];
+  }
   if (parseTooCostly(content, true))
     return [TOO_DEEP_GFM, 100 + content.length];
   let tree: Root;
@@ -317,6 +349,17 @@ export function peekGfm(content: string): GfmParse | undefined {
  * `TOO_MANY_CELLS` (matched by `isOverCellBudget`) if its tables render more
  * than `cells` cells. */
 function parseGfmEphemeral(content: string, cells: number): Root {
+  if (!mayUseGfm(content)) {
+    const cached = commonMarkCache.get(content);
+    if (cached) {
+      if (cached.tooDeep) throw TOO_DEEP;
+      return cloneMdast(cached.tree as unknown as Root);
+    }
+    if (parseTooCostly(content, false)) throw TOO_DEEP;
+    const tree = fromMarkdown(content);
+    if (!measureTree(tree)) throw TOO_DEEP;
+    return tree;
+  }
   if (parseTooCostly(content, true)) throw TOO_DEEP;
   const tree = fromMarkdown(content, GFM_OPTIONS);
   const measured = measureTree(tree);

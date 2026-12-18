@@ -8,17 +8,19 @@
 //!   per server authorizes every request as `Authorization: Bearer <token>`.
 //!   `Host` must name the bound address, and a request that sends `Origin`
 //!   (a web page) is refused. Nothing is logged.
-//! - The token admits one MCP session. The agent's `initialize` is answered
-//!   with a random `Mcp-Session-Id`, and every later request must send it. An
-//!   agent may save its server's token to disk (goose does), so a token read
-//!   from there is useless once the agent connected. Before then, only
-//!   `initialize`, `server/discover` and `ping` are answered. A second
-//!   `initialize` means two clients hold the token, so the server stops: the
-//!   one that claimed the session may not be the agent.
-//! - A plugin can explicitly opt into a shared session for cooperating clients.
-//!   Every client holding the token can initialize and obtain the same session
-//!   ID. This forfeits stolen-token replay protection; use only when the handler
-//!   fixes the identity and all clients intentionally share its authority.
+//! - By default the token admits one MCP session. The agent's `initialize` is
+//!   answered with a random `Mcp-Session-Id`, and every later request must send
+//!   it. An agent may save its server's token to disk (goose does), so under
+//!   single-claim a token read from there is useless once the agent connected.
+//!   Before then, only `initialize`, `server/discover` and `ping` are answered.
+//!   A second `initialize` means two clients hold the token, so the server
+//!   stops: the one that claimed the session may not be the agent.
+//! - A plugin can explicitly opt into a shared session for cooperating clients
+//!   (such as Goose subagents when enabled on this device). Every client holding
+//!   the token can initialize and obtain the same session ID. This forfeits
+//!   stolen-token replay protection—including for tokens persisted in Goose's
+//!   session store—so use only when the handler fixes the identity and all
+//!   clients intentionally share its authority.
 //! - A refused request gets 404, never 401 or 403: MCP clients answer those
 //!   by starting an OAuth sign-in.
 //! - It answers in JSON, never SSE. `POST /mcp` carries one message: a request
@@ -38,6 +40,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -49,8 +52,18 @@ pub(crate) use authorization::plugin_host_mcp_authorize;
 pub(crate) mod pairing;
 pub(crate) use pairing::plugin_host_mcp_pairing;
 
-/// Servers running at once across all plugins.
-const MAX_SERVERS: usize = 64;
+/// Servers running at once across all plugins. The limit protects the app's
+/// file descriptors: each server holds a listener and up to
+/// `loopback::CONNECTIONS` connections, from the per-process budget the app's
+/// databases, relay sockets and agent pipes share.
+const DEFAULT_SERVERS: usize = 64;
+/// Read at launch: a whole number that raises the limit, for people who run
+/// many agents at once. Values above the maximum get the maximum; values below
+/// the default, or not a whole number, keep the default.
+const SERVERS_ENV: &str = "BUZZ_MAX_HOST_MCP_SERVERS";
+/// A raised limit needs a matching descriptor limit: 1024 servers with every
+/// connection open hold about 34,000.
+const MAX_SERVERS: usize = 1024;
 const BODY_LIMIT: usize = 4 * 1024 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const REPLY_LIMIT: usize = 16 * 1024 * 1024;
@@ -113,9 +126,33 @@ struct Entry {
     shared: Arc<Shared>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct HostMcpServers {
     inner: Arc<Mutex<Registry>>,
+    limit: usize,
+}
+impl Default for HostMcpServers {
+    fn default() -> Self {
+        Self::with_limit(DEFAULT_SERVERS)
+    }
+}
+
+/// The server limit `value` of [`SERVERS_ENV`] sets.
+fn server_limit(value: Option<&OsStr>) -> usize {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return DEFAULT_SERVERS;
+    };
+    let parsed = value.to_str().and_then(|text| text.parse::<usize>().ok());
+    let limit = parsed.map_or(DEFAULT_SERVERS, |limit| {
+        limit.clamp(DEFAULT_SERVERS, MAX_SERVERS)
+    });
+    if parsed != Some(limit) {
+        eprintln!(
+            "{SERVERS_ENV} must be a whole number from {DEFAULT_SERVERS} to {MAX_SERVERS}; \
+             using {limit}"
+        );
+    }
+    limit
 }
 #[derive(Default)]
 struct Registry {
@@ -126,6 +163,15 @@ struct Registry {
     entries: HashMap<u64, Entry>,
 }
 impl HostMcpServers {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            inner: Arc::default(),
+            limit,
+        }
+    }
+    pub(crate) fn from_env() -> Self {
+        Self::with_limit(server_limit(std::env::var_os(SERVERS_ENV).as_deref()))
+    }
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -152,7 +198,7 @@ impl HostMcpServers {
         if registry.page != page {
             return Err("The page reloaded".into());
         }
-        if registry.entries.len() >= MAX_SERVERS {
+        if registry.entries.len() >= self.limit {
             return Err("Too many MCP servers are running".into());
         }
         let failed = |_| "Could not start the MCP server".to_owned();
@@ -400,7 +446,9 @@ fn join(shared: &Shared, named: bool, body: &str) -> Result<Join, StatusCode> {
             shared.stop.cancel();
             Err(StatusCode::NOT_FOUND)
         }
-        Some("server/discover" | "ping") if state != CLAIMED => Ok(Join::Outside),
+        Some("server/discover" | "ping") if shared.shared_session || state != CLAIMED => {
+            Ok(Join::Outside)
+        }
         _ => Err(StatusCode::NOT_FOUND),
     }
 }

@@ -7,6 +7,7 @@
 // The Buzz side (owner check, conversation context, memory, replies) follows
 // the goose runtime's.
 import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
+import { takeNotesForActualTurn } from "../../features/agents/mention-context";
 import type { Context, Memories } from "../../buzz-mcp/client";
 import {
   MemoryReads,
@@ -88,8 +89,9 @@ import { RESUMED_PROMPT } from "../../buzz-mcp/prompt";
 import { standalonePrompt } from "../goose/runtime";
 import { readAuthorNames } from "../../features/agent-harness/author-names";
 import {
+  type AgentReads,
   ownerReads,
-  readyOwnerReads,
+  readyAgentReads,
   workflowMarked,
 } from "../../features/agents/reads";
 import { workflowOf } from "../../features/agents/owner-attestation";
@@ -100,6 +102,16 @@ import {
   wakeLands,
 } from "../../features/agent-harness/plugin-wake";
 import { type Config, config } from "./config";
+import type { AcpMcp } from "../../features/agent-harness/acp/types";
+import {
+  acpServers,
+  mcpFingerprint,
+  mcpGeneration,
+  mcpPaused,
+  mcpValues,
+  reportMcpFailures,
+  startList,
+} from "../../features/agents/mcp-servers";
 import { AUTH_REQUIRED } from "../../features/agent-harness/acp/steps";
 import { HarnessProcess, start } from "./harness";
 import { launchKey, type ModelCache } from "./models";
@@ -135,12 +147,25 @@ type Snap = Readonly<{
   sections?: SectionChoices;
   /** The folder a plugin gave its conversation, which it works in. */
   folder?: string;
+  /** The saved settings its MCP list comes from, as it was pinned. */
+  saved: unknown;
+  /** That list, as `mcpFingerprint`, and its values' generation: a change to
+   * either opens a new session. */
+  mcp: string;
 }>;
 
 /** Everything a session is opened with, so a saved one resumes only while
  * none of it changed. The launch counts by its confirmation digest, never
  * its env values. */
-const contextOf = ({ config: c, team, name, added, sections, folder }: Snap) =>
+const contextOf = ({
+  config: c,
+  team,
+  name,
+  added,
+  sections,
+  folder,
+  mcp,
+}: Snap) =>
   digest(
     JSON.stringify([
       c.approval,
@@ -152,6 +177,8 @@ const contextOf = ({ config: c, team, name, added, sections, folder }: Snap) =>
       c.scope,
       replacedSections(sections),
       folder ?? "",
+      // Left out without a list, so sessions saved before lists still resume.
+      ...(mcp === NO_MCP ? [] : [mcp]),
     ]),
   );
 
@@ -180,6 +207,8 @@ type Entry = {
   /** The agent's own harness, running its confirmed launch. */
   harness: HarnessProcess;
   config: Config;
+  /** The agent's settings as saved, which carry its MCP server list. */
+  saved: unknown;
   /** The team sections of the latest run; a change reopens idle sessions. */
   team: string;
   /** The agent's name, for its prompt; a rename reopens idle sessions. */
@@ -199,6 +228,26 @@ type Entry = {
 /** A conversation's transcript, with how many of its sessions the harness
  * could no longer load. */
 export type AcpTranscript = Transcript & Readonly<{ missing?: number }>;
+
+const NO_MCP = JSON.stringify([null, 0]);
+
+/** The agent's MCP servers for a new or reopened session, values included.
+ * Without a handle, or while its list is paused, only the Buzz tools. */
+async function mcpOf(
+  saved: unknown,
+  handle: AgentHandle | undefined,
+): Promise<AcpMcp> {
+  if (!handle || mcpPaused(saved))
+    return { servers: [], enabledInherited: [], strict: true };
+  const list = startList(saved);
+  const values = list.servers.length ? await mcpValues(handle.pubkey) : {};
+  return {
+    ...list,
+    servers: acpServers(list, values),
+    onFailures: (failed) =>
+      reportMcpFailures(handle.pubkey, list, failed, values),
+  };
+}
 
 export class AcpRuntime {
   private readonly agents = new Map<string, Entry>();
@@ -226,7 +275,17 @@ export class AcpRuntime {
     private readonly storage: Storage = globalThis.localStorage,
     /** Agent storage, where what each session started with is kept. */
     private readonly agentStore: AgentStore = localStore(storage),
+    /** The reads of an agent connected as itself, where it has them. */
+    private readonly conversationReads?: (
+      key: AgentKey,
+    ) => AgentReads | undefined,
   ) {}
+  private reads(key: AgentKey) {
+    return (
+      this.conversationReads?.(key) ??
+      ownerReads(this.relay(key), pubkeyOf(key))
+    );
+  }
 
   private get spawn(): Spawn {
     const spawn = this.host.spawn?.bind(this.host);
@@ -279,9 +338,10 @@ export class AcpRuntime {
     for (const agent of agents) {
       const next = config(agent.config);
       const entry = this.agents.get(agent.key);
-      if (!entry) this.entry(agent.key, next).name = agent.name;
+      if (!entry) this.entry(agent.key, next, agent.config).name = agent.name;
       else if (
         JSON.stringify(entry.config) !== JSON.stringify(next) ||
+        mcpFingerprint(entry.saved) !== mcpFingerprint(agent.config) ||
         entry.name !== agent.name
       ) {
         if (launchOf(entry.config) !== launchOf(next)) {
@@ -290,6 +350,7 @@ export class AcpRuntime {
           delete entry.replays;
         }
         entry.config = next;
+        entry.saved = agent.config;
         entry.name = agent.name;
         entry.sessions.reconfigure();
         entry.harness.reap();
@@ -426,13 +487,15 @@ export class AcpRuntime {
       // A workflow's mention waits out a reconnect; the check below decides.
       const ready = workflowMarked(trigger.event, agent.owner);
       const reads = ready
-        ? await readyOwnerReads(
+        ? await readyAgentReads(
             this.relay(agent.key),
             agent,
             signal,
             channelId ?? trigger.event.tags.find((tag) => tag[0] === "h")?.[1],
+            undefined,
+            () => this.reads(agent.key),
           )
-        : ownerReads(this.relay(agent.key), agent.pubkey);
+        : this.reads(agent.key);
       if (ready) {
         signal.throwIfAborted();
         if (current && !current()) return ignored?.();
@@ -445,7 +508,8 @@ export class AcpRuntime {
       if (authority !== "owner") return ignored?.(authority);
       signal.throwIfAborted();
     }
-    const entry = this.entry(agent.key, settings);
+    const entry = this.entry(agent.key, settings, raw);
+    entry.saved = raw;
     entry.handle = agent;
     entry.team = team ?? "";
     entry.syncedModel = !!synced?.model;
@@ -458,12 +522,13 @@ export class AcpRuntime {
     // community, or one still listing its channels, does not know yet: it
     // waits, as a workflow's mention does, rather than answer a Solo chat or
     // a DM as a thread. A community that knows it answers at once.
-    await readyOwnerReads(
+    await readyAgentReads(
       this.relay(agent.key),
       agent,
       signal,
       channel,
       "This turn",
+      () => this.reads(agent.key),
     );
     signal.throwIfAborted();
     if (current && !current()) return ignored?.();
@@ -473,6 +538,7 @@ export class AcpRuntime {
       agent.owner,
       channel,
       signal,
+      agent.pubkey,
     );
     const topLevel = solo || wake?.topLevel === true;
     if (wake && !wakeLands(wake, topLevel)) return ignored?.();
@@ -551,7 +617,10 @@ export class AcpRuntime {
           ? ((await wakeText?.()) ?? wake.text)
           : undefined;
         if (!settled)
-          notes = [...notes, ...(agent.notes?.(channel, noteRoot) ?? [])];
+          notes = [
+            ...notes,
+            ...takeNotesForActualTurn(agent, channel, noteRoot, place.root),
+          ];
         const prompt = turnPrompt({
           ...turn,
           agent: agent.key,
@@ -625,7 +694,12 @@ export class AcpRuntime {
     prompt,
   }: StandaloneTurn): Promise<TurnResult> {
     const { agent, team } = delivery;
-    const entry = this.entry(agent.key, config(delivery.config));
+    const entry = this.entry(
+      agent.key,
+      config(delivery.config),
+      delivery.config,
+    );
+    entry.saved = delivery.config;
     entry.handle = agent;
     entry.team = team ?? "";
     entry.syncedModel = !!delivery.synced?.model;
@@ -860,7 +934,7 @@ export class AcpRuntime {
     const unseen = candidates.filter(
       (item) => owed.includes(item.id) || recent.has(item),
     );
-    const reads = ownerReads(this.relay(self), pubkeyOf(self));
+    const reads = this.reads(self);
     const signingAuthority = reads?.workflowAuthority();
     const [names, project] = await Promise.all([
       readAuthorNames(
@@ -884,18 +958,20 @@ export class AcpRuntime {
       context: unseen,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       ...(project ? { project } : {}),
     };
   }
 
   /** The agent's entry, made from `initial` if it has none. */
-  private entry(agent: AgentKey, initial: Config): Entry {
+  private entry(agent: AgentKey, initial: Config, saved: unknown): Entry {
     const pubkey = pubkeyOf(agent);
     const existing = this.agents.get(agent);
     if (existing) return existing;
     const entry: Entry = {
       config: initial,
+      saved,
       team: "",
       generation: { id: ++this.generations, launch: initial },
       store: localSessions(this.storage, agent),
@@ -911,11 +987,12 @@ export class AcpRuntime {
     // Every session of the agent shares them, so they read the handle as it is
     // when called, and the place and workspace of the serving session.
     const tools: ToolServer = async (
-      _conversation,
+      conversation,
       message,
       signal,
       contextTokens,
       pinned,
+      normalCompletionReason,
     ) => {
       const place = pinned ? entry.places.get(pinned as Snap) : undefined;
       // The serving turn's handle.
@@ -930,8 +1007,14 @@ export class AcpRuntime {
       const client = () =>
         handle && {
           ...appClient(handle, {
+            attentionSession: conversation,
+            workspaceContext: place?.context ?? {},
             // The serving work's lifetime: nothing acts after it ends.
-            ...(signal && { signal, callSignal: signal }),
+            ...(signal && {
+              signal,
+              callSignal: signal,
+              ...(normalCompletionReason && { normalCompletionReason }),
+            }),
             // Each message it posts carries its session's context size.
             contextTokens: () => contextTokens,
             relayAuthor: this.relay(agent)?.snapshot().session.relayAuthor,
@@ -951,9 +1034,14 @@ export class AcpRuntime {
       ...(entry.name ? { name: entry.name } : {}),
       added: addedKey(this.added()),
       ...(entry.syncedModel ? { syncedModel: true } : {}),
+      saved: entry.saved,
+      mcp: JSON.stringify([
+        mcpFingerprint(entry.saved),
+        mcpGeneration(pubkeyOf(agent)),
+      ]),
     });
     const launchFor = async (
-      { config: c, team, name, sections, folder: assigned }: Snap,
+      { config: c, team, name, sections, folder: assigned, saved }: Snap,
       conversation?: string,
     ) => {
       // A conversation given its own folder starts there, and the folder must
@@ -963,6 +1051,7 @@ export class AcpRuntime {
       const memory = await this.core(agent);
       return {
         workspace: cwd,
+        mcp: await mcpOf(saved, entry.handle),
         systemPrompt: systemPrompt({
           scope: c.scope,
           cwd,
@@ -1030,6 +1119,7 @@ export class AcpRuntime {
             snapshot.syncedModel ?? false,
             replacedSections(snapshot.sections),
             snapshot.folder ?? "",
+            snapshot.mcp,
           ]),
           generation: entry.generation,
         };
@@ -1168,8 +1258,7 @@ export class AcpRuntime {
           sessionId,
           signal,
           threadOf: (prefix) => root ?? threadIn(prefix),
-          name: (pubkey) =>
-            ownerReads(this.relay(agent), pubkeyOf(agent))?.name(pubkey),
+          name: (pubkey) => this.reads(agent)?.name(pubkey),
         });
       } catch (error) {
         signal.throwIfAborted();
@@ -1200,11 +1289,11 @@ export class AcpRuntime {
     );
   }
 
-  /** The agent's memory, or only entry `slug`, read back through the owner's
-   * session: it is encrypted to the owner, so no agent key is needed. */
+  /** The agent's memory, or only entry `slug`, read back through its reads:
+   * the owner's session, or its own where it is connected as itself. */
   private memories(agent: AgentKey, slug?: string): Promise<Memories> {
     const pubkey = pubkeyOf(agent);
-    const reads = ownerReads(this.relay(agent), pubkey);
+    const reads = this.reads(agent);
     if (!reads) return Promise.reject(new Error("Buzz is not connected"));
     return this.memoryReads.read(
       reads,
@@ -1217,7 +1306,7 @@ export class AcpRuntime {
    * shared with later callers. */
   private forgetMemories(agent: AgentKey) {
     const pubkey = pubkeyOf(agent);
-    const reads = ownerReads(this.relay(agent), pubkey);
+    const reads = this.reads(agent);
     if (reads) this.memoryReads.forget(reads.connection, pubkey);
   }
 }

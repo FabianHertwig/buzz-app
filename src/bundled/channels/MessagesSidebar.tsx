@@ -283,8 +283,6 @@ function ScopedSidebar({
                             : "required"
                         }
                       >
-                        {/* Relay outages for every inventory recover through one
-                    automatic owner; its one notice shows on every page. */}
                         {!connection.cached && (
                           <CommunityRecoveryNotice
                             recovery={connection.session.recovery}
@@ -292,6 +290,7 @@ function ScopedSidebar({
                               props.federatedIdentity,
                               connection.origin,
                             )}
+                            className={styles.recoveryCause}
                           />
                         )}
                         <LiveSignIn
@@ -450,12 +449,16 @@ function LiveSignIn({
   memberships: readonly Membership[] | undefined;
   tryAgain: () => void;
 }) {
+  const readError = () => {
+    const snap = session.live.snapshot();
+    return snap.status === "error" ? snap : null;
+  };
   const live = useSyncExternalStore(
     session.live.subscribe,
-    session.live.snapshot,
-    session.live.snapshot,
+    readError,
+    readError,
   );
-  if (live.status !== "error") return null;
+  if (!live) return null;
   const asksAgain = !!identity && issuerMayAnswerAgain(live.error);
   return (
     <>

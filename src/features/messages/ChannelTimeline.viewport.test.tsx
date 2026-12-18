@@ -1,4 +1,5 @@
-import { cloneElement, type ReactNode } from "react";
+import { setThreadTitlePresentation } from "./thread-title-preference";
+import { cloneElement, useState, type ReactNode } from "react";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
@@ -12,12 +13,27 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 stubAvatarBrowserApis();
+import { Context } from "@deepseek-ai/cordis";
+import { PluginRuntime } from "../../plugins/runtime";
 import { ChannelTimeline } from "./ChannelTimeline";
+import type { MessageLinkOrigin } from "./MessageRow";
+import { PluginMarkdown } from "./PluginMarkdown";
+import { TypingIndicator } from "./TypingIndicator";
+import {
+  ConversationHost,
+  type ConversationHostServices,
+} from "../conversation/ConversationHost";
+import { ComposerScopeProvider } from "./composer-overlay";
+import {
+  panelOpening,
+  PanelsService,
+  type PanelOpening,
+} from "../panels/service";
 import styles from "./Messages.module.css";
 import { createRelaySession } from "../relay/session";
 import { writeView } from "../../shared/view-state";
 import { foldMessages } from "../relay/fold";
-import { keypair, message } from "../relay/testing";
+import { flush, keypair, message } from "../relay/testing";
 import type { ChannelMessage, ChannelWindow } from "../relay/contracts";
 import {
   ActivityIndicatorPresentation,
@@ -35,7 +51,13 @@ function RecordedTyping({ session }: { session: RelaySession }) {
   return null;
 }
 /** A message's live bubble registers presence in the conversation's store. */
-function LiveBubble({ session }: { session: RelaySession }) {
+function LiveBubble({
+  session,
+  messageId,
+}: {
+  session: RelaySession;
+  messageId: string;
+}) {
   useActivityTypingReplacement(
     {
       session,
@@ -43,6 +65,9 @@ function LiveBubble({ session }: { session: RelaySession }) {
       threadRootId: undefined,
       pubkey: "agent",
       presence: true,
+      messageId,
+      requestId: messageId,
+      liveBubble: true,
     },
     true,
   );
@@ -50,6 +75,7 @@ function LiveBubble({ session }: { session: RelaySession }) {
 }
 
 const viewport = vi.hoisted(() => ({
+  wrapItems: false,
   size: 0,
   start: 0,
   caches: [] as unknown[],
@@ -58,7 +84,7 @@ const viewport = vi.hoisted(() => ({
 // Control the independent virtualizer's public measurement/shift contract.
 // React itself owns the real timeline's refs, render and effect ordering.
 vi.mock("virtua", async () => {
-  const { forwardRef, useImperativeHandle } = await import("react");
+  const { Children, forwardRef, useImperativeHandle } = await import("react");
   return {
     Virtualizer: forwardRef(function Virtualizer(
       {
@@ -91,9 +117,13 @@ vi.mock("virtua", async () => {
         }),
         [],
       );
+      const items =
+        typeof children === "function" ? data.map(children) : children;
       return (
         <ol aria-label="Virtualized messages" data-shift={shift}>
-          {typeof children === "function" ? data.map(children) : children}
+          {viewport.wrapItems
+            ? Children.map(items, (item) => <li>{item}</li>)
+            : items}
         </ol>
       );
     }),
@@ -177,6 +207,7 @@ function activityFixture() {
     inlineTarget?: { messageId: string; signal: AbortSignal },
     chatPresentation = true,
     queries = owner.session,
+    withThreads = false,
   ) => (
     <ChannelTimeline
       channelId="alpha"
@@ -194,10 +225,109 @@ function activityFixture() {
         error: undefined,
       }}
       onOpenLink={() => false}
+      {...(withThreads ? { onOpenThread() {} } : {})}
     />
   );
   return { owner, updates, content };
 }
+
+it.each([
+  ["added to the conversation", "member_joined"],
+  ["removed from the conversation", "member_removed"],
+] as const)(
+  "keeps a live bubble on the request as the only working cue when a note about someone %s lands mid-turn",
+  (_case, type) => {
+    const { owner, content } = activityFixture();
+    try {
+      const request: ChannelMessage = {
+        id: "request",
+        channelId: "alpha",
+        authorId: "person",
+        createdAt: 100,
+        content: "Is there an update all option?",
+        mentions: ["agent"],
+        attachments: [],
+        reactions: [],
+        participants: [],
+        replyCount: 0,
+      };
+      const note: ChannelMessage = {
+        id: "note",
+        channelId: "alpha",
+        authorId: "person",
+        createdAt: 101,
+        content: "",
+        membership: { type, actor: "person", target: "agent" },
+        mentions: [],
+        attachments: [],
+        reactions: [],
+        participants: [],
+        replyCount: 0,
+      };
+      const activity = owner.session.agentActivity.snapshot();
+      const snapshot = {
+        ...activity,
+        local: [
+          {
+            scope: "test",
+            agent: "agent",
+            channelId: "alpha",
+            messageId: "request",
+            threadRootId: "request",
+            state: "working" as const,
+            startedAt: 1,
+            step: { tool: "Read", target: "notes.txt" },
+          },
+        ],
+      };
+      const queries = {
+        ...owner.session,
+        agentActivity: {
+          ...owner.session.agentActivity,
+          snapshot: () => snapshot,
+        },
+      };
+      const ui = (rows: ChannelMessage[]) => (
+        <ActivityIndicatorPresentation>
+          <TypingPresentation active>
+            <LiveBubble session={queries} messageId="request" />
+            {content(rows, undefined, true, queries)}
+            <TypingIndicator
+              audience="humans"
+              session={queries}
+              channelId="alpha"
+            />
+          </TypingPresentation>
+        </ActivityIndicatorPresentation>
+      );
+      const cue = () =>
+        screen.queryByRole("button", {
+          name: /^(Activity: .*working|Reading notes\.txt)$/,
+        });
+      const status = () =>
+        screen.getByRole("status", { name: "Conversation activity" });
+      const view = render(ui([request]));
+      expect(cue()).toBeNull();
+      expect(status()).toBeEmptyDOMElement();
+      // A membership note is not a newer message that hides the bubble, so the
+      // end of the conversation does not show the same work a second time.
+      view.rerender(ui([request, note]));
+      expect(cue()).toBeNull();
+      expect(status()).toBeEmptyDOMElement();
+      // A real newer message still brings the cue to the end.
+      view.rerender(
+        ui([
+          request,
+          note,
+          { ...request, id: "follow-up", createdAt: 102, content: "Also…" },
+        ]),
+      );
+      expect(cue()).toBeVisible();
+    } finally {
+      owner.dispose();
+    }
+  },
+);
 
 it("shows one latest-agent preview, retains expanded history through appends, and folds back", () => {
   const { owner, updates, content } = activityFixture();
@@ -355,12 +485,20 @@ it.each([1, 4])(
 );
 
 it.each([
-  [false, false],
-  [true, false],
-  [true, true],
+  ["no row showing the agent", false, undefined, "Reading notes.txt"],
+  // A row that names no message keeps the cue's step to itself, even once the
+  // conversation names its latest message.
+  [
+    "a recorded row showing its steps",
+    true,
+    undefined,
+    "Activity: agent working",
+  ],
+  ["a live bubble on the request", true, "request", "Reading notes.txt"],
+  ["a live bubble on the reply", true, "reply", undefined],
 ])(
-  "keeps ongoing typing in the reply group after completed history (replaced=%s, presented=%s)",
-  (replaced, presented) => {
+  "keeps ongoing typing in the reply group after completed history (%s)",
+  (_case, replaced, presented, cue) => {
     const { owner, updates, content } = activityFixture();
     try {
       const history = updates(2);
@@ -375,10 +513,11 @@ it.each([
             scope: "test",
             agent: reply.authorId,
             channelId: "alpha",
-            messageId: "request",
+            messageId: presented ?? "request",
             threadRootId: "request",
             state: "working" as const,
             startedAt: 1,
+            step: { tool: "Read", target: "notes.txt" },
           },
         ],
       };
@@ -393,31 +532,46 @@ it.each([
         <ActivityIndicatorPresentation>
           <TypingPresentation active>
             {replaced && !presented && <RecordedTyping session={queries} />}
-            {presented && <LiveBubble session={queries} />}
+            {presented && (
+              <LiveBubble session={queries} messageId={presented} />
+            )}
             {content(
               [...history, { ...reply, id: "reply", content: "Main reply" }],
               undefined,
               true,
               queries,
             )}
+            {/* What the composer mounts for its screen-reader status. */}
+            <TypingIndicator
+              audience="humans"
+              session={queries}
+              channelId="alpha"
+            />
           </TypingPresentation>
         </ActivityIndicatorPresentation>,
       );
       expect(screen.queryByText("2 completed steps")).toBeNull();
-      if (presented) {
-        // A live bubble elsewhere shows the agent: no conversation cue, and
-        // the reply does not join one.
+      // The composer's status says what the end of the conversation shows.
+      const status = screen.getByRole("status", {
+        name: "Conversation activity",
+      });
+      if (!cue) {
+        // The latest message's live bubble shows the agent: no conversation
+        // cue, and the reply does not join one. A bubble on an earlier
+        // message leaves the cue at the end, like no bubble at all.
         expect(
-          screen.queryByRole("button", { name: /Activity: .*working/ }),
+          screen.queryByRole("button", {
+            name: /^(Activity: .*working|Reading notes\.txt)$/,
+          }),
         ).toBeNull();
+        expect(status).toBeEmptyDOMElement();
         expect(
           screen.getByText("Main reply").closest("li"),
         ).not.toHaveAttribute("data-stack-next", "true");
         return;
       }
-      expect(
-        screen.getByRole("button", { name: /Activity: .*working/ }),
-      ).toBeVisible();
+      expect(screen.getByRole("button", { name: cue })).toBeVisible();
+      expect(status).toHaveTextContent(/^agent is working$/);
       expect(
         view.container.querySelector(
           "[data-conversation-activity] [data-agent-response-preview]",
@@ -479,6 +633,134 @@ it("wakes reading when the trailing card's layer scrolls", () => {
     .closest(`.${styles.trailingSheet}`);
   fireEvent.scroll(layer as Element);
   expect(positioned).toHaveBeenCalled();
+});
+
+it("opens matching PluginMarkdown links from the trailing slot in the conversation view panel and opens desktop modified clicks in the browser", async () => {
+  const { owner, updates, content } = activityFixture();
+  const root = new Context();
+  const runtime = new PluginRuntime(root, async () => ({
+    apply(ctx: Context) {
+      ctx.panels.register({
+        id: "issues",
+        title: "Issue",
+        matches: (url) => url.startsWith("https://example.org/issues/"),
+        component: ({ target }) => <p>Issue panel: {target}</p>,
+      });
+    },
+  }));
+  const panels = new PanelsService(root);
+  runtime.reconcile([
+    {
+      manifest: { id: "example.issues", name: "Issues", apiVersion: 1 },
+      enabled: true,
+      source: "bundled",
+      revision: "1",
+      previous: null,
+      reloadable: false,
+      error: null,
+    },
+  ]);
+  await flush();
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("isTauri", true);
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  const scope = `https://community.example:${owner.session.viewer}`;
+  const host: ConversationHostServices = {
+    panels,
+    relay: {
+      snapshot: () => ({ status: "ready", session: owner.session, scope }),
+    } as unknown as ConversationHostServices["relay"],
+    navigation: {
+      open: async () => ({ status: "opened" as const }),
+    } as unknown as ConversationHostServices["navigation"],
+  };
+  function ChannelViewHarness() {
+    const [viewPanel, setViewPanel] = useState<PanelOpening>();
+    const PanelComponent = viewPanel?.panel.component;
+    return (
+      <ConversationHost
+        host={host}
+        session={owner.session}
+        scope={scope}
+        channelId="alpha"
+        channelName="Alpha"
+      >
+        {({ onOpenLink, canOpenLink }) => (
+          <ComposerScopeProvider local shown>
+            {cloneElement(content(updates(2)), {
+              scope,
+              onOpenLink: (url: string, origin?: MessageLinkOrigin) => {
+                const next = panelOpening(panels, "alpha", url, origin?.rootId);
+                if (next && origin?.view && origin.view.rootId === undefined) {
+                  setViewPanel(next);
+                  return true;
+                }
+                return onOpenLink(url, origin);
+              },
+              canOpenLink,
+              trailing: {
+                restHeight: 124,
+                content: () => (
+                  <PluginMarkdown content="[Issue #7](https://example.org/issues/7) [Issue #8](https://example.org/issues/8)" />
+                ),
+              },
+            })}
+            {viewPanel && PanelComponent && (
+              <section role="dialog" aria-label="Conversation view panel">
+                <PanelComponent
+                  target={viewPanel.target}
+                  close={() => setViewPanel(undefined)}
+                />
+                <button type="button" onClick={() => setViewPanel(undefined)}>
+                  Close
+                </button>
+              </section>
+            )}
+          </ComposerScopeProvider>
+        )}
+      </ConversationHost>
+    );
+  }
+  try {
+    render(<ChannelViewHarness />);
+    fireEvent.click(screen.getByRole("link", { name: "Issue #7" }));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Conversation view panel",
+    });
+    expect(
+      within(dialog).getByText("Issue panel: https://example.org/issues/7"),
+    ).toBeVisible();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "plugin:opener|open_url"),
+    ).toEqual([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+
+    const modified = new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      ctrlKey: true,
+    });
+    fireEvent(screen.getByRole("link", { name: "Issue #8" }), modified);
+    expect(modified.defaultPrevented).toBe(true);
+    expect(
+      screen.queryByText("Issue panel: https://example.org/issues/8"),
+    ).not.toBeInTheDocument();
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "plugin:opener|open_url"),
+    ).toEqual([
+      [
+        "plugin:opener|open_url",
+        { url: "https://example.org/issues/8" },
+        undefined,
+      ],
+    ]);
+  } finally {
+    cleanup();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    owner.dispose();
+  }
 });
 
 it("starts visible and retained steps with author artwork after a hidden predecessor", () => {
@@ -1670,6 +1952,55 @@ it("opens a relayed run around a linked message that joins it after the reveal",
   }
 });
 
+it("keeps a focused linked relay visible in gutter mode when verification arrives after focus", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  try {
+    const [first] = updates(1).map(({ audience: _audience, ...row }) => ({
+      ...row,
+      authorId: "owner",
+      content: "Notice\n\nRelayed activity-0",
+    }));
+    if (!first) throw new Error("Missing relay fixture");
+    const visit = {
+      messageId: first.id,
+      signal: new AbortController().signal,
+    };
+    // The link lands while verification is still pending and the row takes focus.
+    const view = render(
+      content(
+        [{ ...first, relayedFrom: { agent: "zerk", verified: false } }],
+        visit,
+      ),
+    );
+    const linkedButton = screen.getByRole("button", {
+      name: "Retain activity-0",
+    });
+    expect(linkedButton).toBeVisible();
+    linkedButton.focus();
+    expect(linkedButton).toHaveFocus();
+
+    // Verification arrives while focused: the gutter disclosure expands so the row stays visible.
+    view.rerender(
+      content(
+        [{ ...first, relayedFrom: { agent: "zerk", verified: true } }],
+        visit,
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "zerk: Notice Relayed activity-0" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(screen.getByRole("region", { name: "1 update" })).getByRole(
+        "button",
+        { name: "Retain activity-0" },
+      ),
+    ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
 it("keeps the day divider above a relayed run that starts a day, open or closed", () => {
   const { owner, updates, content } = activityFixture();
   const later = 100 + 2 * 86_400;
@@ -1736,3 +2067,184 @@ it("folds a run of relayed messages into one line that opens to each message", (
     owner.dispose();
   }
 });
+
+it("shares one gutter mark across contiguous titles and replyless verified relays while keeping reply-bearing relays inline", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  const rows = updates(4).map(({ audience: _audience, ...row }, index) => ({
+    ...row,
+    threadTitle: true as const,
+    ...(index > 0 && { relayedFrom: { agent: "zerk", verified: true } }),
+    replyCount: index === 3 ? 1 : 0,
+  }));
+  try {
+    render(content(rows, undefined, false, owner.session, true));
+    // Reply-bearing verified relay stays inline (never becomes a thread title mark).
+    expect(
+      screen.getByRole("button", { name: "Retain activity-3" }),
+    ).toBeVisible();
+    // No separate RelayedRunPreview duplicates the folded relays.
+    expect(
+      screen.queryByRole("button", { name: /^Show \d+ messages by zerk/ }),
+    ).toBeNull();
+    // Contiguous title (activity-0) + 2 replyless verified relays (activity-1, activity-2) share ONE mark.
+    const mark = screen.getByRole("button", { name: "3 updates" });
+    expect(mark).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Retain activity-1" }),
+    ).toBeNull();
+    fireEvent.click(mark);
+    expect(screen.getByRole("region", { name: "3 updates" })).toBeVisible();
+    for (const id of ["activity-0", "activity-1", "activity-2"])
+      expect(
+        screen.getByRole("button", { name: `Retain ${id}` }),
+      ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("folds a single verified relay into a gutter mark without onOpenThread, while keeping agents activity and unverified claims out", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  const [first, second, third] = updates(3);
+  if (!first || !second || !third) throw new Error("Missing fixture rows");
+  const { audience: _firstAudience, ...firstBase } = first;
+  const { audience: _thirdAudience, ...thirdBase } = third;
+  const rows: ChannelMessage[] = [
+    {
+      ...firstBase,
+      authorId: "owner",
+      content: "Relayed update",
+      relayedFrom: { agent: "zerk", verified: true },
+    },
+    {
+      ...second,
+      audience: "agents",
+      authorId: "owner",
+      content: "Relayed for zerk\n\nInternal agent progress",
+      relayedFrom: {
+        agent: "zerk",
+        verified: true,
+        notice: "Relayed for zerk",
+      },
+    },
+    {
+      ...thirdBase,
+      authorId: "owner",
+      content: "Unverified claim",
+      relayedFrom: { agent: "zerk", verified: false },
+    },
+  ];
+  try {
+    // onOpenThread omitted (openThread = false) — single verified relay still gets a gutter mark.
+    render(content(rows, undefined, false, owner.session, false));
+    expect(
+      screen.getByRole("button", { name: "zerk: Relayed update" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Retain activity-0" }),
+    ).toBeNull();
+    // Direct audience === "agents" stays in ActivityGroupPreview.
+    expect(
+      screen.getByRole("button", {
+        name: /Show activity history: zerk: Internal agent progress/,
+      }),
+    ).toBeVisible();
+    // Unverified relay claim stays visible as an ordinary message.
+    expect(
+      screen.getByRole("button", { name: "Retain activity-2" }),
+    ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it.each(["title", "notice"])(
+  "restores the %s at its rendered offset inside a measured gutter run",
+  async (anchor) => {
+    viewport.wrapItems = anchor === "notice";
+    const { owner, updates, content } = activityFixture();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
+    });
+    let history: HTMLElement | undefined;
+    const offsets = new Map([
+      ["activity-4", 240],
+      ["activity-6", 260],
+      ["activity-8", 280],
+    ]);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        const offset =
+          offsets.get(this.dataset.messageId ?? "") ??
+          (this.tagName === "LI" ? 0 : undefined);
+        const top =
+          offset === undefined ? 0 : offset - (history?.scrollTop ?? 0);
+        return new DOMRect(0, top, 800, 0);
+      },
+    );
+    setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+    writeView("activity-folding", "scroll:alpha", {
+      bottom: false,
+      anchor: { id: anchor === "notice" ? "activity-1" : "activity-4", y: 20 },
+    });
+    const rows = updates(9).map(({ audience: _audience, ...row }, index) =>
+      anchor === "notice" && [1, 4, 6, 8].includes(index)
+        ? {
+            ...row,
+            membership: {
+              type: "member_joined" as const,
+              actor: "author",
+              target: row.id,
+            },
+          }
+        : { ...row, threadTitle: true as const },
+    );
+    try {
+      const timeline = (count: number) =>
+        content(rows.slice(0, count), undefined, false, owner.session, true);
+      const { rerender } = render(timeline(6));
+      history = screen.getByRole("region", { name: "Channel message history" });
+      if (anchor === "notice") {
+        expect(
+          screen.getByRole("button", { name: "4 updates" }),
+        ).toHaveAttribute("aria-expanded", "false");
+        expect(screen.getByText(/activity-1.*activity-4/)).toBeVisible();
+      } else expect(screen.getByText("Update 4")).toBeVisible();
+      viewport.scrollToIndex.mockClear();
+      act(() => {
+        for (const callback of frames.splice(0)) callback(0);
+      });
+      expect(viewport.scrollToIndex).toHaveBeenCalledWith(0, {
+        align: "start",
+        offset: 220,
+      });
+      if (anchor === "notice") {
+        // Apply the initial scroll and park the reader on the visible summary.
+        Object.defineProperty(history, "scrollHeight", { value: 1200 });
+        history.scrollTop = 220;
+        fireEvent.pointerDown(history);
+        fireEvent.pointerUp(history);
+        // Each arrival replaces the summary. Keep the original 20px offset
+        // across both replacements and the virtualizer's later measurement.
+        rerender(timeline(7));
+        expect(history.scrollTop).toBe(240);
+        rerender(timeline(9));
+        expect(history.scrollTop).toBe(260);
+        await act(async () => {
+          offsets.set("activity-8", 320);
+          screen.getByRole("list", {
+            name: "Virtualized messages",
+          }).style.height = "1240px";
+        });
+        expect(history.scrollTop).toBe(300);
+      }
+    } finally {
+      viewport.wrapItems = false;
+      owner.dispose();
+    }
+  },
+);

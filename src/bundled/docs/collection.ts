@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -56,7 +57,8 @@ export function useDocsCollection(workspace: DocsWorkspace) {
   }, []);
   const remove = useCallback(
     (channels: readonly string[]) => {
-      if (current.current.docs.some((doc) => channels.includes(doc.channel)))
+      const lost = new Set(channels);
+      if (current.current.docs.some((doc) => lost.has(doc.channel)))
         cancelLoad();
       for (const channel of channels) {
         revoked.current.add(channel);
@@ -64,25 +66,48 @@ export function useDocsCollection(workspace: DocsWorkspace) {
       }
       setCollection((old) => ({
         ...old,
-        docs: old.docs.filter((doc) => !channels.includes(doc.channel)),
+        docs: old.docs.filter((doc) => !lost.has(doc.channel)),
+      }));
+    },
+    [cancelLoad, setCollection],
+  );
+  // Heads of distinct channels touch disjoint cards, so one pass and one
+  // publish equal applying them in turn: each newest head leads the list.
+  const changedAll = useCallback(
+    (docs: readonly DocCard[]) => {
+      const heads = new Map<string, DocCard>();
+      for (const doc of docs)
+        if (!revoked.current.has(doc.channel)) heads.set(doc.channel, doc);
+      if (!heads.size) return;
+      const previous = new Map<string, DocCard>();
+      for (const item of current.current.docs)
+        if (
+          heads.get(item.channel)?.id === item.id &&
+          !previous.has(item.channel)
+        )
+          previous.set(item.channel, item);
+      const fresh: DocCard[] = [];
+      for (const doc of heads.values()) {
+        const old = previous.get(doc.channel);
+        if (old?.revision === doc.revision) continue;
+        if (old) cancelLoad();
+        fresh.push(doc);
+      }
+      if (!fresh.length) return;
+      const replaced = new Map(fresh.map((doc) => [doc.channel, doc.id]));
+      setCollection((old) => ({
+        ...old,
+        docs: [
+          ...fresh.reverse(),
+          ...old.docs.filter((item) => replaced.get(item.channel) !== item.id),
+        ],
       }));
     },
     [cancelLoad, setCollection],
   );
   const changed = useCallback(
-    (doc: DocCard) => {
-      if (revoked.current.has(doc.channel)) return;
-      const previous = current.current.docs.find(
-        (item) => docKey(item) === docKey(doc),
-      );
-      if (previous?.revision === doc.revision) return;
-      if (previous) cancelLoad();
-      setCollection((old) => ({
-        ...old,
-        docs: [doc, ...old.docs.filter((item) => docKey(item) !== docKey(doc))],
-      }));
-    },
-    [cancelLoad, setCollection],
+    (doc: DocCard) => changedAll([doc]),
+    [changedAll],
   );
   const load = useCallback(
     async (more = false) => {
@@ -176,14 +201,21 @@ export function useDocsCollection(workspace: DocsWorkspace) {
       while (!signal.aborted && queued.current.size) {
         const batch = [...queued.current.values()].slice(0, 32);
         for (const doc of batch) queued.current.delete(doc.channel);
-        const isCurrent = (before: DocCard) =>
-          !revoked.current.has(before.channel) &&
-          !queued.current.has(before.channel) &&
-          current.current.docs.some(
-            (doc) =>
-              docKey(doc) === docKey(before) &&
-              doc.revision === before.revision,
-          );
+        // One pass over the loaded cards answers whether each queued card is
+        // still the one loaded, for this whole batch.
+        const loaded = () => {
+          const asked = new Map(batch.map((doc) => [doc.channel, doc]));
+          const same = new Set<string>();
+          for (const doc of current.current.docs) {
+            const before = asked.get(doc.channel);
+            if (before?.id === doc.id && doc.revision === before.revision)
+              same.add(doc.channel);
+          }
+          return (before: DocCard) =>
+            !revoked.current.has(before.channel) &&
+            !queued.current.has(before.channel) &&
+            same.has(before.channel);
+        };
         try {
           const heads = new Map(
             (await workspace.reconcile(batch, signal)).map((head) => [
@@ -192,14 +224,21 @@ export function useDocsCollection(workspace: DocsWorkspace) {
             ]),
           );
           signal.throwIfAborted();
+          const isCurrent = loaded();
+          const changes: DocCard[] = [];
+          const gone: string[] = [];
           for (const before of batch) {
             if (!isCurrent(before)) continue;
             const head = heads.get(docKey(before));
-            if (head) changed(head);
-            else remove([before.channel]);
+            if (head) changes.push(head);
+            else gone.push(before.channel);
           }
+          changedAll(changes);
+          if (gone.length) remove(gone);
         } catch (error) {
           if (signal.aborted) return;
+          const isCurrent = loaded();
+          const gone: string[] = [];
           for (const before of batch) {
             if (!isCurrent(before)) continue;
             if (
@@ -207,14 +246,15 @@ export function useDocsCollection(workspace: DocsWorkspace) {
               workspace.session.channels.get?.(before.channel)
             )
               setNeedsRefresh(true);
-            else remove([before.channel]);
+            else gone.push(before.channel);
           }
+          if (gone.length) remove(gone);
         }
       }
     } finally {
       if (reading.current === request) reading.current = null;
     }
-  }, [workspace, changed, remove]);
+  }, [workspace, changedAll, remove]);
   useLayoutEffect(() => {
     if (!channels) return;
     const stop = workspace.session.artifacts.follow(
@@ -303,16 +343,19 @@ export function useDocBodyMatches(
       checked.set(doc.revision, known);
       return false;
     });
-    if (!candidates.length) return;
-    const publish = (error?: Result["error"]) => {
+    if (!candidates.length) {
+      if (previousChecks) setResult(previous);
+      return;
+    }
+    const remember = (error?: Result["error"]) => {
       const next = {
         workspace,
         query,
-        checked: new Map(checked),
+        checked,
         ...(error ? { error } : {}),
       };
       latest.current = next;
-      setResult(next);
+      return next;
     };
     const controller = new AbortController();
     const { signal } = controller;
@@ -329,17 +372,21 @@ export function useDocBodyMatches(
           const keys = new Set(matches.map(docKey));
           for (const doc of batch)
             checked.set(doc.revision, keys.has(docKey(doc)));
-          publish();
+          // A live update can restart the effect before the whole query settles.
+          remember();
         }
+        setResult(latest.current);
       } catch (error) {
         if (!signal.aborted)
-          publish({
-            entries,
-            message:
-              error instanceof Error
-                ? error.message
-                : "Docs could not be searched.",
-          });
+          setResult(
+            remember({
+              entries,
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "Docs could not be searched.",
+            }),
+          );
       }
     }, 200);
     return () => {
@@ -353,17 +400,25 @@ export function useDocBodyMatches(
       : undefined;
   const error =
     current?.error?.entries === entries ? current.error.message : undefined;
-  const keys = new Set<string>();
-  let pending = false;
-  if (enabled)
-    for (const doc of entries) {
-      if (doc.deleted || doc.markdown !== undefined) continue;
-      const matched = current?.checked.get(doc.revision);
-      if (matched === undefined) pending = true;
-      else if (matched) keys.add(docKey(doc));
-    }
+  const { keys, revisions, pending } = useMemo(() => {
+    const keys = new Set<string>();
+    const revisions = new Set<string>();
+    let pending = false;
+    if (enabled)
+      for (const doc of entries) {
+        if (doc.deleted || doc.markdown !== undefined) continue;
+        const matched = current?.checked.get(doc.revision);
+        if (matched === undefined) pending = true;
+        else if (matched) {
+          keys.add(docKey(doc));
+          revisions.add(doc.revision);
+        }
+      }
+    return { keys, revisions, pending };
+  }, [current, enabled, entries]);
   return {
     keys,
+    revisions,
     error,
     loading: pending && !error,
     retry: () => {
@@ -384,19 +439,35 @@ export function useTrashTitles(
   const [titles, setTitles] = useState(
     () => new Map<string, string | undefined>(),
   );
+  const latest = useRef<
+    | { workspace: DocsWorkspace; titles: Map<string, string | undefined> }
+    | undefined
+  >(undefined);
+  const pending = useMemo(
+    () =>
+      enabled
+        ? entries.flatMap((doc) => {
+            const parent =
+              doc.deleted &&
+              !titles.has(doc.revision) &&
+              docTag(doc.event, "prev");
+            return parent ? [{ doc, parent }] : [];
+          })
+        : [],
+    [enabled, entries, titles],
+  );
+  const [failed, setFailed] = useState<typeof pending>();
   useEffect(() => {
-    if (!enabled) return;
-    const pending = entries.flatMap((doc) => {
-      const parent =
-        doc.deleted && !titles.has(doc.revision) && docTag(doc.event, "prev");
-      return parent ? [{ doc, parent }] : [];
-    });
     if (!pending.length) return;
     const controller = new AbortController();
     const read = async () => {
-      const next = new Map(titles);
-      for (let offset = 0; offset < pending.length; offset += DOC_BODY_PAGE) {
-        const batch = pending.slice(offset, offset + DOC_BODY_PAGE);
+      const cached = latest.current;
+      const next = new Map(
+        cached?.workspace === workspace ? cached.titles : titles,
+      );
+      const remaining = pending.filter(({ doc }) => !next.has(doc.revision));
+      for (let offset = 0; offset < remaining.length; offset += DOC_BODY_PAGE) {
+        const batch = remaining.slice(offset, offset + DOC_BODY_PAGE);
         const events = await workspace.read(
           [
             {
@@ -408,6 +479,7 @@ export function useTrashTitles(
           ],
           controller.signal,
         );
+        controller.signal.throwIfAborted();
         const byId = new Map(events.map((event) => [event.id, event]));
         for (const { doc, parent } of batch) {
           const event = byId.get(parent);
@@ -419,12 +491,16 @@ export function useTrashTitles(
               : undefined,
           );
         }
+        // Keep completed reads for restarts while publishing the titles together.
+        latest.current = { workspace, titles: next };
       }
       controller.signal.throwIfAborted();
       setTitles(next);
     };
-    void read().catch(() => {});
+    void read().catch(() => {
+      if (!controller.signal.aborted) setFailed(pending);
+    });
     return () => controller.abort();
-  }, [enabled, entries, titles, workspace]);
-  return titles;
+  }, [pending, titles, workspace]);
+  return { titles, loading: pending.length > 0 && failed !== pending };
 }

@@ -111,11 +111,11 @@ it("lists, finds the first prompt and pages a project", async () => {
   utimesSync(join(home, ".claude/projects/p/sub/agent.jsonl"), old, old);
   const native = claudeNative(fsHost(home));
   const cwd = "~/.claude/projects/p";
-  expect((await native.list(cwd)).sort()).toEqual([
-    "s.jsonl",
-    "sub/agent.jsonl",
-  ]);
-  expect(await native.list(cwd, 5)).toEqual(["s.jsonl"]);
+  const listed = await native.list(cwd);
+  expect([...listed.keys()].sort()).toEqual(["s.jsonl", "sub/agent.jsonl"]);
+  expect(listed.get("sub/agent.jsonl")).toBeLessThan(
+    listed.get("s.jsonl") ?? 0,
+  );
   const { found, failed } = await native.starts(cwd, [
     "s.jsonl",
     "sub/agent.jsonl",
@@ -184,7 +184,7 @@ it("reports inherited headers only as the named agent would start", async () => 
 it("lists nothing, without creating it, for a workspace with no project folder yet", async () => {
   const home = disk();
   const native = claudeNative(fsHost(home));
-  expect(await native.list("~/.claude/projects/fresh")).toEqual([]);
+  expect((await native.list("~/.claude/projects/fresh")).size).toBe(0);
   expect(existsSync(join(home, ".claude/projects/fresh"))).toBe(false);
 });
 

@@ -35,6 +35,10 @@ it("owns only channel-backed doc routes, tools and panels while preserving separ
   provideNavigation(ctx, undefined);
   const active = fakeRelay();
   ctx.provide("relay", active.relay);
+  ctx.provide("communityReader", {
+    ...fakeCommunities(active).communities,
+    retained: () => undefined,
+  });
   let scope: ReturnType<Context["plugin"]> | undefined;
   try {
     const before = addedKey(service.tools());

@@ -136,7 +136,17 @@ fn member_administration(event: &EventTemplate) -> bool {
     let target = tag(event, 1, "p").is_some_and(super::hex_key);
     let role = matches!(tag(event, 2, "role"), Some("admin" | "member" | "guest"));
     match (event.kind, event.tags.len()) {
-        (9000, 3) => ownership_transfer(event).is_some() || (target && role),
+        // Only an add or role change grants `writer`; the Solo role command has none.
+        (9000, 3) => {
+            ownership_transfer(event).is_some()
+                || (target && (role || tag(event, 2, "role") == Some("writer")))
+        }
+        // Outbox admin additions carry a `client-id` (Solo owned-agent add, Doc admin share).
+        (9000, 4) => {
+            target
+                && tag(event, 2, "role") == Some("admin")
+                && tag(event, 3, "client-id").is_some_and(uuid)
+        }
         (9001, 2) => target,
         (9050, 4) => {
             target
@@ -316,7 +326,8 @@ pub(crate) async fn relay_kit_decode(
 /// people and adds any named agents, and an add joins that DM instead of
 /// starting a new DM of its people plus them, its agents left behind. An
 /// add's `"ask"` lets the relay decide, refusing with `needs-choice: history`
-/// when people would join. Returns the DM the relay settled on.
+/// when people would join, and its `"agents"` adds agents alone to this DM,
+/// refused when it names anyone else. Returns the DM the relay settled on.
 #[tauri::command]
 pub(crate) async fn relay_direct_message(
     host: tauri::State<'_, IdentityHost>,
@@ -397,6 +408,7 @@ fn direct_message_refusal(adding: bool, reason: Option<&str>) -> String {
         {
             "needs-choice: history"
         }
+        Some(reason @ "invalid: only agents join this DM in place") if adding => reason,
         Some(reason) if reason.contains("at most 9 people") => {
             if adding {
                 "Couldn’t add them. A DM holds up to 9 people, not counting agents."
@@ -435,7 +447,8 @@ const MAX_DIRECT_MESSAGE_ADDITIONS: usize = 100;
 
 /// The tags of a DM open, or of an addition to the DM `channel`: an `h` tag
 /// first when adding, a `p` per person, `["history", "include"]` or, adding,
-/// `["history", "ask"]` when asked, and a unique `client` tag so a repeat is
+/// `["history", "ask"]` or `["history", "agents"]` when asked, and a unique
+/// `client` tag so a repeat is
 /// a new command.
 pub(super) fn direct_message_tags(
     viewer: &str,
@@ -471,7 +484,9 @@ pub(super) fn direct_message_tags(
     match history {
         None => {}
         Some(value @ "include") => tags.push(vec!["history".into(), value.into()]),
-        Some(value @ "ask") if adding => tags.push(vec!["history".into(), value.into()]),
+        Some(value @ ("ask" | "agents")) if adding => {
+            tags.push(vec!["history".into(), value.into()])
+        }
         Some(_) => return Err("Choose whether they see this DM’s history.".into()),
     }
     tags.push(vec!["client".into(), uuid::Uuid::new_v4().to_string()]);
@@ -1168,6 +1183,57 @@ mod member_administration_tests {
                 case["name"]
             );
         }
+        // Outbox single-admin additions (4-tag kind 9000 with `client-id`) sign via
+        // `member-administration` (never `relay_sign`) and keep the `p != viewer` check.
+        let admin_addition = |target: &str, role: &str, client_id: &str| {
+            serde_json::json!({
+                "kind": 9000,
+                "created_at": 1_700_000_010,
+                "content": "",
+                "tags": [
+                    ["h", "11111111-1111-4111-8111-111111111111"],
+                    ["p", target],
+                    ["role", role],
+                    ["client-id", client_id]
+                ]
+            })
+        };
+        let valid_addition = admin_addition(
+            &"e".repeat(64),
+            "admin",
+            "22222222-2222-4222-8222-222222222222",
+        );
+        let signed_addition: Value = invoke("relay_channel_sign", valid_addition.clone())
+            .unwrap()
+            .deserialize()
+            .unwrap();
+        super::super::verify_signature(&signed_addition).unwrap();
+        assert_eq!(signed_addition["tags"], valid_addition["tags"]);
+        assert!(validate("member-administration", &signed_addition, Some(&viewer)).is_ok());
+        assert!(super::super::validate_event(
+            "https://relay.test",
+            &serde_json::from_value(valid_addition).unwrap(),
+        )
+        .is_err());
+        for rejected in [
+            admin_addition(&viewer, "admin", "22222222-2222-4222-8222-222222222222"),
+            admin_addition(
+                &"e".repeat(64),
+                "member",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+            admin_addition(
+                &"e".repeat(64),
+                "owner",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+            admin_addition(&"e".repeat(64), "admin", "not-a-uuid"),
+        ] {
+            assert!(
+                invoke("relay_channel_sign", rejected.clone()).is_err(),
+                "accepted {rejected}"
+            );
+        }
     }
 }
 
@@ -1201,7 +1267,7 @@ mod direct_message_tests {
     #[test]
     fn an_addition_leads_with_its_dm_and_carries_the_history_choice() {
         let dm = uuid::Uuid::nil().to_string();
-        for value in ["include", "ask"] {
+        for value in ["include", "ask", "agents"] {
             let tags =
                 direct_message_tags(&key('a'), vec![key('c')], Some(dm.clone()), Some(value))
                     .unwrap();
@@ -1238,6 +1304,11 @@ mod direct_message_tests {
                 Some("invalid: history must be \"include\", got \"x\"")
             ),
             "Couldn’t add them. Try again."
+        );
+        // An agents-only add refused for naming someone else passes on as is.
+        assert_eq!(
+            direct_message_refusal(true, Some("invalid: only agents join this DM in place")),
+            "invalid: only agents join this DM in place"
         );
         assert_eq!(
             direct_message_refusal(true, Some("invalid: DM supports at most 9 people")),
@@ -1304,6 +1375,7 @@ mod direct_message_tests {
                 Some("include"),
             ),
             (vec![key('b')], None, Some("ask")),
+            (vec![key('b')], None, Some("agents")),
             (vec![key('b')], dm, Some("exclude")),
         ] {
             assert!(direct_message_tags(&viewer, pubkeys, channel, history).is_err());

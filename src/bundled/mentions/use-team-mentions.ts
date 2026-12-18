@@ -1,5 +1,6 @@
 import { AgentsContext, useAgentsSnapshot } from "../../features/agents/react";
 import { visibleTeams } from "../../features/agents/visible-teams";
+import { FixedDirectMessage } from "../../features/messages/mention-admission";
 import { splitPartition } from "../../features/relay/partition";
 import {
   useContext,
@@ -17,7 +18,7 @@ import type { useMentionChoices } from "./use-mention-choices";
 import { mentionCandidates } from "./mention-candidates";
 import { extendsName, normalizeName } from "../../features/search/person-match";
 import type { RelaySession } from "../../features/relay/session";
-import { mentionMatch } from "./mention-ranking";
+import { rankTeams, teamMatches } from "./mention-ranking";
 import { typedPublicKey } from "../../shared/identity/public-key";
 
 const empty = { status: "unavailable", entries: [] } as const;
@@ -62,6 +63,7 @@ export function useTeamMentions(
 ) {
   const roster = model.roster;
   const owner = useContext(AgentsContext);
+  const fixed = useContext(FixedDirectMessage);
   const snapshot = useAgentsSnapshot(owner);
   const origin =
     session.scope && splitPartition(session.scope)?.communityOrigin;
@@ -157,29 +159,23 @@ export function useTeamMentions(
       roster?.map((person) => person.pubkey) ?? model.channel?.members ?? [],
     );
     const installedIds = new Set(rows?.map((team) => team.value.id));
-    const added = teams
-      .filter((team) => !installedIds.has(team.value.id) && team.ready)
-      .filter(({ value }) =>
-        Number.isFinite(
-          mentionMatch(
-            {
-              label: value.name,
-              aliases: [value.name],
-              recipient: { pubkey: value.id, name: value.name },
-              member: false,
-              agent: true,
-              owned: true,
-              managed: false,
-            },
-            query,
-          ),
+    // Best match first, as the chooser places them; then by name.
+    const added = rankTeams(
+      teams
+        .filter(
+          ({ value, ready }) =>
+            !installedIds.has(value.id) &&
+            ready &&
+            teamMatches(value.name, query),
+        )
+        .sort(
+          (a, b) =>
+            a.value.name.localeCompare(b.value.name) ||
+            a.value.id.localeCompare(b.value.id),
         ),
-      )
-      .sort(
-        (a, b) =>
-          a.value.name.localeCompare(b.value.name) ||
-          a.value.id.localeCompare(b.value.id),
-      )
+      ({ value }) => value.name,
+      query,
+    )
       .slice(0, 20 - (rows?.length ?? 0))
       .map((team) => ({
         ...team,
@@ -206,6 +202,7 @@ export function useTeamMentions(
           ? []
           : session.agentChoices.snapshot().identities,
         owner?.joinable(),
+        fixed,
       );
     // Only shown team rows read eligibility; a closed chooser builds none.
     const current = open && rows?.length ? candidates() : [];
@@ -213,8 +210,16 @@ export function useTeamMentions(
     const choices = (open ? (rows ?? []) : []).map(
       ({ value, current, members }) => {
         const recipients = value.agents.flatMap((key) => {
-          const person = eligible.get(key)?.recipient;
-          return person ? [{ pubkey: person.pubkey, name: person.name }] : [];
+          const choice = eligible.get(key);
+          return choice
+            ? [
+                {
+                  pubkey: choice.recipient.pubkey,
+                  name: choice.recipient.name,
+                  ...(choice.agent ? { agent: true as const } : {}),
+                },
+              ]
+            : [];
         });
         const disabled = !current()
           ? "Team changed or unavailable. Reopen to refresh."
@@ -301,5 +306,6 @@ export function useTeamMentions(
     hasTeams,
     readSaved,
     owner,
+    fixed,
   ]);
 }

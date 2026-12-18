@@ -61,7 +61,9 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Clip, not hidden: a sheet over the composer that brings its content into
+     view must not scroll the reader out of place. */
+  overflow: clip;
 }
 .workspaceReader {
   flex: 1;
@@ -314,6 +316,39 @@
   padding: var(--space-1) var(--space-2);
   --affordance-panel-hover: var(--affordance-sidebar-hover);
 }
+/* An unpadded card lets its body sit flush against the card's rounded edges.
+   Outer overflow stays visible for drag drop-edge lines; corner clipping lives
+   on the body wrapper. Titled cards keep the host's header inset. */
+[data-sidebar-cards] .channelSection[data-sidebar-card][data-sidebar-unpadded] {
+  padding: 0;
+  border: 0;
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  > [class~="navigation-section-heading"] {
+  padding: var(--space-1) var(--space-2);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  .contributionCardBody {
+  overflow-x: hidden;
+  isolation: isolate;
+  border-end-start-radius: var(--radius-container);
+  border-end-end-radius: var(--radius-container);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  .contributionCardBody {
+  border-radius: var(--radius-container);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  .contributionFeedback
+  + .sectionContent
+  .contributionCardBody {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
 /* Drop lines sit in the middle of the list's gap between cards. */
 [data-sidebar-cards] .channelSection {
   --sidebar-section-gap: var(--sidebar-card-gap);
@@ -383,6 +418,11 @@
 .cardDragOverlay[data-fit] {
   block-size: auto;
 }
+/* An unpadded headerless card's body already spans the card width, so the
+   overlay needs no negative inline margin to reach the card edges. */
+.cardDragOverlay[data-fit][data-unpadded] {
+  margin-inline: 0;
+}
 .cardDragHeader {
   padding: var(--space-1) var(--space-2);
 }
@@ -440,6 +480,14 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.sectionMetadata {
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 /* Collapsed headings stand in for their hidden rows: bold for backlog or for
    anything that needs you. Muted destinations stay quiet. */
 .channelSection:has(
@@ -452,7 +500,7 @@
   details:not([open])
   .sectionTitle {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .contributionFeedback {
   margin: 0;
@@ -460,6 +508,16 @@
   color: var(--text-danger);
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  > .contributionFeedback {
+  padding: 0 var(--space-4) var(--space-2);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  > .contributionFeedback {
+  padding-block-start: var(--space-2);
 }
 .sectionLabel [data-sidebar-group-icon] {
   width: var(--space-5);
@@ -472,7 +530,9 @@
   flex: 0 0 var(--space-4);
   place-items: center;
   color: var(--text-subtle);
-  transition: transform 160ms ease-out;
+  transition:
+    transform 160ms ease-out,
+    var(--navigation-heading-hover-transition, opacity 0s);
   /* Decorative: a click lands on the summary itself, so WebKit's Tab starts
      from the heading rather than from the icon inside it. */
   pointer-events: none;
@@ -893,7 +953,7 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 }
 .channelMenuLabel[data-ordinary] {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .channelMenuIndicators {
   display: flex;
@@ -953,6 +1013,15 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   display: flex;
   margin-left: auto;
   gap: var(--space-1h);
+}
+/* Installed plugins draw their own launcher icons; the host's stroke keeps the row a set. */
+.pluginLauncher {
+  display: contents;
+}
+.pluginLauncher svg,
+.pluginLauncher svg * {
+  /* biome-ignore lint/complexity/noImportantStyles: Plugin icons may set an inline stroke-width. */
+  stroke-width: 2 !important;
 }
 .channelDrawer {
   --panel-motion-exit-duration: 0ms;
@@ -1047,6 +1116,12 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   place-items: center;
 }
 
+/* The agents a DM's name leaves out, after the name in its row. */
+.dmAgents {
+  color: var(--text-metadata);
+  font-weight: var(--type-weight-normal);
+}
+
 .dmCount {
   display: grid;
   width: 1.375rem;
@@ -1102,16 +1177,19 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 
 /* Small status/count badges on a selected sidebar destination use a quieter
    paired surface so working never resembles the overflow glyph. */
-[class~="buzz-sidebar-navigation"]
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoids [class~=] attribute invalidation across every classed element in the sidebar. */
+:global(.buzz-sidebar-navigation)
   [data-selected]
   :is(.dmCount, .typing, .thinkingBadge) {
   background: var(--surface-row-selected-detail);
   color: var(--text-row-selected-detail);
 }
-[class~="buzz-sidebar-navigation"] [data-selected] .typing > span {
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+:global(.buzz-sidebar-navigation) [data-selected] .typing > span {
   background: currentColor;
 }
-[class~="buzz-sidebar-navigation"] [data-selected] .needsYouDot {
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+:global(.buzz-sidebar-navigation) [data-selected] .needsYouDot {
   background: var(--text-row-selected);
 }
 
@@ -1151,7 +1229,7 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 }
 /* The pinned row takes the place of the first row past the edge, which then
    shows through only once a drag puts the pinned row back. */
-.cardRows:has([data-card-pinned]) [data-card-clipped] {
+.cardRows[data-card-has-pinned] [data-card-clipped] {
   visibility: hidden;
 }
 /* A card shown as icons: every row as an identity tile, wrapping. Room above
@@ -1163,14 +1241,6 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 /* Holds the rows and the line for unread past the edge. */
 .cardBody {
   display: flow-root;
-}
-/* Unread that waits on you past the edge: its own centered line under the last row
-   that shows, so it reads as the card's, not a row's. It only comes and goes
-   as the card settles, never mid-drag. */
-.cardWaiting {
-  display: flex;
-  justify-content: center;
-  padding-block-start: var(--space-half);
 }
 /* Releases and key steps settle onto a whole row; the drag itself follows the
    pointer exactly. */
@@ -1280,4 +1350,9 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   content: "";
   display: block;
   block-size: var(--sidebar-scroll-tail, 0px);
+}
+
+/* Match Base UI ContextMenuTrigger's touch-callout suppression on portaled rows. */
+.rowContext {
+  -webkit-touch-callout: none;
 }

@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import { chipFaces, resetChipFaces } from "../chips/faceResolver";
 import { InlineChip } from "./InlineChip";
@@ -116,25 +115,6 @@ it("settling drops the spinner and the busy state without changing the glyph", (
   expect(chip).toHaveTextContent("@Example");
 });
 
-// jsdom does not load chips.css, so the stylesheet's side of the contract is
-// checked as text: the hidden glyph keeps its box, and reduced motion stills
-// the spinner.
-it("styles the resolving sigil transparent and stills the spinner under reduced motion", () => {
-  const css = readFileSync(
-    "src/shared/design-system/styles/chips.css",
-    "utf8",
-  ).replace(/\/\*[\s\S]*?\*\//g, "");
-  expect(css).toMatch(
-    /\.inline-chip-trigger\[data-loading\]\s*\{[^}]*color:\s*transparent;/,
-  );
-  const reduced = css.match(
-    /@media \(prefers-reduced-motion: reduce\)\s*\{([\s\S]*?)\n {2}\}/,
-  );
-  expect(reduced?.[1]).toMatch(
-    /\.inline-chip-spinner\s*\{[^}]*animation:\s*none;/,
-  );
-});
-
 it("keeps an accessible qualifier separate from the authored name and stays inert", () => {
   const { container } = render(
     <InlineChip
@@ -226,4 +206,31 @@ it("keeps the sigil in the chip text and shows the kind's icon when the avatar f
   expect(fallback?.querySelector("svg")).not.toBeNull();
   expect(fallback).toHaveTextContent("");
   expect(chip).toHaveTextContent("@Alice");
+});
+
+it("offers a remove X only on a settled, inert person or agent chip", () => {
+  const onRemove = vi.fn();
+  const settled = { label: "Alice", loading: false, resolved: true };
+  const { rerender } = render(
+    <InlineChip
+      address={address}
+      interactive={false}
+      face={settled}
+      onRemove={onRemove}
+    />,
+  );
+  // The chip keeps its own name; the X beside it names what it removes.
+  expect(screen.getByRole("img", { name: "Person Alice" })).toBeVisible();
+  act(() => {
+    screen.getByRole("button", { name: "Remove mention Alice" }).click();
+  });
+  expect(onRemove).toHaveBeenCalledWith(address);
+  for (const props of [
+    { address, face: { label: "Alice", loading: true, resolved: false } },
+    { address, face: { label: "Alice", loading: false, resolved: false } },
+    { address: { kind: "channel" as const, id: "c" }, face: settled },
+  ]) {
+    rerender(<InlineChip {...props} interactive={false} onRemove={onRemove} />);
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+  }
 });

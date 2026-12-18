@@ -1006,41 +1006,6 @@ export const groups: Group[] = [
     ],
   },
   {
-    id: "delivery",
-    title: "Delivery states",
-    description:
-      "Feedback appears after the existing 10-second grace period. Accepted is not the same as confirmed in history; several pending states intentionally share the same copy.",
-    examples: [
-      ...(["sending", "accepted", "unknown", "failed", "seen"] as const).map(
-        (delivery) =>
-          single(
-            `delivery-${delivery}`,
-            delivery === "seen"
-              ? "Confirmed in history"
-              : delivery.charAt(0).toUpperCase() + delivery.slice(1),
-            delivery === "seen"
-              ? "Confirmed messages have no delivery notice."
-              : delivery === "failed" || delivery === "unknown"
-                ? "Retry is available. The demo retries locally and resets with the gallery."
-                : "Shown after the grace period with confirmation still outstanding.",
-            "I’ve sent the updated mockups.",
-            { delivery },
-          ),
-      ),
-      single(
-        "delivery-detail",
-        "Unconfirmed with details",
-        "Additional delivery context appears beside the retry action.",
-        "Please review when you have a moment.",
-        {
-          delivery: "unknown",
-          deliveryError:
-            "Connection interrupted. Reconnect to confirm delivery.",
-        },
-      ),
-    ],
-  },
-  {
     id: "activity",
     title: "Membership activity",
     description:
@@ -1115,6 +1080,52 @@ export const groups: Group[] = [
               }),
             ),
           },
+        ],
+      },
+    ],
+  },
+  {
+    id: "framed-cards",
+    title: "Cards that own their surface",
+    description:
+      "A renderer that draws its own frame keeps the gap between ungrouped rows from its grouped neighbours.",
+    examples: [
+      {
+        id: "card-then-grouped",
+        title: "Card, then the same author",
+        description: "The next message is grouped under the card.",
+        rows: [
+          message("card-question", "Rename the view?"),
+          message("card-question-after", "Dispatched a task from this thread."),
+        ],
+      },
+      {
+        id: "card-after-bubble",
+        title: "Card under the same author's bubble",
+        description: "The card is grouped under a message bubble.",
+        rows: [
+          message("card-intro", "One decision before I start."),
+          message("card-continued", "Rename the view?"),
+        ],
+      },
+      {
+        id: "card-then-card",
+        title: "Two cards in a row",
+        description: "Two grouped cards sit one ungrouped row gap apart.",
+        rows: [
+          message("card-pair-first", "Rename the view?"),
+          message("card-pair-second", "Archive the old one?"),
+        ],
+      },
+      {
+        id: "card-then-other",
+        title: "Card, then another author",
+        description: "Another author's row already has the full gap.",
+        rows: [
+          message("card-other", "Rename the view?"),
+          message("card-other-reply", "Keep the current name.", {
+            authorId: teammate,
+          }),
         ],
       },
     ],

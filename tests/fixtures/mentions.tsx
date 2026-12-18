@@ -82,6 +82,9 @@ const admission = new URLSearchParams(location.search).has(
 );
 // With nonmember-admission: make "General" a DM, which can never add members.
 const dm = new URLSearchParams(location.search).has("dm");
+// With dm: the relay adds agents to the DM in place, and "Scout" is an agent
+// who isn't in it.
+const dmAgents = dm && new URLSearchParams(location.search).has("dm-agents");
 // With nonmember-admission: "General" is private, the viewer can add members,
 // and the relay applies each addition. The viewer owns the agent "Scout".
 const adding = admission && new URLSearchParams(location.search).has("add");
@@ -116,20 +119,10 @@ const extraChannels = Array.from({ length: channelCount }, (_, index) => [
     ["t", "stream"],
   ]),
 ]).flat();
-// An open channel the viewer has not joined, for `#` public channel search.
-const openChannels = new URLSearchParams(location.search).has("open-channels")
-  ? [
-      roster(relay, "open", [first.pubkey], time),
-      metadata(relay, "open", "Gemstones", time, [["t", "stream"], ["public"]]),
-    ]
-  : [];
 const searches: string[] = [];
 const heldSearches: string[] = [];
 let searchGate: Promise<void> | undefined;
 let releaseSearch = () => {};
-// Exact channel resolves (39000 by `#d`), held to observe a pending lookup.
-let channelGate: Promise<void> | undefined;
-let releaseChannels = () => {};
 // Optional visual preview: real GIF search, with messages still local to this fixture.
 const gifRelay = new URLSearchParams(location.search).get("gif-community");
 const gifCommunity = gifRelay ? relayOrigin(gifRelay) : undefined;
@@ -144,6 +137,31 @@ const owner = createRelaySession(
   {
     viewer: viewer.pubkey,
     relayAuthor: relay.pubkey,
+    ...(dmAgents
+      ? {
+          directMessageAgents: true as const,
+          async openDirectMessage(pubkeys: readonly string[]) {
+            publications.push(
+              finalizeEvent(
+                {
+                  kind: 41011,
+                  content: "",
+                  created_at: time,
+                  tags: [
+                    ["h", "c"],
+                    ["history", "agents"],
+                    ...pubkeys.map((key) => ["p", key]),
+                  ],
+                },
+                viewer.secret,
+              ),
+            );
+            members = [...members, ...pubkeys];
+            time++;
+            return "c";
+          },
+        }
+      : {}),
     media: (url) =>
       url.startsWith("https://avatars.test/") ? new URL(url).pathname : url,
     ...(new URLSearchParams(location.search).has("attachments")
@@ -197,13 +215,6 @@ const owner = createRelaySession(
       try {
         if (filters.some((filter) => filter.kinds?.includes(0)))
           await profileGate;
-        if (
-          channelGate &&
-          filters.some(
-            (filter) => filter.kinds?.includes(39000) && filter["#d"],
-          )
-        )
-          await channelGate;
         const search = filters.find((filter) => filter.search)?.search;
         if (search !== undefined) {
           searches.push(search);
@@ -252,6 +263,9 @@ const owner = createRelaySession(
           }),
           secondProfile(),
           ...(admission ? [profile(outsider, { name: "Outside Person" })] : []),
+          ...(dmAgents
+            ? [profile(ownAgent, { name: "Scout", is_agent: true })]
+            : []),
           ...(adding
             ? [
                 profile(outsiderTwo, { name: "Outside Two" }),
@@ -259,7 +273,6 @@ const owner = createRelaySession(
               ]
             : []),
           ...extraChannels,
-          ...openChannels,
           ...publications,
           ...history,
         ];
@@ -543,15 +556,6 @@ Object.assign(window, {
     releaseSearches() {
       searchGate = undefined;
       releaseSearch();
-    },
-    holdChannelReads() {
-      channelGate = new Promise((resolve) => {
-        releaseChannels = resolve;
-      });
-    },
-    releaseChannelReads() {
-      channelGate = undefined;
-      releaseChannels();
     },
     setLibraryAgent(included: boolean) {
       libraryIncludesFirst = included;

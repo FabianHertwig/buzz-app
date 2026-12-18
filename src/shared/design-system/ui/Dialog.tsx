@@ -6,11 +6,19 @@ import {
   useReducedMotion,
 } from "motion/react";
 import { XIcon } from "../icons";
-import { useRef, useState, type ComponentProps, type ReactNode } from "react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { useModalWindowDrag } from "./ModalWindowDrag";
 import { IconButton } from "./IconButton";
 import { ScrollEdgeMaterial } from "./ScrollEdgeMaterial";
 import { useFinalFocusUnlessMoved } from "./finalFocus";
+import { bool, node, oneOf, pluginProps, valueFn } from "../plugin-props";
 
 type PopupProps = ComponentProps<typeof BaseDialog.Popup>;
 export type DialogProps = {
@@ -31,7 +39,7 @@ export type DialogProps = {
   /** Integrated sections for an expanded modal; Dialog owns framing and scrollports. */
   navigation?: { label: string; content: ReactNode };
   /** Position within a host; sectioned modals stay bounded. Null waits for its ref. */
-  container?: HTMLElement | null;
+  container?: HTMLElement | null | undefined;
   actions?: ReactNode;
   /** Both values use the shared 12px heading-to-body gap. Compact is a legacy alias. */
   headerGap?: "default" | "compact";
@@ -45,15 +53,18 @@ export type DialogProps = {
   headerActions?: ReactNode;
   /** Return true when an inner editor layer consumed Escape. */
   onEscape?: () => boolean;
-  placement?: "center" | "right";
+  placement?: "center" | "right" | "inline" | undefined;
   dismissOnOutsideClick?: boolean;
   closeLabel?: string;
+  /** Keep the parent mounted while a child dialog occupies its place. */
+  suspended?: boolean;
+  closeVariant?: "subtle" | "glass";
   /** Reserve viewport-capped space for changing content; scroll only the body. */
   height?: "content" | "stable" | "stable-tall";
   /** Let bounded content own its scrolling instead of the shared body. */
   bodyLayout?: "flow" | "flex";
-  /** Compact dialogs; standard, wide, and expanded task modals. */
-  size?: "compact" | "default" | "wide" | "expanded";
+  /** Compact, standard, medium, wide, and expanded task modals. */
+  size?: "compact" | "default" | "medium" | "wide" | "expanded";
   /** Keep frequent surfaces such as search palettes immediate. */
   motion?: "default" | "none";
   /** An addressable dialog: its own navigation visit, so Back closes it. */
@@ -65,7 +76,23 @@ export type DialogProps = {
 };
 
 /** Base UI owns the modal, portal, focus trap, Escape and focus restoration. */
-export function Dialog({
+export function Dialog(props: DialogProps) {
+  const [mounted, setMounted] = useState(props.open);
+  if (props.open && !mounted) setMounted(true);
+  if (!mounted) return null;
+  const { onOpenChangeComplete } = props;
+  return (
+    <MountedDialog
+      {...props}
+      onOpenChangeComplete={(next) => {
+        if (!next) setMounted(false);
+        onOpenChangeComplete?.(next);
+      }}
+    />
+  );
+}
+
+function MountedDialog({
   open,
   onOpenChange,
   onOpenChangeComplete,
@@ -87,6 +114,8 @@ export function Dialog({
   placement = "center",
   dismissOnOutsideClick = true,
   closeLabel = "Close",
+  suspended,
+  closeVariant = "subtle",
   size = "default",
   visit = false,
   preventClose = false,
@@ -96,10 +125,29 @@ export function Dialog({
   initialFocus,
   finalFocus,
 }: DialogProps) {
+  const [entered, setEntered] = useState(false);
+  useLayoutEffect(() => {
+    setEntered(true);
+  }, []);
   const [instantClose, setInstantClose] = useState(false);
   const windowDrag = useModalWindowDrag();
   const detail = useRef<HTMLDivElement>(null);
-  const focus = useFinalFocusUnlessMoved(finalFocus, undefined);
+  const rootActions = useRef<BaseDialog.Root.Actions>(null);
+  const openNow = useRef(open);
+  useLayoutEffect(() => {
+    openNow.current = open;
+  });
+  // The portal attaches the popup a few commits after opening. Base UI 1.9
+  // never finishes a close that lands before then, so the closed backdrop
+  // would keep taking clicks; a popup that attaches already closed was
+  // never shown and can go at once.
+  const unmountIfClosed = useCallback((popup: HTMLDivElement | null) => {
+    if (!popup || openNow.current) return;
+    queueMicrotask(() => {
+      if (!openNow.current) rootActions.current?.unmount();
+    });
+  }, []);
+  const focus = useFinalFocusUnlessMoved(finalFocus, unmountIfClosed);
   const transition =
     motion === "none" || (!open && instantClose) ? "none" : "default";
   const contents = (
@@ -153,7 +201,8 @@ export function Dialog({
               render={
                 <IconButton
                   aria-label={closeLabel}
-                  variant="subtle"
+                  variant={closeVariant}
+                  shape={closeVariant === "glass" ? "round" : "control"}
                   disabled={preventClose}
                   size="compact"
                   icon={<XIcon size={16} aria-hidden="true" />}
@@ -229,8 +278,12 @@ export function Dialog({
   );
   return (
     <BaseDialog.Root
-      open={open}
-      onOpenChangeComplete={onOpenChangeComplete}
+      actionsRef={rootActions}
+      open={open && entered}
+      onOpenChangeComplete={(next) => {
+        if (!entered) return;
+        onOpenChangeComplete?.(next);
+      }}
       disablePointerDismissal={!dismissOnOutsideClick}
       onOpenChange={(next, details) => {
         if (
@@ -259,12 +312,15 @@ export function Dialog({
           onLostPointerCapture={windowDrag.onLostPointerCapture}
           data-outside-dismissal={dismissOnOutsideClick || undefined}
           data-placement={placement}
+          data-contained={container ? "" : undefined}
           data-buzz-ui=""
           data-motion={transition}
+          style={suspended ? { display: "none" } : undefined}
           className="buzz-dialog-backdrop"
         />
         <BaseDialog.Popup
           data-buzz-ui=""
+          style={suspended ? { display: "none" } : undefined}
           className="buzz-dialog gap-0"
           data-placement={placement}
           data-presentation={presentation}
@@ -342,7 +398,6 @@ function DialogStep({
       className="buzz-dialog-step"
       data-height={height}
       data-body-layout={bodyLayout}
-      inert={!present}
       aria-hidden={!present || undefined}
       initial={away}
       animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
@@ -353,3 +408,16 @@ function DialogStep({
     </motion.div>
   );
 }
+
+/** The adapter wraps `title` so it can find the popup and focus its first control. */
+export const plugin = pluginProps<DialogProps>()({
+  open: bool.or(false),
+  onOpenChange: valueFn.or(() => {}),
+  title: node,
+  description: node,
+  children: node,
+  actions: node,
+  size: oneOf("compact", "default").or("default"),
+  dismissOnOutsideClick: bool.or(true),
+  preventClose: bool.or(false),
+});

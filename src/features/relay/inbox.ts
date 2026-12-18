@@ -24,6 +24,9 @@ export type InboxItem = Readonly<{
   /** Exact verified group members, for pending preview evidence across regrouping. */
   messageIds: readonly string[];
   rootId?: string;
+  /** The row's message is a reply whose thread root isn't known here: it is
+   * deleted, or not fetched yet. */
+  rootUnknown?: true;
   /** A DM row whose every unread message, or with none the representative,
    * is a reply in `rootId`'s thread, so that thread alone shows them. */
   threadOnly?: true;
@@ -48,6 +51,9 @@ export type InboxItem = Readonly<{
   /** The same conversation projected from explicit mention evidence only. */
   mention?: InboxItem | undefined;
   thread: boolean;
+  /** The row's thread is explicitly unfollowed: Activity leaves it out of
+   * Threads, while `thread` still opens it as one. */
+  unfollowed?: true;
   unreadCount: number;
   manual: boolean;
   /** A session's top-level timeline row: its explicit read is one
@@ -59,6 +65,29 @@ export type InboxItem = Readonly<{
 /** Whether a conversation counts as unread in Activity. */
 export const hasUnread = (item: InboxItem) =>
   item.unreadCount > 0 || item.manual;
+
+/** DM rows target their channel. A muted non-DM row shows only its direct
+ * mention projection. */
+export function activityConversation(
+  item: InboxItem,
+  muted: ReadonlySet<string>,
+): InboxItem | undefined {
+  return item.target.kind === "channel" || !muted.has(item.channelId)
+    ? item
+    : item.mention;
+}
+
+/** How many conversations Activity counts as unread, with `muted` applied. */
+export function activityCount(
+  inbox: InboxSnapshot,
+  muted: ReadonlySet<string>,
+  allows: (channelId: string) => boolean = () => true,
+) {
+  return inbox.items.filter((item) => {
+    const visible = activityConversation(item, muted);
+    return !!visible && hasUnread(visible) && allows(item.channelId);
+  }).length;
+}
 
 /**
  * Whether a conversation needs you, and how much: the one rule every unread
@@ -72,6 +101,16 @@ export const nothingNeedsYou: NeedsYou = Object.freeze({
   waiting: false,
   count: 0,
 });
+
+const waitingByCount = new Map<number, NeedsYou>();
+function waitingNeedsYou(count: number): NeedsYou {
+  let entry = waitingByCount.get(count);
+  if (!entry) {
+    entry = Object.freeze({ waiting: true, count });
+    waitingByCount.set(count, entry);
+  }
+  return entry;
+}
 
 const needsYouCache = new WeakMap<
   InboxSnapshot,
@@ -93,7 +132,7 @@ function needsYouByChannel(inbox: InboxSnapshot) {
     channels = new Map(
       [...counts].map(([channelId, count]) => [
         channelId,
-        Object.freeze({ waiting: true, count }),
+        waitingNeedsYou(count),
       ]),
     );
     needsYouCache.set(inbox, channels);

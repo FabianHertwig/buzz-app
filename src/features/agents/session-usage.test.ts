@@ -1,11 +1,44 @@
 // @vitest-environment node
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { SessionUsage } from "./service";
 import {
+  purgeUsageCache,
+  usageCache,
   withLauncherSessionIds,
   withRevision,
   withWakes,
 } from "./session-usage";
+
+/** What the usage database was asked to do, in order; a write waits for
+ * `finish`. */
+const db = vi.hoisted(() => ({
+  log: [] as string[],
+  finish: () => {},
+}));
+vi.mock("../relay/cache-idb", () => ({
+  createCacheDatabase: () => ({
+    transact: (_mode: string, _store: string, body: (tx: unknown) => void) => {
+      let wrote = false;
+      const store = {
+        put: (entry: { key: string }) => {
+          wrote = true;
+          db.log.push(`put ${entry.key}`);
+        },
+        delete: () => db.log.push("delete"),
+      };
+      body({ objectStore: () => store });
+      if (!wrote) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        db.finish = () => {
+          db.log.push("written");
+          resolve();
+        };
+      });
+    },
+  }),
+}));
+vi.stubGlobal("indexedDB", {});
+vi.stubGlobal("IDBKeyRange", { bound: () => ({}) });
 
 const session = (id: string): SessionUsage => ({
   id,
@@ -37,6 +70,16 @@ it("fills in the wake of the sessions a harness saved one for, its revision cove
     [{ id: "a", wake: "timer/hourly" }],
   );
   expect(other[0]?.revision).not.toBe(filled[0]?.revision);
+  // A session read again unchanged is handed on as it was filled in, until
+  // its wake changes.
+  const unchanged = [session("a")];
+  const daily = [{ id: "a", wake: "timer/daily" }];
+  const [once] = await withWakes(unchanged, daily);
+  expect((await withWakes(unchanged, daily))[0]).toBe(once);
+  const [hourly] = await withWakes(unchanged, [
+    { id: "a", wake: "timer/hourly" },
+  ]);
+  expect(hourly).toEqual(other[0]);
 });
 
 it("returns the sessions as they are when none has a saved start", async () => {
@@ -69,4 +112,34 @@ it("fills in launcherSessionId for matching sessions, updating revision, and omi
   await expect(
     withLauncherSessionIds([session("a")], new Map()),
   ).resolves.toEqual([session("a")]);
+});
+
+it("drops a community's saves not yet written when it is purged, and deletes after a write under way", async () => {
+  vi.useFakeTimers();
+  const agent = { relay: "wss://relay.example", owner: "f".repeat(64) };
+  const cache = usageCache(agent);
+  const scope = `https://relay.example:${"f".repeat(64)}`;
+  cache.save("goose", "queued", "1", {});
+  await purgeUsageCache(scope);
+  vi.runAllTimers();
+  expect(db.log).toEqual(["delete"]);
+  db.log = [];
+  const next = usageCache(agent);
+  expect(next).not.toBe(cache);
+  expect(next.purged).toBe(true);
+  next.save("goose", "writing", "1", {});
+  vi.runAllTimers();
+  await Promise.resolve();
+  const purged = purgeUsageCache(scope);
+  // A read begun before the purge saves nothing after it.
+  next.save("goose", "late", "1", {});
+  vi.runAllTimers();
+  await Promise.resolve();
+  expect(db.log).toEqual(["put writing"]);
+  db.finish();
+  await purged;
+  vi.runAllTimers();
+  await Promise.resolve();
+  expect(db.log).toEqual(["put writing", "written", "delete"]);
+  vi.useRealTimers();
 });
