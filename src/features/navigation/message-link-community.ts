@@ -213,11 +213,16 @@ export function lookUpLink(
     const live = AbortSignal.any([signal, ended.signal]);
     const watch = (relay: RelaySnapshot | undefined) => {
       const session = usable(relay);
-      if (session && !watched.has(session))
-        watched.set(
-          session,
-          session.channels.subscribeList(() => evaluate(), { traffic: false }),
-        );
+      if (!session || watched.has(session)) return;
+      const stopList = session.channels.subscribeList(() => evaluate(), {
+        traffic: false,
+      });
+      // A roster read can end without changing the list, as a capped one does.
+      const stopLive = session.live?.subscribe(() => evaluate());
+      watched.set(session, () => {
+        stopList();
+        stopLive?.();
+      });
     };
     const read = (session: RelaySession, record: (a: LinkAnswer) => void) =>
       void readLinkedMessage(session, link, live, readMs).then((answer) => {

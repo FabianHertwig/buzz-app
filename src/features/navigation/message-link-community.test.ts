@@ -26,7 +26,7 @@ type Community = {
   cachedList?: true;
   coverage?: "partial";
   /** How the session's roster read ended; still reading when unset. */
-  roster?: "verified" | "error";
+  roster?: "verified" | "error" | "deferred" | "pending";
   answer?: Answer;
   held?: boolean;
   /** The held session can't be read: its socket is down, or the community
@@ -46,6 +46,7 @@ function world(setup: Record<string, Community>) {
   const reads: string[] = [];
   const held = new Set<() => void>();
   const lists = new Map<string, Set<() => void>>();
+  const live = new Map<string, Set<() => void>>();
   const lookups: string[] = [];
   const lookupSignals: AbortSignal[] = [];
   let finishLookup = (_failure?: Error) => {};
@@ -59,6 +60,12 @@ function world(setup: Record<string, Community>) {
       ...(community().roster && {
         live: {
           snapshot: () => ({ roster: { state: community().roster } }),
+          subscribe(listener: () => void) {
+            const set = live.get(origin) ?? new Set();
+            set.add(listener);
+            live.set(origin, set);
+            return () => set.delete(listener);
+          },
         },
       }),
       channels: {
@@ -188,6 +195,9 @@ function world(setup: Record<string, Community>) {
     finishLookup: (failure?: Error) => finishLookup(failure),
     /** Listeners following each session's channel list. */
     following: (origin: string) => lists.get(origin)?.size ?? 0,
+    rosterChanged(origin: string) {
+      for (const listener of live.get(origin) ?? []) listener();
+    },
     /** A session's channel list changed. */
     listed(origin: string) {
       for (const listener of lists.get(origin) ?? []) listener();
@@ -1041,3 +1051,27 @@ it.each(["verified", "error"] as const)(
     });
   },
 );
+
+it("finishes when a pending roster reaches its cap without changing the channel list", async () => {
+  vi.useFakeTimers();
+  const setup: Record<string, Community> = {
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["other"], coverage: "partial", roster: "pending" },
+  };
+  const fixture = world(setup);
+  const settled = vi.fn();
+  void look(fixture.communities).then(settled);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(settled).not.toHaveBeenCalled();
+  setup[there] = { ...setup[there], roster: "deferred" };
+  fixture.rosterChanged(there);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(settled).toHaveBeenCalledWith(
+    expect.objectContaining({
+      here: "absent",
+      found: [],
+      unchecked: [there],
+    }),
+  );
+  expect(fixture.reads).toEqual([here]);
+});
