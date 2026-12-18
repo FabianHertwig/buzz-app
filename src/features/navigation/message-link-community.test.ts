@@ -256,6 +256,7 @@ it("reports a timed-out community as unchecked beside a match", async () => {
     unchecked: [third],
     unheld: [],
     signIn: [],
+    unanswered: [third],
   });
 });
 
@@ -842,4 +843,54 @@ it("asks this community again once it reconnects while another is still answerin
     unchecked: [],
   });
   expect(t.reads).toEqual([here, there]);
+});
+
+it("keeps an incoming link retryable when a held community times out", async () => {
+  vi.useFakeTimers();
+  const fixture = routing({
+    [here]: { channels: ["general"], session: "disconnected" },
+    [there]: { channels: ["general"], answer: "hang" },
+  });
+  fixture.links.route(href, scope, fixture.local, { recover: true });
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(fixture.reads).toEqual([there]);
+  expect(fixture.local).not.toHaveBeenCalled();
+  expect(fixture.notices.snapshot()).toMatchObject({
+    kind: "unchecked",
+    retry: expect.any(Function),
+  });
+});
+
+it("keeps a confirmed match when the selected relay reconnects at the deadline", async () => {
+  vi.useFakeTimers();
+  const setup: Record<string, Community> = {
+    [here]: { session: "disconnected" },
+    [there]: { channels: ["general"], answer: "found" },
+    [third]: { list: "loading" },
+  };
+  const fixture = world(setup);
+  const lookup = look(fixture.communities);
+  await vi.advanceTimersByTimeAsync(900);
+  expect(fixture.reads).toEqual([there]);
+  setup[here] = { list: "loading" };
+  fixture.held();
+  await vi.advanceTimersByTimeAsync(100);
+  await expect(lookup).resolves.toMatchObject({
+    here: "incomplete",
+    found: [there],
+    unchecked: [third],
+  });
+});
+
+it("opens an incoming link here at once when no other community can answer either", async () => {
+  vi.useFakeTimers();
+  const r = routing({
+    [here]: { channels: ["general"], session: "disconnected" },
+    [there]: { channels: ["general"], session: "disconnected" },
+  });
+  r.links.route(href, scope, r.local, { recover: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.local).toHaveBeenCalledOnce();
+  expect(r.reads).toEqual([]);
+  expect(r.notices.snapshot()).toBeUndefined();
 });

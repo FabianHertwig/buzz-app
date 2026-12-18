@@ -44,6 +44,9 @@ export type LinkLookup = Readonly<{
   /** Communities whose sign-in ended, this one first when it did: of the
    * others, only unchecked ones. */
   signIn: readonly string[];
+  /** Of the unchecked, the ones whose exact read began but didn't answer:
+   * reachable, they may still hold the message. */
+  unanswered?: readonly string[];
 }>;
 
 const scopeOf = (viewer: string, id: string): NavigationScope => ({
@@ -281,15 +284,17 @@ export function lookUpLink(
         }
       }
       if (here === "found") return finish({ here, ...nothing });
-      // Nothing reaches another community before this one has missed.
+      // Nothing reaches another community before this one has missed. At
+      // the deadline this one is incomplete, with what the others told.
       if (here === undefined || here === "reading") {
-        if (late) finish({ here: "incomplete", ...nothing });
-        return;
+        if (!late) return;
+        here = "incomplete";
       }
       let pending = false;
       const found: string[] = [];
       const unchecked: string[] = [];
       const unheld: string[] = [];
+      const unanswered: string[] = [];
       const signIn: string[] = signInHere ? [scope.communityOrigin] : [];
       for (const [index, membership] of memberships.entries()) {
         const other = scopeOf(viewer, membership.id);
@@ -300,6 +305,7 @@ export function lookUpLink(
         if (answer === "found" || answer === "absent") continue;
         if (answer) {
           unchecked.push(key);
+          unanswered.push(key);
           pending ||= answer === "reading";
           continue;
         }
@@ -309,7 +315,7 @@ export function lookUpLink(
         if (state === "unlisted") continue;
         unchecked.push(key);
         const session = usable(relay);
-        if (state === "listed" && session) {
+        if (state === "listed" && session && !late) {
           pending = true;
           answers.set(key, "reading");
           read(session, (result) => answers.set(key, result));
@@ -327,7 +333,14 @@ export function lookUpLink(
           pending = true;
       }
       if (pending && !late) return;
-      finish({ here, found, unchecked, unheld, signIn });
+      finish({
+        here,
+        found,
+        unchecked,
+        unheld,
+        signIn,
+        ...(unanswered.length && { unanswered }),
+      });
     }
     const deadline = setTimeout(() => evaluate(true), waitMs);
     const stopHeld = communities.subscribeHeld(() => evaluate());
@@ -588,7 +601,7 @@ export function createMessageLinkRouting(
       link,
       controller.signal,
       timing,
-    ).then(({ here: local, found, unchecked, unheld, signIn }) => {
+    ).then(({ here: local, found, unchecked, unheld, signIn, unanswered }) => {
       stop();
       if (controller.signal.aborted) return;
       active = undefined;
@@ -604,6 +617,7 @@ export function createMessageLinkRouting(
         (recover &&
           local === "incomplete" &&
           !found.length &&
+          !unanswered?.length &&
           listing(communities.retained(target.scope), link.channelId) !==
             "refused")
       ) {

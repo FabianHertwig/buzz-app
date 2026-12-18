@@ -629,7 +629,19 @@ test("a desktop link survives the older Messages visit recovering on reconnect",
   const href = `buzz://message?channel=alpha&id=${target.id}`;
   const startup = "**/api/relay/primary/session";
   let refused = 0;
-  await page.route(startup, (route) => {
+  let reconnecting = false;
+  let reconnectRequest = false;
+  let releasePrimary;
+  const primaryGate = new Promise((resolve) => {
+    releasePrimary = resolve;
+  });
+  await page.route(startup, async (route) => {
+    if (reconnecting) {
+      reconnectRequest = true;
+      await primaryGate;
+      await route.fallback().catch(() => {});
+      return;
+    }
     refused++;
     // The fixture admits the console errors of startup failures it injected.
     app.report.startupFailures ??= [];
@@ -657,16 +669,24 @@ test("a desktop link survives the older Messages visit recovering on reconnect",
       page.getByRole("heading", { name: "Can’t connect" }),
     ).toBeVisible();
 
+    // Start the retry and hold its response. The relay backoff can exceed the
+    // link's exact-read allowance, so wait out the backoff before delivery.
+    reconnecting = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => reconnectRequest, { timeout: 15_000 }).toBe(true);
+    await expect(
+      page.getByRole("heading", { name: "Can’t connect" }),
+    ).toBeVisible();
     await page.evaluate((url) => window.deliverLink(url), href);
     await expect.poll(() => page.evaluate(() => window.takenLinkCount)).toBe(1);
-    await page.unroute(startup);
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    releasePrimary();
     await expect(
       page.getByRole("heading", { name: "Can’t connect" }),
     ).toHaveCount(0);
     // The older visit has recovered, but the incoming link must still own its
     // intent when the delayed exact read finishes.
   } finally {
+    releasePrimary();
     release();
   }
 
