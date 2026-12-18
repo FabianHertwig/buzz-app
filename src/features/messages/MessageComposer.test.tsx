@@ -9,9 +9,11 @@ import {
   MESSAGE_TOKENS_TEXT_TAG,
   messageTokenTags,
   readMessageTokens,
+  signMessageTokens,
   signedMessageTokenTags,
   tokensTextDigest,
 } from "./message-tokens";
+import { pluginChip } from "./ComposerPluginChip";
 import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "../conversation/service";
@@ -27143,7 +27145,9 @@ it("refuses a sent message's edit whose kept chips no longer fit, keeping the dr
   expect(h.input()).toHaveValue(`${content}${"あ".repeat(500)}`);
 });
 
-it("keeps a queued message's chip that couldn't come back as a chip through its edit", async () => {
+/** A queued message whose plugin chip's label also stands in its text, its
+ * edit open, so the chip can't come back into the text. */
+async function queuedChipEdit() {
   localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
   let chips: ComposerAccessoryProps["chips"];
   const empty: [] = [];
@@ -27254,10 +27258,247 @@ it("keeps a queued message's chip that couldn't come back as a chip through its 
   );
   await waitFor(() => expect(h.input().value).toContain("#123: Draft"));
   expect(within(h.input()).queryByRole("button", { name: /#123/ })).toBeNull();
+  return {
+    h,
+    chips: () => chips,
+    saved,
+    // In the order the host signs a chip's fields.
+    issue: {
+      kind: "plugin" as const,
+      id: issue.id,
+      label: issue.label,
+      owner: "test/fixture",
+      items: issue.items,
+    },
+  };
+}
+
+/** What release signs for a saved queued message. */
+const releasedTags = (entry: { text: string; tokens?: never[] }) =>
+  entry.tokens?.length
+    ? signMessageTokens(entry.tokens, () => signedMessageTokenTags(entry.text))
+    : signedMessageTokenTags(entry.text);
+const replaceEdit = (h: ReturnType<typeof mount>, text: string) => {
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  act(() => h.input().insertText(text));
+};
+
+it("keeps a queued message's chip that couldn't come back as a chip through its edit", async () => {
+  const { h, saved, issue } = await queuedChipEdit();
   appendToEdit(h, " now");
   await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
   await waitFor(() => expect(saved()[0]?.text).toMatch(/ now$/));
-  expect(saved()[0]?.tokens).toEqual([
-    { kind: "plugin", ...issue, owner: "test/fixture" },
+  expect(saved()[0]?.tokens).toEqual([issue]);
+});
+
+it("shows a queued edit's kept chip under the text, signs it with any text, and drops it once removed there", async () => {
+  const { h, saved, issue, chips } = await queuedChipEdit();
+  const queue = screen.getByRole("region", { name: "Queued follow-ups" });
+  // The composer's row, not the queued message's read-only list.
+  const row = () => {
+    const [chip, ...rest] = screen
+      .getAllByRole("button", { name: "#123: Draft, 2 items" })
+      .filter((each) => !queue.contains(each));
+    expect(rest).toEqual([]);
+    return chip as HTMLElement;
+  };
+  // It is the draft's, so its plugin lists it.
+  expect(chips()?.list).toEqual([
+    { id: "i", label: "#123: Draft", items: issue.items },
   ]);
+  replaceEdit(h, "Never mind");
+  expect(h.input()).toHaveValue("Never mind");
+  expect(h.input()).not.toContainElement(row());
+  expect(row()).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  // The text keeps the bold it was typed into.
+  await waitFor(() => expect(saved()[0]?.text).toBe("**Never mind**"));
+  expect(saved()[0]?.tokens).toEqual([issue]);
+  expect(releasedTags(saved()[0])).toEqual([
+    ...messageTokenTags([issue]),
+    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("**Never mind**")],
+  ]);
+  // Opened again, it's still in the row; removed there, it goes.
+  await userEvent.click(
+    within(queue).getByRole("button", { name: "Edit queued message" }),
+  );
+  await waitFor(() => expect(h.input()).toHaveValue("Never mind"));
+  await userEvent.click(row());
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Remove: First note" }),
+  );
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Remove: Second note" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen
+        .queryAllByRole("button", { name: /^#123/ })
+        .filter((each) => !queue.contains(each)),
+    ).toEqual([]),
+  );
+  expect(chips()?.list).toEqual([]);
+  appendToEdit(h, "!");
+  await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(saved()[0]?.text).toContain("!"));
+  expect(saved()[0]?.tokens).toBeUndefined();
+  expect(releasedTags(saved()[0])).toEqual([]);
+});
+
+it("shows a sent edit's kept chip under the text, signs it with any text, and drops it once removed there", async () => {
+  const { h, seen, signed } = sentChipEdit(sentWithPlan("Plan or Plan"));
+  await waitFor(() => expect(h.input()).toHaveValue("Plan or Plan"));
+  const row = () => screen.getByRole("button", { name: "Plan, 2 items" });
+  expect(h.input()).not.toContainElement(row());
+  expect(seen.chips?.list).toEqual([
+    { id: "plan", label: "Plan", items: sentPlan.items },
+  ]);
+  replaceEdit(h, "Never mind");
+  expect(row()).toBeVisible();
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledOnce();
+  expect(signed).toEqual([
+    [
+      ...messageTokenTags([sentPlan]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("Never mind")],
+    ],
+  ]);
+  // The row leaves with the edit.
+  await waitFor(() => expect(screen.queryByText("Editing message")).toBeNull());
+  expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull();
+  expect(seen.chips?.list).toEqual([]);
+  cleanup();
+  const removed = sentChipEdit(sentWithPlan("Plan or Plan"));
+  await waitFor(() => expect(removed.h.input()).toHaveValue("Plan or Plan"));
+  replaceEdit(removed.h, "Never mind");
+  // The chip goes from the row with its last item.
+  await userEvent.click(row());
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Remove: Ship it" }),
+  );
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Remove: Write the docs" }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull(),
+  );
+  expect(removed.seen.chips?.list).toEqual([]);
+  removed.h.submit();
+  expect(removed.h.messages.edit).toHaveBeenCalledOnce();
+  expect(removed.signed).toEqual([[]]);
+});
+
+it("refuses a plugin's insert that reuses a kept chip's id, leaving its items", async () => {
+  const { h, seen, signed } = sentChipEdit(sentWithPlan("Plan or Plan"));
+  await waitFor(() => expect(h.input()).toHaveValue("Plan or Plan"));
+  appendToEdit(h, " ");
+  act(() => {
+    expect(
+      seen.chips?.insert({
+        id: "plan",
+        label: "Plan",
+        items: [{ id: "other", text: "Something else" }],
+      }),
+    ).toBe(false);
+  });
+  expect(seen.chips?.list).toEqual([
+    { id: "plan", label: "Plan", items: sentPlan.items },
+  ]);
+  // Its plugin can still change it where it is.
+  act(() => {
+    expect(
+      seen.chips?.update({
+        id: "plan",
+        label: "Plan",
+        items: [{ id: "ship", text: "Ship it" }],
+      }),
+    ).toBe(true);
+  });
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledOnce();
+  const sent = String(h.messages.edit.mock.calls[0]?.[1]);
+  expect(signed).toEqual([
+    [
+      ...messageTokenTags([
+        { ...sentPlan, items: [{ id: "ship", text: "Ship it" }] },
+      ]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(sent)],
+    ],
+  ]);
+});
+
+it("counts a kept chip's size against the chip tag before an insert", async () => {
+  const big = (id: string) => ({
+    kind: "plugin" as const,
+    id,
+    label: id.toUpperCase(),
+    owner: "test/fixture",
+    items: [{ id: "i", text: id.repeat(4000) }],
+  });
+  // Three kept chips near 12 KB of the 16 KB tag.
+  const { h, seen } = sentChipEdit(
+    signedWith("A or A, B or B, C or C", [big("a"), big("b"), big("c")]),
+  );
+  await waitFor(() => expect(h.input()).toHaveValue("A or A, B or B, C or C"));
+  appendToEdit(h, " ");
+  // Alone it would fit; beside them it doesn't.
+  act(() => {
+    expect(
+      seen.chips?.insert({
+        id: "d",
+        label: "D",
+        items: [{ id: "i", text: "d".repeat(4000) }],
+      }),
+    ).toBe(false);
+  });
+  expect(seen.chips?.list?.map((chip) => chip.id)).toEqual(["a", "b", "c"]);
+  // A small one still fits.
+  act(() => {
+    expect(seen.chips?.insert({ id: "e", label: "E" })).toBe(true);
+  });
+  expect(seen.chips?.list?.map((chip) => chip.id)).toEqual([
+    "e",
+    "a",
+    "b",
+    "c",
+  ]);
+});
+
+it("counts a kept chip's change against the chip tag before an update", async () => {
+  const chip = (id: string, size: number) => ({
+    kind: "plugin" as const,
+    id,
+    label: id.toUpperCase(),
+    owner: "test/fixture",
+    items: [{ id: "i", text: id.repeat(size) }],
+  });
+  const { h, seen } = sentChipEdit(
+    signedWith("A or A, B or B, C or C", [
+      chip("a", 4000),
+      chip("b", 4000),
+      chip("c", 10),
+    ]),
+  );
+  await waitFor(() => expect(h.input()).toHaveValue("A or A, B or B, C or C"));
+  appendToEdit(h, " ");
+  act(() => {
+    expect(seen.chips?.insert(pluginChip(chip("d", 4000)))).toBe(true);
+  });
+  act(() => {
+    expect(seen.chips?.insert(pluginChip(chip("e", 2000)))).toBe(true);
+  });
+  // Grown, the kept chip would no longer fit beside the rest.
+  act(() => {
+    expect(seen.chips?.update(pluginChip(chip("c", 4000)))).toBe(false);
+  });
+  expect(seen.chips?.list?.find((each) => each.id === "c")?.items).toEqual(
+    chip("c", 10).items,
+  );
+  act(() => {
+    expect(seen.chips?.update(pluginChip(chip("c", 20)))).toBe(true);
+  });
+  expect(seen.chips?.list?.find((each) => each.id === "c")?.items).toEqual(
+    chip("c", 20).items,
+  );
 });

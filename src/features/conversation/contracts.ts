@@ -442,8 +442,9 @@ export type ComposerAccessoryProps = Readonly<{
    * draft, in draft order. They ride with the sent message (their `items` in
    * its signed chip tag, for readers and agents) and leave the draft when it
    * sends. While a sent or queued message is edited, they are that message's
-   * chips that came back as chips, and an edit keeps the ones still in it;
-   * while a scheduled one is edited, or one another key signed, this is
+   * chips, those in its text and then those that couldn't come back into it,
+   * which show in a row under the editor; the edit signs exactly these. While
+   * a scheduled one is edited, or one another key signed, this is
    * undefined. The commands return
    * false once the draft can't take the edit. */
   chips?: ComposerChips | undefined;

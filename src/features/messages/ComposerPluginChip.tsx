@@ -327,6 +327,33 @@ export function SentChipRow({
   );
 }
 
+/** A draft's plugin chips that stand outside its text, such as those an edit
+ * couldn't bring back into it, drawn under the editor as a sent message's
+ * row is, each with the remove controls a chip in the text has. */
+export function AsideChipRow({
+  tokens,
+  registry,
+  edit,
+}: {
+  tokens: readonly PluginToken[];
+  registry: ContributionReader<ComposerAccessory> | undefined;
+  edit: (token: PluginToken) => PluginChipEdit;
+}) {
+  if (!tokens.length) return null;
+  return (
+    <div className={styles.messageChips}>
+      {tokens.map((token) => (
+        <PluginChip
+          key={`${token.owner}\n${token.id}`}
+          token={token}
+          registry={registry}
+          edit={edit(token)}
+        />
+      ))}
+    </div>
+  );
+}
+
 /** A sent message's plugin chips in a row under where its text would be, for
  * a body drawn without one. */
 export function MessageChips({

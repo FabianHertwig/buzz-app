@@ -188,7 +188,6 @@ import { fullSession, type ComposerSession } from "./composer-session";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import {
   draftTokens,
-  editedChips,
   unrestoredChips,
   MESSAGE_TOKENS_TAG,
   messageTokenTags,
@@ -256,7 +255,11 @@ import type {
   ComposerChip,
   ComposerResource,
 } from "../conversation/contracts";
-import { pluginChip } from "./ComposerPluginChip";
+import {
+  AsideChipRow,
+  type PluginChipEdit,
+  pluginChip,
+} from "./ComposerPluginChip";
 import { composerToken, type ComposerToken } from "./composer-token";
 import { ComposerCompletions } from "../conversation/ComposerCompletions";
 import {
@@ -332,6 +335,8 @@ const outgoingItems = (items: unknown) =>
           : item,
       )
     : items;
+type PluginToken = Extract<ComposerToken, { kind: "plugin" }>;
+const noChips: readonly PluginToken[] = [];
 const hasPluginChip = (draft: Pick<MentionDraft, "document">) =>
   draftTokens(draft).some((token) => token.kind === "plugin");
 
@@ -1956,6 +1961,21 @@ function Composer({
   const refuseAttachment = (description: string) =>
     setAttachmentError({ title: "Could not attach file", description });
   const focusRestoredDraft = useRef(false);
+  // An open edit's plugin chips that couldn't come back into its text: they
+  // show in a row under the editor and are the draft's as much as those in
+  // its text, so the edit signs exactly the chips it shows.
+  const [kept, setKeptState] = useState<readonly PluginToken[]>(noChips);
+  const keptRef = useRef(kept);
+  const setKept = (next: readonly PluginToken[]) => {
+    keptRef.current = next;
+    setKeptState(next);
+  };
+  const keptChips = useCallback(() => keptRef.current, []);
+  /** The chips the open edit signs: those in its text, then the row's. */
+  const editTokens = () => [
+    ...draftTokens(valueRef.current),
+    ...keptRef.current,
+  ];
   const beforeEdit = useRef<
     { value: MentionDraft; restore(): void } | undefined
   >(undefined);
@@ -1963,6 +1983,7 @@ function Composer({
     const saved = beforeEdit.current;
     if (!saved) return;
     retireChipCommands();
+    setKept(noChips);
     valueRef.current = saved.value;
     updateDraft(saved.value);
     saved.restore();
@@ -2821,9 +2842,6 @@ function Composer({
   // The chips a sent message's edit opened with, to tell a change of chips
   // alone from no change.
   const sentEditChips = useRef("[]");
-  // The open edit's chips that didn't come back as chips: it keeps them, as
-  // the user never saw them to remove.
-  const unrestored = useRef<readonly ComposerToken[]>([]);
   const startEdit = useEffectEvent((row: ChannelMessage) => {
     if (
       !permitted.current ||
@@ -2871,10 +2889,8 @@ function Composer({
     } finally {
       restoring.current = false;
     }
-    unrestored.current = unrestoredChips(signed, draftTokens(valueRef.current));
-    sentEditChips.current = JSON.stringify(
-      editedChips(draftTokens(valueRef.current), unrestored.current),
-    );
+    setKept(unrestoredChips(signed, draftTokens(valueRef.current)));
+    sentEditChips.current = JSON.stringify(editTokens());
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
@@ -2910,13 +2926,9 @@ function Composer({
       const body = editing.startDraft({
         id,
         content: entry.text,
-        // The edit keeps the chips still in it, so a removed one's items
-        // never send, and those that never came back as chips.
-        saveDraft: (text) =>
-          lease.save(
-            text,
-            editedChips(draftTokens(valueRef.current), unrestored.current),
-          ),
+        // The edit keeps the chips it still shows, so a removed one's items
+        // never send.
+        saveDraft: (text) => lease.save(text, editTokens()),
         cancelDraft: lease.cancel,
       });
       const next = editDraft(body);
@@ -2931,9 +2943,11 @@ function Composer({
       } finally {
         restoring.current = false;
       }
-      unrestored.current = unrestoredChips(
-        entry.message.tokens ?? [],
-        draftTokens(valueRef.current),
+      setKept(
+        unrestoredChips(
+          entry.message.tokens ?? [],
+          draftTokens(valueRef.current),
+        ),
       );
       setLinkEdit(null);
       caret.current = next.text.length;
@@ -4423,10 +4437,7 @@ function Composer({
         }
         return;
       }
-      const tokens = editedChips(
-        draftTokens(valueRef.current),
-        unrestored.current,
-      );
+      const tokens = editTokens();
       editing.save(
         composerMarkdown(valueRef.current),
         editableRows().find((row) => row.id === editing.target?.id),
@@ -5766,31 +5777,69 @@ function Composer({
           ? { items: outgoingItems(chip.items) }
           : {}),
       });
-      return (
-        !!token &&
-        input.current.updateChips(
-          (item) =>
-            item.kind === "plugin" &&
-            item.owner === owner &&
-            item.id === chip.id,
-          token,
-        )
+      if (!token) return false;
+      if (keptIndex(owner, chip.id) >= 0)
+        return changeKept(owner, chip.id, token);
+      return input.current.updateChips(
+        (item) =>
+          item.kind === "plugin" && item.owner === owner && item.id === chip.id,
+        token,
       );
     },
     removeChip: (owner: string, id: string) =>
-      input.current?.removeChips(
+      (input.current?.removeChips(
         (token) =>
           token.kind === "plugin" && token.owner === owner && token.id === id,
-      ) ?? false,
+      ) ??
+        false) ||
+      changeKept(owner, id),
+    /** A row chip's own controls, as an inline chip's: `remove` and `update`
+     * are false once it has left the draft. */
+    keptEdit: (token: PluginToken): PluginChipEdit => ({
+      remove: () => changeKept(token.owner, token.id),
+      update: (next) => changeKept(token.owner, token.id, next),
+      // A chip still in the row keeps focus; one gone hands it to the text.
+      returnCaret: () => {
+        if (keptIndex(token.owner, token.id) >= 0 || !input.current)
+          return false;
+        input.current.focus();
+        return true;
+      },
+    }),
   });
+  const keptIndex = (owner: string, id: string) =>
+    keptRef.current.findIndex(
+      (token) => token.owner === owner && token.id === id,
+    );
+  /** Replaces the row's chip `id` of `owner` with `next`, or removes it:
+   * false once it has left the row, or when the draft couldn't take the
+   * change. */
+  const changeKept = (owner: string, id: string, next?: ComposerToken) => {
+    const at = keptIndex(owner, id);
+    if (at < 0 || chipsRefused() || editingDisabled || !input.current)
+      return false;
+    if (!next) {
+      setKept(keptRef.current.filter((_, index) => index !== at));
+      return true;
+    }
+    const token = composerToken(next);
+    if (token?.kind !== "plugin" || token.owner !== owner || token.id !== id)
+      return false;
+    const rest = keptRef.current.map((item, index) =>
+      index === at ? token : item,
+    );
+    if (!input.current.chipsFit(rest)) return false;
+    setKept(rest);
+    return true;
+  };
   const pluginChips = useMemo(
     () =>
-      chips.flatMap(({ token }) =>
+      [...chips.map(({ token }) => token), ...kept].flatMap((token) =>
         token.kind === "plugin"
           ? [{ ...pluginChip(token), owner: token.owner }]
           : [],
       ),
-    [chips],
+    [chips, kept],
   );
   // A new document in the editor, or entering or leaving an edit, starts a
   // new message for plugin chips, so a command given for one never changes
@@ -6380,6 +6429,7 @@ function Composer({
             >
               <RichComposerInput
                 isEmptyForShortcuts={isEmptyForShortcuts}
+                asideChips={keptChips}
                 ref={input}
                 id={inputId}
                 disabled={editingDisabled}
@@ -6684,6 +6734,13 @@ function Composer({
               )}
             </ComposerLinkMenu>
           </div>
+          {editing.target && (
+            <AsideChipRow
+              tokens={kept}
+              registry={extensions?.accessories}
+              edit={accessoryCommands.keptEdit}
+            />
+          )}
           {!editing.target &&
             threadRootId &&
             mediaTimeSeconds !== undefined &&

@@ -360,4 +360,64 @@ test.describe("an edit of a sent message", () => {
       }),
     ).toHaveCount(1);
   });
+
+  test("shows a chip that can't come back into the text under it, to change or remove", async ({
+    page,
+    app,
+  }) => {
+    const published = () => app.report.publications.map(({ event }) => event);
+    await open(page, app);
+    // Its label is said twice, so the edit can't tell which one is the chip.
+    const content = "Launch plan v2 or Launch plan v2";
+    const plan = {
+      kind: "plugin",
+      id: "launch",
+      label: "Launch plan v2",
+      owner: "fixture.chips/plans",
+      items: [
+        { id: "ship", text: "Ship the revised launch plan" },
+        { id: "notify", text: "Notify partners on Monday" },
+        { id: "docs", text: "Publish the release notes" },
+      ],
+    };
+    app.append("primary", "alpha", content, true, true, undefined, undefined, [
+      ["buzz-tokens-v1", JSON.stringify([plan])],
+      ["buzz-tokens-text", createHash("sha256").update(content).digest("hex")],
+    ]);
+    const row = page.locator("[data-channel-timeline] [data-message-id]", {
+      hasText: "Launch plan v2 or",
+    });
+    await hoverMessage(row);
+    await row.getByRole("button", { name: "More message actions" }).click();
+    await page
+      .getByRole("menuitem", { name: "Edit message", exact: true })
+      .click();
+    const editor = page.getByRole("textbox", {
+      name: "Edit message",
+      exact: true,
+    });
+    await expect(editor).toBeFocused();
+    await expect(editor.getByRole("button")).toHaveCount(0);
+    // The whole text replaced, the chip still shows under it.
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type("Never mind");
+    const chip = page
+      .locator("[data-composer-dock]")
+      .getByRole("button", { name: "Launch plan v2, 3 items" });
+    await expect(chip).toBeVisible();
+    await chip.click();
+    await page
+      .getByRole("button", { name: "Remove: Ship the revised launch plan" })
+      .click();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    const edits = () => published().filter((event) => event.kind === 40003);
+    await expect.poll(() => edits().length).toBe(1);
+    const [edit] = edits();
+    expect(edit.content).toBe("Never mind");
+    const tag = edit.tags.find(([name]) => name === "buzz-tokens-v1");
+    expect(JSON.parse(tag[1])).toEqual([
+      { ...plan, items: plan.items.slice(1) },
+    ]);
+  });
 });
