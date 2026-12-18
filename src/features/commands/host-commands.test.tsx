@@ -8,7 +8,8 @@ import {
   registerAppShortcuts,
   registerNavigationShortcuts,
 } from "../../app/shortcuts";
-import type { Navigation } from "../navigation/controller";
+import { createNavigationController } from "../navigation/controller";
+import { createMemoryHistory } from "../navigation/history";
 import { createAppearance } from "../../shared/theme/service";
 import {
   registerMessageList,
@@ -304,12 +305,7 @@ describe("host commands", () => {
     // Message action commands: edit, react, reactLatest, reply, markUnread, delete, quoteSelection
     const list = document.createElement("div");
     const rows = [message("m1"), message("m2")];
-    const edited = vi.fn();
-    const deleted = vi.fn();
-    const markedUnread = vi.fn();
-    const reacted = vi.fn();
-    const replied = vi.fn();
-    const quoted = vi.fn(() => true);
+    const rowElements = new Map<string, HTMLElement>();
 
     for (const row of rows) {
       const el = document.createElement("div");
@@ -324,15 +320,20 @@ describe("host commands", () => {
       reactWrap.setAttribute("data-reaction-tool", "");
       const reactBtn = document.createElement("button");
       reactBtn.setAttribute("aria-haspopup", "dialog");
-      reactBtn.addEventListener("click", () => reacted(row.id));
+      reactBtn.addEventListener("click", () => {
+        reactBtn.setAttribute("aria-expanded", "true");
+      });
       reactWrap.append(reactBtn);
       const replyBtn = document.createElement("button");
       replyBtn.setAttribute("aria-label", "Reply");
-      replyBtn.addEventListener("click", () => replied(row.id));
+      replyBtn.addEventListener("click", () => {
+        el.dataset.replyOpen = "true";
+      });
       toolbar.append(reactWrap, replyBtn);
       box.append(body, toolbar);
       el.append(box);
       list.append(el);
+      rowElements.set(row.id, el);
     }
     document.body.append(list);
 
@@ -341,38 +342,55 @@ describe("host commands", () => {
         row: (id) => rows.find((r) => r.id === id),
         newest: () => "m2",
         canEdit: (row) => row.id === "m1",
-        edit: edited,
+        edit: (row) => {
+          rowElements.get(row.id)?.setAttribute("data-editing", "true");
+        },
         canDelete: (row) => row.id === "m1",
-        remove: deleted,
+        remove: (row) => {
+          rowElements.get(row.id)?.setAttribute("data-delete-pending", "true");
+        },
         canMarkUnread: () => true,
-        markUnread: markedUnread,
+        markUnread: (row) => {
+          rowElements.get(row.id)?.setAttribute("data-unread-from", "true");
+        },
         composer: () => composer,
         canQuote: () => true,
-        quote: quoted,
+        quote: (html) => {
+          composer.value += html;
+          return true;
+        },
       }),
     );
+
+    const m1El = rowElements.get("m1");
+    const m2El = rowElements.get("m2");
+    if (!m1El || !m2El) throw new Error("Expected message rows");
 
     expect(pluginCtx.commands.run("message.focusFirst")).toBe(true);
     expect(selectedMessage()?.row.id).toBe("m1");
 
     expect(pluginCtx.commands.canRun("message.edit")).toBe(true);
     expect(pluginCtx.commands.run("message.edit")).toBe(true);
-    expect(edited).toHaveBeenCalledWith(rows[0]);
+    expect(m1El.dataset.editing).toBe("true");
 
     expect(pluginCtx.commands.run("message.react")).toBe(true);
-    expect(reacted).toHaveBeenCalledWith("m1");
+    expect(
+      m1El
+        .querySelector("[data-reaction-tool] button")
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
 
     expect(pluginCtx.commands.run("message.reply")).toBe(true);
-    expect(replied).toHaveBeenCalledWith("m1");
+    expect(m1El.dataset.replyOpen).toBe("true");
 
     expect(pluginCtx.commands.run("message.markUnread")).toBe(true);
-    expect(markedUnread).toHaveBeenCalledWith(rows[0]);
+    expect(m1El.dataset.unreadFrom).toBe("true");
 
     expect(pluginCtx.commands.run("message.delete")).toBe(true);
-    expect(deleted).toHaveBeenCalledWith(rows[0]);
+    expect(m1El.dataset.deletePending).toBe("true");
 
-    // Quote selected text inside a message row
-    const bodyText = list.querySelector('[data-message-id="m1"] p')?.firstChild;
+    // Quote selected text inside a message row into the composer
+    const bodyText = m1El.querySelector("p")?.firstChild;
     const selection = window.getSelection();
     if (!bodyText || !selection) throw new Error("Expected message text node");
     const range = document.createRange();
@@ -383,47 +401,47 @@ describe("host commands", () => {
     captureSelectedQuote();
     expect(pluginCtx.commands.canRun("message.quoteSelection")).toBe(true);
     expect(pluginCtx.commands.run("message.quoteSelection")).toBe(true);
-    expect(quoted).toHaveBeenCalledTimes(1);
+    expect(composer.value).toContain("msg");
     selection.removeAllRanges();
 
-    // message.reactLatest selects newest (m2) and clicks its reaction trigger
+    // message.reactLatest selects newest (m2) and opens its reaction trigger
     expect(pluginCtx.commands.run("message.reactLatest")).toBe(true);
     expect(selectedMessage()?.row.id).toBe("m2");
-    expect(reacted).toHaveBeenCalledWith("m2");
+    expect(
+      m2El
+        .querySelector("[data-reaction-tool] button")
+        ?.getAttribute("aria-expanded"),
+    ).toBe("true");
     expect(pluginCtx.commands.canRun("message.edit")).toBe(false);
     expect(pluginCtx.commands.canRun("message.delete")).toBe(false);
 
-    // Navigation & shortcuts help commands
-    let canGoBack = false;
-    const canGoForward = true;
-    const open = vi.fn(async () => ({ status: "opened" as const }));
-    const back = vi.fn(async () => ({ status: "opened" as const }));
-    const forward = vi.fn(async () => ({ status: "opened" as const }));
-    const navigation = {
-      open,
-      back,
-      forward,
-      snapshot: () => ({ canGoBack, canGoForward }),
-    } as unknown as Navigation;
-    cleanups.push(registerNavigationShortcuts(shortcuts, navigation, commands));
-
-    expect(pluginCtx.commands.run("navigation.home")).toBe(true);
-    expect(open).toHaveBeenCalledWith({ version: 1, kind: "home" });
-
-    expect(pluginCtx.commands.run("shortcuts.help")).toBe(true);
-    expect(open).toHaveBeenCalledWith({
-      version: 1,
-      kind: "settings",
-      section: "shortcuts",
-    });
+    // Navigation & shortcuts help commands exercised against a real NavigationController
+    const controller = createNavigationController(createMemoryHistory());
+    const { navigation } = controller;
+    cleanups.push(
+      registerNavigationShortcuts(shortcuts, navigation, commands),
+      () => controller.dispose(),
+    );
+    const currentTarget = () => navigation.snapshot().attempt.entry.target;
 
     expect(pluginCtx.commands.canRun("navigation.back")).toBe(false);
-    expect(pluginCtx.commands.canRun("navigation.forward")).toBe(true);
-    expect(pluginCtx.commands.run("navigation.forward")).toBe(true);
-    expect(forward).toHaveBeenCalledTimes(1);
+    expect(pluginCtx.commands.canRun("navigation.forward")).toBe(false);
 
-    // navigation.back/forward honor allowInVisit while a visit dialog is open
-    canGoBack = true;
+    expect(pluginCtx.commands.run("navigation.home")).toBe(true);
+    await vi.waitFor(() =>
+      expect(currentTarget()).toEqual({ version: 1, kind: "home" }),
+    );
+
+    expect(pluginCtx.commands.run("shortcuts.help")).toBe(true);
+    await vi.waitFor(() =>
+      expect(currentTarget()).toEqual({
+        version: 1,
+        kind: "settings",
+        section: "shortcuts",
+      }),
+    );
+
+    // navigation.back honors allowInVisit while a visit dialog is open
     const visitDialog = document.createElement("div");
     visitDialog.setAttribute("role", "dialog");
     visitDialog.setAttribute("aria-modal", "true");
@@ -432,7 +450,19 @@ describe("host commands", () => {
     expect(pluginCtx.commands.canRun("navigation.home")).toBe(false);
     expect(pluginCtx.commands.canRun("navigation.back")).toBe(true);
     expect(pluginCtx.commands.run("navigation.back")).toBe(true);
-    expect(back).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() =>
+      expect(currentTarget()).toEqual({ version: 1, kind: "home" }),
+    );
+
+    expect(pluginCtx.commands.canRun("navigation.forward")).toBe(true);
+    expect(pluginCtx.commands.run("navigation.forward")).toBe(true);
+    await vi.waitFor(() =>
+      expect(currentTarget()).toEqual({
+        version: 1,
+        kind: "settings",
+        section: "shortcuts",
+      }),
+    );
     visitDialog.remove();
   });
 });
