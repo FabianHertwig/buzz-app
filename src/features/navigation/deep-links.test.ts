@@ -1427,6 +1427,7 @@ it("opens a warm plugin link through the navigation host", async () => {
 function lookups() {
   const routed: {
     url: string;
+    here: () => unknown;
     open: (target: OpenTarget) => unknown;
   }[] = [];
   return {
@@ -1436,10 +1437,10 @@ function lookups() {
         (
           url: string,
           _scope: unknown,
-          _here: unknown,
+          here: () => unknown,
           options?: { open?: (target: OpenTarget) => unknown },
         ) => {
-          routed.push({ url, open: options?.open ?? (() => {}) });
+          routed.push({ url, here, open: options?.open ?? (() => {}) });
           return true;
         },
       ),
@@ -1497,6 +1498,34 @@ it("a newer malformed link stops a lookup, and opening the app alone doesn't", a
       expect(l.messageLinks.cancel).toHaveBeenCalledOnce(),
     );
     expect(t.host.rejected).toHaveBeenCalledOnce();
+  } finally {
+    t.stop();
+  }
+});
+
+it("a lookup's local open doesn't excuse a later switch while a link is read", async () => {
+  const l = lookups();
+  const t = harness(ready, [messageLink], l.messageLinks);
+  try {
+    await vi.waitFor(() => expect(l.routed).toHaveLength(1));
+    await l.routed[0]?.here();
+    expect(t.host.navigation.open).toHaveBeenCalledOnce();
+    t.become({ selected: elsewhere });
+    let deliver = () => {};
+    t.take.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deliver = () => resolve([otherLink]);
+        }),
+    );
+    for (const fn of t.watchers) fn();
+    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(2));
+    // The person switches back while the newer link is read.
+    t.become({ selected: origin });
+    deliver();
+    await settle();
+    expect(l.routed).toHaveLength(1);
+    expect(t.host.navigation.open).toHaveBeenCalledOnce();
   } finally {
     t.stop();
   }

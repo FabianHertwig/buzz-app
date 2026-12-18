@@ -260,8 +260,13 @@ export function bindDeepLinks(
       const target = step.open;
       // A lookup's late open is this link's own, not a newer user visit.
       const open = (next: OpenTarget) => {
-        if (next.kind === "conversation")
-          routedOrigin = next.scope.communityOrigin;
+        const selected = communities.snapshot().selected;
+        routedOrigin =
+          next.kind === "conversation" &&
+          (!selected ||
+            communityDestination(selected).url !== next.scope.communityOrigin)
+            ? next.scope.communityOrigin
+            : undefined;
         const result = host.navigation.open(next);
         routed = host.navigation.snapshot().attempt.id;
         return result;
@@ -325,6 +330,7 @@ export function bindDeepLinks(
     try {
       while (requested && !closed) {
         requested = false;
+        routed = undefined;
         const started = host.navigation.snapshot().attempt;
         const epoch = clientEpoch;
         const launch = !running;
@@ -389,12 +395,15 @@ export function bindDeepLinks(
   };
   const stopClient = communities.subscribe(() => {
     const next = communities.snapshot();
-    // Selecting the community a lookup opened a link in is that link's.
+    // Selecting the community a lookup just opened a link in is that
+    // link's; any other selection is the person's, and ends the exemption.
+    const reselected = client.selected !== next.selected;
     const routedSelection =
+      reselected &&
       !!routedOrigin &&
       !!next.selected &&
       communityDestination(next.selected).url === routedOrigin;
-    if (routedSelection) routedOrigin = undefined;
+    if (reselected) routedOrigin = undefined;
     if (
       (client.viewer && client.viewer !== next.viewer) ||
       (client.selected &&

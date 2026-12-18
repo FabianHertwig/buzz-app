@@ -604,6 +604,33 @@ it("opens an incoming link here when this community can't answer yet, so it can 
   expect(r.reads).toEqual([there]);
 });
 
+it("keeps an incoming link's sign-in guidance when this community signed the viewer out", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], session: "signed-out" },
+    [there]: { channels: ["general"], answer: "absent" },
+  });
+  r.links.route(href, scope, r.local, { recover: true });
+  await vi.waitFor(() =>
+    expect(r.notices.snapshot()).toMatchObject({
+      kind: "unchecked",
+      signIn: ["here.example"],
+    }),
+  );
+  expect(r.notices.snapshot()?.retry).toBeUndefined();
+  expect(r.local).not.toHaveBeenCalled();
+});
+
+it("clears its notice when a newer incoming link cancels it", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "absent" },
+  });
+  r.links.route(href, scope, r.local);
+  await vi.waitFor(() => expect(r.notices.snapshot()?.kind).toBe("missing"));
+  r.links.cancel();
+  expect(r.notices.snapshot()).toBeUndefined();
+});
+
 it("places nothing once a newer intent cancels the lookup", async () => {
   vi.useFakeTimers();
   const r = routing({

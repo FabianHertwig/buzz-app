@@ -39,7 +39,8 @@ export type LinkLookup = Readonly<{
   /** Of those, the ones asking again can't reach until the viewer opens
    * them: no session is held for them, or they refused this account. */
   unheld: readonly string[];
-  /** Of those, the ones whose sign-in ended. */
+  /** Communities whose sign-in ended, this one first when it did: of the
+   * others, only unchecked ones. */
   signIn: readonly string[];
 }>;
 
@@ -214,6 +215,7 @@ export function lookUpLink(
       resolve(lookup);
     }
     const nothing = { found: [], unchecked: [], unheld: [], signIn: [] };
+    let signInHere = false;
     function evaluate(late = false) {
       if (done) return;
       const { viewer, memberships } = communities.snapshot();
@@ -261,8 +263,10 @@ export function lookUpLink(
               () => answered(true),
             );
         } else if (state === "unlisted") here = "absent";
-        else if (state === "unreachable" || state === "refused")
+        else if (state === "unreachable" || state === "refused") {
           here = "incomplete";
+          signInHere = state === "refused" && relay?.refusal === "sign-in";
+        }
       }
       if (here === "found") return finish({ here, ...nothing });
       // Nothing reaches another community before this one has missed.
@@ -274,7 +278,7 @@ export function lookUpLink(
       const found: string[] = [];
       const unchecked: string[] = [];
       const unheld: string[] = [];
-      const signIn: string[] = [];
+      const signIn: string[] = signInHere ? [scope.communityOrigin] : [];
       for (const [index, membership] of memberships.entries()) {
         const other = scopeOf(viewer, membership.id);
         const key = other.communityOrigin;
@@ -535,9 +539,14 @@ export function createMessageLinkRouting(
       shown = undefined;
       // A link that can't be checked here and wasn't found elsewhere opens
       // here, where its visit can recover by itself, when the caller asks.
+      // A community that refused the viewer keeps its sign-in guidance.
       if (
         local === "found" ||
-        (recover && local === "incomplete" && !found.length)
+        (recover &&
+          local === "incomplete" &&
+          !found.length &&
+          listing(communities.retained(target.scope), link.channelId) !==
+            "refused")
       ) {
         if (here() === false) void open(target);
         return;
@@ -550,7 +559,8 @@ export function createMessageLinkRouting(
       const name = choiceNames(communities.snapshot().memberships);
       // Asking again helps only where a held session failed to answer.
       const retryable =
-        local !== "absent" ||
+        (local !== "absent" &&
+          !signIn.includes(target.scope.communityOrigin)) ||
         unchecked.some((key) => !unheld.includes(key) && !signIn.includes(key));
       const id = notices.show({
         kind: found.length ? "choose" : complete ? "missing" : "unchecked",
@@ -643,6 +653,8 @@ export function createMessageLinkRouting(
     cancel() {
       active?.abort();
       active = undefined;
+      if (shown) notices.clear(shown.id);
+      shown = undefined;
     },
     dispose() {
       active?.abort();
