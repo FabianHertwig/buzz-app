@@ -1,4 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
+import { isIssuedOwner } from "../../plugins/provenance";
+import { nativeIdentityEnabled } from "../identity/service";
+import { privateArtifactContent } from "../relay/private-artifact-content";
 import type {} from "../communities/service";
 import { communityDestination } from "../communities/destination";
 import { createArtifactStore, type ArtifactStore } from "./store";
@@ -47,7 +50,8 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
     };
   }
   open(definition: ArtifactCollectionDefinition): ArtifactCollection {
-    const owner = this.ctx.pluginOwner?.id;
+    const plugin = this.ctx.pluginOwner;
+    const owner = plugin?.id;
     const capture = () => {
       const { viewer, selected } = this.ctx.communityReader.snapshot();
       return {
@@ -111,6 +115,22 @@ export class ArtifactStorageService extends Service implements ArtifactStorage {
     };
     const facade: ArtifactCollection = {
       scope: collection.scope,
+      ...(isIssuedOwner(plugin) && nativeIdentityEnabled()
+        ? {
+            privateContentV1: privateArtifactContent(
+              {
+                viewer,
+                community: origin,
+                plugin: owner,
+                collection: definition.name,
+                type: definition.type,
+              },
+              collection.scope.partition,
+              controller.signal,
+              valid,
+            ),
+          }
+        : {}),
       refreshError() {
         valid();
         return checked(collection.refreshError());

@@ -63,7 +63,30 @@ export type ArtifactImport = Readonly<{
 export type ArtifactCollectionChange =
   | Readonly<{ ids: readonly string[] }>
   | Readonly<{ reset: true }>;
+/** Local codec only. The caller owns authorization, signing, publication and
+ * head selection. Invalid input, cancellation or loss of scope rejects. */
+export type PrivateArtifactContent = Readonly<{
+  seal(
+    input: Readonly<{
+      partition: string;
+      channelId: string;
+      id: string;
+      type: string;
+      /** Null on creation, otherwise the accepted revision's event ID. */
+      prev: string | null;
+      content: string;
+    }>,
+    signal: AbortSignal,
+  ): Promise<string>;
+  read(
+    input: Readonly<{ partition: string; event: RelayEvent }>,
+    signal: AbortSignal,
+  ): Promise<string>;
+}>;
 export type ArtifactCollection = {
+  /** Self-encrypted NIP-AR creates and updates. Keep private data local
+   * when absent. See docs/plugin-private-content.md for the exact tags. */
+  readonly privateContentV1?: PrivateArtifactContent;
   readonly scope: Readonly<{
     viewer: string;
     relay: string;

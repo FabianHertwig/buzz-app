@@ -192,6 +192,7 @@ fn main() {
             "relay_sign_sidebar",
             "relay_decode_reminders",
             "relay_sign_reminder",
+            "relay_private_artifact_content",
             "relay_agent_resolve",
             "relay_git_authorization",
             "relay_agent_log_proof",

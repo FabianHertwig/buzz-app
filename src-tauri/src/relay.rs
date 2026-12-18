@@ -37,6 +37,8 @@ pub(crate) use media_cache::MediaCache;
 pub(crate) use media_cache::DIR as MEDIA_CACHE_DIR;
 pub(crate) mod media_preparation;
 mod media_spool;
+mod private_content;
+pub(crate) use private_content::relay_private_artifact_content;
 mod reminders;
 pub(crate) use reminders::{relay_decode_reminders, relay_sign_reminder};
 mod scheduled;
