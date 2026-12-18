@@ -461,6 +461,11 @@ async function relayAuthority(fetch, relay, signal) {
     directMessageAgents:
       Array.isArray(nip11.supported_extensions) &&
       nip11.supported_extensions.includes("buzz-dm-agents"),
+    // A member's kind:9002 `["channel_type","stream"]` turns a group DM into
+    // a private channel in place. Older relays refuse the edit.
+    directMessageConversion:
+      Array.isArray(nip11.supported_extensions) &&
+      nip11.supported_extensions.includes("buzz-dm-convert"),
     // NIP-AR sync: REQ with `"artifact": "current"` keeps a set current.
     artifactSync: nip11.artifacts?.sync?.version === 1,
     artifactSummaries: nip11.artifacts?.summary?.version === 1,
@@ -2157,6 +2162,7 @@ export function relayBrokerPlugin({
               channelKit: true,
               channelIdentity: currentAuthority.channelIdentity,
               directMessageAgents: currentAuthority.directMessageAgents,
+              directMessageConversion: currentAuthority.directMessageConversion,
               readState: true,
               activityApi: currentAuthority.activityApi === true,
               sidebarPreferenceWrites: true,

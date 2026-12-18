@@ -306,7 +306,9 @@ export function createChannelDetails({
               ? await command()
               : undefined;
           if (!done)
-            throw new Error("This conversation is no longer a direct message.");
+            throw new Error(
+              "This conversation was already converted to a channel.",
+            );
           acceptDiscovery([before.metadata]);
           return done;
         }
@@ -339,7 +341,7 @@ export function createChannelDetails({
             const now = await state().catch(() => undefined);
             throw now && now.channelType !== "dm"
               ? new PublishRejected(
-                  "Someone else just converted this conversation to a channel.",
+                  "This conversation was already converted to a channel.",
                   error.reason,
                 )
               : error;
