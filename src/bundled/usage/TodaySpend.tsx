@@ -61,7 +61,11 @@ export function TodaySpend({
         dayStart(today.now),
       )
     : undefined;
-  const here = spentHere?.value ? spentHere : undefined;
+  // A read that failed, or a cost left unknown, makes today's total
+  // partial; the conversation's share is then uncertain too.
+  const here = spentHere?.value
+    ? { ...spentHere, partial: spentHere.partial || result.cost.partial }
+    : undefined;
   const listed = result.agents.slice(0, SHOWN_AGENTS);
   const more = result.agents.length - listed.length;
   const usage = () => {
