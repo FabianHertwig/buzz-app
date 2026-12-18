@@ -1,7 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
-import { activityFailure } from "../relay/activity-api";
+import { activityApiSupported, activityFailure } from "../relay/activity-api";
 import { admitSignedRequest } from "../relay/transport";
 import { communityDestination } from "./destination";
+
+/** NIP-11 `supported_extensions` name of `GET /buzz/v1/community/agents`, an
+ * addition to `buzz_v1` version 2 (block/buzz `docs/community-agent-directory.md`). */
+export const COMMUNITY_AGENTS_EXTENSION = "buzz-v1-community-agents";
+
+/** Whether the relay's discovery document advertises the agent directory. */
+export function communityAgentsSupported(info: Record<string, unknown>) {
+  return (
+    activityApiSupported(info) &&
+    Array.isArray(info.supported_extensions) &&
+    info.supported_extensions.includes(COMMUNITY_AGENTS_EXTENSION)
+  );
+}
 
 export type CommunityAgent = {
   pubkey: string;

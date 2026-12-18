@@ -124,7 +124,11 @@ const actions = (pubkey: string) =>
     name: new RegExp(`^Actions for ${NAMES.get(pubkey)} · `),
   });
 
-function relay(viewer: string, origin = "https://primary.example") {
+function relay(
+  viewer: string,
+  origin = "https://primary.example",
+  { communityAgents = true } = {},
+) {
   const read = vi.fn(async () => [snapshot()]);
   const profiles = new Map(
     [...NAMES].map(([pubkey, name]) => [pubkey, { name }]),
@@ -142,6 +146,7 @@ function relay(viewer: string, origin = "https://primary.example") {
       return () => live.delete(listener);
     },
     viewer,
+    communityAgents,
     media: () => undefined,
     directMessages: { people: async () => ({ people: [], hasMore: false }) },
     profiles: {
@@ -934,4 +939,66 @@ it("allows retry after a proxy refusal and respects a shared API pause", async (
   await user.click(await screen.findByRole("button", { name: "Retry" }));
   expect(await screen.findByRole("alert")).toBeVisible();
   expect(vi.mocked(invoke)).toHaveBeenCalledTimes(2);
+});
+
+it("offers Agents only where the relay advertises the directory, across community switches", async () => {
+  const user = userEvent.setup();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    expect(command).toBe("relay_community_agents");
+    expect(args).toMatchObject({ community: "https://primary.example" });
+    return directoryResponse([directoryRow("Scout")]);
+  });
+  const fixture = relay(owner);
+  const older = relay(owner, "https://older.example", {
+    communityAgents: false,
+  });
+  const supported = relay(owner);
+  fixture.replace(older.relay.snapshot());
+  render(
+    <CommunityAdmin
+      relay={fixture.relay}
+      active={() => true}
+      selectedMethod="agents"
+    />,
+  );
+
+  // An older relay keeps Members, even when Agents was asked for.
+  await screen.findByRole("list", { name: "Members" });
+  expect(screen.queryByRole("tab", { name: "Agents" })).toBeNull();
+  expect(screen.getByRole("tab", { name: "Members" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+
+  act(() => fixture.replace(supported.relay.snapshot()));
+  expect(await screen.findByText(/^Scout · /)).toBeVisible();
+  expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
+
+  // Switching from the open Agents tab to an older relay returns to Members.
+  act(() => fixture.replace(older.relay.snapshot()));
+  await screen.findByRole("list", { name: "Members" });
+  expect(screen.queryByRole("tab", { name: "Agents" })).toBeNull();
+  expect(screen.queryByText(/^Scout · /)).toBeNull();
+  await user.click(screen.getByRole("tab", { name: "Members" }));
+  expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
+});
+
+it("opens Members by default on a supported relay without reading the directory", async () => {
+  const user = userEvent.setup();
+  vi.mocked(invoke).mockImplementation(async () =>
+    directoryResponse([directoryRow("Scout")]),
+  );
+  render(<CommunityAdmin relay={relay(owner).relay} active={() => true} />);
+
+  await screen.findByRole("list", { name: "Members" });
+  expect(screen.getByRole("tab", { name: "Members" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tab", { name: "Agents" })).toBeVisible();
+  expect(vi.mocked(invoke)).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("tab", { name: "Agents" }));
+  expect(await screen.findByText(/^Scout · /)).toBeVisible();
+  expect(vi.mocked(invoke)).toHaveBeenCalledTimes(1);
 });

@@ -19,12 +19,7 @@ async fn read(
     if let Some(cursor) = after {
         url.query_pairs_mut().append_pair("after", cursor);
     } else {
-        let info = relay_info(community).await?;
-        let accessory = &info["buzz_v1"];
-        // Versions 1 and 2 share the directory contract.
-        if !matches!(accessory["version"].as_u64(), Some(1 | 2))
-            || accessory["base_path"].as_str() != Some("/buzz/v1")
-        {
+        if !advertised(&relay_info(community).await?) {
             return Ok(None);
         }
     }
@@ -58,6 +53,21 @@ async fn read(
         super::observe_refusal(&url, &result);
     }
     result.map(Some)
+}
+
+/// The NIP-11 `supported_extensions` name of the directory, an addition to
+/// `buzz_v1` version 2 (block/buzz `docs/community-agent-directory.md`).
+const EXTENSION: &str = "buzz-v1-community-agents";
+
+/// Whether discovery advertises the directory, as `communityAgentsSupported`
+/// reads it in `agent-directory.ts`.
+fn advertised(info: &serde_json::Value) -> bool {
+    let accessory = &info["buzz_v1"];
+    accessory["version"].as_u64() == Some(2)
+        && accessory["base_path"].as_str() == Some("/buzz/v1")
+        && info["supported_extensions"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == EXTENSION))
 }
 
 #[tauri::command]
@@ -124,19 +134,14 @@ mod tests {
 
     #[tokio::test]
     async fn directory_uses_advertised_capability_and_signs_the_exact_scoped_url() {
-        for version in [1, 2] {
-            read_directory_at_version(version).await;
-        }
-    }
-
-    async fn read_directory_at_version(version: u64) {
         let community = community(true).await;
         let viewer = community.host.viewer().await.unwrap();
         let other_viewer = "34".repeat(32);
         let address = community.origin.as_str();
         let cursor = "ab".repeat(32);
-        let discovery = |version, base_path| {
+        let discovery = |version, base_path, extensions: &[&str]| {
             json!({
+                "supported_extensions": extensions,
                 "buzz_v1": {
                     "version": version,
                     "base_path": base_path,
@@ -149,15 +154,24 @@ mod tests {
         };
         let server = community.serve(vec![
             reply("200 OK", "{}"),
-            reply("200 OK", &discovery(3, "/buzz/v1")),
-            reply("200 OK", &discovery(version, "/different")),
-            reply("200 OK", &discovery(version, "/buzz/v1")),
+            reply(
+                "200 OK",
+                &discovery(2, "/buzz/v1", &["buzz-v1-thread-follow"]),
+            ),
+            reply("200 OK", &discovery(3, "/buzz/v1", &[EXTENSION])),
+            reply("200 OK", &discovery(2, "/different", &[EXTENSION])),
+            reply("200 OK", &discovery(2, "/buzz/v1", &[EXTENSION])),
             reply("200 OK", r#"{"agents":[],"next_cursor":null}"#),
             reply("403 Forbidden", "authorization denied\n"),
             reply("403 Forbidden", "evidence rejected\n"),
         ]);
         let read_as = |viewer, after| read(&community.host, &community.fi, address, viewer, after);
-        for unadvertised in ["missing capability", "unknown version", "wrong base path"] {
+        for unadvertised in [
+            "missing accessory API",
+            "relay without the directory",
+            "unknown version",
+            "wrong base path",
+        ] {
             assert!(
                 read_as(&viewer, None).await.unwrap().is_none(),
                 "{unadvertised}"
@@ -186,14 +200,14 @@ mod tests {
         assert_eq!(observed, ["sign-in"]);
 
         let heads = server.heads().await;
-        assert!(heads[..4].iter().all(|head| head.starts_with("GET / ")));
-        assert!(heads[..4]
+        assert!(heads[..5].iter().all(|head| head.starts_with("GET / ")));
+        assert!(heads[..5]
             .iter()
             .all(|head| !head.lines().any(|line| line.starts_with("authorization:"))));
         let with_cursor = format!("/buzz/v1/community/agents?after={cursor}");
         let mut event_ids = Vec::new();
         for (head, path) in
-            heads[4..]
+            heads[5..]
                 .iter()
                 .zip(["/buzz/v1/community/agents", &with_cursor, &with_cursor])
         {

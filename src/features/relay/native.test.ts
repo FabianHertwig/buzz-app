@@ -290,6 +290,39 @@ it.each([
     expect((await connectNativeTransport(community)).searchFrom).toBe(expected);
   },
 );
+const accessory = { version: 2, base_path: "/buzz/v1" };
+it.each([
+  [{}, undefined],
+  [{ buzz_v1: accessory }, undefined],
+  [
+    { buzz_v1: accessory, supported_extensions: ["buzz-v1-thread-follow"] },
+    undefined,
+  ],
+  [{ supported_extensions: ["buzz-v1-community-agents"] }, undefined],
+  [
+    {
+      buzz_v1: { ...accessory, version: 3 },
+      supported_extensions: ["buzz-v1-community-agents"],
+    },
+    undefined,
+  ],
+  [
+    { buzz_v1: accessory, supported_extensions: "buzz-v1-community-agents" },
+    undefined,
+  ],
+  [
+    { buzz_v1: accessory, supported_extensions: ["buzz-v1-community-agents"] },
+    true,
+  ],
+])(
+  "offers the agent directory only where discovery advertises it: %o",
+  async (extensions, expected) => {
+    discovery = extensions;
+    expect((await connectNativeTransport(community)).communityAgents).toBe(
+      expected,
+    );
+  },
+);
 it.each([
   {},
   { supported_extensions: ["nip-cl"] },

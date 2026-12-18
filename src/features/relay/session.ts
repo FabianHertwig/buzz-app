@@ -4492,6 +4492,8 @@ export function createRelaySession(
     searchSort: transport?.searchSort === true,
     /** Whether read() search filters may ask for `search_from: "people" | "agents"`. */
     searchFrom: transport?.searchFrom === true,
+    /** Whether community admins can read the owner-linked agent directory. */
+    communityAgents: transport?.communityAgents === true,
     /** The relay advertises NIP-AR sync: `artifacts.sync` can give a complete
      * set. */
     artifactSync: transport?.artifactSync === true,

@@ -319,6 +319,9 @@ function Members({
       busy={busy || !!pending}
       community={community}
       viewer={viewer}
+      agentsAvailable={
+        nativeIdentityEnabled() && session.communityAgents === true
+      }
       members={members}
       name={name}
       owner={role === "owner"}
@@ -538,6 +541,7 @@ function MembershipContent({
   busy,
   community,
   viewer,
+  agentsAvailable,
   members,
   name,
   owner,
@@ -553,6 +557,8 @@ function MembershipContent({
   busy: boolean;
   community: string;
   viewer: string;
+  /** The desktop host can read the directory and the relay advertises it. */
+  agentsAvailable: boolean;
   members: readonly Member[];
   name(pubkey: string): string;
   owner: boolean;
@@ -564,7 +570,6 @@ function MembershipContent({
 }) {
   const [localMethod, setMethod] = useState<MembershipMethod>("members");
   const requestedMethod = selectedMethod ?? localMethod;
-  const agentsAvailable = nativeIdentityEnabled();
   const method =
     (!DIRECT_MEMBER_ADD_ENABLED && requestedMethod === "direct") ||
     (!agentsAvailable && requestedMethod === "agents")

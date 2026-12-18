@@ -21,6 +21,7 @@ import { nativeIdentityEnabled } from "../identity/service";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { EventTemplate } from "nostr-tools";
+import { communityAgentsSupported } from "../communities/agent-directory";
 import { communityDestination, relayOrigin } from "../communities/destination";
 import {
   audioUploadDemuxer,
@@ -544,6 +545,7 @@ export async function connectNativeTransport(
   const searchFrom =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("buzz-search-from");
+  const communityAgents = communityAgentsSupported(info);
   const artifacts = info.artifacts as
     | { sync?: { version?: unknown } }
     | undefined;
@@ -1208,6 +1210,7 @@ export async function connectNativeTransport(
     ...(searchSort ? { searchSort: true as const } : {}),
     ...(directMessageAgents ? { directMessageAgents: true as const } : {}),
     ...(searchFrom ? { searchFrom: true as const } : {}),
+    ...(communityAgents ? { communityAgents: true as const } : {}),
     ...(artifactSync ? { artifactSync: true as const } : {}),
     verifiedProfiles: verifiedProfileAuthority(info),
     async readVerifiedProfileAuthority(signal) {

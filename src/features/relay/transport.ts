@@ -235,6 +235,9 @@ export interface ReadTransport {
   /** The relay advertises `buzz-search-from`: bridge search accepts
    * `search_from: "people" | "agents"`. Older relays silently ignore it. */
   readonly searchFrom?: true;
+  /** The relay advertises `buzz-v1-community-agents` and this host reads the
+   * owner-linked agent directory for community admins. */
+  readonly communityAgents?: true;
   /** The relay advertises NIP-AR sync (`artifacts.sync.version` 1 in NIP-11):
    * a REQ with `"artifact": "current"` streams a complete set, then live heads. */
   readonly artifactSync?: true;
