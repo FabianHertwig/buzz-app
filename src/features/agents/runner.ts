@@ -900,6 +900,10 @@ export type RunnerHost = RunnerHandleHost & {
   profile?(agent: Agent, pubkey: string): RelayEvent | undefined;
   /** Whether the event's channel is a DM between the agent and one other. */
   dm(agent: Agent, event: RelayEvent): boolean;
+  /** Whether the event's channel is a system channel, such as an agent's
+   * diagnostics channel: only a watch that names it hears it, as the relay
+   * leaves it out of reads that don't (NIP-CL). Older hosts omit it. */
+  system?(agent: Agent, event: RelayEvent): boolean;
   /** Whether the event came as it would have with no watch keeping channels
    * live or looking them up; one heard `live`, or read by catch-up. */
   unattended(agent: Agent, event: RelayEvent, live: boolean): boolean;
@@ -5415,8 +5419,12 @@ export class AgentRunners {
     const pending = !!agent.attentionPending;
     const waiting = !agent.attentionEnabled && (pending || this.starting());
     if (!agent.attentionEnabled && !waiting) return { triggers: [] };
+    const system = this.host.system?.(agent, event) === true;
     const matches = this.watches(runner, agent).filter(
-      ({ slug, watch }) => !done.has(slug) && watchMatches(watch, event),
+      ({ slug, watch }) =>
+        !done.has(slug) &&
+        !(system && watch.channels === "all") &&
+        watchMatches(watch, event),
     );
     // While its relay set is read, its watches may differ from the ones
     // here, so one none of them takes waits too: catch-up reads only up to

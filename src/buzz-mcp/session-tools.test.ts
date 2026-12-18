@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { ATTENTION_TOOLS } from "./attention";
+import { ROUTING_TOOLS } from "./routing";
 import { type Listing, respond } from "./rpc";
 import {
   BUZZ_SESSION,
@@ -68,9 +69,11 @@ it("loads the common Buzz tools up front, and the rest, attention and plugins' t
   expect(load("canvas_set")).toBe("search");
   expect(load("workspace_conversations")).toBe("search");
   expect(load("conversation_workspace")).toBe("search");
-  expect(ATTENTION_TOOLS.every((each) => load(each.name) === "search")).toBe(
-    true,
-  );
+  expect(
+    [...ATTENTION_TOOLS, ...ROUTING_TOOLS].every(
+      (each) => load(each.name) === "search",
+    ),
+  ).toBe(true);
   expect(load("notes_add")).toBe("search");
   expect(sessionHint([tool("notes_add"), tool("tasks_create")])).toContain(
     "tools from enabled plugins",

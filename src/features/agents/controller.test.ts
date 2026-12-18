@@ -1456,6 +1456,54 @@ it("removes a spent timer its controller handled, as after its final turn", asyn
   expect(harness.run).not.toHaveBeenCalled();
 });
 
+it('keeps an "all" watch from hearing a system channel, as the relay does', async () => {
+  const harness = await setup();
+  await harness.service.create({ type: "example/echo", name: "Echo" });
+  await harness.service.save(bot, {
+    attentionEnabled: true,
+    attention: {
+      "watch/channel": null,
+      "watch/everything": {
+        type: "event",
+        interest_id: "a",
+        enabled: true,
+        since: 1,
+        channels: "all",
+        kinds: [9],
+      },
+    } as never,
+  });
+  const list = harness.session.channels.list();
+  vi.spyOn(harness.session.channels, "list").mockReturnValue({
+    ...list,
+    channels: list.channels.map((row) =>
+      row.id === channel ? { ...row, channelType: "system" } : row,
+    ),
+  });
+  harness.emit({ events: [event("s1", { content: "dropped" })] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(harness.run).not.toHaveBeenCalled();
+  vi.mocked(harness.session.channels.list).mockReturnValue(list);
+  // Diagnostic-looking tags from anyone in an ordinary channel hide
+  // nothing: only a known system channel, or an unknown one's diagnostic
+  // from an agent of the same owner, is skipped.
+  harness.emit({
+    events: [
+      event("s2", {
+        content: "heard",
+        tags: [
+          ["h", channel],
+          ["outcome", "drop"],
+          ["route", "mention"],
+          ["option", "drop"],
+          ["reason", "chose drop"],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect(harness.run).toHaveBeenCalledTimes(1));
+});
+
 it("counts a failure as a turn for a controller that replaces classifiers", async () => {
   const input = {
     agent: {

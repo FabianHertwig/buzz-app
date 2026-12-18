@@ -20,9 +20,13 @@ import {
 import { attestedOwner } from "./owner-attestation";
 
 export type ConfigFamily = "agent-config" | "team-config";
-/** Every NIP-AP channel family: the config ones, and the agent's attention
- * channel, whose artifacts NIP-AP "Agent attention" defines. */
-export type ChannelFamily = ConfigFamily | "agent-attention";
+/** Every NIP-AP channel family: the config ones, the agent's attention
+ * channel, whose artifacts NIP-AP "Agent attention" defines, and its
+ * diagnostics channel, for what plugins log about its wakes. */
+export type ChannelFamily =
+  | ConfigFamily
+  | "agent-attention"
+  | "agent-diagnostics";
 
 /** What the relay's NIP-11 document lets config use, or why it can't. */
 export type ConfigSupport =

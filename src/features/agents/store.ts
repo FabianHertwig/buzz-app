@@ -17,6 +17,7 @@ import {
   type TimerWatch,
 } from "./attention";
 import { AGENT_KEY, type AgentKey } from "./membership";
+import type { RoutingEntry } from "./routing-records";
 import { loadedRoute, savedRoute } from "./synced-route";
 
 /** Agent state as every program that runs this machine's agents shares it.
@@ -149,6 +150,13 @@ export type SkippedObject = Readonly<{
   value: unknown;
   modifiedAt: number;
   problem: string;
+  /** A routing record's row (NIP-AP "Routing"), an Attention record of its own
+   * schema. It is derived from the set on every read, so it is never saved
+   * with the record. */
+  routing?: true;
+  /** With `routing`: the record is valid and trusted and only a route its
+   * wake can't take, so its writer can change or remove it. */
+  repairable?: true;
 }>;
 /** One event a watch woke its agent for, or one output of a source. */
 export type AttentionEntry = Readonly<{
@@ -222,6 +230,9 @@ export type AgentRecord = Readonly<{
   /** Stored objects that are invalid or over a limit. They do nothing, and stay
    * stored until they are fixed or removed. */
   skipped?: Readonly<Record<string, SkippedObject>>;
+  /** The routing records (NIP-AP "Routing") of an agent whose attention is on
+   * the relay, by slug, as its set shows them. Only mirrored: never saved. */
+  routing?: Readonly<Record<string, RoutingEntry>>;
   /** Plugin-owned config, shared by all its communities, so only the home
    * record keeps it. The host never reads it. */
   config: unknown;
@@ -563,7 +574,7 @@ export function writeController(
 
 /** A record as it is saved. */
 export function recordText(
-  { skipped, ...record }: AgentRecord,
+  { skipped, routing: _routing, ...record }: AgentRecord,
   activityGeneration?: string,
 ) {
   // A sealed Interest's watches are saved in an envelope older readers reject.
@@ -596,10 +607,12 @@ export function recordText(
       // that can apply them still finds them, enveloped as their Interest
       // requires: one over a limit here can be within an older reader's.
       ...Object.fromEntries(
-        Object.values(skipped ?? {}).map(({ problem: _, ...object }) => [
-          object.slug,
-          { ...object, value: skippedValue(record.attention, object.value) },
-        ]),
+        Object.values(skipped ?? {})
+          .filter(({ routing }) => !routing)
+          .map(({ problem: _, ...object }) => [
+            object.slug,
+            { ...object, value: skippedValue(record.attention, object.value) },
+          ]),
       ),
       ...Object.fromEntries(
         Object.entries(record.attention).map(([slug, object]) => {

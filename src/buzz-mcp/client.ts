@@ -1,6 +1,7 @@
 import type { ArtifactSummaryReader } from "../features/relay/artifact-summaries";
 import type { VerifiedProfileAuthority } from "../features/relay/verified-profile";
 import type { ProtectionAction } from "../features/agent-protection/service";
+import type { RoutingStore } from "../features/agents/routing-store";
 // What the Buzz tools need from whoever holds the agent's key: the app's native
 // custody in Buzz Desktop, or a key in the environment of a standalone server.
 // The tools never see the key itself.
@@ -295,6 +296,9 @@ export interface BuzzClient {
   /** The agent's attention, where its host keeps one. Without it the
    * attention tools have nothing to act on. */
   readonly attention?: AgentAttention;
+  /** The agent's routing records, where its host keeps them. Without it the
+   * routing tools have nothing to act on. */
+  readonly routing?: RoutingStore;
   /** The owner's thread tabs, where the host shows them. */
   tabs?: ThreadTabs;
   /** Buzz settings on this device, in an agent's own run. Each call checks

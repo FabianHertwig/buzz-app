@@ -766,6 +766,9 @@ export type AgentHandle = Readonly<{
   ): void;
   /** The agent's own attention, one object at a time. */
   attention: AgentAttention;
+  /** The agent's routing records (NIP-AP "Routing"), signed as the agent. Its
+   * calls reject while the agent's Attention isn't kept on its community. */
+  routing?: import("./routing-store").RoutingStore;
 }>;
 /** What an agent reads and writes of its attention. Every read is current,
  * so a long run sees Attention turn off and the classifier's state change. */
@@ -1904,6 +1907,10 @@ export type Agents = {
   registerController?(
     controller: import("./controller").PluginController,
   ): void;
+  /** The agent's routing on its community, for the controller this plugin
+   * registered (see controller.ts `ControllerRouting`). Installed plugins
+   * only. Older hosts omit it. */
+  routing?(agent: AgentKey): import("./controller").ControllerRouting;
   /** The controllers registered now, built-in delivery not included. */
   controllers?(): readonly ControllerChoice[];
   /** Sets the controller that decides the agent's wakes, by id; `null` for

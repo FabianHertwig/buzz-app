@@ -9,6 +9,7 @@ import {
 import type { AgentAttention } from "../features/agents/service";
 import type { AgentRecord } from "../features/agents/store";
 import { ATTENTION_TOOLS } from "./attention";
+import { ROUTING_TOOLS } from "./routing";
 import type { BuzzClient } from "./client";
 import { composeBase } from "../features/agent-harness/sections/compose";
 import { respond } from "./rpc";
@@ -117,6 +118,7 @@ describe("the tool list", () => {
     const names = [
       ...TOOLS,
       ...ATTENTION_TOOLS,
+      ...ROUTING_TOOLS,
       ...SOLO_WORKER_TOOLS,
       ...PLUGIN_TOOLS,
     ].map((tool) => tool.name);

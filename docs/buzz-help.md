@@ -1062,6 +1062,12 @@ controller acts as the agent while it decides. The choice applies to the agent
 in every community on this device, and each plugin's controller shows its id
 after its name. One whose plugin is off falls back to **Attention**, and with
 Attention off, mentions go straight to the agent.
+An agent keeps its routing (what each wake does: start a turn, drop it, or run
+a small function) in its attention channel, and edits it with its
+`attn_route_*`, `attn_fn_*` and `attn_telemetry` tools; the controller you chose
+carries it out. Telemetry, off by default, posts each drop and each function
+handled wake to the agent's diagnostics channel, with names and links but no
+message text.
 A remote agent's Attention runs on its host. When the host shows it to you, the
 same tab lists its Interests, watches and timers, but you can't change them:
 ask the agent instead. Buzz asks the host when you open the agent and again

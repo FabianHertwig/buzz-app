@@ -462,6 +462,133 @@ describe("the mirror", () => {
   });
 });
 
+describe("routing records in the one writer", () => {
+  const route = { type: "route", to: "turn" } as const;
+  const fn = {
+    type: "function",
+    language: "js",
+    tools: [],
+    source: "async function run() {}",
+  } as const;
+
+  it("writes them as attention records of their own schema, over the same head limit", async () => {
+    const r = relay();
+    await publishChange(r.io, await r.set(), {
+      slug: "route/mention",
+      value: route,
+    });
+    const sent = r.sent[0] as RelayEvent;
+    expect(tag(sent, "type")).toBe(ATTENTION_TYPE);
+    expect(JSON.parse(sent.content)).toEqual({
+      schema: "agent-routing/v1",
+      slug: "route/mention",
+      value: route,
+    });
+    // A routing head counts toward the limit attention's heads do.
+    await expect(
+      publishChange(
+        r.io,
+        { ...(await r.set()), count: HEAD_LIMIT },
+        { slug: "fn/f", value: fn },
+      ),
+    ).rejects.toThrow(/already holds/);
+  });
+
+  it("takes a competing identical function as done only when a trusted signer's", async () => {
+    for (const [trust, done] of [
+      [{ agent: author, owner: "b".repeat(64) }, true],
+      [{ agent: "c".repeat(64), owner: "b".repeat(64) }, false],
+    ] as const) {
+      const r = relay();
+      // Its read predates the other writer's create of the same function.
+      const stale = await r.set();
+      r.accept(
+        sign(
+          revision({
+            channel,
+            d: await attentionD(channel, "fn/f"),
+            slug: "fn/f",
+            op: "create",
+            value: fn,
+          }),
+        ),
+      );
+      const write = publishChange({ ...r.io, trust }, stale, {
+        slug: "fn/f",
+        value: fn,
+      });
+      if (done) await expect(write).resolves.toBeDefined();
+      else await expect(write).rejects.toThrow(/already exists/);
+    }
+  });
+
+  it("is mirrored into the record, and its change is one revision of its own", async () => {
+    const r = relay();
+    await publishChange(r.io, await r.set(), { slug: "fn/f", value: fn });
+    const set = await attentionSet(channel, [...r.heads.values()]);
+    const before = mirrored(
+      { pubkey: author, attention: {}, config: {} } as AgentRecord,
+      set,
+    );
+    expect(Object.keys(before.routing ?? {})).toEqual(["fn/f"]);
+    const after = {
+      ...before,
+      routing: {
+        ...before.routing,
+        "route/mention": {
+          slug: "route/mention",
+          value: route,
+          head: "",
+          signer: "",
+          modifiedAt: 1,
+        },
+      },
+    };
+    expect(attentionChanges(before, after)).toEqual([
+      { slug: "route/mention", value: route },
+    ]);
+    // A removed one, and a skipped row the owner removed, are removals.
+    const { "fn/f": _, ...rest } = before.routing ?? {};
+    expect(attentionChanges(before, { ...before, routing: rest })).toEqual([
+      { slug: "fn/f", value: null },
+    ]);
+  });
+
+  it("lets only a route that doesn't fit its wake be written over, not a record it can't read", async () => {
+    const r = relay();
+    await publishChange(r.io, await r.set(), {
+      slug: "route/watch/a",
+      value: route,
+    });
+    const head = (await r.set()).heads["route/watch/a"] as never;
+    const skipped = (repairable: boolean) => ({
+      ...emptySet(channel),
+      heads: { "route/watch/a": head },
+      skipped: {
+        "route/watch/a": {
+          slug: "route/watch/a",
+          value: route,
+          modifiedAt: 1,
+          problem: "p",
+          routing: true as const,
+          ...(repairable && { repairable: true as const }),
+        },
+      },
+    });
+    await expect(
+      publishChange(r.io, skipped(false), {
+        slug: "route/watch/a",
+        value: { type: "route", to: "fn:f" },
+      }),
+    ).rejects.toThrow(/cannot read/);
+    await publishChange(r.io, skipped(true), {
+      slug: "route/watch/a",
+      value: { type: "route", to: "fn:f" },
+    });
+    expect(tag(r.sent.at(-1) as RelayEvent, "op")).toBe("update");
+  });
+});
+
 describe("one writer revision", () => {
   it("creates, updates and deletes with prev from the read", async () => {
     const r = relay();

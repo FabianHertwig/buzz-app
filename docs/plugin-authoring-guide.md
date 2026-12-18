@@ -261,6 +261,53 @@ anything. A controller gets no tools for a protected agent,
 and must not run anything for it outside that protection. Calls reject once
 `signal` aborts, or once the agent no longer uses this controller.
 
+`ctx.agents.routing?.(agent)` gives the controller the agent's routing
+records (NIP-AP "Routing"), which the agent itself edits with its core
+`attn_route_*`, `attn_fn_*` and `attn_telemetry` tools. They are Attention
+records of the routing schema, so they are read from the same set as the
+agent's Attention and written the way an Attention write is, for an agent
+whose Attention is kept on its community; every call rejects otherwise. Only
+the plugin whose controller the agent uses has it. The host owns the record
+format, so a controller neither writes nor stores records of its own.
+
+- `read(signal?)` resolves `{ routes, functions, settings?, skipped }` from
+  that set. `routes` is by key (`mention` or `watch/<id>`), `functions` by
+  function id; each entry is `{ slug, value, head, signer, modifiedAt }` with
+  `value` as stored (a route's `to` or `choice`; a function's `language`,
+  `tools`, `source`, `timeout_secs?`, `name?`). A function applies only from a
+  revision the agent or its owner signed; routes and settings trust the
+  channel's roster, as attention records do. A function signed by anyone else,
+  a route that drops or chooses for a timer, and any record that is invalid or
+  over a limit, is in `skipped` by slug with its `problem`: report it, never
+  run it. The owner removes a skipped record as it removes an attention record
+  the app can't read, with Remove on the agent's Attention tab; the agent
+  never removes one it can't read.
+- `migrate(watchId, route, signal?)` is classifier migration (NIP-AP
+  "Classifier migration"). `route` is a `choice` with `migrated: true` and the
+  `classifier_hash` of the watch's classifier (`min_confidence?` too), with
+  exactly the options `turn` and `drop`. It writes `route/watch/<watchId>` as
+  the agent only when the watch exists, its classifier has that hash now, and
+  the watch has no route or its route is still `migrated` with another
+  `classifier_hash`; a route the agent or its owner wrote is never replaced.
+  It resolves `{ written: true, head }`, or `{ written: false, reason }` when it
+  wrote nothing, including a migration built for a classifier the watch no
+  longer has. A write over a stale head is read again and decided again, so
+  concurrent writes can't both win. The classifier stays on the watch.
+- `diagnose({ outcome, route, option, reason, event?, link? }, signal?)` posts
+  one diagnostic as the agent, in its diagnostics channel, only while the
+  agent's routing settings have `telemetry` on; it resolves the event id, or
+  `undefined` when it posted nothing. `outcome` is `drop` or `handled`,
+  `route` the route key, `option` the target taken (`turn`, `drop` or
+  `fn:<id>`), `reason` a label you write yourself, never a function's text.
+  Never put message text from other conversations in it.
+- `diagnosticsChannel(signal?)` gives the channel's id, a hidden private
+  channel holding the owner, the agent and any agents the owner adds, made on
+  first use.
+
+A function keeps no state of its own: it reaches data through the agent's
+tools, called with `tools.callTool`. Check `typeof ctx.agents.routing ===
+"function"`; older hosts omit it.
+
 ### Queued agent messages
 
 For a quiet stream or forum post from an added tool, check both

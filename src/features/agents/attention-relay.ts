@@ -30,6 +30,15 @@ import {
 import { unconfirmedAgentEvent } from "./native";
 import { AttentionError, canonical } from "./attention-objects";
 import { setAttention, type AgentRecord, type SkippedObject } from "./store";
+import {
+  ROUTING_SCHEMA,
+  routingSlugged,
+  settleRouting,
+  signerProblem,
+  slugKind,
+  type RoutingEntry,
+  type RoutingValue,
+} from "./routing-records";
 import type { ConfigChannel } from "./config-channels";
 import type { RelayEvent } from "../relay/events";
 import type { RelayWriter } from "../relay/transport";
@@ -99,8 +108,11 @@ export type AttentionSet = Readonly<{
   skipped: Readonly<Record<string, SkippedObject>>;
   /** Each record's head, by its key in `attention` or `skipped`. */
   heads: Readonly<Record<string, RelayHead>>;
-  /** Heads of the type, valid or not. */
+  /** Heads of the type, valid or not: routing records count too. */
   count: number;
+  /** The routing records (NIP-AP "Routing") that apply, by slug. Records of
+   * the same type, read from the same set. */
+  routing?: Readonly<Record<string, RoutingEntry>>;
 }>;
 
 export const emptySet = (channel: string): AttentionSet => ({
@@ -117,10 +129,13 @@ export const emptySet = (channel: string): AttentionSet => ({
 export async function attentionSet(
   channel: string,
   events: readonly RelayEvent[],
+  /** The agent and its owner, whom a function must be signed by. */
+  trust?: Readonly<{ agent: string; owner: string }>,
 ): Promise<AttentionSet> {
   const skipped: Record<string, SkippedObject> = {};
   const heads: Record<string, RelayHead> = {};
   const valid: AttentionObject[] = [];
+  const routed: RoutingEntry[] = [];
   let count = 0;
   for (const event of events) {
     if (
@@ -148,10 +163,15 @@ export async function attentionSet(
     // another slug is kept under its own `d`, so it can't hide that slug.
     const slug =
       named && (await attentionD(channel, named)) === d ? named : undefined;
+    // A routing record is an attention record of its own schema.
+    const routing = fields?.schema === ROUTING_SCHEMA;
     const problem =
       tag(event, "ar") !== "1"
         ? "Unsupported artifact envelope"
-        : recordProblem(body, slug, event.content);
+        : (recordProblem(body, slug, event.content) ??
+          (routing && trust
+            ? signerProblem(slug, event.pubkey, trust)
+            : undefined));
     const key = slug ?? `invalid/${d}`;
     if (key in heads) continue;
     heads[key] = headOf(event, d);
@@ -161,7 +181,20 @@ export async function attentionSet(
         value: fields?.value ?? event.content,
         modifiedAt,
         problem,
+        // Whatever its schema, a record at a routing slug is routing's row:
+        // one the app can't read is never written over by the agent.
+        ...((routing || (slug !== undefined && routingSlugged(slug))) && {
+          routing: true as const,
+        }),
       };
+    else if (routing)
+      routed.push({
+        slug: key,
+        value: fields?.value as RoutingValue,
+        head: event.id,
+        signer: event.pubkey,
+        modifiedAt,
+      });
     else
       valid.push({
         slug: key,
@@ -170,7 +203,20 @@ export async function attentionSet(
       });
   }
   const settled = settleRecords(valid, skipped);
-  return { channel, ...settled, heads, count };
+  const timers = new Set(
+    Object.values(settled.attention)
+      .filter(({ value }) => value.type === "timer")
+      .map(({ slug }) => slug),
+  );
+  const applied = settleRouting(routed, timers, settled.skipped);
+  return {
+    channel,
+    attention: settled.attention,
+    skipped: applied.skipped,
+    heads,
+    count,
+    routing: applied.routing,
+  };
 }
 
 const sameValue = (a: unknown, b: unknown) =>
@@ -197,6 +243,8 @@ export function mirrored(
       attention: { ...next.attention, [slug]: object },
     };
   }
+  const routing = set.routing ?? {};
+  if (!sameValue(next.routing ?? {}, routing)) next = { ...next, routing };
   const skipped = record.skipped ?? {};
   const same =
     Object.keys(skipped).length === Object.keys(set.skipped).length &&
@@ -208,7 +256,7 @@ export function mirrored(
 
 export type AttentionEdit = Readonly<{
   slug: string;
-  value: AttentionValue | null;
+  value: AttentionValue | RoutingValue | null;
 }>;
 
 /** The objects an edit changes, from `before` to `after`, one revision each
@@ -229,8 +277,22 @@ export function attentionChanges(
     if (!!was !== !!now || (was && now && !sameValue(was.value, now.value)))
       changed.add(slug);
   }
+  for (const slug of new Set([
+    ...Object.keys(before.routing ?? {}),
+    ...Object.keys(after.routing ?? {}),
+  ])) {
+    const was = before.routing?.[slug];
+    const now = after.routing?.[slug];
+    if (!!was !== !!now || (was && now && !sameValue(was.value, now.value)))
+      changed.add(slug);
+  }
   for (const slug of Object.keys(before.skipped ?? {}))
-    if (!after.skipped?.[slug] && !after.attention[slug]) changed.add(slug);
+    if (
+      !after.skipped?.[slug] &&
+      !after.attention[slug] &&
+      !after.routing?.[slug]
+    )
+      changed.add(slug);
   const rank = ({ slug, value }: AttentionEdit) => {
     const interest = slug.startsWith("interest/");
     if (value === null) return interest ? 3 : 0;
@@ -238,7 +300,11 @@ export function attentionChanges(
   };
   return [...changed]
     .sort()
-    .map((slug) => ({ slug, value: after.attention[slug]?.value ?? null }))
+    .map((slug) => ({
+      slug,
+      value:
+        after.attention[slug]?.value ?? after.routing?.[slug]?.value ?? null,
+    }))
     .sort((a, b) => rank(a) - rank(b));
 }
 
@@ -279,7 +345,12 @@ export const addWritten = (
  * time (Writing attention, steps 3 to 5). Stops at the first that fails; those before it
  * stay published. Returns the heads each replaced. */
 export async function publishChanges(
-  io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
+  io: Readonly<{
+    send: RevisionSender;
+    read: SnapshotRead;
+    /** The agent and its owner, whom a function must be signed by. */
+    trust?: Readonly<{ agent: string; owner: string }>;
+  }>,
   set: AttentionSet,
   changes: readonly AttentionEdit[],
   removed?: (slug: string, revision: string) => Promise<void>,
@@ -328,6 +399,7 @@ export function pendingSet(
   const settled: string[] = [];
   let attention = set.attention;
   let skipped = set.skipped;
+  let routing = set.routing ?? {};
   for (const [slug, { heads }] of written) {
     if (!heads.includes(set.heads[slug]?.id)) {
       settled.push(slug);
@@ -335,12 +407,15 @@ export function pendingSet(
     }
     const { [slug]: _a, ...otherAttention } = attention;
     const { [slug]: _s, ...otherSkipped } = skipped;
+    const { [slug]: _r, ...otherRouting } = routing;
     const object = record.attention[slug];
     const skip = record.skipped?.[slug];
+    const route = record.routing?.[slug];
     attention = object ? { ...otherAttention, [slug]: object } : otherAttention;
     skipped = skip ? { ...otherSkipped, [slug]: skip } : otherSkipped;
+    routing = route ? { ...otherRouting, [slug]: route } : otherRouting;
   }
-  return { set: { ...set, attention, skipped }, settled };
+  return { set: { ...set, attention, skipped, routing }, settled };
 }
 
 /** The revision to sign: a complete snapshot, or a deletion. A snapshot
@@ -352,7 +427,7 @@ export function revision(input: {
   slug: string;
   op: "create" | "update" | "restore" | "delete";
   prev?: string | undefined;
-  value?: AttentionValue | undefined;
+  value?: AttentionValue | RoutingValue | undefined;
   tags?: readonly (readonly string[])[] | undefined;
 }) {
   const { channel, d, slug, op, prev, value, tags = [] } = input;
@@ -361,7 +436,12 @@ export function revision(input: {
   const content =
     op === "delete"
       ? ""
-      : JSON.stringify({ schema: attentionSchema(value), slug, value });
+      : JSON.stringify({
+          // A routing record is an attention record of its own schema.
+          schema: slugKind(slug) ? ROUTING_SCHEMA : attentionSchema(value),
+          slug,
+          value,
+        });
   if (encoder.encode(content).length > CONTENT_BYTES)
     throw new AttentionError("invalid", `${slug} is too large to store`);
   return {
@@ -453,15 +533,24 @@ export function agentDelivery(error: unknown, unconfirmed?: string): Sent {
  * writer's fresh read. Settles with the record's new head, or null once it
  * is deleted; throws a conflict when another writer changed it first. */
 export async function publishChange(
-  io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
+  io: Readonly<{
+    send: RevisionSender;
+    read: SnapshotRead;
+    /** The agent and its owner, whom a function must be signed by. */
+    trust?: Readonly<{ agent: string; owner: string }>;
+  }>,
   set: AttentionSet,
-  change: Readonly<{ slug: string; value: AttentionValue | null }>,
+  change: Readonly<{
+    slug: string;
+    value: AttentionValue | RoutingValue | null;
+  }>,
   removed?: (revision: string) => Promise<void>,
 ): Promise<RelayHead | null> {
   const { slug, value } = change;
   // It can't check what a record it skipped holds, so only a removal may
-  // replace one (Writing attention).
-  if (value !== null && set.skipped[slug])
+  // replace one (Writing attention). A routing record it read and checked,
+  // and only its wake does not fit, is its writer's to change.
+  if (value !== null && set.skipped[slug] && !set.skipped[slug]?.repairable)
     throw new AttentionError(
       "invalid-operation",
       `${slug} is stored in a form this app cannot read; remove it first`,
@@ -572,7 +661,8 @@ export async function publishChange(
     if (restored.refusal === "conflict") throw changed();
     throw new Error(`${slug} was not saved: ${restored.message}`);
   }
-  const found = (await attentionSet(set.channel, [current])).attention[slug];
+  const decoded = await attentionSet(set.channel, [current], io.trust);
+  const found = decoded.attention[slug] ?? decoded.routing?.[slug];
   if (found && sameValue(found.value, value)) return headOf(current, d);
   throw new AttentionError("conflict", `${slug} already exists; show it again`);
 }
@@ -591,6 +681,7 @@ export function readOnce(
   sync: (filter: unknown) => ArtifactSyncView,
   channel: string,
   timeoutMs = 15_000,
+  trust?: Readonly<{ agent: string; owner: string }>,
 ): Promise<AttentionSet> {
   return new Promise((resolve, reject) => {
     const view = sync(syncFilter(channel));
@@ -601,7 +692,8 @@ export function readOnce(
       clearTimeout(timer);
       stop();
       view.dispose();
-      if (result) void attentionSet(channel, result).then(resolve, reject);
+      if (result)
+        void attentionSet(channel, result, trust).then(resolve, reject);
       else reject(new Error(`Attention could not be read: ${error}`));
     };
     const check = (snapshot: ArtifactSyncSnapshot) => {
@@ -651,6 +743,9 @@ const RETRY_MAX_MS = 10 * 60_000;
 
 export function relayAttention(input: {
   agent: string;
+  /** The agent and its owner: a function (NIP-AP "Routing security") applies
+   * only from a revision one of them signed. */
+  trust?: Readonly<{ agent: string; owner: string }>;
   /** NIP-AP Discovery of the agent's attention channel, from its owner:
    * undefined when a complete lookup found none. */
   find(signal: AbortSignal): Promise<ConfigChannel | undefined>;
@@ -850,7 +945,7 @@ export function relayAttention(input: {
         const events = snapshot.events;
         applied = applied
           .then(async () => {
-            const next = await attentionSet(id, events);
+            const next = await attentionSet(id, events, input.trust);
             if (run !== generation || view !== opened) return;
             set = next;
             lost = false;
@@ -895,7 +990,8 @@ export function relayAttention(input: {
     current: () => set,
     problem: () => problem,
     lost: () => lost || !!unsupported,
-    read: async () => readOnce(input.sync, await locate()),
+    read: async () =>
+      readOnce(input.sync, await locate(), undefined, input.trust),
     dispose: stop,
   };
 }

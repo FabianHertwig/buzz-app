@@ -11,6 +11,7 @@ import { forwardRef, lazy, memo } from "react";
 import { GOOSE } from "../../bundled/goose/goose";
 import { fakeSpawn } from "../../bundled/goose/goose-testing";
 import { bundledOwner, issuedOwner } from "../../plugins/provenance";
+import { classifierHash, type RoutingValue } from "./routing-records";
 import type { ModelRouteRequest } from "./model-routes";
 import { UnattestedProfile } from "../relay/identity-archives";
 import { createSidebarPreferencesStore } from "../relay/sidebar-preferences-store";
@@ -56,6 +57,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
+import type { ControllerRouting, ControllerTools } from "./controller";
+import type { RoutingStore } from "./routing-store";
 import { memoryVersion } from "../../buzz-mcp/memory-write";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { npubEncode } from "nostr-tools/nip19";
@@ -26384,6 +26387,8 @@ async function relayAttentionSetup(
   const asAgent = signedBy(writerKey);
   // Its owner's attention channel (NIP-AP), with the agent a member.
   let members = [viewer, bot];
+  // Its diagnostics channel, once one is made.
+  const diagnostics: object[] = [];
   const followers = new Set<(events: readonly RelayEvent[]) => void>();
   const ownerWrites: RelayEvent[] = [];
   const storage = options.storage ?? (memoryStorage() as AgentStore);
@@ -26416,6 +26421,10 @@ async function relayAttentionSetup(
       Object.assign(session, {
         relayAuthor: getPublicKey(relayKey),
         snapshotRead: async ([filter]: readonly ReadFilter[]) => {
+          // A current-heads read of one type, as plugin records read.
+          const type = filter?.["#type"]?.[0];
+          if (type)
+            return current().filter((event) => tag(event, "type") === type);
           const head = heads.get(filter?.["#d"]?.[0] ?? "");
           return head ? [head] : [];
         },
@@ -26478,6 +26487,7 @@ async function relayAttentionSetup(
             labels: ["agent-attention", bot],
             members,
           },
+          ...diagnostics,
         ]),
       });
       native.publish.mockImplementation(async (_, template) => {
@@ -26517,6 +26527,7 @@ async function relayAttentionSetup(
     heads,
     ownerWrites,
     seed,
+    diagnostics,
     /** Changes the channel's roster, as its live metadata shows. */
     members(next: string[]) {
       members = next;
@@ -26624,6 +26635,770 @@ it("keeps a relay agent's paused Interest when another copy saved a stale mirror
     instructions: "Hi.",
     paused: true,
   });
+});
+
+type RelayFixture = Awaited<ReturnType<typeof relayAttentionSetup>>;
+/** A routing record as another writer, or the agent, signed it. It shows once
+ * the live set is told (`f.sync()`). */
+async function plant(
+  f: RelayFixture,
+  slug: string,
+  value: RoutingValue,
+  pubkey: string,
+  id: string,
+) {
+  const d = await attentionD(f.home, slug);
+  f.heads.set(d, {
+    ...revision({ channel: f.home, d, slug, op: "create", value }),
+    id,
+    pubkey,
+    created_at: 1,
+    sig: "",
+  } as RelayEvent);
+  return d;
+}
+const planted = {
+  type: "function",
+  language: "js",
+  tools: [],
+  source: "async function run() {}",
+} as const;
+/** What the agent publishes carries its key, as its custody would sign it. */
+function signedByAgent(f: RelayFixture) {
+  const publish = f.native.publish.getMockImplementation();
+  f.native.publish.mockImplementation(async (member, template) => {
+    const event = await publish?.(member, template);
+    if (!event || template.kind !== 45010) return event as never;
+    const owned = { ...event, pubkey: bot };
+    const d = owned.tags.find(([k]) => k === "d")?.[1] ?? "";
+    if (f.heads.get(d)?.id === owned.id) f.heads.set(d, owned);
+    return owned;
+  });
+}
+const routingRows = (f: RelayFixture) =>
+  Object.values(f.service.find(bot)?.skipped ?? {}).filter(
+    (object) => object.routing,
+  );
+
+/** An agent whose controller is the installed plugin's `example.v3/v3`, with
+ * the routing it gets. */
+async function routedAgent() {
+  const f = await relayAttentionSetup({ enabled: true });
+  signedByAgent(f);
+  const plugin = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }),
+  }).agents;
+  plugin.registerController?.({
+    id: "v3",
+    title: "V3",
+    route: () => ({ type: "default" }),
+  });
+  const choose = (controller: string | null) =>
+    f.ctx
+      .extend({
+        pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+      })
+      .agents.setController?.(bot, controller);
+  await choose("example.v3/v3");
+  const routing = plugin.routing?.(bot);
+  if (!routing) throw new Error("Expected routing");
+  await vi.waitFor(() =>
+    expect(routing.read()).resolves.toMatchObject({ routes: {} }),
+  );
+  return { f, plugin, routing, choose };
+}
+
+it("keeps an agent's routing and diagnostics for the plugin whose controller it uses", async () => {
+  const f = await relayAttentionSetup({ enabled: true });
+  signedByAgent(f);
+  const plugin = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }),
+  }).agents;
+  const other = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.other", revision: "one" }),
+  }).agents;
+  const routing = plugin.routing?.(bot);
+  if (!routing) throw new Error("Expected routing");
+  // Only the plugin whose controller the agent uses reads its routing.
+  await expect(routing.read()).rejects.toThrow(
+    /whose controller the agent uses/,
+  );
+  plugin.registerController?.({
+    id: "v3",
+    title: "V3",
+    route: () => ({ type: "default" }),
+  });
+  await f.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "example.v3/v3");
+  await vi.waitFor(() =>
+    expect(routing.read()).resolves.toMatchObject({
+      routes: {},
+      functions: {},
+    }),
+  );
+  // A function another member planted is skipped, never run.
+  await plant(f, "fn/planted", planted, "f".repeat(64), "a".repeat(64));
+  await plant(
+    f,
+    "route/mention",
+    { type: "route", to: "drop" },
+    viewer,
+    "b".repeat(64),
+  );
+  f.sync();
+  await vi.waitFor(async () =>
+    expect(Object.keys((await routing.read()).skipped)).toEqual(["fn/planted"]),
+  );
+  const read = await routing.read();
+  expect(Object.keys(read.functions)).toEqual([]);
+  expect(read.skipped["fn/planted"]?.problem).toMatch(
+    /signed by the agent or its owner/,
+  );
+  expect(read.routes.mention?.value).toEqual({ type: "route", to: "drop" });
+  // Another plugin, whose controller the agent doesn't use, has none.
+  await expect(other.routing?.(bot).read()).rejects.toThrow(/whose controller/);
+  // They are no attention objects, though the set holds them.
+  expect(Object.keys(f.service.find(bot)?.attention ?? {})).toEqual([]);
+  // A diagnostic goes as the agent to its diagnostics channel, only while
+  // telemetry is on.
+  f.diagnostics.push({
+    id: "d1a9",
+    name: "Echo diagnostics",
+    channelType: "system",
+    visibility: "private",
+    creator: viewer,
+    labels: ["agent-diagnostics", bot],
+    members: [viewer, bot],
+  });
+  const diagnostic = {
+    outcome: "drop",
+    route: "watch/pr",
+    option: "drop",
+    reason: "chose drop at 0.92",
+    event: "e".repeat(64),
+  } as const;
+  const posted = () =>
+    f.native.publish.mock.calls
+      .map(([, template]) => template)
+      .filter((template) => template.kind === 9);
+  expect(await routing.diagnose(diagnostic)).toBeUndefined();
+  expect(posted()).toEqual([]);
+  await plant(
+    f,
+    "routing/settings",
+    { type: "routing-settings", telemetry: true },
+    bot,
+    "c".repeat(64),
+  );
+  f.sync();
+  await vi.waitFor(async () =>
+    expect((await routing.read()).settings?.value.telemetry).toBe(true),
+  );
+  await routing.diagnose(diagnostic);
+  expect(posted().at(-1)?.tags).toEqual([
+    ["h", "d1a9"],
+    ["outcome", "drop"],
+    ["route", "watch/pr"],
+    ["option", "drop"],
+    ["reason", "chose drop at 0.92"],
+    ["event", "e".repeat(64)],
+  ]);
+  // Classifier migration writes a route only for a watch that has a
+  // classifier now, over none, or a migrated one built from another
+  // classifier.
+  const classifier = (question: string) => ({
+    questions: { q: { question } },
+  });
+  const watched = (question: string) =>
+    ({
+      type: "event",
+      interest_id: "pr",
+      enabled: true,
+      since: 1,
+      channels: "all",
+      kinds: [9],
+      classifier: classifier(question),
+    }) as const;
+  const hashed = async (question: string) =>
+    classifierHash(classifier(question));
+  const migrated = async (question: string) =>
+    ({
+      choice: {
+        instructions: "Decide",
+        options: { turn: "any yes", drop: "all no" },
+      },
+      min_confidence: 0.5,
+      migrated: true,
+      classifier_hash: await hashed(question),
+    }) as const;
+  // No watch here: nothing to migrate.
+  expect(await routing.migrate("pr", await migrated("a"))).toEqual({
+    written: false,
+    reason: expect.stringMatching(/no such watch/),
+  });
+  await f.seed("interest/pr", { type: "interest", instructions: "Report" });
+  await f.seed("watch/pr", watched("a"));
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["watch/pr"]).toBeDefined(),
+  );
+  // Only the options turn and drop.
+  await expect(
+    routing.migrate("pr", {
+      ...(await migrated("a")),
+      choice: {
+        instructions: "Decide",
+        options: { turn: "yes", "fn:f": "no" },
+      },
+    }),
+  ).rejects.toThrow(/turn and drop/);
+  // A migration built for another classifier than the watch's is stale.
+  expect(await routing.migrate("pr", await migrated("b"))).toEqual({
+    written: false,
+    reason: expect.stringMatching(/not the one this route was built from/),
+  });
+  expect((await routing.read()).routes["watch/pr"]).toBeUndefined();
+  expect(await routing.migrate("pr", await migrated("a"))).toMatchObject({
+    written: true,
+  });
+  // It went out as an attention record of the routing schema.
+  const written = f.agentWrites().at(-1);
+  expect(written?.tags).toContainEqual(["type", "buzz.agent-attention"]);
+  expect(JSON.parse(written?.content ?? "{}")).toMatchObject({
+    schema: "agent-routing/v1",
+    slug: "route/watch/pr",
+  });
+  // A controller reads what the relay's set confirms: it echoes the write.
+  f.sync();
+  await vi.waitFor(async () =>
+    expect(
+      (await routing.read()).routes["watch/pr"]?.value.classifier_hash,
+    ).toBe(await hashed("a")),
+  );
+  expect(await routing.migrate("pr", await migrated("a"))).toEqual({
+    written: false,
+    reason: expect.stringMatching(/already migrated/),
+  });
+  // The classifier changes; the route for the old one is now stale, and the
+  // one built for the new one replaces it.
+  await f.seed("watch/pr", watched("b"));
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["watch/pr"]?.value).toMatchObject({
+      classifier: classifier("b"),
+    }),
+  );
+  expect(await routing.migrate("pr", await migrated("a"))).toEqual({
+    written: false,
+    reason: expect.stringMatching(/not the one this route was built from/),
+  });
+  expect(await routing.migrate("pr", await migrated("b"))).toMatchObject({
+    written: true,
+  });
+  // A route the agent or its owner wrote is never replaced.
+  await f.seed("watch/own", { ...watched("c") });
+  await plant(
+    f,
+    "route/watch/own",
+    { type: "route", to: "turn" },
+    viewer,
+    "d".repeat(64),
+  );
+  f.sync();
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["watch/own"]).toBeDefined(),
+  );
+  await vi.waitFor(async () =>
+    expect((await routing.read()).routes["watch/own"]).toBeDefined(),
+  );
+  expect(await routing.migrate("own", await migrated("c"))).toEqual({
+    written: false,
+    reason: expect.stringMatching(/own/),
+  });
+  await expect(routing.migrate("pr", { to: "turn" } as never)).rejects.toThrow(
+    /choice with migrated/,
+  );
+  // Only an installed plugin reads routing.
+  expect(() => f.service.routing(bot)).toThrow(/installed plugin/);
+});
+
+it("stops a plugin's routing change when the owner chooses another controller meanwhile", async () => {
+  const { f, routing, choose } = await routedAgent();
+  const watch = {
+    type: "event",
+    interest_id: "pr",
+    enabled: true,
+    since: 1,
+    channels: "all",
+    kinds: [9],
+    classifier: { questions: { q: { question: "Is it a PR?" } } },
+  } as const;
+  await f.seed("interest/pr", { type: "interest", instructions: "Report" });
+  await f.seed("watch/pr", watch);
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["watch/pr"]).toBeDefined(),
+  );
+  // Its change reads the set again right before it is sent, which waits for
+  // EOSE while the owner picks another controller.
+  f.unsync();
+  const written = routing.migrate("pr", {
+    choice: {
+      instructions: "Decide",
+      options: { turn: "any yes", drop: "all no" },
+    },
+    migrated: true,
+    classifier_hash: await classifierHash(watch.classifier),
+  });
+  const settled = Promise.allSettled([written]);
+  await settle();
+  await choose(null);
+  f.sync();
+  for (const result of await settled)
+    expect(result).toMatchObject({
+      status: "rejected",
+      reason: expect.objectContaining({
+        message: expect.stringMatching(/cancelled|abort|controller|no longer/i),
+      }),
+    });
+  // Nothing was signed as the agent for the route.
+  expect(
+    f.agentWrites().filter((template) => {
+      const slug = template.tags?.find(([k]) => k === "title")?.[1];
+      return slug?.startsWith("route/");
+    }),
+  ).toEqual([]);
+});
+
+it("posts no diagnostic when telemetry is turned off while its channel is made", async () => {
+  const { f, routing } = await routedAgent();
+  f.diagnostics.push({
+    id: "d1a9",
+    name: "Echo diagnostics",
+    channelType: "system",
+    visibility: "private",
+    creator: viewer,
+    labels: ["agent-diagnostics", bot],
+    members: [viewer, bot],
+  });
+  const diagnostic = {
+    outcome: "drop",
+    route: "watch/pr",
+    option: "drop",
+    reason: "chose drop at 0.92",
+  } as const;
+  const posted = () =>
+    f.native.publish.mock.calls.filter(([, template]) => template.kind === 9);
+  const settings = async (telemetry: boolean) => {
+    const slug = "routing/settings";
+    const d = await attentionD(f.home, slug);
+    const head = f.heads.get(d);
+    f.heads.set(d, {
+      ...revision({
+        channel: f.home,
+        d,
+        slug,
+        op: head ? "update" : "create",
+        prev: head?.id,
+        value: { type: "routing-settings", telemetry },
+      }),
+      id: String(telemetry)
+        .padEnd(64, "0")
+        .replace(/[^0-9a-f]/g, "a"),
+      pubkey: bot,
+      created_at: telemetry ? 1 : 2,
+      sig: "",
+    } as RelayEvent);
+    f.sync();
+    await vi.waitFor(async () =>
+      expect((await routing.read()).settings?.value.telemetry).toBe(telemetry),
+    );
+  };
+  await settings(true);
+  // Finding the diagnostics channel is slow; telemetry goes off meanwhile.
+  const find = f.session.channels.findLabeled as ReturnType<typeof vi.fn>;
+  const original = find.getMockImplementation();
+  const gate = deferred<void>();
+  find.mockImplementationOnce(async (...args: unknown[]) => {
+    await gate.promise;
+    return (original as (...args: unknown[]) => unknown)?.(...args);
+  });
+  const result = routing.diagnose(diagnostic);
+  await settle();
+  await settings(false);
+  gate.resolve();
+  expect(await result).toBeUndefined();
+  expect(posted()).toEqual([]);
+});
+
+it("posts no diagnostic after the agent saved telemetry off, while the relay's echo is still held back", async () => {
+  const { f, routing } = await routedAgent();
+  const store = (
+    f.service as unknown as { routingOf(key: string): RoutingStore }
+  ).routingOf(bot);
+  f.diagnostics.push({
+    id: "d1a9",
+    name: "Echo diagnostics",
+    channelType: "system",
+    visibility: "private",
+    creator: viewer,
+    labels: ["agent-diagnostics", bot],
+    members: [viewer, bot],
+  });
+  const diagnostic = {
+    outcome: "drop",
+    route: "watch/pr",
+    option: "drop",
+    reason: "chose drop at 0.92",
+  } as const;
+  const posted = () =>
+    f.native.publish.mock.calls.filter(([, template]) => template.kind === 9);
+  await store.update("routing/settings", () => ({
+    type: "routing-settings",
+    telemetry: true,
+  }));
+  f.sync();
+  await vi.waitFor(async () =>
+    expect((await routing.read()).settings?.value.telemetry).toBe(true),
+  );
+  // The set the controller reads stays as it was while the agent saves
+  // telemetry off, at either point diagnose checks.
+  const entry = (
+    f.service as unknown as {
+      relayAttention: Map<string, { relay: RelayAttention }>;
+    }
+  ).relayAttention.get(bot)?.relay;
+  if (!entry) throw new Error("Expected relay attention");
+  const held = entry.current();
+  vi.spyOn(entry, "current").mockImplementation(() => held);
+  const find = f.session.channels.findLabeled as ReturnType<typeof vi.fn>;
+  const original = find.getMockImplementation();
+  const gate = deferred<void>();
+  find.mockImplementationOnce(async (...args: unknown[]) => {
+    await gate.promise;
+    return (original as (...args: unknown[]) => unknown)?.(...args);
+  });
+  const result = routing.diagnose(diagnostic);
+  await settle();
+  await store.update("routing/settings", () => ({
+    type: "routing-settings",
+    telemetry: false,
+  }));
+  gate.resolve();
+  expect(await result).toBeUndefined();
+  expect(posted()).toEqual([]);
+  // Before the channel is made, too.
+  expect(await routing.diagnose(diagnostic)).toBeUndefined();
+  expect(posted()).toEqual([]);
+});
+
+it("refuses a routing handle kept from an unloaded plugin once its replacement registers the same controller id", async () => {
+  const f = await relayAttentionSetup({ enabled: true });
+  const load = (revision: string) => {
+    const kept: ControllerRouting[] = [];
+    const loaded = f.ctx
+      .extend({ pluginOwner: issuedOwner({ id: "example.v3", revision }) })
+      .plugin({
+        inject: ["agents"],
+        apply: (scope: Context) => {
+          scope.agents.registerController?.({
+            id: "v3",
+            title: "V3",
+            route: () => ({ type: "default" }),
+          });
+          const routing = scope.agents.routing?.(bot);
+          if (routing) kept.push(routing);
+        },
+      });
+    return { loaded, kept };
+  };
+  const first = load("one");
+  await first.loaded;
+  await f.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "example.v3/v3");
+  const [old] = first.kept;
+  await vi.waitFor(() =>
+    expect(old?.read()).resolves.toMatchObject({ routes: {} }),
+  );
+  // The plugin reloads: the agent still names controller example.v3/v3.
+  await first.loaded.dispose();
+  const second = load("two");
+  await second.loaded;
+  const [current] = second.kept;
+  await expect(current?.read()).resolves.toMatchObject({ routes: {} });
+  await expect(old?.read()).rejects.toThrow(/whose controller the agent uses/);
+  await expect(
+    old?.migrate("pr", {
+      choice: {
+        instructions: "Decide",
+        options: { turn: "any yes", drop: "all no" },
+      },
+      migrated: true,
+      classifier_hash: "a".repeat(32),
+    }),
+  ).rejects.toThrow(/whose controller the agent uses/);
+  await expect(old?.diagnosticsChannel()).rejects.toThrow(
+    /whose controller the agent uses/,
+  );
+});
+
+it("refuses a controller's tool call that loses control while its change waits for the set", async () => {
+  const f = await relayAttentionSetup({ enabled: true });
+  signedByAgent(f);
+  let tools: ControllerTools | undefined;
+  const plugin = f.ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }),
+  }).agents;
+  plugin.registerController?.({
+    id: "v3",
+    title: "V3",
+    route: (input) => {
+      tools = input.tools;
+      return new Promise<never>(() => {});
+    },
+  });
+  const choose = (controller: string | null) =>
+    f.ctx
+      .extend({
+        pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+      })
+      .agents.setController?.(bot, controller);
+  await choose("example.v3/v3");
+  await f.seed("interest/default", { type: "interest", instructions: "x" });
+  await f.seed("watch/chat", chat["watch/chat"]);
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["watch/chat"]).toBeDefined(),
+  );
+  // The agent has a function, saved as itself.
+  const d = await plant(f, "fn/keep", planted, bot, "b".repeat(64));
+  f.sync();
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.skipped["fn/keep"]).toBeUndefined(),
+  );
+  const wake = eventDto(message(author, channel, "hello", nowSeconds()));
+  f.history.push(wake);
+  f.emit({ events: [wake], channelId: channel });
+  await vi.waitFor(() => expect(tools).toBeDefined());
+  // Its call waits for the set it reads before it sends; the owner picks
+  // another controller; the set then arrives.
+  f.unsync();
+  const removal = tools?.callTool("attn_fn_remove", { id: "keep" });
+  const outcome = Promise.allSettled([removal]);
+  await settle();
+  await choose(null);
+  f.sync();
+  const [result] = await outcome;
+  if (result?.status === "fulfilled") expect(result.value?.isError).toBe(true);
+  expect(f.heads.get(d)?.id).toBe("b".repeat(64));
+  expect(
+    f
+      .agentWrites()
+      .filter((template) =>
+        template.tags?.some(([k, v]) => k === "op" && v === "delete"),
+      ),
+  ).toEqual([]);
+});
+
+it("lists a routing record its agent can't write over with the attention ones it can't read, and the owner removes it with the same Remove", async () => {
+  const { f, routing } = await routedAgent();
+  const d = await plant(
+    f,
+    "fn/planted",
+    planted,
+    "f".repeat(64),
+    "a".repeat(64),
+  );
+  f.sync();
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.skipped["fn/planted"]).toMatchObject({
+      routing: true,
+      problem: expect.stringMatching(/signed by the agent or its owner/),
+    }),
+  );
+  // The agent may not write over it, or remove it.
+  const store = (
+    f.service as unknown as { routingOf(key: string): RoutingStore }
+  ).routingOf(bot);
+  await expect(store.update("fn/planted", () => planted)).rejects.toThrow(
+    /Attention tab/,
+  );
+  await expect(store.update("fn/planted", () => null)).rejects.toThrow(
+    /Attention tab/,
+  );
+  // The owner's Remove is the attention one, signed by the owner.
+  await f.service.save(bot, { attention: { "fn/planted": null } });
+  const removal = f.ownerWrites.at(-1);
+  expect(removal?.tags).toContainEqual(["op", "delete"]);
+  expect(removal?.tags).toContainEqual(["type", "buzz.agent-attention"]);
+  expect(removal?.tags).toContainEqual(["prev", "a".repeat(64)]);
+  expect(routingRows(f)).toEqual([]);
+  // Then the agent can save the id.
+  await store.update("fn/planted", () => planted);
+  expect(f.heads.get(d)?.tags).toContainEqual(["op", "restore"]);
+  f.sync();
+  await vi.waitFor(async () =>
+    expect(Object.keys((await routing.read()).functions)).toEqual(["planted"]),
+  );
+});
+
+it("shows a controller only what the relay's set confirms, never new source under the old signer", async () => {
+  const { f, routing } = await routedAgent();
+  const store = (
+    f.service as unknown as { routingOf(key: string): RoutingStore }
+  ).routingOf(bot);
+  const entry = (
+    f.service as unknown as {
+      relayAttention: Map<string, { relay: RelayAttention }>;
+    }
+  ).relayAttention.get(bot)?.relay;
+  if (!entry) throw new Error("Expected relay attention");
+  const source = (text: string) => ({ ...planted, source: text });
+  // The live echo of the agent's own writes is held back: the set the
+  // controller reads stays as it was.
+  const real = entry.current.bind(entry);
+  let held = real();
+  const hold = vi.spyOn(entry, "current").mockImplementation(() => held);
+  // Created: not shown at all until the set shows it.
+  await store.update("fn/f", () => source("one"));
+  expect(Object.keys((await routing.read()).functions)).toEqual([]);
+  // The test relay echoes it as its signer, as custody would.
+  f.sync();
+  hold.mockImplementation(real);
+  await vi.waitFor(async () =>
+    expect((await routing.read()).functions.f?.value).toMatchObject({
+      source: "one",
+    }),
+  );
+  const confirmed = (await routing.read()).functions.f;
+  expect(confirmed?.signer).toBe(bot);
+  // Edited: the old confirmed revision, with its own signer, until the set
+  // shows the new one.
+  held = real();
+  hold.mockImplementation(() => held);
+  await store.update("fn/f", () => source("two"));
+  const during = (await routing.read()).functions.f;
+  expect(during?.value).toMatchObject({ source: "one" });
+  expect(during?.head).toBe(confirmed?.head);
+  expect(during?.signer).toBe(bot);
+  f.sync();
+  hold.mockImplementation(real);
+  await vi.waitFor(async () =>
+    expect((await routing.read()).functions.f?.value).toMatchObject({
+      source: "two",
+    }),
+  );
+  expect((await routing.read()).functions.f?.head).not.toBe(confirmed?.head);
+});
+
+it("lets the agent repair a route for a timer, which its set reports and doesn't apply", async () => {
+  const { f, routing } = await routedAgent();
+  await f.seed("interest/t", { type: "interest", instructions: "Tick" });
+  await f.seed("watch/tick", {
+    type: "timer",
+    interest_id: "t",
+    prompt: "Tick",
+    enabled: true,
+    armed_at: 1,
+    max_occurrences: null,
+    expires_at: null,
+    interval_secs: 3600,
+  });
+  await plant(
+    f,
+    "route/watch/tick",
+    { type: "route", to: "drop" },
+    bot,
+    "9".repeat(64),
+  );
+  f.sync();
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.skipped["route/watch/tick"]).toMatchObject({
+      routing: true,
+      repairable: true,
+      problem: expect.stringMatching(/timer/),
+    }),
+  );
+  const store = (
+    f.service as unknown as { routingOf(key: string): RoutingStore }
+  ).routingOf(bot);
+  // A drop for a timer isn't saved; a turn replaces it.
+  await expect(
+    store.update("route/watch/tick", () => ({ type: "route", to: "drop" })),
+  ).rejects.toThrow(/timer's route is turn or fn/);
+  await store.update("route/watch/tick", () => ({ type: "route", to: "turn" }));
+  f.sync();
+  await vi.waitFor(async () =>
+    expect((await routing.read()).routes["watch/tick"]?.value).toEqual({
+      type: "route",
+      to: "turn",
+    }),
+  );
+  expect(f.service.find(bot)?.skipped["route/watch/tick"]).toBeUndefined();
+});
+
+it("doesn't save the routing rows of a set, so a reload's first set writes nothing", async () => {
+  const storage = memoryStorage() as AgentStore;
+  const first = await relayAttentionSetup({ enabled: true, storage });
+  const d = await plant(
+    first,
+    "fn/planted",
+    planted,
+    "f".repeat(64),
+    "a".repeat(64),
+  );
+  first.sync();
+  await vi.waitFor(() =>
+    expect(first.service.find(bot)?.skipped["fn/planted"]).toBeDefined(),
+  );
+  await first.seed("interest/x", { type: "interest", instructions: "Help" });
+  await vi.waitFor(() =>
+    expect(first.service.find(bot)?.attention["interest/x"]).toBeDefined(),
+  );
+  await settle();
+  const saved = JSON.parse((await storage.get(`buzz.agent.v1:${bot}`)) ?? "{}");
+  expect(Object.keys(saved.attention)).toEqual(["interest/x"]);
+  expect(saved.routing).toBeUndefined();
+  expect(d).toBeDefined();
+  // After a restart the same relay shows the same set: nothing is written.
+  const second = await relayAttentionSetup({
+    enabled: true,
+    storage,
+    synced: false,
+  });
+  await plant(second, "fn/planted", planted, "f".repeat(64), "a".repeat(64));
+  await second.seed("interest/x", { type: "interest", instructions: "Help" });
+  await settle();
+  const set = vi.spyOn(storage, "set");
+  second.sync();
+  await vi.waitFor(() =>
+    expect(second.service.find(bot)?.skipped["fn/planted"]).toBeDefined(),
+  );
+  await settle();
+  expect(set).not.toHaveBeenCalled();
+});
+it("keeps no routing for an agent whose Attention is on this device", async () => {
+  const { service, ctx } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  await service.save(bot, { attentionEnabled: true });
+  const plugin = ctx.extend({
+    pluginOwner: issuedOwner({ id: "example.v3", revision: "one" }),
+  }).agents;
+  plugin.registerController?.({
+    id: "v3",
+    title: "V3",
+    route: () => ({ type: "default" }),
+  });
+  await ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "example.v3/v3");
+  await expect(plugin.routing?.(bot).read()).rejects.toThrow(
+    /isn't kept on its community/,
+  );
 });
 
 it("keeps a relay agent's source completion when the relay refuses its removal", async () => {

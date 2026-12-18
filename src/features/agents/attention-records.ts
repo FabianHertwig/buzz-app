@@ -10,6 +10,7 @@ import {
   type AttentionValue,
   type TimerWatch,
 } from "./attention";
+import { ROUTING_SCHEMA, valueProblem } from "./routing-records";
 import type { SkippedObject } from "./store";
 
 /** The largest record content (`validateObject`'s storage bound). */
@@ -68,13 +69,17 @@ export const recordProblem = (
       return "Record schema is not a string";
     if (
       fields.schema !== ATTENTION_SCHEMA &&
-      fields.schema !== ATTENTION_SCHEMA_V2
+      fields.schema !== ATTENTION_SCHEMA_V2 &&
+      fields.schema !== ROUTING_SCHEMA
     )
       return `Unknown schema ${fields.schema}`;
     if (Object.keys(fields).sort().join() !== "schema,slug,value")
       return "Record content has other fields than schema, slug and value";
     if (encoder.encode(content).length > CONTENT_BYTES)
       return "Record content is too large";
+    // A routing record: its own slugs and values (NIP-AP "Routing records").
+    if (fields.schema === ROUTING_SCHEMA)
+      return valueProblem(slug, fields.value);
     return (
       validateObject(slug, fields.value) ??
       (fields.schema === ATTENTION_SCHEMA

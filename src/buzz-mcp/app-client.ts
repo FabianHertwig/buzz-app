@@ -364,6 +364,32 @@ export function appClient(
         },
       }),
     },
+    ...(agent.routing
+      ? {
+          routing: (({ read, update }) => ({
+            read: async () => {
+              check();
+              const result = await read();
+              check();
+              return result;
+            },
+            // The change is decided under this client's check, as an
+            // Attention write is.
+            update: async (slug, change, options) => {
+              check();
+              const result = await update(slug, change, {
+                ...options,
+                check: () => {
+                  check();
+                  options?.check?.();
+                },
+              });
+              check();
+              return result;
+            },
+          }))(agent.routing),
+        }
+      : {}),
     ...(readArtifactSummaries
       ? {
           artifactSummaries: async (filter, signal, priority) => {

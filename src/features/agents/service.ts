@@ -95,6 +95,22 @@ import { AgentSaveButton } from "./AgentSaveButton";
 import { useOpenTranscript } from "./OpenedConversation";
 import { TranscriptPanel } from "./TranscriptPanel";
 import { isBundledOwner, isIssuedOwner } from "../../plugins/provenance";
+import {
+  applyRouting,
+  CONFLICT_RETRIES,
+  diagnosticTemplate,
+  type RoutingStore,
+  type RoutingWrite,
+} from "./routing-store";
+import {
+  classifierHash,
+  routeSlug,
+  routingSetOf,
+  slugKind,
+  valueProblem,
+  type RouteValue,
+} from "./routing-records";
+import { AttentionError, canonical } from "./attention-objects";
 import { pluginInstalled } from "../../plugins/installation-status";
 import { pluginCallerLive } from "../../plugins/status";
 import {
@@ -366,6 +382,7 @@ import {
 import { AttentionSources, type AttentionProducer } from "./attention-sources";
 import {
   type AgentController,
+  type ControllerRouting,
   type ControllerToolResult,
   Controllers,
   type PluginController,
@@ -1087,6 +1104,14 @@ export class AgentsService extends Service implements Agents {
   /** Every added tool's name, its plugin active or still starting. */
   private readonly toolNames = createReservations();
   private readonly attentionSources;
+  /** The controllers each installed plugin scope registered, by the owner the
+   * runtime issued that scope. A routing handle is that scope's: a scope
+   * loaded later under the same plugin id, or the same controller id, is
+   * not it. */
+  private readonly controllerScopes = new WeakMap<
+    object,
+    Map<string, AgentController>
+  >();
   /** Each agent's controller decisions in flight, by pubkey, so a new choice
    * stops them. */
   private readonly deciding = new Map<string, Set<AbortController>>();
@@ -1533,6 +1558,7 @@ export class AgentsService extends Service implements Agents {
       },
       recentAttention: (key) =>
         attentionWakes(this.storage, key).recentActivity(),
+      routing: (key) => this.routingOf(key),
       savedAttention: (key) => this.records[key]?.attention ?? EMPTY,
       member: (agent, event) => this.member(agent, event),
       reads: (agent, event) => this.reads(agent, event),
@@ -1587,6 +1613,23 @@ export class AgentsService extends Service implements Agents {
           await channels?.resolve?.(unknown, { signal, viewerLookup: false });
       },
       dm: (agent, event) => this.dm(agent, event),
+      // A diagnostic counts even before the channel's metadata loads.
+      system: (agent, event) => {
+        const summary = this.channelOf(agent, event);
+        if (summary) return summary.channelType === "system";
+        // Unknown yet: a diagnostic's tags (NIP-AP "Diagnostics channel"),
+        // signed by an agent of this agent's owner, count it as one.
+        const has = (name: string) => event.tags.some(([k]) => k === name);
+        return (
+          has("outcome") &&
+          has("route") &&
+          has("option") &&
+          has("reason") &&
+          this.identities.some(
+            (row) => row.pubkey === event.pubkey && row.owner === agent.owner,
+          )
+        );
+      },
       unattended: (agent, event, live) => {
         const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
         const session = this.connectionOf(agent)?.session;
@@ -3167,6 +3210,9 @@ export class AgentsService extends Service implements Agents {
       },
     };
     controllerRevisions.set(registered, { plugin, revision: owner.revision });
+    const scope = this.controllerScopes.get(owner) ?? new Map();
+    scope.set(id, registered);
+    this.controllerScopes.set(owner, scope);
     this.ctx.effect(() => {
       removed = new AbortController();
       const remove = controllersOf(this).add(registered);
@@ -3253,6 +3299,355 @@ export class AgentsService extends Service implements Agents {
     args?: Readonly<Record<string, unknown>>,
     where?: Readonly<{ channel?: string; root?: string }>,
   ) => Promise<ControllerToolResult>;
+  /** The agent's routing records (NIP-AP "Routing") as its tools and its
+   * controller read and write them. They are Attention records of their own
+   * schema, so they are read from the set its record mirrors and written by
+   * the same change an Attention tool's write goes through, signed as the
+   * agent. Every call throws unless its Attention is kept on its community.
+   * A controller's `read` is `confirmed`: only what the relay's set shows, so
+   * a record it saved is not shown, with its new source, before the set shows
+   * the revision the relay accepted and who signed it. */
+  private routingOf(key: AgentKey, confirmed = false): RoutingStore {
+    const kept = () => {
+      const entry = this.relayAttention.get(key);
+      if (
+        !entry ||
+        !this.liveMember(key) ||
+        this.records[key]?.attentionStorage !== "relay"
+      )
+        throw new Error(
+          "This agent's Attention isn't kept on its community, so its routing isn't either",
+        );
+      return entry;
+    };
+    return Object.freeze({
+      read: async () => {
+        const entry = kept();
+        if (!this.attentionLive.has(key))
+          throw new Error(
+            "This agent's Attention isn't read yet, so its routing isn't either",
+          );
+        const set = entry.relay.current();
+        if (confirmed) {
+          if (!set)
+            throw new Error(
+              "This agent's Attention isn't read yet, so its routing isn't either",
+            );
+          return routingSetOf({
+            channel: set.channel,
+            routing: set.routing ?? EMPTY,
+            skipped: set.skipped,
+            heads: set.heads,
+          });
+        }
+        const record = this.records[key];
+        return routingSetOf({
+          channel: set?.channel ?? "",
+          routing: record?.routing ?? EMPTY,
+          skipped: record?.skipped ?? EMPTY,
+          heads: set?.heads ?? EMPTY,
+        });
+      },
+      update: async (slug, change, options = {}) => {
+        kept();
+        for (let attempt = 0; ; attempt++) {
+          let write: RoutingWrite | undefined;
+          try {
+            await this.change(
+              key,
+              (saved) => {
+                options.check?.();
+                if (saved?.attentionStorage !== "relay")
+                  throw new Error(
+                    "This agent's Attention isn't kept on its community, so its routing isn't either",
+                  );
+                const applied = applyRouting(saved, slug, change);
+                write = applied.write;
+                options.check?.();
+                return applied.record;
+              },
+              undefined,
+              "agent",
+              true,
+            );
+          } catch (error) {
+            // Decided from the record it was given, so decided again over
+            // the newer one; any other change fails (Writing attention,
+            // step 5), and never sends over a head it did not read.
+            if (
+              options.retry &&
+              attempt < CONFLICT_RETRIES &&
+              error instanceof AttentionError &&
+              error.code === "conflict"
+            )
+              continue;
+            throw error;
+          }
+          if (!write) throw new Error(`${slug} was not changed`);
+          return write.changed
+            ? { ...write, head: this.attentionRevision(key, slug) }
+            : write;
+        }
+      },
+    });
+  }
+  /** The routing of agent `key` on its community for this installed plugin's
+   * controller (controller.ts `ControllerRouting`): the agent's routing
+   * records, and diagnostics in its diagnostics channel, all signed as the
+   * agent. */
+  routing(key: AgentKey): ControllerRouting {
+    const owner = this.ctx.pluginOwner;
+    if (!owner || !isIssuedOwner(owner))
+      throw new Error("Only an installed plugin reads an agent's routing");
+    const plugin = owner.id;
+    const where = () => {
+      // Only while the agent is set to one of this plugin's controllers and
+      // Attention runs for it: choosing the controller is what lets a plugin
+      // act as the agent (setController), so it gates this too.
+      const chosen = this.controllerOf(pubkeyOf(key));
+      if (
+        !chosen?.startsWith(`${plugin}/`) ||
+        !this.controls(key, chosen) ||
+        // This scope's own registration, still the active one: a plugin loaded
+        // again under the same id has another scope, and its controller is
+        // not this handle's.
+        this.controllerScopes.get(owner)?.get(chosen) !==
+          controllersOf(this).get(chosen)
+      )
+        throw new Error(
+          "Only the plugin whose controller the agent uses reads its routing",
+        );
+      const entry = this.relayAttention.get(key);
+      const identity = this.liveMember(key);
+      const native = this.native;
+      if (!entry || !identity || !native)
+        throw new Error(
+          "This agent's Attention isn't kept on its community, so its routing isn't either",
+        );
+      return { chosen, entry, identity, native };
+    };
+    /** One call: the controller choice, registration, community session and
+     * identity it began with. It ends when the owner chooses again, as a
+     * decision does, and `check` fails once any of them is not the same. */
+    const begin = (outer?: AbortSignal) => {
+      const first = where();
+      const registered = controllersOf(this).get(first.chosen);
+      const stop = new AbortController();
+      const pubkey = pubkeyOf(key);
+      const pending = this.deciding.get(pubkey) ?? new Set();
+      pending.add(stop);
+      this.deciding.set(pubkey, pending);
+      const signal = outer
+        ? AbortSignal.any([outer, stop.signal])
+        : stop.signal;
+      return {
+        ...first,
+        signal,
+        check: () => {
+          signal.throwIfAborted();
+          const now = where();
+          if (
+            now.chosen !== first.chosen ||
+            now.entry !== first.entry ||
+            now.identity.pubkey !== first.identity.pubkey ||
+            controllersOf(this).get(first.chosen) !== registered
+          )
+            throw new Error(
+              "The agent's controller or community changed while its routing was in use",
+            );
+        },
+        release: () => {
+          pending.delete(stop);
+          if (!pending.size && this.deciding.get(pubkey) === pending)
+            this.deciding.delete(pubkey);
+        },
+      };
+    };
+    type Call = ReturnType<typeof begin>;
+    const using = async <Result>(
+      signal: AbortSignal | undefined,
+      run: (call: Call) => Promise<Result>,
+    ): Promise<Result> => {
+      const call = begin(signal);
+      try {
+        call.check();
+        const result = await run(call);
+        // Nothing reaches a plugin that stopped controlling the agent.
+        call.check();
+        return result;
+      } finally {
+        call.release();
+      }
+    };
+    const store = this.routingOf(key, true);
+    // The same records as the agent's own writes show them.
+    const saved = this.routingOf(key);
+    let diagnostics: { entry: object; made: Promise<string> } | undefined;
+    const channelOf = async (call: Call) => {
+      call.check();
+      if (diagnostics?.entry !== call.entry) {
+        const made = (async () => {
+          const { binding } = call.entry;
+          const { identity } = call;
+          // Its owner makes it, so only on the owner's own connection, not
+          // one signed in as the agent.
+          if (!("viewer" in binding) || binding.viewer !== identity.owner)
+            throw new Error(
+              "Only the agent's owner's app keeps its diagnostics",
+            );
+          const channels = attentionChannels(binding.session, identity.owner);
+          if (!channels)
+            throw new Error("This community can't keep diagnostics");
+          const found = await channels.ensure(
+            "agent-diagnostics",
+            agentSubject(identity.pubkey),
+            `${identity.name} diagnostics`,
+            call.signal,
+          );
+          call.check();
+          if (!found.members?.includes(identity.pubkey)) {
+            const added = await channels.addMember(
+              found.id,
+              identity.pubkey,
+              call.signal,
+            );
+            if (added.status === "failed")
+              throw new Error(
+                `The agent couldn't join its diagnostics channel: ${added.error}`,
+              );
+          }
+          return found.id;
+        })();
+        diagnostics = { entry: call.entry, made };
+        // A failure is tried again on the next call.
+        made.catch(() => {
+          if (diagnostics?.made === made) diagnostics = undefined;
+        });
+      }
+      const id = await diagnostics.made;
+      call.check();
+      return id;
+    };
+    return Object.freeze({
+      read: (signal) => using(signal, () => store.read()),
+      diagnosticsChannel: (signal) => using(signal, channelOf),
+      migrate: async (watchId, route, signal) => {
+        const slug = routeSlug(`watch/${String(watchId)}`);
+        const value = { ...route, type: "route" } as RouteValue;
+        if (slugKind(slug) !== "route")
+          throw new Error("A watch id is 1-64 visible ASCII characters");
+        if (
+          !value.choice ||
+          value.migrated !== true ||
+          typeof value.classifier_hash !== "string"
+        )
+          throw new Error(
+            "A migrated route is a choice with migrated and classifier_hash",
+          );
+        const invalid = valueProblem(slug, value);
+        if (invalid) throw new Error(`${slug}: ${invalid}`);
+        // Its options are exactly turn and drop (NIP-AP "Classifier
+        // migration"): the classifier's yes and no.
+        if (Object.keys(value.choice.options).sort().join() !== "drop,turn")
+          throw new Error(
+            "A migrated route chooses between turn and drop, and nothing else",
+          );
+        return using(signal, async (call) => {
+          // The watch as the agent's Attention has it now: only its current
+          // classifier migrates.
+          const classifierOf = (
+            attention: Readonly<Record<string, AttentionObject>>,
+          ) => {
+            const watch = attention[`watch/${watchId}`]?.value;
+            return watch && (watch.type === "event" || watch.type === "source")
+              ? { watch, classifier: watch.classifier }
+              : { watch, classifier: undefined };
+          };
+          const now = classifierOf(this.records[key]?.attention ?? EMPTY);
+          if (!now.watch)
+            return {
+              written: false as const,
+              reason: "the agent has no such watch here",
+            };
+          if (!now.classifier)
+            return {
+              written: false as const,
+              reason: "its watch has no classifier to migrate",
+            };
+          const text = JSON.stringify(canonical(now.classifier));
+          if ((await classifierHash(now.classifier)) !== value.classifier_hash)
+            return {
+              written: false as const,
+              reason:
+                "its watch's classifier is not the one this route was built from",
+            };
+          let reason: string | undefined;
+          const written = await store.update(
+            slug,
+            (current, problem, context) => {
+              reason = undefined;
+              if (problem !== undefined) {
+                reason = `its route is stored in a form this app can't use (${problem})`;
+                return undefined;
+              }
+              // Checked where the change is decided: over the Attention read
+              // right before it is sent.
+              const latest = classifierOf(
+                context?.attention ?? EMPTY,
+              ).classifier;
+              if (!latest || JSON.stringify(canonical(latest)) !== text) {
+                reason = "its watch's classifier changed meanwhile";
+                return undefined;
+              }
+              if (!current) return value;
+              const route = current.value as RouteValue;
+              if (route.migrated !== true) {
+                reason = "its route is the agent's or its owner's own";
+                return undefined;
+              }
+              if (route.classifier_hash === value.classifier_hash) {
+                reason = "its route is already migrated from this classifier";
+                return undefined;
+              }
+              return value;
+            },
+            // It decides from the record it is given, so it decides again
+            // over a newer one.
+            { retry: true, check: call.check },
+          );
+          return written.changed
+            ? { written: true as const, head: written.head }
+            : {
+                written: false as const,
+                reason: reason ?? "there is nothing to change",
+              };
+        });
+      },
+      // Posted only while the agent's routing settings have telemetry on.
+      diagnose: async (diagnostic, signal) => {
+        // A malformed diagnostic fails whether or not telemetry is on.
+        const template = (channel: string) =>
+          diagnosticTemplate(channel, diagnostic);
+        template("");
+        return using(signal, async (call) => {
+          // On only when the relay's set and the agent's own saved settings
+          // agree: a telemetry:false it saved holds before the set echoes it.
+          const telemetry = async () =>
+            (await store.read()).settings?.value.telemetry === true &&
+            (await saved.read()).settings?.value.telemetry === true;
+          if (!(await telemetry())) return undefined;
+          const channel = await channelOf(call);
+          // Making the channel can take a while: telemetry may be off by
+          // now, or the controller another, so both are read again.
+          if (!(await telemetry())) return undefined;
+          call.check();
+          const { identity, native } = call;
+          const event = await native.publish(identity, template(channel));
+          return event.id;
+        });
+      },
+    });
+  }
   /** Calls Buzz tool `name` as the agent for a controller deciding a wake. */
   async #controllerTool(
     key: AgentKey,
@@ -9475,6 +9870,8 @@ export class AgentsService extends Service implements Agents {
           ),
         artifactSync: session.artifactSync,
         sync: (filter) => session.artifacts.sync(filter),
+        // A function runs only from a revision the agent or its owner signed.
+        trust: { agent: identity.pubkey, owner: identity.owner },
         follow: (channel, changed, revoked) =>
           session.artifacts.follow([channel], changed, () => revoked()),
         changed: (set) =>
@@ -9556,6 +9953,7 @@ export class AgentsService extends Service implements Agents {
     return {
       attention: entry.relay,
       io: {
+        trust: { agent: identity.pubkey, owner: identity.owner },
         read,
         send:
           writer === "owner" && artifacts
