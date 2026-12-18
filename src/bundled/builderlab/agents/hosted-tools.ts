@@ -84,7 +84,7 @@ export function createHostedTools(
     async publish({ signal, ...input }) {
       // Resolved once: a retry must not move to another server.
       const client = clientFor(input.community);
-      const until = Date.now() + CALL_DEADLINE_MS;
+      const until = performance.now() + CALL_DEADLINE_MS;
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
         try {
           return await client.publishToolMessage(input, signal);
@@ -92,7 +92,10 @@ export function createHostedTools(
           signal.throwIfAborted();
           // An unconfirmed post may be up already. Failing now would let the
           // agent send it again as a new call; the same operation posts once.
-          if (!isRetryableAgentRead(error) || Date.now() + delay >= until)
+          if (
+            !isRetryableAgentRead(error) ||
+            performance.now() + delay >= until
+          )
             throw error;
         }
         await sleep(delay, signal);
@@ -119,7 +122,10 @@ export function createHostedTools(
           channels: RelaySession["channels"];
           activity: Readonly<{ activate(): () => void }>;
           signal: AbortSignal;
+          /** Wall time, to compare with relay timestamps. */
           since: number;
+          /** The same moment as a `performance.now()` time. */
+          began: number;
         }>
       | undefined;
     let controller: AbortController | undefined;
@@ -159,7 +165,7 @@ export function createHostedTools(
       )
         return false;
       const now = Date.now();
-      if (now - active.since < CALL_DEADLINE_MS) return true;
+      if (performance.now() - active.began < CALL_DEADLINE_MS) return true;
       // A tool can stay pending after its signal stopped it. Only a run of
       // this scope whose call can still be settled keeps the loop alive.
       for (const [key, state] of running)
@@ -444,6 +450,7 @@ export function createHostedTools(
             activity: next.agentActivity,
             signal: controller.signal,
             since: Date.now(),
+            began: performance.now(),
           };
           stopActivity = next.agentActivity.subscribe(sync);
         }

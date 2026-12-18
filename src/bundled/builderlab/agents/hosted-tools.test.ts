@@ -412,6 +412,10 @@ it("does not start a call that timed out, and stops a tool at the call's deadlin
   const stop = h.start();
   await vi.advanceTimersByTimeAsync(0);
   expect(h.callHostedTool).not.toHaveBeenCalled();
+  // A correction of the device's clock does not move a call's deadline.
+  const mono = performance.now();
+  vi.setSystemTime(Date.now() + 3_600_000);
+  expect(performance.now()).toBe(mono);
   await vi.advanceTimersByTimeAsync(2000);
   expect(h.callHostedTool).toHaveBeenCalledTimes(1);
   expect(stopped?.aborted).toBe(false);
