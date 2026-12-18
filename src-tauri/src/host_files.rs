@@ -1124,10 +1124,11 @@ fn ownership_lock(root: &Path, create: bool, inspect: bool) -> Result<ManagedLoc
     );
     let lock = match create.then(|| managed_windows::create_file(&dir, LOCK_NAME, access, share)) {
         Some(Ok(file)) => file,
-        Some(Err(e)) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.to_string()),
-        _ => {
-            managed_windows::open_file(&dir, LOCK_NAME, access, share).map_err(|e| e.to_string())?
+        Some(Err(e)) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("Managed storage lock create failed: {e}"))
         }
+        _ => managed_windows::open_file(&dir, LOCK_NAME, access, share)
+            .map_err(|e| format!("Managed storage lock open failed: {e}"))?,
     };
     let object = managed_windows::object(&lock).map_err(|e| e.to_string())?;
     if object.directory() || object.links != 1 || object.size != 0 {

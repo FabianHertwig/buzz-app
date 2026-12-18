@@ -372,7 +372,7 @@ pub(crate) fn boundary(path: &Path) -> Result<File, String> {
         .share_mode(ROOT_SHARE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Managed storage folder open failed: {e}"))?;
     verify_directory(&file)?;
     if !current(&file, path) {
         return Err("Managed storage path contains a link or alias".into());
@@ -403,19 +403,22 @@ pub(crate) fn root(
             descriptor,
         )
     };
+    let failed = |step: &str, status| {
+        format!(
+            "Managed storage root {step} failed: {}",
+            status_error(status)
+        )
+    };
     let (file, created) = match descriptor {
         Some(descriptor) => match open(FILE_CREATE, Some(descriptor)) {
             Ok(file) => (file, true),
             Err(STATUS_OBJECT_NAME_COLLISION) => (
-                open(FILE_OPEN, None).map_err(|s| status_error(s).to_string())?,
+                open(FILE_OPEN, None).map_err(|s| failed("reopen", s))?,
                 false,
             ),
-            Err(status) => return Err(status_error(status).to_string()),
+            Err(status) => return Err(failed("create", status)),
         },
-        None => (
-            open(FILE_OPEN, None).map_err(|s| status_error(s).to_string())?,
-            false,
-        ),
+        None => (open(FILE_OPEN, None).map_err(|s| failed("open", s))?, false),
     };
     verify_directory(&file)?;
     Ok((file, created))
