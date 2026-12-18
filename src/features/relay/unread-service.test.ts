@@ -42,7 +42,6 @@ const ALLOWED_ENUM_STRINGS: Readonly<Record<string, readonly string[]>> = {
   mode: ["shadow", "on"],
   relay: ["unsupported", "empty", "loading", "ready", "stale"],
   carryover: ["held", "done"],
-  "health.timing.relayStart": ["fill", "since"],
 };
 
 function assertOnlyEnumsAndNumbers(value: unknown, path = ""): void {

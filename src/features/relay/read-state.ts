@@ -54,7 +54,6 @@ import {
   type ReadStateStorage,
   type UnreadJournal,
 } from "./read-state-storage";
-import { freezeArray } from "../../shared/freeze-array";
 import {
   LARGE_READ_DEADLINE_MS,
   type Priority,
@@ -420,13 +419,6 @@ export function createReadState({
   let failedRevision: number | undefined;
   /** Sends the relay proved it did not take since it last accepted one. */
   let notSent = 0;
-  /** Round-trip times (ms) for confirmed NIP-RS read-state publishes. */
-  const publishSamples: number[] = [];
-  const PUBLISH_SAMPLES_MAX = 200;
-  const perfNow = () =>
-    typeof performance !== "undefined" && typeof performance.now === "function"
-      ? performance.now()
-      : Date.now();
   let resend: number | undefined;
   /** `timer` is an automatic resend, which a stream drop cancels. */
   let resending = false;
@@ -1909,7 +1901,6 @@ export function createReadState({
     }
     // An automatic resend keeps showing the refusal until a send is accepted.
     if (!notSent) health({ status: "pending", error: undefined });
-    const publishStartedAt = perfNow();
     let expired = false;
     try {
       await host.publish(pending.event, signal);
@@ -1980,8 +1971,6 @@ export function createReadState({
         acceptedRevision: Math.max(current.acceptedRevision, pending.revision),
       };
     });
-    publishSamples.push(Math.max(0, Math.round(perfNow() - publishStartedAt)));
-    if (publishSamples.length > PUBLISH_SAMPLES_MAX) publishSamples.shift();
     health({
       status:
         saved.revision > saved.acceptedRevision ? "pending" : "reconciled",
@@ -2559,8 +2548,6 @@ export function createReadState({
           resumed || closed || generation !== epoch ? undefined : refresh(),
         );
     },
-    /** Rolling confirmed publish-to-observation round-trip times (ms). */
-    publishSamples: () => freezeArray([...publishSamples]),
     dispose() {
       closed = true;
       epoch++;

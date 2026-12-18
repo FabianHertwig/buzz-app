@@ -11,7 +11,6 @@ import {
   totals,
 } from "./activity-relay-fixture";
 import {
-  aggregateShadowHealth,
   compareUnread,
   createShadowComparer,
   createShadowReportRegistry,
@@ -1216,65 +1215,32 @@ it("groups shadow reports per communityOrigin and keeps per-community health mon
   expect(registry.communities()[1]?.health.writes.applied).toBe(13);
   expect(registry.communities()[1]?.health.reads.since).toBe(6);
 
+  const combined = registry.snapshot();
+  const recent = registry.recentMismatches();
+  const beta = registry.communities()[1];
+  const read = vi.fn(() => registry.communities());
+  const unsubscribe = registry.subscribe(read);
   stopAlpha();
+  expect(read).toHaveLastReturnedWith([beta]);
+  expect(registry.communities()[0]).toBe(beta);
+  expect(registry.snapshot()).toBe(combined);
+  expect(registry.recentMismatches()).toBe(recent);
+
+  // The successor can register before the previous session retires.
+  const stopSuccessor = registry.register(
+    makeOriginSource("wss://beta.example.org", "ready", "done", 2, 1),
+  );
+  expect(registry.communities()[0]?.health.writes.applied).toBe(15);
   stopBeta2();
+  expect(registry.communities()[0]?.health.writes.applied).toBe(15);
+  expect(registry.communities()[0]?.health.settleMs.count).toBe(1);
+  unsubscribe();
+  const stopTransient = registry.register(
+    makeOriginSource("wss://beta.example.org", "ready", "done", 1, 1),
+  );
+  stopTransient();
+  expect(registry.communities()[0]?.health.writes.applied).toBe(16);
+  stopSuccessor();
   expect(registry.communities()).toEqual([]);
   registry.dispose();
-});
-
-it("aggregates NIP-RS vs relay timing stats across sessions", () => {
-  const health = aggregateShadowHealth(
-    [
-      {
-        writes: {
-          applied: 1,
-          blocked: 0,
-          invalid: 0,
-          unknown: 0,
-          held: 0,
-          dropped: 0,
-        },
-        reads: { since: 2, fill: 0, reset: 0, failures: 0, retryAfter: 0 },
-        settleSamples: [100],
-        readSamples: [40, 80],
-        firstReadyMs: 120,
-        firstReadyKind: "since",
-      },
-      {
-        writes: {
-          applied: 1,
-          blocked: 0,
-          invalid: 0,
-          unknown: 0,
-          held: 0,
-          dropped: 0,
-        },
-        reads: { since: 0, fill: 1, reset: 0, failures: 0, retryAfter: 0 },
-        settleSamples: [200],
-        readSamples: [160],
-        firstReadyMs: 310,
-        firstReadyKind: "fill",
-      },
-    ],
-    [
-      {
-        nipRsReadyMs: 450,
-        nipRsCalcSamples: [1.5, 4.5],
-        nipRsPublishSamples: [300],
-      },
-      {
-        nipRsReadyMs: 920,
-        nipRsCalcSamples: [9.5],
-        nipRsPublishSamples: [500, 900],
-      },
-    ],
-  );
-  expect(health.timing).toEqual({
-    relayReadyMs: 310,
-    relayStart: "fill",
-    nipRsReadyMs: 920,
-    relayReadMs: { count: 3, p50: 80, p95: 160 },
-    nipRsCalcMs: { count: 3, p50: 4.5, p95: 9.5 },
-    nipRsPublishMs: { count: 3, p50: 500, p95: 900 },
-  });
 });

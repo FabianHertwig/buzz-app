@@ -221,34 +221,11 @@ export function sumShadowSummaries(
 
 export type ShadowRelayStatus = "unsupported" | ActivityStatus;
 export type ShadowCarryoverStatus = "held" | "done";
-export type ShadowRelayStartKind = "fill" | "since";
-
-export type ShadowLatencyStats = Readonly<{
-  count: number;
-  p50: number;
-  p95: number;
-}>;
-
-export type ShadowTiming = Readonly<{
-  relayReadyMs?: number;
-  relayStart?: ShadowRelayStartKind;
-  nipRsReadyMs?: number;
-  relayReadMs: ShadowLatencyStats;
-  nipRsCalcMs: ShadowLatencyStats;
-  nipRsPublishMs: ShadowLatencyStats;
-}>;
-
-export type ShadowTimingSamples = Readonly<{
-  nipRsReadyMs?: number;
-  nipRsCalcSamples?: readonly number[];
-  nipRsPublishSamples?: readonly number[];
-}>;
 
 export type ShadowHealth = Readonly<{
   writes: ActivityHealthSnapshot["writes"];
   reads: ActivityHealthSnapshot["reads"];
-  settleMs: ShadowLatencyStats;
-  timing?: ShadowTiming;
+  settleMs: Readonly<{ count: number; p50: number; p95: number }>;
 }>;
 
 const ZERO_WRITES: ActivityHealthSnapshot["writes"] = {
@@ -280,65 +257,14 @@ function sumCounts<T extends Record<string, number>>(
   return total as T;
 }
 
-function summarizeLatency(raw: readonly number[]): ShadowLatencyStats {
-  const samples = [...raw].sort((a, b) => a - b);
-  const percentile = (p: number) =>
-    samples[Math.max(0, Math.ceil((p / 100) * samples.length) - 1)] ?? 0;
-  return Object.freeze({
-    count: samples.length,
-    p50: percentile(50),
-    p95: percentile(95),
-  });
-}
-
 export function aggregateShadowHealth(
   snapshots: readonly ActivityHealthSnapshot[],
-  timingSamples: readonly ShadowTimingSamples[] = [],
 ): ShadowHealth {
-  const hasTiming =
-    timingSamples.length > 0 ||
-    snapshots.some(
-      (snap) =>
-        snap.readSamples !== undefined ||
-        snap.firstReadyMs !== undefined ||
-        snap.firstReadyKind !== undefined,
-    );
-  let timing: ShadowTiming | undefined;
-  if (hasTiming) {
-    const relayReadyValues = snapshots.flatMap((snap) =>
-      snap.firstReadyMs !== undefined ? [snap.firstReadyMs] : [],
-    );
-    const nipRsReadyValues = timingSamples.flatMap((sample) =>
-      sample.nipRsReadyMs !== undefined ? [sample.nipRsReadyMs] : [],
-    );
-    const relayStart: ShadowRelayStartKind | undefined = snapshots.some(
-      (snap) => snap.firstReadyKind === "fill",
-    )
-      ? "fill"
-      : snapshots.some((snap) => snap.firstReadyKind === "since")
-        ? "since"
-        : undefined;
-    timing = Object.freeze({
-      ...(relayReadyValues.length > 0
-        ? { relayReadyMs: Math.max(...relayReadyValues) }
-        : {}),
-      ...(relayStart ? { relayStart } : {}),
-      ...(nipRsReadyValues.length > 0
-        ? { nipRsReadyMs: Math.max(...nipRsReadyValues) }
-        : {}),
-      relayReadMs: summarizeLatency(
-        snapshots.flatMap((snap) => [...(snap.readSamples ?? [])]),
-      ),
-      nipRsCalcMs: summarizeLatency(
-        timingSamples.flatMap((sample) => [...(sample.nipRsCalcSamples ?? [])]),
-      ),
-      nipRsPublishMs: summarizeLatency(
-        timingSamples.flatMap((sample) => [
-          ...(sample.nipRsPublishSamples ?? []),
-        ]),
-      ),
-    });
-  }
+  const samples = snapshots
+    .flatMap((snap) => [...snap.settleSamples])
+    .sort((a, b) => a - b);
+  const percentile = (p: number) =>
+    samples[Math.max(0, Math.ceil((p / 100) * samples.length) - 1)] ?? 0;
   return Object.freeze({
     writes: Object.freeze(
       sumCounts(
@@ -352,10 +278,11 @@ export function aggregateShadowHealth(
         snapshots.map((snap) => snap.reads),
       ),
     ),
-    settleMs: summarizeLatency(
-      snapshots.flatMap((snap) => [...snap.settleSamples]),
-    ),
-    ...(timing ? { timing } : {}),
+    settleMs: Object.freeze({
+      count: samples.length,
+      p50: percentile(50),
+      p95: percentile(95),
+    }),
   });
 }
 
@@ -379,7 +306,6 @@ export type ShadowSessionReport = Readonly<{
   carryover: ShadowCarryoverStatus;
   summary: ShadowSummary;
   health?: ActivityHealthSnapshot;
-  timing?: ShadowTimingSamples;
   recentMismatches?: readonly ShadowDiagnosticMismatch[];
 }>;
 
@@ -455,13 +381,10 @@ function buildReport(
         ? "done"
         : "held",
     ...sumShadowSummaries(entries.map((entry) => entry.summary)),
-    health: aggregateShadowHealth(
-      [
-        retiredHealth,
-        ...entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
-      ],
-      entries.flatMap((entry) => (entry.timing ? [entry.timing] : [])),
-    ),
+    health: aggregateShadowHealth([
+      retiredHealth,
+      ...entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
+    ]),
   });
 }
 
@@ -472,61 +395,46 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
   const listeners = createListeners();
   const retiredAll = createRetiredCounters();
   const retiredByOrigin = new Map<string, RetiredCounters>();
+  const snapshots = new Map<ShadowSessionSource, ShadowSessionReport>();
+  const reports = new Map<string, ShadowCommunityReport>();
   let current: ShadowReport | undefined;
-  let currentCommunities: readonly ShadowCommunityReport[] = freezeArray([]);
+  let currentCommunities: readonly ShadowCommunityReport[] | undefined;
   let recent: readonly ShadowDiagnosticMismatch[] = freezeArray([]);
+  let aggregateDirty = false;
+  let recentDirty = false;
 
-  const recompute = () => {
+  // Notify even when the aggregate masks a community change. Only readers
+  // pay for copying samples, computing percentiles or sorting mismatches.
+  const invalidate = (source: ShadowSessionSource) => {
     if (closed) return;
-    const entries = [...sources.keys()].map((source) => source.snapshot());
-    const next: ShadowReport | undefined = entries.length
-      ? buildReport(entries, retiredAll)
-      : undefined;
-    const grouped = new Map<string, ShadowSessionReport[]>();
-    for (const entry of entries) {
-      const origin = entry.communityOrigin ?? "";
-      const list = grouped.get(origin);
-      if (list) list.push(entry);
-      else grouped.set(origin, [entry]);
-    }
-    const nextCommunities = freezeArray(
-      [...grouped.entries()]
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([origin, groupEntries]) => {
-          const base = buildReport(
-            groupEntries,
-            retiredByOrigin.get(origin) ?? createRetiredCounters(),
-          );
-          return Object.freeze(
-            origin ? { ...base, communityOrigin: origin } : { ...base },
-          );
-        }),
-    );
-    const nextRecent = freezeArray(
-      entries
-        .flatMap((entry) => entry.recentMismatches ?? [])
-        .sort((a, b) => b.at - a.at)
-        .slice(0, SHADOW_RECENT_MAX),
-    );
-    if (
-      same(current, next) &&
-      same(currentCommunities, nextCommunities) &&
-      same(recent, nextRecent)
-    )
-      return;
-    current = next;
-    currentCommunities = nextCommunities;
-    recent = nextRecent;
+    const previous = snapshots.get(source);
+    if (previous) reports.delete(previous.communityOrigin ?? "");
+    snapshots.delete(source);
+    currentCommunities = undefined;
+    aggregateDirty = true;
+    recentDirty = true;
     listeners.emit();
   };
+
+  const entries = () =>
+    Array.from(sources.keys(), (source) => {
+      let entry = snapshots.get(source);
+      if (!entry) {
+        entry = source.snapshot();
+        snapshots.set(source, entry);
+        // A newly registered session may overlap an existing origin.
+        reports.delete(entry.communityOrigin ?? "");
+      }
+      return entry;
+    });
 
   return {
     register(source) {
       if (closed) return () => {};
       sources.get(source)?.();
-      const stop = source.subscribe(recompute);
+      const stop = source.subscribe(() => invalidate(source));
       sources.set(source, stop);
-      recompute();
+      invalidate(source);
       return () => {
         if (sources.get(source) !== stop) return;
         sources.delete(source);
@@ -536,6 +444,8 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
           addRetiredHealth(retiredAll, snap.health);
           if (snap.health) {
             const origin = snap.communityOrigin ?? "";
+            // The source may have joined and left between two reads.
+            reports.delete(origin);
             let bucket = retiredByOrigin.get(origin);
             if (!bucket) {
               bucket = createRetiredCounters();
@@ -544,12 +454,58 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
             addRetiredHealth(bucket, snap.health);
           }
         }
-        recompute();
+        invalidate(source);
       };
     },
-    snapshot: () => current,
-    communities: () => currentCommunities,
-    recentMismatches: () => recent,
+    snapshot() {
+      if (aggregateDirty) {
+        const next = sources.size
+          ? buildReport(entries(), retiredAll)
+          : undefined;
+        if (!same(current, next)) current = next;
+        aggregateDirty = false;
+      }
+      return current;
+    },
+    communities() {
+      if (currentCommunities) return currentCommunities;
+      const grouped = new Map<string, ShadowSessionReport[]>();
+      for (const entry of entries()) {
+        const origin = entry.communityOrigin ?? "";
+        const list = grouped.get(origin);
+        if (list) list.push(entry);
+        else grouped.set(origin, [entry]);
+      }
+      const rows = [...grouped]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([origin, group]) => {
+          const cached = reports.get(origin);
+          if (cached) return cached;
+          const base = buildReport(
+            group,
+            retiredByOrigin.get(origin) ?? createRetiredCounters(),
+          );
+          const report = origin
+            ? Object.freeze({ ...base, communityOrigin: origin })
+            : base;
+          reports.set(origin, report);
+          return report;
+        });
+      // This shared array crosses the bundled plugin boundary.
+      currentCommunities = Object.freeze(rows);
+      return currentCommunities;
+    },
+    recentMismatches() {
+      if (recentDirty) {
+        const next = entries()
+          .flatMap((entry) => entry.recentMismatches ?? [])
+          .sort((a, b) => b.at - a.at)
+          .slice(0, SHADOW_RECENT_MAX);
+        if (!same(recent, next)) recent = freezeArray(next);
+        recentDirty = false;
+      }
+      return recent;
+    },
     subscribe: (listener) => (closed ? () => {} : listeners.add(listener)),
     dispose() {
       if (closed) return;
@@ -559,7 +515,9 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
       retiredByOrigin.clear();
       listeners.clear();
       current = undefined;
-      currentCommunities = freezeArray([]);
+      snapshots.clear();
+      reports.clear();
+      currentCommunities = undefined;
       recent = freezeArray([]);
     },
   };

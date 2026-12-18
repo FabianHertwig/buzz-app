@@ -70,9 +70,6 @@ export type ActivityHealthSnapshot = Readonly<{
     retryAfter: number;
   }>;
   settleSamples: readonly number[];
-  readSamples?: readonly number[];
-  firstReadyMs?: number;
-  firstReadyKind?: "fill" | "since";
 }>;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
@@ -486,11 +483,6 @@ export class ActivityStore {
   };
   /** Dispatch-to-answer times of the batches that applied a `mark_through`. */
   private readonly settleSamples: number[] = [];
-  /** Round-trip times of successful `GET /me/activity` (`fill` and `since`) reads. */
-  private readonly readSamples: number[] = [];
-  private readonly createdAt: number;
-  private firstReadyMs: number | undefined;
-  private firstReadyKind: "fill" | "since" | undefined;
   /** Monotonic counter incremented whenever health metrics (write outcomes,
    * read counts, held queue, or settle samples) change, so subscribers can
    * detect health updates in O(1) without calling `snapshot()`. */
@@ -513,7 +505,6 @@ export class ActivityStore {
     this.host = host;
     this.storage = storage;
     this.now = now ?? Date.now;
-    this.createdAt = this.now();
     this.random = random ?? Math.random;
     this.postWriteSyncDebounceMs = Math.max(0, postWriteSyncDebounceMs);
     const flags = loadFlags(storage.flags);
@@ -649,13 +640,6 @@ export class ActivityStore {
       }),
       reads: Object.freeze({ ...this.readCounts }),
       settleSamples: freezeArray([...this.settleSamples]),
-      readSamples: freezeArray([...this.readSamples]),
-      ...(this.firstReadyMs !== undefined
-        ? { firstReadyMs: this.firstReadyMs }
-        : {}),
-      ...(this.firstReadyKind !== undefined
-        ? { firstReadyKind: this.firstReadyKind }
-        : {}),
     });
   }
 
@@ -869,18 +853,9 @@ export class ActivityStore {
       if (this.closed || epoch !== this.epoch) return;
     }
     try {
-      const readStartedAt = this.now();
       const { list, sinceSeq, readSeq, page } = await this.readOnce(this.list);
       // Cleared or closed meanwhile: this read was for what came before.
       if (this.closed || epoch !== this.epoch) return;
-      const readFinishedAt = this.now();
-      this.readSamples.push(Math.max(0, readFinishedAt - readStartedAt));
-      if (this.readSamples.length > SETTLE_SAMPLES_MAX)
-        this.readSamples.shift();
-      if (this.firstReadyKind === undefined) {
-        this.firstReadyKind = page ? "since" : "fill";
-        this.firstReadyMs = Math.max(0, readFinishedAt - this.createdAt);
-      }
       this.list = list;
       if (page) {
         // Removed keys keep their `readSeq` too, so a slower POST echo cannot
