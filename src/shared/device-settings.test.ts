@@ -289,36 +289,42 @@ it("hears a setting added while it joins its sources", () => {
     for (const listener of changes) listener();
   };
   const listeners = new Map<string, Set<() => void>>();
-  const setting = (key: string, eager = false) => {
+  const setting = (key: string) => {
     const own = new Set<() => void>();
     listeners.set(key, own);
     return addedSetting(key, {
       ...fake().setting,
       subscribe: (listener) => {
         own.add(listener);
-        if (eager) listener();
         return () => void own.delete(listener);
       },
     });
   };
-  // A calls back as it is joined; that callback adds B.
-  added.add(setting("example.a", true));
-  const settings = createDeviceSettings([size], source);
-  let first = true;
+  // A, as it is joined, calls back, adds B and changes B before B is joined.
+  let settings: { set: (key: string, value: SettingValue) => unknown };
+  added.add(
+    addedSetting("example.a", {
+      ...fake().setting,
+      subscribe: (listener) => {
+        listeners.set("example.a", new Set([listener]));
+        listener();
+        added.add(setting("example.b"));
+        announce();
+        settings.set("example.b", "two");
+        return () => void listeners.get("example.a")?.clear();
+      },
+    }),
+  );
+  const created = createDeviceSettings([size], source);
+  settings = created;
   let seen: unknown;
+  // The listener is told once, after the join, and sees B's latest value.
   const heard = vi.fn(() => {
-    if (first) {
-      first = false;
-      added.add(setting("example.b"));
-      announce();
-      // B changes before it is joined: the listener must still learn of it.
-      settings.set("example.b", "two");
-      return;
-    }
-    seen = settings.get("example.b").value;
+    seen = created.get("example.b").value;
   });
-  const stop = settings.subscribe(heard);
+  const stop = created.subscribe(heard);
   expect(seen).toBe("two");
+  expect(heard).toHaveBeenCalledTimes(1);
   expect(listeners.get("example.a")?.size).toBe(1);
   expect(listeners.get("example.b")?.size).toBe(1);
   const before = heard.mock.calls.length;
@@ -328,6 +334,39 @@ it("hears a setting added while it joins its sources", () => {
   expect(listeners.get("example.a")?.size).toBe(0);
   expect(listeners.get("example.b")?.size).toBe(0);
   expect(changes.size).toBe(0);
+});
+
+it("tells the listener after joining when a source calls back and changes a later one first", () => {
+  // A and B are added in that order; A calls back as it is joined, then
+  // changes B before B has a listener.
+  let b: SettingValue = "one";
+  let set = (_key: string, _value: SettingValue): unknown => undefined;
+  const a = addedSetting("example.a", {
+    ...fake().setting,
+    subscribe: (listener) => {
+      listener();
+      set("example.b", "two");
+      return () => {};
+    },
+  });
+  const later = addedSetting("example.b", {
+    ...fake().setting,
+    read: () => ({ value: b }),
+    write: (next) => {
+      b = next;
+    },
+  });
+  const settings = createDeviceSettings([size], {
+    entries: () => [a, later],
+    subscribe: () => () => {},
+  });
+  set = settings.set;
+  const seen: unknown[] = [];
+  const stop = settings.subscribe(() =>
+    seen.push(settings.get("example.b").value),
+  );
+  expect(seen).toEqual(["two"]);
+  stop();
 });
 
 it("stops joining, and reports it, when added settings never settle, across every subscription", async () => {

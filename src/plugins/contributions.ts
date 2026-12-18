@@ -65,7 +65,9 @@ export function createContributions<T extends { id: string }>(root: Context) {
     )
       return;
     ready = Object.freeze(next);
-    for (const listener of listeners) listener();
+    // A copy: a listener that subscribes again mid-dispatch hears the next
+    // change, not this one over and over.
+    for (const listener of [...listeners]) listener();
   };
   root.effect(() => root.pluginStatus.subscribe(publish));
   return {

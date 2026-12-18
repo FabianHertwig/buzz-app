@@ -320,7 +320,7 @@ export function createDeviceSettings<const K extends string>(
           if (joined.has(subscribe)) continue;
           let stop: unknown;
           try {
-            stop = subscribe(call);
+            stop = subscribe(heard);
           } catch (error) {
             // Buzz's own settings must be heard: the caller learns at once.
             if (core.has(subscribe)) throw error;
@@ -343,6 +343,12 @@ export function createDeviceSettings<const K extends string>(
       let joining = false;
       let stale = false;
       let untold = false;
+      // A source that calls back mid-join, even before the sources after it
+      // are joined, is told after the join too.
+      const heard = () => {
+        if (joining) untold = true;
+        else call();
+      };
       // `first`: a new subscription always joins once, so Buzz's own
       // settings are heard even when the budget is spent.
       const refresh = (first = false) => {

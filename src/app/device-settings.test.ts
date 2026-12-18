@@ -702,3 +702,50 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
   await root.fiber.dispose();
   appearance.dispose();
 });
+
+it("tells a subscriber that subscribes again on each change once per registration", async () => {
+  const appearance = createAppearance(window);
+  const root = new Context();
+  const scopes = new Map<string, CordisContext>();
+  const runtime = new PluginRuntime(root, async ({ manifest }) => ({
+    apply: (ctx) => void scopes.set(manifest.id, ctx),
+  }));
+  const { settings } = provideDeviceSettings(root, appearance);
+  runtime.reconcile([
+    {
+      manifest: { id: "example.rows", name: "Rows", apiVersion: 1 as const },
+      source: "external" as const,
+      enabled: true,
+      revision: "one",
+      previous: null,
+      reloadable: true,
+      error: null,
+    },
+  ]);
+  await vi.waitFor(() => expect(scopes.size).toBe(1));
+  // Rebuilds its subscription whenever it hears a change, as a component
+  // whose effect depends on the settings might. Bounded, so a regression
+  // fails rather than hangs.
+  let heard = 0;
+  let stop = () => {};
+  const onChange = () => {
+    heard += 1;
+    if (heard > 50) return;
+    stop();
+    stop = settings.subscribe(onChange);
+  };
+  stop = settings.subscribe(onChange);
+  scopes
+    .get("example.rows")
+    ?.reflect.get("deviceSettings")
+    .register({
+      id: "compact",
+      description: "Compact rows.",
+      schema: { type: "boolean" },
+      read: () => ({ value: false }),
+      write: () => {},
+      subscribe: () => () => {},
+    });
+  expect(heard).toBe(1);
+  stop();
+});
