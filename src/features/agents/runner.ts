@@ -3568,13 +3568,13 @@ export class AgentRunners {
     await this.host.checkpoints.write(this.checkpoints);
   }
   /** The owner's mutes changed for the agents `heard` names: their parked
-   * work goes on, and muted-channels watches behind catch up. */
+   * work goes on as room allows, and muted-channels watches behind catch up. */
   mutesChanged(heard: (agent: Agent) => boolean) {
     for (const runner of this.runners.values()) {
       const agent = this.host.agent(runner.key);
       if (!agent || !heard(agent)) continue;
-      for (const job of runner.parked.splice(0))
-        this.submit(runner, agent, job);
+      runner.later.push(...runner.parked.splice(0));
+      this.admit(runner);
       void this.drain(runner);
     }
     this.catchUp(false);

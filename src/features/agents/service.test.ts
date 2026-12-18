@@ -12982,7 +12982,7 @@ describe("a classified muted-channels watch", () => {
     expect(f.run).not.toHaveBeenCalled();
   });
 
-  it("parks its job for the mutes without holding up another classified watch", {
+  it("parks its jobs for the mutes without holding up another classified watch, and resumes more than its Interest has room for", {
     timeout: 20_000,
   }, async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -13019,8 +13019,13 @@ describe("a classified muted-channels watch", () => {
       await vi.waitFor(() => expect(f.session.readRemote).toHaveBeenCalled(), {
         timeout: 10_000,
       });
-      // Heard live while its watch catches up, so it waits for that.
-      f.emit({ events: [event("m", { created_at: nowSeconds() })] });
+      // Heard live while its watch catches up, so they wait for that: more
+      // than the Interest's eight queue slots.
+      f.emit({
+        events: Array.from({ length: 9 }, (_, index) =>
+          event(`m${index}`, { created_at: nowSeconds() }),
+        ),
+      });
       await settle();
       f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
       read();
@@ -13034,8 +13039,13 @@ describe("a classified muted-channels watch", () => {
       await vi.waitFor(() => expect(f.run).toHaveBeenCalledOnce());
       expect(slugs(f.run)).toEqual(["watch/lobby"]);
       f.prefer({ status: "ready", data: { muted: [channel] } });
-      await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(2));
-      expect(slugs(f.run)).toEqual(["watch/lobby", "watch/muted"]);
+      await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(10), {
+        timeout: 10_000,
+      });
+      expect(slugs(f.run)).toEqual([
+        "watch/lobby",
+        ...Array(9).fill("watch/muted"),
+      ]);
     } finally {
       vi.useRealTimers();
     }
