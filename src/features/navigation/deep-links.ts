@@ -13,7 +13,6 @@ import { entityTarget } from "../repos/routes";
 import {
   movedOn,
   type Navigation,
-  type OpenAttempt,
   type OpenFailure,
   type OpenResult,
 } from "./controller";
@@ -275,9 +274,12 @@ export function bindDeepLinks(
             communityDestination(selected).url !== next.scope.communityOrigin)
             ? next.scope.communityOrigin
             : undefined;
-        const result = host.navigation.open(next);
-        routed = host.navigation.snapshot().attempt;
-        return result;
+        ownOpen = true;
+        try {
+          return host.navigation.open(next);
+        } finally {
+          ownOpen = false;
+        }
       };
       if (
         target.kind === "conversation" &&
@@ -332,8 +334,9 @@ export function bindDeepLinks(
   // Pings coalesce while a read is in flight; neither URLs nor waiting drains grow.
   let draining = false;
   let requested = false;
-  // The visit a held link's community lookup opened, and its community.
-  let routed: OpenAttempt | undefined;
+  // A held link's community lookup is opening it, and the community it
+  // opened it in.
+  let ownOpen = false;
   let routedOrigin: string | undefined;
   const drain = async () => {
     requested = true;
@@ -342,8 +345,16 @@ export function bindDeepLinks(
     try {
       while (requested && !closed) {
         requested = false;
-        routed = undefined;
-        const started = host.navigation.snapshot().attempt;
+        // Whether anyone moved on while the shell read: a visit reopening by
+        // itself, as it recovers on reconnect, or this queue's own lookup
+        // opening a link, isn't; any deliberate opening in between counts.
+        let attempt = host.navigation.snapshot().attempt;
+        let moved = false;
+        const stopFollowing = host.navigation.subscribe(() => {
+          const next = host.navigation.snapshot().attempt;
+          if (!ownOpen && movedOn(next, attempt)) moved = true;
+          attempt = next;
+        });
         const epoch = clientEpoch;
         const launch = !running;
         let urls: readonly string[];
@@ -353,15 +364,10 @@ export function bindDeepLinks(
           if (!closed)
             console.error("Could not read pending deep links", error);
           continue;
+        } finally {
+          stopFollowing();
         }
-        // A visit reopening by itself, as it recovers on reconnect, is no one
-        // moving on.
-        const current = host.navigation.snapshot().attempt;
-        if (
-          closed ||
-          (movedOn(current, started) && (!routed || movedOn(current, routed)))
-        )
-          continue;
+        if (closed || moved) continue;
         // Two ingress-only links name no destination; neither is held, bound
         // or rejected, and they follow different selection rules:
         // - Bare `buzz://` (Builderlab's "Open Buzz app") only asks for the

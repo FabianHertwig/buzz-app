@@ -1625,3 +1625,37 @@ it("keeps no dead ingress Retry after a community lookup handles the held link",
     t.stop();
   }
 });
+
+it("discards a held link after a deliberate reopen even if that visit then retries", async () => {
+  const l = lookups();
+  const t = harness(ready, [messageLink], l.messageLinks);
+  try {
+    await vi.waitFor(() => expect(l.routed).toHaveLength(1));
+    l.messageLinks.cancel.mockClear();
+    let deliver = () => {};
+    t.take.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          deliver = () => resolve([otherLink]);
+        }),
+    );
+    for (const fn of t.watchers) fn();
+    await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(2));
+    const before = t.controller.navigation.snapshot().attempt;
+    await t.host.navigation.open(before.entry.target);
+    const reopened = t.controller.navigation.snapshot().attempt;
+    expect(reopened.id).not.toBe(before.id);
+    expect(reopened.entry.id).toBe(before.entry.id);
+    const retry = t.controller.navigation.retry();
+    t.controller.complete(t.controller.navigation.snapshot().attempt, {
+      status: "opened",
+    });
+    await retry;
+    deliver();
+    await settle();
+    expect(l.routed.map(({ url }) => url)).toEqual([messageLink]);
+    expect(l.messageLinks.cancel).not.toHaveBeenCalled();
+  } finally {
+    t.stop();
+  }
+});
