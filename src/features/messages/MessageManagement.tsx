@@ -783,8 +783,8 @@ function EditMessageItems({
       ? !row.messageData && isThreadTitleLine(row)
       : canClaimThreadTitle(row));
   const TitleIcon = row.threadTitle ? ArrowsOutIcon : ArrowsInIcon;
-  const canEdit =
-    writable && own && editor?.current && lastEditableMessage(session, [row]);
+  const editable = writable && own && lastEditableMessage(session, [row]);
+  const canEdit = editable && editor?.current;
   const authorization =
     row.authorId !== session.viewer &&
     session.viewer &&
@@ -820,7 +820,8 @@ function EditMessageItems({
       )}
       {canToggleTitle && (
         <MenuItem
-          disabled={busy}
+          // A title edit copies the body, including edits awaiting recovery.
+          disabled={busy || !editable}
           onClick={async () => {
             management.report(undefined);
             try {

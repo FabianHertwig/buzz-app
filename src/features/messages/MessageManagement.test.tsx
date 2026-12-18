@@ -38,6 +38,7 @@ import { followUpRecovery } from "./follow-up-storage";
 import { readJournal, type ReadJournal } from "../relay/read-state-storage";
 import {
   OLD_EVENT_NOT_FOUND,
+  PublishNotSent,
   PublishRejected,
   type OutboxStorage,
   type OutgoingEvent,
@@ -432,6 +433,34 @@ async function edit() {
   expect(editor()).toHaveFocus();
   expect(screen.queryByRole("dialog", { name: "Edit message" })).toBeNull();
 }
+
+it("keeps a failed edit out of a later title change", async () => {
+  const h = await fixture();
+  await edit();
+  fill("Unpublished correction");
+  submit();
+  await waitFor(() => expect(h.publications).toHaveLength(1));
+  await act(async () =>
+    h.publication(0).result.reject(new PublishNotSent("Rate limited")),
+  );
+  const discard = await screen.findByRole("button", {
+    name: "Discard failed update",
+  });
+  expect(screen.getByText("Original message")).toBeVisible();
+  const actions = screen.getByRole("button", { name: "Message actions" });
+  fireEvent.click(actions);
+  const minimize = () => screen.findByRole("menuitem", { name: "Minimize" });
+  expect(await minimize()).toHaveAttribute("aria-disabled", "true");
+  fireEvent.keyDown(await minimize(), { key: "Escape" });
+  fireEvent.click(discard);
+  await waitFor(() => expect(discard).not.toBeInTheDocument());
+  fireEvent.click(actions);
+  fireEvent.click(await minimize());
+  await waitFor(() => expect(h.publications).toHaveLength(2));
+  const { event } = h.publication(1);
+  expect(event.tags).toContainEqual(["thread-title", "1"]);
+  expect(event.content).toBe("Original message");
+});
 
 it("minimizes a message and restores it from the title menu", async () => {
   const h = await fixture();
