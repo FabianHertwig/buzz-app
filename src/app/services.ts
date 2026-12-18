@@ -85,6 +85,7 @@ import type { HuddleStatus } from "../features/huddle/service";
 import { PanelsService } from "../features/panels/service";
 import { BackdropsService } from "../features/backdrops/service";
 import { NoticesService } from "../features/notices/service";
+import { TelemetryService } from "../features/telemetry/service";
 import { SubjectLiftService } from "../features/messages/subject-lift";
 import { createPluginUi } from "../features/plugin-ui/service";
 import { Context } from "@deepseek-ai/cordis";
@@ -184,6 +185,7 @@ export function createServices() {
   const panels = new PanelsService(ctx);
   const backdrops = new BackdropsService(ctx);
   const notices = new NoticesService(ctx);
+  new TelemetryService(ctx);
   new SubjectLiftService(ctx);
   const settings = deviceSettings(appearance);
   provideDeviceSettings(ctx, settings);
