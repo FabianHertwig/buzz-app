@@ -8,6 +8,7 @@ import {
   MESSAGE_TOKENS_TAG,
   MESSAGE_TOKENS_TEXT_TAG,
   messageTokenTags,
+  readMessageTokens,
   signedMessageTokenTags,
   tokensTextDigest,
 } from "./message-tokens";
@@ -25875,6 +25876,221 @@ it("sends no typing while a scheduled edit's chips come back, only for a real ke
   expect(typing).not.toHaveBeenCalled();
   h.fill("See #123: Draft now!");
   expect(typing).toHaveBeenCalledTimes(1);
+});
+
+/** A scheduled edit reopened formatted, as it is with Markdown as typed off,
+ * whose signed chip's label sits in `content`. */
+async function formattedScheduledEdit(content: string) {
+  const edit = vi.fn(async (..._args: unknown[]) => {});
+  const schedules = { schedules: [] };
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const h = mount();
+  h.retarget({
+    extensions: { tools: none, inline: none },
+    session: {
+      ...h.session,
+      messages: {
+        ...h.session.messages,
+        sendTemplate: (channelId: string, text: string) => ({
+          kind: 9,
+          content: text,
+          tags: [["h", channelId], ...signedMessageTokenTags(text)],
+        }),
+      },
+      scheduledSends: {
+        edit,
+        snapshot: () => schedules,
+        subscribe: () => () => {},
+        refresh: async () => {},
+        limits: { accepting: true },
+      },
+    } as unknown as RelaySession,
+  });
+  const issue = {
+    kind: "plugin" as const,
+    id: "i",
+    label: "#123: Draft",
+    owner: "example/docs",
+  };
+  const at = Math.floor(Date.now() / 1000) + 3600;
+  act(() =>
+    requestScheduledEdit({
+      id: "a".repeat(32),
+      eventId: "e",
+      createdAt: at - 3600,
+      generation: 1,
+      state: "pending",
+      sendAt: at,
+      channelId: "channel",
+      message: {
+        id: "m",
+        pubkey: "p",
+        created_at: at,
+        kind: 9,
+        tags: [["h", "channel"], ...messageTokenTags([issue])],
+        content,
+      },
+    }),
+  );
+  await waitFor(() => expect(h.input().textContent).toContain("Heads up:"));
+  return { h, edit, issue };
+}
+
+it("restores a formatted scheduled edit's chip as a chip, keeping its formatting", async () => {
+  const { h, edit, issue } = await formattedScheduledEdit(
+    "**Heads up:** see #123&#58; Draft now",
+  );
+  expect(
+    within(h.input()).getByRole("button", { name: "#123: Draft" }),
+  ).toBeVisible();
+  expect(h.input().querySelector("strong")).toHaveTextContent("Heads up:");
+  h.submit();
+  await waitFor(() => expect(edit).toHaveBeenCalledOnce());
+  const template = edit.mock.calls[0]?.[1] as {
+    content: string;
+    tags: string[][];
+  };
+  expect(template.content).toMatch(/^\*\*Heads up:\*\* see .*Draft now$/);
+  expect(readMessageTokens(template)).toEqual([issue]);
+  expect(template.tags).toContainEqual([
+    MESSAGE_TOKENS_TEXT_TAG,
+    tokensTextDigest(template.content),
+  ]);
+});
+
+it("leaves a formatted scheduled edit's chip label in code as text", async () => {
+  const { h, edit } = await formattedScheduledEdit(
+    "**Heads up:** see `#123: Draft` now",
+  );
+  expect(
+    within(h.input()).queryByRole("button", { name: "#123: Draft" }),
+  ).toBeNull();
+  expect(h.input().querySelector("code")).toHaveTextContent("#123: Draft");
+  h.submit();
+  await waitFor(() => expect(edit).toHaveBeenCalledOnce());
+  const template = edit.mock.calls[0]?.[1] as { tags: string[][] };
+  expect(template.tags.some(([name]) => name === MESSAGE_TOKENS_TAG)).toBe(
+    false,
+  );
+});
+
+it("restores a formatted queued edit's chip as a chip, keeping its formatting", async () => {
+  localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = mount();
+  h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
+  const activity = {
+    status: "unavailable",
+    records: [],
+    turns: [],
+    typing: [],
+    local: [
+      {
+        agent: first.pubkey,
+        channelId: "channel",
+        messageId: "previous",
+        state: "working",
+        scope: "scope",
+        threadRootId: "",
+        startedAt: 1,
+      },
+    ],
+  };
+  const channelList = {
+    status: "ready",
+    channels: [
+      {
+        id: "channel",
+        channelType: "solo",
+        creator: "viewer",
+        members: [first.pubkey],
+      },
+    ],
+  };
+  h.retarget({
+    ownSoloConversation: true,
+    requireMention: true,
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+    session: {
+      ...h.session,
+      viewer: "viewer",
+      channels: { ...h.session.channels, list: () => channelList },
+      channelWrites: {
+        refreshMembership: async () => ({
+          id: "channel",
+          members: [first.pubkey],
+        }),
+        addAgents: vi.fn(),
+      },
+      agentActivity: {
+        activate: () => () => {},
+        snapshot: () => activity,
+        subscribe: () => () => {},
+      },
+    } as unknown as RelaySession,
+  });
+  const issue = { id: "i", label: "#123: Draft" };
+  h.fill("**Heads up:** see ");
+  act(() => {
+    const end = h.input().value.length;
+    h.input().setSelectionRange(end, end);
+  });
+  act(() => {
+    expect(chips?.insert(issue)).toBe(true);
+  });
+  act(() => {
+    h.commands().insertMention(first);
+  });
+  await choicesLoaded();
+  h.submit();
+  const queue = await screen.findByRole("region", {
+    name: "Queued follow-ups",
+  });
+  const saved = () =>
+    Object.keys(localStorage)
+      .filter((key) => key.includes("follow-up:"))
+      .map((key) => JSON.parse(localStorage.getItem(key) ?? "null"));
+  // Queued as formatted text with the label escaped where it sits.
+  expect(saved()[0]?.text).toMatch(/^\*\*Heads up:\*\* see #123&#58; Draft/);
+  await userEvent.click(
+    within(queue).getByRole("button", { name: "Edit queued message" }),
+  );
+  expect(
+    await within(h.input()).findByRole("button", { name: "#123: Draft" }),
+  ).toBeVisible();
+  expect(h.input().querySelector("strong")).toHaveTextContent("Heads up:");
+  h.submit();
+  await waitFor(() =>
+    expect(within(queue).queryByRole("button", { name: "Save" })).toBeNull(),
+  );
+  await waitFor(() =>
+    expect(saved()[0]?.tokens).toEqual([
+      { kind: "plugin", ...issue, owner: "test/fixture" },
+    ]),
+  );
+  expect(saved()[0]?.tokensText).toBe(tokensTextDigest(saved()[0]?.text));
 });
 
 function mountAccessory(component: ComponentType<ComposerAccessoryProps>) {
