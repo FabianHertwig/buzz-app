@@ -60,6 +60,11 @@ export type {
   SettingState,
   SettingValue,
 } from "../shared/device-settings";
+export type {
+  Telemetry,
+  TelemetrySubscriptionOptions,
+} from "../features/telemetry/service";
+export type { TelemetryTopics } from "../features/telemetry/events";
 export type { SubjectLift } from "../features/messages/subject-lift";
 export type {
   PluginAccordionItem,
