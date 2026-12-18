@@ -64,6 +64,7 @@ import {
   useMessageSortPreference,
 } from "../features/search/message-sort-preference";
 import { macWebKit } from "../features/messages/mac-webkit";
+import { isApplePlatform } from "../features/shortcuts/format";
 import { smoothWheelPreference } from "../features/messages/smooth-wheel-preference";
 import { SwitchPreferenceRow } from "../shared/design-system/ui/SwitchPreferenceRow";
 import {
@@ -130,6 +131,7 @@ export function AppearanceSettings({
   communities?: Pick<Communities, "relay"> | undefined;
 }) {
   const followUp = useFollowUpBehaviorPreference();
+  const optionKey = isApplePlatform(navigator.platform) ? "⌥" : "Alt";
   const details = useDetailsDisplayPreference();
   const autocorrect = useMessageAutocorrectPreference();
   const smoothWheel = smoothWheelPreference.usePreference();
@@ -550,7 +552,7 @@ export function AppearanceSettings({
             />
             <PreferenceRow
               title="Follow-up behavior"
-              subtitle="In Solo, send follow-ups immediately or queue them until the agent finishes its previous response."
+              subtitle={`In Solo, send follow-ups immediately or queue them until the agent finishes its previous response. To do the other for one message, hold ${optionKey} as you send it.`}
               trailing={
                 <Select
                   variant="compact"

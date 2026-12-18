@@ -14964,6 +14964,90 @@ it("names a queued Solo send from the retried cleanup of the draft it cleared", 
   expect(readView("scope", "draft:channel", "")).toMatchObject({ text: "" });
 });
 
+it.each([
+  ["immediate", "queues"],
+  ["queue", "sends"],
+] as const)(
+  "with Follow-up behavior %s, Alt+Enter %s one Solo follow-up while the agent works",
+  async (behavior, result) => {
+    localStorage.setItem("buzz-follow-up-behavior.v1", behavior);
+    const h = mount();
+    h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
+    const activity = {
+      status: "unavailable",
+      records: [],
+      turns: [],
+      typing: [],
+      local: [
+        {
+          agent: first.pubkey,
+          channelId: "channel",
+          messageId: "previous",
+          state: "working",
+          scope: "scope",
+          threadRootId: "",
+          startedAt: 1,
+        },
+      ],
+    };
+    const channelList = {
+      status: "ready",
+      channels: [
+        {
+          id: "channel",
+          channelType: "solo",
+          creator: "viewer",
+          archived: false,
+          readOnly: false,
+        },
+      ],
+    };
+    h.retarget({
+      ownSoloConversation: true,
+      requireMention: true,
+      session: {
+        ...h.session,
+        viewer: "viewer",
+        channels: { ...h.session.channels, list: () => channelList },
+        channelWrites: {
+          refreshMembership: async () => ({
+            id: "channel",
+            members: [first.pubkey],
+          }),
+          addAgents: vi.fn(),
+        },
+        agentActivity: {
+          activate: () => () => {},
+          snapshot: () => activity,
+          subscribe: () => () => {},
+        },
+      } as unknown as RelaySession,
+    });
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("Follow up");
+    });
+    await choicesLoaded();
+    fireEvent.keyDown(h.input(), { key: "Enter", altKey: true });
+    if (result === "queues") {
+      await screen.findByRole("region", { name: "Queued follow-ups" });
+      expect(h.messages.send).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+      expect(
+        screen.queryByRole("region", { name: "Queued follow-ups" }),
+      ).not.toBeInTheDocument();
+    }
+  },
+);
+
+it("keeps Alt+Enter a line break outside Solo", async () => {
+  const h = mount();
+  await h.user.type(h.input(), "first{Alt>}{Enter}{/Alt}second");
+  expect(h.input()).toHaveValue("first\nsecond");
+  expect(h.messages.send).not.toHaveBeenCalled();
+});
+
 it.each([false, true])(
   "allows successive sends with no saved revision while writes fail (remembered agent: %s)",
   async (remembered) => {

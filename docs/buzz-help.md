@@ -677,6 +677,12 @@ if that desktop app is up and running.
   have, your Claude Code, Goose or Pi agent's reply offers a menu of the models
   it can use; the pick is saved to that agent only, not the harness's shared
   config.
+- **Follow-ups in Solo.** A message you send in your Solo chat while the agent
+  works reaches it at once, and the agent works it into its current turn where
+  it can. With **Settings → Appearance → Follow-up behavior** set to **Queue**,
+  follow-ups wait above the message box until it finishes, where you can edit,
+  send or remove them. To do the other for one message, hold ⌥ (Alt elsewhere)
+  as you send it, by key or with **Send**.
 - **Stop from another device.** Stop also works for your agent running on
   another of your devices, while that device's desktop app is open. When only
   its typing dots reach this device, Stop shows in threads, not in Solo chats

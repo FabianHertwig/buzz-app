@@ -40,6 +40,10 @@ import {
 import type { PluginManager } from "../plugins/manager";
 import { ownerName } from "../plugins/owner";
 import { editKeyPreference } from "../features/messages/edit-key-preference";
+import {
+  useFollowUpBehaviorPreference,
+  type FollowUpBehavior,
+} from "../features/messages/follow-up-preference";
 
 type Row = Readonly<{
   key: string;
@@ -71,7 +75,10 @@ type Notice = Readonly<{
 }>;
 
 /** The message editor's own keys, shown read-only: it handles them before any shortcut. */
-const editorRows = (sendWithModEnter: boolean): readonly Row[] =>
+const editorRows = (
+  sendWithModEnter: boolean,
+  followUp: FollowUpBehavior = "immediate",
+): readonly Row[] =>
   [
     ...composerFormats.map((format) => ({
       title: format.label,
@@ -97,6 +104,19 @@ const editorRows = (sendWithModEnter: boolean): readonly Row[] =>
       bindings: sendWithModEnter
         ? [{ key: "Enter" }, { key: "Enter", shift: true }]
         : [{ key: "Enter", shift: true }],
+    },
+    {
+      // The other Follow-up behavior, for one message in your Solo chats.
+      title:
+        followUp === "queue"
+          ? "Send a Solo follow-up now"
+          : "Queue a Solo follow-up",
+      bindings: sendWithModEnter
+        ? [{ key: "Enter", mod: true, alt: true }]
+        : [
+            { key: "Enter", alt: true },
+            { key: "Enter", mod: true, alt: true },
+          ],
     },
   ].map(({ title, bindings }, order) => ({
     key: `editor:${title}`,
@@ -216,6 +236,7 @@ function useShortcutGroups({
   );
   const owners = useSyncExternalStore(plugins.subscribe, plugins.snapshot);
   const sendWithModEnter = useSendWithModEnterPreference();
+  const followUp = useFollowUpBehaviorPreference().behavior;
 
   const row = (
     key: string,
@@ -296,7 +317,7 @@ function useShortcutGroups({
       sortKey: "editor",
       description:
         "Built into the message editor. These work while you type and can't be changed.",
-      rows: editorRows(sendWithModEnter),
+      rows: editorRows(sendWithModEnter, followUp),
     },
   ];
   return { overrides, error, rows, shownGroups };

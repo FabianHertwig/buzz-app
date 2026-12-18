@@ -1296,11 +1296,16 @@ it("switches sending to Ctrl+Enter and shows the editor keys that follow", async
     expect(toggle).not.toBeChecked();
     expect(chords("Send message")).toEqual(["Enter", "Ctrl+Enter"]);
     expect(chords("New line")).toEqual(["Shift+Enter"]);
+    expect(chords("Queue a Solo follow-up")).toEqual([
+      "Alt+Enter",
+      "Ctrl+Alt+Enter",
+    ]);
     await userEvent.setup().click(toggle);
     expect(toggle).toBeChecked();
     expect(localStorage.getItem("buzz-send-with-mod-enter.v1")).toBe("on");
     expect(chords("Send message")).toEqual(["Ctrl+Enter"]);
     expect(chords("New line")).toEqual(["Enter", "Shift+Enter"]);
+    expect(chords("Queue a Solo follow-up")).toEqual(["Ctrl+Alt+Enter"]);
   } finally {
     await h.dispose();
   }
