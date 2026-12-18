@@ -99,8 +99,7 @@ export function paneFocusTarget(pane?: "main" | "side", direction: 1 | -1 = 1) {
   return targets[(index + direction + targets.length) % targets.length];
 }
 
-/** The active conversation row in the sidebar, else the first visible sidebar item. */
-export function sidebarActiveTarget() {
+function sidebarContainer() {
   const sidebar =
     document.getElementById("shell-navigation") ??
     document.querySelector<HTMLElement>(
@@ -108,19 +107,51 @@ export function sidebarActiveTarget() {
     );
   if (!sidebar || sidebar.closest('[hidden], [inert], [aria-hidden="true"]'))
     return undefined;
-  const usable = (el: HTMLElement) =>
+  return sidebar;
+}
+
+function isUsableSidebarItem(el: HTMLElement) {
+  return (
     !el.matches('[disabled], [aria-disabled="true"]') &&
     !el.closest('[hidden], [inert], [aria-hidden="true"]') &&
-    (el.checkVisibility?.({ visibilityProperty: true }) ?? true);
+    (el.checkVisibility?.({ visibilityProperty: true }) ?? true)
+  );
+}
+
+const SIDEBAR_ROWS =
+  "button[data-channel-id], button[data-solo-channel-id], button[data-solo-destination-id], button[data-sidebar-row-id]";
+
+/** The active conversation row in the sidebar, else the first visible sidebar item. */
+export function sidebarActiveTarget() {
+  const sidebar = sidebarContainer();
+  if (!sidebar) return undefined;
   const current = [
     ...sidebar.querySelectorAll<HTMLElement>('[aria-current="page"]'),
-  ].find(usable);
+  ].find(isUsableSidebarItem);
   if (current) return current;
   return [
     ...sidebar.querySelectorAll<HTMLElement>(
-      "button[data-channel-id], button[data-solo-channel-id], a[href], button",
+      `${SIDEBAR_ROWS}, a[href], button`,
     ),
-  ].find(usable);
+  ].find(isUsableSidebarItem);
+}
+
+/** The next or previous focusable sidebar row without activating it. */
+export function sidebarStepTarget(direction: 1 | -1) {
+  const sidebar = sidebarContainer();
+  if (!sidebar) return undefined;
+  const rows = [...sidebar.querySelectorAll<HTMLElement>(SIDEBAR_ROWS)].filter(
+    isUsableSidebarItem,
+  );
+  if (rows.length === 0) return undefined;
+  const active = document.activeElement;
+  const focusedIndex =
+    active instanceof HTMLElement ? rows.indexOf(active) : -1;
+  if (focusedIndex !== -1) return rows[focusedIndex + direction];
+  const current = rows.find(
+    (row) => row.getAttribute("aria-current") === "page",
+  );
+  return current ?? (direction === 1 ? rows[0] : rows.at(-1));
 }
 
 // Places a click keeps for itself: editing, embedded apps, terminals, overlays,

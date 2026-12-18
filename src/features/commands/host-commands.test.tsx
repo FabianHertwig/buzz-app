@@ -4,13 +4,18 @@ import { Context } from "@deepseek-ai/cordis";
 import { CommandsService } from "./service";
 import { pluginHarness } from "./plugin-testing";
 import { ShortcutsService } from "../shortcuts/service";
-import { registerAppShortcuts } from "../../app/shortcuts";
+import {
+  registerAppShortcuts,
+  registerNavigationShortcuts,
+} from "../../app/shortcuts";
+import type { Navigation } from "../navigation/controller";
 import { createAppearance } from "../../shared/theme/service";
 import {
   registerMessageList,
   registerRowThread,
   selectedMessage,
 } from "../messages/message-selection";
+import { captureSelectedQuote } from "../messages/selection-quote";
 import type { ChannelMessage } from "../relay/contracts";
 
 const roots: Context[] = [];
@@ -50,7 +55,7 @@ async function setup() {
     appearance.dispose();
   });
   const pluginCtx = await plugin.start();
-  return { root, commands, pluginCtx, openSettings };
+  return { root, shortcuts, commands, pluginCtx, openSettings };
 }
 
 afterEach(async () => {
@@ -89,6 +94,31 @@ describe("host commands", () => {
     expect(document.activeElement).toBe(
       document.querySelector('[data-channel-id="c1"]'),
     );
+
+    // Stepping sidebar rows moves focus without clicking/opening, stopping at bounds.
+    expect(pluginCtx.commands.canRun("sidebar.focusPrev")).toBe(false);
+    expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);
+    expect(document.activeElement).toBe(
+      document.querySelector('[data-channel-id="c2"]'),
+    );
+    expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);
+    expect(document.activeElement).toBe(
+      document.querySelector('[data-channel-id="c3"]'),
+    );
+    expect(pluginCtx.commands.canRun("sidebar.focusNext")).toBe(false);
+    expect(pluginCtx.commands.run("sidebar.focusPrev")).toBe(true);
+    expect(document.activeElement).toBe(
+      document.querySelector('[data-channel-id="c2"]'),
+    );
+    expect(clicked).toEqual([]);
+
+    // From outside the sidebar, sidebar.focusNext starts on the active row.
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);
+    expect(document.activeElement).toBe(
+      document.querySelector('[data-channel-id="c1"]'),
+    );
+    expect(clicked).toEqual([]);
 
     expect(pluginCtx.commands.run("conversation.next")).toBe(true);
     expect(clicked).toEqual(["c2"]);
@@ -197,5 +227,179 @@ describe("host commands", () => {
 
     expect(pluginCtx.commands.run("message.focusNext")).toBe(true);
     expect(selectedMessage()?.row.id).toBe("m2");
+  });
+
+  it("exposes composer.focus, message action commands, and navigation commands to plugins", async () => {
+    const { shortcuts, commands, pluginCtx } = await setup();
+
+    // composer.focus focuses the active pane's composer and stays out of terminals
+    const main = document.createElement("main");
+    main.id = "main-content";
+    const workspace = document.createElement("div");
+    workspace.setAttribute("data-main-workspace", "");
+    const composer = document.createElement("input");
+    composer.setAttribute("data-tab-focus", "");
+    Object.defineProperty(composer, "getClientRects", {
+      value: () => [{ x: 10, y: 10, width: 100, height: 24 }],
+    });
+    Object.defineProperty(composer, "getBoundingClientRect", {
+      value: () => ({ x: 10, y: 10, width: 100, height: 24 }),
+    });
+    workspace.append(composer);
+    main.append(workspace);
+    document.body.append(main);
+    Object.defineProperty(document, "elementsFromPoint", {
+      configurable: true,
+      value: () => [workspace],
+    });
+    cleanups.push(() => Reflect.deleteProperty(document, "elementsFromPoint"));
+
+    expect(pluginCtx.commands.canRun("composer.focus")).toBe(true);
+    expect(pluginCtx.commands.run("composer.focus")).toBe(true);
+    expect(document.activeElement).toBe(composer);
+
+    const terminal = document.createElement("div");
+    terminal.className = "xterm";
+    const termInput = document.createElement("textarea");
+    terminal.append(termInput);
+    document.body.append(terminal);
+    termInput.focus();
+    expect(pluginCtx.commands.canRun("composer.focus")).toBe(false);
+    expect(pluginCtx.commands.run("composer.focus")).toBe(false);
+    terminal.remove();
+
+    // Message action commands: edit, react, reactLatest, reply, markUnread, delete, quoteSelection
+    const list = document.createElement("div");
+    const rows = [message("m1"), message("m2")];
+    const edited = vi.fn();
+    const deleted = vi.fn();
+    const markedUnread = vi.fn();
+    const reacted = vi.fn();
+    const replied = vi.fn();
+    const quoted = vi.fn(() => true);
+
+    for (const row of rows) {
+      const el = document.createElement("div");
+      el.dataset.messageId = row.id;
+      const box = document.createElement("div");
+      box.dataset.layout = "row";
+      const body = document.createElement("p");
+      body.textContent = row.content;
+      const toolbar = document.createElement("div");
+      toolbar.setAttribute("role", "group");
+      const reactWrap = document.createElement("span");
+      reactWrap.setAttribute("data-reaction-tool", "");
+      const reactBtn = document.createElement("button");
+      reactBtn.setAttribute("aria-haspopup", "dialog");
+      reactBtn.addEventListener("click", () => reacted(row.id));
+      reactWrap.append(reactBtn);
+      const replyBtn = document.createElement("button");
+      replyBtn.setAttribute("aria-label", "Reply");
+      replyBtn.addEventListener("click", () => replied(row.id));
+      toolbar.append(reactWrap, replyBtn);
+      box.append(body, toolbar);
+      el.append(box);
+      list.append(el);
+    }
+    document.body.append(list);
+
+    cleanups.push(
+      registerMessageList(list, {
+        row: (id) => rows.find((r) => r.id === id),
+        newest: () => "m2",
+        canEdit: (row) => row.id === "m1",
+        edit: edited,
+        canDelete: (row) => row.id === "m1",
+        remove: deleted,
+        canMarkUnread: () => true,
+        markUnread: markedUnread,
+        composer: () => composer,
+        canQuote: () => true,
+        quote: quoted,
+      }),
+    );
+
+    expect(pluginCtx.commands.run("message.focusFirst")).toBe(true);
+    expect(selectedMessage()?.row.id).toBe("m1");
+
+    expect(pluginCtx.commands.canRun("message.edit")).toBe(true);
+    expect(pluginCtx.commands.run("message.edit")).toBe(true);
+    expect(edited).toHaveBeenCalledWith(rows[0]);
+
+    expect(pluginCtx.commands.run("message.react")).toBe(true);
+    expect(reacted).toHaveBeenCalledWith("m1");
+
+    expect(pluginCtx.commands.run("message.reply")).toBe(true);
+    expect(replied).toHaveBeenCalledWith("m1");
+
+    expect(pluginCtx.commands.run("message.markUnread")).toBe(true);
+    expect(markedUnread).toHaveBeenCalledWith(rows[0]);
+
+    expect(pluginCtx.commands.run("message.delete")).toBe(true);
+    expect(deleted).toHaveBeenCalledWith(rows[0]);
+
+    // Quote selected text inside a message row
+    const bodyText = list.querySelector('[data-message-id="m1"] p')?.firstChild;
+    const selection = window.getSelection();
+    if (!bodyText || !selection) throw new Error("Expected message text node");
+    const range = document.createRange();
+    range.setStart(bodyText, 0);
+    range.setEnd(bodyText, 3);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    captureSelectedQuote();
+    expect(pluginCtx.commands.canRun("message.quoteSelection")).toBe(true);
+    expect(pluginCtx.commands.run("message.quoteSelection")).toBe(true);
+    expect(quoted).toHaveBeenCalledTimes(1);
+    selection.removeAllRanges();
+
+    // message.reactLatest selects newest (m2) and clicks its reaction trigger
+    expect(pluginCtx.commands.run("message.reactLatest")).toBe(true);
+    expect(selectedMessage()?.row.id).toBe("m2");
+    expect(reacted).toHaveBeenCalledWith("m2");
+    expect(pluginCtx.commands.canRun("message.edit")).toBe(false);
+    expect(pluginCtx.commands.canRun("message.delete")).toBe(false);
+
+    // Navigation & shortcuts help commands
+    let canGoBack = false;
+    const canGoForward = true;
+    const open = vi.fn(async () => ({ status: "opened" as const }));
+    const back = vi.fn(async () => ({ status: "opened" as const }));
+    const forward = vi.fn(async () => ({ status: "opened" as const }));
+    const navigation = {
+      open,
+      back,
+      forward,
+      snapshot: () => ({ canGoBack, canGoForward }),
+    } as unknown as Navigation;
+    cleanups.push(registerNavigationShortcuts(shortcuts, navigation, commands));
+
+    expect(pluginCtx.commands.run("navigation.home")).toBe(true);
+    expect(open).toHaveBeenCalledWith({ version: 1, kind: "home" });
+
+    expect(pluginCtx.commands.run("shortcuts.help")).toBe(true);
+    expect(open).toHaveBeenCalledWith({
+      version: 1,
+      kind: "settings",
+      section: "shortcuts",
+    });
+
+    expect(pluginCtx.commands.canRun("navigation.back")).toBe(false);
+    expect(pluginCtx.commands.canRun("navigation.forward")).toBe(true);
+    expect(pluginCtx.commands.run("navigation.forward")).toBe(true);
+    expect(forward).toHaveBeenCalledTimes(1);
+
+    // navigation.back/forward honor allowInVisit while a visit dialog is open
+    canGoBack = true;
+    const visitDialog = document.createElement("div");
+    visitDialog.setAttribute("role", "dialog");
+    visitDialog.setAttribute("aria-modal", "true");
+    visitDialog.setAttribute("data-navigation-visit", "");
+    document.body.append(visitDialog);
+    expect(pluginCtx.commands.canRun("navigation.home")).toBe(false);
+    expect(pluginCtx.commands.canRun("navigation.back")).toBe(true);
+    expect(pluginCtx.commands.run("navigation.back")).toBe(true);
+    expect(back).toHaveBeenCalledTimes(1);
+    visitDialog.remove();
   });
 });
