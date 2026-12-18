@@ -1045,7 +1045,7 @@ Hosted agents and agents on other devices are not counted. Only you see it.
 Saved is a bundled plugin, off by default in new profiles. Turn it on in **Settings → Plugins →
 Manage plugins**, then open **Saved** from the sidebar's **Plugins** card.
 
-Hover a message and choose the bookmark, or choose **Quote highlight**
+Hover a message and choose the bookmark, or right-click it and choose
 **Save**, to keep it in **Saved**. Choose the bookmark again to remove it. **⋯ → Remind me** saves it with a due time, which notifies you when
 it arrives; its **Add a note or custom time…** opens a small form to add a
 note and pick any time. **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
