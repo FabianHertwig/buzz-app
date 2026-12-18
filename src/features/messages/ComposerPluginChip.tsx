@@ -18,7 +18,8 @@ import type {
 } from "../conversation/contracts";
 import { ContributionBoundary } from "../conversation/ContributionBoundary";
 import type { ComposerToken } from "./composer-token";
-import { readMessageTokens } from "./message-tokens";
+import { chipPlaces, readMessageTokens } from "./message-tokens";
+import { markdownRanges } from "./composer-document";
 import type { ChannelMessage } from "../relay/contracts";
 import styles from "./PluginChip.module.css";
 
@@ -230,10 +231,104 @@ export function PluginChip({
   );
 }
 
-/** A sent message's plugin chips, drawn as they were in the composer with
- * their lists read-only, so every reader sees what the message carries.
- * Chips that no longer match the message's text, or that don't parse, draw
- * nothing: the text keeps their labels. */
+/** A sent message's plugin chips, read from its signed tags, for the
+ * message body to draw. */
+export type SentChips = Readonly<{
+  tokens: readonly PluginToken[];
+  registry: ContributionReader<ComposerAccessory> | undefined;
+  /** The text the chips were signed with, which can hold more than the
+   * text drawn, as a forward's does beside its note. */
+  signed: string;
+}>;
+
+/** The plugin chips of a message's `chips`; undefined when it has none,
+ * or they no longer match its text or don't parse: the text keeps their
+ * labels. */
+export function sentChips(
+  chips: ChannelMessage["chips"],
+  registry: ContributionReader<ComposerAccessory> | undefined,
+): SentChips | undefined {
+  if (!chips) return undefined;
+  let tokens: readonly ComposerToken[];
+  try {
+    tokens = readMessageTokens(chips);
+  } catch {
+    return undefined;
+  }
+  const plugins = tokens.filter(
+    (token): token is PluginToken => token.kind === "plugin",
+  );
+  return plugins.length
+    ? { tokens: plugins, registry, signed: chips.content }
+    : undefined;
+}
+
+/** Where each sent chip stands in for its label in `content`: the one place
+ * an edit would restore it, outside code and links, and the one place in the
+ * text it was signed with. `index` is the chip's place in `chips.tokens`.
+ * Placement is the host's today; a plugin choosing its own would decide
+ * here. */
+export function inlineChipPlaces(content: string, chips: SentChips) {
+  const blocked = (text: string) => {
+    const { literal, links } = markdownRanges(text);
+    return [...literal, ...links];
+  };
+  const here = chipPlaces(content, chips.tokens, blocked(content));
+  if (chips.signed === content) return here;
+  const signed = new Set(
+    chipPlaces(chips.signed, chips.tokens, blocked(chips.signed)).map(
+      (place) => place.index,
+    ),
+  );
+  return here.filter((place) => signed.has(place.index));
+}
+
+/** One sent chip, drawn where its label stands: the label is still the
+ * text a copy or selection takes. */
+export function InlineSentChip({
+  chips,
+  index,
+}: {
+  chips: SentChips;
+  index: number;
+}) {
+  const token = chips.tokens[index];
+  // Copied whole, it is its label, as a chip in the draft is.
+  return token ? (
+    <span data-source={token.label}>
+      <PluginChip token={token} registry={chips.registry} />
+    </span>
+  ) : null;
+}
+
+/** Sent chips that couldn't stand in for their labels, drawn as they were in
+ * the composer with their lists read-only, under the text. */
+export function SentChipRow({
+  chips,
+  skip,
+}: {
+  chips: SentChips;
+  skip?: ReadonlySet<number> | undefined;
+}) {
+  const rest = chips.tokens.flatMap((token, index) =>
+    skip?.has(index) ? [] : [token],
+  );
+  if (!rest.length) return null;
+  return (
+    <div className={styles.messageChips}>
+      {rest.map((token) => (
+        <PluginChip
+          key={`${token.owner}\n${token.id}`}
+          token={token}
+          registry={chips.registry}
+        />
+      ))}
+    </div>
+  );
+}
+
+/** A sent message's plugin chips in a row under where its text would be, for
+ * a body drawn without one. */
 export function MessageChips({
   row,
   registry,
@@ -241,28 +336,8 @@ export function MessageChips({
   row: Pick<ChannelMessage, "chips">;
   registry: ContributionReader<ComposerAccessory> | undefined;
 }) {
-  if (!row.chips) return null;
-  let tokens: readonly ComposerToken[];
-  try {
-    tokens = readMessageTokens(row.chips);
-  } catch {
-    return null;
-  }
-  const plugins = tokens.filter(
-    (token): token is PluginToken => token.kind === "plugin",
-  );
-  if (!plugins.length) return null;
-  return (
-    <div className={styles.messageChips}>
-      {plugins.map((token) => (
-        <PluginChip
-          key={`${token.owner}\n${token.id}`}
-          token={token}
-          registry={registry}
-        />
-      ))}
-    </div>
-  );
+  const chips = sentChips(row.chips, registry);
+  return chips ? <SentChipRow chips={chips} /> : null;
 }
 
 /** An item as its remove control names it: its first line that says

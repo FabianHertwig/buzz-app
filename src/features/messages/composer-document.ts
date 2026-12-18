@@ -277,11 +277,13 @@ export type SourceToken = { start: number; end: number; editAsText?: boolean };
 export type SourceRange = { start: number; end: number };
 
 /** Source ranges the editor must not format: existing Markdown code, images,
- * definitions and HTML stay literal text. */
+ * definitions and HTML stay literal text. `links` are the links' ranges,
+ * where a sent chip can't stand in for its label. */
 export function markdownRanges(text: string) {
   const { tree, tooDeep } = scanMarkdown(text);
   const literal: SourceRange[] = [];
-  if (tooDeep) return { literal: [{ start: 0, end: text.length }] };
+  const links: SourceRange[] = [];
+  if (tooDeep) return { literal: [{ start: 0, end: text.length }], links };
   const pending = [tree];
   while (pending.length) {
     const node = pending.pop();
@@ -302,9 +304,11 @@ export function markdownRanges(text: string) {
       literal.push({ start, end });
       continue;
     }
+    if (node.type === "link" || node.type === "linkReference")
+      links.push({ start, end });
     pending.push(...(node.children ?? []));
   }
-  return { literal };
+  return { literal, links };
 }
 
 export type ComposerTeam = Readonly<{

@@ -118,12 +118,16 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
   ).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Attach plan" })).toBeVisible();
 
-  // The sent message shows the same chip, its list read-only.
-  // The draft is empty now, so the only such chip is the sent one.
+  // The sent message shows the same chip where its label stands in the
+  // text, its list read-only. The draft is empty now, so the only such chip
+  // is the sent one.
   const sentChip = page.getByRole("button", {
     name: "Launch plan v2, 2 items",
   });
   await expect(sentChip).toBeVisible();
+  await expect(
+    page.locator("p", { has: sentChip, hasText: "Please review" }),
+  ).toHaveCount(1);
   await sentChip.click();
   const readOnly = page.getByRole("dialog", { name: "Launch plan v2" });
   await expect(readOnly.locator("[data-plan-item]")).toHaveText([
@@ -193,7 +197,11 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
     },
   ]);
 
-  await page.getByRole("button", { name: "Comments, 2 items" }).click();
+  const sentChip = page.getByRole("button", { name: "Comments, 2 items" });
+  await expect(
+    page.locator("p", { has: sentChip, hasText: "Here is my review" }),
+  ).toHaveCount(1);
+  await sentChip.click();
   const readOnly = page.getByRole("dialog", { name: "Comments" });
   await expect(readOnly.locator("[data-comment-item]")).toHaveCount(2);
   await expect(readOnly.getByRole("button")).toHaveCount(0);

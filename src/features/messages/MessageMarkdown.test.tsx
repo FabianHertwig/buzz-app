@@ -57,6 +57,8 @@ import {
   scanMarkdown,
 } from "../relay/message-content";
 import type { ChannelMessage, Profile } from "../relay/contracts";
+import type { ComposerToken } from "./composer-token";
+import { messageTokenTags, tokensTextDigest } from "./message-tokens";
 
 const markdownRenders = vi.hoisted(() => vi.fn());
 vi.mock("react-markdown", async (importOriginal) => {
@@ -2953,4 +2955,122 @@ it("memoizes PreparedMessageMarkdown across live updates and invalidates on edit
   );
   expect(markdownRenders).toHaveBeenCalledTimes(beforeEdit + 1);
   expect(screen.getByText("Updated").tagName).toBe("STRONG");
+});
+
+describe("sent chips", () => {
+  const plan = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Launch plan",
+    owner: "example/plans",
+    items: [
+      { id: "ship", text: "Ship it" },
+      { id: "docs", text: "Write the docs" },
+    ],
+  };
+  const chipped = (content: string, token: ComposerToken = plan) =>
+    props(content, {
+      chips: {
+        content,
+        tags: [
+          ...messageTokenTags([token]),
+          ["buzz-tokens-text", tokensTextDigest(content)],
+        ],
+      },
+    });
+
+  it("draws a chip where its label stands, and still copies the label", async () => {
+    const { container } = renderDom(
+      <MessageMarkdown {...chipped("Please review Launch plan today")} />,
+    );
+    const paragraph = container.querySelector("p");
+    const chip = screen.getByRole("button", { name: "Launch plan, 2 items" });
+    expect(paragraph).toContainElement(chip);
+    // No row under the text: the chip is drawn once.
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+    const selection = document.getSelection() as Selection;
+    const range = document.createRange();
+    range.selectNodeContents(paragraph as Node);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try {
+      expect(serializeSelection(selection, "text")).toBe(
+        "Please review Launch plan today",
+      );
+    } finally {
+      selection.removeAllRanges();
+    }
+    await userEvent.click(chip);
+    const list = await screen.findByRole("dialog", { name: "Launch plan" });
+    expect(list).toHaveTextContent("Write the docs");
+  });
+
+  it("places an escaped label, and a label in bold", () => {
+    const issue = {
+      kind: "plugin" as const,
+      id: "i",
+      label: "#123: Draft",
+      owner: "example/issues",
+    };
+    const { container } = renderDom(
+      <MessageMarkdown {...chipped("see #123&#58; Draft now", issue)} />,
+    );
+    // With nothing to list, it only shows.
+    expect(container.querySelector("p")).toContainElement(
+      screen.getByRole("img", { name: "#123: Draft" }),
+    );
+    cleanup();
+    const bold = renderDom(
+      <MessageMarkdown {...chipped("**Review Launch plan** today")} />,
+    );
+    expect(bold.container.querySelector("strong")).toContainElement(
+      screen.getByRole("button", { name: "Launch plan, 2 items" }),
+    );
+  });
+
+  it.each([
+    ["said twice", "Launch plan or Launch plan"],
+    ["in code", "See `Launch plan` now"],
+    ["in a link", "See [Launch plan](https://example.com/plan) now"],
+    ["inside a longer word", "See Launch planner now"],
+  ])("draws a chip whose label is %s under the text", (_, content) => {
+    const { container } = renderDom(<MessageMarkdown {...chipped(content)} />);
+    const chip = screen.getByRole("button", { name: "Launch plan, 2 items" });
+    expect(container.querySelector("p")).not.toContainElement(chip);
+  });
+
+  it("places a forward's chips in its note only where the signed text names one place", () => {
+    const note = "Look at Launch plan";
+    const forward = (signed: string) =>
+      props(note, {
+        chips: {
+          content: signed,
+          tags: [
+            ...messageTokenTags([plan]),
+            ["buzz-tokens-text", tokensTextDigest(signed)],
+          ],
+        },
+      });
+    const { container } = renderDom(
+      <MessageMarkdown {...forward(`${note}\n\n> Quoted text`)} />,
+    );
+    expect(container.querySelector("p")).toContainElement(
+      screen.getByRole("button", { name: "Launch plan, 2 items" }),
+    );
+    cleanup();
+    const quoted = renderDom(
+      <MessageMarkdown {...forward(`${note}\n\n> The Launch plan`)} />,
+    );
+    expect(quoted.container.querySelector("p")).not.toContainElement(
+      screen.getByRole("button", { name: "Launch plan, 2 items" }),
+    );
+  });
+
+  it("draws every chip under a body shown as plain text", () => {
+    const content = `Launch plan ${"x".repeat(MAX_MARKDOWN_LENGTH)}`;
+    renderDom(<MessageMarkdown {...chipped(content)} />);
+    expect(
+      screen.getByRole("button", { name: "Launch plan, 2 items" }),
+    ).toBeVisible();
+  });
 });
