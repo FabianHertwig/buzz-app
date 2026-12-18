@@ -105,7 +105,7 @@ pub(super) fn validate_event_at(community: &str, event: &EventTemplate, now: u64
                 return Err("Agent enrollment or channel operation unavailable or invalid".into());
             }
         }
-        9030..=9032 | 9034 | 9037 => {
+        9030..=9032 | 9034 => {
             if !valid_member_command(event) {
                 return Err("Invalid member change".into());
             }
@@ -917,9 +917,8 @@ fn legacy_emoji_picture(picture: &str) -> bool {
     emoji.encode_utf16().count() <= 64
 }
 
-/** Match the broker's community admin command shapes (`memberCommand` and
- * `communitySettingsCommand` in `src/features/communities/admin-protocol.ts`);
- * the relay decides authority. */
+/** Match the broker's NIP-43 member command shape (`memberCommand` in
+ * `src/features/communities/admin-protocol.ts`); the relay decides authority. */
 fn valid_member_command(event: &EventTemplate) -> bool {
     let target = |tag: &[String]| matches!(tag, [name, key] if name == "p" && hex_key(key));
     let role = |tag: &[String]| matches!(tag, [name, role] if name == "role" && (role == "admin" || role == "member"));
@@ -928,10 +927,6 @@ fn valid_member_command(event: &EventTemplate) -> bool {
             && matches!(grant.as_str(), "maintainer" | "moderator")
             && matches!(enabled.as_str(), "true" | "false"))
     };
-    let creation = |tag: &[String]| {
-        matches!(tag, [name, value] if name == "channel_creation"
-            && matches!(value.as_str(), "members" | "maintainers"))
-    };
     let client_nonce = |tag: &[String]| matches!(tag, [name, value] if name == "client_nonce" && uuid::Uuid::parse_str(value).is_ok());
     event.content.is_empty()
         && match (event.kind, event.tags.as_slice()) {
@@ -939,8 +934,6 @@ fn valid_member_command(event: &EventTemplate) -> bool {
             (9030 | 9032, [p, r]) => target(p) && role(r),
             (9034, [p, g]) => target(p) && grant(g),
             (9034, [p, g, nonce]) => target(p) && grant(g) && client_nonce(nonce),
-            (9037, [c]) => creation(c),
-            (9037, [c, nonce]) => creation(c) && client_nonce(nonce),
             _ => false,
         }
 }

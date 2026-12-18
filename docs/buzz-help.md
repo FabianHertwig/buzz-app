@@ -191,7 +191,7 @@ if that desktop app is up and running.
     (or **Pair mobile**) and **Leave or remove**. Mobile pairing is built into
     Settings and also available in **Personal space**.
   - **Community admin**: **Membership** for owners and admins: members,
-    roles, **Make maintainer** and **Who can create channels**.
+    roles and, on relays that support it, **Make maintainer**.
   - **Buzz**: **Identity**, **Security** (desktop only), **Appearance**,
     **Notifications**, **Shortcuts**, **Agent setup**, **Decisions API**,
     **Speech to text**, **External apps** and **Software updates**. In the
@@ -420,9 +420,6 @@ if that desktop app is up and running.
   only). To have **New channel** start with Private on, turn on **Start new
   channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
-  When a community limits shared channel creation, only maintainers, admins and
-  the owner can create shared channels. Everyone can still create a private
-  channel for themselves and start DMs and chats.
 - **Workspaces.** Drag conversations in, or use **Move to**: it lists
   Favorites, then your workspaces in sidebar order, with the current place
   filled, and **Remove from** sends a conversation back. A workspace can

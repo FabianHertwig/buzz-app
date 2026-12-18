@@ -510,27 +510,23 @@ test.each([
   ["legacy", {}],
   ["grants-only", { supported_extensions: ["buzz-community-maintainers"] }],
   [
-    "members policy",
-    {
-      channel_creation: "members",
-      supported_extensions: ["buzz-community-maintainers"],
-    },
-  ],
-  [
-    "maintainers policy",
+    "policy-serving",
     {
       channel_creation: "maintainers",
       supported_extensions: ["buzz-community-maintainers"],
     },
   ],
 ])(
-  "saved-community discovery preserves administration signals for a %s relay",
+  "saved-community discovery forwards only the grants signal for a %s relay",
   async (_name, discovery) => {
     const h = await harness(() => Response.json(discovery));
     try {
       const response = await h.get("icon-info");
       expect(response.status).toBe(200);
-      expect(await response.json()).toEqual(discovery);
+      const { supported_extensions } = discovery;
+      expect(await response.json()).toEqual(
+        supported_extensions ? { supported_extensions } : {},
+      );
     } finally {
       await h.close();
     }
@@ -3307,6 +3303,7 @@ test("member changes sign exact NIP-43 admin kinds and reject malformed changes 
     Response.json({ accepted: true, event_id: call.body.id, message: "" }),
   );
   const target = "a".repeat(64);
+  const nonce = ["client_nonce", expect.stringMatching(/^[0-9a-f-]{36}$/)];
   try {
     for (const [change, kind, tags] of [
       [
@@ -3333,6 +3330,11 @@ test("member changes sign exact NIP-43 admin kinds and reject malformed changes 
           ["p", target],
           ["role", "admin"],
         ],
+      ],
+      [
+        { action: "grant", pubkey: target, grant: "maintainer", enabled: true },
+        9034,
+        [["p", target], ["grant", "maintainer", "true"], nonce],
       ],
     ]) {
       const response = await post("member", change);
@@ -3361,12 +3363,26 @@ test("member changes sign exact NIP-43 admin kinds and reject malformed changes 
       { action: "add", pubkey: "A".repeat(64), role: "member" },
       { action: "add", pubkey: "a".repeat(63), role: "member" },
       { kind: 9030, tags: [["p", target]] },
+      { action: "grant", pubkey: target, grant: "maintainer" },
+      { action: "grant", pubkey: target, grant: "owner", enabled: true },
+      {
+        action: "grant",
+        pubkey: target,
+        role: "member",
+        grant: "maintainer",
+        enabled: true,
+      },
+      { channel_creation: "maintainers" },
     ])
       expect((await post("member", change)).status).toBe(400);
+    // Channel creation policy has no route until the relay change lands.
+    expect(
+      (await post("settings", { channel_creation: "members" })).status,
+    ).toBe(404);
     expect(
       (await h.post("member", { action: "remove", pubkey: target })).status,
     ).toBe(400);
-    expect(h.calls).toHaveLength(4);
+    expect(h.calls).toHaveLength(5);
   } finally {
     await h.close();
   }

@@ -7,14 +7,12 @@ const MAX_USES = 10_000;
 const ROLES = ["admin", "member"];
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const GRANTS = ["maintainer", "moderator"];
-const CHANNEL_CREATION = ["members", "maintainers"];
 const KINDS: Record<string, number> = {
   add: 9030,
   remove: 9031,
   role: 9032,
   grant: 9034,
 };
-export const COMMUNITY_SETTINGS_KIND = 9037;
 
 /** Normalized `POST /api/invites` body; unknown fields are dropped. */
 export function inviteRequest(value: unknown) {
@@ -154,31 +152,6 @@ export function memberCommand(
 /** The relay's refusal of an unconfirmed permanent link (api/invites.rs). */
 export const NEVER_EXPIRES_REFUSAL =
   "invites that never expire are not allowed on relays that require membership";
-
-/** Unsigned kind 9037 community settings command. */
-export function communitySettingsCommand(
-  value: unknown,
-  now = Math.floor(Date.now() / 1000),
-) {
-  const { channel_creation: creation, ...rest } = (value ?? {}) as {
-    channel_creation?: unknown;
-  };
-  if (
-    Object.keys(rest).length ||
-    typeof creation !== "string" ||
-    !CHANNEL_CREATION.includes(creation)
-  )
-    throw new Error("Invalid community settings");
-  return {
-    kind: COMMUNITY_SETTINGS_KIND,
-    content: "",
-    created_at: now,
-    tags: [
-      ["channel_creation", creation],
-      ["client_nonce", crypto.randomUUID()],
-    ],
-  };
-}
 
 // Exact relay refusals (buzz-relay relay_admin.rs, ingest.rs, api/invites.rs).
 // Anything else, including database/internal text, stays a generic summary.

@@ -310,16 +310,16 @@ it.each([
     true,
   ],
   [
-    "current",
+    "policy-serving",
     {
-      channel_creation: "members",
+      channel_creation: "maintainers",
       supported_extensions: ["buzz-community-maintainers"],
     },
     true,
   ],
   ["unreadable", undefined, false],
 ] as const)(
-  "only offers supported writes on a %s relay",
+  "only offers supported controls on a %s relay",
   async (name, info, grants) => {
     const user = userEvent.setup();
     const calls = broker({
@@ -334,10 +334,12 @@ it.each([
       `https://${name}.example`,
     );
     render(<CommunityAdmin relay={data} active={() => true} />);
+    await waitFor(() =>
+      expect(calls.some(({ route }) => route === "icon-info")).toBe(true),
+    );
     await user.click(
       await screen.findByRole("button", { name: /^Actions for / }),
     );
-    // The policy read has settled once the grant action reflects it.
     await waitFor(async () =>
       expect(
         (await screen.findAllByRole("menuitem")).map(
@@ -345,46 +347,20 @@ it.each([
         ),
       ).toEqual(grants ? ["Make maintainer", "Remove"] : ["Remove"]),
     );
-    const choice = screen.queryByRole("button", {
-      name: "Choose who can create channels",
-    });
-    if (name === "current") {
-      expect(choice).toHaveTextContent("Everyone");
-      expect(choice).toBeEnabled();
-    } else if (name === "unreadable") {
-      expect(choice).toBeDisabled();
-      expect(
-        await screen.findByRole("button", {
-          name: "Retry reading channel policy",
-        }),
-      ).toBeVisible();
-    } else {
-      // A relay that reports no policy predates it: no chooser at all.
-      expect(choice).toBeNull();
-      expect(screen.queryByText("Who can create channels")).toBeNull();
-    }
+    // Channel creation policy waits for the coordinated relay change.
+    expect(screen.queryByText("Who can create channels")).toBeNull();
     expect(
       calls.some(({ route }) => route === "settings" || route === "member"),
     ).toBe(false);
   },
 );
 
-it("lets an admin appoint a maintainer and limit channel creation", async () => {
+it("lets an admin appoint a maintainer on a grants-capable relay", async () => {
   const user = userEvent.setup();
-  let creation = "members";
-  let policyWrites = 0;
   const calls = broker({
     member: () => Response.json({ accepted: true }),
-    settings: (body) => {
-      if (++policyWrites === 2)
-        creation = (body as { channel_creation: string }).channel_creation;
-      return Response.json({ accepted: true });
-    },
     "icon-info": () =>
-      Response.json({
-        channel_creation: creation,
-        supported_extensions: ["buzz-community-maintainers"],
-      }),
+      Response.json({ supported_extensions: ["buzz-community-maintainers"] }),
   });
   const { relay: data, read } = relay(
     admin,
@@ -398,10 +374,6 @@ it("lets an admin appoint a maintainer and limit channel creation", async () => 
   const [actions] = await screen.findAllByRole("button", {
     name: /^Actions for /,
   });
-  const choice = screen.getByRole("button", {
-    name: "Choose who can create channels",
-  });
-  await waitFor(() => expect(choice).toBeEnabled());
   await user.click(actions as HTMLElement);
   await user.click(
     await screen.findByRole("menuitem", { name: "Make maintainer" }),
@@ -421,86 +393,7 @@ it("lets an admin appoint a maintainer and limit channel creation", async () => 
     enabled: true,
   });
   expect(await screen.findByText(/Member · Maintainer/)).toBeVisible();
-
-  await waitFor(() => expect(choice).toHaveTextContent("Everyone"));
-  const requestRestriction = async () => {
-    await user.click(choice);
-    await user.click(
-      await screen.findByRole("menuitemradio", {
-        name: "Maintainers and admins",
-      }),
-    );
-  };
-  await requestRestriction();
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "has not reported the requested policy",
-  );
-  expect(choice).toHaveTextContent("Everyone");
-  expect(choice).toBeEnabled();
-  await requestRestriction();
-  await waitFor(() =>
-    expect(choice).toHaveTextContent("Maintainers and admins"),
-  );
-  expect(screen.queryByRole("alert")).toBeNull();
-  expect(
-    calls.filter((c) => c.route === "settings").map((c) => c.body),
-  ).toEqual([
-    { channel_creation: "maintainers" },
-    { channel_creation: "maintainers" },
-  ]);
-});
-
-it("clears the save alert after a policy read confirms the accepted change", async () => {
-  const user = userEvent.setup();
-  let policy: string | undefined = "members";
-  const calls = broker({
-    settings: () => {
-      policy = undefined;
-      return Response.json({ accepted: true });
-    },
-    "icon-info": () => Response.json({ channel_creation: policy }),
-  });
-  const { relay: data } = relay(
-    admin,
-    undefined,
-    undefined,
-    undefined,
-    "https://unconfirmed-policy.example",
-  );
-  render(<CommunityAdmin relay={data} active={() => true} />);
-  const choice = await screen.findByRole("button", {
-    name: "Choose who can create channels",
-  });
-  await waitFor(() => expect(choice).toBeEnabled());
-  await user.click(choice);
-  await user.click(
-    await screen.findByRole("menuitemradio", {
-      name: "Maintainers and admins",
-    }),
-  );
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "its policy could not be refreshed",
-  );
-  expect(choice).toHaveTextContent("Everyone");
-  const retry = screen.getByRole("button", {
-    name: "Retry reading channel policy",
-  });
-  policy = "members";
-  await user.click(retry);
-  await waitFor(() =>
-    expect(
-      screen.queryByText("Could not read who can create channels."),
-    ).toBeNull(),
-  );
-  expect(screen.getByRole("alert")).toBeVisible();
-  expect(choice).toHaveTextContent("Everyone");
-  policy = "maintainers";
-  await user.click(retry);
-  await waitFor(() =>
-    expect(choice).toHaveTextContent("Maintainers and admins"),
-  );
-  expect(screen.queryByRole("alert")).toBeNull();
-  expect(calls.filter(({ route }) => route === "settings")).toHaveLength(1);
+  expect(calls.some(({ route }) => route === "settings")).toBe(false);
 });
 
 it.each([

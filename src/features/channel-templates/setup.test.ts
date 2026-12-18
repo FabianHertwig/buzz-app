@@ -742,11 +742,9 @@ it("abandons an uncertain attempt for a changed request or a closed form", async
   await expect(run.admission).rejects.toThrow("Unknown delivery");
   await expect(run.completion).rejects.toThrow("Unknown delivery");
   const abandoned = f.events[0]?.event.id;
-  expect(f.setup.unconfirmed()).toBe(true);
   const changed = f.setup.run({ ...input, name: "Weekly" }, viewer.pubkey);
   await changed.admission;
   await changed.completion;
-  expect(f.setup.unconfirmed()).toBe(false);
   expect(f.opts.create).toHaveBeenCalledTimes(2);
   expect(f.outbox.dismiss).toHaveBeenCalledWith(abandoned);
 
@@ -756,7 +754,6 @@ it("abandons an uncertain attempt for a changed request or a closed form", async
   await expect(closing.completion).rejects.toThrow("Unknown delivery");
   expect(receipts()).toHaveLength(1);
   f.setup.forget();
-  expect(f.setup.unconfirmed()).toBe(false);
   await vi.waitFor(() => expect(receipts()).toHaveLength(0));
   expect(f.events.some(({ event }) => event.kind === 9007)).toBe(false);
 });

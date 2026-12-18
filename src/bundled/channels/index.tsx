@@ -63,7 +63,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
               agents={ctx.agents}
               federatedIdentity={ctx.reflect.get("federatedIdentity")}
               memberships={client.memberships}
-              membership={ctx.adminAccess.membership}
               chatIcons={ctx.conversation.chatIcons}
               chatMenus={ctx.conversation.chatMenus}
               sidebarSections={ctx.reflect.get("sidebarSections")}

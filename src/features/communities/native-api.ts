@@ -11,7 +11,6 @@ import { joinPolicy as readJoinPolicy } from "./join-policy";
 import { leaveRefusal, leaveRequestTemplate } from "./leave-protocol";
 import {
   adminReason,
-  communitySettingsCommand,
   inviteListPath,
   inviteRequest,
   memberCommand,
@@ -246,12 +245,10 @@ export async function nativeCommunityRequest(
       throw new RefusalError("Profile publication was not confirmed");
     return result;
   }
-  if (route === "member" || route === "settings") {
+  if (route === "member") {
     // The relay decides each change; only its allowed refusals come back verbatim.
     const event = await nativeRelaySigner(community).signEvent(
-      route === "settings"
-        ? communitySettingsCommand(body)
-        : memberCommand(body),
+      memberCommand(body),
     );
     const result = await readResponse(
       await nativeRelayRequest(community, "/events", event, signal),

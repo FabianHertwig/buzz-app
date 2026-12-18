@@ -1,6 +1,3 @@
-import type { CommunityMembership } from "../moderation/membership";
-import { useSharedChannelCreation } from "../moderation/channel-creation";
-import { communityFromScope } from "../../features/relay/gifs";
 import {
   newMessageTarget,
   starredMessageTarget,
@@ -639,7 +636,6 @@ export function ChannelInventory({
   chatIcons,
   chatMenus,
   pages,
-  membership,
   render,
 }: {
   relay: RelayData;
@@ -662,15 +658,8 @@ export function ChannelInventory({
   chatMenus?: ContributionReader<ChatMenu> | undefined;
   /** Sidebar-placed pages, shown as one orderable Plugins section. */
   pages?: ReactNode;
-  /** The viewer's community roster, for the shared-channel creation policy. */
-  membership?: CommunityMembership | undefined;
   render(inventory: Inventory): ReactNode;
 }) {
-  const sharedCreation = useSharedChannelCreation(
-    communityFromScope(scope) ?? undefined,
-    membership,
-  );
-  const channelAvailable = queries.channelCreation.available;
   const registeredSections = useSyncExternalStore(
     contributedSections?.subscribe ?? noSubscription,
     contributedSections?.snapshot ?? noSidebarSections,
@@ -2728,7 +2717,7 @@ export function ChannelInventory({
       scope={scope}
       id={placement.project ?? "starred"}
       name={name}
-      channelAvailable={channelAvailable}
+      channelAvailable={queries.channelCreation.available}
       dmAvailable={queries.directMessages.available}
       // Contributed items need a Solo binding, which a cached or offline
       // connection lacks; the host's own items stay.
@@ -3093,7 +3082,7 @@ export function ChannelInventory({
                         createChannel={
                           section.key === "channels"
                             ? {
-                                available: channelAvailable,
+                                available: queries.channelCreation.available,
                                 open: (trigger) => {
                                   createChannelTrigger.current = trigger;
                                   setInitialStarred(false);
@@ -3811,7 +3800,6 @@ export function ChannelInventory({
           onCreate={createChannel}
           finalFocus={createChannelTrigger}
           session={queries}
-          sharedCreation={sharedCreation}
           agents={agents}
           destinations={preferences.data?.sections ?? []}
           initialGroup={initialGroup}

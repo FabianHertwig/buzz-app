@@ -72,12 +72,7 @@ import styles from "./CommunityAdmin.module.css";
 import { DIRECT_MEMBER_ADD_ENABLED } from "./features";
 import { canShareInvite, shareInvite } from "./shareInvite";
 import { InviteLinks } from "./InviteLinks";
-import {
-  ChannelCreationUnconfirmed,
-  saveChannelCreation,
-  useChannelCreation,
-  type ChannelCreation,
-} from "./channel-creation";
+import { useMaintainerGrants } from "./maintainer-grants";
 
 const DAY = 24 * 60 * 60;
 const NEVER = "never";
@@ -206,7 +201,7 @@ function Members({
   }, [members, session, profileGeneration]);
   const refresh = membership.refresh;
   const role = membershipState.role;
-  const discovery = useChannelCreation(
+  const grantsSupported = useMaintainerGrants(
     role === "owner" || role === "admin" ? community : undefined,
   );
   const stale = !!readError;
@@ -313,7 +308,7 @@ function Members({
       role,
       target,
       target.pubkey === viewer,
-      discovery.supportsMaintainerGrants,
+      grantsSupported,
     ).includes(pending.action);
   const verb = {
     promote: "Make admin",
@@ -359,11 +354,6 @@ function Members({
         </p>
       )}
       <div className="flex flex-col gap-4">
-        <ChannelCreationSetting
-          community={community}
-          disabled={locked || busy}
-          discovery={discovery}
-        />
         <div className={styles.searchControls}>
           <div className="min-w-0 flex-1">
             <SearchField
@@ -388,7 +378,7 @@ function Members({
                     role,
                     member,
                     member.pubkey === viewer,
-                    discovery.supportsMaintainerGrants,
+                    grantsSupported,
                   );
               const label = name(member.pubkey);
               const picture = profiles.get(member.pubkey)?.picture;
@@ -509,85 +499,6 @@ function Members({
         />
       )}
     </MembershipContent>
-  );
-}
-
-const CREATION: readonly { value: ChannelCreation; label: string }[] = [
-  { value: "members", label: "Everyone" },
-  { value: "maintainers", label: "Maintainers and admins" },
-];
-
-/** Owner/admin choice of who creates shared channels; DMs and chats stay open to all. */
-function ChannelCreationSetting({
-  community,
-  disabled,
-  discovery,
-}: {
-  community: string;
-  disabled: boolean;
-  discovery: ReturnType<typeof useChannelCreation>;
-}) {
-  const { policy, supportsPolicyEdits, unsupported, readError, retry } =
-    discovery;
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<{
-    message: string;
-    requested?: ChannelCreation;
-  }>();
-  if (error?.requested && supportsPolicyEdits && policy === error.requested) {
-    setError(undefined);
-  }
-  if (unsupported) return null;
-  const choose = async (next: string) => {
-    if (disabled || !supportsPolicyEdits || next === policy || saving) return;
-    setSaving(true);
-    setError(undefined);
-    try {
-      await saveChannelCreation(community, next as ChannelCreation);
-    } catch (reason) {
-      setError({
-        message: message(reason),
-        ...(reason instanceof ChannelCreationUnconfirmed
-          ? { requested: reason.requested }
-          : {}),
-      });
-    } finally {
-      setSaving(false);
-    }
-  };
-  return (
-    <div>
-      <div className="flex items-center justify-between gap-4">
-        <span className="text-body-sm">Who can create channels</span>
-        <Choice
-          label="Choose who can create channels"
-          value={policy ?? ""}
-          options={CREATION}
-          onChange={(next) => void choose(next)}
-          disabled={disabled || saving || !supportsPolicyEdits}
-        />
-      </div>
-      <p className="m-0 text-caption text-subtle">
-        Everyone can still start DMs and chats.
-      </p>
-      {(readError || error?.requested) && (
-        <div>
-          {readError && (
-            <p role="status" className="m-0 text-body-sm">
-              {readError}
-            </p>
-          )}
-          <Button variant="ghost" size="sm" onClick={() => void retry()}>
-            Retry reading channel policy
-          </Button>
-        </div>
-      )}
-      {error && (
-        <p role="alert" className="m-0 text-body-sm">
-          {error.message}
-        </p>
-      )}
-    </div>
   );
 }
 

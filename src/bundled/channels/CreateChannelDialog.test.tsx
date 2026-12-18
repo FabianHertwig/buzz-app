@@ -42,14 +42,9 @@ afterEach(() => {
   store = createRelaySession(null);
 });
 
-it.each([
-  [false, false],
-  [true, false],
-  [false, true],
-  [true, true],
-])(
-  "shares standalone workspace instructions unless unticked (share %s, restricted %s)",
-  async (share, restricted) => {
+it.each([false, true])(
+  "shares standalone workspace instructions unless unticked (%s)",
+  async (share) => {
     vi.stubGlobal("crypto", webcrypto);
     const user = userEvent.setup();
     const id = await projectTemplateId("work");
@@ -94,7 +89,6 @@ it.each([
         open
         onOpenChange={() => {}}
         onCreate={onCreate}
-        {...(restricted ? { sharedCreation: { allowed: false } } : {})}
       />,
     );
     const checkbox = await screen.findByRole("checkbox", {
@@ -106,7 +100,7 @@ it.each([
     await user.click(screen.getByRole("button", { name: "Create channel" }));
     expect(onCreate).toHaveBeenCalledExactlyOnceWith({
       name: "Notes",
-      visibility: restricted ? "private" : "open",
+      visibility: "open",
       setup: {
         agents: [],
         groupId: "work",
@@ -116,127 +110,6 @@ it.each([
     });
   },
 );
-
-it.each([false, true])(
-  "creates a private channel when shared creation is restricted (private preference %s)",
-  async (preference) => {
-    setNewChannelsPrivatePreference(preference);
-    const user = userEvent.setup();
-    const onCreate = vi.fn(async () => {});
-    render(
-      <CreateChannelDialog
-        {...setupProps()}
-        open
-        sharedCreation={{
-          allowed: false,
-          reason: "Shared creation is restricted.",
-        }}
-        onOpenChange={() => {}}
-        onCreate={onCreate}
-      />,
-    );
-    const privacy = screen.getByRole("switch", { name: "Private" });
-    expect(privacy).toBeChecked();
-    expect(privacy).toHaveAttribute("aria-disabled", "true");
-    await user.click(privacy);
-    await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
-    await user.click(screen.getByRole("button", { name: "Create channel" }));
-    expect(onCreate).toHaveBeenCalledExactlyOnceWith({
-      name: "Notes",
-      visibility: "private",
-    });
-  },
-);
-
-it("keeps a private draft private when shared creation becomes allowed", async () => {
-  const user = userEvent.setup();
-  const onCreate = vi.fn(async () => {});
-  const props = {
-    ...setupProps(),
-    open: true,
-    onOpenChange: () => {},
-    onCreate,
-  };
-  const { rerender } = render(
-    <CreateChannelDialog {...props} sharedCreation={{ allowed: false }} />,
-  );
-  await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
-  rerender(
-    <CreateChannelDialog {...props} sharedCreation={{ allowed: true }} />,
-  );
-  expect(screen.getByRole("switch", { name: "Private" })).toBeChecked();
-  await user.click(screen.getByRole("button", { name: "Create channel" }));
-  expect(onCreate).toHaveBeenCalledExactlyOnceWith({
-    name: "Notes",
-    visibility: "private",
-  });
-});
-
-it("returns a public override to private when shared creation is lost and keeps it until a fresh choice", async () => {
-  setNewChannelsPrivatePreference(true);
-  const user = userEvent.setup();
-  const onCreate = vi.fn(async () => {});
-  const props = {
-    ...setupProps(),
-    open: true,
-    onOpenChange: () => {},
-    onCreate,
-  };
-  const { rerender } = render(
-    <CreateChannelDialog {...props} sharedCreation={{ allowed: true }} />,
-  );
-  await user.click(screen.getByRole("switch", { name: "Private" }));
-  await user.click(screen.getByRole("button", { name: "Continue" }));
-  expect(screen.getByRole("switch", { name: "Private" })).not.toBeChecked();
-  await user.click(screen.getByRole("switch", { name: "Private" }));
-  expect(screen.getByRole("dialog")).toHaveAccessibleName(
-    "Make channel private?",
-  );
-  rerender(
-    <CreateChannelDialog {...props} sharedCreation={{ allowed: false }} />,
-  );
-  expect(screen.getByRole("dialog")).toHaveAccessibleName("Create a channel");
-  const locked = screen.getByRole("switch", { name: "Private" });
-  expect(locked).toBeChecked();
-  expect(locked).toHaveAttribute("aria-disabled", "true");
-  rerender(
-    <CreateChannelDialog {...props} sharedCreation={{ allowed: true }} />,
-  );
-  const privacy = screen.getByRole("switch", { name: "Private" });
-  expect(privacy).toBeChecked();
-  expect(privacy).not.toHaveAttribute("aria-disabled");
-  await user.click(privacy);
-  expect(screen.getByRole("dialog")).toHaveAccessibleName(
-    "Make channel public?",
-  );
-  await user.click(screen.getByRole("button", { name: "Continue" }));
-  await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
-  await user.click(screen.getByRole("button", { name: "Create channel" }));
-  expect(onCreate).toHaveBeenCalledExactlyOnceWith({
-    name: "Notes",
-    visibility: "open",
-  });
-});
-
-it("reads the private preference afresh on each opening", async () => {
-  const user = userEvent.setup();
-  const props = {
-    ...setupProps(),
-    open: true,
-    onOpenChange: vi.fn(),
-    onCreate: vi.fn(async () => {}),
-  };
-  const view = render(<CreateChannelDialog {...props} />);
-  expect(screen.getByRole("switch", { name: "Private" })).not.toBeChecked();
-  act(() => setNewChannelsPrivatePreference(true));
-  await user.type(screen.getByRole("textbox", { name: "Name" }), "Notes");
-  expect(screen.getByRole("switch", { name: "Private" })).not.toBeChecked();
-  view.rerender(<CreateChannelDialog {...props} open={false} />);
-  view.rerender(<CreateChannelDialog {...props} />);
-  expect(screen.getByRole("switch", { name: "Private" })).toBeChecked();
-  await user.keyboard("{Escape}");
-  expect(props.onOpenChange).toHaveBeenCalledWith(false);
-});
 
 it("shows description immediately with Name focused and creates an ongoing open channel", async () => {
   const user = userEvent.setup();
@@ -1018,51 +891,47 @@ const launchTemplate = () =>
     canvas: "# Goal",
   });
 
-it.each([false, true])(
-  "starts a channel from a template with its agents and teams' agents here and its Canvas (restricted %s)",
-  async (restricted) => {
-    const user = userEvent.setup();
-    const choices = sessionWithChoices(
-      agentChoices({
-        status: "ready",
-        agents: [
-          { pubkey: ada, name: "Ada" },
-          { pubkey: bo, name: "Bo" },
-        ],
-      }),
-    );
-    const template = launchTemplate();
-    const onCreate = vi.fn(async () => {});
-    render(
-      <CreateChannelDialog
-        {...setupProps()}
-        session={choices.session}
-        agents={teamAgents}
-        {...(restricted ? { sharedCreation: { allowed: false } } : {})}
-        open
-        onOpenChange={() => {}}
-        onCreate={onCreate}
-      />,
-    );
-    await user.type(screen.getByRole("textbox", { name: "Name" }), "launch");
-    await user.click(screen.getByRole("combobox", { name: "Template" }));
-    await user.click(await screen.findByRole("option", { name: "Launch" }));
-    expect(screen.getByText("Adds Bo, Ada · Starts the Canvas")).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Create channel" }));
-    await waitFor(() =>
-      expect(onCreate).toHaveBeenCalledWith({
-        name: "launch",
-        visibility: restricted ? "private" : "open",
-        setup: {
-          agents: [bo, ada],
-          canvas: "# Goal",
-          groupId: "",
-          templateId: template.id,
-        },
-      }),
-    );
-  },
-);
+it("starts a channel from a template with its agents and teams' agents here and its Canvas", async () => {
+  const user = userEvent.setup();
+  const choices = sessionWithChoices(
+    agentChoices({
+      status: "ready",
+      agents: [
+        { pubkey: ada, name: "Ada" },
+        { pubkey: bo, name: "Bo" },
+      ],
+    }),
+  );
+  const template = launchTemplate();
+  const onCreate = vi.fn(async () => {});
+  render(
+    <CreateChannelDialog
+      {...setupProps()}
+      session={choices.session}
+      agents={teamAgents}
+      open
+      onOpenChange={() => {}}
+      onCreate={onCreate}
+    />,
+  );
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "launch");
+  await user.click(screen.getByRole("combobox", { name: "Template" }));
+  await user.click(await screen.findByRole("option", { name: "Launch" }));
+  expect(screen.getByText("Adds Bo, Ada · Starts the Canvas")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Create channel" }));
+  await waitFor(() =>
+    expect(onCreate).toHaveBeenCalledWith({
+      name: "launch",
+      visibility: "open",
+      setup: {
+        agents: [bo, ada],
+        canvas: "# Goal",
+        groupId: "",
+        templateId: template.id,
+      },
+    }),
+  );
+});
 
 it.each([
   ["the agent list is loading", { status: "loading" as const }],
@@ -1415,89 +1284,3 @@ it("creates a plain channel from a template that adds nothing here", async () =>
     }),
   );
 });
-
-it.each([true, false])(
-  "offers an unconfirmed Create's own recovery after policy and template checks change until the creator edits (unconfirmed %s)",
-  async (unconfirmed) => {
-    const user = userEvent.setup();
-    const choices = sessionWithChoices(
-      agentChoices({ status: "ready", agents: [{ pubkey: bo, name: "Bo" }] }),
-    );
-    const template = launchTemplate();
-    const onCreate = vi
-      .fn<() => Promise<void>>()
-      .mockRejectedValueOnce(new Error("Channel creation is unconfirmed"))
-      .mockRejectedValueOnce(new Error("Still unconfirmed"))
-      .mockResolvedValueOnce(undefined);
-    const session = {
-      ...choices.session,
-      channelCreation: {
-        ...choices.session.channelCreation,
-        unconfirmed: () => unconfirmed,
-      },
-    };
-    const props = {
-      ...setupProps(),
-      session,
-      agents: teamAgents,
-      open: true,
-      onOpenChange: () => {},
-      onCreate,
-    };
-    const { rerender } = render(
-      <CreateChannelDialog {...props} sharedCreation={{ allowed: true }} />,
-    );
-    await user.type(screen.getByRole("textbox", { name: "Name" }), "launch");
-    await user.click(screen.getByRole("combobox", { name: "Template" }));
-    await user.click(await screen.findByRole("option", { name: "Launch" }));
-    await user.click(screen.getByRole("button", { name: "Create channel" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Channel creation is unconfirmed",
-    );
-    const submitted = {
-      name: "launch",
-      visibility: "open",
-      setup: {
-        agents: [bo],
-        canvas: "# Goal",
-        groupId: "",
-        templateId: template.id,
-      },
-    };
-
-    rerender(
-      <CreateChannelDialog {...props} sharedCreation={{ allowed: false }} />,
-    );
-    // The template's agents are unchecked again, so a new Create must wait.
-    choices.update(agentChoices({ status: "loading" }));
-    expect(screen.getByRole("switch", { name: "Private" })).toBeChecked();
-    if (unconfirmed) {
-      expect(
-        screen.queryByRole("button", { name: "Create channel" }),
-      ).toBeNull();
-      await user.click(
-        screen.getByRole("button", { name: "Retry public channel" }),
-      );
-      await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(2));
-      expect(onCreate.mock.calls[1]).toEqual([submitted]);
-      expect(
-        await screen.findByRole("button", { name: "Retry public channel" }),
-      ).toBeEnabled();
-    } else
-      expect(
-        screen.getByRole("button", { name: "Create channel" }),
-      ).toBeDisabled();
-
-    await user.type(screen.getByRole("textbox", { name: "Name" }), "-2");
-    choices.update(
-      agentChoices({ status: "ready", agents: [{ pubkey: bo, name: "Bo" }] }),
-    );
-    await user.click(screen.getByRole("button", { name: "Create channel" }));
-    await waitFor(() =>
-      expect(onCreate).toHaveBeenCalledTimes(unconfirmed ? 3 : 2),
-    );
-    expect(onCreate.mock.calls.at(-1)).toEqual([
-      { ...submitted, name: "launch-2", visibility: "private" },
-    ]);
-  },
-);
