@@ -20936,7 +20936,7 @@ it("queues a tagged agent follow-up while agent choices no longer list it", asyn
   expect(h.messages.send).not.toHaveBeenCalled();
 });
 
-it("keeps a queued message's folder chip through its edit, which never saves over the draft", async () => {
+it("drops a queued message's folder chip that its edit shows as text, and never saves over the draft", async () => {
   localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
   const chips = folderChips();
   const empty: [] = [];
@@ -21030,19 +21030,17 @@ it("keeps a queued message's folder chip through its edit, which never saves ove
   fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
   expect(h.input()).toHaveValue("Draft A");
   h.fill("");
-  // The edit keeps the folder, as an edit outside the composer does.
+  // The folder comes back as plain text, so the edit no longer signs it,
+  // even with that text left as it was.
   await edit();
-  h.submit();
-  await waitFor(() => expect(h.input()).toHaveValue(""));
-  expect(saved().map((row) => row.tokens)).toEqual([[chips.folder]]);
-  // Rewritten, it still keeps the folder: no chip is read from text.
-  await edit();
-  h.fill("Use /notes now");
+  expect(screen.queryByRole("button", { name: "@notes" })).toBeNull();
+  const text = h.input().value;
+  h.fill(`${text} please`);
   h.submit();
   await waitFor(() =>
-    expect(saved().map((row) => row.text)).toEqual(["Use /notes now"]),
+    expect(saved().map((row) => row.text)).toEqual([`${text} please`]),
   );
-  expect(saved().map((row) => row.tokens)).toEqual([[chips.folder]]);
+  expect(saved().map((row) => row.tokens ?? [])).toEqual([[]]);
   expect(h.messages.send).not.toHaveBeenCalled();
 });
 
@@ -22059,7 +22057,7 @@ function folderChips() {
   };
   bundledContribution(provider);
   const providers = [provider];
-  const folder = { kind: "folder", id: "/notes", label: "@notes" };
+  const folder = { kind: "folder" as const, id: "/notes", label: "@notes" };
   return {
     folder,
     completions: { snapshot: () => providers, subscribe: () => () => {} },
@@ -26572,7 +26570,10 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
 /** A composer that edits `row`, a sent message of the viewer's, with a
  * plugin that owns chips and keeps its `props.chips`; the edit's mock
  * captures the chip tags it signs. */
-function sentChipEdit(row: Partial<ChannelMessage>) {
+function sentChipEdit(
+  row: Partial<ChannelMessage>,
+  completions?: ReturnType<typeof folderChips>["completions"],
+) {
   const seen: { chips: ComposerAccessoryProps["chips"] } = { chips: undefined };
   const empty: [] = [];
   const none = { snapshot: () => empty, subscribe: () => () => {} };
@@ -26595,7 +26596,7 @@ function sentChipEdit(row: Partial<ChannelMessage>) {
     extensions: {
       tools: none,
       inline: none,
-      completions: none,
+      completions: completions ?? none,
       accessories: { snapshot: () => accessories, subscribe: () => () => {} },
     },
   });
@@ -26659,6 +26660,146 @@ it("opens a sent message's edit with its chips in the row, offers them to their 
       ...messageTokenTags([sentPlan]),
       [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("See Plan today please")],
     ],
+  ]);
+});
+
+const sentWithFolder = (
+  content: string,
+  folder: ReturnType<typeof folderChips>["folder"],
+) => ({
+  content,
+  chips: {
+    content,
+    tags: [
+      ...messageTokenTags([folder, sentPlan]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)],
+    ],
+  },
+});
+
+it("drops a sent message's folder chip that its edit shows as text, even left as it was", async () => {
+  const chips = folderChips();
+  const { h, signed } = sentChipEdit(
+    sentWithFolder("Use @notes now", chips.folder),
+    chips.completions,
+  );
+  await screen.findByRole("button", { name: "Plan, 2 items" });
+  expect(h.input()).toHaveValue("Use @notes now");
+  expect(screen.queryByRole("button", { name: "@notes" })).toBeNull();
+  act(() => {
+    const end = h.input().value.length;
+    h.input().setSelectionRange(end, end);
+  });
+  act(() => h.input().insertText(" please"));
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledOnce();
+  // Only the row's chip, which the user sees, goes with the edit.
+  expect(signed).toEqual([
+    [
+      ...messageTokenTags([sentPlan]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("Use @notes now please")],
+    ],
+  ]);
+});
+
+it("adds no folder chip to a sent message's edit from completion, which edits refuse", async () => {
+  const chips = folderChips();
+  const { h, signed } = sentChipEdit(
+    sentWithFolder("Use @notes now", chips.folder),
+    chips.completions,
+  );
+  await screen.findByRole("button", { name: "Plan, 2 items" });
+  chips.type(h, "Use @no");
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledOnce();
+  const text = String(h.messages.edit.mock.calls[0]?.[1]);
+  expect(signed).toEqual([
+    [
+      ...messageTokenTags([sentPlan]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(text)],
+    ],
+  ]);
+});
+
+function scheduledFolderEdit() {
+  const chips = folderChips();
+  const edit = vi.fn(async (..._args: unknown[]) => {});
+  const schedules = { schedules: [] };
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const h = mount();
+  h.retarget({
+    extensions: { tools: none, inline: none, completions: chips.completions },
+    session: {
+      ...h.session,
+      messages: {
+        ...h.session.messages,
+        sendTemplate: (channelId: string, content: string) => ({
+          kind: 9,
+          content,
+          tags: [["h", channelId], ...signedMessageTokenTags(content)],
+        }),
+      },
+      scheduledSends: {
+        edit,
+        snapshot: () => schedules,
+        subscribe: () => () => {},
+        refresh: async () => {},
+        limits: { accepting: true },
+      },
+    } as unknown as RelaySession,
+  });
+  const at = Math.floor(Date.now() / 1000) + 3600;
+  const content = "Use @notes now";
+  act(() =>
+    requestScheduledEdit({
+      id: "a".repeat(32),
+      eventId: "e",
+      createdAt: at - 3600,
+      generation: 1,
+      state: "pending",
+      sendAt: at,
+      channelId: "channel",
+      message: {
+        id: "m",
+        pubkey: "p",
+        created_at: at,
+        kind: 9,
+        tags: [
+          ["h", "channel"],
+          ...messageTokenTags([chips.folder]),
+          [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)],
+        ],
+        content,
+      },
+    }),
+  );
+  const tokens = () => {
+    const template = edit.mock.calls[0]?.[1] as { tags: string[][] };
+    return template.tags.filter(([name]) => name?.startsWith("buzz-tokens"));
+  };
+  return { h, chips, edit, tokens };
+}
+
+it("drops a scheduled message's folder chip that its edit shows as text, even left as it was", async () => {
+  const { h, edit, tokens } = scheduledFolderEdit();
+  await waitFor(() => expect(h.input()).toHaveValue("Use @notes now"));
+  h.fill("Use @notes now please");
+  h.submit();
+  await waitFor(() => expect(edit).toHaveBeenCalledOnce());
+  expect(tokens()).toEqual([]);
+});
+
+it("signs a scheduled message's folder chip that its edit picks again from completion", async () => {
+  const { h, chips, edit, tokens } = scheduledFolderEdit();
+  await waitFor(() => expect(h.input()).toHaveValue("Use @notes now"));
+  chips.type(h, "Use @no");
+  h.submit();
+  await waitFor(() => expect(edit).toHaveBeenCalledOnce());
+  const template = edit.mock.calls[0]?.[1] as { content: string };
+  expect(tokens()).toEqual([
+    ...messageTokenTags([chips.folder]),
+    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(template.content)],
   ]);
 });
 

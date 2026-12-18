@@ -309,7 +309,7 @@ it("lets an author dismiss each of their own links, one at a time", async () => 
   expect(edited(h.published[0])).toBe(`See <${url}> and ${url}`);
 });
 
-it("keeps a message's chips, items and all, bound to the rewritten text", async () => {
+it("keeps a message's folder and plugin chips, items and all, bound to the rewritten text", async () => {
   const plan = {
     kind: "plugin" as const,
     id: "plan",
@@ -317,9 +317,12 @@ it("keeps a message's chips, items and all, bound to the rewritten text", async 
     owner: "example/plans",
     items: [{ id: "i", text: "Ship it" }],
   };
-  const text = `${content} for the Plan`;
+  // A folder chip wakes agents to act on it, and only the composer's own
+  // edit may drop it.
+  const folder = { kind: "folder" as const, id: "/notes", label: "@notes" };
+  const text = `${content} for the Plan in @notes`;
   const h = await fixture("viewer", "none", 1, text, undefined, (body) => [
-    ...messageTokenTags([plan]),
+    ...messageTokenTags([folder, plan]),
     ["buzz-tokens-text", tokensTextDigest(body)],
   ]);
   await waitFor(() => expect(faces.at(-2)?.dismiss).toBeDefined());
@@ -328,8 +331,8 @@ it("keeps a message's chips, items and all, bound to the rewritten text", async 
   });
   await waitFor(() => expect(h.published).toHaveLength(1));
   const edit = h.published[0];
-  expect(edited(edit)).toBe(`See <${url}> and ${url} for the Plan`);
-  expect(readMessageTokens(edit as RelayEvent)).toEqual([plan]);
+  expect(edited(edit)).toBe(`See <${url}> and ${url} for the Plan in @notes`);
+  expect(readMessageTokens(edit as RelayEvent)).toEqual([folder, plan]);
   expect(edit?.tags).toContainEqual([
     "buzz-tokens-text",
     tokensTextDigest(edited(edit)),

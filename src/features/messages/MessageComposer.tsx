@@ -1975,14 +1975,12 @@ function Composer({
   const focusRestoredDraft = useRef(false);
   // The draft's plugin chips, its row, for the editor's chip limits.
   const rowChips = useCallback(() => valueRef.current.chips ?? noChips, []);
-  // The folder and skill chips of the message being edited, which the edit
-  // keeps as an edit made outside the composer does. Its plugin chips are in
-  // the row instead, where the user sees and changes them.
-  const editedTokens = useRef<readonly ComposerToken[]>([]);
-  /** The chips the draft signs: those in its text and its row, and an edited
-   * message's folder and skill chips. */
+  /** The chips the draft signs: the folder and skill chips in its editor and
+   * the plugin chips in its row, exactly what the user sees. An edited
+   * message's folder and skill chips that came back as plain text are not
+   * signed again, so deleting that text can't leave them waking agents. */
   const signedTokens = (draft: MentionDraft) =>
-    distinctTokens([...draftTokens(draft), ...editedTokens.current]);
+    distinctTokens(draftTokens(draft));
   const beforeEdit = useRef<
     { value: MentionDraft; restore(): void } | undefined
   >(undefined);
@@ -1990,7 +1988,6 @@ function Composer({
     const saved = beforeEdit.current;
     if (!saved) return;
     retireChipCommands();
-    editedTokens.current = [];
     valueRef.current = saved.value;
     updateDraft(saved.value);
     saved.restore();
@@ -2883,7 +2880,6 @@ function Composer({
       // Invalid chips were never shown; the edit opens with none of them.
     }
     const next = withChips(editing.start(current, editDraft), signed);
-    editedTokens.current = signed.filter((token) => token.kind !== "plugin");
     valueRef.current = next;
     updateDraft(next);
     resetInput(next);
@@ -2931,7 +2927,6 @@ function Composer({
       // Its plugin chips open in the row.
       const tokens = entry.message.tokens ?? [];
       const next = withChips(editDraft(body), tokens);
-      editedTokens.current = tokens.filter((token) => token.kind !== "plugin");
       valueRef.current = next;
       updateDraft(next);
       resetInput(next);
@@ -3034,7 +3029,7 @@ function Composer({
       scheduledFiles.store.adopt(uploads.map(uploadedItem));
     setReplacing(replacingRef.current);
     // Its plugin chips open in the row without their items, as a scheduled
-    // message can't carry them; its folder and skill chips go on unchanged.
+    // message can't carry them.
     const chips = withChips(
       next,
       signed.flatMap(({ items: _items, ...token }) =>
@@ -3044,7 +3039,6 @@ function Composer({
     valueRef.current = chips;
     updateDraft(chips);
     resetInput(chips);
-    editedTokens.current = signed.filter((token) => token.kind !== "plugin");
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
