@@ -700,6 +700,24 @@ it("channel-only revocation preserves the pending relay-wide archive read", asyn
     ),
   ).toHaveLength(1);
 });
+it.each([[{}], [{ consistency: "strong" as const }]])(
+  "a relay-wide roster read %j survives a live reconnect",
+  async (consistency) => {
+    const h = harness();
+    h.live.state({ status: "connected", routes: [] });
+    const pending = h.session.read(
+      [{ kinds: [13534], authors: [relay.pubkey], limit: 1, ...consistency }],
+      { fresh: true },
+    );
+    await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+    const req = h.wire.next();
+    h.live.state({ status: "retrying", routes: [] });
+    h.live.state({ status: "connected", routes: [] });
+    expect(req.signal?.aborted).toBe(false);
+    req.respond([]);
+    await expect(pending).resolves.toEqual([]);
+  },
+);
 it("owner path attaches the target's exact live auth tag and confirms by re-read", async () => {
   const head = attested(target, viewer);
   const fixture = archiveRelay(viewer, relay, [head]);
