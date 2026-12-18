@@ -7,7 +7,7 @@ import {
   render,
   screen,
 } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createAgentLibrary } from "../agents/library";
 import { readyAgentChoices } from "../agents/test-fakes";
@@ -32,12 +32,38 @@ vi.mock("./MessageRow", () => ({
   MessageRow: ({
     row,
     branchSummary,
-  }: MessageRowProps & { branchSummary?: ReactNode }) => (
-    <article data-message-id={row.id} tabIndex={-1}>
-      <span>{row.content}</span>
-      {branchSummary}
-    </article>
-  ),
+    keepMounted,
+  }: MessageRowProps & { branchSummary?: ReactNode }) => {
+    const [playing, setPlaying] = useState(false);
+    const [viewerOpen, setViewerOpen] = useState(false);
+    useEffect(
+      () => (playing ? keepMounted?.(row.id) : undefined),
+      [playing, keepMounted, row.id],
+    );
+    useEffect(
+      () => (viewerOpen ? keepMounted?.(row.id) : undefined),
+      [viewerOpen, keepMounted, row.id],
+    );
+    return (
+      <article data-message-id={row.id} tabIndex={-1}>
+        <span>{row.content}</span>
+        {row.attachments.length > 0 && (
+          <>
+            <button type="button" onClick={() => setPlaying((on) => !on)}>
+              {playing ? `Pause ${row.content}` : `Play ${row.content}`}
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewerOpen((open) => !open)}
+            >
+              {viewerOpen ? `Close ${row.content}` : `Open ${row.content}`}
+            </button>
+          </>
+        )}
+        {branchSummary}
+      </article>
+    );
+  },
 }));
 vi.mock("./MessageComposer", () => ({
   MessageComposer: ({ placeholder, onSend }: MessageComposerProps) => (
@@ -79,6 +105,7 @@ function makeMessage(
   content: string,
   createdAt: number,
   replyParentId?: string,
+  attachments: ChannelMessage["attachments"] = [],
 ): ChannelMessage {
   return {
     id: makeId(index),
@@ -88,7 +115,7 @@ function makeMessage(
     createdAt,
     mentions: [],
     participants: [],
-    attachments: [],
+    attachments,
     reactions: [],
     replyCount: 0,
     ...(replyParentId ? { replyParentId } : {}),
@@ -734,4 +761,113 @@ it("keeps a restored reading anchor aligned when Virtua updates list height befo
 
   expect(scrollTop).toBe(beforeScrollTop + 127);
   expect(anchorTop).toBe(40);
+});
+
+it("keeps top-level and nested replies mounted while active media or dialogs hold them, then unmounts once released", async () => {
+  const root = makeMessage(1, "Thread root", 1);
+  const audioAttachment: ChannelMessage["attachments"] = [
+    {
+      url: "https://example.org/media/clip.mp3",
+      kind: "audio",
+      mime: "audio/mpeg",
+    },
+  ];
+  const replies = Array.from({ length: 500 }, (_, index) =>
+    makeMessage(
+      index + 2,
+      `Reply #${index + 1}`,
+      10 + index,
+      undefined,
+      index === 1 ? audioAttachment : [],
+    ),
+  );
+  const mediaReply = replies[1];
+  const branchHead = replies[2];
+  const ordinaryReply = replies[3];
+  if (!mediaReply || !branchHead || !ordinaryReply) {
+    throw new Error("Expected fixture replies");
+  }
+  const nestedMediaReply = makeMessage(
+    601,
+    "Nested audio reply",
+    1001,
+    branchHead.id,
+    audioAttachment,
+  );
+  const harness = createHarness(root, [...replies, nestedMediaReply]);
+
+  const { container } = render(
+    <ThreadPanel
+      active
+      session={harness.session}
+      scope="scope"
+      channelName="General"
+      channelId="channel"
+      messageId={root.id}
+      close={() => {}}
+      onOpenLink={() => false}
+    />,
+  );
+  await settleVirtualizer();
+
+  const region = screen.getByRole("region", { name: "Thread messages" });
+  Object.defineProperty(region, "scrollHeight", {
+    configurable: true,
+    get: () => 30_000,
+  });
+  const list = container.querySelector("ol");
+  if (!list) throw new Error("Expected virtualized list");
+
+  fireEvent.click(screen.getByRole("button", { name: /View 1 reply/i }));
+  const mediaNode = list.querySelector<HTMLElement>(
+    `[data-message-id="${mediaReply.id}"]`,
+  );
+  const nestedNode = list.querySelector<HTMLElement>(
+    `[data-message-id="${nestedMediaReply.id}"]`,
+  );
+  expect(mediaNode).not.toBeNull();
+  expect(nestedNode).not.toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Play Reply #2" }));
+  fireEvent.click(screen.getByRole("button", { name: "Open Reply #2" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Play Nested audio reply" }),
+  );
+  (document.activeElement as HTMLElement | null)?.blur?.();
+
+  act(() => {
+    fireEvent.wheel(region);
+    region.scrollTop = 15_000;
+    fireEvent.scroll(region);
+  });
+  await settleVirtualizer();
+
+  expect(
+    list.querySelector(`[data-message-id="${ordinaryReply.id}"]`),
+  ).toBeNull();
+  expect(list.querySelector(`[data-message-id="${mediaReply.id}"]`)).toBe(
+    mediaNode,
+  );
+  expect(list.querySelector(`[data-message-id="${nestedMediaReply.id}"]`)).toBe(
+    nestedNode,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Close Reply #2" }));
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  await settleVirtualizer();
+  expect(list.querySelector(`[data-message-id="${mediaReply.id}"]`)).toBe(
+    mediaNode,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Pause Reply #2" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Pause Nested audio reply" }),
+  );
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  await settleVirtualizer();
+
+  expect(list.querySelector(`[data-message-id="${mediaReply.id}"]`)).toBeNull();
+  expect(
+    list.querySelector(`[data-message-id="${nestedMediaReply.id}"]`),
+  ).toBeNull();
 });

@@ -1051,6 +1051,26 @@ function ThreadMessages({
   const [expandedActivity, setExpandedActivity] = useState<ReadonlySet<string>>(
     new Set(),
   );
+  // Holders are counted per row: playing media and an image viewer can hold
+  // the same row, and releasing one must not drop the other's pin.
+  const [pinnedIds, setPinnedIds] = useState<ReadonlyMap<string, number>>(
+    () => new Map(),
+  );
+  const keepRowMounted = useCallback((id: string) => {
+    let released = false;
+    setPinnedIds((ids) => new Map(ids).set(id, (ids.get(id) ?? 0) + 1));
+    return () => {
+      if (released) return;
+      released = true;
+      setPinnedIds((ids) => {
+        const next = new Map(ids);
+        const count = (ids.get(id) ?? 0) - 1;
+        if (count > 0) next.set(id, count);
+        else next.delete(id);
+        return next;
+      });
+    };
+  }, []);
   const [openRelays, setOpenRelays] = useState<ReadonlySet<string>>(new Set());
   const handleRelayOpenChange = useCallback((id: string, next: boolean) => {
     setOpenRelays((current) => {
@@ -3233,6 +3253,7 @@ function ThreadMessages({
             layout={continuation ? "continuation" : "thread"}
             compactAvatar={depth > 0}
             retry={localOnly ? undefined : session.messages.retry}
+            keepMounted={keepRowMounted}
             onExpandDetails={localOnly ? undefined : expandDetails}
             onAutoOpenDetails={localOnly ? undefined : openedDetails}
             detailsState={detailsState}
@@ -3570,6 +3591,14 @@ function ThreadMessages({
   pinId(olderAnchor.current?.id);
   pinId(sent);
   pinId(remounted.current?.id);
+  for (const id of pinnedIds.keys()) pinId(id);
+  if (pinnedIds.size) {
+    for (const item of topLevel.items) {
+      if (item.group?.ids.some((id) => pinnedIds.has(id))) {
+        pinnedTopLevelIds.add(item.row.id);
+      }
+    }
+  }
   if (navigation && returning) {
     const place = navigation.position(THREAD_PLACE) as ThreadPlace | undefined;
     if (place?.anchor) {
