@@ -36,6 +36,7 @@ import {
 import {
   composerFocusTarget,
   focusKeyboardTarget,
+  focusSidebarTarget,
   paneFocusTarget,
   sidebarActiveTarget,
   sidebarStepTarget,
@@ -325,21 +326,21 @@ function registerHostCommands(
       title: "Focus active sidebar item",
       forPlugins: true,
       when: () => !!sidebarActiveTarget(),
-      run: () => focusKeyboardTarget(sidebarActiveTarget()),
+      run: () => focusSidebarTarget(sidebarActiveTarget()),
     }),
     commands.registerHost({
       id: "sidebar.focusNext",
       title: "Focus next sidebar item",
       forPlugins: true,
       when: () => !!sidebarStepTarget(1),
-      run: () => focusKeyboardTarget(sidebarStepTarget(1)),
+      run: () => focusSidebarTarget(sidebarStepTarget(1)),
     }),
     commands.registerHost({
       id: "sidebar.focusPrev",
       title: "Focus previous sidebar item",
       forPlugins: true,
       when: () => !!sidebarStepTarget(-1),
-      run: () => focusKeyboardTarget(sidebarStepTarget(-1)),
+      run: () => focusSidebarTarget(sidebarStepTarget(-1)),
     }),
     commands.registerHost({
       id: "pane.focusNext",

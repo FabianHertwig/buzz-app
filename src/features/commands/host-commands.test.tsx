@@ -95,12 +95,16 @@ describe("host commands", () => {
       document.querySelector('[data-channel-id="c1"]'),
     );
 
-    // Stepping sidebar rows moves focus without clicking/opening, stopping at bounds.
+    // Stepping sidebar rows moves focus and scrolls into view without clicking/opening, stopping at bounds.
+    const c2 = document.querySelector<HTMLButtonElement>(
+      '[data-channel-id="c2"]',
+    );
+    const scrolled = vi.fn();
+    if (c2) c2.scrollIntoView = scrolled;
     expect(pluginCtx.commands.canRun("sidebar.focusPrev")).toBe(false);
     expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);
-    expect(document.activeElement).toBe(
-      document.querySelector('[data-channel-id="c2"]'),
-    );
+    expect(document.activeElement).toBe(c2);
+    expect(scrolled).toHaveBeenCalledWith({ block: "nearest" });
     expect(pluginCtx.commands.run("sidebar.focusNext")).toBe(true);
     expect(document.activeElement).toBe(
       document.querySelector('[data-channel-id="c3"]'),

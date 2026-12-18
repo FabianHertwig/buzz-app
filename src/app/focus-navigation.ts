@@ -76,6 +76,13 @@ export function focusKeyboardTarget(target: HTMLElement | undefined) {
   focusWithKeyboard(target);
 }
 
+/** Focus a sidebar item and keep it visible inside a scrollable sidebar. */
+export function focusSidebarTarget(target: HTMLElement | undefined) {
+  if (!target) return;
+  focusWithKeyboard(target);
+  target.scrollIntoView?.({ block: "nearest" });
+}
+
 /** Resume typing in a conversation; tool panes fall back to their selected tab. */
 export function paneFocusTarget(pane?: "main" | "side", direction: 1 | -1 = 1) {
   const targets = workspaces()
