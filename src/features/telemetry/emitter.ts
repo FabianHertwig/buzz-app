@@ -25,6 +25,24 @@ const accepts = (
   return !options?.requireCommunities;
 };
 
+export function normalizeCommunities(
+  options?: TelemetrySubscriptionOptions,
+): ReadonlySet<string> | undefined {
+  if (
+    options == null ||
+    (typeof options !== "object" && typeof options !== "function") ||
+    !("communities" in options)
+  ) {
+    return undefined;
+  }
+  const raw = options.communities;
+  return new Set(
+    Array.isArray(raw)
+      ? raw.filter((value): value is string => typeof value === "string")
+      : [],
+  );
+}
+
 export function createTelemetryEmitter<
   Topics extends object = TelemetryTopics,
 >() {
@@ -67,20 +85,11 @@ export function createTelemetryEmitter<
       options?: TelemetrySubscriptionOptions,
     ) {
       const entries = entriesFor(topic);
+      const communities = normalizeCommunities(options);
       const entry: Entry<unknown> = {
         active: true,
         listener: listener as (event: unknown) => void,
-        ...(options != null && Object.hasOwn(options, "communities")
-          ? {
-              communities: new Set(
-                Array.isArray(options.communities)
-                  ? options.communities.filter(
-                      (value): value is string => typeof value === "string",
-                    )
-                  : [],
-              ),
-            }
-          : {}),
+        ...(communities ? { communities } : {}),
       };
       entries.add(entry);
       bump(topic);
@@ -111,7 +120,16 @@ export function createTelemetryEmitter<
         for (const entry of captured) {
           if (!entry.active) continue;
           try {
-            entry.listener(payload);
+            const result: unknown = entry.listener(payload);
+            if (
+              result != null &&
+              (typeof result === "object" || typeof result === "function") &&
+              typeof (result as PromiseLike<unknown>).then === "function"
+            ) {
+              void Promise.resolve(result).catch(() => {
+                /* Telemetry must not break the operation. */
+              });
+            }
           } catch {
             /* Telemetry must not break the operation. */
           }

@@ -1,6 +1,12 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
+import type {} from "../../plugins/api";
+import type {} from "../../plugins/status";
 import type { TelemetrySubscriptionOptions, TelemetryTopics } from "./events";
-import { telemetryEmitter, type TelemetryEmitter } from "./emitter";
+import {
+  normalizeCommunities,
+  telemetryEmitter,
+  type TelemetryEmitter,
+} from "./emitter";
 
 export type { TelemetrySubscriptionOptions } from "./events";
 
@@ -37,8 +43,44 @@ export class TelemetryService<Topics extends object = TelemetryTopics>
     listener: (event: Topics[K]) => void,
     options?: TelemetrySubscriptionOptions,
   ) {
-    return this.ctx.effect(() =>
-      this.emitter.subscribe(topic, listener, options),
-    );
+    const owner = "pluginOwner" in this.ctx ? this.ctx.pluginOwner : undefined;
+    const status = owner ? this.ctx.reflect.get("pluginStatus") : undefined;
+    return this.ctx.effect(() => {
+      const communities = normalizeCommunities(options);
+      const snapshot = communities
+        ? { communities: [...communities] }
+        : undefined;
+      if (!owner || !status) {
+        return this.emitter.subscribe(topic, listener, snapshot);
+      }
+      let active = false;
+      let retired = false;
+      let stopEmitter: (() => void) | undefined;
+      let stopStatus: (() => void) | undefined;
+      const dispose = () => {
+        if (retired) return;
+        retired = true;
+        stopStatus?.();
+        stopStatus = undefined;
+        stopEmitter?.();
+        stopEmitter = undefined;
+      };
+      const sync = () => {
+        if (retired) return;
+        if (status.isActive(owner.id, owner.revision)) {
+          if (!active) {
+            active = true;
+            stopEmitter = this.emitter.subscribe(topic, listener, snapshot);
+          }
+        } else if (active) {
+          dispose();
+        }
+      };
+      const unsubscribeStatus = status.subscribe(sync);
+      if (retired) unsubscribeStatus();
+      else stopStatus = unsubscribeStatus;
+      sync();
+      return dispose;
+    });
   }
 }
