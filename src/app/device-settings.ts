@@ -64,12 +64,11 @@ const pluginArea = (pluginId: string) => pluginId.replaceAll("-", "_");
 const SETTING_ID = /^[a-z][a-z0-9_]*$/;
 
 /** Provides the registry to plugins as `deviceSettings`, with Buzz's own
- * settings and those plugins register. Through the service every plugin can
- * read and subscribe to Buzz's own settings and register its own; only one
+ * settings and those plugins register. Every plugin can read and subscribe
+ * to all of them, other plugins' included, and register its own; only one
  * whose runtime-issued owner carries the manifest's `host.deviceSettingWrites`
- * can `set`, and only Buzz's own. Other plugins' settings are never in the
- * service. Returns the service and the whole registry, plugins' settings
- * included, which agents' settings tools use. */
+ * can `set` any of them, and install review says so. Returns the service and
+ * the registry, which agents' settings tools also use. */
 export function provideDeviceSettings(
   ctx: Context,
   appearance: Appearance,
@@ -91,9 +90,6 @@ export function provideDeviceSettings(
     subscribe: (listener) => contributions.subscribe(listener),
   };
   const settings = createDeviceSettings(definitions, added);
-  // Plugins see and change only Buzz's own settings: the manifest grant and
-  // install review cover those, not other plugins' preferences.
-  const core = createDeviceSettings(definitions);
   // The registry stays in this closure: cordis hands plugins a proxy that
   // reads any data property, private ones included.
   class DeviceSettingsService extends Service implements PluginDeviceSettings {
@@ -107,13 +103,13 @@ export function provideDeviceSettings(
     }
     // Methods, not fields, so `this.ctx` is the calling plugin's scope.
     list() {
-      return core.list();
+      return settings.list();
     }
     get(key: unknown) {
-      return core.get(key);
+      return settings.get(key);
     }
     subscribe(listener: () => void) {
-      return core.subscribe(listener);
+      return settings.subscribe(listener);
     }
     set(key: unknown, value: unknown) {
       const owner = this.ctx.pluginOwner;
@@ -121,7 +117,7 @@ export function provideDeviceSettings(
         throw new Error(
           "Declare host.deviceSettingWrites in the plugin manifest to change Buzz settings",
         );
-      return core.set(key, value);
+      return settings.set(key, value);
     }
     register(setting: PluginSetting) {
       const owner = this.ctx.pluginOwner;

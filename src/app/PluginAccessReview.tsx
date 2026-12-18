@@ -463,15 +463,17 @@ function hostDeclarations(
       ? [
           {
             key: "deviceSettingWrites",
-            signature: "Device settings: change Buzz's own preferences",
+            signature:
+              "Device settings: change Buzz's and plugins' preferences",
             title: "Buzz settings:",
             label: "Change Buzz settings on this device",
-            hint: "Can change Buzz's appearance, clock, name and conversation preferences, as if you changed them in Settings.",
+            hint: "Can change Buzz's appearance, clock, name and conversation preferences, and other plugins' preferences, as if you changed them in Settings.",
             icon: GearIcon,
             details: (
               <p className="m-0">
-                These are the settings your agents can change for you. Every
-                plugin can read them; this lets the plugin change them too.
+                These are the settings your agents can change for you, including
+                ones other plugins add. Every plugin can read them; this lets
+                the plugin change them too.
               </p>
             ),
           },

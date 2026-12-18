@@ -141,8 +141,9 @@ export type PluginManifest = Readonly<{
      * gateway a community advertises, signed as the signed-in user. Desktop
      * only. */
     webhookGateway?: boolean;
-    /** `deviceSettings.set` may change Buzz's own preferences on this
-     * device. Every plugin can read and subscribe to them without it. */
+    /** `deviceSettings.set` may change Buzz's preferences on this device,
+     * other plugins' registered ones included. Every plugin can read and
+     * subscribe to them without it. */
     deviceSettingWrites?: boolean;
     /** `agents.instructionBlocks` may read the instruction blocks the
      * owner's local agents carry into their turns: their instructions and

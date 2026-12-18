@@ -546,28 +546,28 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
   );
   localStorage.removeItem("full");
 
-  // Plugins see and change only Buzz's own settings, never another plugin's,
-  // even with the write grant.
+  // Every plugin reads other plugins' settings; only one with the write
+  // grant changes them, as install review says.
   const writer = service("example.writer");
-  for (const other of [writer, rows])
-    expect(
-      other.list().map((state: { key: string }) => state.key),
-    ).not.toContain("example.rows_plus.compact");
-  expect(() => writer.get("example.rows_plus.compact")).toThrow(
-    "No Buzz setting",
+  const reader = service("example.2fa");
+  expect(reader.get("example.rows_plus.compact").value).toBe(true);
+  expect(reader.list().map((state: { key: string }) => state.key)).toContain(
+    "example.rows_plus.compact",
   );
-  expect(() => writer.set("example.rows_plus.compact", false)).toThrow(
-    "No Buzz setting",
+  expect(() => reader.set("example.rows_plus.compact", false)).toThrow(
+    "Declare host.deviceSettingWrites",
   );
   expect(() => rows.set("example.rows_plus.compact", false)).toThrow(
     "Declare host.deviceSettingWrites",
   );
   expect(settings.get("example.rows_plus.compact").value).toBe(true);
+  expect(writer.set("example.rows_plus.compact", false).value).toBe(false);
+  expect(compact).toBe(false);
   expect(writer.set("appearance.mode", "dark").value).toBe("dark");
 
   // Every plugin ID makes a key, digits leading a segment included.
   service("example.2fa").register({ ...own, id: "enabled" });
-  expect(settings.get("example.2fa.enabled").value).toBe(true);
+  expect(settings.get("example.2fa.enabled").value).toBe(compact);
 
   // Names stay in the plugin's own area, can't be taken twice, and only the
   // runtime's own owner can register.

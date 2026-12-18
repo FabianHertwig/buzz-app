@@ -1,6 +1,7 @@
-// The settings tools: Buzz's own settings on this device, which any agent
-// running here can read and change for its owner. What the settings are comes
-// from the host's catalog; these tools never name one.
+// The settings tools: Buzz's settings on this device, plugins' registered ones
+// included, which any agent running here can read and change for its owner.
+// What the settings are comes from the host's catalog; these tools never name
+// one.
 import type { BuzzClient } from "./client";
 import { type BuzzToolName, TOOL_TITLES } from "./tool-titles";
 import type { Tool } from "./tools";
