@@ -30,6 +30,8 @@ import {
   useThreadNamesRevision,
 } from "./thread-names";
 import styles from "./ChannelSidebarRow.module.css";
+import frameStyles from "../../features/channel-navigation/SidebarFrame.module.css";
+import { SidebarNavigation } from "../../shared/design-system/ui/SidebarNavigation";
 
 /** How many threads a conversation lists under its row at most. The rest
  * are counted on the last row and live in the full list. */
@@ -324,12 +326,16 @@ export function ChannelThreadRows({
                     aria-label={label}
                     data-threads-popover={channelId}
                   >
-                    <ul
-                      className={`${styles.threads} ${activityStyles.activityList}`}
-                    >
-                      {head && <li>{head(close)}</li>}
-                      {rows(channelId, close)}
-                    </ul>
+                    {/* The nav's own scopes: its type, ink and row
+                        states, and its row geometry. */}
+                    <SidebarNavigation>
+                      <ul
+                        className={`${styles.threads} ${frameStyles.sidebarRows} ${activityStyles.activityList}`}
+                      >
+                        {head && <li>{head(close)}</li>}
+                        {rows(channelId, close)}
+                      </ul>
+                    </SidebarNavigation>
                   </PopoverPopup>
                 </PopoverRoot>
               </div>

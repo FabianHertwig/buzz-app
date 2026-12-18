@@ -80,9 +80,12 @@
 /* Global destinations share the channel list's row geometry. Everything at a
    row's end measures from one inset inside its fill: counts, dots and typing
    end on it, and trailing icon buttons centre where a 1rem glyph would end on
-   it, as leading icons centre in their slot. */
+   it, as leading icons centre in their slot. `.sidebarRows` carries the same
+   geometry to sidebar rows shown outside the list, such as a thread list
+   popped out beside it. */
 .channelList,
-.sidebarFilter {
+.sidebarFilter,
+.sidebarRows {
   --channel-row-fill-start: var(--space-1);
   --channel-row-fill-end: var(--space-1);
   --sidebar-row-inset: var(--space-3);
@@ -99,7 +102,8 @@
    measure their padding from that painted edge. As in ChannelSidebarRow, icons
    start 6px and trailing content ends 8px inside the pill. */
 .channelList [data-variant="row"],
-.sidebarFilter [data-variant="row"] {
+.sidebarFilter [data-variant="row"],
+.sidebarRows [data-variant="row"] {
   width: calc(
     100% -
     var(--channel-row-fill-start) -
@@ -126,11 +130,18 @@
     > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
         .navigation-item-label
       ):first-child
+  ),
+.sidebarRows
+  [data-variant="row"]:has(
+    > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+        .navigation-item-label
+      ):first-child
   ) {
   padding-inline-start: var(--space-3);
 }
 .channelList [data-variant="row"][data-inset],
-.sidebarFilter [data-variant="row"][data-inset] {
+.sidebarFilter [data-variant="row"][data-inset],
+.sidebarRows [data-variant="row"][data-inset] {
   padding-inline-start: calc(
     var(--space-2) +
     var(--space-half) +
