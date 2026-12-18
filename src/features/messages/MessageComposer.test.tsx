@@ -8,7 +8,6 @@ import {
   MESSAGE_TOKENS_TAG,
   MESSAGE_TOKENS_TEXT_TAG,
   messageTokenTags,
-  readMessageTokens,
   signMessageTokens,
   signedMessageTokenTags,
   tokensTextDigest,
@@ -12327,14 +12326,14 @@ it("keeps following a plugin's default after a scheduled edit is changed and can
         created_at: at,
         kind: 9,
         tags: [["h", "channel"], ...messageTokenTags([issue])],
-        content: "See #123&#58; Draft now",
+        content: "See the draft now",
       },
     }),
   );
-  expect(h.input()).toHaveValue("See #123: Draft now");
+  expect(h.input()).toHaveValue("See the draft now");
   // Changing the scheduled message, as a plugin's chip update or the viewer
   // does, edits it, not the draft.
-  h.fill("See #123: Draft now, revised");
+  h.fill("See the draft now, revised");
   fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
   expect(h.input()).toHaveValue("@Bea ");
   // So the draft's prefill still follows the plugin.
@@ -20937,7 +20936,7 @@ it("queues a tagged agent follow-up while agent choices no longer list it", asyn
   expect(h.messages.send).not.toHaveBeenCalled();
 });
 
-it("reopens a queued message's chips as chips and saves only the ones its edit kept", async () => {
+it("keeps a queued message's folder chip through its edit, which never saves over the draft", async () => {
   localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
   const chips = folderChips();
   const empty: [] = [];
@@ -21014,12 +21013,9 @@ it("reopens a queued message's chips as chips and saves only the ones its edit k
     await userEvent.click(
       within(queue).getByRole("button", { name: "Edit queued message" }),
     );
-    expect(
-      await within(h.input()).findByRole("img", { name: "Folder @notes" }),
-    ).toBeVisible();
+    await waitFor(() => expect(h.input().value).toMatch(/^Use /));
   };
-  // Opening an edit never saves it over the message draft, even when its
-  // chips come back before the edit's target settles.
+  // Opening an edit never saves it over the message draft.
   h.fill("Draft A");
   await waitFor(() =>
     expect(readView("scope", "draft:channel", null)).toMatchObject({
@@ -21034,22 +21030,19 @@ it("reopens a queued message's chips as chips and saves only the ones its edit k
   fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
   expect(h.input()).toHaveValue("Draft A");
   h.fill("");
-  // An edit that keeps the chip keeps its folder.
+  // The edit keeps the folder, as an edit outside the composer does.
   await edit();
   h.submit();
   await waitFor(() => expect(h.input()).toHaveValue(""));
   expect(saved().map((row) => row.tokens)).toEqual([[chips.folder]]);
-  // Typing over the chip removes it, and its folder with it.
+  // Rewritten, it still keeps the folder: no chip is read from text.
   await edit();
   h.fill("Use /notes now");
-  expect(
-    within(h.input()).queryByRole("img", { name: "Folder @notes" }),
-  ).not.toBeInTheDocument();
   h.submit();
   await waitFor(() =>
     expect(saved().map((row) => row.text)).toEqual(["Use /notes now"]),
   );
-  expect(saved()[0]).not.toHaveProperty("tokens");
+  expect(saved().map((row) => row.tokens)).toEqual([[chips.folder]]);
   expect(h.messages.send).not.toHaveBeenCalled();
 });
 
@@ -25826,281 +25819,6 @@ it("never offers a scheduled edit to a send gate, which couldn't keep its send t
   expect(h.messages.send).not.toHaveBeenCalled();
 });
 
-it("sends no typing while a scheduled edit's chips come back, only for a real keystroke", async () => {
-  const typing = vi.fn(async () => {});
-  const schedules = { schedules: [] };
-  const empty: [] = [];
-  const none = { snapshot: () => empty, subscribe: () => () => {} };
-  const h = mount();
-  h.retarget({
-    extensions: { tools: none, inline: none },
-    session: {
-      ...h.session,
-      typing: { ...h.session.typing, send: typing },
-      scheduledSends: {
-        edit: vi.fn(async () => {}),
-        snapshot: () => schedules,
-        subscribe: () => () => {},
-        refresh: async () => {},
-        limits: { accepting: true },
-      },
-    } as unknown as RelaySession,
-  });
-  // Its label's colon is escaped mid-line, so restoring it rewrites the text.
-  const issue = {
-    kind: "plugin" as const,
-    id: "i",
-    label: "#123: Draft",
-    owner: "example/docs",
-  };
-  const content = "See #123&#58; Draft now";
-  const at = Math.floor(Date.now() / 1000) + 3600;
-  act(() =>
-    requestScheduledEdit({
-      id: "a".repeat(32),
-      eventId: "e",
-      createdAt: at - 3600,
-      generation: 1,
-      state: "pending",
-      sendAt: at,
-      channelId: "channel",
-      message: {
-        id: "m",
-        pubkey: "p",
-        created_at: at,
-        kind: 9,
-        tags: [["h", "channel"], ...messageTokenTags([issue])],
-        content,
-      },
-    }),
-  );
-  await waitFor(() => expect(h.input()).toHaveValue("See #123: Draft now"));
-  expect(typing).not.toHaveBeenCalled();
-  h.fill("See #123: Draft now!");
-  expect(typing).toHaveBeenCalledTimes(1);
-});
-
-/** A scheduled edit reopened formatted, as it is with Markdown as typed off,
- * whose signed chip's label sits in `content`. */
-async function formattedScheduledEdit(content: string) {
-  const edit = vi.fn(async (..._args: unknown[]) => {});
-  const schedules = { schedules: [] };
-  const empty: [] = [];
-  const none = { snapshot: () => empty, subscribe: () => () => {} };
-  const h = mount();
-  h.retarget({
-    extensions: { tools: none, inline: none },
-    session: {
-      ...h.session,
-      messages: {
-        ...h.session.messages,
-        sendTemplate: (channelId: string, text: string) => ({
-          kind: 9,
-          content: text,
-          tags: [["h", channelId], ...signedMessageTokenTags(text)],
-        }),
-      },
-      scheduledSends: {
-        edit,
-        snapshot: () => schedules,
-        subscribe: () => () => {},
-        refresh: async () => {},
-        limits: { accepting: true },
-      },
-    } as unknown as RelaySession,
-  });
-  const issue = {
-    kind: "plugin" as const,
-    id: "i",
-    label: "#123: Draft",
-    owner: "example/docs",
-  };
-  const at = Math.floor(Date.now() / 1000) + 3600;
-  act(() =>
-    requestScheduledEdit({
-      id: "a".repeat(32),
-      eventId: "e",
-      createdAt: at - 3600,
-      generation: 1,
-      state: "pending",
-      sendAt: at,
-      channelId: "channel",
-      message: {
-        id: "m",
-        pubkey: "p",
-        created_at: at,
-        kind: 9,
-        tags: [["h", "channel"], ...messageTokenTags([issue])],
-        content,
-      },
-    }),
-  );
-  await waitFor(() => expect(h.input().textContent).toContain("Heads up:"));
-  return { h, edit, issue };
-}
-
-it("restores a formatted scheduled edit's chip as a chip, keeping its formatting", async () => {
-  const { h, edit, issue } = await formattedScheduledEdit(
-    "**Heads up:** see #123&#58; Draft now",
-  );
-  expect(
-    within(h.input()).getByRole("button", { name: "#123: Draft" }),
-  ).toBeVisible();
-  expect(h.input().querySelector("strong")).toHaveTextContent("Heads up:");
-  h.submit();
-  await waitFor(() => expect(edit).toHaveBeenCalledOnce());
-  const template = edit.mock.calls[0]?.[1] as {
-    content: string;
-    tags: string[][];
-  };
-  expect(template.content).toMatch(/^\*\*Heads up:\*\* see .*Draft now$/);
-  expect(readMessageTokens(template)).toEqual([issue]);
-  expect(template.tags).toContainEqual([
-    MESSAGE_TOKENS_TEXT_TAG,
-    tokensTextDigest(template.content),
-  ]);
-});
-
-it("leaves a formatted scheduled edit's chip label in code as text", async () => {
-  const { h, edit } = await formattedScheduledEdit(
-    "**Heads up:** see `#123: Draft` now",
-  );
-  expect(
-    within(h.input()).queryByRole("button", { name: "#123: Draft" }),
-  ).toBeNull();
-  expect(h.input().querySelector("code")).toHaveTextContent("#123: Draft");
-  h.submit();
-  await waitFor(() => expect(edit).toHaveBeenCalledOnce());
-  const template = edit.mock.calls[0]?.[1] as { tags: string[][] };
-  expect(template.tags.some(([name]) => name === MESSAGE_TOKENS_TAG)).toBe(
-    false,
-  );
-});
-
-it("restores a formatted queued edit's chip as a chip, keeping its formatting", async () => {
-  localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
-  let chips: ComposerAccessoryProps["chips"];
-  const empty: [] = [];
-  const none = { snapshot: () => empty, subscribe: () => () => {} };
-  const accessories: readonly Contribution<ComposerAccessory>[] = [
-    {
-      id: "fixture",
-      key: "test/fixture",
-      pluginId: "test",
-      revision: "1",
-      title: "Fixture",
-      component: (props: ComposerAccessoryProps) => {
-        chips = props.chips;
-        return null;
-      },
-      chip: {},
-    },
-  ];
-  const h = mount();
-  h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
-  const activity = {
-    status: "unavailable",
-    records: [],
-    turns: [],
-    typing: [],
-    local: [
-      {
-        agent: first.pubkey,
-        channelId: "channel",
-        messageId: "previous",
-        state: "working",
-        scope: "scope",
-        threadRootId: "",
-        startedAt: 1,
-      },
-    ],
-  };
-  const channelList = {
-    status: "ready",
-    channels: [
-      {
-        id: "channel",
-        channelType: "solo",
-        creator: "viewer",
-        members: [first.pubkey],
-      },
-    ],
-  };
-  h.retarget({
-    ownSoloConversation: true,
-    requireMention: true,
-    extensions: {
-      tools: none,
-      inline: none,
-      completions: none,
-      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
-    },
-    session: {
-      ...h.session,
-      viewer: "viewer",
-      channels: { ...h.session.channels, list: () => channelList },
-      channelWrites: {
-        refreshMembership: async () => ({
-          id: "channel",
-          members: [first.pubkey],
-        }),
-        addAgents: vi.fn(),
-      },
-      agentActivity: {
-        activate: () => () => {},
-        snapshot: () => activity,
-        subscribe: () => () => {},
-      },
-    } as unknown as RelaySession,
-  });
-  const issue = { id: "i", label: "#123: Draft" };
-  h.fill("**Heads up:** see ");
-  act(() => {
-    const end = h.input().value.length;
-    h.input().setSelectionRange(end, end);
-  });
-  act(() => {
-    expect(chips?.insert(issue)).toBe(true);
-  });
-  act(() => {
-    h.commands().insertMention(first);
-  });
-  await choicesLoaded();
-  h.submit();
-  const queue = await screen.findByRole("region", {
-    name: "Queued follow-ups",
-  });
-  const saved = () =>
-    Object.keys(localStorage)
-      .filter((key) => key.includes("follow-up:"))
-      .map((key) => JSON.parse(localStorage.getItem(key) ?? "null"));
-  // Queued as formatted text with the label escaped where it sits.
-  expect(saved()[0]?.text).toMatch(/^\*\*Heads up:\*\* see #123&#58; Draft/);
-  await userEvent.click(
-    within(queue).getByRole("button", { name: "Edit queued message" }),
-  );
-  expect(
-    await within(h.input()).findByRole("button", { name: "#123: Draft" }),
-  ).toBeVisible();
-  expect(h.input().querySelector("strong")).toHaveTextContent("Heads up:");
-  // Change the word beside the chip, then save through the composer.
-  act(() => {
-    const at = h.input().value.indexOf("see");
-    expect(at).toBeGreaterThan(0);
-    h.input().focus();
-    h.input().setSelectionRange(at, at + "see".length);
-  });
-  act(() => h.input().insertText("read"));
-  await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
-  await waitFor(() =>
-    expect(saved()[0]?.text).toMatch(/^\*\*Heads up:\*\* read #123&#58; Draft/),
-  );
-  expect(saved()[0]?.tokens).toEqual([
-    { kind: "plugin", ...issue, owner: "test/fixture" },
-  ]);
-  expect(saved()[0]?.tokensText).toBe(tokensTextDigest(saved()[0]?.text));
-});
-
 function mountAccessory(component: ComponentType<ComposerAccessoryProps>) {
   const empty: [] = [];
   const none = { snapshot: () => empty, subscribe: () => () => {} };
@@ -26186,6 +25904,87 @@ it("signs and stores only each plugin item's id and text", async () => {
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(1));
   expect(signed[0]?.[1]).toContain('"text":"two"');
   expect(JSON.stringify(signed)).not.toContain("privateNote");
+});
+
+it("puts a plugin's chips in the row before the draft's text, never in it, and signs the row", async () => {
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = mount();
+  h.retarget({
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+  });
+  const plan = {
+    id: "plan",
+    label: "Plan",
+    items: [{ id: "i", text: "Ship" }],
+  };
+  const notes = { id: "notes", label: "Notes" };
+  act(() => {
+    expect(chips?.insert(plan)).toBe(true);
+  });
+  act(() => {
+    expect(chips?.insert(notes)).toBe(true);
+  });
+  // An id in use refuses, and leaves the chip it names alone.
+  act(() => {
+    expect(chips?.insert({ ...plan, items: [] })).toBe(false);
+  });
+  expect(chips?.list).toEqual([plan, notes]);
+  // In the row, before the text, which holds no label.
+  const chip = screen.getByRole("button", { name: "Plan" });
+  expect(h.input()).not.toContainElement(chip);
+  expect(
+    chip.compareDocumentPosition(h.input()) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(h.input()).toHaveValue("");
+  // Chips alone don't send: the message needs text.
+  h.submit();
+  expect(h.messages.send).not.toHaveBeenCalled();
+  // Removed from the row with its last item, it goes.
+  await userEvent.click(chip);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Remove: Ship" }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull(),
+  );
+  expect(chips?.list).toEqual([notes]);
+  h.fill("See these");
+  let signed: string[][] = [];
+  h.messages.send.mockImplementation((_to, content) => {
+    signed = signedMessageTokenTags(content);
+    return "channel-id";
+  });
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(h.messages.send.mock.calls[0]?.[1]).toBe("See these");
+  expect(signed).toEqual([
+    ...messageTokenTags([{ kind: "plugin", ...notes, owner: "test/fixture" }]),
+    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("See these")],
+  ]);
+  // The row leaves with its message.
+  await waitFor(() => expect(chips?.list).toEqual([]));
+  expect(screen.queryByRole("button", { name: "Notes" })).toBeNull();
 });
 
 it("offers no scheduling for a draft with plugin chips, and says why", async () => {
@@ -26369,6 +26168,7 @@ it("keeps a chip command from the sent message out of the next draft", async () 
       accessories: { snapshot: () => accessories, subscribe: () => () => {} },
     },
   });
+  h.fill("Ship it");
   act(() => {
     expect(
       chips?.insert({
@@ -26383,6 +26183,9 @@ it("keeps a chip command from the sent message out of the next draft", async () 
   h.submit();
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
   await waitFor(() => expect(h.input()).toHaveValue(""));
+  // The sent chip leaves the row with its message.
+  expect(chips?.list).toEqual([]);
+  expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull();
   // ...and the same plan attached again to the next draft, with new notes.
   act(() => {
     expect(
@@ -26828,11 +26631,13 @@ const sentWithPlan = (content: string) => ({
   },
 });
 
-it("reopens a sent message's chips in its edit, offers them to their plugin, and signs those it keeps", async () => {
+it("opens a sent message's edit with its chips in the row, offers them to their plugin, and signs them", async () => {
   const { h, seen, signed } = sentChipEdit(sentWithPlan("See Plan today"));
-  expect(
-    await within(h.input()).findByRole("button", { name: "Plan, 2 items" }),
-  ).toBeVisible();
+  // In the row before the text, never in it.
+  const chip = await screen.findByRole("button", { name: "Plan, 2 items" });
+  expect(chip).toBeVisible();
+  expect(h.input()).not.toContainElement(chip);
+  expect(h.input()).toHaveValue("See Plan today");
   // The plugin sees and can change its chip while the message is edited.
   expect(seen.chips?.list).toEqual([
     { id: "plan", label: "Plan", items: sentPlan.items },
@@ -26859,13 +26664,13 @@ it("reopens a sent message's chips in its edit, offers them to their plugin, and
 
 it("sends an edit that only changes a sent chip's items, and nothing for an unchanged one", async () => {
   const { h, seen, signed } = sentChipEdit(sentWithPlan("See Plan today"));
-  await within(h.input()).findByRole("button", { name: "Plan, 2 items" });
+  await screen.findByRole("button", { name: "Plan, 2 items" });
   // Opened and saved as it was, the edit sends nothing.
   h.submit();
   expect(h.messages.edit).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByText("Editing message")).toBeNull());
   fireEvent.keyDown(h.input(), { key: "ArrowUp" });
-  await within(h.input()).findByRole("button", { name: "Plan, 2 items" });
+  await screen.findByRole("button", { name: "Plan, 2 items" });
   act(() => {
     expect(
       seen.chips?.update({
@@ -26891,26 +26696,20 @@ it("sends an edit that only changes a sent chip's items, and nothing for an unch
   ]);
 });
 
-it("drops a chip removed from a sent message's edit, and keeps an ambiguous label as text", async () => {
+it("drops a chip removed from a sent message's edit", async () => {
   const { h, seen, signed } = sentChipEdit(sentWithPlan("See Plan today"));
-  await within(h.input()).findByRole("button", { name: "Plan, 2 items" });
+  await screen.findByRole("button", { name: "Plan, 2 items" });
   act(() => {
     expect(seen.chips?.remove("plan")).toBe(true);
   });
   h.submit();
   expect(h.messages.edit).toHaveBeenCalledOnce();
   expect(signed).toEqual([[]]);
-  cleanup();
-  const twice = sentChipEdit(sentWithPlan("Plan or Plan"));
-  await waitFor(() => expect(twice.h.input()).toHaveValue("Plan or Plan"));
-  expect(
-    within(twice.h.input()).queryByRole("button", { name: /^Plan/ }),
-  ).toBeNull();
 });
 
 it("keeps a sent message's edit when its chips changed elsewhere meanwhile", async () => {
   const { h } = sentChipEdit(sentWithPlan("See Plan today"));
-  await within(h.input()).findByRole("button", { name: "Plan, 2 items" });
+  await screen.findByRole("button", { name: "Plan, 2 items" });
   // Another device changed the chip's items, not the text.
   const elsewhere = {
     ...sentPlan,
@@ -26942,13 +26741,19 @@ it("keeps a sent message's edit when its chips changed elsewhere meanwhile", asy
 });
 
 it("offers no chips in the edit of a message another key signed for the viewer", async () => {
-  const { h, seen } = sentChipEdit({
+  const { h, seen, signed } = sentChipEdit({
     ...sentWithPlan("See Plan today"),
     signerId: "d".repeat(64),
   });
   await waitFor(() => expect(h.input()).toHaveValue("See Plan today"));
-  expect(within(h.input()).queryByRole("button", { name: /^Plan/ })).toBeNull();
+  // No row: readers take chips only from the message's signer.
+  expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull();
   expect(seen.chips).toBeUndefined();
+  // Saved, the edit signs no chips.
+  appendToEdit(h, " please");
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledOnce();
+  expect(signed).toEqual([[]]);
 });
 
 it("lists a queued message's chip items, read-only, as release will sign them", async () => {
@@ -27082,43 +26887,7 @@ const appendToEdit = (h: ReturnType<typeof mount>, text: string) => {
   act(() => h.input().insertText(text));
 };
 
-it("keeps a chip that couldn't come back as a chip through a sent message's edit", async () => {
-  const { h, signed } = sentChipEdit(sentWithPlan("Plan or Plan"));
-  await waitFor(() => expect(h.input()).toHaveValue("Plan or Plan"));
-  expect(within(h.input()).queryByRole("button", { name: /^Plan/ })).toBeNull();
-  appendToEdit(h, " today");
-  h.submit();
-  expect(h.messages.edit).toHaveBeenCalledOnce();
-  expect(signed).toEqual([
-    [
-      ...messageTokenTags([sentPlan]),
-      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("Plan or Plan today")],
-    ],
-  ]);
-});
-
-it("drops a restored chip the user removes and keeps one that never came back", async () => {
-  const notes = { ...sentPlan, id: "notes", label: "Notes" };
-  const content = "See Plan, Notes or Notes";
-  const { h, seen, signed } = sentChipEdit(
-    signedWith(content, [sentPlan, notes]),
-  );
-  await within(h.input()).findByRole("button", { name: "Plan, 2 items" });
-  act(() => {
-    expect(seen.chips?.remove("plan")).toBe(true);
-  });
-  h.submit();
-  expect(h.messages.edit).toHaveBeenCalledOnce();
-  const sent = String(h.messages.edit.mock.calls[0]?.[1]);
-  expect(signed).toEqual([
-    [
-      ...messageTokenTags([notes]),
-      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(sent)],
-    ],
-  ]);
-});
-
-it("refuses a sent message's edit whose kept chips no longer fit, keeping the draft", async () => {
+it("refuses a sent message's edit whose chips no longer fit beside its text, keeping the draft", async () => {
   const big = (id: string) => ({
     kind: "plugin" as const,
     id,
@@ -27126,8 +26895,8 @@ it("refuses a sent message's edit whose kept chips no longer fit, keeping the dr
     owner: "test/fixture",
     items: [{ id: "i", text: id.repeat(4000) }],
   });
-  // Kept chips near 12 KB beside text near 15 KB: one message, just.
-  const content = `A or A, B or B, C or C ${"あ".repeat(5000)}`;
+  // Chips near 12 KB beside text near 15 KB: one message, just.
+  const content = `See them ${"あ".repeat(5000)}`;
   const { h } = sentChipEdit(
     signedWith(content, [big("a"), big("b"), big("c")]),
   );
@@ -27145,10 +26914,8 @@ it("refuses a sent message's edit whose kept chips no longer fit, keeping the dr
   expect(h.input()).toHaveValue(`${content}${"あ".repeat(500)}`);
 });
 
-/** A queued message whose plugin chip's label also stands in its text, its
- * edit open, so the chip can't come back into the text. With `wrap`, the
- * chip is written between those marks instead, and its label stands once. */
-async function queuedChipEdit(wrap?: string) {
+/** A queued message with a plugin chip in its row, its edit open. */
+async function queuedChipEdit() {
   localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
   let chips: ComposerAccessoryProps["chips"];
   const empty: [] = [];
@@ -27232,28 +26999,13 @@ async function queuedChipEdit(wrap?: string) {
       { id: "b", text: "Second note" },
     ],
   };
-  h.fill(`**Heads up:** see ${wrap ?? ""}`);
-  act(() => {
-    const end = h.input().value.length;
-    h.input().setSelectionRange(end, end);
-  });
+  h.fill("**Heads up:** see ");
   act(() => {
     expect(chips?.insert(issue)).toBe(true);
   });
-  if (wrap) {
-    // In place of the space the chip leaves after it.
-    act(() => {
-      const end = h.input().value.length;
-      expect(h.input().value.endsWith(" ")).toBe(true);
-      h.input().setSelectionRange(end - 1, end);
-    });
-    act(() => h.input().insertText(`${wrap} `));
-  }
   act(() => {
     h.commands().insertMention(first);
   });
-  // Its label also stands in the text, so the edit can't restore it.
-  if (!wrap) act(() => h.input().insertText(" #123: Draft"));
   await choicesLoaded();
   h.submit();
   const queue = await screen.findByRole("region", {
@@ -27266,11 +27018,7 @@ async function queuedChipEdit(wrap?: string) {
   await userEvent.click(
     within(queue).getByRole("button", { name: "Edit queued message" }),
   );
-  await waitFor(() => expect(h.input().value).toMatch(/#123(:|&#58;) Draft/));
-  if (!wrap)
-    expect(
-      within(h.input()).queryByRole("button", { name: /#123/ }),
-    ).toBeNull();
+  await waitFor(() => expect(h.input().value).toMatch(/^Heads up:/));
   return {
     h,
     chips: () => chips,
@@ -27296,15 +27044,7 @@ const replaceEdit = (h: ReturnType<typeof mount>, text: string) => {
   act(() => h.input().insertText(text));
 };
 
-it("keeps a queued message's chip that couldn't come back as a chip through its edit", async () => {
-  const { h, saved, issue } = await queuedChipEdit();
-  appendToEdit(h, " now");
-  await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
-  await waitFor(() => expect(saved()[0]?.text).toMatch(/ now$/));
-  expect(saved()[0]?.tokens).toEqual([issue]);
-});
-
-it("shows a queued edit's kept chip under the text, signs it with any text, and drops it once removed there", async () => {
+it("opens a queued message's edit with its chip in the row, signs it, and drops it once removed there", async () => {
   const { h, saved, issue, chips } = await queuedChipEdit();
   const queue = screen.getByRole("region", { name: "Queued follow-ups" });
   // The composer's row, not the queued message's read-only list.
@@ -27315,7 +27055,7 @@ it("shows a queued edit's kept chip under the text, signs it with any text, and 
     expect(rest).toEqual([]);
     return chip as HTMLElement;
   };
-  // It is the draft's, so its plugin lists it.
+  // It is the edit's, so its plugin lists it, and the text never holds it.
   expect(chips()?.list).toEqual([
     { id: "i", label: "#123: Draft", items: issue.items },
   ]);
@@ -27358,9 +27098,9 @@ it("shows a queued edit's kept chip under the text, signs it with any text, and 
   expect(releasedTags(saved()[0])).toEqual([]);
 });
 
-it("shows a sent edit's kept chip under the text, signs it with any text, and drops it once removed there", async () => {
-  const { h, seen, signed } = sentChipEdit(sentWithPlan("Plan or Plan"));
-  await waitFor(() => expect(h.input()).toHaveValue("Plan or Plan"));
+it("signs a sent edit's row whatever its text, and drops a chip removed there", async () => {
+  const { h, seen, signed } = sentChipEdit(sentWithPlan("See it today"));
+  await waitFor(() => expect(h.input()).toHaveValue("See it today"));
   const row = () => screen.getByRole("button", { name: "Plan, 2 items" });
   expect(h.input()).not.toContainElement(row());
   expect(seen.chips?.list).toEqual([
@@ -27381,8 +27121,8 @@ it("shows a sent edit's kept chip under the text, signs it with any text, and dr
   expect(screen.queryByRole("button", { name: /^Plan/ })).toBeNull();
   expect(seen.chips?.list).toEqual([]);
   cleanup();
-  const removed = sentChipEdit(sentWithPlan("Plan or Plan"));
-  await waitFor(() => expect(removed.h.input()).toHaveValue("Plan or Plan"));
+  const removed = sentChipEdit(sentWithPlan("See it today"));
+  await waitFor(() => expect(removed.h.input()).toHaveValue("See it today"));
   replaceEdit(removed.h, "Never mind");
   // The chip goes from the row with its last item.
   await userEvent.click(row());
@@ -27401,9 +27141,9 @@ it("shows a sent edit's kept chip under the text, signs it with any text, and dr
   expect(removed.signed).toEqual([[]]);
 });
 
-it("refuses a plugin's insert that reuses a kept chip's id, leaving its items", async () => {
-  const { h, seen, signed } = sentChipEdit(sentWithPlan("Plan or Plan"));
-  await waitFor(() => expect(h.input()).toHaveValue("Plan or Plan"));
+it("refuses a plugin's insert that reuses a row chip's id, leaving its items", async () => {
+  const { h, seen, signed } = sentChipEdit(sentWithPlan("See it today"));
+  await waitFor(() => expect(h.input()).toHaveValue("See it today"));
   appendToEdit(h, " ");
   act(() => {
     expect(
@@ -27441,7 +27181,7 @@ it("refuses a plugin's insert that reuses a kept chip's id, leaving its items", 
   ]);
 });
 
-it("counts a kept chip's size against the chip tag before an insert", async () => {
+it("counts the row's chips against the chip tag before an insert", async () => {
   const big = (id: string) => ({
     kind: "plugin" as const,
     id,
@@ -27449,11 +27189,11 @@ it("counts a kept chip's size against the chip tag before an insert", async () =
     owner: "test/fixture",
     items: [{ id: "i", text: id.repeat(4000) }],
   });
-  // Three kept chips near 12 KB of the 16 KB tag.
+  // Three chips near 12 KB of the 16 KB tag.
   const { h, seen } = sentChipEdit(
-    signedWith("A or A, B or B, C or C", [big("a"), big("b"), big("c")]),
+    signedWith("See them", [big("a"), big("b"), big("c")]),
   );
-  await waitFor(() => expect(h.input()).toHaveValue("A or A, B or B, C or C"));
+  await waitFor(() => expect(h.input()).toHaveValue("See them"));
   appendToEdit(h, " ");
   // Alone it would fit; beside them it doesn't.
   act(() => {
@@ -27470,15 +27210,16 @@ it("counts a kept chip's size against the chip tag before an insert", async () =
   act(() => {
     expect(seen.chips?.insert({ id: "e", label: "E" })).toBe(true);
   });
+  // At the end of the row.
   expect(seen.chips?.list?.map((chip) => chip.id)).toEqual([
-    "e",
     "a",
     "b",
     "c",
+    "e",
   ]);
 });
 
-it("counts a kept chip's change against the chip tag before an update", async () => {
+it("counts a row chip's change against the chip tag before an update", async () => {
   const chip = (id: string, size: number) => ({
     kind: "plugin" as const,
     id,
@@ -27487,13 +27228,9 @@ it("counts a kept chip's change against the chip tag before an update", async ()
     items: [{ id: "i", text: id.repeat(size) }],
   });
   const { h, seen } = sentChipEdit(
-    signedWith("A or A, B or B, C or C", [
-      chip("a", 4000),
-      chip("b", 4000),
-      chip("c", 10),
-    ]),
+    signedWith("See them", [chip("a", 4000), chip("b", 4000), chip("c", 10)]),
   );
-  await waitFor(() => expect(h.input()).toHaveValue("A or A, B or B, C or C"));
+  await waitFor(() => expect(h.input()).toHaveValue("See them"));
   appendToEdit(h, " ");
   act(() => {
     expect(seen.chips?.insert(pluginChip(chip("d", 4000)))).toBe(true);
@@ -27501,7 +27238,7 @@ it("counts a kept chip's change against the chip tag before an update", async ()
   act(() => {
     expect(seen.chips?.insert(pluginChip(chip("e", 2000)))).toBe(true);
   });
-  // Grown, the kept chip would no longer fit beside the rest.
+  // Grown, the chip would no longer fit beside the rest.
   act(() => {
     expect(seen.chips?.update(pluginChip(chip("c", 4000)))).toBe(false);
   });
@@ -27514,83 +27251,4 @@ it("counts a kept chip's change against the chip tag before an update", async ()
   expect(seen.chips?.list?.find((each) => each.id === "c")?.items).toEqual(
     chip("c", 20).items,
   );
-});
-
-describe.each([
-  ["a spoiler", "||"],
-  ["bold", "**"],
-  ["strikethrough", "~~"],
-])("a chip's label in %s", (_, mark) => {
-  it.each([
-    ["live", false],
-    ["as typed", true],
-  ])(
-    "keeps the text of a sent message's edit, formatted %s",
-    async (_mode, typed) => {
-      try {
-        act(() => setMarkdownAsTypedPreference(typed));
-        const content = `See ${mark}Plan${mark} today`;
-        const { h, signed } = sentChipEdit(sentWithPlan(content));
-        await waitFor(() => expect(h.input().value).toContain("Plan"));
-        await screen.findByRole("button", { name: "Plan, 2 items" });
-        // Formatted live, the label carries a mark a chip can't, so the chip
-        // stays in the row; typed, the marks are text around the chip.
-        if (typed)
-          expect(h.input()).toContainElement(
-            screen.getByRole("button", { name: "Plan, 2 items" }),
-          );
-        else
-          expect(
-            within(h.input()).queryByRole("button", { name: /^Plan/ }),
-          ).toBeNull();
-        // Saved untouched, the edit sends nothing.
-        h.submit();
-        expect(h.messages.edit).not.toHaveBeenCalled();
-        await waitFor(() =>
-          expect(screen.queryByText("Editing message")).toBeNull(),
-        );
-        // An edit elsewhere keeps the formatting and the chip.
-        fireEvent.keyDown(h.input(), { key: "ArrowUp" });
-        await screen.findByRole("button", { name: "Plan, 2 items" });
-        appendToEdit(h, " please");
-        h.submit();
-        expect(h.messages.edit).toHaveBeenCalledExactlyOnceWith(
-          "c".repeat(64),
-          `${content} please`,
-          "c".repeat(64),
-        );
-        expect(signed).toEqual([
-          [
-            ...messageTokenTags([sentPlan]),
-            [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(`${content} please`)],
-          ],
-        ]);
-      } finally {
-        act(() => setMarkdownAsTypedPreference(false));
-        localStorage.removeItem("buzz-message-markdown-as-typed.v1");
-      }
-    },
-  );
-
-  it("keeps a queued message's formatting and chip through its edit", async () => {
-    const { h, saved, issue } = await queuedChipEdit(mark);
-    const text = saved()[0]?.text;
-    expect(text).toContain(`${mark}#123&#58; Draft${mark}`);
-    // Saved untouched, nothing changes.
-    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    await waitFor(() =>
-      expect(screen.queryByText("Editing message")).toBeNull(),
-    );
-    expect(saved()[0]?.text).toBe(text);
-    expect(saved()[0]?.tokens).toEqual([issue]);
-    const queue = screen.getByRole("region", { name: "Queued follow-ups" });
-    await userEvent.click(
-      within(queue).getByRole("button", { name: "Edit queued message" }),
-    );
-    await waitFor(() => expect(h.input().value).toMatch(/#123(:|&#58;) Draft/));
-    appendToEdit(h, " now");
-    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    await waitFor(() => expect(saved()[0]?.text).toBe(`${text} now`));
-    expect(saved()[0]?.tokens).toEqual([issue]);
-  });
 });

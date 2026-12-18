@@ -5,6 +5,24 @@ import { hoverMessage } from "./message-actions.mjs";
 
 test.use({ pluginFixtures: true, enabledPlugins: ["fixture.chips"] });
 
+// A draft's plugin chips sit in a row above its text, never in it.
+const draftRow = (page) => page.locator("[data-composer-dock]");
+
+// True when a sent message draws the chip before its text.
+const chipBeforeText = (chip, text) =>
+  chip.evaluate((node, words) => {
+    const row = node.closest("[data-message-id]");
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      if (walker.currentNode.textContent?.includes(words))
+        return !!(
+          node.compareDocumentPosition(walker.currentNode) &
+          Node.DOCUMENT_POSITION_FOLLOWING
+        );
+    }
+    return false;
+  }, text);
+
 test("a plugin's chip lists its items in the draft, removes one, and shows them read-only once sent", async ({
   page,
   app,
@@ -24,18 +42,21 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
     exact: true,
   });
   await composer.click();
-  await composer.pressSequentially("Please review ");
+  await composer.pressSequentially("Please review");
   await page.getByRole("button", { name: "Attach plan" }).click();
-  const chip = composer.getByRole("button", {
+  const chip = draftRow(page).getByRole("button", {
     name: "Launch plan",
     exact: true,
   });
   await expect(chip).toBeVisible();
+  // The chip is in the row, not the text.
+  await expect(composer.getByRole("button")).toHaveCount(0);
+  await expect(composer).toHaveText("Please review");
   await expect(chip.locator("svg")).toHaveCount(1);
   await page.screenshot({ path: test.info().outputPath("chip.png") });
 
   await page.getByRole("button", { name: "Revise plan" }).click();
-  const revised = composer.getByRole("button", {
+  const revised = draftRow(page).getByRole("button", {
     name: "Launch plan v2, 3 items",
   });
   await expect(revised).toBeVisible();
@@ -88,14 +109,14 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
   await page.keyboard.press("Escape");
   await expect(popover).toHaveCount(0);
   await expect(
-    composer.getByRole("button", { name: "Launch plan v2, 2 items" }),
+    draftRow(page).getByRole("button", { name: "Launch plan v2, 2 items" }),
   ).toBeVisible();
 
   await page.getByRole("button", { name: "Send message" }).click();
   const messages = () => published.filter((event) => event.kind === 9);
   await expect.poll(() => messages().length).toBe(1);
   const [sent] = messages();
-  expect(sent.content).toBe("Please review Launch plan v2");
+  expect(sent.content).toBe("Please review");
   const tag = sent.tags.find(([name]) => name === "buzz-tokens-v1");
   expect(JSON.parse(tag[1])).toEqual([
     {
@@ -115,20 +136,17 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
     createHash("sha256").update(sent.content).digest("hex"),
   ]);
   await expect(
-    composer.getByRole("button", { name: "Launch plan v2" }),
+    draftRow(page).getByRole("button", { name: /Launch plan v2/ }),
   ).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Attach plan" })).toBeVisible();
 
-  // The sent message shows the same chip where its label stands in the
-  // text, its list read-only. The draft is empty now, so the only such chip
-  // is the sent one.
+  // The sent message shows the same chip in a row before its text, its list
+  // read-only. The draft is empty now, so the only such chip is the sent one.
   const sentChip = page.getByRole("button", {
     name: "Launch plan v2, 2 items",
   });
   await expect(sentChip).toBeVisible();
-  await expect(
-    page.locator("p", { has: sentChip, hasText: "Please review" }),
-  ).toHaveCount(1);
+  expect(await chipBeforeText(sentChip, "Please review")).toBe(true);
   await sentChip.click();
   const readOnly = page.getByRole("dialog", { name: "Launch plan v2" });
   await expect(readOnly.locator("[data-plan-item]")).toHaveText([
@@ -157,9 +175,11 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
     exact: true,
   });
   await composer.click();
-  await composer.pressSequentially("Here is my review of the plan: ");
+  await composer.pressSequentially("Here is my review of the plan");
   await page.getByRole("button", { name: "Attach comments" }).click();
-  await composer.getByRole("button", { name: "Comments, 3 items" }).click();
+  await draftRow(page)
+    .getByRole("button", { name: "Comments, 3 items" })
+    .click();
   const popover = page.getByRole("dialog", { name: "Comments" });
   const rows = popover.locator("[data-comment-item]");
   await expect(rows).toHaveCount(3);
@@ -177,14 +197,14 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
     .click();
   await page.keyboard.press("Escape");
   await expect(
-    composer.getByRole("button", { name: "Comments, 2 items" }),
+    draftRow(page).getByRole("button", { name: "Comments, 2 items" }),
   ).toBeVisible();
 
   await page.getByRole("button", { name: "Send message" }).click();
   const messages = () => published.filter((event) => event.kind === 9);
   await expect.poll(() => messages().length).toBe(1);
   const [sent] = messages();
-  expect(sent.content).toBe("Here is my review of the plan: Comments");
+  expect(sent.content).toBe("Here is my review of the plan");
   const tag = sent.tags.find(([name]) => name === "buzz-tokens-v1");
   // Readers without the plugin get the same quote and note as text.
   expect(JSON.parse(tag[1])[0].items).toEqual([
@@ -199,9 +219,7 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
   ]);
 
   const sentChip = page.getByRole("button", { name: "Comments, 2 items" });
-  await expect(
-    page.locator("p", { has: sentChip, hasText: "Here is my review" }),
-  ).toHaveCount(1);
+  expect(await chipBeforeText(sentChip, "Here is my review")).toBe(true);
   await sentChip.click();
   const readOnly = page.getByRole("dialog", { name: "Comments" });
   await expect(readOnly.locator("[data-comment-item]")).toHaveCount(2);
@@ -218,10 +236,10 @@ test("removing a row from the keyboard keeps focus in the popover", async ({
     exact: true,
   });
   await composer.click();
-  await composer.pressSequentially("Please review ");
+  await composer.pressSequentially("Please review");
   await page.getByRole("button", { name: "Attach plan" }).click();
   await page.getByRole("button", { name: "Revise plan" }).click();
-  const chip = composer.getByRole("button", {
+  const chip = draftRow(page).getByRole("button", {
     name: "Launch plan v2, 3 items",
   });
   await chip.focus();
@@ -268,10 +286,10 @@ test("a sent chip's long list scrolls from the keyboard", async ({
     exact: true,
   });
   await composer.click();
-  await composer.pressSequentially("Before launch: ");
+  await composer.pressSequentially("Before launch");
   await page.getByRole("button", { name: "Attach checklist" }).click();
   await expect(
-    composer.getByRole("button", { name: "Checklist, 24 items" }),
+    draftRow(page).getByRole("button", { name: "Checklist, 24 items" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Send message" }).click();
   await expect
@@ -298,14 +316,14 @@ test.describe("an edit of a sent message", () => {
   // The relay keeps what it publishes, so the message can be edited.
   test.use({ productionBroker: true });
 
-  test("keeps its chip, items and all, bound to the edited text", async ({
+  test("opens with its chip in the row and signs it, items and all, with the edited text", async ({
     page,
     app,
   }) => {
     const published = () => app.report.publications.map(({ event }) => event);
     await open(page, app);
     // The viewer's message with a plan chip, as the relay holds it.
-    const content = "Please review Launch plan v2";
+    const content = "Please review";
     const plan = {
       kind: "plugin",
       id: "launch",
@@ -322,7 +340,7 @@ test.describe("an edit of a sent message", () => {
       ["buzz-tokens-text", createHash("sha256").update(content).digest("hex")],
     ]);
 
-    // The edit brings the chip back as a chip.
+    // The edit opens with the chip in the row above its text.
     const row = page.locator("[data-channel-timeline] [data-message-id]", {
       hasText: "Please review",
     });
@@ -337,38 +355,37 @@ test.describe("an edit of a sent message", () => {
     });
     await expect(editor).toBeFocused();
     await expect(
-      editor.getByRole("button", { name: "Launch plan v2, 3 items" }),
+      draftRow(page).getByRole("button", { name: "Launch plan v2, 3 items" }),
     ).toBeVisible();
+    await expect(editor.getByRole("button")).toHaveCount(0);
     await page.keyboard.press("ControlOrMeta+End");
     await page.keyboard.type(" today");
     await page.getByRole("button", { name: "Save changes" }).click();
     const edits = () => published().filter((event) => event.kind === 40003);
     await expect.poll(() => edits().length).toBe(1);
     const [edit] = edits();
-    expect(edit.content).toBe("Please review Launch plan v2 today");
+    expect(edit.content).toBe("Please review today");
     const tag = edit.tags.find(([name]) => name === "buzz-tokens-v1");
     expect(JSON.parse(tag[1])).toEqual([plan]);
     expect(edit.tags).toContainEqual([
       "buzz-tokens-text",
       createHash("sha256").update(edit.content).digest("hex"),
     ]);
-    // The edited message still draws the chip in its text.
-    await expect(
-      page.locator("p", {
-        has: page.getByRole("button", { name: "Launch plan v2, 3 items" }),
-        hasText: "today",
-      }),
-    ).toHaveCount(1);
+    // The edited message still draws the chip before its text.
+    const sentChip = page
+      .locator("[data-channel-timeline]")
+      .getByRole("button", { name: "Launch plan v2, 3 items" });
+    await expect(sentChip).toBeVisible();
+    expect(await chipBeforeText(sentChip, "Please review today")).toBe(true);
   });
 
-  test("shows a chip that can't come back into the text under it, to change or remove", async ({
+  test("changes its chip in the row, whatever the text becomes", async ({
     page,
     app,
   }) => {
     const published = () => app.report.publications.map(({ event }) => event);
     await open(page, app);
-    // Its label is said twice, so the edit can't tell which one is the chip.
-    const content = "Launch plan v2 or Launch plan v2";
+    const content = "Have a look";
     const plan = {
       kind: "plugin",
       id: "launch",
@@ -385,7 +402,7 @@ test.describe("an edit of a sent message", () => {
       ["buzz-tokens-text", createHash("sha256").update(content).digest("hex")],
     ]);
     const row = page.locator("[data-channel-timeline] [data-message-id]", {
-      hasText: "Launch plan v2 or",
+      hasText: "Have a look",
     });
     await hoverMessage(row);
     await row.getByRole("button", { name: "More message actions" }).click();
@@ -398,12 +415,12 @@ test.describe("an edit of a sent message", () => {
     });
     await expect(editor).toBeFocused();
     await expect(editor.getByRole("button")).toHaveCount(0);
-    // The whole text replaced, the chip still shows under it.
+    // The whole text replaced, the chip stays in the row.
     await page.keyboard.press("ControlOrMeta+A");
     await page.keyboard.type("Never mind");
-    const chip = page
-      .locator("[data-composer-dock]")
-      .getByRole("button", { name: "Launch plan v2, 3 items" });
+    const chip = draftRow(page).getByRole("button", {
+      name: "Launch plan v2, 3 items",
+    });
     await expect(chip).toBeVisible();
     await chip.click();
     await page

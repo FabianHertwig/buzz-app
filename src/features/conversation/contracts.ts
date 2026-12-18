@@ -439,14 +439,13 @@ export type ComposerAccessoryProps = Readonly<{
   /** Return keyboard focus to a stable host control when a focused accessory retires. */
   onFocusedRemoval?: (() => void) | undefined;
   /** A composer accessory that registered `chip`: its own chips in this
-   * draft, in draft order. They ride with the sent message (their `items` in
-   * its signed chip tag, for readers and agents) and leave the draft when it
-   * sends. While a sent or queued message is edited, they are that message's
-   * chips, those in its text and then those that couldn't come back into it,
-   * which show in a row under the editor; the edit signs exactly these. While
-   * a scheduled one is edited, or one another key signed, this is
-   * undefined. The commands return
-   * false once the draft can't take the edit. */
+   * draft's row, above its text, in row order. They ride with the sent
+   * message (their `items` in its signed chip tag, for readers and agents)
+   * and leave the draft when it sends. While a sent or queued message is
+   * edited, they are that message's chips, in the row; the edit signs
+   * exactly these. While a scheduled one is edited, or one another key
+   * signed, this is undefined. The commands return false once the draft
+   * can't take the edit. */
   chips?: ComposerChips | undefined;
   /** Presentation only; the host re-resolves targets. No editor or access grant. */
   canOpen(target: string): boolean;
@@ -458,14 +457,14 @@ export type ComposerAccessoryProps = Readonly<{
 /** One row a chip carries. `text` is exactly what is sent; a plugin may draw
  * the row richer with `renderItem`, and readers without it see the text. */
 export type ComposerChipItem = Readonly<{ id: string; text: string }>;
-/** A chip a plugin puts in the composer draft. `label` shows in the chip and
- * stands in the message text. `items` (at most 32 with unique ids, their text
- * up to 4 KB of UTF-8 together, and the whole chip, JSON-escaped, within 8 KB)
- * ride with the message in its signed chip tag. The host lists them in the
- * chip's popover, in the draft and in the sent message, so the sender and
- * every reader see what it carries. The sent message draws the chip where its
- * label stands, or under the text where the label is said more than once or
- * sits in code or a link. A draft with plugin chips can't be scheduled. */
+/** A chip a plugin puts in the composer draft's row, above its text.
+ * `label` shows in the chip only, never in the message text. `items` (at
+ * most 32 with unique ids, their text up to 4 KB of UTF-8 together, and the
+ * whole chip, JSON-escaped, within 8 KB) ride with the message in its signed
+ * chip tag. The host lists them in the chip's popover, in the draft and in
+ * the sent message, so the sender and every reader see what it carries. The
+ * sent message draws its chips in a row above its text. A message needs text
+ * to send, and a draft with plugin chips can't be scheduled. */
 export type ComposerChip = Readonly<{
   id: string;
   label: string;
@@ -473,8 +472,8 @@ export type ComposerChip = Readonly<{
 }>;
 export type ComposerChips = Readonly<{
   list: readonly ComposerChip[];
-  /** At the caret; false when the draft can't take it, `id` is in use, or
-   * the message's chips would outgrow its 16 KB chip tag. */
+  /** At the end of the row; false when the draft can't take it, `id` is in
+   * use, or the message's chips would outgrow its 16 KB chip tag. */
   insert(chip: ComposerChip): boolean;
   remove(id: string): boolean;
   /** Change a chip's label or items in place; false when it isn't there

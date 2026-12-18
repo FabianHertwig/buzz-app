@@ -24,11 +24,12 @@
   justify-content: flex-end;
   margin: var(--space-3) 0 0;
 }
+/* A message's chips, in a row before its text. */
 .messageChips {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-1);
-  margin: var(--space-1) 0 0;
+  margin: 0 0 var(--space-1);
 }
 .audience {
   margin: var(--space-3) 0 0;

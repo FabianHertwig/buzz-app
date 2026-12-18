@@ -3425,7 +3425,7 @@ it.each(
   },
 );
 
-it("shows a forward's own chips beside its note, outside the quoted message", async () => {
+it("shows a forward's own chips before its note, outside the quoted message", async () => {
   const snapshot = {
     id: "a".repeat(64),
     channelId: "source",
@@ -3462,6 +3462,40 @@ it("shows a forward's own chips beside its note, outside the quoted message", as
     expect(
       await screen.findByRole("dialog", { name: "Plan" }),
     ).toHaveTextContent("Ship it");
+  } finally {
+    view.unmount();
+  }
+});
+
+it("draws a message's chips in a row before its text, read-only, whatever the text says", async () => {
+  const body = "Ship it today";
+  const plan = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Plan",
+    owner: "example/plans",
+    items: [{ id: "i", text: "Write the docs" }],
+  };
+  const [folded] = foldMessages("channel", keypair().pubkey, [
+    message(keypair(), "channel", body, 2, [
+      ...messageTokenTags([plan]),
+      ["buzz-tokens-text", tokensTextDigest(body)],
+    ]),
+  ]);
+  if (!folded) throw new Error("missing message");
+  const view = renderMessage({ row: folded });
+  try {
+    const chip = screen.getByRole("button", { name: "Plan" });
+    const text = screen.getByText(body);
+    // Before the text, and never inside it.
+    expect(text).not.toContainElement(chip);
+    expect(
+      chip.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    await userEvent.click(chip);
+    const list = await screen.findByRole("dialog", { name: "Plan" });
+    expect(list).toHaveTextContent("Write the docs");
+    expect(within(list).queryByRole("button", { name: /^Remove/ })).toBeNull();
   } finally {
     view.unmount();
   }

@@ -1,10 +1,11 @@
 import type { JsonValue } from "../navigation/targets";
 
-/** A host-internal semantic editor atom, separate from notification
- * recipients. Bundled completion providers create most kinds; a `plugin`
- * token is a plugin's chip, inserted through its composer accessory's `chips`
- * with `owner` set by the host. The token shape itself is not part of the
- * plugin contract. Extra JSON fields round-trip without interpretation. */
+/** A chip a message signs, separate from notification recipients. Folder
+ * and skill chips are semantic editor atoms that bundled completion
+ * providers create; a `plugin` token is a plugin's chip, in the row above
+ * the draft's text, added through its composer accessory's `chips` with
+ * `owner` set by the host. The token shape itself is not part of the plugin
+ * contract. Extra JSON fields round-trip without interpretation. */
 export type ComposerToken = Readonly<
   (
     | { kind: "folder"; id: string; label: string }

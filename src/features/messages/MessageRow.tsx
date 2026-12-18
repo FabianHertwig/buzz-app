@@ -1300,8 +1300,9 @@ function MessageRowContent({
     bodyContent ??
     (row.forward ? (
       <>
-        {/* The sender's chips go with their note, outside the quoted message. */}
-        {forwardProjection?.note.content ? (
+        {/* The sender's chips go first, outside the quoted message. */}
+        <MessageChips row={row} registry={extensions?.accessories} />
+        {forwardProjection?.note.content && (
           <MessageMarkdown
             directory={directory}
             session={references}
@@ -1314,11 +1315,7 @@ function MessageRowContent({
             }}
             media={media}
             onOpenLink={openLink}
-            chips={row.chips}
-            chipRegistry={extensions?.accessories}
           />
-        ) : (
-          <MessageChips row={row} registry={extensions?.accessories} />
         )}
         <ForwardedMessage
           snapshot={row.forward.snapshot}
@@ -1413,6 +1410,8 @@ function MessageRowContent({
       />
     ) : (
       <>
+        {/* The message's plugin chips, before its text. */}
+        <MessageChips row={row} registry={extensions?.accessories} />
         <LinkDismissalScope row={shown} session={session}>
           <MessageMarkdown
             directory={directory}
@@ -1427,8 +1426,6 @@ function MessageRowContent({
             participantProfiles={participantProfiles}
             largeEmoji={emojiOnly}
             edited={editedInBody && displayRow.edited}
-            chips={row.chips}
-            chipRegistry={extensions?.accessories}
           />
         </LinkDismissalScope>
       </>

@@ -18,8 +18,7 @@ import type {
 } from "../conversation/contracts";
 import { ContributionBoundary } from "../conversation/ContributionBoundary";
 import type { ComposerToken } from "./composer-token";
-import { chipPlaces, readMessageTokens } from "./message-tokens";
-import { markdownRanges } from "./composer-document";
+import { readMessageTokens } from "./message-tokens";
 import type { ChannelMessage } from "../relay/contracts";
 import styles from "./PluginChip.module.css";
 
@@ -40,7 +39,7 @@ export type PluginChipEdit = Readonly<{
   remove(): boolean;
   /** Replaces this chip in place; false once it has left the draft. */
   update(token: ComposerToken): boolean;
-  /** Puts the editor's caret right after this chip; false if it cannot. */
+  /** Returns focus to the draft's text; false if it cannot. */
   returnCaret(): boolean;
 }>;
 
@@ -236,14 +235,10 @@ export function PluginChip({
 export type SentChips = Readonly<{
   tokens: readonly PluginToken[];
   registry: ContributionReader<ComposerAccessory> | undefined;
-  /** The text the chips were signed with, which can hold more than the
-   * text drawn, as a forward's does beside its note. */
-  signed: string;
 }>;
 
 /** The plugin chips of a message's `chips`; undefined when it has none,
- * or they no longer match its text or don't parse: the text keeps their
- * labels. */
+ * or they no longer match its text or don't parse. */
 export function sentChips(
   chips: ChannelMessage["chips"],
   registry: ContributionReader<ComposerAccessory> | undefined,
@@ -258,65 +253,15 @@ export function sentChips(
   const plugins = tokens.filter(
     (token): token is PluginToken => token.kind === "plugin",
   );
-  return plugins.length
-    ? { tokens: plugins, registry, signed: chips.content }
-    : undefined;
+  return plugins.length ? { tokens: plugins, registry } : undefined;
 }
 
-/** Where each sent chip stands in for its label in `content`: the one place
- * an edit would restore it, outside code and links, and the one place in the
- * text it was signed with. `index` is the chip's place in `chips.tokens`.
- * Placement is the host's today; a plugin choosing its own would decide
- * here. */
-export function inlineChipPlaces(content: string, chips: SentChips) {
-  const blocked = (text: string) => {
-    const { literal, links } = markdownRanges(text);
-    return [...literal, ...links];
-  };
-  const here = chipPlaces(content, chips.tokens, blocked(content));
-  if (chips.signed === content) return here;
-  const signed = new Set(
-    chipPlaces(chips.signed, chips.tokens, blocked(chips.signed)).map(
-      (place) => place.index,
-    ),
-  );
-  return here.filter((place) => signed.has(place.index));
-}
-
-/** One sent chip, drawn where its label stands: the label is still the
- * text a copy or selection takes. */
-export function InlineSentChip({
-  chips,
-  index,
-}: {
-  chips: SentChips;
-  index: number;
-}) {
-  const token = chips.tokens[index];
-  // Copied whole, it is its label, as a chip in the draft is.
-  return token ? (
-    <span data-source={token.label}>
-      <PluginChip token={token} registry={chips.registry} />
-    </span>
-  ) : null;
-}
-
-/** Sent chips that couldn't stand in for their labels, drawn as they were in
- * the composer with their lists read-only, under the text. */
-export function SentChipRow({
-  chips,
-  skip,
-}: {
-  chips: SentChips;
-  skip?: ReadonlySet<number> | undefined;
-}) {
-  const rest = chips.tokens.flatMap((token, index) =>
-    skip?.has(index) ? [] : [token],
-  );
-  if (!rest.length) return null;
+/** A sent message's plugin chips, in a row before its text, drawn as they
+ * were in the composer with their lists read-only. */
+export function SentChipRow({ chips }: { chips: SentChips }) {
   return (
     <div className={styles.messageChips}>
-      {rest.map((token) => (
+      {chips.tokens.map((token) => (
         <PluginChip
           key={`${token.owner}\n${token.id}`}
           token={token}
@@ -327,10 +272,9 @@ export function SentChipRow({
   );
 }
 
-/** A draft's plugin chips that stand outside its text, such as those an edit
- * couldn't bring back into it, drawn under the editor as a sent message's
- * row is, each with the remove controls a chip in the text has. */
-export function AsideChipRow({
+/** A draft's plugin chips, in a row before its text, drawn as a sent
+ * message's row is, each with its list's remove controls. */
+export function DraftChipRow({
   tokens,
   registry,
   edit,
@@ -354,8 +298,8 @@ export function AsideChipRow({
   );
 }
 
-/** A sent message's plugin chips in a row under where its text would be, for
- * a body drawn without one. */
+/** A sent message's plugin chips in their row, for a body drawn without
+ * its text. */
 export function MessageChips({
   row,
   registry,

@@ -188,7 +188,7 @@ import { fullSession, type ComposerSession } from "./composer-session";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import {
   draftTokens,
-  unrestoredChips,
+  distinctTokens,
   MESSAGE_TOKENS_TAG,
   messageTokenTags,
   readMessageTokens,
@@ -256,7 +256,7 @@ import type {
   ComposerResource,
 } from "../conversation/contracts";
 import {
-  AsideChipRow,
+  DraftChipRow,
   type PluginChipEdit,
   pluginChip,
 } from "./ComposerPluginChip";
@@ -337,8 +337,18 @@ const outgoingItems = (items: unknown) =>
     : items;
 type PluginToken = Extract<ComposerToken, { kind: "plugin" }>;
 const noChips: readonly PluginToken[] = [];
-const hasPluginChip = (draft: Pick<MentionDraft, "document">) =>
-  draftTokens(draft).some((token) => token.kind === "plugin");
+const hasPluginChip = (draft: Pick<MentionDraft, "chips">) =>
+  !!draft.chips?.length;
+/** `draft` with `tokens`' plugin chips as its row. */
+const withChips = (
+  draft: MentionDraft,
+  tokens: readonly ComposerToken[],
+): MentionDraft => {
+  const chips = tokens.filter(
+    (token): token is PluginToken => token.kind === "plugin",
+  );
+  return chips.length ? { ...draft, chips } : draft;
+};
 
 type DraftSaveResult = "saved" | "changed" | "failed";
 type FlushDraft = () => DraftSaveResult | undefined;
@@ -802,12 +812,13 @@ function routedKey(agents: readonly MentionRecipient[]) {
   return JSON.stringify(agents.map(({ pubkey, name }) => ({ pubkey, name })));
 }
 
-/** No text, mention, chat card or GIF: nothing the user has put in yet. */
+/** No text, mention, chat card, GIF or plugin chip: nothing the user has put
+ * in yet. */
 function untouchedDraft(draft: MentionDraft) {
   return (
     !draft.text &&
     !draft.recipients.length &&
-    !draft.quiet?.length &&
+    !draft.chips?.length &&
     !draft.chatCards?.length &&
     !draft.gifs?.length &&
     !draft.forward
@@ -1237,8 +1248,8 @@ function Composer({
   const chatCards = value.chatCards;
   const gifs = value.gifs;
   const editorDraft = useMemo(() => {
-    if (!value.chatCards && !value.gifs) return value;
-    const { chatCards: _cards, gifs: _gifs, ...caption } = value;
+    if (!value.chatCards && !value.gifs && !value.chips) return value;
+    const { chatCards: _cards, gifs: _gifs, chips: _chips, ...caption } = value;
     return caption;
   }, [value]);
   const draft = value.text;
@@ -1838,11 +1849,12 @@ function Composer({
     /** What to save when it isn't what shows. */
     saved?: MentionDraft,
   ) => {
-    const { chatCards, forward, gifs } = valueRef.current;
-    if (chatCards || forward !== undefined || gifs)
+    const { chatCards, forward, gifs, chips } = valueRef.current;
+    if (chatCards || forward !== undefined || gifs || chips)
       next = restoreChatLinks({
         ...next,
         ...(chatCards ? { chatCards: next.chatCards ?? chatCards } : {}),
+        ...(chips ? { chips: next.chips ?? chips } : {}),
         ...(forward !== undefined
           ? { forward: next.forward !== undefined ? next.forward : forward }
           : {}),
@@ -1961,21 +1973,16 @@ function Composer({
   const refuseAttachment = (description: string) =>
     setAttachmentError({ title: "Could not attach file", description });
   const focusRestoredDraft = useRef(false);
-  // An open edit's plugin chips that couldn't come back into its text: they
-  // show in a row under the editor and are the draft's as much as those in
-  // its text, so the edit signs exactly the chips it shows.
-  const [kept, setKeptState] = useState<readonly PluginToken[]>(noChips);
-  const keptRef = useRef(kept);
-  const setKept = (next: readonly PluginToken[]) => {
-    keptRef.current = next;
-    setKeptState(next);
-  };
-  const keptChips = useCallback(() => keptRef.current, []);
-  /** The chips the open edit signs: those in its text, then the row's. */
-  const editTokens = () => [
-    ...draftTokens(valueRef.current),
-    ...keptRef.current,
-  ];
+  // The draft's plugin chips, its row, for the editor's chip limits.
+  const rowChips = useCallback(() => valueRef.current.chips ?? noChips, []);
+  // The folder and skill chips of the message being edited, which the edit
+  // keeps as an edit made outside the composer does. Its plugin chips are in
+  // the row instead, where the user sees and changes them.
+  const editedTokens = useRef<readonly ComposerToken[]>([]);
+  /** The chips the draft signs: those in its text and its row, and an edited
+   * message's folder and skill chips. */
+  const signedTokens = (draft: MentionDraft) =>
+    distinctTokens([...draftTokens(draft), ...editedTokens.current]);
   const beforeEdit = useRef<
     { value: MentionDraft; restore(): void } | undefined
   >(undefined);
@@ -1983,7 +1990,7 @@ function Composer({
     const saved = beforeEdit.current;
     if (!saved) return;
     retireChipCommands();
-    setKept(noChips);
+    editedTokens.current = [];
     valueRef.current = saved.value;
     updateDraft(saved.value);
     saved.restore();
@@ -2294,9 +2301,6 @@ function Composer({
     !!submission?.locked ||
     (editing.target && (editing.locked || editDisabled)) ||
     false;
-  /** Chips coming back into a reopened message rewrite its text as no one
-   * typed it, so that change is no edit of the viewer's. */
-  const restoring = useRef(false);
   const notifyTyping = useTypingBroadcast(
     session.typing?.send,
     channelId,
@@ -2867,13 +2871,8 @@ function Composer({
       value: valueRef.current,
       restore: input.current.checkpoint(),
     };
-    const next = editing.start(current, editDraft);
-    valueRef.current = next;
-    updateDraft(next);
-    resetInput(next);
-    // Its chips come back as chips where their text is unambiguous; the rest
-    // stay text, and the edit no longer carries them. An edit the viewer
-    // didn't sign the message for carries none, so shows none as chips.
+    // Its plugin chips open in the row, as the message shows them. An edit
+    // the viewer didn't sign the message for carries none.
     let signed: readonly ComposerToken[] = [];
     try {
       signed =
@@ -2881,16 +2880,14 @@ function Composer({
           ? readMessageTokens(current.chips)
           : [];
     } catch {
-      // Invalid chips were never shown; the edit restores none of them.
+      // Invalid chips were never shown; the edit opens with none of them.
     }
-    restoring.current = true;
-    try {
-      input.current.restoreChips(signed);
-    } finally {
-      restoring.current = false;
-    }
-    setKept(unrestoredChips(signed, draftTokens(valueRef.current)));
-    sentEditChips.current = JSON.stringify(editTokens());
+    const next = withChips(editing.start(current, editDraft), signed);
+    editedTokens.current = signed.filter((token) => token.kind !== "plugin");
+    valueRef.current = next;
+    updateDraft(next);
+    resetInput(next);
+    sentEditChips.current = JSON.stringify(signedTokens(next));
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
@@ -2926,29 +2923,18 @@ function Composer({
       const body = editing.startDraft({
         id,
         content: entry.text,
-        // The edit keeps the chips it still shows, so a removed one's items
-        // never send.
-        saveDraft: (text) => lease.save(text, editTokens()),
+        // The edit keeps the chips its row still shows, so a removed one's
+        // items never send.
+        saveDraft: (text) => lease.save(text, signedTokens(valueRef.current)),
         cancelDraft: lease.cancel,
       });
-      const next = editDraft(body);
+      // Its plugin chips open in the row.
+      const tokens = entry.message.tokens ?? [];
+      const next = withChips(editDraft(body), tokens);
+      editedTokens.current = tokens.filter((token) => token.kind !== "plugin");
       valueRef.current = next;
       updateDraft(next);
       resetInput(next);
-      // Its chips come back as chips where their text is unambiguous; the
-      // rest stay text and send no context.
-      restoring.current = true;
-      try {
-        input.current.restoreChips(entry.message.tokens ?? []);
-      } finally {
-        restoring.current = false;
-      }
-      setKept(
-        unrestoredChips(
-          entry.message.tokens ?? [],
-          draftTokens(valueRef.current),
-        ),
-      );
       setLinkEdit(null);
       caret.current = next.text.length;
       setError(undefined);
@@ -3047,17 +3033,18 @@ function Composer({
     if (caption !== undefined)
       scheduledFiles.store.adopt(uploads.map(uploadedItem));
     setReplacing(replacingRef.current);
-    valueRef.current = next;
-    updateDraft(next);
-    resetInput(next);
-    // Its chips come back as chips where their text is unambiguous; the rest
-    // stay text and send no context.
-    restoring.current = true;
-    try {
-      input.current.restoreChips(signed);
-    } finally {
-      restoring.current = false;
-    }
+    // Its plugin chips open in the row without their items, as a scheduled
+    // message can't carry them; its folder and skill chips go on unchanged.
+    const chips = withChips(
+      next,
+      signed.flatMap(({ items: _items, ...token }) =>
+        token.kind === "plugin" ? [token] : [],
+      ),
+    );
+    valueRef.current = chips;
+    updateDraft(chips);
+    resetInput(chips);
+    editedTokens.current = signed.filter((token) => token.kind !== "plugin");
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
@@ -4437,7 +4424,7 @@ function Composer({
         }
         return;
       }
-      const tokens = editTokens();
+      const tokens = signedTokens(valueRef.current);
       editing.save(
         composerMarkdown(valueRef.current),
         editableRows().find((row) => row.id === editing.target?.id),
@@ -4727,7 +4714,7 @@ function Composer({
     let releaseAdded = () => {};
     let handedOff = false;
     try {
-      const tokens = draftTokens(captured);
+      const tokens = signedTokens(captured);
       messageTokenTags(tokens, composerMarkdown(captured));
       if (command && onCommand) {
         const handled = onCommand(command, attempt.signal);
@@ -5635,6 +5622,7 @@ function Composer({
       (!replacingRef.current &&
         automaticTag.current === JSON.stringify(valueRef.current))) &&
     !valueRef.current.chatCards?.length &&
+    !valueRef.current.chips?.length &&
     !valueRef.current.forward &&
     !valueRef.current.gifs?.length &&
     !attachments.items.length;
@@ -5744,102 +5732,82 @@ function Composer({
   quietExcluded.current = { partner: quietPartner, toolbar: toolbarAgents };
   // Availability is read during render, so it stays a prop that changes with
   // the host's panels; dispatch goes through the latest handler.
-  // A scheduled message being edited takes no plugin chips, as it can't
-  // carry their items, nor does an edit of a message another key signed.
+  // A scheduled message being edited takes no new or changed plugin chips,
+  // as it can't carry their items, though it can drop one; nor does an edit
+  // of a message another key signed.
   const chipsRefused = () =>
     !!replacingRef.current ||
     (!!editing.target &&
       !("saveDraft" in editing.target) &&
       foreignSigner(editing.target));
+  /** Makes `next` the draft's row: false when an edit can't take chips
+   * beyond dropping some, the draft can't change now, or the chips wouldn't
+   * fit beside its text. */
+  const setRow = (next: readonly PluginToken[]) => {
+    const row = valueRef.current.chips ?? noChips;
+    const dropping = next.every((token) => row.includes(token));
+    if ((chipsRefused() && !dropping) || editingDisabled || !input.current)
+      return false;
+    if (next.length && !input.current.chipsFit(next)) return false;
+    saveDraft({ ...valueRef.current, chips: next }, "action");
+    return true;
+  };
+  const rowIndex = (owner: string, id: string) =>
+    (valueRef.current.chips ?? noChips).findIndex(
+      (token) => token.owner === owner && token.id === id,
+    );
+  /** Replaces the row's chip `id` of `owner` with `next`, or removes it:
+   * false once it has left the row, or when the draft couldn't take it. */
+  const changeRow = (owner: string, id: string, next?: ComposerToken) => {
+    const row = valueRef.current.chips ?? noChips;
+    const at = rowIndex(owner, id);
+    if (at < 0) return false;
+    if (!next) return setRow(row.filter((_, index) => index !== at));
+    const token = composerToken(next);
+    if (token?.kind !== "plugin" || token.owner !== owner || token.id !== id)
+      return false;
+    return setRow(row.map((item, index) => (index === at ? token : item)));
+  };
+  const pluginToken = (owner: string, chip: ComposerChip) =>
+    composerToken({
+      kind: "plugin",
+      id: chip?.id,
+      label: chip?.label,
+      owner,
+      ...(chip?.items !== undefined
+        ? { items: outgoingItems(chip.items) }
+        : {}),
+    });
   const accessoryCommands = useLatestCallbacks({
     open: (target: string) => onOpenLink?.(target) ?? false,
+    /** At the end of the row; an id in use refuses, as the chip tag can't
+     * hold two. */
     insertChip: (owner: string, chip: ComposerChip) => {
-      if (chipsRefused() || !input.current) return false;
-      const token = composerToken({
-        kind: "plugin",
-        id: chip?.id,
-        label: chip?.label,
-        owner,
-        ...(chip?.items !== undefined
-          ? { items: outgoingItems(chip.items) }
-          : {}),
-      });
-      return !!token && input.current.insertChip(token);
+      const token = pluginToken(owner, chip);
+      if (token?.kind !== "plugin") return false;
+      return setRow([...(valueRef.current.chips ?? noChips), token]);
     },
     updateChip: (owner: string, chip: ComposerChip) => {
-      if (chipsRefused() || !input.current) return false;
-      const token = composerToken({
-        kind: "plugin",
-        id: chip?.id,
-        label: chip?.label,
-        owner,
-        ...(chip?.items !== undefined
-          ? { items: outgoingItems(chip.items) }
-          : {}),
-      });
-      if (!token) return false;
-      if (keptIndex(owner, chip.id) >= 0)
-        return changeKept(owner, chip.id, token);
-      return input.current.updateChips(
-        (item) =>
-          item.kind === "plugin" && item.owner === owner && item.id === chip.id,
-        token,
-      );
+      const token = pluginToken(owner, chip);
+      return !!token && changeRow(owner, chip.id, token);
     },
-    removeChip: (owner: string, id: string) =>
-      (input.current?.removeChips(
-        (token) =>
-          token.kind === "plugin" && token.owner === owner && token.id === id,
-      ) ??
-        false) ||
-      changeKept(owner, id),
-    /** A row chip's own controls, as an inline chip's: `remove` and `update`
-     * are false once it has left the draft. */
-    keptEdit: (token: PluginToken): PluginChipEdit => ({
-      remove: () => changeKept(token.owner, token.id),
-      update: (next) => changeKept(token.owner, token.id, next),
-      // A chip still in the row keeps focus; one gone hands it to the text.
+    removeChip: (owner: string, id: string) => changeRow(owner, id),
+    /** A row chip's own controls: `remove` and `update` are false once it
+     * has left the row. */
+    rowEdit: (token: PluginToken): PluginChipEdit => ({
+      remove: () => changeRow(token.owner, token.id),
+      update: (next) => changeRow(token.owner, token.id, next),
       returnCaret: () => {
-        if (keptIndex(token.owner, token.id) >= 0 || !input.current)
-          return false;
+        if (!input.current) return false;
         input.current.focus();
         return true;
       },
     }),
   });
-  const keptIndex = (owner: string, id: string) =>
-    keptRef.current.findIndex(
-      (token) => token.owner === owner && token.id === id,
-    );
-  /** Replaces the row's chip `id` of `owner` with `next`, or removes it:
-   * false once it has left the row, or when the draft couldn't take the
-   * change. */
-  const changeKept = (owner: string, id: string, next?: ComposerToken) => {
-    const at = keptIndex(owner, id);
-    if (at < 0 || chipsRefused() || editingDisabled || !input.current)
-      return false;
-    if (!next) {
-      setKept(keptRef.current.filter((_, index) => index !== at));
-      return true;
-    }
-    const token = composerToken(next);
-    if (token?.kind !== "plugin" || token.owner !== owner || token.id !== id)
-      return false;
-    const rest = keptRef.current.map((item, index) =>
-      index === at ? token : item,
-    );
-    if (!input.current.chipsFit(rest)) return false;
-    setKept(rest);
-    return true;
-  };
+  const row = value.chips ?? noChips;
   const pluginChips = useMemo(
-    () =>
-      [...chips.map(({ token }) => token), ...kept].flatMap((token) =>
-        token.kind === "plugin"
-          ? [{ ...pluginChip(token), owner: token.owner }]
-          : [],
-      ),
-    [chips, kept],
+    () => row.map((token) => ({ ...pluginChip(token), owner: token.owner })),
+    [row],
   );
   // A new document in the editor, or entering or leaving an edit, starts a
   // new message for plugin chips, so a command given for one never changes
@@ -6305,6 +6273,15 @@ function Composer({
             )}
           </ComposerContext>
           <div className={styles.composerContent}>
+            {/* The message's plugin chips, before its text. */}
+            <DraftChipRow
+              // A new chip document remounts the row, so a popover left open
+              // from one message never acts on the next one's chips.
+              key={`${chipGeneration}:${replacing?.id ?? ""}:${!!editing.target}`}
+              tokens={row}
+              registry={extensions?.accessories}
+              edit={accessoryCommands.rowEdit}
+            />
             {!editing.target && value.forward && (
               <ComposerForward
                 session={host}
@@ -6429,7 +6406,7 @@ function Composer({
             >
               <RichComposerInput
                 isEmptyForShortcuts={isEmptyForShortcuts}
-                asideChips={keptChips}
+                rowChips={rowChips}
                 ref={input}
                 id={inputId}
                 disabled={editingDisabled}
@@ -6514,12 +6491,6 @@ function Composer({
                   // The default tag's prefill shows without being saved.
                   if (seeding.current) {
                     saveDraft(next, "prefill");
-                    return;
-                  }
-                  // Chips coming back are no one's edit: the draft saves, but
-                  // the prefill stays the plugin's and no one is typing.
-                  if (restoring.current) {
-                    saveDraft(next, "editor");
                     return;
                   }
                   // An edit of a sent or scheduled message isn't the draft, so
@@ -6734,16 +6705,6 @@ function Composer({
               )}
             </ComposerLinkMenu>
           </div>
-          {editing.target && (
-            <AsideChipRow
-              // A new chip document remounts the row, so a popover left open
-              // from one edit never acts on the next edit's chips.
-              key={`${chipGeneration}:${replacing?.id ?? ""}`}
-              tokens={kept}
-              registry={extensions?.accessories}
-              edit={accessoryCommands.keptEdit}
-            />
-          )}
           {!editing.target &&
             threadRootId &&
             mediaTimeSeconds !== undefined &&

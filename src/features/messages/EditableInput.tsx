@@ -79,7 +79,7 @@ import {
   type ComposerToken,
 } from "./composer-token";
 import { ComposerSkillChip } from "./ComposerSkillChip";
-import { chipPlaces, messageTokenTags } from "./message-tokens";
+import { messageTokenTags } from "./message-tokens";
 import {
   activeBlockFormats,
   apply,
@@ -472,23 +472,11 @@ export type EditableInputProps = Omit<
     | undefined;
   /** Register resolvers for plain handles held in the paste's own undo step. */
   onPastedMentions?: ((chips: readonly PendingChip[]) => void) | undefined;
-  /** Draws a plugin's chip (`kind: "plugin"`); without it the host draws its label.
-   * `remove` deletes this chip only, and `update` replaces it in place; both
-   * return false once it has left the draft. */
-  renderChip?:
-    | ((
-        token: Extract<ComposerToken, { kind: "plugin" }>,
-        returnCaret: () => boolean,
-        remove: () => boolean,
-        update: (token: ComposerToken) => boolean,
-      ) => ReactNode)
-    | undefined;
   /** Right-click or Mod+. on a shown annotation. Without it, marks are inert. */
   onAnnotationMenu?: ((request: AnnotationMenuRequest) => void) | undefined;
-  /** The draft's chips that stand outside its text, such as those an edit
-   * couldn't bring back into it: they count toward every chip limit, and
-   * their ids are in use. */
-  asideChips?: (() => readonly ComposerToken[]) | undefined;
+  /** The draft's plugin chips, in the row above the editor: they count
+   * toward every chip limit beside the chips in its text. */
+  rowChips?: (() => readonly ComposerToken[]) | undefined;
 };
 
 const tableComponents: typeof sharedComponents = {
@@ -565,8 +553,7 @@ export function EditableInput({
   onPastedMentions,
   onAnnotationMenu,
   keepsAgent,
-  renderChip,
-  asideChips,
+  rowChips,
   ...events
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -607,7 +594,7 @@ export function EditableInput({
     onAnnotationMenu,
     onPastedMentions,
     keepsAgent,
-    asideChips,
+    rowChips,
     disabled,
     placeholder,
     autocorrect,
@@ -636,7 +623,7 @@ export function EditableInput({
     onAnnotationMenu,
     onPastedMentions,
     keepsAgent,
-    asideChips,
+    rowChips,
     disabled,
     placeholder,
     autocorrect,
@@ -646,10 +633,6 @@ export function EditableInput({
   const tokenClassName = styles.token ?? "";
   const tokenClass = useRef(tokenClassName);
   tokenClass.current = tokenClassName;
-  // Counts whole-document replacements (a reset, or a checkpoint restored),
-  // so a chip's details bound to one document never act on the next, even
-  // where ProseMirror reuses the chip's element.
-  const documentEpoch = useRef(0);
   const hosts = useRef(
     new Map<
       HTMLElement,
@@ -693,9 +676,6 @@ export function EditableInput({
     settleHeld(): void;
     /** Nests the caret's list item, or outdents it; false outside a list. */
     indent(outdent: boolean): boolean;
-    /** Replaces the chip at a position, as `updateChips` does: refused when
-     * the draft couldn't take it. */
-    replaceChip(position: number, token: ComposerToken): boolean;
   } | null>(null);
 
   useLayoutEffect(() => {
@@ -2129,8 +2109,8 @@ export function EditableInput({
       );
       return true;
     };
-    /** One undo step over an open query outside literal Markdown, apart from
-     * typing after it; the caret moves past the chip's trailing space. */
+    /** One undo step over an open query outside literal Markdown; the caret
+     * moves past the chip's trailing space. */
     const insertToken = (
       value: ComposerToken,
       range: { start: number; end: number },
@@ -2144,12 +2124,6 @@ export function EditableInput({
       if (
         source.source(from) !== range.start ||
         source.source(to) !== range.end
-      )
-        return false;
-      // A code block holds only text; a chip at its edge would split it.
-      if (
-        editor.state.doc.resolve(from).parent.type.spec.code ||
-        editor.state.doc.resolve(to).parent.type.spec.code
       )
         return false;
       const context = composerMarkdownContext(editor.state.doc, source);
@@ -2175,8 +2149,6 @@ export function EditableInput({
         Selection.near(tr.doc.resolve(tr.mapping.map(to, 1)), -1),
       );
       editor.dispatch(tr.scrollIntoView());
-      // Typing right after is an undo step of its own, so Undo keeps the chip.
-      separateHistory = true;
       editor.focus();
       return true;
     };
@@ -2190,15 +2162,15 @@ export function EditableInput({
         return false;
       }
     };
-    /** Every chip edit, a plugin's or a folder or skill completion's, keeps
-     * the draft sendable: within the editor's length and signable as a
-     * whole, with the chips it holds outside its text. */
+    /** Every chip a completion adds, and every change to the row's plugin
+     * chips, keeps the draft sendable: within the editor's length and
+     * signable as a whole, the chips in its text with those in the row. */
     const accepts = (
       doc: EditorNode,
-      aside: readonly ComposerToken[] = current.current.asideChips?.() ?? [],
+      row: readonly ComposerToken[] = current.current.rowChips?.() ?? [],
     ) => {
-      let chips = aside.length;
-      const tokens: ComposerToken[] = [...aside];
+      let chips = row.length;
+      const tokens: ComposerToken[] = [...row];
       doc.descendants((node) => {
         if (node.type.name !== "token" || !node.attrs.semantic) return;
         chips++;
@@ -2214,129 +2186,6 @@ export function EditableInput({
             current.current.serializeDraft(projectComposerDocument(doc).draft),
           ))
       );
-    };
-    const insertChip = (value: ComposerToken) => {
-      if (!editable() || composing.current || editor.composing) return false;
-      // An id in use refuses, even when the selection would replace that chip.
-      const token = composerToken(value);
-      let used = false;
-      editor.state.doc.descendants((node) => {
-        const item =
-          node.type.name === "token"
-            ? composerToken(node.attrs.semantic)
-            : null;
-        if (
-          item?.kind === "plugin" &&
-          token?.kind === "plugin" &&
-          item.owner === token.owner &&
-          item.id === token.id
-        )
-          used = true;
-      });
-      if (
-        used ||
-        (current.current.asideChips?.() ?? []).some(
-          (item) =>
-            item.kind === "plugin" &&
-            token?.kind === "plugin" &&
-            item.owner === token.owner &&
-            item.id === token.id,
-        )
-      )
-        return false;
-      const source = projection();
-      const { from, to } = editor.state.selection;
-      const start = source.source(from),
-        end = source.source(to);
-      if (typeof start !== "number" || typeof end !== "number") return false;
-      return insertToken(value, { start, end });
-    };
-    const restoreChips = (tokens: readonly ComposerToken[]) => {
-      const source = projection();
-      const context = composerMarkdownContext(editor.state.doc, source);
-      // Ambiguous or absent text stays text, and so does its context.
-      const ranges = chipPlaces(source.draft.text, tokens, [
-        ...context.protected,
-        ...markdownRanges(context.text).literal,
-      ]);
-      if (!ranges.length) return;
-      // A chip comes back only where it leaves the message's text exactly
-      // as it was: a label under formatting the token can't carry, such as
-      // a spoiler or bold applied as typed, stays text.
-      const serialize = (doc: EditorNode) =>
-        current.current.serializeDraft(projectComposerDocument(doc).draft);
-      const before = serialize(editor.state.doc);
-      const tr = editor.state.tr;
-      for (const { start, end, token } of ranges.sort(
-        (a, b) => b.start - a.start,
-      )) {
-        const from = source.position(start),
-          to = source.position(end, -1);
-        if (source.source(from) !== start || source.source(to) !== end)
-          continue;
-        if (
-          editor.state.doc.resolve(from).parent.type.spec.code ||
-          editor.state.doc.resolve(to).parent.type.spec.code
-        )
-          continue;
-        const chip = composerSchema.nodes.token.create({
-          source: composerTokenText(token),
-          semantic: token,
-        });
-        if (
-          serialize(editor.state.tr.replaceWith(from, to, chip).doc) !== before
-        )
-          continue;
-        tr.replaceWith(from, to, chip);
-      }
-      if (!tr.docChanged || serialize(tr.doc) !== before || !accepts(tr.doc))
-        return;
-      editor.dispatch(tr.setMeta("addToHistory", false));
-    };
-    const removeChips = (match: (token: ComposerToken) => boolean) => {
-      if (!editable() || composing.current || editor.composing) return false;
-      const ranges: [number, number][] = [];
-      editor.state.doc.descendants((node, pos) => {
-        if (node.type.name !== "token") return;
-        const token = composerToken(node.attrs.semantic);
-        if (token && match(token)) ranges.push([pos, pos + node.nodeSize]);
-      });
-      if (!ranges.length) return false;
-      const tr = closeHistory(editor.state.tr);
-      for (const [from, to] of ranges.reverse()) {
-        const next = Math.min(to + 1, tr.doc.content.size);
-        tr.delete(from, tr.doc.textBetween(to, next) === " " ? next : to);
-      }
-      editor.dispatch(tr);
-      // Typing right after is an undo step of its own, as after an insert.
-      separateHistory = true;
-      return true;
-    };
-    const updateChips = (
-      match: (token: ComposerToken) => boolean,
-      value: ComposerToken,
-    ) => {
-      if (!editable() || composing.current || editor.composing) return false;
-      const token = composerToken(value);
-      if (!token) return false;
-      const tr = closeHistory(editor.state.tr);
-      let hit = false;
-      editor.state.doc.descendants((node, pos) => {
-        if (node.type.name !== "token") return;
-        const item = composerToken(node.attrs.semantic);
-        if (!item || !match(item)) return;
-        hit = true;
-        tr.setNodeMarkup(pos, undefined, {
-          ...node.attrs,
-          source: composerTokenText(token),
-          semantic: token,
-        });
-      });
-      if (!hit || !accepts(tr.doc)) return false;
-      editor.dispatch(tr);
-      // Undo after typing must not bring back the chip's old context.
-      separateHistory = true;
-      return true;
     };
     /** True, or the reason shown by the host. The link must survive its context. */
     const insertResource = (value: ComposerResource): true | string => {
@@ -3352,9 +3201,10 @@ export function EditableInput({
             if (current.current.images) limitDocumentImageAtoms(tr);
             preserveTableSources(tr);
           }
-          // The boundary holds until an edit lands: a change the length or
-          // other filters refuse leaves it for the next one.
-          if (tr.docChanged && separateHistory) closeHistory(tr);
+          if (tr.docChanged && separateHistory) {
+            closeHistory(tr);
+            separateHistory = false;
+          }
           const previous = editor.state;
           // Native Backspace drops noninclusive marks via marksAcross. Keep an
           // explicit Code-on mode only for a pure deletion beside surviving code;
@@ -3393,8 +3243,6 @@ export function EditableInput({
             return;
           }
           editor.updateState(next);
-          if (tr.docChanged && next.doc !== previous.doc)
-            separateHistory = false;
           if (tr.docChanged && !next.doc.eq(previous.doc)) {
             scrollAfterTokens.current ||=
               tr.scrolledIntoView && hosts.current.size > 0;
@@ -3457,7 +3305,6 @@ export function EditableInput({
           // Tokens also come and go in transactions the normalizer appends,
           // which report no change of their own; render each new host's artwork.
           token(node, _view, getPos) {
-            let shown = node;
             const dom = document.createElement("span");
             dom.className = tokenClass.current;
             dom.contentEditable = "false";
@@ -3479,37 +3326,6 @@ export function EditableInput({
               stopEvent: (event) =>
                 event.target instanceof Element &&
                 !!event.target.closest("button"),
-              // A plugin's chip updated in place keeps its view, so an open
-              // popover and the focus in it survive the update.
-              update(next) {
-                // Unchanged markup, as on a selection change, keeps the view
-                // as ProseMirror's default would.
-                if (next.sameMarkup(shown)) {
-                  shown = next;
-                  return true;
-                }
-                const host = hosts.current.get(dom);
-                const before = host?.semantic;
-                const after = composerToken(next.attrs.semantic);
-                if (
-                  !host ||
-                  next.type.name !== "token" ||
-                  before?.kind !== "plugin" ||
-                  after?.kind !== "plugin" ||
-                  before.owner !== after.owner ||
-                  before.id !== after.id
-                )
-                  return false;
-                shown = next;
-                dom.dataset.source = next.attrs.source;
-                hosts.current.set(dom, {
-                  ...host,
-                  source: next.attrs.source,
-                  semantic: after,
-                });
-                tokenViews();
-                return true;
-              },
               destroy() {
                 hosts.current.delete(dom);
                 tokenViews();
@@ -4274,14 +4090,10 @@ export function EditableInput({
       },
       insertResource: { configurable: true, value: insertResource },
       insertToken: { configurable: true, value: insertToken },
-      insertChip: { configurable: true, value: insertChip },
-      restoreChips: { configurable: true, value: restoreChips },
-      removeChips: { configurable: true, value: removeChips },
-      updateChips: { configurable: true, value: updateChips },
       chipsFit: {
         configurable: true,
-        value: (aside: readonly ComposerToken[]) =>
-          accepts(editor.state.doc, aside),
+        value: (row: readonly ComposerToken[]) =>
+          accepts(editor.state.doc, row),
       },
       toggleFormat: { configurable: true, value: toggleFormat },
       insertLineBreak: {
@@ -4368,7 +4180,6 @@ export function EditableInput({
             pendingTokens = [];
             separateHistory = savedSeparateHistory;
             emitted.current = savedDraft;
-            documentEpoch.current++;
             editor.updateState(saved);
             tokenViews();
             selected();
@@ -4492,21 +4303,6 @@ export function EditableInput({
       return true;
     };
     api.current = {
-      replaceChip(position, value) {
-        if (!editable() || composing.current || editor.composing) return false;
-        const token = composerToken(value);
-        const node = editor.state.doc.nodeAt(position);
-        if (!token || node?.type.name !== "token") return false;
-        const tr = closeHistory(editor.state.tr).setNodeMarkup(
-          position,
-          undefined,
-          { ...node.attrs, source: composerTokenText(token), semantic: token },
-        );
-        if (!accepts(tr.doc)) return false;
-        editor.dispatch(tr);
-        separateHistory = true;
-        return true;
-      },
       settleHeld() {
         // ProseMirror skips its own compositionend handler while the view is
         // not editable, as during a send, and leaves its `composing` set until
@@ -4543,7 +4339,6 @@ export function EditableInput({
         );
         if (reset) {
           separateHistory = false;
-          documentEpoch.current++;
           editor.updateState(state(doc));
         } else
           editor.dispatch(
@@ -4633,70 +4428,22 @@ export function EditableInput({
     const editor = view.current;
     if (editor?.hasFocus()) editor.dispatch(editor.state.tr.scrollIntoView());
   });
-  // A chip's own details remove that chip, never a later one with the same
-  // id: a host ProseMirror destroyed has left the draft, and a document
-  // replaced since, even on the same element, is another message. An update
-  // in place keeps the host and the document.
-  const removeHost = (element: HTMLElement, epoch: number) => {
+  // Closing a chip's details returns the caret to right after the chip.
+  const caretAfter = (position: () => number | undefined) => {
     const editor = view.current;
-    const host = hosts.current.get(element);
-    if (
-      !editor?.editable ||
-      !host ||
-      epoch !== documentEpoch.current ||
-      composing.current ||
-      editor.composing
-    )
-      return false;
-    const pos = host.position();
-    const node = pos === undefined ? null : editor.state.doc.nodeAt(pos);
-    if (pos === undefined || node?.type.name !== "token") return false;
-    const to = pos + node.nodeSize;
-    const tr = closeHistory(editor.state.tr);
-    const next = Math.min(to + 1, tr.doc.content.size);
-    tr.delete(pos, tr.doc.textBetween(to, next) === " " ? next : to);
-    editor.dispatch(tr);
-    // Typing right after is an undo step of its own, as after an insert.
-    editor.dispatch(closeHistory(editor.state.tr));
-    return true;
-  };
-  // A chip's own details change that chip, under the same rule as removing
-  // it: never one a replaced document or a destroyed host holds now.
-  const updateHost = (
-    element: HTMLElement,
-    epoch: number,
-    token: ComposerToken,
-  ) => {
-    const host = hosts.current.get(element);
-    if (!host || epoch !== documentEpoch.current) return false;
-    const pos = host.position();
-    return pos !== undefined && (api.current?.replaceChip(pos, token) ?? false);
-  };
-  // Closing a chip's details returns the caret to right after the chip. A
-  // chip its own details just removed leaves the caret where it was.
-  const caretAfter = (
-    position: () => number | undefined,
-    was?: number | undefined,
-  ) => {
-    const editor = view.current;
-    if (!editor?.editable) return false;
     const pos = position();
-    const node = pos === undefined ? null : editor.state.doc.nodeAt(pos);
-    const { doc } = editor.state;
-    const selection =
-      pos !== undefined && node?.type.name === "token"
-        ? TextSelection.create(doc, pos + node.nodeSize)
-        : was !== undefined
-          ? TextSelection.near(doc.resolve(Math.min(was, doc.content.size)))
-          : undefined;
-    if (!selection) return false;
-    editor.dispatch(editor.state.tr.setSelection(selection));
+    const node = pos === undefined ? null : editor?.state.doc.nodeAt(pos);
+    if (!editor?.editable || pos === undefined || node?.type.name !== "token")
+      return false;
+    editor.dispatch(
+      editor.state.tr.setSelection(
+        TextSelection.create(editor.state.doc, pos + node.nodeSize),
+      ),
+    );
     editor.focus();
     return true;
   };
   let tableImagesRemaining = MARKDOWN_IMAGE_LIMIT - imageHosts.current.size;
-  // The document this render's chip details belong to.
-  const epoch = documentEpoch.current;
   const tables = [...tableHosts.current].map(([element, { key, source }]) => {
     const imageLimit = tableImagesRemaining;
     if (images && imageLimit > 0 && source.includes("!["))
@@ -4849,19 +4596,8 @@ export function EditableInput({
           host.semantic?.kind === "skill" ? (
             <ComposerSkillChip
               token={host.semantic}
-              returnCaret={() =>
-                epoch === documentEpoch.current && caretAfter(host.position)
-              }
+              returnCaret={() => caretAfter(host.position)}
             />
-          ) : host.semantic?.kind === "plugin" && renderChip ? (
-            renderChip(
-              host.semantic,
-              () =>
-                epoch === documentEpoch.current &&
-                caretAfter(host.position, position),
-              () => removeHost(element, epoch),
-              (next) => updateHost(element, epoch, next),
-            )
           ) : host.semantic ? (
             <InlineChipFrame
               kind={host.semantic.kind}

@@ -112,6 +112,12 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
         {entries.map((entry) => (
           <li key={entry.id} className={styles.row} data-queue-entry={entry.id}>
             <div className={styles.content}>
+              {/* What release will sign: its plugin chips, read-only, before
+                  its text as the sent message draws them. */}
+              <QueuedChips
+                tokens={entry.message?.tokens}
+                registry={chipRegistry}
+              />
               <QueuePreview
                 text={
                   entry.text ||
@@ -120,12 +126,6 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
                 onFocus={() => {
                   focused.current = { id: entry.id, action: "preview" };
                 }}
-              />
-              {/* What release will sign: each plugin chip's items, read-only. */}
-              <QueuedChips
-                text={entry.text}
-                tokens={entry.message?.tokens}
-                registry={chipRegistry}
               />
               {!!entry.message?.attachments.length && (
                 <p className="text-caption">
@@ -249,11 +249,9 @@ export const QueuedFollowUps = memo(function QueuedFollowUps({
 });
 
 function QueuedChips({
-  text,
   tokens,
   registry,
 }: {
-  text: string;
   tokens: readonly ComposerToken[] | undefined;
   registry: ContributionReader<ComposerAccessory> | undefined;
 }) {
@@ -262,7 +260,7 @@ function QueuedChips({
       token.kind === "plugin",
   );
   return plugins.length ? (
-    <SentChipRow chips={{ tokens: plugins, registry, signed: text }} />
+    <SentChipRow chips={{ tokens: plugins, registry }} />
   ) : null;
 }
 

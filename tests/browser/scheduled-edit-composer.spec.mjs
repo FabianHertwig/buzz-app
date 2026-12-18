@@ -244,7 +244,7 @@ test.describe("a scheduled message with a chip", () => {
 
   for (const [edit, kept] of [
     ["keeps the chip", true],
-    ["deletes the chip", false],
+    ["removes the chip", false],
   ])
     test(`signs its chip, without its items, only while an edit ${edit}`, async ({
       page,
@@ -263,27 +263,29 @@ test.describe("a scheduled message with a chip", () => {
         .click();
       await page.getByRole("menuitem", { name: "Edit" }).click();
       const editor = page.getByRole("textbox", { name: /^Message/ });
-      // The edit shows the chip as a chip again.
-      await expect(
-        editor.getByRole("button", { name: "**Launch** plan" }),
-      ).toBeVisible();
+      // The edit opens with the chip in the row above its text.
+      const chip = page
+        .locator("[data-composer-dock]")
+        .getByRole("button", { name: "**Launch** plan", exact: true });
+      await expect(chip).toBeVisible();
+      await expect(editor.getByRole("button")).toHaveCount(0);
+      if (!kept) {
+        await chip.click();
+        await page
+          .getByRole("button", { name: "Remove **Launch** plan" })
+          .click();
+        await expect(chip).toHaveCount(0);
+      }
       await editor.click();
       await page.keyboard.press("ControlOrMeta+End");
-      if (kept) {
-        for (let i = 0; i < 5; i++) await page.keyboard.press("Backspace");
-        await page.keyboard.type("tomorrow");
-      } else {
-        await page.keyboard.press("ControlOrMeta+A");
-        await page.keyboard.type("Ship it tomorrow");
-      }
+      for (let i = 0; i < 5; i++) await page.keyboard.press("Backspace");
+      await page.keyboard.type("tomorrow");
       await page.keyboard.press("Enter");
       await expect(page.getByText("Scheduled message updated")).toBeVisible();
 
       const [published] = app.report.scheduledPublications;
       const inner = JSON.parse(published.content);
-      expect(inner.content).toBe(
-        kept ? "Ship \\*\\*Launch\\*\\* plan tomorrow" : "Ship it tomorrow",
-      );
+      expect(inner.content).toBe("Ship \\*\\*Launch\\*\\* plan tomorrow");
       // A kept chip stays, but a scheduled message never carries its items.
       expect(JSON.stringify(inner.tags).includes("fixture.chips/plans")).toBe(
         kept,

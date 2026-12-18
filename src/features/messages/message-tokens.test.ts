@@ -1,8 +1,9 @@
 import { expect, it } from "vitest";
 import { composerTokenText, type ComposerToken } from "./composer-token";
 import {
-  chipPlaces,
   composerSigning,
+  distinctTokens,
+  draftTokens,
   keptMessageTokenTags,
   MESSAGE_TOKENS_TAG,
   MESSAGE_TOKENS_TEXT_TAG,
@@ -204,7 +205,7 @@ it("gives the chips being signed only to the first send inside it", () => {
   expect(signedMessageTokenTags("Use /notes")).toEqual([]);
 });
 
-it("carries a plugin chip's label in the text and its owner and items in the tag", () => {
+it("carries a plugin chip's label, owner and items in the tag", () => {
   const chip: ComposerToken = {
     kind: "plugin",
     id: "c1",
@@ -327,34 +328,22 @@ it("tells whether a host composer is signing, even no chips", () => {
   expect(composerSigning()).toBe(false);
 });
 
-it("places a chip only where one of its forms stands alone between word boundaries", () => {
-  const issue: ComposerToken = {
-    kind: "plugin",
-    id: "i",
-    label: "#123: Draft",
-    owner: "example/issues",
-  };
-  const at = (text: string) =>
-    chipPlaces(text, [issue], []).map(({ start, end }) =>
-      text.slice(start, end),
-    );
-  expect(at("see #123&#58; Draft now")).toEqual(["#123&#58; Draft"]);
-  expect(at("see #123: Draft now")).toEqual(["#123: Draft"]);
-  expect(at("see x#123: Draft now")).toEqual([]);
-  expect(at("#123: Draft and #123: Draft")).toEqual([]);
-  expect(
-    chipPlaces("see #123: Draft", [issue], [{ start: 0, end: 8 }]),
-  ).toEqual([]); // A label at the end of a bare URL is part of the link; beside one it isn't.
+it("signs a draft's text chips, then its row's plugin chips, each once", () => {
+  const folder: ComposerToken = { kind: "folder", id: "/a", label: "a" };
   const plan: ComposerToken = {
     kind: "plugin",
-    id: "p",
-    label: "Plan",
+    id: "plan",
+    label: "Launch plan",
     owner: "example/plans",
   };
-  const plans = (text: string) =>
-    chipPlaces(text, [plan], []).map(({ start, end }) =>
-      text.slice(start, end),
-    );
-  expect(plans("see https://example.com/Plan")).toEqual([]);
-  expect(plans("see https://example.com/x and the Plan")).toEqual(["Plan"]);
+  // No text holds the row's chips; they come from the draft alone.
+  expect(draftTokens({ chips: [plan] })).toEqual([plan]);
+  expect(draftTokens({})).toEqual([]);
+  expect(distinctTokens([folder, plan, { ...plan }, folder])).toEqual([
+    folder,
+    plan,
+  ]);
+  // Two owners may use the same id.
+  const other = { ...plan, owner: "example/other" };
+  expect(distinctTokens([plan, other])).toEqual([plan, other]);
 });
