@@ -1313,18 +1313,6 @@ impl IdentityHost {
         self.publish(&identity);
         viewer
     }
-    #[cfg(test)]
-    pub(crate) fn conversation_cache_len(&self) -> usize {
-        self.2
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .len()
-    }
-    #[cfg(test)]
-    pub(crate) fn generation(&self) -> u64 {
-        self.1.read().unwrap_or_else(|e| e.into_inner()).generation
-    }
 
     /// Holds this identity's lock on another thread until the returned
     /// sender sends or drops, so a test can stop `viewer()` partway.

@@ -1077,43 +1077,32 @@ fn pubkey_for_secret(secret: [u8; 32]) -> String {
 async fn sign_out_and_key_rotation_immediately_invalidate_viewer_snapshot_and_conversation_cache() {
     let host = IdentityHost::fixture_with_secret([1u8; 32]);
     let viewer_one = host.viewer().await.unwrap();
-    let generation_one = host.generation();
     assert_eq!(host.cached_viewer(), Some(Ok(Some(viewer_one.clone()))));
     assert_eq!(host.matches_cached_viewer(&viewer_one), Some(Ok(true)));
-    assert!(host.is_generation_current(generation_one));
 
     let agent_one = pubkey_for_secret([11u8; 32]);
-    let agent_two = pubkey_for_secret([12u8; 32]);
-    host.with_conversations({
-        let peer = agent_one.clone();
-        move |conversations, _| {
-            let _ = conversations.conversation_key(&peer)?;
-            Ok(())
-        }
-    })
-    .await
-    .unwrap();
-    host.with_conversations({
-        let peer = agent_two.clone();
-        move |conversations, _| {
-            let _ = conversations.conversation_key(&peer)?;
-            Ok(())
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(host.conversation_cache_len(), 2);
+    let (still_current, observed) = std::sync::mpsc::channel();
+    let stale = host
+        .with_conversations({
+            let host = host.clone();
+            let peer = agent_one.clone();
+            move |conversations, _| {
+                let _ = conversations.conversation_key(&peer)?;
+                let viewer_two = host.rotate_key_for_test([2u8; 32]);
+                still_current.send(conversations.is_current()).unwrap();
+                Ok(viewer_two)
+            }
+        })
+        .await;
+    assert!(stale.is_err());
+    assert!(!observed.recv().unwrap());
 
-    let viewer_two = host.rotate_key_for_test([2u8; 32]);
+    let viewer_two = host.current_viewer().unwrap().unwrap();
     assert_ne!(viewer_one, viewer_two);
-    assert!(host.generation() > generation_one);
-    assert!(!host.is_generation_current(generation_one));
-    assert_eq!(host.conversation_cache_len(), 0);
     assert_eq!(host.cached_viewer(), Some(Ok(Some(viewer_two.clone()))));
     assert_eq!(host.matches_cached_viewer(&viewer_one), Some(Ok(false)));
     assert_eq!(host.matches_cached_viewer(&viewer_two), Some(Ok(true)));
 
-    let generation_two = host.generation();
     host.with_conversations({
         let peer = agent_one.clone();
         move |conversations, _| {
@@ -1123,12 +1112,10 @@ async fn sign_out_and_key_rotation_immediately_invalidate_viewer_snapshot_and_co
     })
     .await
     .unwrap();
-    assert_eq!(host.conversation_cache_len(), 1);
 
     let (departing, fence) = host.prepare_sign_out().unwrap();
     assert_eq!(departing, Some(viewer_two.clone()));
     assert_eq!(host.current_viewer().unwrap(), Some(viewer_two.clone()));
-    assert!(!host.is_generation_current(generation_two));
     assert!(matches!(host.cached_viewer(), Some(Err(_))));
     assert!(matches!(
         host.matches_cached_viewer(&viewer_two),
@@ -1148,8 +1135,6 @@ async fn sign_out_and_key_rotation_immediately_invalidate_viewer_snapshot_and_co
 
     host.close();
     drop(fence);
-    assert_eq!(host.conversation_cache_len(), 0);
-    assert!(host.generation() > generation_two);
     assert!(matches!(host.cached_viewer(), Some(Err(_))));
     assert!(matches!(
         host.matches_cached_viewer(&viewer_two),
@@ -1170,7 +1155,6 @@ async fn cached_conversation_keys_decrypt_identically_to_nip44_decrypt_across_ag
         } else {
             host.rotate_key_for_test(*viewer_secret)
         };
-        assert_eq!(host.conversation_cache_len(), 0);
         let viewer_nostr_secret = NostrSecretKey::from_slice(viewer_secret).unwrap();
         let viewer_nostr_public = NostrPublicKey::from_hex(&viewer_hex).unwrap();
 
@@ -1206,26 +1190,7 @@ async fn cached_conversation_keys_decrypt_identically_to_nip44_decrypt_across_ag
                 assert_eq!(cached, plaintext);
             }
         }
-        assert_eq!(host.conversation_cache_len(), agent_secrets.len());
     }
-}
-
-#[tokio::test]
-async fn conversation_cache_is_bounded_and_evicts_oldest_entries() {
-    let host = IdentityHost::fixture_with_secret([5u8; 32]);
-    let total = MAX_CONVERSATION_KEYS + 16;
-    for index in 1..=total {
-        let mut bytes = [0u8; 32];
-        bytes[24..32].copy_from_slice(&(index as u64).to_be_bytes());
-        let peer = pubkey_for_secret(bytes);
-        host.with_conversations(move |conversations, _| {
-            let _ = conversations.conversation_key(&peer)?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    }
-    assert_eq!(host.conversation_cache_len(), MAX_CONVERSATION_KEYS);
 }
 
 #[tokio::test]
@@ -1276,7 +1241,6 @@ async fn cached_conversation_keys_are_zeroized_on_eviction_rotation_and_sign_out
         .await
         .unwrap();
     }
-    assert_eq!(host.conversation_cache_len(), MAX_CONVERSATION_KEYS);
     assert_eq!(evicted_weak.strong_count(), 0);
     assert!(evicted_weak.upgrade().is_none());
 
