@@ -232,6 +232,29 @@ test("queued message actions edit text without changing the current draft", asyn
   await expect(editor).toContainText("Keep my current draft");
 });
 
+// Browser-only: Send acts only on trusted clicks, and only those carry ⌥ here.
+test("⌥-click on Send sends a follow-up now while Queue is set", async ({
+  page,
+  app,
+}) => {
+  await startWorkingAgent(page, app);
+  await page.keyboard.insertText("Sent now with Option");
+  await page
+    .getByRole("button", { name: "Send message", exact: true })
+    .click({ modifiers: ["Alt"] });
+  await expect
+    .poll(() =>
+      app.report.publications.some(
+        ({ event }) =>
+          event.kind === 9 && event.content.includes("Sent now with Option"),
+      ),
+    )
+    .toBe(true);
+  await expect(
+    page.getByRole("region", { name: "Queued follow-ups" }),
+  ).toHaveCount(0);
+});
+
 // Browser-only: pointer modality, computed visibility and native focus handoff.
 test("queue focus survives preview release and pointer removal", async ({
   page,

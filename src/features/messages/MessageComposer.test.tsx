@@ -14965,11 +14965,12 @@ it("names a queued Solo send from the retried cleanup of the draft it cleared", 
 });
 
 it.each([
-  ["immediate", "queues"],
-  ["queue", "sends"],
+  ["immediate", "Alt+Enter", "queues", { altKey: true }],
+  ["queue", "Alt+Enter", "sends", { altKey: true }],
+  ["immediate", "Ctrl+Alt+Enter", "queues", { altKey: true, ctrlKey: true }],
 ] as const)(
-  "with Follow-up behavior %s, Alt+Enter %s one Solo follow-up while the agent works",
-  async (behavior, result) => {
+  "with Follow-up behavior %s, %s %s one Solo follow-up while the agent works",
+  async (behavior, _chord, result, keys) => {
     localStorage.setItem("buzz-follow-up-behavior.v1", behavior);
     const h = mount();
     h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
@@ -15028,7 +15029,7 @@ it.each([
       h.commands().insertText("Follow up");
     });
     await choicesLoaded();
-    fireEvent.keyDown(h.input(), { key: "Enter", altKey: true });
+    fireEvent.keyDown(h.input(), { key: "Enter", ...keys });
     if (result === "queues") {
       await screen.findByRole("region", { name: "Queued follow-ups" });
       expect(h.messages.send).not.toHaveBeenCalled();
