@@ -1055,9 +1055,40 @@ it("cuts a session at the end of the turn a message began, steered or was posted
   // holds a call without its result.
   const stopped = [record("user", "u5", asks(F)), says("a6"), call("a7", "t2")];
   expect(point([...session, ...stopped], F)).toBe("a6");
+  expect(point([...session, ...stopped, result("u6", "t2")], F)).toBe("u6");
   expect(
     point([...session, ...stopped, result("u6", "t2"), says("a8")], F),
   ).toBe("a8");
+  // A message marked final ends its turn at its own result, with no reply
+  // after it: the turn is whole there, by its prompt and by what it posted.
+  const G = "9".repeat(64);
+  const final = [
+    record("user", "u7", asks(F)),
+    call("a9", "t3", "mcp__buzz__send"),
+    result("u8", "t3", `sent ${G} · link`),
+    JSON.stringify({
+      type: "attachment",
+      uuid: "h1",
+      attachment: { type: "hook_stopped_continuation" },
+    }),
+  ];
+  expect(point([...session, ...final], F)).toBe("u8");
+  expect(point([...session, ...final], G)).toBe("u8");
+  expect(
+    point(
+      [...session, ...final, record("user", "u9", asks(B)), says("a10")],
+      G,
+    ),
+  ).toBe("u8");
+  // Of calls made together, the last result is where none is left open.
+  const pair = [
+    record("user", "u7", asks(F)),
+    call("a9", "t3"),
+    call("a10", "t4"),
+    result("u8", "t3"),
+  ];
+  expect(point([...session, ...pair], F)).toBeUndefined();
+  expect(point([...session, ...pair, result("u9", "t4")], F)).toBe("u9");
   // A compaction's summary is no one's prompt: its turn goes on after it.
   const compacted = [
     record("user", "u5", asks(F)),

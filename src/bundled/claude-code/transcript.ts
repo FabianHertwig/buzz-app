@@ -335,12 +335,13 @@ export function startedFor(file: string, conversation: Conversation) {
 }
 
 /** Where the session file `file` is cut for a copy of it that ends at Buzz
- * event `event`: the uuid of an assistant record, which Claude Code continues
- * a copy from (its `--resume-session-at`). It is the last one, of the turn
- * the event began, steered or was posted in, that leaves no tool call
- * unanswered. A message asked again belongs to its latest turn that has one,
- * as the attempt that answered. Undefined when the file names no such event,
- * or no turn of it has such a record yet. */
+ * event `event`: the uuid of the record Claude Code continues a copy from
+ * (its `--resume-session-at`). It is the last one, of the turn the event
+ * began, steered or was posted in, that leaves no tool call unanswered: a
+ * reply, or the result of the turn's last call, which is where a message
+ * marked final ends its turn. A message asked again belongs to its latest
+ * turn that has one, as the attempt that answered. Undefined when the file
+ * names no such event, or no turn of it has such a record yet. */
 export function forkPoint(file: string, event: string): string | undefined {
   /** Where the latest earlier turn that has the event is cut. */
   let cut: string | undefined;
@@ -404,6 +405,7 @@ export function forkPoint(file: string, event: string): string | undefined {
         )
       )
         found = true;
+      if (!calls.size) last = str(entry.uuid);
       continue;
     }
     const prompt = text(message.content);
