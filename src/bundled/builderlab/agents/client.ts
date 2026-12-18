@@ -76,7 +76,8 @@ export type ToolCallClaim = Readonly<{
   name: string;
   args: Readonly<Record<string, unknown>>;
   lease: string;
-  /** When Beekeeper stops offering the call, in Unix milliseconds. */
+  /** When Beekeeper stops offering the call, in Unix milliseconds on this
+   * device's clock when the reply gave the time left. */
   deadline: number;
   leaseExpiresAt: number;
 }>;
@@ -854,6 +855,7 @@ export function createAgentClient(
       signal: AbortSignal,
     ): Promise<ToolCallClaim | undefined> {
       const community = communityOrigin(agent.community);
+      const asked = Date.now();
       const { claim } = await request(
         "claim-hosted-review-call",
         { community, pubkey: agent.pubkey, claim_id: claimId },
@@ -874,7 +876,10 @@ export function createAgentClient(
         typeof args !== "object" ||
         Array.isArray(args) ||
         typeof row.deadline_ms !== "number" ||
-        typeof row.lease_expires_at_ms !== "number"
+        typeof row.lease_expires_at_ms !== "number" ||
+        (row.remaining_ms !== undefined &&
+          (typeof row.remaining_ms !== "number" ||
+            !Number.isFinite(row.remaining_ms)))
       )
         throw new Error("Builderlab returned an invalid tool call.");
       return {
@@ -885,7 +890,12 @@ export function createAgentClient(
         name: row.name as string,
         args: args as Record<string, unknown>,
         lease: row.lease as string,
-        deadline: row.deadline_ms,
+        // The time left does not depend on this device's clock agreeing with
+        // Beekeeper's. Counting from before the request never overstates it.
+        deadline:
+          typeof row.remaining_ms === "number"
+            ? asked + Math.max(0, row.remaining_ms)
+            : row.deadline_ms,
         leaseExpiresAt: row.lease_expires_at_ms,
       };
     },

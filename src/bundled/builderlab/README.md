@@ -114,7 +114,9 @@ the agent's turns is in view: one that is working, or one that gave its last
 sign of life within two minutes. The plugin keeps agent activity observed
 while it has hosted agents, so a new turn is seen with Agent Activity off. A
 call that timed out at Beekeeper is not started, and a running tool stops at
-the call's deadline. A call claimed again after a reconnect starts only when
+the call's deadline. The deadline comes from the time left that the claim
+reply gives, when it gives one, so the device clock need not agree with
+Beekeeper's. A call claimed again after a reconnect starts only when
 its stopped run has ended, also when the plugin was disabled and enabled
 between the two. The tool starts once the connection has read the call's
 channel, because Agents refuses a channel it has only from cache. A tool

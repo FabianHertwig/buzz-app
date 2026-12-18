@@ -1222,6 +1222,15 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
       claim_id: "claim-1",
     },
   ]);
+  // The time left sets the deadline, so a device clock that disagrees with
+  // the server's neither ends a call early nor keeps it past its end.
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({ claim: { ...claim, deadline_ms: 1, remaining_ms: 90_000 } }),
+  );
+  const before = Date.now();
+  const timed = await h.client.claimToolCall(agent, "claim-4", h.signal);
+  expect(timed?.deadline).toBeGreaterThanOrEqual(before + 90_000);
+  expect(timed?.deadline).toBeLessThanOrEqual(Date.now() + 90_000);
   vi.mocked(h.host.request).mockResolvedValueOnce(response({ claim: null }));
   expect(await h.client.claimToolCall(agent, "claim-2", h.signal)).toBe(
     undefined,
