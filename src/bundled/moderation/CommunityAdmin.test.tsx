@@ -303,14 +303,28 @@ it("confirms member removal and shows the relay's refusal", async () => {
 });
 
 it.each([
-  ["legacy", [], false],
-  ["grants-only", ["buzz-community-maintainers"], true],
+  ["legacy", {}, false],
+  [
+    "grants-only",
+    { supported_extensions: ["buzz-community-maintainers"] },
+    true,
+  ],
+  [
+    "current",
+    {
+      channel_creation: "members",
+      supported_extensions: ["buzz-community-maintainers"],
+    },
+    true,
+  ],
+  ["unreadable", undefined, false],
 ] as const)(
   "only offers supported writes on a %s relay",
-  async (name, extensions, grants) => {
+  async (name, info, grants) => {
     const user = userEvent.setup();
     const calls = broker({
-      "icon-info": () => Response.json({ supported_extensions: extensions }),
+      "icon-info": () =>
+        info ? Response.json(info) : new Response(null, { status: 503 }),
     });
     const { relay: data } = relay(
       admin,
@@ -320,15 +334,35 @@ it.each([
       `https://${name}.example`,
     );
     render(<CommunityAdmin relay={data} active={() => true} />);
-    const choice = await screen.findByRole("button", {
+    await user.click(
+      await screen.findByRole("button", { name: /^Actions for / }),
+    );
+    // The policy read has settled once the grant action reflects it.
+    await waitFor(async () =>
+      expect(
+        (await screen.findAllByRole("menuitem")).map(
+          (item) => item.textContent,
+        ),
+      ).toEqual(grants ? ["Make maintainer", "Remove"] : ["Remove"]),
+    );
+    const choice = screen.queryByRole("button", {
       name: "Choose who can create channels",
     });
-    await waitFor(() => expect(choice).toHaveTextContent("Everyone"));
-    await user.click(screen.getByRole("button", { name: /^Actions for / }));
-    expect(
-      (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
-    ).toEqual(grants ? ["Make maintainer", "Remove"] : ["Remove"]);
-    expect(choice).toBeDisabled();
+    if (name === "current") {
+      expect(choice).toHaveTextContent("Everyone");
+      expect(choice).toBeEnabled();
+    } else if (name === "unreadable") {
+      expect(choice).toBeDisabled();
+      expect(
+        await screen.findByRole("button", {
+          name: "Retry reading channel policy",
+        }),
+      ).toBeVisible();
+    } else {
+      // A relay that reports no policy predates it: no chooser at all.
+      expect(choice).toBeNull();
+      expect(screen.queryByText("Who can create channels")).toBeNull();
+    }
     expect(
       calls.some(({ route }) => route === "settings" || route === "member"),
     ).toBe(false);

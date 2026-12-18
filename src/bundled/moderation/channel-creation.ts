@@ -147,6 +147,11 @@ export function useChannelCreation(community: string | undefined) {
     supportsPolicyEdits:
       snapshot?.verifiedPolicy !== undefined && !snapshot.error,
     supportsMaintainerGrants: snapshot?.supportsMaintainerGrants === true,
+    /** A successful read found no policy: this relay predates it. */
+    unsupported:
+      !!snapshot?.discovered &&
+      !snapshot.error &&
+      snapshot.verifiedPolicy === undefined,
     readError: snapshot?.error,
     retry: () => community && loadChannelCreation(community, true),
   };

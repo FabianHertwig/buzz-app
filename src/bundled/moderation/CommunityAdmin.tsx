@@ -527,7 +527,8 @@ function ChannelCreationSetting({
   disabled: boolean;
   discovery: ReturnType<typeof useChannelCreation>;
 }) {
-  const { policy, supportsPolicyEdits, readError, retry } = discovery;
+  const { policy, supportsPolicyEdits, unsupported, readError, retry } =
+    discovery;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<{
     message: string;
@@ -536,6 +537,7 @@ function ChannelCreationSetting({
   if (error?.requested && supportsPolicyEdits && policy === error.requested) {
     setError(undefined);
   }
+  if (unsupported) return null;
   const choose = async (next: string) => {
     if (disabled || !supportsPolicyEdits || next === policy || saving) return;
     setSaving(true);
