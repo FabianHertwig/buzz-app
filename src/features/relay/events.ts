@@ -39,6 +39,9 @@ export type ReadFilter = Readonly<{
   /** HTTP bridge finite search, home-feed, and thread traversal extensions. */
   search?: string;
   search_mode?: "prefix" | "fulltext";
+  /** Ephemeral, opt-in search observation join keys; never content identity. */
+  query_id?: string;
+  attempt?: number;
   /** Only for relays advertising `buzz-search-sort`. */
   search_sort?: "newest";
   /** Only for relays advertising `buzz-search-from`, alongside non-empty `search`. */

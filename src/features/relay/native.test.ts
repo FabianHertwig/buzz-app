@@ -62,6 +62,18 @@ let respond: (
   | { status?: number; body: unknown }
   | Promise<{ status?: number; body: unknown }>;
 const requests: Request[] = [];
+it("preserves optional search join keys in the exact signed native query body", async () => {
+  const transport = await connectNativeTransport(community);
+  const filter = {
+    kinds: [9],
+    search: "needle",
+    limit: 20,
+    query_id: "11111111-2222-4333-8444-555555555555",
+    attempt: 2,
+  };
+  await transport.query([filter]);
+  expect(JSON.parse(requests.at(-1)?.body ?? "null")).toEqual([filter]);
+});
 const uploads: { bytes: Uint8Array; headers: Record<string, string> }[] = [];
 const received = new Map<string, Uint8Array[]>();
 let uploadResponse: () => { status?: number; body: unknown };

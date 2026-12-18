@@ -32,6 +32,7 @@ import { Button } from "../../src/shared/design-system/ui/Button";
 import type { SidebarCardBodyProps } from "../../src/features/channel-navigation/sidebar-sections-service";
 import type { PanelProps } from "../../src/features/panels/service";
 import type { NotificationInput } from "../../src/features/notifications/service";
+import type { SearchEvent } from "../../src/features/telemetry/search-events";
 
 const fixtureBuilds = [
   { id: "main", label: "main", status: "Passing" },
@@ -144,6 +145,11 @@ function DrillInFixture({ target, context }: PanelProps) {
 
 declare global {
   interface Window {
+    fixtureSearchEvents?: SearchEvent[];
+    fixtureObserveSearch?: (
+      enabled: boolean,
+      communities?: readonly string[],
+    ) => void;
     fixtureLinkSetup?: (status: "checking" | "ready" | "needs-setup") => void;
     stalePanelClose?: () => void;
     fixtureNavigation?: Navigation;
@@ -316,6 +322,36 @@ function messageLinkFixture(
 }
 
 export const fixturePlugins: readonly BundledPlugin[] = [
+  {
+    manifest: {
+      id: "fixture.search-telemetry",
+      name: "Search telemetry fixture",
+      apiVersion: 1,
+    },
+    module: {
+      inject: ["telemetry"],
+      apply(ctx) {
+        const searches: SearchEvent[] = [];
+        window.fixtureSearchEvents = searches;
+        let stopSearch: (() => void) | undefined;
+        window.fixtureObserveSearch = (enabled, communities) => {
+          stopSearch?.();
+          stopSearch = enabled
+            ? ctx.telemetry?.subscribe(
+                "search",
+                (event) => searches.push(event),
+                communities ? { communities } : undefined,
+              )
+            : undefined;
+        };
+        ctx.effect(() => () => {
+          stopSearch?.();
+          delete window.fixtureSearchEvents;
+          delete window.fixtureObserveSearch;
+        });
+      },
+    },
+  },
   {
     manifest: { id: "fixture.toolbar", name: "Toolbar fixture", apiVersion: 1 },
     enabledByDefault: false,

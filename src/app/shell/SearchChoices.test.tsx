@@ -100,6 +100,57 @@ const choices = (
   />
 );
 
+it("reports the displayed group position before keyboard activation runs the chosen result", () => {
+  const activated = vi.fn();
+  const message: SearchDestination = {
+    key: "hit",
+    label: "message hit",
+    icon: ChatCircleIcon,
+    run: () => {},
+    peek: {
+      kind: "message",
+      channelId: "crew",
+      messageId: "hit",
+      authorId: "viewer",
+      createdAt: 1,
+      text: "hit",
+      mentioned: { content: "hit", mentions: [] },
+    },
+  };
+  const pages = [0, 1].map(
+    (index): SearchDestination => ({
+      key: `page-${index}`,
+      label: `Page ${index}`,
+      icon: ChatCircleIcon,
+      run: () => run(index),
+    }),
+  );
+  render(
+    <SearchChoices
+      query=""
+      onQueryChange={() => {}}
+      input={createRef<HTMLElement>()}
+      highlightEmpty
+      onActivated={activated}
+      groups={[
+        { label: "Messages", destinations: [message] },
+        { label: "Pages", destinations: pages },
+      ]}
+    />,
+  );
+  const input = screen.getByRole("combobox");
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(activated).toHaveBeenCalledExactlyOnceWith(
+    pages[1],
+    expect.objectContaining({ label: "Pages" }),
+    2,
+    true,
+  );
+  expect(run).toHaveBeenCalledWith(1);
+});
+
 it("forgets a highlight scrolled out of view, so Enter never opens a hidden row", () => {
   const place = { top: 0, key: "" };
   const first = render(choices(place));

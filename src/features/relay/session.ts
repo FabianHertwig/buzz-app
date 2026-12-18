@@ -1067,13 +1067,18 @@ export function createRelaySession(
     }
   }
   // Keep ordinary reads on their existing promise chain; page metadata is opt-in.
+  type VerifiedReadPage = {
+    events: readonly RelayEvent[];
+    relayCount: number;
+    relayRanks?: ReadonlyMap<string, number> | undefined;
+  };
   function readVerified(
     filters: readonly ReadFilter[],
     settings: ReadOptions | undefined,
     channelTraffic: true,
     beforeInbox: undefined,
     page: { withRelayCount: true },
-  ): Promise<{ events: readonly RelayEvent[]; relayCount: number }>;
+  ): Promise<VerifiedReadPage>;
   function readVerified(
     filters: readonly ReadFilter[],
     settings?: ReadOptions,
@@ -1092,7 +1097,7 @@ export function createRelaySession(
       raw: readonly RelayEvent[],
     ) => void,
     page?: { withRelayCount: true },
-  ) {
+  ): Promise<readonly RelayEvent[] | VerifiedReadPage> {
     // A null session can never acquire a transport; retrying it cannot recover.
     if (!transport) throw new Error("Relay is disconnected");
     if (
@@ -1142,6 +1147,14 @@ export function createRelaySession(
     )
       throw new DOMException("Stale relay read", "AbortError");
     const relayCount = events.length;
+    // Opt-in search provenance precedes visibility/projection, so a hidden hit
+    // cannot shift the apparent relay rank of the rows that follow it.
+    const relayRanks =
+      page &&
+      (settings?.relayProvenance ||
+        (filters[0]?.search && filters[0]?.query_id))
+        ? new Map(events.map((event, index) => [event.id, index + 1]))
+        : undefined;
     // A broken or stale transport must not promote private sidecar events into
     // finite reads, retained views, or store discovery.
     events = events.filter((event) => event.kind !== PRODUCT_FEEDBACK_KIND);
@@ -1210,7 +1223,9 @@ export function createRelaySession(
             [39000, 39002, 9007].includes(event.kind) ||
             visible.includes(event),
         );
-    return page ? { events: result, relayCount } : result;
+    return page
+      ? { events: result, relayCount, ...(relayRanks ? { relayRanks } : {}) }
+      : result;
   }
   /** The relay's verified answer only: no projection, discovery or inbox. */
   async function relayRead(
@@ -5089,17 +5104,22 @@ export function createRelaySession(
     async readPage(
       filters: readonly ReadFilter[],
       settings?: ReadOptions,
-    ): Promise<{ events: readonly VisibleEvent[]; relayCount: number }> {
+    ): Promise<{
+      events: readonly VisibleEvent[];
+      relayCount: number;
+      relayRanks?: ReadonlyMap<string, number> | undefined;
+    }> {
       const began = revision;
       const epoch = accessEpoch;
       const cleared = cacheClearEpoch;
-      const { events: result, relayCount } = await finiteRead(
-        filters,
-        settings,
-        (signal) =>
-          readVerified(filters, { ...settings, signal }, true, undefined, {
-            withRelayCount: true,
-          }),
+      const {
+        events: result,
+        relayCount,
+        relayRanks,
+      } = await finiteRead(filters, settings, (signal) =>
+        readVerified(filters, { ...settings, signal }, true, undefined, {
+          withRelayCount: true,
+        }),
       );
       // Applying discovery can itself revoke access. Let that authority-only
       // read, or a profile read, finish under current visibility;
@@ -5128,13 +5148,25 @@ export function createRelaySession(
           merged.set(id, observation.event);
       }
       const events = [...merged.values()];
+      const projected = projectEvents(
+        events.filter(visibility(events)),
+        local(),
+        filters,
+      );
       return {
-        events: projectEvents(
-          events.filter(visibility(events)),
-          local(),
-          filters,
-        ),
+        events: projected,
         relayCount,
+        // Do not expose identities removed by visibility or local projection.
+        ...(relayRanks
+          ? {
+              relayRanks: new Map(
+                projected.flatMap((event) => {
+                  const rank = relayRanks.get(event.id);
+                  return rank === undefined ? [] : [[event.id, rank] as const];
+                }),
+              ),
+            }
+          : {}),
       };
     },
     /** Whether read() search filters may ask for `search_sort: "newest"`. */

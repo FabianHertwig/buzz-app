@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createRef, useSyncExternalStore } from "react";
 import { Context } from "@deepseek-ai/cordis";
 import userEvent from "@testing-library/user-event";
+import { telemetryEmitter } from "../telemetry/emitter";
 import { PluginRuntime } from "../../plugins/runtime";
 import { createRelaySession } from "../relay/session";
 import {
@@ -451,29 +452,37 @@ it("uses channel scope in link previews and activity, and participant scope in s
     }),
   ).toBeVisible();
 });
-it("scopes search DM labels and message authors to their own conversation", async () => {
-  const f = fixture();
-  render(
-    <SearchResults
-      session={f.session}
-      query="hello"
-      onQueryChange={() => {}}
-      input={createRef()}
-      pages={[]}
-      openNewMessage={() => {}}
-      openConversation={() => {}}
-    />,
-  );
-  expect(
-    await screen.findByRole("option", { name: /hello.*Larry · Larry/ }),
-  ).toBeVisible();
-  act(() => f.join());
-  expect(
-    screen.getByRole("option", {
-      name: /hello.*Larry · 04hu, Larry · rcaj · Larry · rcaj/,
-    }),
-  ).toBeVisible();
-});
+it.each([false, true])(
+  "scopes search DM labels and message authors to their own conversation (telemetry=%s)",
+  async (observing) => {
+    const observations = vi.fn();
+    if (observing)
+      stops.push(telemetryEmitter.subscribe("search", observations));
+    const f = fixture();
+    render(
+      <SearchResults
+        session={f.session}
+        query="hello"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    expect(
+      await screen.findByRole("option", { name: /hello.*Larry · Larry/ }),
+    ).toBeVisible();
+    act(() => f.join());
+    expect(
+      screen.getByRole("option", {
+        name: /hello.*Larry · 04hu, Larry · rcaj · Larry · rcaj/,
+      }),
+    ).toBeVisible();
+    // Without an authoritative community/session scope, do not instrument search.
+    expect(observations).not.toHaveBeenCalled();
+  },
+);
 it("names a DM by its people, not its agents, in each consumer", async () => {
   const f = fixture();
   f.join([a, person]);

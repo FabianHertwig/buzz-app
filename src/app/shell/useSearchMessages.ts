@@ -1,9 +1,12 @@
+import type { SearchCorrelation } from "../../features/telemetry/search-events";
+import type { SearchObservation } from "../../features/telemetry/search";
 import { plainText } from "../../features/markdown/plain-text";
 import { workflowOwner } from "../../features/relay/workflow-attribution";
 import {
   useCallback,
   useEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   useSyncExternalStore,
@@ -48,6 +51,11 @@ export type SearchSort = "relevance" | "newest";
 
 export type SearchMessage = Readonly<{
   id: string;
+  /** One-based relay page position, captured only for an observed search. */
+  relayRank?: number;
+  searchSource?: "relay" | "local";
+  /** Immutable provenance of the evaluation that actually read this row. */
+  searchAttempt?: SearchCorrelation;
   channelId: string;
   authorId: string;
   workflowOwnerId?: string | undefined;
@@ -140,7 +148,11 @@ type Result = {
   /** The one author a typed `from:` name resolved to. */
   namedAuthor?: string;
   /** The resolved filter and the page that follows, while one may exist. */
-  next?: { filter: ReadFilter; page: number };
+  next?: {
+    filter: ReadFilter;
+    page: number;
+    observation?: SearchObservation | undefined;
+  };
   loadingMore?: boolean;
   moreError?: string;
 };
@@ -204,6 +216,7 @@ async function readPage(
   filter: ReadFilter,
   page: number,
   signal: AbortSignal,
+  observation?: SearchObservation,
 ) {
   // Revalidate public previews on every scoped read. Joined members are
   // skipped by resolve; a retained public preview is not live authority.
@@ -214,15 +227,38 @@ async function readPage(
     });
   if (channelId && !session.channels.get?.(channelId))
     return { messages: [], more: false };
-  const { events, relayCount } = await session.readPage(
-    [page > 1 ? { ...filter, page } : filter],
-    { signal, priority: "foreground", fresh: true },
+  const searchAttempt = observation?.request();
+  const correlation = filter.search ? searchAttempt : undefined;
+  const observedFilter = correlation
+    ? { ...filter, query_id: correlation.queryId, attempt: correlation.attempt }
+    : filter;
+  const { events, relayCount, relayRanks } = await session.readPage(
+    [page > 1 ? { ...observedFilter, page } : observedFilter],
+    {
+      signal,
+      priority: "foreground",
+      fresh: true,
+      ...(searchAttempt ? { relayProvenance: true } : {}),
+    },
   );
   signal.throwIfAborted();
   const messages = events.flatMap((event) => {
     const message = searchMessageFromEvent(session, event);
+    const rank = relayRanks?.get(event.id);
     return message && (!channelId || message.channelId === channelId)
-      ? [message]
+      ? [
+          searchAttempt
+            ? {
+                ...message,
+                searchAttempt,
+                searchSource:
+                  rank !== undefined ? ("relay" as const) : ("local" as const),
+                ...(rank === undefined
+                  ? {}
+                  : { relayRank: (page - 1) * PAGE_SIZE + rank }),
+              }
+            : message,
+        ]
       : [];
   });
   // The relay pages by offset, so only a full page can have a successor.
@@ -261,7 +297,14 @@ export function useSearchMessages(
   /** Pages the first relevance-ranked read asks for at once, so a reranker
    * sees more than one. Later pages are read one at a time. */
   rankedPages = 1,
+  observeSearch?: () => SearchObservation | undefined,
 ) {
+  const [, observationChanged] = useReducer(
+    (revision: number) => revision + 1,
+    0,
+  );
+  const observeRef = useRef(observeSearch);
+  observeRef.current = observeSearch;
   const ordinaryChannel = useCallback(
     (id: string, includePending = false) => {
       const channel = session.channels.get?.(id);
@@ -428,6 +471,10 @@ export function useSearchMessages(
   useEffect(() => {
     if (!canSearch || unresolvedChannel) return;
     const controller = new AbortController();
+    const observation = observeRef.current?.();
+    // A re-evaluation can retain the prior rows with loading=false. Commit
+    // their now-stale provenance before the replacement response settles.
+    if (observation) observationChanged();
     // Typeahead waits for a brief typing pause; cancellation also owns the delay.
     const cancel = searchDebounce(() => {
       void (async (): Promise<{
@@ -607,6 +654,7 @@ export function useSearchMessages(
             { ...filter, limit },
             1,
             controller.signal,
+            observation,
           );
         let pages = firstPages;
         let page: Awaited<ReturnType<typeof read>>;
@@ -633,6 +681,7 @@ export function useSearchMessages(
                 next: {
                   filter: { ...filter, limit: PAGE_SIZE },
                   page: pages + 1,
+                  observation,
                 },
               }
             : {}),
@@ -681,12 +730,19 @@ export function useSearchMessages(
   const loadMore = useCallback(() => {
     const base = copied.current;
     if (base?.owner !== owner || !base.next || base.loadingMore) return;
-    const { filter, page } = base.next;
+    const { filter, page, observation } = base.next;
     const controller = new AbortController();
     more.current = controller;
     const { moreError: _, ...rest } = base;
     replace({ ...rest, loadingMore: true });
-    void readPage(session, channelId, filter, page, controller.signal)
+    void readPage(
+      session,
+      channelId,
+      filter,
+      page,
+      controller.signal,
+      observation,
+    )
       .then((next) => {
         const previous = copied.current;
         if (controller.signal.aborted || !previous) return;
@@ -694,7 +750,9 @@ export function useSearchMessages(
         replace({
           ...rest,
           messages: appendPage(previous.messages, next.messages, newestFirst),
-          ...(next.more ? { next: { filter, page: page + 1 } } : {}),
+          ...(next.more
+            ? { next: { filter, page: page + 1, observation } }
+            : {}),
         });
       })
       .catch((error: unknown) => {
@@ -709,6 +767,7 @@ export function useSearchMessages(
   }, [owner, replace, session, channelId, newestFirst]);
   const current = result?.owner === owner ? result : undefined;
   return {
+    evaluatesMessages: canSearch && !unresolvedChannel,
     messages: (current?.messages ?? []).filter((message) =>
       ordinaryChannel(message.channelId),
     ),

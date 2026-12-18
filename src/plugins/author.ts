@@ -65,6 +65,16 @@ export type {
   TelemetrySubscriptionOptions,
 } from "../features/telemetry/service";
 export type { TelemetryTopics } from "../features/telemetry/events";
+export type {
+  SearchCorrelation,
+  SearchEvent,
+  SearchGroupSnapshot,
+  SearchQueryInfo,
+  SearchResultInfo,
+  SearchResultSource,
+  SearchScope,
+  SearchSessionEndReason,
+} from "../features/telemetry/search-events";
 export type { SubjectLift } from "../features/messages/subject-lift";
 export type {
   PluginAccordionItem,
