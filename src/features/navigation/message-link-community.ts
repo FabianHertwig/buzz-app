@@ -73,12 +73,14 @@ function listing(
   const list = session.channels.list();
   if (list.status === "idle" || list.status === "loading") return "waiting";
   if (list.status !== "ready") return "unreachable";
-  if (
+  const channel =
     session.channels.get?.(channelId) ??
-    list.channels.some((channel) => channel.id === channelId)
-  )
-    return "listed";
-  return list.coverage === "partial" ? "unreachable" : "unlisted";
+    list.channels.find((item) => item.id === channelId);
+  // A restored row isn't readable until the live roster confirms it, and
+  // only a complete roster read proves the channel's omission.
+  if (channel) return channel.cached ? "waiting" : "listed";
+  if (list.coverage === "partial") return "unreachable";
+  return list.rosterAsOf === undefined ? "waiting" : "unlisted";
 }
 
 /** One exact read of the linked message, under the session's own access

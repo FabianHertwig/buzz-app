@@ -23,6 +23,7 @@ type Answer = "found" | "absent" | "error" | "hang";
 type Community = {
   list?: "loading" | "ready";
   channels?: string[];
+  cachedList?: true;
   answer?: Answer;
   held?: boolean;
   /** The held session can't be read: its socket is down, or the community
@@ -67,13 +68,16 @@ function world(setup: Record<string, Community>) {
           },
           get: (id: string) =>
             opened.has(id) || community().channels?.includes(id)
-              ? { id }
+              ? { id, ...(community().cachedList && { cached: true }) }
               : undefined,
         }),
         list: () => ({
           status: community().list ?? "ready",
+          // A restored roster has no complete read behind it yet.
+          ...(!community().cachedList && { rosterAsOf: 1 }),
           channels: (community().channels ?? []).map((channel) => ({
             id: channel,
+            ...(community().cachedList && { cached: true }),
           })),
         }),
         window: (channelId: string) => ({ channelId, rows: [] }),
@@ -86,7 +90,12 @@ function world(setup: Record<string, Community>) {
       },
       thread(channelId: string, messageId: string) {
         reads.push(origin);
-        const answer = community().answer ?? "absent";
+        // The ready replacement service restores the directory before
+        // confirming membership. The real session's exact read cannot use
+        // a channel whose membership is still cached.
+        const answer = community().cachedList
+          ? "absent"
+          : (community().answer ?? "absent");
         const snapshot =
           answer === "found"
             ? {
@@ -717,4 +726,67 @@ it("opens an HTTPS link in the joined community it names", () => {
       viewer,
     ),
   ).toBeNull();
+});
+
+it.each(["other-room", "general", undefined])(
+  "cold ready cached roster containing %s waits for live membership",
+  async (savedChannel) => {
+    vi.useFakeTimers();
+    const setup: Record<string, Community> = {
+      [here]: { channels: ["general"], answer: "absent" },
+      [there]: {
+        channels: savedChannel ? [savedChannel] : [],
+        cachedList: true,
+        answer: "found",
+      },
+    };
+    const fixture = world(setup);
+    const lookup = look(fixture.communities);
+    let settled = false;
+    void lookup.then(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    const settledWhileCached = settled;
+    const readsWhileCached = [...fixture.reads];
+
+    setup[there] = { channels: ["general"], answer: "found" };
+    fixture.listed(there);
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    const result = await lookup;
+    expect({ settledWhileCached, readsWhileCached, result }).toEqual({
+      settledWhileCached: false,
+      readsWhileCached: [here],
+      result: {
+        here: "absent",
+        found: [there],
+        unchecked: [],
+        unheld: [],
+        signIn: [],
+      },
+    });
+    expect(fixture.reads).toEqual([here, there]);
+  },
+);
+
+it("doesn't count this community's restored roster as a miss before the live one arrives", async () => {
+  vi.useFakeTimers();
+  const setup: Record<string, Community> = {
+    [here]: { channels: [], cachedList: true },
+    [there]: { channels: ["general"], answer: "found" },
+  };
+  const t = world(setup);
+  let settled = false;
+  const lookup = look(t.communities).finally(() => {
+    settled = true;
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(settled).toBe(false);
+  expect(t.reads).toEqual([]);
+  setup[here] = { channels: ["general"], answer: "found" };
+  t.listed(here);
+  await expect(lookup).resolves.toMatchObject({ here: "found", found: [] });
+  expect(t.reads).toEqual([here]);
 });
