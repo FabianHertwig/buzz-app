@@ -1,11 +1,5 @@
-import { workflowLabel } from "../../features/relay/workflow-attribution";
 import { useChannelActivitySubscription } from "../../features/agents/use-channel-agent-activity";
 import { useIsPresent } from "motion/react";
-import { LightningIcon } from "../../shared/design-system/icons";
-import { useChannelIdentityNames } from "../../features/identity-names/react";
-import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
-import { IconButton } from "../../shared/design-system/ui/IconButton";
-import { EnvelopeOpenIcon } from "../../shared/design-system/icons";
 import {
   PopoverRoot,
   PopoverTrigger,
@@ -14,22 +8,18 @@ import {
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
   type ReactElement,
   type ComponentProps,
 } from "react";
-import { selectProfiles } from "../../features/relay/profile-selection";
 import type { Profile } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import type {
   MentionActivityItem,
   ThreadActivityItem,
 } from "../../features/relay/unread";
-import { Avatar } from "../../shared/Avatar";
-import { Avatar as WorkflowAvatar } from "../../shared/design-system/ui/Avatar";
 import { publicKeyLabels } from "../../shared/identity/public-key";
 import styles from "./Channels.module.css";
 import activityStyles from "../../features/agents/ActivityRows.module.css";
@@ -38,7 +28,7 @@ import { workingAgentDetails } from "./working-agents";
 import { isSteppingConversation } from "./conversation-rows";
 import { avatarMedia } from "../../shared/avatar-source";
 import { incompletePreview } from "../inbox/InboxRow";
-import { shortRelativeTimestamp } from "../../shared/relative-timestamp";
+import { ActivityItemRow, useActivityAuthor } from "./ActivityItemRow";
 
 const workingDuration = (startedAt: number, now: number) => {
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
@@ -68,113 +58,31 @@ function ActivityRow({
   onOpen(): void;
   read(): Promise<unknown>;
 }) {
-  const selection = useMemo(
-    () =>
-      selectProfiles(session.profiles, [item.workflowOwnerId ?? item.authorId]),
-    [session.profiles, item.authorId, item.workflowOwnerId],
+  const { name, avatar } = useActivityAuthor(
+    session,
+    item.channelId,
+    item.authorId,
+    item.workflowOwnerId,
+    agents,
   );
-  const profiles = useSyncExternalStore(
-    selection.subscribe,
-    selection.snapshot,
-    selection.snapshot,
-  );
-  const displayId = item.workflowOwnerId ?? item.authorId;
-  const profile = profiles.get(displayId);
-  const resolveName = useChannelIdentityNames(session, item.channelId);
-  const resolved = resolveName(
-    displayId,
-    profile?.name ?? displayId.slice(0, 10),
-  );
-  const name = item.workflowOwnerId ? workflowLabel(resolved) : resolved;
   const feed = useSyncExternalStore(
     session.inboxFeed.subscribe,
     session.inboxFeed.snapshot,
     session.inboxFeed.snapshot,
   );
   const preview = incompletePreview(feed, [previewId]) ?? item.preview;
-  const isAgent =
-    agents.includes(item.authorId) ||
-    !!profile?.isAgent ||
-    session.agentChoices
-      .snapshot()
-      .identities.some(({ pubkey }) => pubkey === item.authorId);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState(false);
-  const markRead = async () => {
-    if (pending) return;
-    setPending(true);
-    setError(false);
-    try {
-      await read();
-    } catch {
-      setError(true);
-    } finally {
-      setPending(false);
-    }
-  };
-  // The error sits outside the row, so Mark as read stays centered on the dot.
   return (
-    <>
-      <div
-        className={`${activityStyles.activityItem} ${activityStyles.activityItemUnread}`}
-      >
-        <NavigationItem
-          type="button"
-          aria-label={`Open unread ${noun} from ${name}: ${preview}`}
-          onClick={onOpen}
-          icon={
-            item.workflowOwnerId ? (
-              <WorkflowAvatar
-                alt="Workflow"
-                fallback="Workflow"
-                fallbackContent={<LightningIcon size={20} />}
-                shape="squircle"
-              />
-            ) : (
-              <Avatar
-                name={name}
-                src={avatarMedia(profile?.picture, session.media)}
-                shape={isAgent ? "squircle" : "circle"}
-                className={activityStyles.activityAvatar ?? ""}
-              />
-            )
-          }
-          label={
-            <span className={activityStyles.activityItemBody}>
-              <span className={activityStyles.activityItemHeading}>
-                <strong>{name}</strong>
-                <span className={activityStyles.activityTimestamp}>
-                  {shortRelativeTimestamp(item.createdAt)}
-                </span>
-              </span>
-              <span className={styles.activityItemPreview}>{preview}</span>
-            </span>
-          }
-          trailing={
-            <span
-              className={activityStyles.activityUnreadDot}
-              aria-hidden="true"
-              data-activity-unread=""
-            />
-          }
-        />
-        <span className={activityStyles.activityItemAction}>
-          <IconButton
-            size="toolbar"
-            icon={<EnvelopeOpenIcon />}
-            aria-label={`Mark ${noun} from ${name} as read`}
-            title="Mark as read"
-            loading={pending}
-            onClick={() => void markRead()}
-          />
-        </span>
-      </div>
-      {error && (
-        <p className={styles.activityReadError} role="alert">
-          Could not mark this {noun} as read. Try again.
-        </p>
-      )}
-    </>
+    <ActivityItemRow
+      avatar={avatar}
+      name={name}
+      time={item.createdAt}
+      text={preview}
+      unread
+      openLabel={`Open unread ${noun} from ${name}`}
+      noun={noun}
+      onOpen={onOpen}
+      read={read}
+    />
   );
 }
 

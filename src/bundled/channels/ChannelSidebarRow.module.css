@@ -169,6 +169,11 @@
   min-width: 3ch;
   text-overflow: clip;
 }
+/* Experiment: with nothing after it, the title runs through the row's end
+   inset, so a long one fades out at the edge of the fill. */
+.select [class~="navigation-item-label"]:last-child {
+  margin-inline-end: calc(-1 * var(--sidebar-row-inset));
+}
 .iconSpace {
   display: inline-flex;
   align-items: center;
@@ -416,17 +421,27 @@
   padding: 0;
   list-style: none;
 }
-/* A thread's last activity in See all: the row's size, a quieter color. */
-.threadTime {
-  color: var(--text-metadata);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
 /* "See all" reads as an action, not one more thread. */
 [data-thread-see-all] {
   --text-navigation: var(--text-subtle);
 }
-/* The pop-out list's title, on the rows' edge. */
+/* The full list's heading stays put while its rows scroll under it. */
 .threadsHeading {
-  padding-inline: var(--space-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1) var(--space-2);
+}
+.threadsHeading > :first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.threadsUnreadOnly {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-2);
 }

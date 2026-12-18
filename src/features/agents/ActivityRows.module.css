@@ -153,6 +153,10 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* A read row in a list that mixes read and unread: only unread ones are bold. */
+.activityItemRead .activityItemHeading strong {
+  font-weight: var(--type-weight-normal);
+}
 .activityItemHeading > span.activityTimestamp,
 .activityItemMeta {
   color: var(--text-subtle);

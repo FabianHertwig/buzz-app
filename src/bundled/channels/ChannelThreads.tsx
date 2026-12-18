@@ -1,6 +1,6 @@
 import {
-  type ReactNode,
   useCallback,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -20,8 +20,10 @@ import { SidebarMoreRow } from "./SidebarMoreRow";
 import { SidebarSectionSubnav, useSidebarSubnav } from "./SidebarSectionSubnav";
 import { Field } from "../../shared/design-system/ui/Field";
 import { Input } from "../../shared/design-system/ui/Input";
-import { shortRelativeTimestamp } from "../../shared/relative-timestamp";
-import { formatFullTimestamp } from "../../shared/datetime";
+import { Switch } from "../../shared/design-system/ui/Switch";
+import { plainText } from "../../features/markdown/plain-text";
+import activityStyles from "../../features/agents/ActivityRows.module.css";
+import { ActivityItemRow, useActivityAuthor } from "./ActivityItemRow";
 import { useShownThread } from "../../features/channel-navigation/nav-thread";
 import {
   readThreadName,
@@ -89,9 +91,12 @@ export function useFollowedThreads(
   return useSyncExternalStore(subscribe, get, get);
 }
 
-type ThreadUnread = Readonly<{ unread: boolean }>;
+/** A thread's unread state, and its newest message for Mark as read. */
+type ThreadUnread = Readonly<{
+  unread: boolean;
+  latestId?: string | undefined;
+}>;
 const READ: ThreadUnread = Object.freeze({ unread: false });
-const UNREAD: ThreadUnread = Object.freeze({ unread: true });
 
 /** Each thread's unread state: bold for anything new. Threads carry no
  * count: the rule behind one counts every reply in a followed thread. */
@@ -133,12 +138,18 @@ export function useThreadUnread(
           rootId,
         });
         const count = snapshot.observedCount ?? 0;
-        return [
-          rootId,
-          count > 0 || snapshot.manual !== "none" ? UNREAD : READ,
-        ] as const;
+        const state: ThreadUnread =
+          count > 0 || snapshot.manual !== "none"
+            ? Object.freeze({
+                unread: true,
+                latestId: snapshot.latestMessage?.id,
+              })
+            : READ;
+        return [rootId, state] as const;
       });
-    const key = entries.map(([id, state]) => `${id}:${state.unread}`).join("|");
+    const key = entries
+      .map(([id, state]) => `${id}:${state.unread}:${state.latestId ?? ""}`)
+      .join("|");
     if (last.current?.key !== key)
       last.current = { key, value: new Map(entries) };
     return last.current.value;
@@ -194,12 +205,12 @@ export function listedThreads(
   };
 }
 
-/** A thread's name in the nav: the viewer's local name for it, otherwise the
- * first line of its root. */
+/** A thread's name in the nav: the viewer's local name for it, otherwise its
+ * root as plain text, so Markdown, links and mentions never show as source. */
 export function threadName(scope: string, thread: FollowedThread) {
   return (
     readThreadName(scope, threadNameKey(thread.channelId, thread.rootId)) ||
-    thread.preview.split("\n", 1)[0]?.trim() ||
+    plainText(thread.preview, { limit: 160 }) ||
     "Thread"
   );
 }
@@ -225,6 +236,9 @@ export function ChannelThreadRows({
   const subnav = useSidebarSubnav();
   const narrow = useNarrowWindow();
   const [popped, setPopped] = useState(false);
+  // Not saved: each opening starts with every thread.
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const switchId = useId();
   const seeAll = useRef<HTMLDivElement>(null);
   const card = `threads:${channelId}`;
   const { listed, hidden, hiddenUnread, firstHiddenUnread } = useMemo(
@@ -239,28 +253,27 @@ export function ChannelThreadRows({
   // A click in the nav always goes to that thread, even when it is the one
   // already shown.
   const openListed = (rootId: string) => onOpenThread(channelId, rootId);
-  const title = `Your threads in ${channelName}`;
+  const title = `Threads in ${channelName}`;
+  const anyUnread = threads.some((thread) => unread.get(thread.rootId)?.unread);
+  const filtered =
+    unreadOnly && anyUnread
+      ? threads.filter((thread) => unread.get(thread.rootId)?.unread)
+      : threads;
   const all = (data: string, close?: () => void) => (
-    <ul className={styles.threads} data-threads-all={data}>
-      {threads.map((thread) => (
+    <ul
+      className={`${styles.threads} ${activityStyles.activityList}`}
+      data-threads-all={data}
+    >
+      {filtered.map((thread) => (
         <li
           key={thread.rootId}
           ref={thread.rootId === firstHiddenUnread ? revealHidden : undefined}
         >
-          <ThreadRow
-            scope={session.scope}
+          <ThreadListRow
+            session={session}
             thread={thread}
             state={unread.get(thread.rootId) ?? READ}
             selected={thread.rootId === shown}
-            trailing={
-              <time
-                className={styles.threadTime}
-                dateTime={new Date(thread.lastActiveAt * 1000).toISOString()}
-                title={formatFullTimestamp(thread.lastActiveAt)}
-              >
-                {shortRelativeTimestamp(thread.lastActiveAt)}
-              </time>
-            }
             onOpen={() => {
               close?.();
               openListed(thread.rootId);
@@ -269,6 +282,19 @@ export function ChannelThreadRows({
         </li>
       ))}
     </ul>
+  );
+  const unreadOnlyToggle = anyUnread && (
+    <span className={styles.threadsUnreadOnly}>
+      <Switch
+        id={switchId}
+        aria-label="Unread only"
+        checked={unreadOnly}
+        onCheckedChange={setUnreadOnly}
+      />
+      <label htmlFor={switchId} className="text-caption text-subtle">
+        Unread only
+      </label>
+    </span>
   );
   const popOut = !narrow || !subnav;
   return (
@@ -314,18 +340,33 @@ export function ChannelThreadRows({
       </ul>
       {/* Wide: a column beside the nav. Narrow: a page that replaces it. */}
       {popOut ? (
-        <PopoverRoot open={popped} onOpenChange={setPopped}>
+        <PopoverRoot
+          open={popped}
+          onOpenChange={(open) => {
+            setPopped(open);
+            if (!open) setUnreadOnly(false);
+            else
+              void session.profiles
+                .ensure(
+                  [...new Set(threads.map((thread) => thread.authorId))],
+                  "background",
+                )
+                .catch(() => {});
+          }}
+        >
           <PopoverPopup
             anchor={seeAll}
             side="right"
             align="start"
             sideOffset={6}
+            size="wide"
             padding="list"
             aria-label={title}
             data-threads-popover={channelId}
           >
             <div className={styles.threadsHeading}>
               <PopoverTitle>{title}</PopoverTitle>
+              {unreadOnlyToggle}
             </div>
             {all(channelId, () => setPopped(false))}
           </PopoverPopup>
@@ -336,7 +377,7 @@ export function ChannelThreadRows({
             card={card}
             title={title}
             label={title}
-            actions={null}
+            actions={unreadOnlyToggle || null}
           >
             {all(channelId)}
           </SidebarSectionSubnav>
@@ -353,14 +394,12 @@ export function ThreadRow({
   thread,
   state,
   selected,
-  trailing,
   onOpen,
 }: {
   scope: string;
   thread: FollowedThread;
   state: ThreadUnread;
   selected: boolean;
-  trailing?: ReactNode;
   onOpen: () => void;
 }) {
   const name = threadName(scope, thread);
@@ -393,9 +432,6 @@ export function ThreadRow({
             selected={selected}
             icon={<span className={styles.iconSpace} aria-hidden="true" />}
             label={<FadingLabel className={styles.label}>{name}</FadingLabel>}
-            trailing={
-              trailing && <span className={styles.badges}>{trailing}</span>
-            }
             onClick={(event) => {
               if (event.detail < 2) onOpen();
             }}
@@ -410,6 +446,60 @@ export function ThreadRow({
         )}
       </div>
     </div>
+  );
+}
+
+const NO_AGENTS: readonly string[] = Object.freeze([]);
+
+/** One thread in the full list, as Activity lists a conversation's threads:
+ * who started it, when it was last active, and its name in up to two lines.
+ * Rename lives on the nav's rows. */
+function ThreadListRow({
+  session,
+  thread,
+  state,
+  selected,
+  onOpen,
+}: {
+  session: RelaySession;
+  thread: FollowedThread;
+  state: ThreadUnread;
+  selected: boolean;
+  onOpen: () => void;
+}) {
+  const { name, avatar } = useActivityAuthor(
+    session,
+    thread.channelId,
+    thread.authorId,
+    undefined,
+    NO_AGENTS,
+  );
+  const { latestId } = state;
+  return (
+    <ActivityItemRow
+      avatar={avatar}
+      name={name}
+      time={thread.lastActiveAt}
+      text={threadName(session.scope, thread)}
+      unread={state.unread}
+      selected={selected}
+      openLabel={`Open ${state.unread ? "unread " : ""}thread from ${name}`}
+      noun="thread"
+      onOpen={onOpen}
+      read={
+        latestId
+          ? () =>
+              session.unread.markThrough(
+                {
+                  kind: "thread",
+                  channelId: thread.channelId,
+                  rootId: thread.rootId,
+                },
+                latestId,
+              )
+          : undefined
+      }
+    />
   );
 }
 
