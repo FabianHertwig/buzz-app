@@ -1,7 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "./session";
 import type { LiveCallbacks } from "./live";
-import { flush, keypair, scriptedTransport } from "./testing";
+import {
+  flush,
+  keypair,
+  message,
+  metadata,
+  roster,
+  scriptedTransport,
+} from "./testing";
 
 const viewer = keypair(),
   relay = keypair();
@@ -51,4 +58,45 @@ it("asks again for unproven conversion lines once channels are listed, and after
   await flush();
   // The list did not change, and the reconnect still asks.
   await vi.waitFor(() => expect(epoch()).toBeGreaterThan(listed));
+});
+
+it("alerts on a message by channel rules once the conversation's change has arrived", () => {
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    ...wire.transport,
+    scope: "https://one.example",
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  owners.push(owner);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const peer = keypair();
+  const members = [viewer.pubkey, peer.pubkey, keypair().pubkey];
+  live.state({ status: "connected", routes: [] });
+  live.receive([
+    roster(relay, id, members, 10),
+    metadata(relay, id, "Group DM", 10, [["t", "dm"]]),
+  ]);
+  const converted = [
+    metadata(relay, id, "launch", 20, [["t", "stream"], ["private"]]),
+    roster(relay, id, members, 20),
+  ];
+  const notice = message(peer, id, "converted", 21, [["conversion", "launch"]]);
+  // The alert is decided as the message arrives, from the type known then.
+  const seen: unknown[] = [];
+  owner.session.subscribeIncoming((messages) => {
+    for (const { channelId, messageId } of messages)
+      seen.push(
+        owner.session.unread.attention(channelId, messageId).category ?? "none",
+      );
+  });
+  const earlier = message(peer, id, "hello", 15);
+  live.receive([earlier], { phase: "live", channelId: id });
+  // The relay delivers a conversion's change ahead of its notice.
+  live.receive(converted);
+  live.receive([notice], { phase: "live", channelId: id });
+  expect(seen).toEqual(["direct", "none"]);
 });
