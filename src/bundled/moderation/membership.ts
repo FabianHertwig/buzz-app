@@ -25,6 +25,8 @@ const initial: MembershipSnapshot = Object.freeze({
 });
 const newestFirst = (a: EventData, b: EventData) =>
   b.created_at - a.created_at || a.id.localeCompare(b.id);
+const UNCONFIRMED =
+  "Could not load members: the relay did not return the current list";
 const message = (reason: unknown) =>
   reason instanceof Error ? reason.message : String(reason);
 
@@ -35,6 +37,8 @@ export function createCommunityMembership(relay: RelayData) {
   let latestRoster: EventData | undefined;
   let controller: AbortController | undefined;
   let explicitRefresh = false;
+  // A live (not replayed) roster arrived during the current explicit refresh.
+  let liveConfirmed = false;
   let disposed = false;
   let demands = 0;
   let stopLive: (() => void) | undefined;
@@ -62,6 +66,7 @@ export function createCommunityMembership(relay: RelayData) {
     author: string,
     viewer: string,
     refreshing = false,
+    error?: string,
   ) => {
     const members = event ? membersFromSnapshot(event, author) : null;
     if (event) latestRoster = event;
@@ -71,6 +76,7 @@ export function createCommunityMembership(relay: RelayData) {
       members,
       ...(self ? { role: self.role, self } : {}),
       refreshing,
+      ...(error ? { error } : {}),
     });
   };
   const load = async (fresh: boolean, reacquired = false) => {
@@ -87,7 +93,7 @@ export function createCommunityMembership(relay: RelayData) {
       const session = connection.session;
       const subscribedKey = key;
       stopLive = session.subscribeLive(
-        ({ events }) => {
+        ({ events, replay }) => {
           if (disposed || !demands || subscribedKey !== key) return;
           const author = session.relayAuthor;
           if (!author) return;
@@ -102,9 +108,15 @@ export function createCommunityMembership(relay: RelayData) {
             (latestRoster && newestFirst(latest, latestRoster) >= 0)
           )
             return;
-          const confirming = explicitRefresh && value.refreshing;
-          if (!confirming) controller?.abort();
-          publishRoster(latest, author, viewer, confirming);
+          // Replayed history shows a newer roster but confirms no write.
+          if (!replay) liveConfirmed = true;
+          publishRoster(
+            latest,
+            author,
+            viewer,
+            explicitRefresh && value.refreshing,
+            replay ? value.error : undefined,
+          );
         },
         { replay: true },
       );
@@ -118,6 +130,7 @@ export function createCommunityMembership(relay: RelayData) {
     const owner = new AbortController();
     controller = owner;
     explicitRefresh = fresh;
+    liveConfirmed = false;
     const capturedKey = key;
     const retained = value.status === "ready" ? value.members : null;
     publish({
@@ -132,14 +145,29 @@ export function createCommunityMembership(relay: RelayData) {
       if (!community) throw new Error("Choose a connected community");
       const author = connection.session.relayAuthor;
       if (!author) throw new Error("Community authority unavailable");
+      // Confirming a change reads the writer: a replica can still serve the
+      // roster from before it.
       const events = await connection.session.read(
-        [{ kinds: [MEMBERSHIP_KIND], authors: [author], limit: 1 }],
+        [
+          {
+            kinds: [MEMBERSHIP_KIND],
+            authors: [author],
+            limit: 1,
+            ...(fresh ? { consistency: "strong" as const } : {}),
+          },
+        ],
         { fresh: true, signal: owner.signal },
       );
       if (owner.signal.aborted || capturedKey !== key) return;
       const latest = [...events].sort(newestFirst)[0];
       if (latestRoster && (!latest || newestFirst(latest, latestRoster) > 0)) {
-        publish({ ...value, refreshing: false });
+        // An explicit refresh that saw nothing newer can't confirm a change.
+        const unconfirmed = fresh && !liveConfirmed;
+        publish({
+          ...value,
+          refreshing: false,
+          ...(unconfirmed ? { error: UNCONFIRMED } : {}),
+        });
         return;
       }
       publishRoster(latest, author, viewer);

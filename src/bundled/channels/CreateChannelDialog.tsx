@@ -129,10 +129,15 @@ function OpenCreateChannelDialog({
   }, [privateOnly]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // An unconfirmed Create is retried as submitted until the person edits.
+  const [recovery, setRecovery] = useState<CreateChannelInput>();
+  const edited = () => {
+    setRecovery(undefined);
+    setError("");
+  };
   const [groupId, setGroupId] = useState("");
   const [starred, setStarred] = useState(false);
-  const loadDefaults =
-    !privateOnly && !!initialGroup && session.channelKit.available;
+  const loadDefaults = !!initialGroup && session.channelKit.available;
   const channelTemplates = useChannelTemplates();
   const [workspaceTemplate, setWorkspaceTemplate] = useState<ChannelTemplate>();
   // Workspace instructions start a channel's Canvas unless unticked.
@@ -189,11 +194,9 @@ function OpenCreateChannelDialog({
   const teams = useTeams(agents);
   const [chosenTemplate, setTemplateId] = useState<string>();
   // A template deleted meanwhile, here or in another window, is no choice.
-  const template = privateOnly
-    ? undefined
-    : templates.find(
-        (item) => item.id === (chosenTemplate ?? workspaceTemplate?.id),
-      );
+  const template = templates.find(
+    (item) => item.id === (chosenTemplate ?? workspaceTemplate?.id),
+  );
   const templateId = template?.id ?? "";
   const usesWorkspaceDefaults = !!template && template === workspaceTemplate;
   // A template names agents and teams' members; which are the owner's agents in
@@ -285,6 +288,7 @@ function OpenCreateChannelDialog({
     setPrivacyChoice(undefined);
     setConfirmDiscard(false);
     setError("");
+    setRecovery(undefined);
     setGroupId(initialGroup);
     setStarred(initialStarred);
     setTemplateId(undefined);
@@ -300,9 +304,7 @@ function OpenCreateChannelDialog({
   const invalid =
     Object.values(errors).some(Boolean) ||
     unresolved ||
-    (!privateOnly &&
-      chosenTemplate === undefined &&
-      (loadingDefaults || !!defaultsError));
+    (chosenTemplate === undefined && (loadingDefaults || !!defaultsError));
 
   const dirty =
     name !== "" ||
@@ -322,12 +324,17 @@ function OpenCreateChannelDialog({
   };
 
   const submit = async () => {
-    if (invalid || busy || privacyChoice || confirmDiscard) return;
+    // Recovery resends the saved request; the form's current checks are for
+    // a new one.
+    if ((!recovery && invalid) || busy || privacyChoice || confirmDiscard)
+      return;
     editing.current = false;
     setBusy(true);
     setError("");
+    let input: CreateChannelInput | undefined = recovery;
     try {
       if (
+        !input &&
         groupId &&
         (!groupsReady || !destinations.some((g) => g.id === groupId))
       )
@@ -336,7 +343,7 @@ function OpenCreateChannelDialog({
             ? "This workspace is no longer available. Choose another workspace or Team."
             : "Wait for saved workspaces to load, then try again.",
         );
-      await onCreate({
+      input ??= {
         name: normalizedName,
         visibility: privateChannel ? "private" : "open",
         ...(lifetime === "temporary" ? { ttlSeconds: temporaryTtl } : {}),
@@ -354,15 +361,24 @@ function OpenCreateChannelDialog({
               },
             }
           : {}),
-      });
-      if (mounted.current) onOpenChange(false);
+      };
+      await onCreate(input);
+      if (mounted.current) {
+        setRecovery(undefined);
+        onOpenChange(false);
+      }
     } catch (reason) {
-      if (mounted.current)
+      if (mounted.current) {
+        if (input)
+          setRecovery(
+            session.channelCreation.unconfirmed() ? input : undefined,
+          );
         setError(
           reason instanceof Error
             ? reason.message
             : "The channel could not be created.",
         );
+      }
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -464,7 +480,7 @@ function OpenCreateChannelDialog({
                 if (skipWarning) rememberPrivacyConfirmation(session.scope);
                 setPrivateChannel(privacyChoice === "private");
                 setPrivacyChoice(undefined);
-                setError("");
+                edited();
               }}
             >
               Continue
@@ -485,7 +501,7 @@ function OpenCreateChannelDialog({
                   const choice = checked ? "private" : "public";
                   if (skipPrivacyConfirmation(session.scope)) {
                     setPrivateChannel(checked);
-                    setError("");
+                    edited();
                   } else {
                     setSkipWarning(false);
                     setPrivacyChoice(choice);
@@ -501,9 +517,11 @@ function OpenCreateChannelDialog({
               type="submit"
               form="create-channel-form"
               loading={busy}
-              disabled={invalid}
+              disabled={!recovery && invalid}
             >
-              Create channel
+              {recovery
+                ? `Retry ${recovery.visibility === "open" ? "public" : "private"} channel`
+                : "Create channel"}
             </Button>
           </>
         )
@@ -534,7 +552,7 @@ function OpenCreateChannelDialog({
             error={name ? errors.name : undefined}
             onChange={(value) => {
               setName(value);
-              setError("");
+              edited();
             }}
           />
           <ChannelTextField
@@ -543,7 +561,7 @@ function OpenCreateChannelDialog({
             error={errors.description}
             onChange={(value) => {
               setDescription(value);
-              setError("");
+              edited();
             }}
           />
           {initialGroup && (
@@ -569,11 +587,11 @@ function OpenCreateChannelDialog({
               onValueChange={(value) => {
                 if (!editing.current) return;
                 setGroupId(value);
-                setError("");
+                edited();
               }}
             />
           )}
-          {!privateOnly && defaultsError && chosenTemplate === undefined && (
+          {defaultsError && chosenTemplate === undefined && (
             <p role="alert">
               {defaultsError}{" "}
               <Button
@@ -587,7 +605,7 @@ function OpenCreateChannelDialog({
               </Button>
             </p>
           )}
-          {!privateOnly && (templates.length > 0 || loadingDefaults) && (
+          {(templates.length > 0 || loadingDefaults) && (
             <div ref={templateField} style={{ display: "contents" }}>
               <Select
                 label="Template"
@@ -635,7 +653,7 @@ function OpenCreateChannelDialog({
                   if (!editing.current) return;
                   setTemplateId(value);
                   setShareWorkspaceInstructions(true);
-                  setError("");
+                  edited();
                 }}
               />
             </div>
@@ -644,7 +662,10 @@ function OpenCreateChannelDialog({
             <Checkbox
               label="Copy workspace instructions to the shared Canvas"
               checked={shareWorkspaceInstructions}
-              onCheckedChange={setShareWorkspaceInstructions}
+              onCheckedChange={(checked) => {
+                setShareWorkspaceInstructions(checked);
+                edited();
+              }}
             />
           )}
           <ChannelDurationField
@@ -654,7 +675,7 @@ function OpenCreateChannelDialog({
               if (!editing.current) return;
               setLifetime(ttlSeconds === undefined ? "ongoing" : "temporary");
               if (ttlSeconds !== undefined) setTemporaryTtl(ttlSeconds);
-              setError("");
+              edited();
             }}
           />
           {error && (

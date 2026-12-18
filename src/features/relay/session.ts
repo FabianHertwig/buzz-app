@@ -3426,6 +3426,8 @@ export function createRelaySession(
       channelSetup?.forget();
       abandon();
     },
+    /** Whether a created channel may exist that no read has confirmed yet. */
+    unconfirmed: () => !!unconfirmed || !!channelSetup?.unconfirmed(),
     async create(
       input: ChannelCreationInput & ChannelCreationNames,
     ): Promise<string> {

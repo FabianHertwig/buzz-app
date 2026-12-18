@@ -469,46 +469,56 @@ it("clears the save alert after a policy read confirms the accepted change", asy
   expect(calls.filter(({ route }) => route === "settings")).toHaveLength(1);
 });
 
-it("keeps an accepted removal when the refresh fails and retries read-only", async () => {
-  const user = userEvent.setup();
-  const calls = broker({
-    member: () => Response.json({ accepted: true, message: "" }),
-  });
-  const { relay: data, read } = relay(owner);
-  render(<CommunityAdmin relay={data} active={() => true} />);
-  const menus = await screen.findAllByRole("button", { name: /^Actions for / });
-  read.mockRejectedValueOnce(new Error("relay unavailable"));
-  await user.click(menus[1] as HTMLElement);
-  await user.click(await screen.findByRole("menuitem", { name: "Remove" }));
-  await user.click(
-    within(await screen.findByRole("alertdialog")).getByRole("button", {
-      name: "Remove",
-    }),
-  );
-  expect(
-    await screen.findByText("Change accepted by the relay."),
-  ).toBeVisible();
-  expect(screen.getByRole("alert")).toHaveTextContent(
-    "Could not load members: relay unavailable The list below may be out of date.",
-  );
-  // A stale list offers no further destructive commands.
-  expect(screen.queryAllByRole("button", { name: /^Actions for / })).toEqual(
-    [],
-  );
-  expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
-  read.mockResolvedValueOnce([
-    snapshot([
-      ["member", owner, "owner"],
-      ["member", admin, "admin"],
-    ]),
-  ]);
-  await user.click(screen.getByRole("button", { name: "Retry" }));
-  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-  expect(screen.getAllByRole("button", { name: /^Actions for / })).toHaveLength(
-    1,
-  );
-  expect(calls.filter((c) => c.route === "member")).toHaveLength(1);
-});
+it.each([
+  ["fails", "relay unavailable"],
+  ["returns no roster", "the relay did not return the current list"],
+])(
+  "keeps an accepted removal when the refresh %s and retries read-only",
+  async (_, reason) => {
+    const user = userEvent.setup();
+    const calls = broker({
+      member: () => Response.json({ accepted: true, message: "" }),
+    });
+    const { relay: data, read } = relay(owner);
+    render(<CommunityAdmin relay={data} active={() => true} />);
+    const menus = await screen.findAllByRole("button", {
+      name: /^Actions for /,
+    });
+    if (reason === "relay unavailable")
+      read.mockRejectedValueOnce(new Error(reason));
+    else read.mockResolvedValueOnce([]);
+    await user.click(menus[1] as HTMLElement);
+    await user.click(await screen.findByRole("menuitem", { name: "Remove" }));
+    await user.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Remove",
+      }),
+    );
+    expect(
+      await screen.findByText("Change accepted by the relay."),
+    ).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      `Could not load members: ${reason} The list below may be out of date.`,
+    );
+    // A stale list offers no further destructive commands.
+    expect(screen.queryAllByRole("button", { name: /^Actions for / })).toEqual(
+      [],
+    );
+    expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
+    read.mockResolvedValueOnce([
+      snapshot([
+        ["member", owner, "owner"],
+        ["member", admin, "admin"],
+      ]),
+    ]);
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(
+      screen.getAllByRole("button", { name: /^Actions for / }),
+    ).toHaveLength(1);
+    expect(calls.filter((c) => c.route === "member")).toHaveLength(1);
+  },
+);
 
 it("picks up a promotion made elsewhere from the live roster stream", async () => {
   broker({});

@@ -19,10 +19,10 @@ function setup(role: "owner" | "admin" | "member") {
   let currentRole = role;
   const read = vi.fn(async () => [roster(currentRole)]);
   const live = new Set<
-    (batch: { events: ReturnType<typeof roster>[] }) => void
+    (batch: { events: ReturnType<typeof roster>[]; replay?: true }) => void
   >();
   const replay = new Set<
-    (batch: { events: ReturnType<typeof roster>[] }) => void
+    (batch: { events: ReturnType<typeof roster>[]; replay?: true }) => void
   >();
   const ensureProfiles = vi.fn(async () => {});
   const value = {
@@ -34,7 +34,10 @@ function setup(role: "owner" | "admin" | "member") {
       relayAuthor: relayKey,
       read,
       subscribeLive(
-        listener: (batch: { events: ReturnType<typeof roster>[] }) => void,
+        listener: (batch: {
+          events: ReturnType<typeof roster>[];
+          replay?: true;
+        }) => void,
         options?: { replay?: boolean },
       ) {
         live.add(listener);
@@ -225,6 +228,111 @@ it("keeps an explicit refresh pending when a delayed live roster arrives", async
     role: "member",
     refreshing: false,
   });
+  release();
+  membership.dispose();
+});
+
+it("marks an explicit refresh that returns no newer roster as unconfirmed until a read succeeds", async () => {
+  const { membership, live, read } = setup("owner");
+  const release = membership.ensure();
+  await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+  const cached = membership.snapshot().members;
+  expect(read).toHaveBeenNthCalledWith(
+    1,
+    [{ kinds: [13534], authors: [relayKey], limit: 1 }],
+    expect.anything(),
+  );
+
+  for (const response of [[], [roster("admin", 0)]]) {
+    read.mockResolvedValueOnce(response);
+    await membership.refresh();
+    expect(membership.snapshot()).toMatchObject({
+      status: "ready",
+      members: cached,
+      role: "owner",
+      refreshing: false,
+      error:
+        "Could not load members: the relay did not return the current list",
+    });
+  }
+
+  read.mockResolvedValueOnce([roster("admin", 2)]);
+  await membership.refresh();
+  expect(read).toHaveBeenLastCalledWith(
+    [{ kinds: [13534], authors: [relayKey], limit: 1, consistency: "strong" }],
+    expect.anything(),
+  );
+  expect(membership.snapshot().error).toBeUndefined();
+  expect(membership.snapshot().role).toBe("admin");
+
+  read.mockResolvedValueOnce([]);
+  const confirming = membership.refresh();
+  for (const listener of live) listener({ events: [roster("member", 3)] });
+  await confirming;
+  expect(membership.snapshot()).toMatchObject({
+    role: "member",
+    refreshing: false,
+  });
+  expect(membership.snapshot().error).toBeUndefined();
+
+  // Replayed history, during the refresh or after it, displays a newer roster
+  // but confirms nothing; only a live roster or a writer read does.
+  let finish!: (events: ReturnType<typeof roster>[]) => void;
+  read.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const replayed = membership.refresh();
+  for (const listener of live)
+    listener({ events: [roster("admin", 4)], replay: true });
+  expect(membership.snapshot()).toMatchObject({
+    role: "admin",
+    refreshing: true,
+  });
+  finish([]);
+  await replayed;
+  expect(membership.snapshot()).toMatchObject({
+    role: "admin",
+    refreshing: false,
+    error: "Could not load members: the relay did not return the current list",
+  });
+  for (const listener of live)
+    listener({ events: [roster("owner", 5)], replay: true });
+  expect(membership.snapshot()).toMatchObject({
+    role: "owner",
+    error: "Could not load members: the relay did not return the current list",
+  });
+  for (const listener of live) listener({ events: [roster("member", 6)] });
+  expect(membership.snapshot().role).toBe("member");
+  expect(membership.snapshot().error).toBeUndefined();
+
+  release();
+  read.mockResolvedValueOnce([]);
+  const reacquired = membership.ensure();
+  await vi.waitFor(() => expect(membership.snapshot().refreshing).toBe(false));
+  expect(membership.snapshot().error).toBeUndefined();
+  expect(membership.snapshot().role).toBe("member");
+  reacquired();
+  membership.dispose();
+});
+
+it("keeps a newer roster read when an older replay arrives first", async () => {
+  const { membership, replay, read } = setup("member");
+  let finishRead: (events: ReturnType<typeof roster>[]) => void = () => {};
+  read.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finishRead = resolve;
+      }),
+  );
+  const release = membership.ensure();
+  for (const listener of replay) listener({ events: [roster("member", 2)] });
+  expect(membership.snapshot().role).toBe("member");
+  finishRead([roster("admin", 3)]);
+  await vi.waitFor(() => expect(membership.snapshot().role).toBe("admin"));
+  expect(membership.snapshot().refreshing).toBe(false);
   release();
   membership.dispose();
 });

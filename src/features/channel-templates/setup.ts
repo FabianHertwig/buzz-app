@@ -441,5 +441,5 @@ export function createChannelSetup({
     pending = undefined;
     void retire(abandoned).catch(() => {});
   }
-  return Object.freeze({ run, forget });
+  return Object.freeze({ run, forget, unconfirmed: () => !!pending });
 }
