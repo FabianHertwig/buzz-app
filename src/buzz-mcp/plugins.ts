@@ -76,6 +76,11 @@ export const PLUGIN_TOOLS: readonly Tool[] = [
         ...str,
         description: "Refuse unless reference is at this commit.",
       },
+      pin: {
+        type: "boolean",
+        description:
+          "true saves the commit, so the plugin stays at it. false saves only reference, so later updates come from it; reference must still be at the commit when your owner confirms. Default: install pins; update keeps the plugin's current choice.",
+      },
       reason: {
         ...str,
         description: "Why, shown to your owner; at most 500 characters.",
@@ -154,6 +159,7 @@ export async function callPluginTool(
         reference: text(args.reference),
         path: text(args.path),
         commit: text(args.commit),
+        pin: typeof args.pin === "boolean" ? args.pin : undefined,
         reason,
       });
       // The request is queued whether or not this lands; the card is how the

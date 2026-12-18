@@ -109,9 +109,14 @@ export function behindModal(element: Element | null) {
  * overlay registry. Inline lists, toasts and supplemental previews aren't popups.
  * The element's `own` popup, and popups nested in its portal, don't cover it.
  * A popup marked `data-overlay-ambient` floats beside ongoing work, as a tour
- * does, and covers nothing.
+ * does, and covers nothing. Callers can narrow which non-modal popups
+ * cover their element. A modal outside it always takes precedence.
  */
-export function behindActiveOverlay(element: Element, own?: Element | null) {
+export function behindActiveOverlay(
+  element: Element,
+  own?: Element | null,
+  covers: (popup: Element) => boolean = () => true,
+) {
   const document = element.ownerDocument;
   const candidates = document.querySelectorAll(
     '[aria-modal="true"], dialog[open], [role="menu"], [role="listbox"], [role="dialog"]',
@@ -155,17 +160,18 @@ export function behindActiveOverlay(element: Element, own?: Element | null) {
       surface === popup || surface?.getAttribute("role") === "presentation";
     // Base UI marks interactive popups open; closing surfaces no longer own
     // interaction or focus. Custom completions expose an accessible owner link.
-    if (portal && positioned) return true;
+    if (portal && positioned) return covers(popup);
     if (!popup.id) return false;
     if (!triggers)
       triggers = [
         ...document.querySelectorAll("[aria-haspopup][aria-controls]"),
       ];
-    return triggers.some(
+    const triggered = triggers.some(
       (trigger) =>
         trigger.getAttribute("aria-expanded") !== "false" &&
         trigger.getAttribute("aria-controls")?.split(/\s+/).includes(popup.id),
     );
+    return triggered && covers(popup);
   });
 }
 

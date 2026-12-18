@@ -2,7 +2,7 @@ import { forwardQuote, readForward } from "./forwarded-message";
 import { workflowOwner } from "./workflow-attribution";
 import type { CustomEmoji } from "./emoji";
 import { validatedBlurhash } from "./blurhash";
-import { threadReference } from "./thread-reference";
+import { sentFromThread, threadReference } from "./thread-reference";
 import { messageAudience } from "./audience";
 import { relayedFromClaim, relayNotice } from "./relayed-from";
 import { threadTitleSource } from "./thread-title";
@@ -599,20 +599,7 @@ export function foldMessages(
         replyParentId: thread?.parentId,
         ...(broadcast && thread ? { channelBroadcast: true as const } : {}),
         ...(mediaTargetUrl ? { mediaTargetUrl } : {}),
-        sentFromThread: (() => {
-          const tag = event.tags.find(
-            ([name, id]) =>
-              name === "buzz:sent-from-thread" && id && HEX64.test(id),
-          );
-          return tag?.[1]
-            ? {
-                rootId: tag[1],
-                excerpt: tag[2]
-                  ? Array.from(tag[2]).slice(0, 64).join("")
-                  : undefined,
-              }
-            : undefined;
-        })(),
+        sentFromThread: sentFromThread(event),
         authorId,
         ...(authorId !== event.pubkey ? { signerId: event.pubkey } : {}),
         workflowOwnerId: workflowOwner(event, signingAuthority),

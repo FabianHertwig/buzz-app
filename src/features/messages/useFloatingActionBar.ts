@@ -503,12 +503,12 @@ export function useFloatingActionBar(
         ? rowBounds.top + overlap
         : whole.top + aboveOverlap;
       const abovePaintedTop = aboveTop - height;
-      // Thread roots nest below the sticky header. A Compact byline can scroll
-      // away while its payload stays visible, so its actions need the same boundary.
-      const nested =
-        threadRoot &&
-        !!viewport &&
-        abovePaintedTop < clipTop + height + overlap;
+      // The thread history leaves headroom above the root, so its bar sits above
+      // the message like any other. Only once that placement would clip under
+      // the pane header does the root's bar nest inside it. A Compact byline can
+      // scroll away while its payload stays visible, so its actions need the same
+      // boundary.
+      const nested = threadRoot && !!viewport && abovePaintedTop < clipTop;
       const headerClipped = !!headerBounds && abovePaintedTop < clipTop;
       const compactClipped = compact && !!viewport && abovePaintedTop < clipTop;
       if (headerClipped && whole.bottom - clipTop < height) {

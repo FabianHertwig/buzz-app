@@ -188,6 +188,8 @@ function OverflowControls({
   const [selected, setSelected] =
     useState<RegisteredNavigationToolbarControl>();
   const entry = selected && entries.includes(selected) ? selected : undefined;
+  // Moving a control inline closes its panel until the user opens it again.
+  if (selected && !entry) setSelected(undefined);
   const [menuOpen, setMenuOpen] = useState(false);
   useFrozenSlots(menuOpen || !!entry, freezeSlots);
   return (

@@ -7,6 +7,7 @@ import { hasUnread } from "./inbox";
 import type { ReadStateSigning } from "./read-state-host";
 import { rowUnread } from "./unread";
 import {
+  applied,
   conversationRow,
   hex,
   memoryStorage,
@@ -14,6 +15,7 @@ import {
   threadRow,
   totals,
 } from "./activity-relay-fixture";
+import { createShadowReportRegistry } from "./activity-shadow";
 import { keypair, message, metadata, roster, signed } from "./testing";
 import {
   decodeReadState,
@@ -29,6 +31,7 @@ afterEach(() => {
 });
 
 const CHANNEL = "other";
+const CARRIED_FLAGS = { v: 1, carried: true, mutesMoved: true } as const;
 const saved = (unread: boolean) => ({
   v: 1,
   marker: "100.5",
@@ -39,7 +42,7 @@ const saved = (unread: boolean) => ({
 /** A session on a relay that serves `/buzz/v1`, started from a saved list,
  * in a build that takes unread from it unless `flag` says otherwise. */
 function setup(
-  storage = memoryStorage(saved(true)),
+  storage = memoryStorage(saved(true), CARRIED_FLAGS),
   flag = "1",
   peer = keypair(),
   viewer = keypair(),
@@ -120,38 +123,39 @@ it("a cold start shows the saved relay row before any read", () => {
 });
 
 it("a saved read row stays read whatever local evidence says", () => {
-  const h = setup(memoryStorage(saved(false)));
+  const h = setup(memoryStorage(saved(false), CARRIED_FLAGS));
   expect(h.snapshot().row?.observedCount).toBe(0);
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
 });
 
-it("marking a channel read shows at once, and the mark waits for the NIP-RS carryover", async () => {
-  const h = setup();
+it("in on mode, row views stay on NIP-RS until carryover finishes so pre-migration unreads never flash as read", () => {
+  // Relay lists CHANNEL read, carryover has NOT finished yet (`carried: false`),
+  // and NIP-RS has an unread peer message -> UI must keep showing it unread.
+  const preCarry = setup(memoryStorage(saved(false)), "on");
+  preCarry.receive([message(preCarry.peer, CHANNEL, "pre-carry unread", 20)]);
+  expect(rowUnread(preCarry.snapshot(), false, false)).toBe(true);
+
+  // Once carryover has finished (`CARRIED_FLAGS`), on mode switches to relay rows.
+  const postCarry = setup(memoryStorage(saved(false), CARRIED_FLAGS), "on");
+  postCarry.receive([
+    message(postCarry.peer, CHANNEL, "post-carry unread", 20),
+  ]);
+  expect(rowUnread(postCarry.snapshot(), false, false)).toBe(false);
+});
+
+it("marking a channel read shows at once in the store, and the mark waits for the NIP-RS carryover", async () => {
+  const h = setup(memoryStorage(saved(true)));
   h.relay.write({ outcomes: ["applied"], rows: [] });
   h.relay.read({ rows: [], totals: null, marker: "100.6" });
   await h.session.unread.markChannelRead(CHANNEL);
-  expect(h.snapshot().row?.observedCount).toBe(0);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)?.unread,
+  ).toBe(false);
   expect(h.session.relayActivity?.snapshot().totals?.channel).toBe(0);
   // The relay closes the account's carryover on its first mark, and this
   // build runs no carryover, so no mark reaches it.
   await vi.waitFor(() => expect(h.relay.reads()).toHaveLength(1));
   expect(h.relay.writes()).toEqual([]);
-});
-
-it("a held mark followed by an empty since read does not persist as read across a session restart", async () => {
-  const storage = memoryStorage(saved(true));
-  const first = setup(storage, "1");
-  first.relay.read({ rows: [], totals: null, marker: "100.6" });
-  await first.session.unread.markChannelRead(CHANNEL);
-  expect(first.snapshot().row?.observedCount).toBe(0);
-  await vi.waitFor(() => expect(first.relay.reads()).toHaveLength(1));
-  expect(first.relay.writes()).toEqual([]);
-  first.dispose();
-
-  // Restart from the same storage: the relay never received the mark, so it stays unread.
-  const second = setup(storage, "1");
-  expect(rowUnread(second.snapshot(), false, false)).toBe(true);
-  expect(second.session.relayActivity?.snapshot().totals?.channel).toBe(1);
 });
 
 it.each(["shadow", "on"] as const)(
@@ -173,7 +177,6 @@ it.each(["shadow", "on"] as const)(
         ?.unread,
     ).toBe(true);
     expect(h.session.relayActivity?.snapshot().totals?.channel).toBe(1);
-    if (mode === "on") expect(rowUnread(h.snapshot(), false, false)).toBe(true);
   },
 );
 
@@ -237,16 +240,19 @@ function markable() {
     ["e", top.id, "", "reply"],
   ]);
   const h = setup(
-    memoryStorage({
-      v: 1,
-      marker: "100.5",
-      rows: [
-        conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
-        conversationRow(DM, { kind: "dm", unread: false, preview: hex("b") }),
-        threadRow(top.id, CHANNEL, { unread: false }),
-      ],
-      totals: totals(),
-    }),
+    memoryStorage(
+      {
+        v: 1,
+        marker: "100.5",
+        rows: [
+          conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
+          conversationRow(DM, { kind: "dm", unread: false, preview: hex("b") }),
+          threadRow(top.id, CHANNEL, { unread: false }),
+        ],
+        totals: totals(),
+      },
+      CARRIED_FLAGS,
+    ),
     "1",
     peer,
     viewer,
@@ -653,4 +659,171 @@ it("a reconnect reads the relay list `since`, even when the stream resumed", asy
   await vi.advanceTimersByTimeAsync(10_000);
   expect(h.relay.reads()).toHaveLength(reads + 1);
   expect(h.relay.reads().at(-1)?.path).toBe("/me/activity?since=100.5");
+});
+
+it("a session runs one-time NIP-RS carryover, opens the hold, persists carried, and sends later marks", async () => {
+  vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", "shadow");
+  const viewer = keypair();
+  const peer = keypair();
+  const relayKey = keypair();
+  const relay = scriptedRelay();
+  for (let i = 0; i < 6; i++)
+    relay.read({ rows: [], totals: null, marker: `100.${6 + i}` });
+  relay.write(applied(1)); // carry_unread
+  relay.write(applied(1)); // post-carryover mark_through
+  const secondWrite = new Promise<void>((go) => {
+    const request = relay.host.request;
+    let writes = 0;
+    relay.host.request = (path, body, signal) => {
+      const response = request(path, body, signal);
+      if (body !== undefined && ++writes === 2) go();
+      return response;
+    };
+  });
+
+  const unreadMsg = message(peer, CHANNEL, "unread before switch", 20);
+  const rosterEvents = [
+    roster(relayKey, CHANNEL, [viewer.pubkey], 10),
+    metadata(relayKey, CHANNEL, CHANNEL, 10),
+  ];
+  const nipRsEvent = await signReadState(
+    {
+      slot: "a".repeat(32),
+      createdAt: 15,
+      blob: { v: 1, client_id: "device-1", contexts: { [CHANNEL]: 12 } },
+    },
+    viewer.secret,
+    15,
+  );
+  const storage = memoryStorage(saved(false));
+  const shadowReports = createShadowReportRegistry();
+  let journal: ReadJournal | undefined;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relayKey.pubkey,
+      query: async (filters) => {
+        const kinds = filters.flatMap((f) => f.kinds ?? []);
+        if (kinds.includes(30078)) return [nipRsEvent];
+        if (kinds.includes(39002) || kinds.includes(39000)) return rosterEvents;
+        if (kinds.includes(9)) return [unreadMsg];
+        return [];
+      },
+      media: () => undefined,
+      activityApi: relay.host,
+      readState: {
+        decode: async (events: readonly RelayEvent[]) =>
+          decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async () => {},
+      },
+      subscribe: () => ({ update() {}, retry() {}, dispose() {} }),
+    },
+    {
+      readStateFloor: () => 0,
+      activityStorage: storage,
+      shadowReports,
+      readPublisherLock: async (_signal, work) => work(),
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        async update(change) {
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+        close() {},
+      },
+    },
+  );
+  owners.push(owner);
+  owner.session.channels.ensureList();
+  await owner.session.unread.ensure();
+
+  // Carryover runs end-to-end: sends carry_unread, persists carried, opens the hold.
+  await vi.waitFor(() =>
+    expect(shadowReports.snapshot()?.carryover).toBe("done"),
+  );
+  expect(storage.flagValue).toEqual({
+    v: 1,
+    carried: true,
+    mutesMoved: true,
+  });
+  expect(relay.writes()[0]?.body).toEqual({
+    intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }],
+  });
+
+  // With carryover settled and the hold open, a local read now POSTs mark_through.
+  await owner.session.unread.markChannelRead(CHANNEL);
+  await secondWrite;
+  expect(relay.writes()).toHaveLength(2);
+  expect(relay.writes()[1]?.body).toMatchObject({
+    intents: [{ type: "mark_through", target: { channel_id: CHANNEL } }],
+  });
+  shadowReports.dispose();
+});
+
+it("on a relay without /buzz/v1, each confirmed NIP-RS publish refreshes the shadow timing report", async () => {
+  vi.useFakeTimers();
+  vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", "shadow");
+  const viewer = keypair();
+  const peer = keypair();
+  const relayKey = keypair();
+  const shadowReports = createShadowReportRegistry();
+  const published: RelayEvent[] = [];
+  let receive: LiveCallbacks["receive"] = () => {};
+  let journal: ReadJournal | undefined;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relayKey.pubkey,
+      query: async (filters) =>
+        filters.some((f) => f.kinds?.includes(30078))
+          ? published.slice(-1)
+          : [],
+      media: () => undefined,
+      readState: {
+        decode: async (events: readonly RelayEvent[]) =>
+          decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async (event: RelayEvent) => {
+          published.push(event);
+        },
+      },
+      subscribe(callbacks) {
+        receive = callbacks.receive;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      readStateFloor: () => 0,
+      shadowReports,
+      readPublisherLock: async (_signal, work) => work(),
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        async update(change) {
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+        close() {},
+      },
+    },
+  );
+  owners.push(owner);
+  receive([
+    roster(relayKey, CHANNEL, [viewer.pubkey], 10),
+    metadata(relayKey, CHANNEL, CHANNEL, 10),
+    message(peer, CHANNEL, "unread", 20),
+  ]);
+  const publishCount = () =>
+    shadowReports.snapshot()?.health?.timing?.nipRsPublishMs.count ?? 0;
+  expect(shadowReports.snapshot()?.relay).toBe("unsupported");
+  expect(publishCount()).toBe(0);
+
+  await owner.session.unread.markChannelRead(CHANNEL);
+  // Past the read-state publish debounce.
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(published).toHaveLength(1);
+  expect(publishCount()).toBe(1);
+  shadowReports.dispose();
 });

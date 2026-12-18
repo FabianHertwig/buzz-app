@@ -228,6 +228,17 @@ describe("bounded visibility recovery", () => {
     h.owner.dispose();
   });
 
+  it("keeps the hidden list when a refresh without a record changes nothing", async () => {
+    const h = harness();
+    const lifecycle = h.owner.capability;
+    await lifecycle.refreshVisibility();
+    const hidden = lifecycle.snapshot().hidden;
+    await lifecycle.refreshVisibility();
+    expect(lifecycle.snapshot()).toEqual({ status: "ready", hidden: [] });
+    expect(lifecycle.snapshot().hidden).toBe(hidden);
+    h.owner.dispose();
+  });
+
   it("exhausts four reads, then surfaces an error a manual retry can clear", async () => {
     const h = harness();
     const lifecycle = h.owner.capability;

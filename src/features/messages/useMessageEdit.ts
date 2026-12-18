@@ -9,6 +9,8 @@ import {
 import type { ChannelMessage } from "../relay/contracts";
 import type { OutgoingEvent } from "../relay/outbox";
 import type { ComposerSession } from "./composer-session";
+import { composerMarkdown } from "./composer-markdown";
+import type { MentionDraft } from "./mention-draft";
 
 /** The outbox entry is an event of `kind` aimed at message `id`. */
 const targets = (item: OutgoingEvent, kind: number, id: string) =>
@@ -122,19 +124,20 @@ export function useMessageEdit(session: ComposerSession, restore: () => void) {
     error: error ?? delivery?.error,
     close,
     clearError: () => setError(undefined),
-    start(
-      row: ChannelMessage,
-      normalize: (body: string) => string = (body) => body,
-    ) {
+    /** Opens `row` as the editor draft `open` makes of its text. Saving that
+     * draft unchanged sends nothing. */
+    start(row: ChannelMessage, open: (body: string) => MentionDraft) {
       setTarget(row);
       setError(undefined);
-      const body = messageEditText(
-        row,
-        session.profiles.snapshot(),
-        session.agentLibrary.snapshot().identities,
+      const draft = open(
+        messageEditText(
+          row,
+          session.profiles.snapshot(),
+          session.agentLibrary.snapshot().identities,
+        ),
       );
-      initial.current = normalize(body);
-      return body;
+      initial.current = composerMarkdown(draft);
+      return draft;
     },
     startDraft(draft: DraftMessageEdit) {
       setTarget(draft);

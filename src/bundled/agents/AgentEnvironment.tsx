@@ -1,5 +1,12 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { DotsThreeIcon, PlusIcon } from "../../shared/design-system/icons";
 import { Badge } from "../../shared/design-system/ui/Badge";
 import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
@@ -16,6 +23,8 @@ import {
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { useAgentSaveState } from "../../features/agents/AgentSaveButton";
+import { AgentsContext } from "../../features/agents/react";
+import type { RegisteredAgentType } from "../../features/agents/service";
 import { SettingsSectionLink } from "../../features/navigation/SettingsSectionLink";
 import {
   awaitingRestart,
@@ -25,9 +34,27 @@ import {
 } from "./agent-env";
 import styles from "./AgentEnvironment.module.css";
 
-type Status = { names: string[]; saved?: boolean };
+type Status = {
+  names: string[];
+  saved?: boolean;
+  unshared?: boolean;
+  savedFor?: string;
+};
 /** The one row open for editing: a saved name to replace, or a new one. */
 type Draft = { replacing?: string; name: string; value: string };
+
+const noSubscribe = () => () => {};
+const EMPTY_TYPES: readonly RegisteredAgentType[] = [];
+const noTypes = () => EMPTY_TYPES;
+
+function pluginLabel(
+  pluginId: string | undefined,
+  types: readonly RegisteredAgentType[],
+) {
+  if (!pluginId) return undefined;
+  const prefix = `${pluginId}/`;
+  return types.find((type) => type.key.startsWith(prefix))?.title ?? pluginId;
+}
 
 // One set of tracks for every row, so the columns line up: the name takes
 // the room, Value fits the Saved pill and the actions fit the ⋯ menu.
@@ -37,12 +64,22 @@ const ROW =
 type Props =
   | {
       agent: string;
+      /** Display title of the agent's current harness, for unshared-list notices. */
+      harnessTitle?: string | undefined;
+      /** Plugin id of the agent's current harness, checked by native on every mutation. */
+      harnessPlugin: string;
       /** Stops the agent's processes, so its next turn starts with the list. */
       restartAgent: () => Promise<void>;
       /** Opens a Settings section, for the link to the device-wide list. */
       openSettings?: ((section: string) => void) | undefined;
     }
-  | { agent?: undefined; restartAgent?: undefined; openSettings?: undefined };
+  | {
+      agent?: undefined;
+      harnessTitle?: undefined;
+      harnessPlugin?: undefined;
+      restartAgent?: undefined;
+      openSettings?: undefined;
+    };
 
 const AGENT_WORDS = {
   restart: "Restart agent",
@@ -62,13 +99,27 @@ const DEVICE_WORDS = {
 /** Variables one local agent starts with, or without `agent` every local
  * agent on this device, held natively in the OS credential store. Values are
  * never read back. */
-export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
+export function AgentEnvironment({
+  agent,
+  harnessTitle,
+  harnessPlugin,
+  restartAgent,
+  openSettings,
+}: Props) {
   // Every local agent restarts with the page, which ends its processes.
   const run = restartAgent ?? (async () => window.location.reload());
   const words = agent ? AGENT_WORDS : DEVICE_WORDS;
+  const agents = useContext(AgentsContext);
+  const types = useSyncExternalStore(
+    agents?.subscribe ?? noSubscribe,
+    agents?.types ?? noTypes,
+    noTypes,
+  );
   // Names also on the device list, which this agent's values override.
   const [device, setDevice] = useState<readonly string[]>([]);
   const [names, setNames] = useState<string[] | undefined>();
+  const [unshared, setUnshared] = useState(false);
+  const [savedFor, setSavedFor] = useState<string | undefined>();
   const [draft, setDraft] = useState<Draft | undefined>();
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | undefined>();
@@ -90,6 +141,8 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
       (status) => {
         if (!status) return;
         setNames(status.names);
+        setUnshared(Boolean(status.unshared));
+        setSavedFor(status.savedFor);
         // Saved since this page loaded, so running agents may have the old list.
         // Only the device list: an agent's own restart never clears this flag.
         if (status.saved && !agent) setSaved(true);
@@ -129,20 +182,42 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
   const write = async (
     rows: { name: string; value: string | null }[],
     done: string,
+    share = false,
   ) => {
     setPending(true);
     setError(undefined);
     try {
-      await invoke("agent_env_set", { agent, rows });
+      await invoke("agent_env_set", {
+        agent,
+        rows,
+        ...(agent ? { expectedOwner: harnessPlugin } : {}),
+        ...(share ? { share: true } : {}),
+      });
       // Stored now, even if the reload below fails.
       if (agent) awaitingRestart.add(agent);
       else deviceEnvSaved.dispatchEvent(new Event("saved"));
       setSaved(true);
-      setNames((await invoke<Status>("agent_env_status", { agent })).names);
+      const next = await invoke<Status>("agent_env_status", { agent });
+      setNames(next.names);
+      setUnshared(Boolean(next.unshared));
+      setSavedFor(next.savedFor);
       setDraft(undefined);
       notify(done, "success");
     } catch (reason) {
       setError(String(reason));
+      // Refresh native state in case the list saved before the owner tag failed.
+      try {
+        const status = await invoke<Status | null>("agent_env_status", {
+          agent,
+        });
+        if (status) {
+          setNames(status.names);
+          setUnshared(Boolean(status.unshared));
+          setSavedFor(status.savedFor);
+        }
+      } catch (refreshReason) {
+        setError(`${String(reason)} (${String(refreshReason)})`);
+      }
       // Outlives this editor, so a save that fails after Settings closes is
       // still said; fixed text, never a name or value.
       notify("Couldn't save environment variables", "error");
@@ -235,6 +310,16 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
       </span>
     </form>
   );
+  const withheld = Boolean(agent && unshared && names.length > 0);
+  const targetHarness = harnessTitle ?? "this harness";
+  const previousHarness = pluginLabel(savedFor, types);
+  const shareWithCurrent = () =>
+    void write(
+      names.map((name) => ({ name, value: null })),
+      "Shared",
+      true,
+    );
+  const clearList = () => void write([], "Cleared");
   return (
     <div className="mt-section-gap">
       <InlineHeader
@@ -256,7 +341,7 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
         actions={
           <Button
             size="sm"
-            disabled={locked || !!draft}
+            disabled={locked || !!draft || withheld}
             onClick={() => setDraft({ name: "", value: "" })}
           >
             <PlusIcon size={17} aria-hidden="true" />
@@ -264,6 +349,38 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
           </Button>
         }
       />
+      {withheld && (
+        <div className="mb-2">
+          <SettingsGroup>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <p role="status" className="m-0 text-body-sm">
+                {previousHarness
+                  ? `Saved for ${previousHarness}, not shared with ${targetHarness}.`
+                  : `Saved for another harness, not shared with ${targetHarness}.`}
+              </p>
+              <span className="flex items-center gap-1">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={locked}
+                  onClick={clearList}
+                >
+                  Clear list
+                </Button>
+                <Button
+                  size="sm"
+                  variant="prominent"
+                  disabled={locked}
+                  loading={pending}
+                  onClick={shareWithCurrent}
+                >
+                  Share with {targetHarness}
+                </Button>
+              </span>
+            </div>
+          </SettingsGroup>
+        </div>
+      )}
       <SettingsGroup>
         {names.length === 0 && !draft ? (
           <p className="m-0 px-3 py-4 text-center text-body-sm text-subtle">
@@ -288,7 +405,7 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
                 <span className="truncate font-mono text-body-sm" title={name}>
                   {name}
                 </span>
-                {hasName(device, name) && (
+                {!withheld && hasName(device, name) && (
                   <span className="truncate text-caption text-subtle">
                     Overrides the device-wide value
                   </span>
@@ -296,7 +413,13 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
               </span>
               <span>
                 <Badge>
-                  <span aria-hidden="true">•••••• </span>Saved
+                  {withheld ? (
+                    "Not shared"
+                  ) : (
+                    <>
+                      <span aria-hidden="true">•••••• </span>Saved
+                    </>
+                  )}
                 </Badge>
               </span>
               <span className="flex justify-end">
@@ -307,7 +430,7 @@ export function AgentEnvironment({ agent, restartAgent, openSettings }: Props) {
                         aria-label={`${name} actions`}
                         title={`${name} actions`}
                         icon={<DotsThreeIcon size={16} aria-hidden="true" />}
-                        disabled={locked || !!draft}
+                        disabled={locked || !!draft || withheld}
                       />
                     }
                   />

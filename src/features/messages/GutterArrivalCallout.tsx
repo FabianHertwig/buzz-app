@@ -10,11 +10,7 @@ import { createPortal } from "react-dom";
 import type { Contribution } from "../../plugins/contributions";
 import { avatarMedia } from "../../shared/avatar-source";
 import { PaperclipIcon } from "../../shared/design-system/icons";
-import {
-  behindActiveOverlay,
-  behindModal,
-  observeOverlays,
-} from "../../shared/design-system/overlayLayer";
+import { observeOverlays } from "../../shared/design-system/overlayLayer";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import type { GutterMark } from "../conversation/contracts";
@@ -24,6 +20,7 @@ import {
 } from "../conversation/GutterMark";
 import type { ChannelMessage, Profile } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
+import { effectiveMessageAuthor, isVerifiedRelay } from "./activity-groups";
 import {
   ARRIVAL_VISIBLE_BURST_ITEMS,
   arrivalThumbnailUrl,
@@ -101,6 +98,7 @@ export function GutterArrivalCallout({
     width: number;
     height: number;
   } | null>(null);
+  const scrollBehindSheets = useRef<Element[]>([]);
   const positionRef = useRef<() => void>(() => {});
 
   const syncRim = useCallback(
@@ -167,12 +165,18 @@ export function GutterArrivalCallout({
     const scrollerRect = scroller?.getBoundingClientRect();
     const boundaryRect = boundary?.getBoundingClientRect();
 
-    // Hide when the anchor mark has scrolled out of the visible scroller.
+    const sheetTop = Math.min(
+      ...scrollBehindSheets.current.map(
+        (sheet) => sheet.getBoundingClientRect().top,
+      ),
+    );
+    // A pending bottom scroll can bring the mark back into view next frame.
     if (
-      scrollerRect &&
-      scrollerRect.height > 0 &&
-      (anchorRect.bottom < scrollerRect.top + 2 ||
-        anchorRect.top > scrollerRect.bottom + 8)
+      anchorRect.bottom > sheetTop ||
+      (scrollerRect &&
+        scrollerRect.height > 0 &&
+        (anchorRect.bottom < scrollerRect.top + 2 ||
+          anchorRect.top > scrollerRect.bottom + 8))
     ) {
       positioner.dataset.anchorHidden = "";
       return;
@@ -193,10 +197,7 @@ export function GutterArrivalCallout({
 
     if (side === "left") {
       const left = Math.round(anchorRect.right + SIDE_OFFSET);
-      const available = Math.max(
-        160,
-        Math.floor(boundRight - left - EDGE_INSET),
-      );
+      const available = Math.max(0, Math.floor(boundRight - left - EDGE_INSET));
       positioner.style.left = `${left}px`;
       positioner.style.right = "auto";
       positioner.style.setProperty("--available-width", `${available}px`);
@@ -205,7 +206,7 @@ export function GutterArrivalCallout({
         window.innerWidth - anchorRect.left + SIDE_OFFSET,
       );
       const available = Math.max(
-        160,
+        0,
         Math.floor(anchorRect.left - SIDE_OFFSET - boundLeft - EDGE_INSET),
       );
       positioner.style.left = "auto";
@@ -215,7 +216,7 @@ export function GutterArrivalCallout({
 
     const cardHeight = card.offsetHeight || 56;
     const topLimit = viewportTop + TOP_INSET;
-    const bottomLimit = viewportBottom - EDGE_INSET;
+    const bottomLimit = Math.min(viewportBottom, sheetTop) - EDGE_INSET;
     let desiredTop = anchorRect.top;
     if (bottomLimit > topLimit && desiredTop + cardHeight > bottomLimit) {
       desiredTop = bottomLimit - cardHeight;
@@ -238,44 +239,73 @@ export function GutterArrivalCallout({
   onDismissRef.current = onDismiss;
   const interactiveRef = useRef(interactive);
   interactiveRef.current = interactive;
+  const anchorRefLatest = useRef(anchorRef);
+  anchorRefLatest.current = anchorRef;
 
+  const hasRows = rows.length > 0;
   // Promote to the top layer and dismiss/hide when the owning pane is concealed
   // (e.g. inactive tab under inert/aria-hidden) or covered by an active overlay.
-  // Keep this effect independent of callback identity and interactive state so
-  // timeline rerenders (phase changes, pause toggles, burst appends) never call
-  // hidePopover() on an open popover and steal keyboard focus out of the card.
+  // Keep this effect independent of callback identity, interactive state, and
+  // anchorRef swaps (such as a mixed run merging or splitting seams) so
+  // timeline rerenders never call hidePopover() on an open popover and steal
+  // focus from the card.
   useLayoutEffect(() => {
+    if (!hasRows) return;
     const positioner = positionerRef.current;
     if (!positioner) return;
+    const resize =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => positionRef.current())
+        : undefined;
     const update = () => {
-      const anchor = anchorRef.current;
-      if (anchor && !isGutterPaneVisible(anchor)) {
+      const anchor = anchorRefLatest.current.current;
+      const sheets: Element[] = [];
+      if (
+        anchor &&
+        !isGutterPaneVisible(anchor, (sheet) => sheets.push(sheet))
+      ) {
         positioner.hidePopover?.();
         if (interactiveRef.current) onDismissRef.current();
         return;
       }
-      if (anchor && behindActiveOverlay(anchor, positioner)) {
-        positioner.hidePopover?.();
-      } else {
-        try {
-          if (!positioner.matches?.(":popover-open"))
-            positioner.showPopover?.();
-        } catch {
-          positioner.showPopover?.();
+      try {
+        if (!positioner.matches?.(":popover-open")) positioner.showPopover?.();
+      } catch {
+        positioner.showPopover?.();
+      }
+      if (
+        sheets.length !== scrollBehindSheets.current.length ||
+        sheets.some(
+          (sheet, index) => sheet !== scrollBehindSheets.current[index],
+        )
+      ) {
+        resize?.disconnect();
+        scrollBehindSheets.current = sheets;
+        for (const sheet of sheets) {
+          resize?.observe(sheet);
+          // ComposerSheet scales from its bottom edge without resizing.
+          for (const animation of sheet.getAnimations?.() ?? []) {
+            animation.addEventListener("finish", () => positionRef.current(), {
+              once: true,
+            });
+          }
         }
+        positionRef.current();
       }
     };
     update();
     const stopObserving = observeOverlays(update);
     return () => {
       stopObserving();
+      resize?.disconnect();
+      scrollBehindSheets.current = [];
       try {
         positioner.hidePopover?.();
       } catch {
         /* Already closed or detached. */
       }
     };
-  }, [anchorRef]);
+  }, [hasRows]);
 
   // Track anchor, card size, Virtua item displacement, scroller scroll, and resize.
   useLayoutEffect(() => {
@@ -428,18 +458,14 @@ export function GutterArrivalCallout({
         return;
       const positioner = positionerRef.current;
       const card = cardRef.current;
-      const anchor = anchorRef.current;
+      const anchor = anchorRefLatest.current.current;
       if (!card || !positioner || positioner.hasAttribute("data-anchor-hidden"))
         return;
       const activeEl = document.activeElement;
       const focusInCard = !!activeEl && card.contains(activeEl);
       const focusOnMark = !!activeEl && !!anchor?.contains(activeEl);
       if (!focusInCard && !focusOnMark) return;
-      if (
-        anchor &&
-        (behindModal(anchor) || behindActiveOverlay(anchor, positioner))
-      )
-        return;
+      if (!isGutterPaneVisible(anchor)) return;
       event.preventDefault();
       event.stopPropagation();
       if (focusInCard) anchor?.focus({ preventScroll: true });
@@ -447,7 +473,7 @@ export function GutterArrivalCallout({
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [interactive, anchorRef]);
+  }, [interactive]);
 
   const visible = rows.slice(-ARRIVAL_VISIBLE_BURST_ITEMS);
   const visibleIdsKey = visible.map((row) => row.id).join("\0");
@@ -493,28 +519,32 @@ export function GutterArrivalCallout({
       fallbackAnchor?: HTMLButtonElement | null,
     ) => {
       const currentCard = cardRef.current ?? fallbackCard;
-      const currentAnchor = anchorRef.current ?? fallbackAnchor;
-      if (
-        currentCard &&
+      const currentAnchor = anchorRefLatest.current.current ?? fallbackAnchor;
+      const ownedFocus =
         typeof document !== "undefined" &&
-        currentCard.contains(document.activeElement) &&
+        ((!!currentCard && currentCard.contains(document.activeElement)) ||
+          (!!focusedItemIdRef.current &&
+            (!document.activeElement ||
+              document.activeElement === document.body)));
+      if (
+        ownedFocus &&
         currentAnchor?.isConnected &&
         isGutterPaneVisible(currentAnchor)
       ) {
+        focusedItemIdRef.current = null;
         currentAnchor.focus({ preventScroll: true });
       }
     };
-    if (!interactive) {
+    if (!interactive || !hasRows) {
       restoreToMark();
       return;
     }
     const card = cardRef.current;
-    const anchor = anchorRef.current;
+    const anchor = anchorRefLatest.current.current;
     return () => {
       restoreToMark(card, anchor);
     };
-  }, [interactive, anchorRef]);
-
+  }, [interactive, hasRows]);
   // Clear card hover/focus pause flags scoped to this version if this callout
   // unmounts or transitions out of interactive state while hovered/focused.
   useEffect(
@@ -531,11 +561,13 @@ export function GutterArrivalCallout({
   if (!rows.length || typeof document === "undefined") return null;
 
   const hiddenCount = Math.max(0, rows.length - visible.length);
-  const name = (row: ChannelMessage) =>
-    resolveName(
-      row.authorId,
-      profiles.get(row.authorId)?.name ?? row.authorId.slice(0, 10),
+  const name = (row: ChannelMessage) => {
+    const authorId = effectiveMessageAuthor(row);
+    return resolveName(
+      authorId,
+      profiles.get(authorId)?.name ?? authorId.slice(0, 10),
     );
+  };
   const firstVisible = visible[0];
   const groupLabel =
     rows.length === 1 && firstVisible
@@ -651,13 +683,16 @@ export function GutterArrivalCallout({
         )}
         {visible.map((row) => {
           const mark = matchingGutterMark(contributions, row);
+          const relayed = isVerifiedRelay(row);
+          const authorId = effectiveMessageAuthor(row);
           const authorName = name(row);
           const info = describeArrivalPreview(row);
           const kindLabel = mark?.title ?? "Thread";
           const thumbUrl = arrivalThumbnailUrl(row, session.media);
           const isAgent =
-            agentPubkeys.has(row.authorId) ||
-            !!profiles.get(row.authorId)?.isAgent;
+            !!row.relayedFrom?.verified ||
+            agentPubkeys.has(authorId) ||
+            !!profiles.get(authorId)?.isAgent;
           const hasSecondLineMeta =
             !info.full && (!!info.excerpt || row.attachments.length > 0);
           return (
@@ -669,11 +704,15 @@ export function GutterArrivalCallout({
               data-arrival-mode={info.full ? "full" : "bounded"}
               tabIndex={-1}
               className={styles.arrivalItem}
-              aria-label={`${mark?.open ? mark.title : "Open thread"}: ${info.title} by ${authorName}`}
+              aria-label={
+                relayed
+                  ? `${mark?.open ? mark.title : "Show message"}: ${authorName}: ${info.title}`
+                  : `${mark?.open ? mark.title : "Open thread"}: ${info.title} by ${authorName}`
+              }
               onClick={() => {
                 if (!interactive) return;
                 // Thread navigation remembers the opener for return focus.
-                anchorRef.current?.focus({ preventScroll: true });
+                if (!relayed) anchorRef.current?.focus({ preventScroll: true });
                 onDismiss();
                 onOpenRow(row);
               }}
@@ -684,18 +723,20 @@ export function GutterArrivalCallout({
                   fallback={authorName}
                   size="tiny"
                   src={avatarMedia(
-                    profiles.get(row.authorId)?.picture,
+                    profiles.get(authorId)?.picture,
                     session.media,
                   )}
                   shape={isAgent ? "squircle" : "circle"}
                 />
                 <span className={styles.arrivalAuthor}>{authorName}</span>
-                <span className={styles.arrivalKind}>
-                  <span className={styles.arrivalKindIcon} aria-hidden="true">
-                    <GutterMarkBadge mark={mark} />
+                {(!relayed || mark) && (
+                  <span className={styles.arrivalKind}>
+                    <span className={styles.arrivalKindIcon} aria-hidden="true">
+                      <GutterMarkBadge mark={mark} />
+                    </span>
+                    <span>{kindLabel}</span>
                   </span>
-                  <span>{kindLabel}</span>
-                </span>
+                )}
                 {hasSecondLineMeta && (
                   <span className={styles.arrivalTitleClamp}>{info.title}</span>
                 )}

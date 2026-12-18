@@ -57,6 +57,7 @@ export const MembershipRow = memo(function MembershipRow({
         profiles,
         viewer,
         resolveName,
+        agentPubkeys,
       );
   return (
     <div
@@ -98,7 +99,7 @@ export const MembershipRow = memo(function MembershipRow({
         </span>
         <p title={title || undefined}>
           {parts.map((part, index) => {
-            const key = `${index}:${part.id ?? ""}:${part.text}`;
+            const key = `${index}:${part.eventId ?? ""}:${part.id ?? ""}:${part.text}`;
             if (part.preview) {
               const { label, members } = part.preview;
               return (
@@ -145,6 +146,8 @@ export const MembershipRow = memo(function MembershipRow({
               <button
                 key={key}
                 type="button"
+                data-membership-profile={part.id}
+                data-membership-event={part.eventId}
                 className={`${referenceStyles.link} ${styles.membershipName}`}
                 aria-label={
                   part.id === viewer

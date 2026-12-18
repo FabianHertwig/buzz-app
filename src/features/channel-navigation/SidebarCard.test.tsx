@@ -3272,16 +3272,23 @@ it("honors relay activity row state for thread needs-you cues and Next unread wh
     {
       readStateFloor: () => 0,
       activityMode: "on",
-      activityStorage: memoryStorage({
-        v: 1,
-        marker: "100.5",
-        rows: [
-          conversationRow(channelId, { unread: true, preview: rootB.id }),
-          threadRow(rootA.id, channelId, { unread: false }),
-          threadRow(rootB.id, channelId, { unread: true, preview: replyB.id }),
-        ],
-        totals: totals({ channel: 1, thread: 1 }),
-      }),
+      activityStorage: memoryStorage(
+        {
+          v: 1,
+          marker: "100.5",
+          rows: [
+            conversationRow(channelId, { unread: true, preview: rootB.id }),
+            threadRow(rootA.id, channelId, { unread: false }),
+            threadRow(rootB.id, channelId, {
+              unread: true,
+              preview: replyB.id,
+            }),
+          ],
+          totals: totals({ channel: 1, thread: 1 }),
+        },
+        // Relay rows show only once the one-time carryover has landed.
+        { v: 1, carried: true, mutesMoved: true },
+      ),
       readPublisherLock: async (_signal, work) => work(),
       readStateStorage: {
         capture: async () => structuredClone(journal),

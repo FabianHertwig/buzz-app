@@ -1,4 +1,9 @@
 import {
+  inlineMarketplaceSlug,
+  legacyPublisherMarketplaceTarget,
+  marketplaceRoute,
+} from "../features/marketplace/publisher-catalog";
+import {
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -34,27 +39,45 @@ import {
 
 const channelsKey = "buzz.channels/channels";
 
-export type PluginPageTab = "all" | "installed";
+export type PluginPageTab = "all" | "installed" | "core" | "marketplace";
+
 export function pluginPageTab(target: OpenTarget): PluginPageTab {
-  if (target.kind === "settings" && target.section === "plugins") {
-    const params = target.route?.params;
+  if (target.kind !== "settings" || target.section !== "plugins") return "all";
+  const params = target.route?.params;
+  if (params && typeof params === "object" && "pluginTab" in params) {
     if (
-      params &&
-      typeof params === "object" &&
-      "pluginTab" in params &&
-      params.pluginTab === "installed"
+      params.pluginTab === "installed" ||
+      params.pluginTab === "core" ||
+      params.pluginTab === "marketplace"
     )
       return params.pluginTab;
   }
   return "all";
 }
-export function pluginPageRoute(tab: PluginPageTab, category?: string | null) {
-  if (tab === "all" && !category) return;
-  return {
-    version: 1,
-    params: { pluginTab: tab, ...(category && { category }) },
-  } as const;
+
+export function pluginPageRoute(tab: PluginPageTab) {
+  if (tab === "all") return undefined;
+  if (tab !== "marketplace")
+    return { version: 1, params: { pluginTab: tab } } as const;
+  return marketplaceTabRoute(marketplaceRoute(null), tab);
 }
+
+export function marketplaceTabRoute<
+  Route extends ReturnType<typeof marketplaceRoute>,
+>(route: Route, tab: PluginPageTab) {
+  return tab === "marketplace"
+    ? { ...route, params: { ...route.params, pluginTab: tab } }
+    : route;
+}
+
+export function linkedPluginOverview(target: OpenTarget) {
+  if (target.kind !== "settings" || target.section !== "plugins") return;
+  const slug = inlineMarketplaceSlug(target);
+  if (slug) return { slug };
+  const source = target.route ? undefined : target.pluginImport;
+  return source && "url" in source ? { source } : undefined;
+}
+
 const isMessageLink = (target: OpenTarget) =>
   target.kind === "conversation" && !!target.messageLink;
 /** Presentation-only lease for an already-confirmed Settings departure. */
@@ -159,7 +182,12 @@ export function useAppNavigation(
   const lastNonSettings = useRef<
     { target: OpenTarget; entryId: string } | undefined
   >(undefined);
-  if (target.kind !== "settings")
+  const publisherLink = useMemo(
+    () => legacyPublisherMarketplaceTarget(target),
+    [target],
+  );
+  const visited = publisherLink ?? target;
+  if (visited.kind !== "settings")
     lastNonSettings.current = {
       target: state.attempt.address
         ? withoutJoin(state.attempt.address)
@@ -174,18 +202,19 @@ export function useAppNavigation(
   if (lastVisit.current.id !== state.entry.id) {
     const previous = lastVisit.current;
     if (
-      target.kind === "settings" &&
-      target.section !== "plugins" &&
+      visited.kind === "settings" &&
+      (visited.section !== "plugins" || linkedPluginOverview(visited)) &&
       !state.attempt.traversal
     ) {
       const opener =
         previous.target.kind === "settings" &&
-        previous.target.section === "plugins"
+        previous.target.section === "plugins" &&
+        !linkedPluginOverview(previous.target)
           ? previous.target
           : settingsOpeners.current.get(previous.id);
       if (opener) settingsOpeners.current.set(state.entry.id, opener);
     }
-    lastVisit.current = { id: state.entry.id, target };
+    lastVisit.current = { id: state.entry.id, target: visited };
   }
   const scope = "scope" in target ? target.scope : undefined;
   const pageKey =
@@ -214,7 +243,10 @@ export function useAppNavigation(
     (client.selected === null || client.selected === departure.communityId);
   let failure: OpenFailure | undefined;
   const legacyHome = target.kind === "home";
-  const legacyPage = useMemo(() => legacyPageTarget(target), [target]);
+  const legacyPage = useMemo(
+    () => publisherLink ?? legacyPageTarget(target),
+    [publisherLink, target],
+  );
   const legacyMessagesSettings =
     settings && target.section === "buzz.channels/messages";
   let waiting =
@@ -344,8 +376,14 @@ export function useAppNavigation(
     failure,
   ]);
   const owner = useMemo(
-    () => ({ attempt: state.attempt, page, waiting, failure }),
-    [state.attempt, page, waiting, failure],
+    () => ({
+      attempt: state.attempt,
+      page,
+      community: client.selected,
+      waiting,
+      failure,
+    }),
+    [state.attempt, page, client.selected, waiting, failure],
   );
   // The page's request reaches only its subscribers, not the whole shell.
   const [presented] = useState(() => {
@@ -640,14 +678,35 @@ export function useAppNavigation(
     retained && !retained.presentation.request.signal.aborted
       ? retained.presentation.request
       : undefined;
-  const requestFor = (presentation: ReturnType<typeof presented.get>) =>
+  // A new visit to the page on screen leaves the page its last request, already
+  // withdrawn, until the layout effect above presents the next one in the same
+  // commit: the page renders once for the visit, not first without a request.
+  const handingOver = (
+    presentation: NonNullable<ReturnType<typeof presented.get>>,
+  ) =>
+    !settings &&
+    !waiting &&
+    !failure &&
+    !!page &&
+    presentation.owner.page === page &&
+    presentation.owner.community === client.selected &&
+    !projection &&
+    !retained?.projection &&
+    !parkedWorkspace &&
+    !restoringWorkspace;
+  const requestFor = (
+    presentation: ReturnType<typeof presented.get>,
+    sameInstance = false,
+  ) =>
     presentation?.owner === owner
       ? presentation.request
       : join && settings && !waiting && !failure
         ? settingsBeneath(settingsView.current, state.attempt)
         : !settings && sameWorkspaceVisit
           ? retainedRequest
-          : undefined;
+          : sameInstance && presentation && handingOver(presentation)
+            ? presentation.request
+            : undefined;
   const workspacePage = covered
     ? retainedRequest && retained?.owner.page
     : page;
@@ -659,7 +718,8 @@ export function useAppNavigation(
     covered && retainedRequest ? retained?.projection : projection;
   const workspaceRequestFor = (
     presentation: ReturnType<typeof presented.get>,
-  ) => (covered ? retainedRequest : requestFor(presentation));
+    sameInstance = false,
+  ) => (covered ? retainedRequest : requestFor(presentation, sameInstance));
   useEffect(() => {
     if (state.attempt.signal.aborted) return;
     if (failure) {
@@ -773,6 +833,7 @@ export function useAppNavigation(
     pages,
     page,
     presented,
+    pluginsOpener: settingsOpeners.current.get(state.entry.id),
     requestFor,
     workspaceRequestFor,
     select,
@@ -835,6 +896,23 @@ export function useAppNavigation(
       const { pluginImport: _pluginImport, ...settings } = current;
       navigation.dismiss([request.entryId], settings);
     },
+    dismissMarketplaceProduct(request: PageNavigation | undefined) {
+      const current = request?.target;
+      if (
+        !request ||
+        current?.kind !== "settings" ||
+        current.section !== "plugins"
+      )
+        return;
+      const { pluginImport: _pluginImport, ...settings } = current;
+      navigation.dismiss([request.entryId], {
+        ...settings,
+        route: marketplaceTabRoute(
+          marketplaceRoute(null),
+          pluginPageTab(current),
+        ),
+      });
+    },
     dismissPluginDetails(request: PageNavigation | undefined) {
       const current = request?.target;
       if (!request || current?.kind !== "settings" || !current.pluginId) return;
@@ -850,6 +928,7 @@ export function useAppNavigation(
     leaveSettings() {
       const current = navigation.snapshot().entry.target;
       if (current.kind !== "settings") return;
+      const closingOverview = linkedPluginOverview(current);
       const selectedClient = services.communities.snapshot();
       const here =
         selectedClient.viewer && selectedClient.selected
@@ -864,8 +943,10 @@ export function useAppNavigation(
         navigation.dismiss(
           (target) =>
             target.kind === "settings" &&
-            target.section !== "plugins" &&
-            settingsDialogKey(target, here) === dialogKey,
+            (closingOverview
+              ? !!linkedPluginOverview(target)
+              : target.section !== "plugins" &&
+                settingsDialogKey(target, here) === dialogKey),
           fallback,
         );
       const opener =

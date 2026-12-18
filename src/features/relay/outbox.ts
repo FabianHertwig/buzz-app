@@ -54,8 +54,7 @@ export type OutgoingEvent = Readonly<{
   /** Sent with a caller hold. Once restored, only a retry that passes a new
    * hold can publish it. */
   held?: true;
-  /** Sent with `sendWaiting`: its checks before publication wait for the
-   * relay, on every attempt. */
+  /** The send's checks before publication wait for the relay on each attempt. */
   waits?: true;
   /** Local turn authorization, saved with the send for retry. */
   missingFolderFallback?: MissingFolderFallback;
@@ -128,11 +127,22 @@ export interface Outbox {
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ): string;
-  /** Settles once the save of a send queued in this window has finished:
-   * resolved when it is in storage, rejected when the save failed. A send
-   * queued earlier, or unknown here, resolves at once.
-   * Older hosts may omit this method. */
-  saved?(id: string): Promise<void>;
+  /** `sendHeld` with a receipt for this event's initial local journal write.
+   * `persisted` resolves when the write commits and rejects if the save
+   * fails. It does not wait for signing, the hold, a delivery slot, or the
+   * relay. Publication and retry follow `sendHeld`. Older hosts omit this. */
+  sendHeldWithReceipt?(
+    input: OutboxInput,
+    hold: (id: string) => Promise<void>,
+    recovery?: OutboxRecovery,
+    active?: () => boolean,
+  ): Readonly<{ id: string; persisted: Promise<void> }>;
+  /** Local admission and per-attempt hold as in `sendHeldWithReceipt`.
+   * Within the event's validity window, the hold and publication checks
+   * follow `sendWaiting`: no delivery slot or publish deadline until ready,
+   * and dismissal can end the wait. A rejected hold fails the attempt.
+   * After reload, retry still requires a new hold. */
+  sendHeldWaitingWithReceipt?: NonNullable<Outbox["sendHeldWithReceipt"]>;
   /** `send`, but while the relay cannot answer the checks that precede
    * publication, such as the read that confirms the people a message
    * addresses are still members, the event stays `sending` and the checks
@@ -404,7 +414,7 @@ export function createOutbox(
     notifyListener?: (listener: () => void) => void;
     /** Read-only pre-dispatch work under the attempt deadline. The returned
      * synchronous check runs with no await between it and publisher entry.
-     * `waits` is true for a `sendWaiting` event, which repeats this work and
+     * `waits` is true for a waiting send, which repeats this work and
      * the check whenever either throws `PublishDeferred`. */
     preparePublish?: (
       event: RelayEvent,
@@ -489,7 +499,7 @@ export function createOutbox(
     controller?: AbortController;
     /** Waiting on `holdPublish`, or for a slot after it, without using one. */
     held?: true;
-    /** A `sendWaiting` attempt that has not reached the publisher. It has no
+    /** A waiting send that has not reached the publisher. It has no
      * deadline, and a dismissal ends it. */
     waiting?: true;
   };
@@ -575,8 +585,6 @@ export function createOutbox(
   // Each save writes every visible record, so a later success also saves the
   // operations an earlier failure left only in memory.
   let savesPending = 0;
-  /** The save of each send queued here, until it settles. */
-  const saves = new Map<string, Promise<void>>();
   let saveFailed = false;
   const ownership = new Map<string, Promise<void>>();
   function locked<T>(id: string, run: () => Promise<T>): Promise<T> {
@@ -1069,8 +1077,7 @@ export function createOutbox(
       if (closed || signal.aborted || !find(id)) return;
       const callerHold = sendHolds.get(id);
       if (callerHold) {
-        // Spends this attempt's deadline, and ends before `holdPublish` can
-        // hand a starting chat's message to local agents.
+        // Finish the caller's hold before a starting chat can hear the send.
         attempt.held = true;
         pumpDeliveries();
         await Promise.race([callerHold(id), aborted]);
@@ -1451,12 +1458,8 @@ export function createOutbox(
     });
     // Count the send from now: its save starts only once storage is ready.
     savesPending++;
-    const saving = intent.then(() => {});
-    saving.catch(() => {});
-    saves.set(event.id, saving);
     const counted = () => {
       savesPending--;
-      if (saves.get(event.id) === saving) saves.delete(event.id);
     };
     void intent.then(counted, counted);
     void intent.catch(() => {
@@ -1509,6 +1512,18 @@ export function createOutbox(
       await run();
     });
   }
+  const sendHeldWithReceipt = (
+    input: OutboxInput,
+    hold: (id: string) => Promise<void>,
+    recovery?: OutboxRecovery,
+    active?: () => boolean,
+  ) => enqueue(input, recovery, active, { hold });
+  const sendHeldWaitingWithReceipt: typeof sendHeldWithReceipt = (
+    input,
+    hold,
+    recovery,
+    active,
+  ) => enqueue(input, recovery, active, { hold, waits: true });
   const unsaved = () =>
     savesPending > 0 || ((saveFailed || !!storageError) && snapshot.length > 0);
   const outbox: Outbox = Object.freeze({
@@ -1750,13 +1765,10 @@ export function createOutbox(
       recovery?: OutboxRecovery,
       active?: () => boolean,
     ) => enqueue(input, recovery, active).id,
-    sendHeld: (
-      input: OutboxInput,
-      hold: (id: string) => Promise<void>,
-      recovery?: OutboxRecovery,
-      active?: () => boolean,
-    ) => enqueue(input, recovery, active, { hold }).id,
-    saved: (id: string) => saves.get(id) ?? Promise.resolve(),
+    sendHeld: (...args: Parameters<typeof sendHeldWithReceipt>) =>
+      sendHeldWithReceipt(...args).id,
+    sendHeldWithReceipt,
+    sendHeldWaitingWithReceipt,
     sendWaiting: (
       input: OutboxInput,
       recovery?: OutboxRecovery,

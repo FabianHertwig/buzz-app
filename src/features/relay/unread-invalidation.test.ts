@@ -426,7 +426,7 @@ it.each(["deny", "omit", "all"] as const)(
         discovery.retain(new Set(), discovery.rosterVersions());
       else discovery.denyAll();
       expect(discovery.canAccess(channel.id)).toBe(false);
-      discovery.resume(channel.id, details);
+      discovery.resumeAccepted(channel.id, [details]);
       const preview = discovery.get(channel.id);
       assert(preview);
       expect(preview.members).toContain(viewer);

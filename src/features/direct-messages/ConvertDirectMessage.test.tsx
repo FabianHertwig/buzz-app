@@ -112,6 +112,20 @@ function setup(
   // A held send: queued now, published only once its hold resolves.
   const held: { input: EventTemplate; published: boolean }[] = [];
   const dismiss = vi.fn(async (_id: string) => {});
+  const sendHeld = (
+    input: EventTemplate,
+    hold: (id: string) => Promise<void>,
+  ) => {
+    const entry = { input, published: false };
+    const id = `held-${held.push(entry) - 1}`;
+    void hold(id).then(
+      () => {
+        entry.published = true;
+      },
+      () => {},
+    );
+    return id;
+  };
   const outbox = {
     supports: () => true,
     ready: async () => {},
@@ -122,18 +136,15 @@ function setup(
         event: { ...input, id: `held-${index}`, pubkey: viewer },
       })),
     send,
-    sendHeld: (input: EventTemplate, hold: (id: string) => Promise<void>) => {
-      const entry = { input, published: false };
-      const id = `held-${held.push(entry) - 1}`;
-      void hold(id).then(
-        () => {
-          entry.published = true;
-        },
-        () => {},
-      );
-      return id;
-    },
-    ...(saving ? { saved: () => saving } : {}),
+    sendHeld,
+    ...(saving
+      ? {
+          sendHeldWithReceipt: (
+            input: EventTemplate,
+            hold: (id: string) => Promise<void>,
+          ) => ({ id: sendHeld(input, hold), persisted: saving }),
+        }
+      : {}),
     retry: vi.fn(),
     dismiss,
   };

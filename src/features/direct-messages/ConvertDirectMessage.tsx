@@ -157,18 +157,17 @@ export function ConvertDirectMessage({
           refuse = () => reject(new Error("Not converted."));
         });
         confirmed.catch(() => {});
+        const template = conversionNotice(id, command, channelName);
+        const receipt = outbox.sendHeldWithReceipt?.(template, () => confirmed);
         notice.current = {
-          id: outbox.sendHeld(
-            conversionNotice(id, command, channelName),
-            () => confirmed,
-          ),
+          id: receipt?.id ?? outbox.sendHeld(template, () => confirmed),
           release,
           refuse,
         };
         // In storage before the conversion is published, so stopping in
         // between cannot lose the explanation. A device that cannot save
         // still converts; its notice then lives only as long as this window.
-        await outbox.saved?.(notice.current.id).catch(() => {});
+        await receipt?.persisted.catch(() => {});
       });
       if (notice.current) notice.current.release();
       // Already converted by an earlier attempt, or a host without held sends.
