@@ -882,15 +882,61 @@ it("keeps a confirmed match when the selected relay reconnects at the deadline",
   });
 });
 
-it("opens an incoming link here at once when no other community can answer either", async () => {
+it.each<[string, Community]>([
+  ["disconnected", { channels: ["general"], session: "disconnected" }],
+  ["signed out", { channels: ["general"], session: "signed-out" }],
+  ["without a session", { held: false, noRoom: true }],
+])(
+  "opens an incoming link here at once when the other community is %s",
+  async (_case, other) => {
+    vi.useFakeTimers();
+    const r = routing({
+      [here]: { channels: ["general"], session: "disconnected" },
+      [there]: other,
+    });
+    r.links.route(href, scope, r.local, { recover: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.local).toHaveBeenCalledOnce();
+    expect(r.reads).toEqual([]);
+    expect(r.notices.snapshot()).toBeUndefined();
+  },
+);
+
+it("keeps an incoming link retryable when a held community's roster is still loading", async () => {
   vi.useFakeTimers();
-  const r = routing({
-    [here]: { channels: ["general"], session: "disconnected" },
-    [there]: { channels: ["general"], session: "disconnected" },
+  const fixture = routing({
+    [here]: { session: "disconnected" },
+    [there]: { list: "loading", channels: ["general"], answer: "found" },
   });
-  r.links.route(href, scope, r.local, { recover: true });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(r.local).toHaveBeenCalledOnce();
-  expect(r.reads).toEqual([]);
-  expect(r.notices.snapshot()).toBeUndefined();
+  expect(
+    fixture.links.route(href, scope, fixture.local, { recover: true }),
+  ).toBe(true);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(fixture.local).not.toHaveBeenCalled();
+  expect(fixture.notices.snapshot()).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(fixture.reads).toEqual([]);
+  expect(fixture.notices.snapshot()).toMatchObject({
+    kind: "unchecked",
+    retry: expect.any(Function),
+  });
+  expect(fixture.local).not.toHaveBeenCalled();
+});
+
+it("keeps an incoming link retryable when the selected roster delays a reachable community", async () => {
+  vi.useFakeTimers();
+  const fixture = routing({
+    [here]: { list: "loading" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  expect(
+    fixture.links.route(href, scope, fixture.local, { recover: true }),
+  ).toBe(true);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(fixture.reads).toEqual([]);
+  expect(fixture.notices.snapshot()).toMatchObject({
+    kind: "unchecked",
+    retry: expect.any(Function),
+  });
+  expect(fixture.local).not.toHaveBeenCalled();
 });

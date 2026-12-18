@@ -44,8 +44,9 @@ export type LinkLookup = Readonly<{
   /** Communities whose sign-in ended, this one first when it did: of the
    * others, only unchecked ones. */
   signIn: readonly string[];
-  /** Of the unchecked, the ones whose exact read began but didn't answer:
-   * reachable, they may still hold the message. */
+  /** Of the unchecked, the ones a held, usable session could still answer
+   * for: a read that began and didn't answer, or a roster or read the
+   * deadline overtook. They may hold the message. */
   unanswered?: readonly string[];
 }>;
 
@@ -315,6 +316,8 @@ export function lookUpLink(
         if (state === "unlisted") continue;
         unchecked.push(key);
         const session = usable(relay);
+        if (session && (state === "listed" || state === "waiting"))
+          unanswered.push(key);
         if (state === "listed" && session && !late) {
           pending = true;
           answers.set(key, "reading");
