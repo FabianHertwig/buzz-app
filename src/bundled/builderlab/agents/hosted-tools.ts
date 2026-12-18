@@ -166,7 +166,7 @@ export function createHostedTools(
         if (
           key.startsWith(`${agent.key}:`) &&
           state.signal === active.signal &&
-          state.claim.deadline > now
+          state.claim.deadline > performance.now()
         )
           return true;
       const connection = relay.snapshot();
@@ -204,7 +204,10 @@ export function createHostedTools(
           return;
         } catch (error) {
           signal.throwIfAborted();
-          if (!isRetryableAgentRead(error) || Date.now() >= claim.deadline)
+          if (
+            !isRetryableAgentRead(error) ||
+            performance.now() >= claim.deadline
+          )
             throw error;
         }
         await sleep(delay, signal);
@@ -256,7 +259,7 @@ export function createHostedTools(
       active: NonNullable<typeof scope>,
     ) {
       const { claim, signal } = state;
-      const left = claim.deadline - Date.now();
+      const left = claim.deadline - performance.now();
       // Stopped, or timed out at Beekeeper, while it waited: the tool must
       // not act for a call that is over.
       if (signal.aborted || left <= 0) return;

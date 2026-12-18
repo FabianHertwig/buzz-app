@@ -76,8 +76,8 @@ export type ToolCallClaim = Readonly<{
   name: string;
   args: Readonly<Record<string, unknown>>;
   lease: string;
-  /** When Beekeeper stops offering the call, in Unix milliseconds on this
-   * device's clock when the reply gave the time left. */
+  /** When Beekeeper stops offering the call, as a `performance.now()` time:
+   * a change of the device's clock during the call does not move it. */
   deadline: number;
   leaseExpiresAt: number;
 }>;
@@ -855,7 +855,7 @@ export function createAgentClient(
       signal: AbortSignal,
     ): Promise<ToolCallClaim | undefined> {
       const community = communityOrigin(agent.community);
-      const asked = Date.now();
+      const asked = performance.now();
       const { claim } = await request(
         "claim-hosted-review-call",
         { community, pubkey: agent.pubkey, claim_id: claimId },
@@ -892,10 +892,11 @@ export function createAgentClient(
         lease: row.lease as string,
         // The time left does not depend on this device's clock agreeing with
         // Beekeeper's. Counting from before the request never overstates it.
+        // An older provider gives only the absolute time.
         deadline:
           typeof row.remaining_ms === "number"
             ? asked + Math.max(0, row.remaining_ms)
-            : row.deadline_ms,
+            : performance.now() + row.deadline_ms - Date.now(),
         leaseExpiresAt: row.lease_expires_at_ms,
       };
     },

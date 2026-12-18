@@ -22,7 +22,7 @@ const claimed = (lease: string, root: string | null = "root-1") =>
     name: "example_tool",
     args: { action: "report" },
     lease,
-    deadline: Date.now() + 120_000,
+    deadline: performance.now() + 120_000,
     leaseExpiresAt: Date.now() + 30_000,
   }) satisfies ToolCallClaim;
 
@@ -400,11 +400,14 @@ it("does not start a call that timed out, and stops a tool at the call's deadlin
       }),
   );
   h.claimToolCall
-    .mockResolvedValueOnce({ ...claimed("lease-1"), deadline: Date.now() })
+    .mockResolvedValueOnce({
+      ...claimed("lease-1"),
+      deadline: performance.now(),
+    })
     .mockResolvedValueOnce({
       ...claimed("lease-2"),
       id: "call-2",
-      deadline: Date.now() + 5000,
+      deadline: performance.now() + 5000,
     });
   const stop = h.start();
   await vi.advanceTimersByTimeAsync(0);

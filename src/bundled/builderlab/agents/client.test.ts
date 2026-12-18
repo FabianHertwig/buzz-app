@@ -1211,7 +1211,7 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
     name: "example_tool",
     args: { action: "report" },
     lease: "lease-1",
-    deadline: 1800000120000,
+    deadline: expect.any(Number),
     leaseExpiresAt: 1800000030000,
   });
   expect(sent()).toEqual([
@@ -1227,10 +1227,20 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
   vi.mocked(h.host.request).mockResolvedValueOnce(
     response({ claim: { ...claim, deadline_ms: 1, remaining_ms: 90_000 } }),
   );
-  const before = Date.now();
+  const before = performance.now();
+  // The device's clock goes back an hour while the request is out.
+  const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() - 3_600_000);
   const timed = await h.client.claimToolCall(agent, "claim-4", h.signal);
+  clock.mockRestore();
   expect(timed?.deadline).toBeGreaterThanOrEqual(before + 90_000);
-  expect(timed?.deadline).toBeLessThanOrEqual(Date.now() + 90_000);
+  expect(timed?.deadline).toBeLessThanOrEqual(performance.now() + 90_000);
+  // An older provider gives only the absolute time.
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({ claim: { ...claim, deadline_ms: Date.now() + 60_000 } }),
+  );
+  const dated = await h.client.claimToolCall(agent, "claim-5", h.signal);
+  expect(dated?.deadline).toBeGreaterThan(performance.now() + 59_000);
+  expect(dated?.deadline).toBeLessThanOrEqual(performance.now() + 60_000);
   vi.mocked(h.host.request).mockResolvedValueOnce(response({ claim: null }));
   expect(await h.client.claimToolCall(agent, "claim-2", h.signal)).toBe(
     undefined,
