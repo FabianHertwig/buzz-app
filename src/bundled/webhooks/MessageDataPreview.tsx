@@ -26,6 +26,18 @@ function samplePayload(provider: string) {
         },
       },
     };
+  if (provider === "buildkite")
+    return {
+      event: "build.finished",
+      pipeline: { id: "pipeline-1", name: "Example", slug: "example" },
+      build: {
+        id: "build-42",
+        number: 42,
+        state: "failed",
+        branch: "main",
+        web_url: "https://example.org/builds/42",
+      },
+    };
   if (provider === "github")
     return {
       action: "opened",

@@ -580,6 +580,7 @@ function Form({
         ? (next?.name ?? "")
         : current,
     );
+    if (next?.provider !== providerId) setSecret("");
     setProviderId(next?.provider ?? "");
     setExpressions(defaults ?? DEFAULT_EXPRESSIONS);
     setBehaviour(defaults?.behaviour ?? "new_message");
@@ -767,7 +768,11 @@ function Form({
           {provider.secret === "required" ? (
             <Field
               label="Signing secret"
-              description={`The secret you set in ${provider.name}'s webhook settings. It can't be read back.`}
+              description={
+                providerId === "buildkite"
+                  ? "Paste the webhook token from Buildkite. Choose HMAC signatures and select only build.finished for the pipelines you want."
+                  : `The secret you set in ${provider.name}'s webhook settings. It can't be read back.`
+              }
             >
               <Input
                 type="password"

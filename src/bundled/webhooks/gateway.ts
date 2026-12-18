@@ -167,6 +167,7 @@ export function isVendor(provider: WebhookGatewayProvider) {
 export const PROVIDERS: readonly WebhookGatewayProvider[] = [
   { provider: "pagerduty", name: "PagerDuty", secret: "optional" },
   { provider: "github", name: "GitHub", secret: "required" },
+  { provider: "buildkite", name: "Buildkite", secret: "required" },
   { provider: "internal", name: "Custom", secret: "optional" },
 ];
 
@@ -251,6 +252,17 @@ export const PAGERDUTY_CARD_LAYOUT = `{
 export const PROVIDER_DEFAULTS: Readonly<
   Record<string, Expressions & { behaviour: UpdateBehaviour }>
 > = {
+  buildkite: {
+    channel: "",
+    message: `'Build ' + (has(payload.pipeline.name) ? payload.pipeline.name : payload.pipeline.slug)
+      + (has(payload.build.number) ? ' #' + string(payload.build.number) : '')
+      + ' ' + (has(payload.build.blocked) && payload.build.blocked ? 'blocked' : payload.build.state)
+      + (has(payload.build.branch) ? ' on ' + payload.build.branch : '')
+      + (has(payload.build.web_url) ? '\\n' + payload.build.web_url : '')`,
+    messageData: "",
+    groupId: "",
+    behaviour: "new_message",
+  },
   internal: {
     channel: DEFAULT_CHANNEL_EXPRESSION,
     message: "payload.message",

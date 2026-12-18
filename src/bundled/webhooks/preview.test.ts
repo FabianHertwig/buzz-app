@@ -25,6 +25,13 @@ it("evaluates nested GitHub numbers as CEL integers and rejects mixed arithmetic
 
 it("builds event.type from the provider’s delivery metadata", () => {
   const expression = 'has(event.type) ? event.type : "Unknown"';
+  expect(
+    evaluatePreview({
+      provider: "buildkite",
+      sample: '{"event":"build.finished"}',
+      expression,
+    }),
+  ).toEqual({ messageData: '"build.finished"' });
   const github = { provider: "github", githubEvent: "issues", expression };
   expect(evaluatePreview({ ...github, sample: '{"action":"closed"}' })).toEqual(
     { messageData: '"issues.closed"' },

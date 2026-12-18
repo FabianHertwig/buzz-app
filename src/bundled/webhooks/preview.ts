@@ -44,13 +44,15 @@ function sampleEvent(
   payload: unknown,
 ) {
   const body = payload as {
-    event?: { event_type?: unknown };
+    event?: string | { event_type?: unknown };
     action?: unknown;
   } | null;
-  if (provider === "pagerduty") {
+  if (provider === "pagerduty" && typeof body?.event !== "string") {
     const type = body?.event?.event_type;
     if (typeof type === "string") return { provider, type };
   }
+  if (provider === "buildkite" && body?.event === "build.finished")
+    return { provider, type: body.event };
   if (provider === "internal") return { provider, type: "webhook" };
   if (provider === "github") {
     if (!/^[a-z0-9_]{1,64}$/.test(githubEvent))
