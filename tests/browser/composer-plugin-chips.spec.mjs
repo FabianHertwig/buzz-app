@@ -8,6 +8,12 @@ test.use({ pluginFixtures: true, enabledPlugins: ["fixture.chips"] });
 // A draft's plugin chips sit in a row above its text, never in it.
 const draftRow = (page) => page.locator("[data-composer-dock]");
 
+// True when an open popover sits wholly above the chip it opened from.
+const above = async (popover, chip) => {
+  const [p, c] = [await popover.boundingBox(), await chip.boundingBox()];
+  return !!p && !!c && p.y + p.height <= c.y;
+};
+
 // True when a sent message draws the chip before its text.
 const chipBeforeText = (chip, text) =>
   chip.evaluate((node, words) => {
@@ -149,6 +155,16 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
   expect(await chipBeforeText(sentChip, "Please review")).toBe(true);
   await sentChip.click();
   const readOnly = page.getByRole("dialog", { name: "Launch plan v2" });
+  // It opens above the chip, leaving the message's text in view.
+  await expect.poll(() => above(readOnly, sentChip)).toBe(true);
+  expect(
+    await above(
+      readOnly,
+      page
+        .locator("[data-channel-timeline]")
+        .getByText("Please review", { exact: true }),
+    ),
+  ).toBe(true);
   await expect(readOnly.locator("[data-plan-item]")).toHaveText([
     "Ship the revised launch plan",
     "Publish the release notes",
@@ -222,6 +238,7 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
   expect(await chipBeforeText(sentChip, "Here is my review")).toBe(true);
   await sentChip.click();
   const readOnly = page.getByRole("dialog", { name: "Comments" });
+  await expect.poll(() => above(readOnly, sentChip)).toBe(true);
   await expect(readOnly.locator("[data-comment-item]")).toHaveCount(2);
   await expect(readOnly.getByRole("button")).toHaveCount(0);
 });

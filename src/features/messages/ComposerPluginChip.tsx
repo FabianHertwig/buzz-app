@@ -157,6 +157,10 @@ export function PluginChip({
       <PopoverPopup
         ref={popup}
         aria-label={token.label}
+        // Above the chip, in the draft and in a sent message alike, so a
+        // sent message's list never covers its text; below only when there
+        // is no room above.
+        side="top"
         // The list takes focus, never a remove control.
         initialFocus={popup}
         // In the draft, focus bound for the chip goes on to the text after
