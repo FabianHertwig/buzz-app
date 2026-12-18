@@ -38,6 +38,10 @@ import { createRelaySession } from "../src/features/relay/session.ts";
 import { isRetryableRead } from "../src/features/relay/read-retry.ts";
 import { feedbackEvent } from "../src/features/relay/product-feedback.ts";
 import { archiveRequestTemplate } from "../src/features/relay/identity-archive-protocol.ts";
+import {
+  conversionNoticeTemplate,
+  directMessageConversionTemplate,
+} from "../src/features/relay/channel-details-protocol.ts";
 import { docTemplate } from "../src/bundled/docs/model.ts";
 
 // Only wall time is controlled. Real timers/performance.now still exercise HTTP admission.
@@ -4286,6 +4290,37 @@ test("details routes are narrow, require the live owner, and do not widen lifecy
     expect((await h.post("publish", reopened)).status).toBe(400);
     await transport.channelDetails.publish(reopened, signal);
     expect(h.publications).toHaveLength(6);
+    // A conversion carries the signer's own notice, with its text as signed.
+    const viewerKey = new Uint8Array(32);
+    viewerKey[31] = 7;
+    const converts = (by, change = (notice) => notice) =>
+      directMessageConversionTemplate(
+        template.tags[0][1],
+        "launch",
+        change(
+          finalizeEvent(
+            conversionNoticeTemplate(template.tags[0][1], "launch"),
+            by,
+          ),
+        ),
+      );
+    const own = converts(viewerKey);
+    const ownSigned = await transport.channelDetails.sign(own, signal);
+    expect(ownSigned).toMatchObject(own);
+    for (const invalid of [
+      converts(new Uint8Array(32).fill(5)),
+      converts(viewerKey, (notice) => ({ ...notice, content: "Altered" })),
+    ]) {
+      expect((await h.post("channel-details-sign", invalid)).status).toBe(400);
+      expect(
+        (
+          await h.post(
+            "channel-details-publish",
+            finalizeEvent(structuredClone(invalid), viewerKey),
+          )
+        ).status,
+      ).toBe(400);
+    }
     const foreign = finalizeEvent(
       structuredClone(template),
       new Uint8Array(32).fill(5),

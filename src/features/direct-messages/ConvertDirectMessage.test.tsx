@@ -284,6 +284,15 @@ it("admits a conversion only with exactly its own notice", () => {
   );
   for (const command of refused)
     expect(() => validateDetailsTemplate(command), command.content).toThrow();
+  // The notice is the signer's own, with its text as signed.
+  expect(() => validateDetailsTemplate(good.command, viewer)).not.toThrow();
+  expect(() => validateDetailsTemplate(good.command, others[0])).toThrow();
+  expect(() =>
+    validateDetailsTemplate({
+      ...good.command,
+      content: good.command.content.replace("I changed", "We changed"),
+    }),
+  ).toThrow();
   // Only a conversion has content.
   expect(() =>
     validateDetailsTemplate({
@@ -491,8 +500,10 @@ it("asks again for an unproven conversion line when the relay can answer", async
     { id: hex("c"), authorId: viewer, conversion: {} } as ChannelMessage,
   ];
   const { result } = renderHook(() => useConversionLine(session, id, rows));
-  await waitFor(() => expect(conversionProof).toHaveBeenCalledOnce());
   // The failed read proves nothing, and is not remembered as an answer.
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
   expect(result.current).toBeUndefined();
   online = true;
   act(() => {

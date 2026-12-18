@@ -3645,7 +3645,7 @@ export function relayBrokerPlugin({
               }
             } else if (details) {
               try {
-                validateDetailsTemplate(filters);
+                validateDetailsTemplate(filters, viewer);
               } catch {
                 return json(res, 400, {
                   error: "Invalid channel details command",

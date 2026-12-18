@@ -214,6 +214,15 @@ fn member_signer_mismatch(event: &EventTemplate, viewer: &str) -> bool {
     tag(event, 1, "p") == Some(viewer)
         || ownership_transfer(event).is_some_and(|owner| owner != viewer)
 }
+/// A conversion carries its signer's own notice, nobody else's. Checked when
+/// signing and again when publishing.
+fn notice_signer_mismatch(event: &EventTemplate, viewer: &str) -> bool {
+    !event.content.is_empty()
+        && serde_json::from_str::<Value>(&event.content)
+            .ok()
+            .and_then(|notice| Some(notice.get("pubkey")?.as_str()? != viewer))
+            .unwrap_or(true)
+}
 fn valid(route: &str, event: &EventTemplate) -> bool {
     match route {
         "channel-details" => details(event),
@@ -232,14 +241,7 @@ fn validate(route: &str, event: &Value, viewer: Option<&str>) -> Result<EventTem
         || viewer.is_some_and(|v| event.get("pubkey").and_then(Value::as_str) != Some(v))
         || (route == "member-administration"
             && viewer.is_some_and(|v| member_signer_mismatch(&parsed, v)))
-        // A conversion carries its signer's own notice, nobody else's.
-        || (!parsed.content.is_empty()
-            && viewer.is_some_and(|v| {
-                serde_json::from_str::<Value>(&parsed.content)
-                    .ok()
-                    .and_then(|notice| Some(notice.get("pubkey")?.as_str()? != v))
-                    .unwrap_or(true)
-            }))
+        || viewer.is_some_and(|v| notice_signer_mismatch(&parsed, v))
     {
         return Err("Invalid channel lifecycle command".into());
     }
@@ -258,8 +260,12 @@ pub(crate) async fn relay_channel_sign(
 ) -> Result<Value> {
     origin(&community)?;
     let parsed = validate(&route, &event, None)?;
-    if route == "member-administration" && member_signer_mismatch(&parsed, &host.viewer().await?) {
+    let viewer = host.viewer().await?;
+    if route == "member-administration" && member_signer_mismatch(&parsed, &viewer) {
         return Err("Invalid member administration command".into());
+    }
+    if notice_signer_mismatch(&parsed, &viewer) {
+        return Err("Invalid channel lifecycle command".into());
     }
     host.sign(parsed).await
 }
@@ -397,6 +403,16 @@ mod tests {
                 &converts(&other, other["id"].as_str().unwrap())
             ));
         }
+        // The notice is the signer's own, at signing and at publishing.
+        let viewer = good["pubkey"].as_str().unwrap();
+        assert!(!notice_signer_mismatch(&conversion, viewer));
+        assert!(notice_signer_mismatch(&conversion, &"f".repeat(64)));
+        let unsigned = serde_json::to_value(copy(&conversion)).unwrap();
+        assert!(validate("channel-details", &unsigned, None).is_ok());
+        let signed =
+            tauri::async_runtime::block_on(IdentityHost::fixture().sign(copy(&conversion)))
+                .unwrap();
+        assert!(validate("channel-details", &signed, Some(viewer)).is_ok());
         let mut event = conversion;
         event.tags.push(vec!["visibility".into(), "open".into()]);
         assert!(!valid("channel-details", &event));

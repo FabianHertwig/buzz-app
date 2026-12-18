@@ -1,4 +1,4 @@
-import type { Event, EventTemplate } from "nostr-tools";
+import { verifyEvent, type Event, type EventTemplate } from "nostr-tools";
 import type { RelayEvent } from "./events.ts";
 import type { ChannelSummary } from "./contracts.ts";
 import {
@@ -266,8 +266,9 @@ export function conversionNoticeTemplate(
 }
 
 /** The signed notice a conversion command carries in its content: a plain
- * message in the same channel, by `signer` when given, naming the same
- * channel name and nothing else. Throws when it is anything more. */
+ * message in the same channel, validly signed, by `signer` when given,
+ * naming the same channel name and nothing else. Throws when it is anything
+ * more. */
 export function embeddedConversionNotice(
   event: Pick<EventTemplate, "content" | "tags">,
   signer?: string,
@@ -302,7 +303,9 @@ export function embeddedConversionNotice(
         ["h", event.tags[0]?.[1]],
         ["conversion", event.tags[1]?.[1]],
       ]) ||
-    event.tags[4]?.[1] !== notice.id
+    event.tags[4]?.[1] !== notice.id ||
+    // The id and signature are the notice's own: no altered text.
+    !verifyEvent({ ...notice })
   )
     throw new Error("Invalid channel details command.");
   return notice;
@@ -397,8 +400,13 @@ function parseDetailsTtl(value: string | undefined): number | undefined {
   return Number(value);
 }
 
-/** Separate from lifecycle and outbox admission. Admits only explicit open/private visibility. */
-export function validateDetailsTemplate(event: EventTemplate): void {
+/** Separate from lifecycle and outbox admission. Admits only explicit open/private visibility.
+ * `signer` is who signs, or signed, the command: a conversion carries only
+ * that person's own notice. */
+export function validateDetailsTemplate(
+  event: EventTemplate,
+  signer?: string,
+): void {
   if (
     event?.kind !== 9002 ||
     typeof event.content !== "string" ||
@@ -428,7 +436,7 @@ export function validateDetailsTemplate(event: EventTemplate): void {
       event.tags[4]?.[0] !== "e"
     )
       throw new Error("Invalid channel details command.");
-    embeddedConversionNotice(event);
+    embeddedConversionNotice(event, signer);
     lifecycleChannelId(event.tags[0]?.[1] ?? "");
     validateDetailsDraft({
       name: event.tags[1]?.[1] ?? "",

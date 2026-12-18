@@ -757,7 +757,9 @@ export async function connectNativeTransport(
       "channel-lifecycle",
       validateLifecycleTemplate,
     ),
-    channelDetails: commandWriter("channel-details", validateDetailsTemplate),
+    channelDetails: commandWriter("channel-details", (event) =>
+      validateDetailsTemplate(event, transport.viewer),
+    ),
     memberAdministration: {
       ...memberAdministrationWriter,
       ...(soloMemberRoleUpdates
