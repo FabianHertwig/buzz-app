@@ -16,6 +16,12 @@ import {
   type SnapshotRead,
 } from "./agent-config-artifacts";
 
+/** Fields to clear before signing a copy of another member's settings. */
+export const CLEAR_OWNER_SETTINGS = {
+  mcpServers: undefined,
+  sharedChannels: undefined,
+} as const;
+
 export type WriteDeps = Readonly<{
   /** Who signs: over another member's revision, a save drops the MCP
    * server list it carries unless it brings its own, so the owner never
@@ -199,7 +205,7 @@ export function createConfigWriter(deps: WriteDeps) {
               ? fields
               : // Never sign another member's server list or let them opt
                 // the owner into minimizing messages on an unrelated save.
-                { mcpServers: undefined, sharedChannels: undefined, ...fields },
+                { ...CLEAR_OWNER_SETTINGS, ...fields },
           ),
           ...(head ? { op: "update", prev: head.id } : { op: "create" }),
           extra: carried(head, extra),

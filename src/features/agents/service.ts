@@ -5266,9 +5266,10 @@ export class AgentsService extends Service implements Agents {
     if (!identity || !agent || !type || identity.protection)
       throw new Error("This agent's settings aren't available here");
     this.refuseUnfinishedRemoval(key);
+    const base = agent.configBase?.settings;
     // A previously synced agent keeps its settings head even after moving
     // to a harness without its own synced fields.
-    if (!type.syncedSettings && agent.configBase?.settings === undefined) {
+    if (!type.syncedSettings && base === undefined) {
       // Local harnesses share the home record across membership keys.
       await this.change(identity.pubkey, (saved) => {
         const record = saved ?? this.settingsOf(identity);
@@ -5280,7 +5281,6 @@ export class AgentsService extends Service implements Agents {
       return;
     }
     const live = this.communityConfigs.get(this.configHome(identity));
-    const base = agent.configBase?.settings;
     if (!live || !base || agent.configProblem)
       throw new Error(
         agent.configProblem ?? "Connect and sync this agent's settings first",

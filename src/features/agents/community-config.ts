@@ -37,6 +37,7 @@ import {
   createConfigSync,
 } from "./config-sync";
 import {
+  CLEAR_OWNER_SETTINGS,
   type ConfigWriter,
   createConfigWriter,
   headFields,
@@ -486,9 +487,7 @@ export function agentConfigs(
     const body = JSON.parse(head.content) as Record<string, unknown>;
     await writer.save(
       local,
-      head.pubkey === owner
-        ? body
-        : { ...body, mcpServers: undefined, sharedChannels: undefined },
+      head.pubkey === owner ? body : { ...body, ...CLEAR_OWNER_SETTINGS },
       null,
     );
   }
