@@ -201,6 +201,34 @@ export function createDeviceSettings<const K extends string>(
   }
   // Added settings come checked and frozen from `addedSetting`. As a backstop,
   // one never replaces a definition here or an earlier one with its key.
+  // Every subscription's joins in one synchronous task share one budget,
+  // renewed after the task, so a plugin that adds a setting on every join
+  // can't make subscriptions restart each other's rounds and hang the window.
+  // Each round is one pass over the sources, so the budget sits far above
+  // what plugins starting together use (one round per registration per
+  // subscription). Once it runs out, no subscription joins settings added
+  // later in that task, legitimate ones included, until the next change
+  // after it.
+  const JOIN_ROUNDS = 1000;
+  let roundsLeft = JOIN_ROUNDS;
+  let renewing = false;
+  const spendRound = () => {
+    if (!renewing) {
+      renewing = true;
+      queueMicrotask(() => {
+        renewing = false;
+        roundsLeft = JOIN_ROUNDS;
+      });
+    }
+    if (roundsLeft-- > 0) return true;
+    if (roundsLeft === -1)
+      report(
+        new Error(
+          `Buzz settings kept changing while joining their sources; stopped after ${JOIN_ROUNDS} rounds`,
+        ),
+      );
+    return false;
+  };
   const current = (): Map<string, Entry<K>> => {
     if (!added) return byKey;
     const all = new Map(byKey);
@@ -309,31 +337,23 @@ export function createDeviceSettings<const K extends string>(
         for (const stop of stops) stopSafely(stop);
       };
       // Added settings can change while a join runs, when a source's
-      // listener registers one: never join inside a join, join again after.
+      // listener registers one: never join inside a join, join again after,
+      // and tell the listener only once the join is done, so what it reads
+      // then is what it will hear about.
       let joining = false;
       let stale = false;
-      const refresh = () => {
-        if (joining) {
-          stale = true;
-          return;
-        }
+      let untold = false;
+      // `first`: a new subscription always joins once, so Buzz's own
+      // settings are heard even when the budget is spent.
+      const refresh = (first = false) => {
         joining = true;
         try {
-          // Settled plugins stop adding within a few rounds; one that adds
-          // on every join would otherwise hang every setting here.
-          for (let round = 0; ; round++) {
+          do {
+            if (first) first = false;
+            else if (!spendRound()) break;
             stale = false;
             join();
-            if (!stale || !live) break;
-            if (round === 99) {
-              report(
-                new Error(
-                  "Buzz settings kept changing while joining their sources; stopped after 100 rounds",
-                ),
-              );
-              break;
-            }
-          }
+          } while (stale && live);
         } finally {
           joining = false;
         }
@@ -342,20 +362,30 @@ export function createDeviceSettings<const K extends string>(
       // during it is joined too.
       const stopAdded = added?.subscribe(() => {
         if (!live) return;
+        if (joining) {
+          stale = true;
+          untold = true;
+          return;
+        }
         try {
           refresh();
         } catch (error) {
           report(error);
         }
+        untold = false;
         call();
       });
       try {
-        refresh();
+        refresh(true);
       } catch (error) {
         live = false;
         stopSafely(stopAdded);
         stopAll();
         throw error;
+      }
+      if (untold) {
+        untold = false;
+        call();
       }
       return () => {
         if (!live) return;

@@ -305,13 +305,20 @@ it("hears a setting added while it joins its sources", () => {
   added.add(setting("example.a", true));
   const settings = createDeviceSettings([size], source);
   let first = true;
+  let seen: unknown;
   const heard = vi.fn(() => {
-    if (!first) return;
-    first = false;
-    added.add(setting("example.b"));
-    announce();
+    if (first) {
+      first = false;
+      added.add(setting("example.b"));
+      announce();
+      // B changes before it is joined: the listener must still learn of it.
+      settings.set("example.b", "two");
+      return;
+    }
+    seen = settings.get("example.b").value;
   });
   const stop = settings.subscribe(heard);
+  expect(seen).toBe("two");
   expect(listeners.get("example.a")?.size).toBe(1);
   expect(listeners.get("example.b")?.size).toBe(1);
   const before = heard.mock.calls.length;
@@ -323,7 +330,7 @@ it("hears a setting added while it joins its sources", () => {
   expect(changes.size).toBe(0);
 });
 
-it("stops joining, and reports it, when added settings never settle", () => {
+it("stops joining, and reports it, when added settings never settle, across every subscription", async () => {
   const added: DeviceSetting[] = [];
   const changes = new Set<() => void>();
   const source = {
@@ -333,26 +340,50 @@ it("stops joining, and reports it, when added settings never settle", () => {
       return () => void changes.delete(listener);
     },
   };
+  const announce = () => {
+    for (const listener of [...changes]) listener();
+  };
+  const settings = createDeviceSettings([size], source);
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("reportError", undefined);
+  // Two subscriptions, each joining the other's growing backlog.
+  const stops = [settings.subscribe(() => {}), settings.subscribe(() => {})];
   // Every join of this source adds another with a fresh subscribe.
   const restless = (n: number): DeviceSetting =>
     addedSetting(`example.restless_${n}`, {
       ...fake().setting,
       subscribe: () => {
         added.push(restless(n + 1));
-        for (const listener of changes) listener();
+        announce();
         return () => {};
       },
     });
   added.push(restless(0));
-  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.stubGlobal("reportError", undefined);
-  const settings = createDeviceSettings([size], source);
-  const stop = settings.subscribe(() => {});
-  expect(reported).toHaveBeenCalledWith(
-    expect.objectContaining({ message: expect.stringContaining("100 rounds") }),
+  announce();
+  expect(added.length).toBeLessThanOrEqual(1010);
+  expect(
+    reported.mock.calls.filter(([error]) =>
+      String((error as Error)?.message).includes("1000 rounds"),
+    ),
+  ).toHaveLength(1);
+  // The budget comes back after the task: a setting added then is joined
+  // and heard.
+  added.length = 0;
+  await Promise.resolve();
+  const later = new Set<() => void>();
+  added.push(
+    addedSetting("example.later", {
+      ...fake().setting,
+      subscribe: (listener) => {
+        later.add(listener);
+        return () => void later.delete(listener);
+      },
+    }),
   );
-  expect(added.length).toBeLessThan(200);
-  stop();
+  announce();
+  expect(later.size).toBe(2);
+  for (const stop of stops) stop();
+  expect(later.size).toBe(0);
   vi.unstubAllGlobals();
   reported.mockRestore();
 });
