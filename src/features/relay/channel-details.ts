@@ -383,7 +383,10 @@ export function createChannelDetails({
       caller,
     );
   }
-  const proofs = new Map<string, Promise<ConversionProof | undefined>>();
+  // Only a found proof is remembered. A read still running belongs to the
+  // caller that asked, so cancelling it never hands the next caller a
+  // cancelled answer; a failed read or a conversion not found is asked again.
+  const proofs = new Map<string, ConversionProof>();
   let proofEpoch = 0;
   function conversionProof(
     channelId: string,
@@ -393,11 +396,11 @@ export function createChannelDetails({
     const id = lifecycleChannelId(channelId);
     const key = `${id}:${notice}`;
     const known = proofs.get(key);
-    if (known) return known;
+    if (known) return Promise.resolve(known);
     const proving = reader;
     if (!proving || !/^[0-9a-f]{64}$/.test(notice))
       return Promise.resolve(undefined);
-    const proof = owned(
+    return owned(
       id,
       async (signal) => {
         const events = await proving.read(
@@ -422,24 +425,17 @@ export function createChannelDetails({
             continue;
           try {
             // The conversion's signer wrote the message it carries.
-            if (embeddedConversionNotice(event, event.pubkey).id === notice)
-              return { by: event.pubkey, name };
+            if (embeddedConversionNotice(event, event.pubkey).id === notice) {
+              const proof = { by: event.pubkey, name };
+              proofs.set(key, proof);
+              return proof;
+            }
           } catch {}
         }
         return undefined;
       },
       caller,
     );
-    proofs.set(key, proof);
-    // Only a proof is remembered. A failed read, or a conversion not found,
-    // may be asked again.
-    proof.then(
-      (by) => {
-        if (!by) proofs.delete(key);
-      },
-      () => proofs.delete(key),
-    );
-    return proof;
   }
   const capability: ChannelDetailsCapability = Object.freeze({
     available: !!reader && !!writer,

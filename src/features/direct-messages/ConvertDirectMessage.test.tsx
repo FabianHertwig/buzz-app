@@ -514,3 +514,40 @@ it("asks again for an unproven conversion line when the relay can answer", async
     expect(result.current).toEqual({ id: hex("c"), name: "launch" }),
   );
 });
+
+it("shows the conversion line when the relay answers after a read that was cut short", async () => {
+  const { notice, command } = conversion("launch");
+  const stored = finalizeEvent(command, key);
+  let reads = 0;
+  // The first read never answers: the connection is still recovering.
+  const read = async (_: unknown, { signal }: { signal: AbortSignal }) => {
+    if (reads++) return [stored];
+    return new Promise<never>((_resolve, reject) =>
+      signal.addEventListener("abort", () => reject(signal.reason)),
+    );
+  };
+  const details = createChannelDetails({
+    reader: { read } as never,
+    viewer,
+    relayAuthor,
+    canAccess: () => true,
+    acceptDiscovery: () => {},
+  });
+  dispose.push(details.dispose);
+  const session = { channelDetails: details.capability } as Parameters<
+    typeof useConversionLine
+  >[0];
+  const rows = [
+    { id: notice.id, authorId: viewer, conversion: {} } as ChannelMessage,
+  ];
+  const { result } = renderHook(() => useConversionLine(session, id, rows));
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+  expect(result.current).toBeUndefined();
+  // The relay can answer while the first read is still waiting.
+  act(() => details.retryConversionProofs());
+  await waitFor(() =>
+    expect(result.current).toEqual({ id: notice.id, name: "launch" }),
+  );
+});
