@@ -1145,3 +1145,78 @@ it("copies a report without conversation ids or names", () => {
     },
   ]);
 });
+
+it("groups shadow reports per communityOrigin and keeps per-community health monotonic across reconnects", () => {
+  const registry = createShadowReportRegistry();
+  const makeOriginSource = (
+    communityOrigin: string,
+    relay: "unsupported" | "ready",
+    carryover: "held" | "done",
+    applied: number,
+    since: number,
+  ) => ({
+    snapshot: () => ({
+      communityOrigin,
+      mode: "shadow" as const,
+      relay,
+      carryover,
+      summary: emptyShadowSummary(),
+      ...(relay === "ready"
+        ? {
+            health: {
+              writes: {
+                applied,
+                blocked: 0,
+                invalid: 0,
+                unknown: 0,
+                held: 0,
+                dropped: 0,
+              },
+              reads: { since, fill: 1, reset: 0, failures: 0, retryAfter: 0 },
+              settleSamples: [100],
+            },
+          }
+        : {}),
+    }),
+    subscribe: () => () => {},
+  });
+
+  const stopBeta = registry.register(
+    makeOriginSource("wss://beta.example.org", "ready", "done", 10, 4),
+  );
+  const stopAlpha = registry.register(
+    makeOriginSource("wss://alpha.example.org", "unsupported", "held", 0, 0),
+  );
+
+  // Sorted deterministically by communityOrigin with independent status/carryover.
+  expect(registry.communities()).toHaveLength(2);
+  expect(registry.communities()[0]).toMatchObject({
+    communityOrigin: "wss://alpha.example.org",
+    relay: "unsupported",
+    carryover: "held",
+    health: { writes: { applied: 0 }, reads: { since: 0 } },
+  });
+  expect(registry.communities()[1]).toMatchObject({
+    communityOrigin: "wss://beta.example.org",
+    relay: "ready",
+    carryover: "done",
+    health: { writes: { applied: 10 }, reads: { since: 4 } },
+  });
+
+  // Reconnecting beta preserves beta's retired counters without bleeding into alpha.
+  stopBeta();
+  expect(registry.communities().map((c) => c.communityOrigin)).toEqual([
+    "wss://alpha.example.org",
+  ]);
+  const stopBeta2 = registry.register(
+    makeOriginSource("wss://beta.example.org", "ready", "done", 3, 2),
+  );
+  expect(registry.communities()[0]?.health.writes.applied).toBe(0);
+  expect(registry.communities()[1]?.health.writes.applied).toBe(13);
+  expect(registry.communities()[1]?.health.reads.since).toBe(6);
+
+  stopAlpha();
+  stopBeta2();
+  expect(registry.communities()).toEqual([]);
+  registry.dispose();
+});

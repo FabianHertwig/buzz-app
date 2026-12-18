@@ -5560,6 +5560,9 @@ export function createRelaySession(
           relayActivity && shadowComparer
             ? {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: relayActivity.relayStatus,
                   carryover: relayActivity.isCarried ? "done" : "held",
@@ -5595,6 +5598,9 @@ export function createRelaySession(
               }
             : {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: "unsupported",
                   carryover: "held",

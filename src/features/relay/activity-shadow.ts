@@ -294,7 +294,13 @@ export type ShadowReport = ShadowSummary &
     health: ShadowHealth;
   }>;
 
+export type ShadowCommunityReport = ShadowReport &
+  Readonly<{
+    communityOrigin?: string;
+  }>;
+
 export type ShadowSessionReport = Readonly<{
+  communityOrigin?: string;
   mode: Exclude<ActivityV1Mode, "off">;
   relay: ShadowRelayStatus;
   carryover: ShadowCarryoverStatus;
@@ -311,6 +317,8 @@ export type ShadowSessionSource = Readonly<{
 export type ShadowReportRegistry = Readonly<{
   register(source: ShadowSessionSource): () => void;
   snapshot(): ShadowReport | undefined;
+  /** Per-community shadow reports grouped by `communityOrigin` (sorted). */
+  communities(): readonly ShadowCommunityReport[];
   /** Host-only last 50 confirmed mismatches across sessions with local names. */
   recentMismatches(): readonly ShadowDiagnosticMismatch[];
   subscribe(listener: () => void): () => void;
@@ -325,68 +333,112 @@ const RELAY_PRIORITY: readonly ShadowRelayStatus[] = [
   "ready",
 ];
 
+type RetiredCounters = {
+  writes: { -readonly [K in keyof ActivityHealthSnapshot["writes"]]: number };
+  reads: { -readonly [K in keyof ActivityHealthSnapshot["reads"]]: number };
+};
+
+function createRetiredCounters(): RetiredCounters {
+  return { writes: { ...ZERO_WRITES }, reads: { ...ZERO_READS } };
+}
+
+function addRetiredHealth(
+  target: RetiredCounters,
+  health: ActivityHealthSnapshot | undefined,
+): void {
+  if (!health) return;
+  target.writes.applied += health.writes.applied;
+  target.writes.blocked += health.writes.blocked;
+  target.writes.invalid += health.writes.invalid;
+  target.writes.unknown += health.writes.unknown;
+  target.writes.dropped += health.writes.dropped;
+  // `writes.held` is a live queue-depth gauge, not a monotonic counter.
+  target.reads.since += health.reads.since;
+  target.reads.fill += health.reads.fill;
+  target.reads.reset += health.reads.reset;
+  target.reads.failures += health.reads.failures;
+  target.reads.retryAfter += health.reads.retryAfter;
+}
+
+function buildReport(
+  entries: readonly ShadowSessionReport[],
+  retired: RetiredCounters,
+): ShadowReport {
+  const supported = entries.filter((entry) => entry.relay !== "unsupported");
+  const retiredHealth: ActivityHealthSnapshot = {
+    writes: retired.writes,
+    reads: retired.reads,
+    settleSamples: [],
+  };
+  return Object.freeze({
+    mode: entries.some((entry) => entry.mode === "on") ? "on" : "shadow",
+    relay: RELAY_PRIORITY[
+      Math.max(...entries.map((entry) => RELAY_PRIORITY.indexOf(entry.relay)))
+    ] as ShadowRelayStatus,
+    carryover:
+      supported.length > 0 &&
+      supported.every((entry) => entry.carryover === "done")
+        ? "done"
+        : "held",
+    ...sumShadowSummaries(entries.map((entry) => entry.summary)),
+    health: aggregateShadowHealth([
+      retiredHealth,
+      ...entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
+    ]),
+  });
+}
+
 /** Host-side registry aggregating shadow reports across active sessions. */
 export function createShadowReportRegistry(): ShadowReportRegistry {
   let closed = false;
   const sources = new Map<ShadowSessionSource, () => void>();
   const listeners = createListeners();
-  const retiredWrites = { ...ZERO_WRITES };
-  const retiredReads = { ...ZERO_READS };
+  const retiredAll = createRetiredCounters();
+  const retiredByOrigin = new Map<string, RetiredCounters>();
   let current: ShadowReport | undefined;
+  let currentCommunities: readonly ShadowCommunityReport[] = freezeArray([]);
   let recent: readonly ShadowDiagnosticMismatch[] = freezeArray([]);
-
-  const retire = (health: ActivityHealthSnapshot | undefined) => {
-    if (!health) return;
-    retiredWrites.applied += health.writes.applied;
-    retiredWrites.blocked += health.writes.blocked;
-    retiredWrites.invalid += health.writes.invalid;
-    retiredWrites.unknown += health.writes.unknown;
-    retiredWrites.dropped += health.writes.dropped;
-    // `writes.held` is a live queue-depth gauge, not a monotonic counter.
-    retiredReads.since += health.reads.since;
-    retiredReads.fill += health.reads.fill;
-    retiredReads.reset += health.reads.reset;
-    retiredReads.failures += health.reads.failures;
-    retiredReads.retryAfter += health.reads.retryAfter;
-  };
 
   const recompute = () => {
     if (closed) return;
     const entries = [...sources.keys()].map((source) => source.snapshot());
-    const supported = entries.filter((entry) => entry.relay !== "unsupported");
-    const retiredHealth: ActivityHealthSnapshot = {
-      writes: retiredWrites,
-      reads: retiredReads,
-      settleSamples: [],
-    };
     const next: ShadowReport | undefined = entries.length
-      ? Object.freeze({
-          mode: entries.some((entry) => entry.mode === "on") ? "on" : "shadow",
-          relay: RELAY_PRIORITY[
-            Math.max(
-              ...entries.map((entry) => RELAY_PRIORITY.indexOf(entry.relay)),
-            )
-          ] as ShadowRelayStatus,
-          carryover:
-            supported.length > 0 &&
-            supported.every((entry) => entry.carryover === "done")
-              ? "done"
-              : "held",
-          ...sumShadowSummaries(entries.map((entry) => entry.summary)),
-          health: aggregateShadowHealth([
-            retiredHealth,
-            ...entries.flatMap((entry) => (entry.health ? [entry.health] : [])),
-          ]),
-        })
+      ? buildReport(entries, retiredAll)
       : undefined;
+    const grouped = new Map<string, ShadowSessionReport[]>();
+    for (const entry of entries) {
+      const origin = entry.communityOrigin ?? "";
+      const list = grouped.get(origin);
+      if (list) list.push(entry);
+      else grouped.set(origin, [entry]);
+    }
+    const nextCommunities = freezeArray(
+      [...grouped.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([origin, groupEntries]) => {
+          const base = buildReport(
+            groupEntries,
+            retiredByOrigin.get(origin) ?? createRetiredCounters(),
+          );
+          return Object.freeze(
+            origin ? { ...base, communityOrigin: origin } : { ...base },
+          );
+        }),
+    );
     const nextRecent = freezeArray(
       entries
         .flatMap((entry) => entry.recentMismatches ?? [])
         .sort((a, b) => b.at - a.at)
         .slice(0, SHADOW_RECENT_MAX),
     );
-    if (same(current, next) && same(recent, nextRecent)) return;
+    if (
+      same(current, next) &&
+      same(currentCommunities, nextCommunities) &&
+      same(recent, nextRecent)
+    )
+      return;
     current = next;
+    currentCommunities = nextCommunities;
     recent = nextRecent;
     listeners.emit();
   };
@@ -402,11 +454,24 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
         if (sources.get(source) !== stop) return;
         sources.delete(source);
         stop();
-        if (!closed) retire(source.snapshot().health);
+        if (!closed) {
+          const snap = source.snapshot();
+          addRetiredHealth(retiredAll, snap.health);
+          if (snap.health) {
+            const origin = snap.communityOrigin ?? "";
+            let bucket = retiredByOrigin.get(origin);
+            if (!bucket) {
+              bucket = createRetiredCounters();
+              retiredByOrigin.set(origin, bucket);
+            }
+            addRetiredHealth(bucket, snap.health);
+          }
+        }
         recompute();
       };
     },
     snapshot: () => current,
+    communities: () => currentCommunities,
     recentMismatches: () => recent,
     subscribe: (listener) => (closed ? () => {} : listeners.add(listener)),
     dispose() {
@@ -414,8 +479,10 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
       closed = true;
       for (const stop of sources.values()) stop();
       sources.clear();
+      retiredByOrigin.clear();
       listeners.clear();
       current = undefined;
+      currentCommunities = freezeArray([]);
       recent = freezeArray([]);
     },
   };

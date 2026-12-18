@@ -87,6 +87,7 @@ function makeSession(
     withActivityApi?: boolean;
     flag?: string;
     loadRoster?: boolean;
+    scope?: string;
   },
 ) {
   vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", options.flag ?? "shadow");
@@ -128,6 +129,7 @@ function makeSession(
     {
       viewer: viewer.pubkey,
       relayAuthor: relayKey.pubkey,
+      ...(options.scope ? { scope: options.scope } : {}),
       query: async () => channelEvents,
       media: () => undefined,
       ...(options.withActivityApi === false ? {} : { activityApi: relay.host }),
@@ -304,6 +306,7 @@ it("hides shadow diagnostics from external plugins while exposing a frozen read-
   expect(externalProxy?.quietAgents).toBeUndefined();
   expect(externalProxy?.contributions).toBeUndefined();
   expect(externalProxy?.shadow).toBeUndefined();
+  expect(externalProxy?.shadowCommunities).toBeUndefined();
   expect(externalProxy?.subscribeShadow).toBeUndefined();
 
   // Even clearing pluginOwner via ctx.extend cannot bypass positive bundled provenance.
@@ -314,6 +317,7 @@ it("hides shadow diagnostics from external plugins while exposing a frozen read-
     | (BundledUnread & Record<string, unknown>)
     | undefined;
   expect(forgedProxy?.shadow).toBeUndefined();
+  expect(forgedProxy?.shadowCommunities).toBeUndefined();
   expect(forgedProxy?.subscribeShadow).toBeUndefined();
 
   const proxy = scopes.get("example.bundled")?.reflect.get("unread") as
@@ -337,14 +341,45 @@ it("hides shadow diagnostics from external plugins while exposing a frozen read-
     channelId: CHANNEL,
     flag: "shadow",
     withActivityApi: false,
+    scope: "wss://alpha.example.org",
+  });
+  const secondSession = makeSession(shadowReports, {
+    channelId: DM,
+    channelKind: "dm",
+    flag: "shadow",
+    scope: "wss://beta.example.org",
   });
   const report = proxy?.shadow();
-  expect(report?.relay).toBe("unsupported");
+  expect(report?.relay).toBe("ready");
+  assertOnlyEnumsAndNumbers(report);
   expect(() => {
-    (report as { relay: string }).relay = "ready";
+    (report as { relay: string }).relay = "unsupported";
+  }).toThrow(TypeError);
+
+  const communities = proxy?.shadowCommunities();
+  expect(communities).toHaveLength(2);
+  expect(Object.isFrozen(communities)).toBe(true);
+  expect(communities?.[0]).toMatchObject({
+    communityOrigin: "wss://alpha.example.org",
+    mode: "shadow",
+    relay: "unsupported",
+    carryover: "held",
+  });
+  expect(communities?.[1]).toMatchObject({
+    communityOrigin: "wss://beta.example.org",
+    mode: "shadow",
+    relay: "ready",
+  });
+  expect(() => {
+    (communities?.[0] as { relay: string }).relay = "ready";
   }).toThrow(TypeError);
 
   session.owner.dispose();
+  expect(proxy?.shadowCommunities().map((c) => c.communityOrigin)).toEqual([
+    "wss://beta.example.org",
+  ]);
+  secondSession.owner.dispose();
+  expect(proxy?.shadowCommunities()).toEqual([]);
   await runtime.dispose();
   await root.fiber.dispose();
 });

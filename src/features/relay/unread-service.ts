@@ -5,6 +5,7 @@ import { createContributions } from "../../plugins/contributions";
 import { isBundledOwner } from "../../plugins/provenance";
 import {
   createShadowReportRegistry,
+  type ShadowCommunityReport,
   type ShadowReport,
   type ShadowReportRegistry,
 } from "./activity-shadow";
@@ -16,6 +17,7 @@ import {
 
 export type {
   ShadowCarryoverStatus,
+  ShadowCommunityReport,
   ShadowDirection,
   ShadowHealth,
   ShadowKindCounts,
@@ -39,6 +41,7 @@ export interface Unread {
  * diagnostics; not part of the public third-party plugin contract. */
 export interface BundledUnread extends Unread {
   shadow(): ShadowReport | undefined;
+  shadowCommunities(): readonly ShadowCommunityReport[];
   subscribeShadow(listener: () => void): () => void;
 }
 declare module "@deepseek-ai/cordis" {
@@ -67,6 +70,8 @@ export function provideUnread(ctx: Context): UnreadHostRegistries {
     shadowReports.dispose();
   });
   const readShadow = (): ShadowReport | undefined => shadowReports.snapshot();
+  const readShadowCommunities = (): readonly ShadowCommunityReport[] =>
+    shadowReports.communities();
   const watchShadow = (listener: () => void): (() => void) => {
     if (typeof listener !== "function")
       throw new Error("subscribeShadow needs a listener function");
@@ -90,6 +95,13 @@ export function provideUnread(ctx: Context): UnreadHostRegistries {
         configurable: false,
         get(this: { ctx: Context }) {
           return allowBundled(this.ctx) ? readShadow : undefined;
+        },
+      });
+      Object.defineProperty(this, "shadowCommunities", {
+        enumerable: false,
+        configurable: false,
+        get(this: { ctx: Context }) {
+          return allowBundled(this.ctx) ? readShadowCommunities : undefined;
         },
       });
       Object.defineProperty(this, "subscribeShadow", {
