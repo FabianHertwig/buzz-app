@@ -52,6 +52,8 @@ function sleep(ms: number, signal: AbortSignal) {
 }
 
 type Run = {
+  /** The agent the call runs as. */
+  pubkey: string;
   claim: ToolCallClaim;
   /** The server that issued the claim's lease, which alone takes it. */
   client: ToolClient;
@@ -117,11 +119,26 @@ export function createHostedTools(
       // Resolved once: a retry must not move to another server.
       const client = clientFor(input.community);
       const until = performance.now() + CALL_DEADLINE_MS;
+      // A running tool's own post is named by its call's id and ends with
+      // the call: Beekeeper has given the call up by then, and a device
+      // that slept can get here before the call's timer does. A message the
+      // host queued has another name and its own lifetime.
+      const call = [...running.values()].find(
+        (state) =>
+          state.pubkey === input.pubkey &&
+          input.operation.startsWith(`${state.claim.id}:`),
+      );
+      const still = () => {
+        if (call && toolCallTimeLeft(call.claim) <= 0)
+          throw new DOMException("The tool call is over.", "AbortError");
+      };
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
+        still();
         try {
-          return await client.publishToolMessage(input, signal);
+          return await client.publishToolMessage(input, signal, still);
         } catch (error) {
           signal.throwIfAborted();
+          still();
           // An unconfirmed post may be up already. Failing now would let the
           // agent send it again as a new call; the same operation posts once.
           if (
@@ -235,19 +252,25 @@ export function createHostedTools(
       for (let delay = 1000; ; delay = Math.min(delay * 2, 8000)) {
         const { claim } = state;
         // Beekeeper refuses a result after the call's deadline.
-        if (toolCallTimeLeft(claim) <= 0) return;
+        const over = () => toolCallTimeLeft(claim) <= 0;
+        if (over()) return;
         try {
           const settled = await state.client.settleToolCall(
             { pubkey: agent.pubkey, community: agent.relay },
             claim,
             result,
             signal,
+            () => {
+              if (over())
+                throw new DOMException("The tool call is over.", "AbortError");
+            },
           );
           // A newer claim of this call replaced the lease meanwhile.
           if (!settled && state.claim !== claim) continue;
           return;
         } catch (error) {
           signal.throwIfAborted();
+          if (over()) return;
           if (!isRetryableAgentRead(error)) throw error;
         }
         await sleep(delay, signal);
@@ -272,7 +295,10 @@ export function createHostedTools(
           channels.get?.(channel);
         return (
           (!!summary && !summary.cached) ||
-          live.snapshot().roster.state === "verified"
+          // A verified roster that was cut short can lack a channel that
+          // is there, so only a whole one shows that a channel is not.
+          (live.snapshot().roster.state === "verified" &&
+            list.coverage !== "partial")
         );
       };
       return new Promise<void>((resolve, reject) => {
@@ -380,6 +406,7 @@ export function createHostedTools(
       // starts only after the stopped run has ended: the end of that run
       // must not pass as this claim's result.
       const state: Run = {
+        pubkey: agent.pubkey,
         claim,
         client,
         signal,

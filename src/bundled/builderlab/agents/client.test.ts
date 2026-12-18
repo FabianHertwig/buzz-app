@@ -1249,11 +1249,12 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
   expect(toolCallTimeLeft(slept.claim)).toBeLessThanOrEqual(-60_000);
   vi.mocked(Date.now).mockRestore();
   // An older provider gives only the absolute time.
+  const end = Date.now() + 60_000;
   vi.mocked(h.host.request).mockResolvedValueOnce(
-    response({ claim: { ...claim, deadline_ms: Date.now() + 60_000 } }),
+    response({ claim: { ...claim, deadline_ms: end } }),
   );
   const dated = await h.client.claimToolCall(agent, "claim-5", h.signal);
-  expect(dated.claim?.deadlineAt).toBe(Date.now() + 60_000);
+  expect(dated.claim?.deadlineAt).toBe(end);
   expect(dated.claim?.deadline).toBeGreaterThan(performance.now() + 59_000);
   expect(dated.claim?.deadline).toBeLessThanOrEqual(performance.now() + 60_000);
   // With no call waiting, the answer still names what the agent may call.
@@ -1294,6 +1295,27 @@ it("claims, settles and posts a hosted tool call through the owner's session", a
   expect(await h.client.settleToolCall(agent, claim, result, h.signal)).toBe(
     false,
   );
+  // A result or a message that is no longer wanted when the sign-in has
+  // been read is not sent.
+  const requests = vi.mocked(h.host.request).mock.calls.length;
+  const over = () => {
+    throw new Error("over");
+  };
+  await expect(
+    h.client.settleToolCall(agent, claim, result, h.signal, over),
+  ).rejects.toThrow("over");
+  await expect(
+    h.client.publishToolMessage(
+      {
+        ...agent,
+        operation: "call-1:0",
+        event: { kind: 9, content: "", tags: [] },
+      },
+      h.signal,
+      over,
+    ),
+  ).rejects.toThrow("over");
+  expect(h.host.request).toHaveBeenCalledTimes(requests);
 
   const post = {
     ...agent,
