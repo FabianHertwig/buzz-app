@@ -85,6 +85,14 @@ Return a JSON value to save it as the target preference, or `undefined` to skip
 the write. Throw to abort the transaction. On older hosts, defer writes that need
 this guarantee until the method is available.
 
+## Private artifact content
+
+Check `collection.privateContentV1` on the handle from `ctx.artifactStorage.open`.
+Use `seal` before signing a private configuration snapshot and `read` on a
+complete signed event. If the capability is absent or encryption fails, keep
+changes local. Never publish plaintext. See [Private plugin configuration](plugin-private-content.md)
+for the required tags, limits and scope checks.
+
 ## Local agent action evidence
 
 `session.agentActivity.snapshot(channelId).local` may include

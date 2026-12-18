@@ -28,13 +28,15 @@ export function privateArtifactContent(
     prepare: () => { action: "seal" | "read" },
   ): Promise<string> {
     const active = AbortSignal.any([signal, lifetime]);
+    const ensureCurrent = () => {
+      valid();
+      active.throwIfAborted();
+    };
     let stop: (() => void) | undefined;
     try {
-      valid();
-      active.throwIfAborted();
+      ensureCurrent();
       const operation = prepare();
-      valid();
-      active.throwIfAborted();
+      ensureCurrent();
       // An IPC already dispatched may finish after disposal. Reject immediately
       // and never deliver that result, even if the same account signs back in.
       const cancelled = new Promise<never>((_, reject) => {
@@ -45,8 +47,7 @@ export function privateArtifactContent(
         invoke<unknown>("relay_private_artifact_content", { scope, operation }),
         cancelled,
       ]);
-      valid();
-      active.throwIfAborted();
+      ensureCurrent();
       if (typeof result !== "string") throw invalid();
       return result;
     } catch {

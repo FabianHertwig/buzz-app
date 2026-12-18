@@ -376,6 +376,7 @@ export type {
 export type {
   ArtifactCollection,
   ArtifactCollectionDefinition,
+  PrivateArtifactContent,
   ArtifactEntry,
   ArtifactIndex,
   ArtifactPage,

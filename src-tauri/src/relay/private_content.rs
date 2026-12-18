@@ -47,23 +47,26 @@ fn uuid(value: &str) -> bool {
     uuid::Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
 }
 
+fn artifact_type(name: &str) -> bool {
+    name.len() <= 128
+        && name.contains('.')
+        && name.split('.').all(|part| {
+            part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                && part.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                })
+        })
+}
+
 impl Scope {
     fn validate(&self) -> Result<()> {
-        let name = &self.artifact_type;
         if !hex_key(&self.viewer)
             || origin(&self.community)?.origin().ascii_serialization() != self.community
             || self.plugin.is_empty()
             || self.collection.is_empty()
             || self.plugin.len() > 1024
             || self.collection.len() > 1024
-            || name.len() > 128
-            || !name.contains('.')
-            || !name.split('.').all(|part| {
-                part.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                    && part.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
-                    })
-            })
+            || !artifact_type(&self.artifact_type)
         {
             return Err(INVALID.into());
         }
