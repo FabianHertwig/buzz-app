@@ -678,10 +678,22 @@ export function validMessageTemplate(event) {
           references[0].length === 2 &&
           /^[0-9a-f]{64}$/.test(references[0][1]) &&
           event.tags.every(([name]) =>
-            ["h", "e", "emoji", "client-id", "imeta", "thread-title"].includes(
-              name,
-            ),
+            [
+              "h",
+              "e",
+              "emoji",
+              "client-id",
+              "imeta",
+              "thread-title",
+              "buzz-tokens-v1",
+              "buzz-tokens-text",
+            ].includes(name),
           ) &&
+          // The edited text's chips: one tag of each, as a message has.
+          ["buzz-tokens-v1", "buzz-tokens-text"].every((chips) => {
+            const tags = event.tags.filter(([name]) => name === chips);
+            return tags.length <= 1 && tags.every((tag) => tag.length === 2);
+          }) &&
           // NIP-TT: at most one thread-title decision, "1" claims, "0" withdraws.
           event.tags.filter(([name]) => name === "thread-title").length <= 1 &&
           event.tags.every(

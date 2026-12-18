@@ -2811,6 +2811,9 @@ function Composer({
     caret.current = undefined;
   });
   const requestDeletion = useMessageDeletion();
+  // The chips a sent message's edit opened with, to tell a change of chips
+  // alone from no change.
+  const sentEditChips = useRef("[]");
   const startEdit = useEffectEvent((row: ChannelMessage) => {
     if (
       !permitted.current ||
@@ -2840,6 +2843,21 @@ function Composer({
     valueRef.current = next;
     updateDraft(next);
     resetInput(next);
+    // Its chips come back as chips where their text is unambiguous; the rest
+    // stay text, and the edit no longer carries them.
+    let signed: readonly ComposerToken[] = [];
+    try {
+      signed = current.chips ? readMessageTokens(current.chips) : [];
+    } catch {
+      // Invalid chips were never shown; the edit restores none of them.
+    }
+    restoring.current = true;
+    try {
+      input.current.restoreChips(signed);
+    } finally {
+      restoring.current = false;
+    }
+    sentEditChips.current = JSON.stringify(draftTokens(valueRef.current));
     setLinkEdit(null);
     caret.current = next.text.length;
     setError(undefined);
@@ -4380,9 +4398,11 @@ function Composer({
         }
         return;
       }
+      const tokens = draftTokens(valueRef.current);
       editing.save(
         composerMarkdown(valueRef.current),
         editableRows().find((row) => row.id === editing.target?.id),
+        { tokens, changed: JSON.stringify(tokens) !== sentEditChips.current },
       );
       return;
     }
@@ -5688,7 +5708,7 @@ function Composer({
   const accessoryCommands = useLatestCallbacks({
     open: (target: string) => onOpenLink?.(target) ?? false,
     insertChip: (owner: string, chip: ComposerChip) => {
-      if (editing.target || !input.current) return false;
+      if (replacingRef.current || !input.current) return false;
       const token = composerToken({
         kind: "plugin",
         id: chip?.id,
@@ -5701,7 +5721,7 @@ function Composer({
       return !!token && input.current.insertChip(token);
     },
     updateChip: (owner: string, chip: ComposerChip) => {
-      if (editing.target || !input.current) return false;
+      if (replacingRef.current || !input.current) return false;
       const token = composerToken({
         kind: "plugin",
         id: chip?.id,
@@ -5780,9 +5800,9 @@ function Composer({
           canOpen={canOpenLink ?? cannotOpen}
           open={accessoryCommands.open}
           onFocusedRemoval={toolCommands.focus}
-          // A sent or scheduled message being edited takes no new plugin
-          // chips: a scheduled one can't carry their items.
-          draftChips={editing.target || replacing ? undefined : draftChips}
+          // A scheduled message being edited takes no plugin chips: it can't
+          // carry their items. A sent or queued one's edit can.
+          draftChips={replacing ? undefined : draftChips}
         />
       )}
     </div>

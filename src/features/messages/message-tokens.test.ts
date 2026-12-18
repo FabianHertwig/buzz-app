@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { composerTokenText, type ComposerToken } from "./composer-token";
 import {
   chipPlaces,
+  editMessageTokenTags,
   MESSAGE_TOKENS_TAG,
   MESSAGE_TOKENS_TEXT_TAG,
   messageTokenTags,
@@ -282,6 +283,60 @@ it("measures chips as the signed event holds them, and the text and chips togeth
   expect(() => messageTokenTags([chip], "x".repeat(26_000))).toThrow(
     "This message and its chips are too large to send together",
   );
+});
+
+it("keeps in an edit each chip whose label its new text still holds once outside code", () => {
+  const plan: ComposerToken = {
+    kind: "plugin",
+    id: "plan",
+    label: "Launch plan",
+    owner: "example/plans",
+    items: [{ id: "ship", text: "Ship it" }],
+  };
+  const notes: ComposerToken = {
+    kind: "plugin",
+    id: "notes",
+    label: "Notes",
+    owner: "example/plans",
+  };
+  const before = "See Launch plan and Notes";
+  const replaced = {
+    content: before,
+    tags: [
+      ...messageTokenTags([plan, notes]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(before)],
+    ],
+  };
+  const kept = (content: string) => {
+    const tags = editMessageTokenTags(content, replaced);
+    return tags.length ? readMessageTokens({ content, tags }) : [];
+  };
+  // Both labels stay, so both chips do, items and all, bound to the new text.
+  const after = "Please see Launch plan and Notes today";
+  expect(editMessageTokenTags(after, replaced)).toEqual([
+    ...messageTokenTags([plan, notes]),
+    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(after)],
+  ]);
+  // A label gone, said twice, or in code takes its chip with it.
+  expect(kept("See Launch plan")).toEqual([plan]);
+  expect(kept("Notes: Launch plan, then Launch plan again")).toEqual([notes]);
+  expect(kept("See `Launch plan` and Notes")).toEqual([notes]);
+  expect(kept("Nothing here")).toEqual([]);
+  // Chips no longer bound to the text they replace carry nothing.
+  expect(
+    editMessageTokenTags(after, { ...replaced, content: "Other text" }),
+  ).toEqual([]);
+  expect(editMessageTokenTags(after, undefined)).toEqual([]);
+  // A composer's own chips win, even none.
+  expect(
+    signMessageTokens([], () => editMessageTokenTags(after, replaced)),
+  ).toEqual([]);
+  expect(
+    signMessageTokens([notes], () => editMessageTokenTags(after, replaced)),
+  ).toEqual([
+    ...messageTokenTags([notes]),
+    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(after)],
+  ]);
 });
 
 it("places a chip only where one of its forms stands alone between word boundaries", () => {

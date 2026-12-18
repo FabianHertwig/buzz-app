@@ -9,6 +9,7 @@ import { createMessages } from "./messages";
 import {
   messageTokenTags,
   signMessageTokens,
+  tokensTextDigest,
 } from "../messages/message-tokens";
 import { createOutbox } from "./outbox";
 import { foldMessages } from "./fold";
@@ -590,6 +591,51 @@ it("editing the reply or one of two copies also updates the others", async () =>
   const next = outbox.snapshot().length;
   messages.edit(reply.id, "Changed again", reply.id);
   expect(targets(next, 40003)).toEqual([a.id, b.id, reply.id].sort());
+});
+it("an edit signs its chips once and gives the linked copies the same, whether the composer signs them or the text keeps them", async () => {
+  const { messages, outbox, send, copies } = linkedSetup();
+  await outbox.ready();
+  send();
+  const [copy] = copies;
+  assert.exists(copy);
+  const plan = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Plan",
+    owner: "example/plans",
+    items: [{ id: "ship", text: "Ship it" }],
+  };
+  const chipTags = (before: number) =>
+    outbox
+      .snapshot()
+      .slice(before)
+      .map((item) =>
+        item.event.tags.filter(([name]) => name?.startsWith("buzz-tokens")),
+      );
+  const bound = (content: string) => [
+    ...messageTokenTags([plan]),
+    ["buzz-tokens-text", tokensTextDigest(content)],
+  ];
+  let before = outbox.snapshot().length;
+  signMessageTokens([plan], () =>
+    messages.edit(reply.id, "See the Plan", reply.id),
+  );
+  expect(chipTags(before)).toEqual([
+    bound("See the Plan"),
+    bound("See the Plan"),
+  ]);
+  // A caller without a composer passes the chips it read: those the new
+  // text still names stay, bound to it.
+  const replaced = { content: "See the Plan", tags: bound("See the Plan") };
+  before = outbox.snapshot().length;
+  messages.edit(reply.id, "See the Plan now", reply.id, replaced);
+  expect(chipTags(before)).toEqual([
+    bound("See the Plan now"),
+    bound("See the Plan now"),
+  ]);
+  before = outbox.snapshot().length;
+  messages.edit(reply.id, "Nothing to see", reply.id, replaced);
+  expect(chipTags(before)).toEqual([[], []]);
 });
 it("deleting the reply or either copy removes every linked copy", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();

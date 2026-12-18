@@ -4,7 +4,11 @@ import { bytesToHex } from "nostr-tools/utils";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
-import { messageTokenTags, tokensTextDigest } from "./message-tokens";
+import {
+  messageTokenTags,
+  readMessageTokens,
+  tokensTextDigest,
+} from "./message-tokens";
 import { useSyncExternalStore, type ComponentProps } from "react";
 import { ConversationPresentation } from "../conversation/ConversationPresentation";
 import type { LinkPreviewProps, LinkRenderer } from "../conversation/contracts";
@@ -304,7 +308,7 @@ it("lets an author dismiss each of their own links, one at a time", async () => 
   expect(edited(h.published[0])).toBe(`See <${url}> and ${url}`);
 });
 
-it("offers no dismissal on a message whose chips carry items", async () => {
+it("keeps a message's chips, items and all, bound to the rewritten text", async () => {
   const plan = {
     kind: "plugin" as const,
     id: "plan",
@@ -312,27 +316,23 @@ it("offers no dismissal on a message whose chips carry items", async () => {
     owner: "example/plans",
     items: [{ id: "i", text: "Ship it" }],
   };
-  const chips = (items: boolean) => (text: string) => [
-    ...messageTokenTags([items ? plan : { ...plan, items: [] }]),
-    ["buzz-tokens-text", tokensTextDigest(text)],
-  ];
-  // A chip with nothing to lose still lets the link be dismissed.
-  const bare = await fixture(
-    "viewer",
-    "none",
-    1,
-    content,
-    undefined,
-    chips(false),
-  );
-  await waitFor(() =>
-    expect(bare.dismissals().some((dismiss) => !!dismiss)).toBe(true),
-  );
-  cleanup();
-  const h = await fixture("viewer", "none", 1, content, undefined, chips(true));
-  await h.settled();
-  expect(faces.length).toBeGreaterThan(0);
-  expect(h.dismissals().every((dismiss) => dismiss === undefined)).toBe(true);
+  const text = `${content} for the Plan`;
+  const h = await fixture("viewer", "none", 1, text, undefined, (body) => [
+    ...messageTokenTags([plan]),
+    ["buzz-tokens-text", tokensTextDigest(body)],
+  ]);
+  await waitFor(() => expect(faces.at(-2)?.dismiss).toBeDefined());
+  await act(async () => {
+    await faces.at(-2)?.dismiss?.();
+  });
+  await waitFor(() => expect(h.published).toHaveLength(1));
+  const edit = h.published[0];
+  expect(edited(edit)).toBe(`See <${url}> and ${url} for the Plan`);
+  expect(readMessageTokens(edit as RelayEvent)).toEqual([plan]);
+  expect(edit?.tags).toContainEqual([
+    "buzz-tokens-text",
+    tokensTextDigest(edited(edit)),
+  ]);
 });
 
 it("lets the verified owner of an agent dismiss its links", async () => {

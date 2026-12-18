@@ -82,10 +82,23 @@ test("broker signing is limited to bounded channel messages and canonical direct
     created_at: message.created_at,
     tags: [["h", "channel"], ["e", "a".repeat(64)], ...extra],
   });
-  // An author edit may claim or withdraw a thread title, and nothing else.
+  // An author edit may claim or withdraw a thread title and carry the edited
+  // text's chips, and nothing else.
   assert.equal(validMessageTemplate(edit(["thread-title", "1"])), true);
   assert.equal(validMessageTemplate(edit(["thread-title", "0"])), true);
+  assert.equal(
+    validMessageTemplate(
+      edit(["buzz-tokens-v1", "[]"], ["buzz-tokens-text", "a".repeat(64)]),
+    ),
+    true,
+  );
   for (const extra of [
+    [
+      ["buzz-tokens-v1", "[]"],
+      ["buzz-tokens-v1", "[]"],
+    ],
+    [["buzz-tokens-text", "a".repeat(64), "extra"]],
+    [["message-data", "{}"]],
     [["thread-title", "yes"]],
     [["thread-title", "1", "extra"]],
     [["thread-title"]],

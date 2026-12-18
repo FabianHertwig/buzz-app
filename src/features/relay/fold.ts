@@ -354,7 +354,8 @@ function titleDecisionOnly(
  * shows: the newest edit's content, trimmed as every edit must be, the
  * attachments of `attachmentSourceId` (the event the fold took them from,
  * else `event`), the custom emoji the fold takes, and the newest observed
- * edit's created_at, which the edit must follow. `events` holds the edits and
+ * edit's created_at, which the edit must follow, and `replaced`, the event
+ * whose text and chips the fold shows. `events` holds the edits and
  * deletions read for `event`; content comes only from its signer's edits, so
  * the caller refuses a message whose shown edit is an agent owner's. */
 export function threadTitleDecision(
@@ -362,7 +363,12 @@ export function threadTitleDecision(
   events: readonly EventData[],
   claimed: boolean,
   attachmentSourceId?: string,
-): { content: string; tags: string[][]; after: number | undefined } {
+): {
+  content: string;
+  tags: string[][];
+  after: number | undefined;
+  replaced: EventData;
+} {
   const about = (item: EventData, id: string) =>
     item.tags.some(([name, value]) => name === "e" && value === id);
   const has = (item: EventData, name: string) =>
@@ -390,8 +396,10 @@ export function threadTitleDecision(
       events.find((item) => item.id === attachmentSourceId)) ||
     event;
   const emoji = newest && has(newest, "emoji") ? newest : event;
+  const shown = newest ?? event;
+  const content = shown.content.trim();
   return {
-    content: (newest?.content ?? event.content).trim(),
+    content,
     tags: [
       ...media.tags.filter((tag) => tag[0] === "imeta").map((tag) => [...tag]),
       ...emoji.tags.filter((tag) => tag[0] === "emoji").map((tag) => [...tag]),
@@ -400,6 +408,7 @@ export function threadTitleDecision(
     after: observed.length
       ? Math.max(...observed.map((edit) => edit.created_at))
       : undefined,
+    replaced: shown,
   };
 }
 

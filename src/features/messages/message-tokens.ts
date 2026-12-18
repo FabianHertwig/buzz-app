@@ -3,6 +3,7 @@ import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import {
   composerChips,
   composerSchema,
+  markdownRanges,
   projectComposerDocument,
   readComposerSnapshot,
 } from "./composer-document";
@@ -127,7 +128,9 @@ export function withoutChipContext(
   });
 }
 
-let signing: readonly ComposerToken[] = [];
+// Undefined outside `signMessageTokens`: an edit made then keeps the chips
+// its text still names.
+let signing: readonly ComposerToken[] | undefined;
 /** Host composers and `ctx.conversation.publish` only: the first message
  * `send` or `reply` that `publish` makes synchronously carries these chips,
  * and a tag for each of `teams`. A send made while it is queued, such as by
@@ -148,8 +151,8 @@ export function signMessageTokens<T>(
 /** The tags for the chips `signMessageTokens` is publishing, if any, bound to
  * the message's final text. The first caller takes them. */
 export function signedMessageTokenTags(content: string) {
-  const tokens = signing;
-  signing = [];
+  const tokens = signing ?? [];
+  if (signing) signing = [];
   const tags = messageTokenTags(tokens);
   return tags.length
     ? [...tags, [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)]]
@@ -194,24 +197,34 @@ export function readMessageTokens(event: {
   }
 }
 
-/** Whether a message's current chips carry plugin items, which an edit that
- * keeps only its text would drop for every reader. */
-export function carriesChipItems(
-  chips:
-    | {
-        content: string;
-        tags: readonly (readonly string[])[];
-      }
+/** The chip tags for an edit of a sent message to `content`: inside
+ * `signMessageTokens`, the chips its composer signs, which may be none;
+ * otherwise those of `replaced`, the message as the editor saw it, whose
+ * labels `content` still holds once outside code, bound to `content`. */
+export function editMessageTokenTags(
+  content: string,
+  replaced:
+    | { content: string; tags: readonly (readonly string[])[] }
     | undefined,
 ) {
-  if (!chips) return false;
+  if (signing !== undefined) return signedMessageTokenTags(content);
+  if (!replaced) return [];
+  let tokens: readonly ComposerToken[];
   try {
-    return readMessageTokens(chips).some(
-      (token) => token.kind === "plugin" && !!token.items?.length,
-    );
+    tokens = readMessageTokens(replaced);
   } catch {
-    return false;
+    return [];
   }
+  const placed = new Set(
+    chipPlaces(content, tokens, markdownRanges(content).literal).map(
+      (place) => place.index,
+    ),
+  );
+  const kept = tokens.filter((_, index) => placed.has(index));
+  const tags = messageTokenTags(kept, content);
+  return tags.length
+    ? [...tags, [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)]]
+    : tags;
 }
 
 /** Where in `text` each chip's label stands, as a chip comes back in an edit

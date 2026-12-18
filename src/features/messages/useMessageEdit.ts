@@ -11,6 +11,8 @@ import type { OutgoingEvent } from "../relay/outbox";
 import type { ComposerSession } from "./composer-session";
 import { composerMarkdown } from "./composer-markdown";
 import type { MentionDraft } from "./mention-draft";
+import type { ComposerToken } from "./composer-token";
+import { signMessageTokens } from "./message-tokens";
 
 /** The outbox entry is an event of `kind` aimed at message `id`. */
 const targets = (item: OutgoingEvent, kind: number, id: string) =>
@@ -145,7 +147,14 @@ export function useMessageEdit(session: ComposerSession, restore: () => void) {
       initial.current = draft.content;
       return draft.content;
     },
-    save(body: string, current: ChannelMessage | undefined) {
+    /** Saves `body`. A sent message's edit signs `chips.tokens`, the chips
+     * still in it; `chips.changed` says they differ from those it opened
+     * with, which makes an edit of unchanged text worth sending. */
+    save(
+      body: string,
+      current: ChannelMessage | undefined,
+      chips?: { tokens: readonly ComposerToken[]; changed: boolean },
+    ) {
       if (!target || submitted.current || draftSaving) return;
       if ("saveDraft" in target) {
         setDraftSaving(true);
@@ -168,16 +177,27 @@ export function useMessageEdit(session: ComposerSession, restore: () => void) {
         );
         return;
       }
-      if (body === initial.current || body === source(target)) {
+      if (
+        (body === initial.current || body === source(target)) &&
+        !chips?.changed
+      ) {
         close();
         return;
       }
       try {
-        const id = session.messages.edit(
-          target.id,
-          validateMessageEdit(target, source(target), body),
-          current.attachmentSourceId ?? current.id,
-        );
+        const content = validateMessageEdit(target, source(target), body);
+        // Without the editor's chips, the edit keeps those its text names.
+        const sourceId = current.attachmentSourceId ?? current.id;
+        const publish = () =>
+          chips || !current.chips
+            ? session.messages.edit(target.id, content, sourceId)
+            : session.messages.edit(
+                target.id,
+                content,
+                sourceId,
+                current.chips,
+              );
+        const id = chips ? signMessageTokens(chips.tokens, publish) : publish();
         submitted.current = id;
         setOperation(id);
         setError(undefined);

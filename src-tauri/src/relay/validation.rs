@@ -311,9 +311,24 @@ fn valid_message_template(event: &EventTemplate) -> bool {
                     tag.first().is_some_and(|name| {
                         matches!(
                             name.as_str(),
-                            "h" | "e" | "emoji" | "client-id" | "imeta" | "thread-title"
+                            "h" | "e"
+                                | "emoji"
+                                | "client-id"
+                                | "imeta"
+                                | "thread-title"
+                                | "buzz-tokens-v1"
+                                | "buzz-tokens-text"
                         )
                     })
+                })
+                // The edited text's chips: one tag of each, as a message has.
+                && ["buzz-tokens-v1", "buzz-tokens-text"].iter().all(|chips| {
+                    let tags: Vec<_> = event
+                        .tags
+                        .iter()
+                        .filter(|tag| tag[0] == *chips)
+                        .collect();
+                    tags.len() <= 1 && tags.iter().all(|tag| tag.len() == 2)
                 })
                 // NIP-TT: at most one thread-title decision, "1" claims, "0" withdraws.
                 && event
@@ -1230,6 +1245,17 @@ mod tests {
                     tag(&["thread-title", "0"]),
                 ],
             ),
+            ev(
+                40003,
+                NOW,
+                "chips",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["buzz-tokens-v1", "[]"]),
+                    tag(&["buzz-tokens-text", &b]),
+                ],
+            ),
         ] {
             assert!(validate_event_at(COMMUNITY, &valid, NOW).is_ok());
         }
@@ -1290,6 +1316,27 @@ mod tests {
                     tag(&["e", &a]),
                     tag(&["thread-title", "1"]),
                     tag(&["thread-title", "0"]),
+                ],
+            ),
+            ev(
+                40003,
+                NOW,
+                "chips",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["buzz-tokens-v1", "[]"]),
+                    tag(&["buzz-tokens-v1", "[]"]),
+                ],
+            ),
+            ev(
+                40003,
+                NOW,
+                "chips",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["buzz-tokens-text", &b, "extra"]),
                 ],
             ),
         ] {

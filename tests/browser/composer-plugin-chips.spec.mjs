@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
+import { hoverMessage } from "./message-actions.mjs";
 
 test.use({ pluginFixtures: true, enabledPlugins: ["fixture.chips"] });
 
@@ -291,4 +292,72 @@ test("a sent chip's long list scrolls from the keyboard", async ({
   ).toBeFocused();
   await page.keyboard.press("End");
   await expect(last).toBeInViewport();
+});
+
+test.describe("an edit of a sent message", () => {
+  // The relay keeps what it publishes, so the message can be edited.
+  test.use({ productionBroker: true });
+
+  test("keeps its chip, items and all, bound to the edited text", async ({
+    page,
+    app,
+  }) => {
+    const published = () => app.report.publications.map(({ event }) => event);
+    await open(page, app);
+    // The viewer's message with a plan chip, as the relay holds it.
+    const content = "Please review Launch plan v2";
+    const plan = {
+      kind: "plugin",
+      id: "launch",
+      label: "Launch plan v2",
+      owner: "fixture.chips/plans",
+      items: [
+        { id: "ship", text: "Ship the revised launch plan" },
+        { id: "notify", text: "Notify partners on Monday" },
+        { id: "docs", text: "Publish the release notes" },
+      ],
+    };
+    app.append("primary", "alpha", content, true, true, undefined, undefined, [
+      ["buzz-tokens-v1", JSON.stringify([plan])],
+      ["buzz-tokens-text", createHash("sha256").update(content).digest("hex")],
+    ]);
+
+    // The edit brings the chip back as a chip.
+    const row = page.locator("[data-channel-timeline] [data-message-id]", {
+      hasText: "Please review",
+    });
+    await hoverMessage(row);
+    await row.getByRole("button", { name: "More message actions" }).click();
+    await page
+      .getByRole("menuitem", { name: "Edit message", exact: true })
+      .click();
+    const editor = page.getByRole("textbox", {
+      name: "Edit message",
+      exact: true,
+    });
+    await expect(editor).toBeFocused();
+    await expect(
+      editor.getByRole("button", { name: "Launch plan v2, 3 items" }),
+    ).toBeVisible();
+    await page.keyboard.press("ControlOrMeta+End");
+    await page.keyboard.type(" today");
+    await page.getByRole("button", { name: "Save changes" }).click();
+    const edits = () => published().filter((event) => event.kind === 40003);
+    await expect.poll(() => edits().length).toBe(1);
+    const [edit] = edits();
+    expect(edit.content).toBe("Please review Launch plan v2 today");
+    const tag = edit.tags.find(([name]) => name === "buzz-tokens-v1");
+    expect(JSON.parse(tag[1])).toEqual([plan]);
+    expect(edit.tags).toContainEqual([
+      "buzz-tokens-text",
+      createHash("sha256").update(edit.content).digest("hex"),
+    ]);
+    // The edited message still draws the chip in its text.
+    await expect(
+      page.locator("p", {
+        has: page.getByRole("button", { name: "Launch plan v2, 3 items" }),
+        hasText: "today",
+      }),
+    ).toHaveCount(1);
+  });
 });
