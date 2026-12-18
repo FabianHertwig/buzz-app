@@ -477,7 +477,7 @@ export function createShadowReportRegistry(): ShadowReportRegistry {
         else grouped.set(origin, [entry]);
       }
       const rows = [...grouped]
-        .sort(([a], [b]) => a.localeCompare(b))
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([origin, group]) => {
           const cached = reports.get(origin);
           if (cached) return cached;
