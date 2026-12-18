@@ -1,4 +1,4 @@
-import { useRef, useState, useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   PopoverPopup,
   PopoverRoot,
@@ -66,6 +66,23 @@ export function PluginChip({
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
+  // The row whose remove control held focus as it went: focus moves to the
+  // control now in its place, or the one before, or the list. Browsers drop
+  // focus with the removed control, and WebKit without a focusout, so the
+  // popover cannot recover it on its own.
+  const refocus = useRef<{ index: number; left: number } | null>(null);
+  const itemCount = token.items?.length ?? 0;
+  useLayoutEffect(() => {
+    // Only the list's next change in length answers the removal.
+    const pending = refocus.current;
+    refocus.current = null;
+    if (!pending || pending.left !== itemCount) return;
+    const controls =
+      popup.current?.querySelectorAll<HTMLElement>("[data-remove-item]") ?? [];
+    (
+      controls[Math.min(pending.index, controls.length - 1)] ?? popup.current
+    )?.focus();
+  }, [itemCount]);
   const chip = pluginChip(token);
   const items = chip.items ?? [];
   const Icon = owner?.chip?.icon;
@@ -105,11 +122,16 @@ export function PluginChip({
   const removeItem = (item: ComposerChipItem) => {
     if (!edit) return;
     const returning = focusReturning();
+    const index = items.indexOf(item);
+    const held =
+      popup.current?.querySelectorAll("[data-remove-item]")[index] ===
+      trigger.current?.ownerDocument.activeElement;
     const rest = items.filter((each) => each.id !== item.id);
     const done = rest.length
       ? edit.update({ ...token, items: rest })
       : edit.remove();
     if (!done) return;
+    if (rest.length && held) refocus.current = { index, left: rest.length };
     if (!rest.length && returning) edit.returnCaret();
     const current = registry
       ?.snapshot()
@@ -165,6 +187,7 @@ export function PluginChip({
                     icon={<XIcon />}
                     size="xs"
                     aria-label={`Remove: ${spoken[index]}`}
+                    data-remove-item=""
                     onClick={() => removeItem(item)}
                   />
                 )}

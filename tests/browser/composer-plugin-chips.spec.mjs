@@ -198,3 +198,44 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
   await expect(readOnly.locator("[data-comment-item]")).toHaveCount(2);
   await expect(readOnly.getByRole("button")).toHaveCount(0);
 });
+
+test("removing a row from the keyboard keeps focus in the popover", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  const composer = page.getByRole("textbox", {
+    name: "Message #Alpha",
+    exact: true,
+  });
+  await composer.click();
+  await composer.pressSequentially("Please review ");
+  await page.getByRole("button", { name: "Attach plan" }).click();
+  await page.getByRole("button", { name: "Revise plan" }).click();
+  const chip = composer.getByRole("button", {
+    name: "Launch plan v2, 3 items",
+  });
+  await chip.focus();
+  await page.keyboard.press("Enter");
+  const popover = page.getByRole("dialog", { name: "Launch plan v2" });
+  await expect(popover).toBeFocused();
+  const remove = (text) =>
+    popover.getByRole("button", { name: `Remove: ${text}` });
+
+  // Focus moves on to the next row's remove control.
+  await page.keyboard.press("Tab");
+  await expect(remove("Ship the revised launch plan")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(popover.locator("[data-plan-item]")).toHaveCount(2);
+  await expect(popover).toBeVisible();
+  await expect(remove("Notify partners on Monday")).toBeFocused();
+
+  // With no row after it, focus goes back to the one before.
+  await page.keyboard.press("Tab");
+  await expect(remove("Publish the release notes")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(popover.locator("[data-plan-item]")).toHaveText([
+    "Notify partners on Monday",
+  ]);
+  await expect(remove("Notify partners on Monday")).toBeFocused();
+});
