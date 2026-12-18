@@ -12982,6 +12982,74 @@ describe("a classified muted-channels watch", () => {
     expect(f.run).not.toHaveBeenCalled();
   });
 
+  it("lists a job parked for the mutes as held, keeps a restart from discarding it, and never runs it once cancelled", {
+    timeout: 20_000,
+  }, async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const jev = fakeJev();
+      const storage = memoryStorage();
+      const first = await setup({ jev, storage, identities: [echo] });
+      first.prefer({ status: "ready", data: { muted: [channel] } });
+      await first.service.save(bot, { attentionEnabled: true, attention });
+      await settle();
+      first.connect(false);
+      vi.setSystemTime(Date.now() + 60_000);
+      let read!: () => void;
+      const reading = new Promise<void>((resolve) => (read = resolve));
+      const f = await setup({
+        jev,
+        storage,
+        identities: [echo],
+        extend: ({ session }) => {
+          const remote = vi.mocked(session.readRemote);
+          const original = remote.getMockImplementation();
+          // The muted-channels watch's read, of no one channel.
+          remote.mockImplementation(async (...args) => {
+            const [filter] = args[0];
+            if (!filter?.["#p"] && !filter?.["#h"]) await reading;
+            return (await original?.(...args)) ?? [];
+          });
+        },
+      });
+      f.prefer({ status: "ready", data: { muted: [channel] } });
+      await vi.waitFor(() =>
+        expect(f.service.classifier(agentRelay)).toBe("available"),
+      );
+      const { attention: handle } = await handleOf(f.run, f.emit);
+      await vi.waitFor(() => expect(f.session.readRemote).toHaveBeenCalled(), {
+        timeout: 10_000,
+      });
+      // Heard live while its watch catches up, so it waits for that.
+      f.emit({ events: [event("m", { created_at: nowSeconds() })] });
+      await settle();
+      f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+      read();
+      const controls = agentRestartControls(f.service);
+      await vi.waitFor(() =>
+        expect(handle.wakes().wakes).toMatchObject([
+          {
+            watch: "muted",
+            kind: "event",
+            state: "held",
+            reason: "Waits for your owner's muted channels to be read.",
+          },
+        ]),
+      );
+      expect(controls.hasPendingWork()).toBe(true);
+      const [parked] = handle.wakes().wakes;
+      handle.cancelWake(parked?.id ?? "");
+      expect(handle.wakes().wakes).toEqual([]);
+      f.prefer({ status: "ready", data: { muted: [channel] } });
+      await settle();
+      await settle();
+      expect(jev.decide).not.toHaveBeenCalled();
+      expect(f.run).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("parks its jobs for the mutes without holding up another classified watch, and resumes more than its Interest has room for", {
     timeout: 20_000,
   }, async () => {

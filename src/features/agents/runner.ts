@@ -1078,6 +1078,7 @@ export class AgentRunners {
           hasWork(runner) ||
           runner.classifying > 0 ||
           runner.later.length > 0 ||
+          runner.parked.length > 0 ||
           runner.waiting.size > 0 ||
           runner.queues.mention.length > 0 ||
           runner.queues.watch.length > 0,
@@ -4312,6 +4313,8 @@ export class AgentRunners {
     for (const { jobs } of runner.waiting.values())
       for (const job of jobs)
         add(job, "held", "Waits for its watch to finish catching up.");
+    for (const job of runner.parked)
+      add(job, "held", "Waits for your owner's muted channels to be read.");
     wakes.push(...timers.filter((wake) => wake.state === "held"));
     const unmatched = runner.held.size + runner.backlog.length;
     return {
@@ -4385,6 +4388,7 @@ export class AgentRunners {
     const lists: { list: Job[]; waiting?: string }[] = [
       { list: runner.queues.watch },
       { list: runner.later },
+      { list: runner.parked },
       ...[...runner.waiting].map(([waiting, { jobs }]) => ({
         list: jobs,
         waiting,
