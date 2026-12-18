@@ -59,25 +59,28 @@ test("a plugin's chip lists its items in the draft, removes one, and shows them 
   // Removing a row keeps the popover open on the same chip, where it was.
   const before = await popover.boundingBox();
   await popover
-    .getByRole("button", { name: "Remove Notify partners on Monday" })
+    .getByRole("button", { name: "Remove: Notify partners on Monday" })
     .click();
   await expect(popover.locator("[data-plan-item]")).toHaveCount(2);
   await page.waitForFunction(() =>
     document.getAnimations().every((motion) => motion.playState !== "running"),
   );
-  // It settles back on the chip once it measures its new height.
-  const edges = async () => {
+  // It settles back on the chip within a few frames of measuring its new
+  // height.
+  const off = async () => {
     const box = await popover.boundingBox();
-    return {
-      left: Math.round(box?.x ?? 0),
-      bottom: Math.round((box?.y ?? 0) + (box?.height ?? 0)),
-    };
+    return Math.max(
+      Math.abs((box?.x ?? 0) - (before?.x ?? 0)),
+      Math.abs(
+        (box?.y ?? 0) +
+          (box?.height ?? 0) -
+          ((before?.y ?? 0) + (before?.height ?? 0)),
+      ),
+    );
   };
-  const was = {
-    left: Math.round(before?.x ?? 0),
-    bottom: Math.round((before?.y ?? 0) + (before?.height ?? 0)),
-  };
-  await expect.poll(edges).toEqual(was);
+  await expect
+    .poll(off, { intervals: [16, 16, 32], timeout: 300 })
+    .toBeLessThanOrEqual(1);
   expect(await page.evaluate(() => globalThis.planItemsRemoved)).toEqual([
     "notify",
   ]);
@@ -149,10 +152,10 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
     exact: true,
   });
   await composer.click();
-  await composer.pressSequentially("Feedback on the plan: ");
+  await composer.pressSequentially("Here is my review of the plan: ");
   await page.getByRole("button", { name: "Attach comments" }).click();
-  await composer.getByRole("button", { name: "3 comments, 3 items" }).click();
-  const popover = page.getByRole("dialog", { name: "3 comments" });
+  await composer.getByRole("button", { name: "Comments, 3 items" }).click();
+  const popover = page.getByRole("dialog", { name: "Comments" });
   const rows = popover.locator("[data-comment-item]");
   await expect(rows).toHaveCount(3);
   await expect(rows.first()).toContainText("Line 12");
@@ -163,20 +166,20 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
     "Can we stage this behind a flag first?",
   );
 
-  // Removing one: the plugin hears of it and relabels its chip.
+  // Removing one leaves the label; the badge carries the count.
   await popover
-    .getByRole("button", { name: /^Remove > Support has the new macros/ })
+    .getByRole("button", { name: "Remove: Support has the new macros ready." })
     .click();
   await page.keyboard.press("Escape");
   await expect(
-    composer.getByRole("button", { name: "2 comments, 2 items" }),
+    composer.getByRole("button", { name: "Comments, 2 items" }),
   ).toBeVisible();
 
   await page.getByRole("button", { name: "Send message" }).click();
   const messages = () => published.filter((event) => event.kind === 9);
   await expect.poll(() => messages().length).toBe(1);
   const [sent] = messages();
-  expect(sent.content).toBe("Feedback on the plan: 2 comments");
+  expect(sent.content).toBe("Here is my review of the plan: Comments");
   const tag = sent.tags.find(([name]) => name === "buzz-tokens-v1");
   // Readers without the plugin get the same quote and note as text.
   expect(JSON.parse(tag[1])[0].items).toEqual([
@@ -190,8 +193,8 @@ test("a plugin draws its chip's items richer than text, in the draft and once se
     },
   ]);
 
-  await page.getByRole("button", { name: "2 comments, 2 items" }).click();
-  const readOnly = page.getByRole("dialog", { name: "2 comments" });
+  await page.getByRole("button", { name: "Comments, 2 items" }).click();
+  const readOnly = page.getByRole("dialog", { name: "Comments" });
   await expect(readOnly.locator("[data-comment-item]")).toHaveCount(2);
   await expect(readOnly.getByRole("button")).toHaveCount(0);
 });

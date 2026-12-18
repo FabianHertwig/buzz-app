@@ -163,7 +163,7 @@ export function PluginChip({
                   <IconButton
                     icon={<XIcon />}
                     size="xs"
-                    aria-label={`Remove ${item.text.slice(0, 80) || "item"}`}
+                    aria-label={`Remove: ${spokenItem(item.text)}`}
                     onClick={() => removeItem(item)}
                   />
                 )}
@@ -227,6 +227,19 @@ export function MessageChips({
       ))}
     </div>
   );
+}
+
+/** An item as its remove control names it: its first line that says
+ * something, without quote, list or heading markers, cut short. */
+function spokenItem(text: string) {
+  const line =
+    text
+      .split("\n")
+      .map((each) =>
+        each.replace(/^\s*(?:>\s*|[-*+]\s+|#{1,6}\s+)+/, "").trim(),
+      )
+      .find(Boolean) ?? "";
+  return line.length > 80 ? `${line.slice(0, 79)}…` : line || "item";
 }
 
 const none = () => noEntries;

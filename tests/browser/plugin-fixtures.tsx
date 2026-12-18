@@ -31,7 +31,6 @@ import {
   FolderOpenIcon,
   NoteIcon,
 } from "../../src/shared/design-system/icons";
-import type { ComposerChips } from "../../src/features/conversation/contracts";
 import { Dialog } from "../../src/shared/design-system/ui/Dialog";
 import { Button } from "../../src/shared/design-system/ui/Button";
 import type { SidebarCardBodyProps } from "../../src/features/channel-navigation/sidebar-sections-service";
@@ -316,7 +315,6 @@ const chipsFixture: BundledPlugin = {
       // Review comments, as a document-review plugin would attach them: each
       // row draws its quoted passage and the note on it, and its text carries
       // the same, plainly, for readers without the plugin.
-      let commentChips: ComposerChips | undefined;
       const comments = [
         {
           id: "c1",
@@ -337,8 +335,6 @@ const chipsFixture: BundledPlugin = {
           note: "That feels long. Do we have a faster path?",
         },
       ];
-      const label = (count: number) =>
-        `${count} comment${count === 1 ? "" : "s"}`;
       ctx.conversation.registerAccessory({
         id: "comments",
         title: "Comments",
@@ -367,21 +363,8 @@ const chipsFixture: BundledPlugin = {
               </div>
             );
           },
-          // The label follows the count, as the plugin keeps it.
-          onRemoveItem: (chip, itemId) => {
-            const left = (chip.items ?? []).filter(
-              (each) => each.id !== itemId,
-            );
-            if (left.length)
-              commentChips?.update({
-                ...chip,
-                label: label(left.length),
-                items: left,
-              });
-          },
         },
         component: ({ chips }) => {
-          commentChips = chips;
           return chips ? (
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
               <button
@@ -391,7 +374,7 @@ const chipsFixture: BundledPlugin = {
                 onClick={() =>
                   chips.insert({
                     id: "review",
-                    label: label(comments.length),
+                    label: "Comments",
                     items: comments.map(({ id, quote, note }) => ({
                       id,
                       text: `> ${quote}\n${note}`,

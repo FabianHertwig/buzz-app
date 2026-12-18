@@ -122,7 +122,7 @@ it("removes one item in place and tells its plugin, keeping the chip", async () 
     screen.getByRole("button", { name: "Launch plan, 2 items" }),
   );
   await user.click(
-    await screen.findByRole("button", { name: "Remove Notify partners" }),
+    await screen.findByRole("button", { name: "Remove: Notify partners" }),
   );
   expect(update).toHaveBeenCalledWith({
     ...token,
@@ -135,6 +135,23 @@ it("removes one item in place and tells its plugin, keeping the chip", async () 
   );
 });
 
+it("names a row's remove control by what it says, not its markup", async () => {
+  const user = userEvent.setup();
+  const quoted: PluginToken = {
+    ...token,
+    items: [
+      { id: "c", text: "> Support has the macros ready.\nLink the doc." },
+    ],
+  };
+  setup({ chip: quoted });
+  await user.click(screen.getByRole("button", { name: "Launch plan" }));
+  expect(
+    await screen.findByRole("button", {
+      name: "Remove: Support has the macros ready.",
+    }),
+  ).toBeInTheDocument();
+});
+
 it("removes the chip with its last item, returning the caret, even once its plugin is gone", async () => {
   const user = userEvent.setup();
   const only: PluginToken = {
@@ -145,7 +162,7 @@ it("removes the chip with its last item, returning the caret, even once its plug
   entries.length = 0;
   await user.click(screen.getByRole("button", { name: "Launch plan" }));
   await user.click(
-    await screen.findByRole("button", { name: "Remove Ship it" }),
+    await screen.findByRole("button", { name: "Remove: Ship it" }),
   );
   expect(remove).toHaveBeenCalledOnce();
   expect(update).not.toHaveBeenCalled();
@@ -166,7 +183,7 @@ it("leaves the caret alone when a removal fails", async () => {
   });
   await user.click(screen.getByRole("button", { name: "Launch plan" }));
   await user.click(
-    await screen.findByRole("button", { name: "Remove Ship it" }),
+    await screen.findByRole("button", { name: "Remove: Ship it" }),
   );
   expect(returnCaret).not.toHaveBeenCalled();
   expect(onRemoveItem).not.toHaveBeenCalled();
