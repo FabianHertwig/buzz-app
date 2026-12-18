@@ -504,3 +504,86 @@ it("keeps sources joined once while a subscriber replaces its subscription mid-c
   expect(live.size).toBe(0);
   expect(changes.size).toBe(0);
 });
+
+it("tells once after the join when a source subscribes to these settings as it is joined", () => {
+  const added = new Set<DeviceSetting>();
+  let settings: ReturnType<typeof createDeviceSettings<"example.size">>;
+  let b: SettingValue = "one";
+  const later = addedSetting("example.b", {
+    ...fake().setting,
+    read: () => ({ value: b }),
+    write: (next) => {
+      b = next;
+    },
+  });
+  // A follows the other settings, and changes B before B is joined.
+  const follower = vi.fn();
+  added.add(
+    addedSetting("example.a", {
+      ...fake().setting,
+      subscribe: (listener) => {
+        listener();
+        const stop = settings.subscribe(follower);
+        settings.set("example.b", "two");
+        return stop;
+      },
+    }),
+  );
+  added.add(later);
+  settings = createDeviceSettings([size], {
+    entries: () => [...added],
+    subscribe: () => () => {},
+  });
+  const seen: unknown[] = [];
+  const stop = settings.subscribe(() =>
+    seen.push(settings.get("example.b").value),
+  );
+  expect(seen).toEqual(["two"]);
+  expect(follower).toHaveBeenCalledTimes(1);
+  stop();
+});
+
+it("stops, with one report, a source that subscribes to these settings with its own listener", async () => {
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("reportError", undefined);
+  let settings: ReturnType<typeof createDeviceSettings<"example.size">>;
+  const choice = fake();
+  const owners = new Set<() => void>();
+  // Its subscribe hands the registry's own listener back to the registry.
+  const selfish = addedSetting("example.selfish", {
+    ...choice.setting,
+    write: (next) => {
+      choice.setting.write(next);
+      for (const listener of owners) listener();
+    },
+    subscribe: (listener) => {
+      owners.add(listener);
+      const stop = settings.subscribe(listener);
+      return () => {
+        owners.delete(listener);
+        stop();
+      };
+    },
+  });
+  settings = createDeviceSettings([size], {
+    entries: () => [selfish],
+    subscribe: () => () => {},
+  });
+  const changed = vi.fn();
+  const stop = settings.subscribe(changed);
+  settings.set("example.selfish", "two");
+  expect(changed.mock.calls.length).toBeLessThanOrEqual(1002);
+  expect(
+    reported.mock.calls.filter(([error]) =>
+      String((error as Error)?.message).includes("1000 rounds"),
+    ),
+  ).toHaveLength(1);
+  expect(
+    reported.mock.calls.filter(([error]) => error instanceof RangeError),
+  ).toHaveLength(0);
+  stop();
+  expect(owners.size).toBe(0);
+  await Promise.resolve();
+  vi.unstubAllGlobals();
+  reported.mockRestore();
+});

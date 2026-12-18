@@ -201,8 +201,9 @@ export function createDeviceSettings<const K extends string>(
   }
   // Added settings come checked and frozen from `addedSetting`. As a backstop,
   // one never replaces a definition here or an earlier one with its key.
-  // Joins in one synchronous task share one budget, renewed after the task,
-  // so a plugin that adds a setting on every join can't hang the window.
+  // Joins and re-deliveries in one synchronous task share one budget, renewed
+  // after the task, so a plugin that adds a setting on every join, or feeds
+  // its own changes back, can't hang the window.
   // Each round is one pass over the sources, so the budget sits far above
   // what plugins starting together use (one round per registration). Once it
   // runs out, settings added later in that task, legitimate ones included,
@@ -222,7 +223,7 @@ export function createDeviceSettings<const K extends string>(
     if (roundsLeft === -1)
       report(
         new Error(
-          `Buzz settings kept changing while joining their sources; stopped after ${JOIN_ROUNDS} rounds`,
+          `Buzz settings kept changing while joining their sources or telling subscribers; stopped after ${JOIN_ROUNDS} rounds`,
         ),
       );
     return false;
@@ -275,7 +276,11 @@ export function createDeviceSettings<const K extends string>(
   // snapshot of the subscribers. A subscriber that replaces its subscription
   // during a change never joins a source again, so a source can't call it
   // back in the same change, and one added during a change hears the next.
-  const subscribers = new Set<{ listener: () => void }>();
+  // `nested`: subscribed by a source as it was joined, so the source owns it
+  // and stops it when it is stopped. Those alone don't keep the sources
+  // joined, or a source that follows these settings would keep itself
+  // joined forever.
+  const subscribers = new Set<{ listener: () => void; nested: boolean }>();
   // Settings that share an owner share its subscribe: join each once, and
   // follow added settings as they come and go.
   const joined = new Map<DeviceSetting["subscribe"], unknown>();
@@ -291,7 +296,7 @@ export function createDeviceSettings<const K extends string>(
   let joining = false;
   let stale = false;
   let untold = false;
-  let dispatching = 0;
+  let dispatching = false;
   const close = () => {
     open = false;
     stale = false;
@@ -302,21 +307,36 @@ export function createDeviceSettings<const K extends string>(
     for (const stop of stops) stopSafely(stop);
   };
   const closeIfIdle = () => {
-    if (open && !subscribers.size && !dispatching && !joining) close();
+    if (dispatching || joining || !open) return;
+    for (const subscriber of subscribers) if (!subscriber.nested) return;
+    close();
   };
+  // A change made during a delivery is delivered again after it, once,
+  // rather than nested inside it. Re-deliveries spend the join budget, so a
+  // subscriber that feeds itself, such as a source that subscribes to these
+  // settings with its own listener, stops with one report.
+  let pending = false;
   const notify = () => {
-    dispatching += 1;
+    if (dispatching) {
+      pending = true;
+      return;
+    }
+    dispatching = true;
     try {
-      for (const subscriber of [...subscribers]) {
-        if (!subscribers.has(subscriber)) continue;
-        try {
-          subscriber.listener();
-        } catch (error) {
-          report(error);
+      do {
+        pending = false;
+        for (const subscriber of [...subscribers]) {
+          if (!subscribers.has(subscriber)) continue;
+          try {
+            subscriber.listener();
+          } catch (error) {
+            report(error);
+          }
         }
-      }
+      } while (pending && spendRound());
     } finally {
-      dispatching -= 1;
+      dispatching = false;
+      pending = false;
     }
     closeIfIdle();
   };
@@ -401,7 +421,7 @@ export function createDeviceSettings<const K extends string>(
     subscribe(listener: () => void): () => void {
       if (typeof listener !== "function")
         throw new TypeError("subscribe takes a function");
-      const subscriber = { listener };
+      const subscriber = { listener, nested: joining };
       if (!open) {
         open = true;
         stopAdded = added?.subscribe(onAdded);
@@ -413,7 +433,8 @@ export function createDeviceSettings<const K extends string>(
         }
       }
       subscribers.add(subscriber);
-      if (untold) {
+      // Subscribed from inside a join: the join tells everyone when done.
+      if (untold && !joining) {
         untold = false;
         notify();
       }
