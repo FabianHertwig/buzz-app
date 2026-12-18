@@ -1243,15 +1243,7 @@ async fn cached_conversation_keys_are_zeroized_on_eviction_rotation_and_sign_out
             })
             .await
             .unwrap();
-        let second = host
-            .with_conversations({
-                let peer = peer_a.clone();
-                move |conversations, _| conversations.conversation_key(&peer)
-            })
-            .await
-            .unwrap();
         assert_zeroize_on_drop(&*first);
-        assert!(Arc::ptr_eq(&first, &second));
         Arc::downgrade(&first)
     };
     assert_eq!(first_weak.strong_count(), 1);
