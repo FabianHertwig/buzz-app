@@ -14,7 +14,6 @@ import {
 import type { RelaySession } from "../../features/relay/session";
 import type { FollowedThread } from "../../features/relay/unread";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
-import { CountBadge } from "../../shared/design-system/ui/CountBadge";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { FadingLabel } from "./FadingLabel";
 import { SidebarSectionSubnav, useSidebarSubnav } from "./SidebarSectionSubnav";
@@ -89,11 +88,12 @@ export function useFollowedThreads(
   return useSyncExternalStore(subscribe, get, get);
 }
 
-type ThreadUnread = Readonly<{ unread: boolean; needsYou: number }>;
-const READ: ThreadUnread = Object.freeze({ unread: false, needsYou: 0 });
+type ThreadUnread = Readonly<{ unread: boolean }>;
+const READ: ThreadUnread = Object.freeze({ unread: false });
+const UNREAD: ThreadUnread = Object.freeze({ unread: true });
 
-/** Each thread's unread state: bold for anything new, and a count for what
- * needs the viewer, as channel rows show. */
+/** Each thread's unread state: bold for anything new. Threads carry no
+ * count: the rule behind one counts every reply in a followed thread. */
 export function useThreadUnread(
   session: RelaySession,
   channelId: string,
@@ -132,17 +132,12 @@ export function useThreadUnread(
           rootId,
         });
         const count = snapshot.observedCount ?? 0;
-        const needsYou = snapshot.attentionCount ?? 0;
         return [
           rootId,
-          count > 0 || snapshot.manual !== "none"
-            ? { unread: true, needsYou }
-            : READ,
+          count > 0 || snapshot.manual !== "none" ? UNREAD : READ,
         ] as const;
       });
-    const key = entries
-      .map(([id, state]) => `${id}:${state.unread}:${state.needsYou}`)
-      .join("|");
+    const key = entries.map(([id, state]) => `${id}:${state.unread}`).join("|");
     if (last.current?.key !== key)
       last.current = { key, value: new Map(entries) };
     return last.current.value;
@@ -377,15 +372,7 @@ export function ThreadRow({
             icon={<span className={styles.iconSpace} aria-hidden="true" />}
             label={<FadingLabel className={styles.label}>{name}</FadingLabel>}
             trailing={
-              (state.needsYou > 0 || trailing) && (
-                <span className={styles.badges}>
-                  <CountBadge
-                    count={state.needsYou}
-                    label={`${state.needsYou} unread`}
-                  />
-                  {trailing}
-                </span>
-              )
+              trailing && <span className={styles.badges}>{trailing}</span>
             }
             onClick={(event) => {
               if (event.detail < 2) onOpen();
