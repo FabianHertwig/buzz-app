@@ -19,6 +19,7 @@ name = "buzz_foundation_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]
+cc = "1"
 dotenvy = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

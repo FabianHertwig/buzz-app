@@ -1,5 +1,6 @@
 import { createPluginStorage, type PluginStorage } from "./storage";
 import * as React from "react";
+import { provideIsolatedRuntime } from "./isolated-desktop";
 import { PluginRuntime } from "./runtime";
 import type { Context } from "@deepseek-ai/cordis";
 import type { PluginManifest, PluginModule } from "./api";
@@ -113,9 +114,15 @@ export function createPluginManager(
   let preloading = false;
   let pendingKey: string | null = null;
   let reconcileSeq = 0;
+  const isolation = provideIsolatedRuntime(ctx).catch(() => undefined);
   const runtime = new PluginRuntime(
     ctx,
-    loadModule,
+    async (plugin) => {
+      const module = await loadModule(plugin);
+      // Let core startup proceed while the optional desktop probe runs.
+      if (!builtInIds.has(plugin.manifest.id)) await isolation;
+      return module;
+    },
     undefined,
     // Reading, preloading enabled lazy chunks, or retrying a read that failed:
     // recovery the user must act on is settled.

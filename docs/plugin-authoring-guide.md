@@ -1182,6 +1182,38 @@ All of them refuse an undeclared slot and work only while your plugin is running
 
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
 
+## Isolated JavaScript on desktop
+
+A calendar plugin can lay out events with a user-supplied function. A chart
+plugin can use the same service to place labels. The caller is still a
+[trusted plugin](plugins.md#trust). Authorize and minimize the data before
+each call. Validate the reply as untrusted data before drawing anything.
+Keep actions, storage, authorization and fallback controls in trusted code.
+
+Look up `ctx.reflect.get("isolatedRuntime")` at use time. Require
+`runtime?.protocol === "genui.layout.v1"`. Older versions, browsers,
+development hosts and builds without a verified macOS helper have no service.
+Keep the ordinary view when unavailable. Never run guest source in the app.
+
+- `runtime.open({protocol: runtime.protocol, bundle, onLoss})` snapshots a
+  UTF-8 JavaScript `Uint8Array` synchronously and returns a session or throws.
+  Open after plugin activation. The script defines a global function, for
+  example `function render(s) { return JSON.stringify(JSON.parse(s).labels) }`.
+- `await session.render(bytes)` takes UTF-8 JSON and returns UTF-8 JSON,
+  both as `Uint8Array`. Each call runs the script from scratch and calls
+  `render` with the JSON string. It must return a string synchronously.
+  No host objects, module loader, DOM, timers or I/O are available.
+- Source, input and output each have a 256 KiB limit. Keep one request in
+  flight and coalesce updates to the newest snapshot. Capacity is shared.
+  The host briefly waits when busy. An overlap, invalid frame, timeout or
+  execution failure rejects the request and ends the session. Failure or
+  revocation calls `onLoss()` once. Clear pending work and show the fallback.
+- Call `session.dispose()` on unmount or loss of permission. It immediately
+  blocks delivery and requests cancellation. Repeated calls are harmless.
+  Explicit disposal does not call `onLoss`.
+
+See [macOS helper packaging and limits](isolated-runtime.md).
+
 ## Inline embeds on desktop
 
 macOS builds allow plugins to frame the Buzz Pages relay at `https://block.github.io/buzz/embed/` ([source](https://github.com/block/buzz/blob/pages/embed/index.html)). The default development window loads from `http://localhost:1430`, which is outside the relay's accepted parent origins, so the relay replies `refused` there. Windows and Linux keep their existing frame policy (no `frame-src` allowlist, so `default-src 'self'` applies): WebView2 adds the app's initialization scripts to subframes on Windows, and the `webkit2gtk` bindings do not expose the target frame to distinguish subframes from page navigations on Linux. Keep the original destination available as a link on every platform.

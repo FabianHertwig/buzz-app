@@ -1,0 +1,10 @@
+[package]
+name = "buzz-isolated-js"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+rquickjs-core = { version = "=0.15.0", features = ["allocator"] }

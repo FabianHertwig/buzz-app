@@ -32,6 +32,16 @@ fn main() {
         std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"),
     );
     build_identity::configure_native_build(&root);
+    #[cfg(not(test))]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/isolated/launch.m");
+        cc::Build::new()
+            .file("src/isolated/launch.m")
+            .flag("-fobjc-arc")
+            .compile("isolated");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=Security");
+    }
     const POLICY: &str = "BUZZ_BUILD_RELAY_POLICY";
     println!("cargo:rerun-if-env-changed={POLICY}");
     let policy = match std::env::var(POLICY) {
@@ -236,6 +246,10 @@ fn main() {
             "plugin_import_url",
             "plugin_import_install",
             "plugin_import_discard",
+            "isolated_probe",
+            "isolated_begin",
+            "isolated_render",
+            "isolated_cancel",
             "plugin_catalog",
             "plugin_managed_refresh",
             "plugin_marketplace_catalog",

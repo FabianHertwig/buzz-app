@@ -124,6 +124,33 @@ jobs:
         id: version
         run: node scripts/candidate-version.mjs
 
+      # Enable only after the signing service is verified to preserve nested signatures.
+      - name: Build isolated interpreter
+        if: vars.BUZZ_BUILD_ISOLATED_RUNTIME == '1'
+        run: bash scripts/build-isolated-js.sh "$TARGET"
+
+      - name: Sign isolated interpreter with only App Sandbox
+        if: vars.BUZZ_BUILD_ISOLATED_RUNTIME == '1'
+        id: isolated
+        uses: block/apple-codesign-action@b7b5d37c9a7c4b2e47ec8d095002efebd66ab8dd # v1.1.1
+        with:
+          osx-codesign-role: ${{ secrets.OSX_CODESIGN_ROLE }}
+          codesign-s3-bucket: ${{ secrets.CODESIGN_S3_BUCKET }}
+          unsigned-artifact-path: target/${{ matrix.target }}/release/IsolatedJS.app
+          entitlements-plist-path: crates/isolated-js/entitlements.plist
+          artifact-name: isolated-js-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.lipo }}
+
+      - name: Include signed interpreter in the desktop app
+        if: vars.BUZZ_BUILD_ISOLATED_RUNTIME == '1'
+        env:
+          SIGNED_HELPER: ${{ steps.isolated.outputs.signed-artifact-path }}
+        run: |
+          ditto -x -k "$SIGNED_HELPER" "$RUNNER_TEMP/isolated"
+          helper="$RUNNER_TEMP/isolated/IsolatedJS.app"
+          codesign --verify --strict "$helper"
+          jq --arg path "$helper" '.bundle.macOS.files["Helpers/IsolatedJS.app"] = $path' "$RUNNER_TEMP/candidate.json" > "$RUNNER_TEMP/nested.json"
+          mv "$RUNNER_TEMP/nested.json" "$RUNNER_TEMP/candidate.json"
+
       - name: Build unsigned app and DMG
         env:
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
@@ -155,6 +182,7 @@ jobs:
         env:
           SIGNED_DMG: ${{ steps.codesign.outputs.signed-dmg-path }}
           LIPO_ARCH: ${{ matrix.lipo }}
+          CHECK_ISOLATED: ${{ vars.BUZZ_BUILD_ISOLATED_RUNTIME }}
         run: |
           app_dir=$(mktemp -d "$RUNNER_TEMP/verify-release.XXXXXX")
           hdiutil attach "$SIGNED_DMG" -readonly -nobrowse -mountpoint "$app_dir" >/dev/null
@@ -162,6 +190,9 @@ jobs:
           app="$app_dir/Buzz.app"
           codesign --verify --deep --strict --verbose=2 \
             -R '=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = EYF346PHUG' "$app"
+          if [[ "$CHECK_ISOLATED" == 1 ]]; then
+            bash scripts/verify-isolated-js.sh "$app" "$LIPO_ARCH"
+          fi
           spctl --assess --type execute --verbose=4 "$app"
           xcrun stapler validate "$app"
           test "$(lipo -archs "$app/Contents/MacOS/Buzz")" = "$LIPO_ARCH" || { echo "::error::Buzz is not $LIPO_ARCH"; exit 1; }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/agent-command", "crates/pairing", "crates/plugin-manager", "crates/agent-controller", "crates/credential-store", "crates/dev-credential-helper", "src/bundled/mesh-compute/compute", "crates/ifc-core", "crates/buzz-ifc", "crates/nsec-backup", "src-tauri", "src-tauri/tests/webkit-reaper"]
+members = ["crates/isolated-js", "crates/agent-command", "crates/pairing", "crates/plugin-manager", "crates/agent-controller", "crates/credential-store", "crates/dev-credential-helper", "src/bundled/mesh-compute/compute", "crates/ifc-core", "crates/buzz-ifc", "crates/nsec-backup", "src-tauri", "src-tauri/tests/webkit-reaper"]
 default-members = ["crates/plugin-manager"]
 exclude = ["vendor/crypto_box"]
 resolver = "2"

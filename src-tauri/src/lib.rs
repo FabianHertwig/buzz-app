@@ -51,6 +51,8 @@ mod host_mcp;
 mod host_process;
 mod host_request;
 mod host_secrets;
+#[cfg(target_os = "macos")]
+mod isolated;
 mod managed;
 mod managed_lease;
 mod mesh_compute;
@@ -974,6 +976,14 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_import_url,
         plugin_import_install,
         plugin_import_discard,
+        #[cfg(target_os = "macos")]
+        isolated::isolated_probe,
+        #[cfg(target_os = "macos")]
+        isolated::isolated_begin,
+        #[cfg(target_os = "macos")]
+        isolated::isolated_render,
+        #[cfg(target_os = "macos")]
+        isolated::isolated_cancel,
         plugin_catalog,
         plugin_managed_refresh,
         packaged_plugins::plugin_marketplace_catalog,
@@ -1511,6 +1521,7 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let builder = builder
         .manage(TitleBarFillFrames::default())
+        .manage(isolated::Supervisor::default())
         .menu(close_menu::menu)
         .on_menu_event(close_menu::handle)
         // Replaces Tauri's own handler, which only reloads.
@@ -1596,6 +1607,8 @@ pub fn run() {
             if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 #[cfg(target_os = "macos")]
                 page_recovery::started();
+                #[cfg(target_os = "macos")]
+                webview.state::<isolated::Supervisor>().reset(false);
                 webview.state::<HostSecrets>().page_load();
                 webview.state::<HostCalls>().page_load();
                 webview.state::<pairing::Pairing>().cancel_all();
@@ -1629,6 +1642,10 @@ pub fn run() {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); relay::cancel_reads(); }
             // The plugin updates its cached geometry here, for its next file save.
             window_state::window_event(window, event);
+            #[cfg(target_os = "macos")]
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.state::<isolated::Supervisor>().reset(false);
+            }
             #[cfg(target_os = "macos")]
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1719,6 +1736,10 @@ fn credential_notice<R: tauri::Runtime>(
 pub(crate) fn shut_down<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if let Some(secrets) = app.try_state::<HostSecrets>() {
         secrets.stop();
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(runtime) = app.try_state::<isolated::Supervisor>() {
+        runtime.reset(true);
     }
     app.state::<MeshHost>().shutdown();
     app.state::<NsecBackupHost>().close();
