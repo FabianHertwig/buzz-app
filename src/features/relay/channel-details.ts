@@ -332,11 +332,18 @@ export function createChannelDetails({
           acceptDiscovery([after.metadata]);
           return signed.id;
         } catch (error) {
-          if (
-            error instanceof PublishRejected ||
-            (error instanceof Error && error.name === "AbortError")
-          )
+          if (error instanceof Error && error.name === "AbortError")
             throw error;
+          if (error instanceof PublishRejected) {
+            // Refused because another member converted it first: say so.
+            const now = await state().catch(() => undefined);
+            throw now && now.channelType !== "dm"
+              ? new PublishRejected(
+                  "Someone else just converted this conversation to a channel.",
+                  error.reason,
+                )
+              : error;
+          }
           throw new Error(
             "The conversion may have gone through. Convert again to check.",
             { cause: error },
