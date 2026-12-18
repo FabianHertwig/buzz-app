@@ -1193,8 +1193,19 @@ Keep actions, storage, authorization and fallback controls in trusted code.
 Look up `ctx.reflect.get("isolatedRuntime")` at use time. Require
 `runtime?.protocol === "genui.layout.v1"`. Older versions, browsers,
 development hosts and builds without a verified macOS helper have no service.
-The probe runs in parallel with startup. Keep the ordinary view while it is
-pending or unavailable. Never run guest source in the app.
+The probe runs in parallel with startup. It can finish after the first draw,
+so check again on every use. Keep the ordinary view while the service is
+absent. Never run guest source in the app.
+
+For an already open view, use a child scope to refresh when the service
+appears. Keep it out of the plugin’s top-level `inject` list so the fallback
+still loads. Here `refreshView` asks the view to check availability again.
+
+```ts
+ctx.inject(["isolatedRuntime"], () => {
+  refreshView();
+});
+```
 
 - `runtime.open({protocol: runtime.protocol, bundle, onLoss})` snapshots a
   UTF-8 JavaScript `Uint8Array` synchronously and returns a session or throws.

@@ -48,12 +48,13 @@ async function harness() {
     .mockResolvedValueOnce("page")
     .mockResolvedValueOnce("probe")
     .mockResolvedValueOnce(bytes("42").buffer);
-  await provideIsolatedRuntime(ctx);
   const services = new Map<string, IsolatedRuntime>();
   const runtime = new PluginRuntime(ctx, async ({ manifest }) => ({
     apply(scope) {
-      const api = scope.reflect.get("isolatedRuntime");
-      if (api) services.set(manifest.id, api);
+      scope.inject(["isolatedRuntime"], () => {
+        const api = scope.reflect.get("isolatedRuntime");
+        if (api) services.set(manifest.id, api);
+      });
     },
   }));
   cleanup.push(() => runtime.dispose());
@@ -72,6 +73,10 @@ async function harness() {
       true,
     ),
   );
+  // Plugin activation and its fallback do not wait for the probe.
+  expect(services.size).toBe(0);
+  await provideIsolatedRuntime(ctx);
+  await vi.waitFor(() => expect(services.size).toBe(2));
   const open = (onLoss: () => void, id = "chart", bundle = bytes(source)) => {
     const api = services.get(id);
     if (!api) throw new Error("missing service");

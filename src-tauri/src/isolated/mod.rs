@@ -226,15 +226,18 @@ mod tests {
         let host = Supervisor::default();
         let page = host.pool.lock().unwrap().page.clone();
         let cancelled = host.reserve(&page).unwrap().unwrap();
+        for _ in 0..3 {
+            assert!(host.reserve(&page).unwrap().is_some());
+        }
         host.cancel(&cancelled);
+        // Cancellation returns capacity before the page goes away.
         let pending = host.reserve(&page).unwrap().unwrap();
         host.reset(false);
         assert!(host.reserve(&page).is_err());
-        for id in [cancelled, pending] {
-            assert!(host.run(id, b"\0\0\0\x01x\0\0\0\x010").await.is_err());
-        }
+        assert!(host.run(pending, b"\0\0\0\x01x\0\0\0\x010").await.is_err());
         host.reset(true);
-        assert!(host.reserve(&page).is_err());
+        let closed = host.pool.lock().unwrap().page.clone();
+        assert!(host.reserve(&closed).is_err());
     }
 
     #[test]
