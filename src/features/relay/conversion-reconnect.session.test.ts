@@ -95,15 +95,18 @@ it("proves a conversion line once channels are listed, and again after a reconne
 
   live.state({ status: "connected", routes: [] });
   live.established();
+  // Connected: asked again, while the channel list is still being read.
+  await answer((entry) => entry.fail(new Error("offline")));
+  expect(proven).toBeUndefined();
+  // Listed: asked once more, before any reconnect.
   await list();
-  // Listed: the line is asked for again, and the relay still cannot answer.
   await answer((entry) => entry.fail(new Error("offline")));
   expect(proven).toBeUndefined();
 
   live.state({ status: "retrying", routes: [] });
   live.state({ status: "connected", routes: [] });
   live.established();
-  await list();
+  // Reconnected: asked again, and now the relay answers.
   await answer((entry) => entry.respond([stored]));
   await vi.waitFor(() =>
     expect(proven).toEqual({ by: peer.pubkey, name: "launch" }),
