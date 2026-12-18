@@ -42,9 +42,9 @@ function world(setup: Record<string, Community>) {
   const lists = new Map<string, Set<() => void>>();
   const lookups: string[] = [];
   const lookupSignals: AbortSignal[] = [];
-  let finishLookup = () => {};
-  const lookupHeld = new Promise<void>((resolve) => {
-    finishLookup = resolve;
+  let finishLookup = (_failure?: Error) => {};
+  const lookupHeld = new Promise<void>((resolve, reject) => {
+    finishLookup = (failure) => (failure ? reject(failure) : resolve());
   });
   const session = (origin: string): RelaySession => {
     const community = () => setup[origin] ?? {};
@@ -162,8 +162,8 @@ function world(setup: Record<string, Community>) {
     reads,
     lookups,
     lookupSignals,
-    /** A held channel lookup answers. */
-    finishLookup: () => finishLookup(),
+    /** A held channel lookup answers, or fails with `failure`. */
+    finishLookup: (failure?: Error) => finishLookup(failure),
     /** Listeners following each session's channel list. */
     following: (origin: string) => lists.get(origin)?.size ?? 0,
     /** A session's channel list changed. */
@@ -289,9 +289,13 @@ it("reads nothing after a cancelled channel lookup answers", async () => {
   expect(t.reads).toEqual([]);
 });
 
-it.each(["live", "disconnected"] as const)(
-  "answers from a %s replacement of the session its channel lookup ran in",
-  async (replacement) => {
+it.each([
+  ["live", "answers"],
+  ["disconnected", "answers"],
+  ["live", "fails"],
+] as const)(
+  "asks a %s replacement of the session whose channel lookup %s",
+  async (replacement, outcome) => {
     const first = world({
       [here]: { channels: [], lookup: "held", answer: "absent" },
       [there]: { channels: ["general"], answer: "found" },
@@ -318,7 +322,12 @@ it.each(["live", "disconnected"] as const)(
     await vi.waitFor(() => expect(first.lookups).toEqual([here]));
     replaced = true;
     first.held();
-    first.finishLookup();
+    // Retiring a session can fail the lookup it was running.
+    first.finishLookup(
+      outcome === "fails"
+        ? new DOMException("Stale channel resolution", "AbortError")
+        : undefined,
+    );
     await expect(lookup).resolves.toMatchObject({
       here: replacement === "live" ? "found" : "incomplete",
     });

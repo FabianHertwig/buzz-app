@@ -233,32 +233,32 @@ export function lookUpLink(
           // The joined roster omits public channels the viewer can still
           // open: look the channel up, as opening it does, before missing.
           here = "reading";
+          // The answer, or the failure, belongs to the session the lookup
+          // ran in. One since replaced is asked afresh; with none left this
+          // community couldn't say.
+          const answered = (failed: boolean) => {
+            if (done || live.aborted) return;
+            const relay = communities.retained(scope);
+            const current = usable(relay);
+            if (current !== session) {
+              here = current ? undefined : "incomplete";
+              return evaluate();
+            }
+            const state = failed
+              ? "unreachable"
+              : listing(relay, link.channelId);
+            if (state === "listed")
+              return read(session, (answer) => {
+                here = answer;
+              });
+            here = state === "unlisted" ? "absent" : "incomplete";
+            evaluate();
+          };
           session.channels
             .resolve([link.channelId], { signal: live, priority: "foreground" })
             .then(
-              () => {
-                if (done || live.aborted) return;
-                const relay = communities.retained(scope);
-                const current = usable(relay);
-                if (current !== session) {
-                  // The lookup answered for a session since replaced: ask
-                  // its replacement afresh, or say this community couldn't.
-                  here = current ? undefined : "incomplete";
-                  return evaluate();
-                }
-                const state = listing(relay, link.channelId);
-                if (state === "listed")
-                  return read(session, (answer) => {
-                    here = answer;
-                  });
-                here = state === "unlisted" ? "absent" : "incomplete";
-                evaluate();
-              },
-              () => {
-                if (done) return;
-                here = "incomplete";
-                evaluate();
-              },
+              () => answered(false),
+              () => answered(true),
             );
         } else if (state === "unlisted") here = "absent";
         else if (state === "unreachable" || state === "refused")
