@@ -56,6 +56,8 @@ export type { Backdrop, Backdrops } from "../features/backdrops/service";
 export type { Notices } from "../features/notices/service";
 export type {
   DeviceSettings,
+  PluginDeviceSettings,
+  PluginSetting,
   SettingSchema,
   SettingState,
   SettingValue,

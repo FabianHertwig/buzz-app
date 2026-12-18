@@ -185,8 +185,9 @@ export function createServices() {
   const backdrops = new BackdropsService(ctx);
   const notices = new NoticesService(ctx);
   new SubjectLiftService(ctx);
-  const settings = deviceSettings(appearance);
-  provideDeviceSettings(ctx, settings);
+  const { settings } = provideDeviceSettings(ctx, (added) =>
+    deviceSettings(appearance, added),
+  );
   const accountActions = new AccountActionsService(ctx);
   const conversation = new ConversationService(ctx);
   const settingsCards = new SettingsCardsService(ctx);

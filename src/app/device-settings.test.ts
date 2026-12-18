@@ -320,11 +320,13 @@ it("tells a subscriber about changes from the registry and from each owner", () 
 it("lets every plugin read and subscribe, and only one that declares host.deviceSettingWrites set", async () => {
   const appearance = createAppearance(window);
   const root = new Context();
-  const provided = provideDeviceSettings(root, deviceSettings(appearance));
   const scopes = new Map<string, CordisContext>();
   const runtime = new PluginRuntime(root, async ({ manifest }) => ({
     apply: (ctx) => void scopes.set(manifest.id, ctx),
   }));
+  const { service: provided } = provideDeviceSettings(root, (added) =>
+    deviceSettings(appearance, added),
+  );
   const plugin = (id: string, host?: PluginInfo["manifest"]["host"]) => ({
     manifest: { id, name: id, apiVersion: 1 as const, ...(host && { host }) },
     source: "external" as const,
@@ -460,5 +462,142 @@ it("lets an agent turn avatar animation off and on, and an open avatar and the S
   expect(toggle()).toBeChecked();
   page.unmount();
   avatar.unmount();
+  appearance.dispose();
+});
+
+it("lists plugins' own settings while they run, under their plugin's ID", async () => {
+  const appearance = createAppearance(window);
+  const root = new Context();
+  const scopes = new Map<string, CordisContext>();
+  const runtime = new PluginRuntime(root, async ({ manifest }) => ({
+    apply: (ctx) => void scopes.set(manifest.id, ctx),
+  }));
+  const { settings } = provideDeviceSettings(root, (added) =>
+    deviceSettings(appearance, added),
+  );
+  const plugin = (id: string, revision = "one") => ({
+    manifest: { id, name: id, apiVersion: 1 as const },
+    source: "external" as const,
+    enabled: true,
+    revision,
+    previous: null,
+    reloadable: true,
+    error: null,
+  });
+  runtime.reconcile([plugin("example.Rows"), plugin("example.other")]);
+  await vi.waitFor(() => expect(scopes.size).toBe(2));
+  const rows = scopes.get("example.Rows")?.reflect.get("deviceSettings");
+  const other = scopes.get("example.other")?.reflect.get("deviceSettings");
+
+  let compact = false;
+  const listeners = new Set<() => void>();
+  const own = {
+    id: "compact",
+    description: "Compact rows.",
+    schema: { type: "boolean" },
+    read: () => ({ value: compact }),
+    write: (value: unknown) => {
+      if (value === true && localStorage.getItem("full") === "yes")
+        throw new Error("Storage is full");
+      compact = value === true;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  } as const;
+
+  const changed = vi.fn();
+  const stop = settings.subscribe(changed);
+  const unregister = rows.register(own);
+  expect(changed).toHaveBeenCalledTimes(1);
+  expect(settings.get("example.rows.compact")).toMatchObject({
+    value: false,
+    saved: true,
+    schema: { type: "boolean" },
+  });
+  expect(settings.list().at(-1)?.key).toBe("example.rows.compact");
+  expect(Object.isFrozen(settings.get("example.rows.compact").schema)).toBe(
+    true,
+  );
+  // Agents set it through the same registry, and hear the plugin's own
+  // changes.
+  expect(settings.set("example.rows.compact", true).value).toBe(true);
+  expect(changed).toHaveBeenCalledTimes(2);
+  expect(() => settings.set("example.rows.compact", "yes")).toThrow(
+    "true or false",
+  );
+  localStorage.setItem("full", "yes");
+  compact = false;
+  expect(() => settings.set("example.rows.compact", true)).toThrow(
+    "Storage is full",
+  );
+  localStorage.removeItem("full");
+
+  // Names stay in the plugin's own area and can't be taken twice.
+  expect(() => rows.register({ ...own, id: "Bad-Name" })).toThrow(
+    "lowercase letters",
+  );
+  expect(() => rows.register(own)).toThrow("already registered");
+  expect(() => other.register({ ...own, id: "compact" })).not.toThrow();
+  expect(settings.get("example.other.compact").value).toBe(false);
+  const twin = scopes
+    .get("example.other")
+    ?.extend({
+      pluginOwner: {
+        ...scopes.get("example.other")?.pluginOwner,
+        id: "example.ROWS",
+      },
+    })
+    .reflect.get("deviceSettings");
+  expect(() => twin.register(own)).toThrow("example.rows.compact is taken");
+
+  // One setting whose read throws leaves the rest listed.
+  other.register({
+    ...own,
+    id: "broken",
+    read: () => {
+      throw new Error("unreadable");
+    },
+  });
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("reportError", undefined);
+  const keys = settings.list().map((state) => state.key);
+  expect(keys).toContain("example.rows.compact");
+  expect(keys).not.toContain("example.other.broken");
+  expect(reported).toHaveBeenCalled();
+  vi.unstubAllGlobals();
+
+  // Gone once unregistered, and its subscription with it.
+  unregister();
+  expect(() => settings.get("example.rows.compact")).toThrow("No Buzz setting");
+  expect(listeners.size).toBe(1); // example.other.compact
+  const calls = changed.mock.calls.length;
+  for (const listener of listeners) listener();
+  expect(changed).toHaveBeenCalledTimes(calls + 1);
+
+  // A new revision registers the same key again; the old one's drains away.
+  rows.register(own);
+  runtime.reconcile([plugin("example.Rows", "two"), plugin("example.other")]);
+  await vi.waitFor(() =>
+    expect(scopes.get("example.Rows")?.pluginOwner?.revision).toBe("two"),
+  );
+  scopes.get("example.Rows")?.reflect.get("deviceSettings").register(own);
+  expect(
+    settings.list().filter((state) => state.key === "example.rows.compact"),
+  ).toHaveLength(1);
+
+  // Stopping the plugin ends its settings and leaves the others'.
+  runtime.reconcile([plugin("example.other")]);
+  await vi.waitFor(() =>
+    expect(() => settings.get("example.rows.compact")).toThrow(
+      "No Buzz setting",
+    ),
+  );
+  expect(settings.get("example.other.compact").value).toBe(false);
+  stop();
+  await runtime.dispose();
+  await root.fiber.dispose();
   appearance.dispose();
 });

@@ -1,7 +1,7 @@
 // Buzz preferences on this device that agents can read and change. Each is
-// defined by the feature that owns it and changes
-// only through that feature's own setter, so the UI, storage and every window
-// see the change as if the owner had made it.
+// defined by the feature or plugin that owns it and changes only through that
+// owner's own setter, so the UI, storage and every window see the change as
+// if the owner had made it.
 
 export type SettingValue = string | number | boolean;
 /** The exact values a setting takes: no aliases, case folding or clamping. */
@@ -70,8 +70,19 @@ type Entry<K extends string = string> = Readonly<{
   schema: SettingSchema;
 }>;
 
+/** Settings added while the app runs, such as plugins' own. `entries` is the
+ * current list and `subscribe` calls back when it changes. */
+export type AddedSettings = Readonly<{
+  entries(): readonly DeviceSetting[];
+  subscribe(listener: () => void): () => void;
+}>;
+
+/** Whether `key` is a well-formed setting key, `area.name`. */
+export const isSettingKey = (key: string) => KEY.test(key);
+
 export function createDeviceSettings<const K extends string>(
   definitions: readonly DeviceSetting<K>[],
+  added?: AddedSettings,
 ): DeviceSettings<K> {
   const byKey = new Map<string, Entry<K>>();
   for (const definition of definitions) {
@@ -82,12 +93,26 @@ export function createDeviceSettings<const K extends string>(
       schema: frozen(definition.schema),
     });
   }
-  // Settings that share an owner share its subscribe: join each once.
-  const sources = [
-    ...new Set(
-      [...byKey.values()].map(({ definition }) => definition.subscribe),
-    ),
-  ];
+  // An added setting never replaces one defined here or an earlier one with
+  // its key, and its schema is frozen once, like the rest.
+  const addedEntries = new WeakMap<DeviceSetting, Entry<K>>();
+  const current = (): Map<string, Entry<K>> => {
+    if (!added) return byKey;
+    const all = new Map(byKey);
+    for (const definition of added.entries()) {
+      if (!KEY.test(definition.key) || all.has(definition.key)) continue;
+      let entry = addedEntries.get(definition);
+      if (!entry) {
+        entry = {
+          definition: definition as DeviceSetting<K>,
+          schema: frozen(definition.schema),
+        };
+        addedEntries.set(definition, entry);
+      }
+      all.set(definition.key, entry);
+    }
+    return all;
+  };
   const state = ({ definition, schema }: Entry<K>): SettingState<K> => {
     const { value, unsaved } = definition.read();
     return {
@@ -101,29 +126,74 @@ export function createDeviceSettings<const K extends string>(
     };
   };
   const find = (key: unknown) => {
-    const entry = typeof key === "string" ? byKey.get(key) : undefined;
+    const entries = current();
+    const entry = typeof key === "string" ? entries.get(key) : undefined;
     if (!entry)
       throw new Error(
-        `No Buzz setting ${JSON.stringify(key)}. Settings: ${[...byKey.keys()].join(", ")}.`,
+        `No Buzz setting ${JSON.stringify(key)}. Settings: ${[...entries.keys()].join(", ")}.`,
       );
     return entry;
   };
   // Frozen: plugins and agents share this one object.
   return Object.freeze({
-    list: () => [...byKey.values()].map(state),
+    list: () =>
+      [...current().values()].flatMap((entry) => {
+        if (byKey.has(entry.definition.key)) return [state(entry)];
+        // One added setting that fails to read leaves the rest listed.
+        try {
+          return [state(entry)];
+        } catch (error) {
+          (globalThis.reportError ?? console.error)(error);
+          return [];
+        }
+      }),
     subscribe(listener: () => void): () => void {
       if (typeof listener !== "function")
         throw new TypeError("subscribe takes a function");
+      let live = true;
       const call = () => {
+        if (!live) return;
         try {
           listener();
         } catch (error) {
           (globalThis.reportError ?? console.error)(error);
         }
       };
-      const stops = sources.map((subscribe) => subscribe(call));
+      // Settings that share an owner share its subscribe: join each once,
+      // and follow added settings as they come and go.
+      const joined = new Map<DeviceSetting["subscribe"], () => void>();
+      const join = () => {
+        const wanted = new Set(
+          [...current().values()].map(({ definition }) => definition.subscribe),
+        );
+        for (const [subscribe, stop] of joined)
+          if (!wanted.has(subscribe)) {
+            joined.delete(subscribe);
+            stop();
+          }
+        for (const subscribe of wanted)
+          if (!joined.has(subscribe))
+            try {
+              joined.set(subscribe, subscribe(call));
+            } catch (error) {
+              // Not retried until the added settings change again.
+              joined.set(subscribe, () => {});
+              (globalThis.reportError ?? console.error)(error);
+            }
+      };
+      join();
+      const stopAdded = added?.subscribe(() => {
+        if (!live) return;
+        join();
+        call();
+      });
       return () => {
-        for (const stop of stops.splice(0)) stop();
+        if (!live) return;
+        live = false;
+        stopAdded?.();
+        const stops = [...joined.values()];
+        joined.clear();
+        for (const stop of stops) stop();
       };
     },
     get: (key: unknown) => state(find(key)),
@@ -163,12 +233,34 @@ export function createDeviceSettings<const K extends string>(
   });
 }
 
+/** A plugin's own setting. Its key is the plugin's ID with characters other
+ * than letters, digits, `_` and `.` made `_`, then `.` and `id`: `id`
+ * "show_cards" in plugin `buzz.github` is `buzz.github.show_cards`. */
+export type PluginSetting = Readonly<
+  Omit<DeviceSetting, "key" | "live"> & {
+    /** Lowercase letters, digits and `_`, starting with a letter. */
+    id: string;
+  }
+>;
+
+/** The device settings as plugins see them: agents' `settings_list` shows
+ * what `register` adds, and `settings_set` changes it, for as long as the
+ * registering scope lives. */
+export type PluginDeviceSettings = DeviceSettings &
+  Readonly<{
+    /** Adds the plugin's own setting until its scope ends or the returned
+     * function is called. Throws when `id` isn't a valid name or the key is
+     * taken. */
+    register(setting: PluginSetting): () => void;
+  }>;
+
 declare module "@deepseek-ai/cordis" {
   interface Context {
-    /** Buzz's device settings to plugins: `list`, `get`, `set` and
-     * `subscribe`. `set` throws unless the manifest declares
+    /** Buzz's device settings to plugins: `list`, `get`, `set`, `subscribe`
+     * and `register`. `set` throws unless the manifest declares
      * `host.deviceSettingWrites`. Read with `ctx.reflect.get("deviceSettings")`
-     * so older hosts return `undefined`. */
-    deviceSettings?: DeviceSettings;
+     * so older hosts return `undefined`, and check for `register`, which
+     * older hosts lack. */
+    deviceSettings?: PluginDeviceSettings;
   }
 }
