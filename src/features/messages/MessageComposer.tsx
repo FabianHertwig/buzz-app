@@ -4259,6 +4259,7 @@ function Composer({
           !sameAttachmentSelection(sendingFiles(), capturedAttachments)
         )
           return;
+        recheckLabels();
         // SoloDraft filters the captured choices against its final recipient set.
         submission.submit(
           captured,
@@ -4283,7 +4284,6 @@ function Composer({
           fromPill,
         ));
       } else if (recipients.length) {
-        const people = distinctRecipients(captured.recipients);
         const channel = session.channels
           .list()
           .channels.find((item) => item.id === channelId);
@@ -4297,7 +4297,7 @@ function Composer({
           const elsewhere = new Map(
             (agents?.joinable() ?? []).map((agent) => [agent.pubkey, agent]),
           );
-          const bring = people.flatMap((person) => {
+          const bring = distinctCaptured.flatMap((person) => {
             const agent = elsewhere.get(person.pubkey);
             return agent && !channel.members?.includes(person.pubkey)
               ? [agent]
@@ -4317,7 +4317,7 @@ function Composer({
             if (brought === null) return;
             added = brought;
           }
-          const missing = people.filter(
+          const missing = distinctCaptured.filter(
             (person) =>
               !channel.members?.includes(person.pubkey) &&
               !added.includes(person.pubkey),

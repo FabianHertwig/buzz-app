@@ -24042,6 +24042,101 @@ it("a new Solo chat's first send with the follow-up setting on queue keeps a gro
     ["Crew", "Crew"],
   ]);
 });
+it("a new Solo chat's first send stops when a member's new verified name breaks a group label during the old-agent import lookup", async () => {
+  const mj = { ...first, name: "MJ" };
+  const { agents } = oldBuzzAgents([mj]);
+  const late = deferred<Awaited<ReturnType<Agents["portable"]>>>();
+  Object.assign(agents, { portable: () => late.promise });
+  const submit = vi.fn();
+  const h = mount(
+    {
+      ownSoloConversation: true,
+      submission: {
+        draftKey: "new-draft",
+        locked: false,
+        disabled: false,
+        submit,
+      },
+    },
+    undefined,
+    undefined,
+    agents,
+  );
+  h.setLibrary([mj, second].map(({ pubkey, name }) => ({ pubkey, name })));
+  h.setProfiles(
+    new Map([
+      [mj.pubkey, { name: "MJ" }],
+      [second.pubkey, { name: second.name }],
+    ]),
+  );
+  await choicesLoaded();
+  h.fill("!Crew");
+  offerCrew(h, [mj, second], "Mary crew");
+  await h.user.keyboard("{Enter}hi");
+  h.submit();
+  await waitFor(() =>
+    expect(h.input()).toHaveAttribute("contenteditable", "false"),
+  );
+  h.setProfiles(
+    new Map([
+      [mj.pubkey, { name: "MJ", verified: maryVerified }],
+      [second.pubkey, { name: second.name }],
+    ]),
+  );
+  await act(async () =>
+    late.resolve({ agents: [], teams: [], warnings: [] } as never),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryAllByText(
+        "A member's name changed while sending. Send again.",
+      ).length,
+    ).toBeGreaterThan(0),
+  );
+  expect(submit).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("@Mary crew hi");
+  h.submit();
+  await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+  const sent = submit.mock.calls[0]?.[0] as MentionDraft;
+  expect([sent.text, sent.recipients.map(({ pubkey }) => pubkey)]).toEqual([
+    `@${mj.name} @${second.name} hi`,
+    [mj.pubkey, second.pubkey],
+  ]);
+});
+it("imports an old Buzz agent and sends a group whose label split before the import dialog", async () => {
+  const mj = { ...first, name: "MJ" };
+  const { agents, port } = oldBuzzAgents([mj]);
+  const h = mount(undefined, undefined, undefined, agents);
+  h.setProfiles(
+    new Map([
+      [mj.pubkey, { name: "MJ" }],
+      [wes.pubkey, { name: "Wes" }],
+    ]),
+  );
+  h.fill("!Crew");
+  offerCrew(h, [mj, wes], "Mary crew");
+  await h.user.keyboard("{Enter}hi");
+  h.setProfiles(
+    new Map([
+      [mj.pubkey, { name: "MJ", verified: maryVerified }],
+      [wes.pubkey, { name: "Wes" }],
+    ]),
+  );
+  h.submit();
+  await screen.findByRole("dialog", { name: "Import MJ?" });
+  expect(h.messages.send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Import and send" }));
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(h.messages.send.mock.calls[0]?.slice(1, 3)).toEqual([
+    "@MJ @Wes hi",
+    [mj.pubkey, wes.pubkey],
+  ]);
+  expect(port).toHaveBeenCalledExactlyOnceWith({
+    source: "installed",
+    pubkey: mj.pubkey,
+    type: "test/agent",
+  });
+});
 it("a group picked with a label that starts with the name a member set on their own profile is sent as its members", async () => {
   const mj = { ...first, name: "MJ" };
   const h = mount();
