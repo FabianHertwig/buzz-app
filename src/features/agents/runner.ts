@@ -613,6 +613,15 @@ type Runner = {
   };
 };
 /** Whether a runner has a job in a lane or a turn still working. */
+/** Whether two objects are one registration: a new session can reload an
+ * unchanged saved definition into a new object. */
+const sameRegistration = (
+  object: AttentionObject | undefined,
+  prior: AttentionObject | undefined,
+) =>
+  !!object &&
+  !!prior &&
+  (object === prior || JSON.stringify(object) === JSON.stringify(prior));
 const hasWork = (runner: Runner) => runner.busy.size > 0 || runner.working > 0;
 
 /** The session's live connection: `since` is when it last connected, and is
@@ -2437,7 +2446,9 @@ export class AgentRunners {
         ...runner.pending.keys(),
         ...runner.recheck.keys(),
       ]))
-        if (runner.recheck.get(slug)?.object !== attention?.[slug]) {
+        if (
+          !sameRegistration(attention?.[slug], runner.recheck.get(slug)?.object)
+        ) {
           runner.pending.delete(slug);
           runner.recheck.delete(slug);
         }
@@ -3888,10 +3899,11 @@ export class AgentRunners {
         if (!deferred.size) return;
         if (trigger.type === "watch") runner.parked.push(job);
         else if (trigger.type === "catch-up") {
-          // Cancelled on its own from now on, under its own wake ID.
+          // Split from what passed, it is cancelled on its own, under its
+          // own wake ID; deferred whole, it keeps the one it had.
           const { wake: _, ...rest } = job;
           runner.parked.push({
-            ...rest,
+            ...(results.some(Boolean) ? rest : job),
             trigger: {
               ...trigger,
               events: trigger.events.filter(({ event }) => deferred.has(event)),
@@ -3990,7 +4002,7 @@ export class AgentRunners {
       const object = this.host.agent(runner.key)?.attention[slug];
       if (!object) continue;
       // What an earlier registration of the slug waited on is not its own.
-      if (runner.recheck.get(slug)?.object !== object)
+      if (!sameRegistration(object, runner.recheck.get(slug)?.object))
         runner.pending.delete(slug);
       const events = this.owed(runner, slug) ?? [];
       const checkpoint = this.checkpoints[streamKey(runner.key, slug)];
@@ -4021,7 +4033,11 @@ export class AgentRunners {
    * same slug owes none of them. */
   private owed(runner: Runner, slug: string) {
     const kept = runner.recheck.get(slug);
-    return kept && this.host.agent(runner.key)?.attention[slug] === kept.object
+    // An agent unavailable for now has not deleted its watch.
+    const attention =
+      this.host.agent(runner.key)?.attention ??
+      this.host.savedAttention(runner.key);
+    return kept && sameRegistration(attention?.[slug], kept.object)
       ? kept.events
       : undefined;
   }

@@ -13048,6 +13048,42 @@ describe("a classified muted-channels watch", () => {
       vi.useRealTimers();
     }
   });
+  it("keeps the wake ID of a classified catch-up held whole for the mutes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const jev = fakeJev();
+      const f = await setup({ jev, identities: [echo] });
+      const now = nowSeconds();
+      vi.setSystemTime(now * 1000);
+      f.prefer({ status: "ready", data: { muted: [channel] } });
+      await f.service.save(bot, { attentionEnabled: true, attention });
+      const { attention: handle } = await handleOf(f.run, f.emit);
+      await settle();
+      let release!: (x: RelayEvent[]) => void;
+      f.native.query.mockImplementation(
+        () => new Promise((resolve) => (release = resolve)),
+      );
+      vi.setSystemTime((now + 60) * 1000);
+      f.history.push(
+        eventDto(
+          message(author, channel, "reply", now + 22, [
+            ["e", "b".repeat(64), "", "reply"],
+          ]),
+        ),
+      );
+      f.recover();
+      await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+      const [listed] = handle.wakes().wakes;
+      expect(listed).toBeDefined();
+      f.prefer({ status: "loading", cached: true, data: { muted: [channel] } });
+      release([]);
+      await settle();
+      await settle();
+      expect(handle.wakes().wakes.map((wake) => wake.id)).toEqual([listed?.id]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("does not send Jev an event once its channel's mutes went unknown", async () => {
     const jev = fakeJev();
     const f = await setup({ jev });
