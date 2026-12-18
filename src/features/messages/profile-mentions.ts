@@ -36,6 +36,21 @@ export function profileMentionNames(profile: Profile | undefined) {
   ];
 }
 
+/** Whether `row` names `key` without notifying them: its `p` tags, the
+ * recipients it notified, leave the key out. Decided when the message is
+ * drawn, so a draft and the message it sends agree, and an edit, which
+ * carries no tags, keeps its original recipients. A forward's names are
+ * display labels and a thread reply's channel copy keeps every name as a
+ * reference so it notifies nobody twice; neither says who was notified. */
+export const namedWithoutNotifying = (
+  row: Pick<ChannelMessage, "mentions" | "mentionLabels" | "sentFromThread">,
+  key: string | undefined,
+) =>
+  !!key &&
+  !row.mentionLabels &&
+  !row.sentFromThread &&
+  !row.mentions.includes(key);
+
 /** Whether `profileMentionParts` can bind a name in `row`. An edited body, or
  * one with no signed identities, binds none: its parts are its text. */
 export const bindsProfileMentions = (

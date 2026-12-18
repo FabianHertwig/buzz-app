@@ -479,6 +479,14 @@ impl AppAgents {
     pub fn list(&self) -> Result<Vec<AppAgent>> {
         self.read().map(|(rows, _)| rows)
     }
+    /// Reads the saved agent rows while holding the cross-process identity lock
+    /// and returns the lock guard so a caller can finish a synchronous launch
+    /// without another writer changing an agent's type or protection first.
+    pub fn lock_list(&self) -> Result<(Vec<AppAgent>, std::fs::File)> {
+        let lock = self.lock("lock")?;
+        let (rows, _) = self.read()?;
+        Ok((rows, lock))
+    }
     /// Saves an earlier development build's versioned list apart, as `write`
     /// does, so older builds can read it again.
     pub fn upgrade(&self) -> Result<()> {

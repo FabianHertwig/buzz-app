@@ -1430,14 +1430,14 @@ function Composer({
           ]),
         ]
       : pubkeys;
-  // Read at send time, as `addressed` is rendered. A reference addresses
-  // nobody, so it goes along with whoever the message is for.
-  const sendRecipients = () => {
-    const { text, recipients: typed } = valueRef.current;
-    return routing
+  /** Who a draft's send is for. A reference addresses nobody, so it goes
+   * along with whoever the message is for. */
+  const audienceOf = ({ text, recipients: typed }: MentionDraft) =>
+    routing
       ? soloAudience(text, typed, routed, (key) => !referenced(key)).recipients
       : typed;
-  };
+  // Read at send time, as `addressed` is rendered.
+  const sendRecipients = () => audienceOf(valueRef.current);
   const compactingNow = (
     recipients = sendRecipients().map((item) => item.pubkey),
   ) =>
@@ -1859,6 +1859,27 @@ function Composer({
       : value.recipients.filter((person) => referenced(person.pubkey));
   const outsidePlace =
     place?.channelType === "dm" ? "DM" : solo ? "chat" : "channel";
+  /** Recipients the draft sends as references, so it names them without
+   * notifying them. */
+  const mutedRecipients =
+    outsidePlace !== "channel"
+      ? [
+          ...namedOnly.map((person) => person.pubkey),
+          ...(editing.target || submission ? [] : outside.muted),
+        ]
+      : editing.target || submission
+        ? undefined
+        : outside.muted;
+  /** Who the message notifies, so the draft draws their names as the sent
+   * message will: an edit keeps the recipients it was sent with, and a draft
+   * notifies whoever its send is for but the muted ones. */
+  const notified = editing.target
+    ? "mentions" in editing.target
+      ? editing.target.mentions
+      : []
+    : audienceOf(value)
+        .map((person) => person.pubkey)
+        .filter((key) => !mutedRecipients?.includes(key));
   const named = routing
     ? recipients.filter((person) => !referenced(person.pubkey))
     : recipients;
@@ -5532,17 +5553,9 @@ function Composer({
                 channelId={channelId}
                 extensions={extensions}
                 emoji={emojiCatalog.entries}
-                muted={
-                  outsidePlace !== "channel"
-                    ? [
-                        ...namedOnly.map((person) => person.pubkey),
-                        ...(editing.target || submission ? [] : outside.muted),
-                      ]
-                    : editing.target || submission
-                      ? undefined
-                      : outside.muted
-                }
+                muted={mutedRecipients}
                 mutedPlace={outsidePlace}
+                notified={notified}
                 onRemoveMention={leadingCommands.removeMention}
                 onSemanticPaste={(data) => {
                   const reference = pastedForward(data);

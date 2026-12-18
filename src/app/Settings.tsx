@@ -122,6 +122,7 @@ import { PluginUpdateFailure, PluginUpdateNoticeMenu } from "./PluginUpdates";
 import { AgentPluginRequests } from "./AgentPluginRequests";
 import {
   ManagedPluginReview,
+  matchesInstalledPin,
   searchManagedPlugins,
   managedPluginListing,
   ManagedPlugins,
@@ -1064,7 +1065,9 @@ function PluginDetails({
       {managedSource && (
         <p className="m-0 text-body-sm text-muted">
           {managedUpdate
-            ? `${managedSource.source} recommends a different version of this plugin.`
+            ? matchesInstalledPin(managedSource.entry, plugin)
+              ? "This version’s access needs review before it takes effect."
+              : `${managedSource.source} recommends a different version of this plugin.`
             : `Updates follow the recommendation from ${managedSource.source}.`}
         </p>
       )}

@@ -472,3 +472,33 @@ it("lets a healthy folder finish while two other folders remain stalled", async 
     await Promise.all(reads);
   }
 });
+
+it("treats a same-revision candidate that grants stripped process agentEnv as an update until approved", async () => {
+  const manifestWith = (agentEnv: boolean) => ({
+    id: "example.harness",
+    name: "Harness",
+    apiVersion: 1 as const,
+    host: {
+      processes: [{ id: "agent", program: "example-agent", agentEnv }],
+    },
+  });
+  const unreviewed: PluginInfo = {
+    ...plugin("example.harness", "."),
+    manifest: manifestWith(false),
+    updateSource: { root: "/plugins", path: "." },
+  };
+  const candidate = {
+    path: ".",
+    manifest: manifestWith(true),
+    revision: unreviewed.revision,
+  };
+  const checks = createPluginUpdateChecks({
+    checkFolder: async () => candidate,
+  } as unknown as PluginImports);
+
+  await checks.check(unreviewed);
+  expect(pluginUpdateAvailable(checks.snapshot(), unreviewed)).toBe(true);
+
+  const reviewed: PluginInfo = { ...unreviewed, manifest: manifestWith(true) };
+  expect(pluginUpdateAvailable(checks.snapshot(), reviewed)).toBe(false);
+});
