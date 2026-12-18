@@ -4,6 +4,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -20,6 +21,7 @@ import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { LazyDiffViewer as DiffViewer } from "../diffs/LazyDiffViewer";
 import { RAIL_LINES, SMALL_LINES } from "./CodePreview";
 import styles from "./CodePreview.module.css";
+import { OutputTooLarge } from "./gh";
 import {
   findDiffFilePatch,
   parsePullDiffLink,
@@ -33,6 +35,8 @@ import type { PullStates } from "./pull-states";
 
 /** How long a rail card reuses already-loaded PR details before reading again. */
 const DETAILS_MAX_AGE_MS = 5 * 60_000;
+/** Bounded backoff delays (ms) for retrying a transient diff read failure. */
+export const RETRY_DELAYS_MS = [15_000, 60_000] as const;
 
 function diffLineSpan(lines: DiffLines): number | undefined {
   return lines.start.side === lines.end.side
@@ -85,7 +89,7 @@ export function PullDiffRailCard({
   ) : null;
 }
 
-type CardState = "loading" | "empty" | SlicedDiff;
+type CardState = "loading" | "empty" | "failed" | SlicedDiff;
 
 function DiffRailCard({
   url,
@@ -105,20 +109,66 @@ function DiffRailCard({
   const pullUrl = link.reference.url;
   const maxLines = large ? RAIL_LINES : SMALL_LINES;
   const notify = useToastNotification();
-  // Watch diffDrops and head without starting an extra poll loop: if any read
-  // fails (e.g. sign-out) or the PR pushes a new head, refresh the snippet.
+  // Watch diffDrops and head via watch (no extra poll loop) and observe
+  // failing-state transitions (which pull-states delivers to observers).
   const subscribe = useCallback(
-    (listener: () => void) =>
-      states.watch(pullUrl, listener, "state", { polling: () => Infinity }),
+    (listener: () => void) => {
+      const unwatch = states.watch(pullUrl, listener, "state", {
+        polling: () => Infinity,
+      });
+      const unobserve = states.observe(listener);
+      return () => {
+        unwatch();
+        unobserve();
+      };
+    },
     [states, pullUrl],
   );
-  const revision = useSyncExternalStore(subscribe, () => {
+  const snapshot = useSyncExternalStore(subscribe, () => {
     const held = states.get(pullUrl);
-    return `${states.diffDrops(pullUrl)}:${typeof held === "object" ? (held.head ?? "") : ""}`;
+    const failing = Boolean(states.readAt(pullUrl)?.error);
+    return `${states.diffDrops(pullUrl)}:${typeof held === "object" ? (held.head ?? "") : ""}:${failing ? "1" : "0"}`;
   });
+  const [dropsStr = "0", head = "", failingStr = "0"] = snapshot.split(":");
+  const drops = Number(dropsStr);
+  const prFailing = failingStr === "1";
+  const loadedRef = useRef<
+    { head: string; drops: number; url: string; maxLines: number } | undefined
+  >(undefined);
+  const [retries, setRetries] = useState(0);
   const [state, setState] = useState<CardState>("loading");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Re-read when the store drops the kept diff or records a new head.
+  // Reset bounded retries whenever the store's PR snapshot changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Reset retry budget on snapshot change.
   useEffect(() => {
+    setRetries(0);
+  }, [snapshot, url]);
+  // Bounded retry for transient diff-only failures where the PR state itself
+  // did not change and the store will not emit another notification.
+  useEffect(() => {
+    if (state !== "failed" || prFailing) return;
+    const delay = RETRY_DELAYS_MS[retries];
+    if (delay === undefined) return;
+    const timer = setTimeout(() => {
+      setRetries((count) => count + 1);
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [state, prFailing, retries]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Re-read on snapshot change or bounded retry.
+  useEffect(() => {
+    if (prFailing) {
+      loadedRef.current = undefined;
+      setState("failed");
+      return;
+    }
+    const loaded = loadedRef.current;
+    if (
+      loaded &&
+      loaded.url === url &&
+      loaded.maxLines === maxLines &&
+      loaded.drops === drops &&
+      (!head || loaded.head === head)
+    )
+      return;
     let live = true;
     setState("loading");
     void (async () => {
@@ -126,12 +176,22 @@ function DiffRailCard({
         maxAge: DETAILS_MAX_AGE_MS,
         level: "details",
       });
+      if (read.error) {
+        if (live) {
+          loadedRef.current = undefined;
+          setState("failed");
+        }
+        return;
+      }
       const checklist =
         typeof read.state === "object"
           ? read.state.details?.checklist
           : undefined;
       if (!checklist) {
-        if (live) setState("empty");
+        if (live) {
+          loadedRef.current = undefined;
+          setState("empty");
+        }
         return;
       }
       const diff = await states.diff(pullUrl, {
@@ -156,22 +216,45 @@ function DiffRailCard({
       const sliced = found
         ? sliceDiffPatch(found.patch, found.path, lines, maxLines)
         : undefined;
+      loadedRef.current = {
+        head: checklist.head,
+        drops,
+        url,
+        maxLines,
+      };
       setState(sliced ?? "empty");
-    })().catch(() => {
-      if (live) setState("empty");
+    })().catch((error: unknown) => {
+      if (!live) return;
+      loadedRef.current = undefined;
+      setState(error instanceof OutputTooLarge ? "empty" : "failed");
     });
     return () => {
       live = false;
     };
-  }, [states, pullUrl, link, lines, maxLines, revision]);
+  }, [
+    states,
+    pullUrl,
+    url,
+    link,
+    lines,
+    maxLines,
+    drops,
+    head,
+    prFailing,
+    retries,
+  ]);
 
   useLayoutEffect(() => {
     report?.(
-      state === "loading" ? "loading" : state === "empty" ? "empty" : "found",
+      state === "loading"
+        ? "loading"
+        : state === "empty" || state === "failed"
+          ? "empty"
+          : "found",
     );
   }, [report, state]);
 
-  if (state === "empty") return null;
+  if (state === "empty" || state === "failed") return null;
   const sliced = typeof state === "object" ? state : undefined;
   const fileName = sliced?.path.split("/").at(-1);
   const title = fileName

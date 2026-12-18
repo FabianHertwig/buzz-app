@@ -11,7 +11,11 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { diffFileHash } from "./pull-diff-link";
-import { diffCardSizes, PullDiffRailCard } from "./PullDiffPreview";
+import {
+  diffCardSizes,
+  PullDiffRailCard,
+  RETRY_DELAYS_MS,
+} from "./PullDiffPreview";
 import type { PullRead, PullStates } from "./pull-states";
 
 beforeEach(() => {
@@ -50,6 +54,7 @@ function fakeStates({
   diff?: () => Promise<string>;
 }) {
   let drops = 0;
+  let lastError: Error | undefined;
   const listeners = new Set<() => void>();
   return {
     watch: vi.fn((_url: string, listener: () => void) => {
@@ -60,15 +65,20 @@ function fakeStates({
     }),
     observe: () => () => {},
     get: () => undefined,
-    readAt: () => undefined,
+    readAt: () => ({ readAt: 1000, ...(lastError && { error: lastError }) }),
     read: vi.fn(read),
     diff: vi.fn(diff ?? (async () => patch)),
     diffDrops: () => drops,
-    drop() {
+    drop(error?: Error) {
       drops += 1;
+      lastError = error;
       for (const listener of listeners) listener();
     },
-  } satisfies PullStates & { drop(): void };
+    recover() {
+      lastError = undefined;
+      for (const listener of listeners) listener();
+    },
+  } satisfies PullStates & { drop(error?: Error): void; recover(): void };
 }
 
 const checklistDetails: PullRead = {
@@ -209,16 +219,10 @@ it("reports empty when gh is unavailable (no checklist) or the file/lines are mi
   await waitFor(() => expect(missingReport).toHaveBeenLastCalledWith("empty"));
 });
 
-it("drops the shown diff when diffDrops increments and re-reading fails", async () => {
+it("drops the shown diff without re-reading while the PR is failing, then recovers when reads succeed", async () => {
   const fileHash = await diffFileHash("src/example.ts");
   const url = `https://github.com/block/buzz-app/pull/5666/files#diff-${fileHash}R2-R3`;
-  let fail = false;
-  const states = fakeStates({
-    read: async () => {
-      if (fail) throw new Error("signed out");
-      return checklistDetails;
-    },
-  });
+  const states = fakeStates({ read: async () => checklistDetails });
   const report = vi.fn();
 
   render(
@@ -234,8 +238,58 @@ it("drops the shown diff when diffDrops increments and re-reading fails", async 
     </ToastProvider>,
   );
   await waitFor(() => expect(report).toHaveBeenLastCalledWith("found"));
-  fail = true;
-  act(() => states.drop());
+  expect(states.diff).toHaveBeenCalledTimes(1);
+
+  act(() => states.drop(new Error("signed out")));
   await waitFor(() => expect(report).toHaveBeenLastCalledWith("empty"));
   expect(screen.queryByRole("link")).toBeNull();
+  expect(states.diff).toHaveBeenCalledTimes(1);
+
+  act(() => states.recover());
+  await waitFor(() => expect(report).toHaveBeenLastCalledWith("found"));
+  expect(states.diff).toHaveBeenCalledTimes(2);
+});
+
+it("recovers from a transient diff failure via bounded backoff retry", async () => {
+  vi.useFakeTimers();
+  try {
+    const fileHash = await diffFileHash("src/example.ts");
+    const url = `https://github.com/block/buzz-app/pull/5666/files#diff-${fileHash}R2-R3`;
+    let failDiff = true;
+    const states = fakeStates({
+      read: async () => checklistDetails,
+      diff: async () => {
+        if (failDiff) throw new Error("temporary network error");
+        return patch;
+      },
+    });
+    const report = vi.fn();
+
+    render(
+      <ToastProvider>
+        <PullDiffRailCard
+          url={url}
+          messageId="m1"
+          size="large"
+          open={() => true}
+          report={report}
+          states={states}
+        />
+      </ToastProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(report).toHaveBeenLastCalledWith("empty");
+    failDiff = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(RETRY_DELAYS_MS[0]);
+    });
+    vi.useRealTimers();
+    await waitFor(() => expect(report).toHaveBeenLastCalledWith("found"));
+    expect(screen.getByText("example.ts:2–3")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
 });

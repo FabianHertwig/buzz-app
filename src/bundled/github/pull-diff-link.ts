@@ -91,7 +91,7 @@ function matchesDiffLine(change: Change, target: DiffLine): boolean {
 
 /** Extracts a single-hunk unified patch of up to `maxLines` lines covering
  * `lines` from one file's patch, or undefined when the file is binary,
- * unparseable, or does not contain the linked start line. */
+ * unparseable, or does not contain either linked line. */
 export function sliceDiffPatch(
   filePatch: string,
   filePath: string,
