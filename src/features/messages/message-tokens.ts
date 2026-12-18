@@ -214,6 +214,68 @@ export function carriesChipItems(
   }
 }
 
+/** Where in `text` each chip's label stands, as a chip comes back in an edit
+ * or shows in a sent message: the one place one of its text forms names,
+ * between word boundaries, clear of `blocked` and of the other chips. A chip
+ * whose text is absent or ambiguous has no place, and stays text. `index` is
+ * the chip's position in `tokens`. */
+export function chipPlaces(
+  text: string,
+  tokens: readonly ComposerToken[],
+  blocked: readonly { start: number; end: number }[],
+) {
+  const places: {
+    start: number;
+    end: number;
+    token: ComposerToken;
+    index: number;
+  }[] = [];
+  tokens.forEach((value, index) => {
+    const token = composerToken(value);
+    if (!token) return;
+    const found = new Map<string, { start: number; end: number }>();
+    for (const form of chipTextForms(token))
+      for (
+        let at = text.indexOf(form);
+        at >= 0;
+        at = text.indexOf(form, at + 1)
+      )
+        found.set(`${at}:${at + form.length}`, {
+          start: at,
+          end: at + form.length,
+        });
+    // One form can hold another, as an escaped one holds its unescaped rest:
+    // that is one place, not two. The text names one place only when the
+    // widest match that starts first holds every other match.
+    let only: { start: number; end: number } | undefined;
+    for (const place of found.values())
+      if (
+        !only ||
+        place.start < only.start ||
+        (place.start === only.start && place.end > only.end)
+      )
+        only = place;
+    if (!only) return;
+    const outer = only;
+    if (
+      [...found.values()].some(
+        (place) => place.start < outer.start || place.end > outer.end,
+      )
+    )
+      return;
+    const { start, end } = outer;
+    const word = /[\p{L}\p{N}_]/u;
+    if (word.test(text[start - 1] ?? "") || word.test(text[end] ?? "")) return;
+    if (
+      blocked.some((span) => start < span.end && end > span.start) ||
+      places.some((place) => start < place.end && end > place.start)
+    )
+      return;
+    places.push({ start, end, token, index });
+  });
+  return places;
+}
+
 /** The chips a draft's message signs. */
 export function draftTokens(draft: Pick<MentionDraft, "document">) {
   return composerChips(readComposerSnapshot(draft.document)).map(

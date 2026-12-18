@@ -79,7 +79,7 @@ import {
   type ComposerToken,
 } from "./composer-token";
 import { ComposerSkillChip } from "./ComposerSkillChip";
-import { chipTextForms, messageTokenTags } from "./message-tokens";
+import { chipPlaces, messageTokenTags } from "./message-tokens";
 import {
   activeBlockFormats,
   apply,
@@ -2233,58 +2233,12 @@ export function EditableInput({
     };
     const restoreChips = (tokens: readonly ComposerToken[]) => {
       const source = projection();
-      const text = source.draft.text;
       const context = composerMarkdownContext(editor.state.doc, source);
-      const blocked = [
+      // Ambiguous or absent text stays text, and so does its context.
+      const ranges = chipPlaces(source.draft.text, tokens, [
         ...context.protected,
         ...markdownRanges(context.text).literal,
-      ];
-      const ranges: { start: number; end: number; token: ComposerToken }[] = [];
-      for (const value of tokens) {
-        const token = composerToken(value);
-        if (!token) continue;
-        const found = new Map<string, { start: number; end: number }>();
-        for (const form of chipTextForms(token))
-          for (
-            let at = text.indexOf(form);
-            at >= 0;
-            at = text.indexOf(form, at + 1)
-          )
-            found.set(`${at}:${at + form.length}`, {
-              start: at,
-              end: at + form.length,
-            });
-        // One form can hold another, as an escaped one holds its unescaped
-        // rest: that is one place, not two. The text names one place only
-        // when the widest match that starts first holds every other match.
-        // Ambiguous or absent text stays text, and so does its context.
-        let only: { start: number; end: number } | undefined;
-        for (const place of found.values())
-          if (
-            !only ||
-            place.start < only.start ||
-            (place.start === only.start && place.end > only.end)
-          )
-            only = place;
-        if (!only) continue;
-        const outer = only;
-        if (
-          [...found.values()].some(
-            (place) => place.start < outer.start || place.end > outer.end,
-          )
-        )
-          continue;
-        const { start, end } = outer;
-        const word = /[\p{L}\p{N}_]/u;
-        if (word.test(text[start - 1] ?? "") || word.test(text[end] ?? ""))
-          continue;
-        if (
-          blocked.some((span) => start < span.end && end > span.start) ||
-          ranges.some((range) => start < range.end && end > range.start)
-        )
-          continue;
-        ranges.push({ start, end, token });
-      }
+      ]);
       if (!ranges.length) return;
       const tr = editor.state.tr;
       for (const { start, end, token } of ranges.sort(

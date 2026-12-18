@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { composerTokenText, type ComposerToken } from "./composer-token";
 import {
+  chipPlaces,
   MESSAGE_TOKENS_TAG,
   MESSAGE_TOKENS_TEXT_TAG,
   messageTokenTags,
@@ -281,4 +282,24 @@ it("measures chips as the signed event holds them, and the text and chips togeth
   expect(() => messageTokenTags([chip], "x".repeat(26_000))).toThrow(
     "This message and its chips are too large to send together",
   );
+});
+
+it("places a chip only where one of its forms stands alone between word boundaries", () => {
+  const issue: ComposerToken = {
+    kind: "plugin",
+    id: "i",
+    label: "#123: Draft",
+    owner: "example/issues",
+  };
+  const at = (text: string) =>
+    chipPlaces(text, [issue], []).map(({ start, end }) =>
+      text.slice(start, end),
+    );
+  expect(at("see #123&#58; Draft now")).toEqual(["#123&#58; Draft"]);
+  expect(at("see #123: Draft now")).toEqual(["#123: Draft"]);
+  expect(at("see x#123: Draft now")).toEqual([]);
+  expect(at("#123: Draft and #123: Draft")).toEqual([]);
+  expect(
+    chipPlaces("see #123: Draft", [issue], [{ start: 0, end: 8 }]),
+  ).toEqual([]);
 });
