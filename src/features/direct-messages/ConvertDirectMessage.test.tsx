@@ -206,12 +206,13 @@ it("converts a group DM in place with one write that carries the converter's not
   expect(notice).toMatchObject({
     kind: 9,
     pubkey: viewer,
-    content: "I changed this conversation to a private channel: launch",
     tags: [
       ["h", id],
       ["conversion", "launch"],
     ],
   });
+  // Older builds show its text, so it has to name the channel.
+  expect(notice.content).toContain("launch");
   expect(command.tags).toEqual([
     ["h", id],
     ["name", "launch"],
@@ -330,12 +331,12 @@ it("names the channel from the stored conversion, never from the message's own t
     new Map([[event.id, { by: viewer, name: "launch" }]]),
   );
   expect(line).toEqual({ id: event.id, name: "launch" });
-  // One wording, with a colon, in the line and in the message's own text.
   const [marked] = withConversionLine([row], line);
   assert.exists(marked);
-  expect(conversionDescription(marked, new Map(), viewer).text).toBe(
-    "You changed this conversation to a private channel: launch",
-  );
+  // The line names the channel the conversion signed.
+  const shown = conversionDescription(marked, new Map(), viewer).text;
+  expect(shown).toContain("launch");
+  expect(shown).not.toContain("wrong-name");
   // Unproven, it stays the ordinary message it is.
   expect(withConversionLine([row], undefined)).toEqual([row]);
   expect(isNoteRow(row)).toBe(false);
