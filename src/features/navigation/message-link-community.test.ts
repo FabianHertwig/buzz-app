@@ -24,6 +24,9 @@ type Community = {
   list?: "loading" | "ready";
   channels?: string[];
   cachedList?: true;
+  coverage?: "partial";
+  /** How the session's roster read ended; still reading when unset. */
+  roster?: "verified" | "error";
   answer?: Answer;
   held?: boolean;
   /** The held session can't be read: its socket is down, or the community
@@ -53,6 +56,11 @@ function world(setup: Record<string, Community>) {
     const community = () => setup[origin] ?? {};
     const opened = new Set<string>();
     return {
+      ...(community().roster && {
+        live: {
+          snapshot: () => ({ roster: { state: community().roster } }),
+        },
+      }),
       channels: {
         ...(community().lookup && {
           async resolve(
@@ -74,7 +82,9 @@ function world(setup: Record<string, Community>) {
         list: () => ({
           status: community().list ?? "ready",
           // A restored roster has no complete read behind it yet.
-          ...(!community().cachedList && { rosterAsOf: 1 }),
+          ...(!community().cachedList &&
+            !community().coverage && { rosterAsOf: 1 }),
+          ...(community().coverage && { coverage: community().coverage }),
           channels: (community().channels ?? []).map((channel) => ({
             id: channel,
             ...(community().cachedList && { cached: true }),
@@ -940,3 +950,65 @@ it("keeps an incoming link retryable when the selected roster delays a reachable
   });
   expect(fixture.local).not.toHaveBeenCalled();
 });
+
+it.each(["local-miss", "offline"] as const)(
+  "waits for a second live roster page after a restored omission (%s)",
+  async (local) => {
+    vi.useFakeTimers();
+    const setup: Record<string, Community> = {
+      [here]:
+        local === "offline"
+          ? { session: "disconnected" }
+          : { channels: ["general"], answer: "absent" },
+      [there]: { channels: [], cachedList: true },
+    };
+    const fixture = routing(setup);
+    expect(
+      fixture.links.route(href, scope, fixture.local, { recover: true }),
+    ).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    setup[there] = {
+      channels: ["other"],
+      coverage: "partial",
+      answer: "found",
+    };
+    fixture.listed(there);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fixture.local).not.toHaveBeenCalled();
+    expect(fixture.notices.snapshot()).toBeUndefined();
+    setup[there] = { channels: ["other", "general"], answer: "found" };
+    fixture.listed(there);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fixture.reads).toContain(there);
+    if (local === "offline") {
+      expect(fixture.notices.snapshot()).toMatchObject({
+        kind: "choose",
+        open: [{ name: "there.example" }],
+      });
+    } else {
+      expect(fixture.navigation.open).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scope: { viewer, communityOrigin: there },
+        }),
+      );
+    }
+  },
+);
+
+it.each(["verified", "error"] as const)(
+  "doesn't wait on a partial roster whose read %s",
+  async (roster) => {
+    vi.useFakeTimers();
+    const t = world({
+      [here]: { channels: ["general"], answer: "absent" },
+      [there]: { channels: ["other"], coverage: "partial", roster },
+    });
+    const lookup = look(t.communities);
+    await vi.advanceTimersByTimeAsync(0);
+    await expect(lookup).resolves.toMatchObject({
+      here: "absent",
+      found: [],
+      unchecked: [there],
+    });
+  },
+);
