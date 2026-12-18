@@ -122,6 +122,9 @@ import { JumpToLatestButton } from "./JumpToLatestButton";
 import { correctScrollTop } from "./scroll-correction";
 import { contentSelector } from "./useFloatingActionBar";
 import { markThreadRoot } from "./missing-thread-roots";
+import { splitPartition } from "../relay/partition";
+import { telemetryEmitter } from "../telemetry/emitter";
+import { useThreadTelemetry } from "../telemetry/thread";
 
 export type ThreadPanelProps = {
   intro?: ReactNode;
@@ -924,8 +927,25 @@ function ThreadMessages({
   );
   const [joinNoticeHeight, setJoinNoticeHeight] = useState(0);
   const [joining, setJoining] = useState(false);
+  const communityOrigin = splitPartition(scope)?.communityOrigin;
+  const telemetryMountAt = useRef<number | undefined>(undefined);
+  telemetryMountAt.current ??= performance.now();
+  const telemetryDataAt = useRef<number | undefined>(undefined);
+  const subscribeThread = useCallback(
+    (listener: () => void) =>
+      view.subscribe(() => {
+        if (
+          communityOrigin &&
+          telemetryEmitter.hasListeners("thread", communityOrigin)
+        ) {
+          telemetryDataAt.current = performance.now();
+        }
+        listener();
+      }),
+    [view, communityOrigin],
+  );
   const snapshot = useSyncExternalStore(
-    view.subscribe,
+    subscribeThread,
     view.snapshot,
     view.snapshot,
   );
@@ -3568,6 +3588,25 @@ function ThreadMessages({
       />
     </div>
   );
+  const onThreadScrollInput = useThreadTelemetry({
+    scroller,
+    community: communityOrigin,
+    renderer: "full",
+    active: active !== false && !body,
+    positioned: initialPositioned,
+    openMode: returning
+      ? "restored"
+      : revealSelected || (navigation && !rootTarget)
+        ? "exact"
+        : unreadBoundary
+          ? "unread"
+          : "latest",
+    resumed: !!snapshot.resumed,
+    loadedReplies: snapshot.replies.length,
+    topLevelItems: tree.children.get(undefined)?.length ?? 0,
+    mountAt: telemetryMountAt,
+    dataAt: telemetryDataAt,
+  });
   return (
     <MessageEditScope>
       {!body && !localOnly && (
@@ -3675,10 +3714,12 @@ function ThreadMessages({
             loadOlder();
           }}
           onWheel={(event) => {
+            if (event.nativeEvent.isTrusted) onThreadScrollInput();
             keepReadingPosition();
             if (event.deltaY < 0) loadOlder();
           }}
-          onTouchMove={() => {
+          onTouchMove={(event) => {
+            if (event.nativeEvent.isTrusted) onThreadScrollInput();
             keepReadingPosition();
             loadOlder();
           }}
@@ -3702,6 +3743,7 @@ function ThreadMessages({
                 " ",
               ].includes(event.key)
             ) {
+              if (event.nativeEvent.isTrusted) onThreadScrollInput();
               keepReadingPosition();
               if (
                 ["ArrowUp", "PageUp", "Home"].includes(event.key) ||
