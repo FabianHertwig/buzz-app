@@ -456,14 +456,21 @@ it("keeps badge-only sessions within the broker's session limit", async () => {
   await flush();
   await flush();
   // The selected community and one kept free leave room for one badge.
+  // Room is reported for exactly the badges it would open.
+  const room = ids.slice(1).map((id) => client.badgeRoom(id));
   const badges = ids.slice(1).map((id) => client.open(id, true));
   expect(badges.filter(Boolean)).toHaveLength(BROKER_SESSION_LIMIT - 2);
+  expect(room.slice(0, BROKER_SESSION_LIMIT - 2).every(Boolean)).toBe(true);
+  expect(ids.slice(1).map((id) => client.badgeRoom(id))).toEqual(
+    ids.slice(1).map(() => false),
+  );
   client.select(ids[2] as string);
   // Past the limit, a selection replaces the badge-only session.
   client.select(ids[3] as string);
   await flush();
   await flush();
   expect(client.relay.snapshot().status).toBe("ready");
+  expect(client.badgeRoom(ids[1] as string)).toBe(false);
   expect(client.open(ids[1] as string, true)).toBeUndefined();
 });
 it("a failing community does not replace its healthy sibling or the local profile", async () => {

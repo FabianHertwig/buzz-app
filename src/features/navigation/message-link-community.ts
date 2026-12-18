@@ -26,6 +26,8 @@ export type LinkCommunities = Readonly<{
   /** Never connects or promotes a session. */
   retained(scope: NavigationScope): RelaySnapshot | undefined;
   subscribeHeld(listener: () => void): () => void;
+  /** Whether a badge-only session could open for this community now. */
+  badgeRoom?(id: string): boolean;
 }>;
 
 type Link = Readonly<{ channelId: string; messageId: string }>;
@@ -132,8 +134,8 @@ export function readLinkedMessage(
   });
 }
 
-/** A joined community without a held session that background unread is
- * about to start; any other has none coming. */
+/** A joined community without a held session among those background unread
+ * starts; it is about to start only while a badge has room for it. */
 const starting = (index: number) => index < BACKGROUND_UNREAD_LIMIT;
 
 /** Whether another joined community may hold the link's channel: one whose
@@ -306,7 +308,13 @@ export function lookUpLink(
         if (state === "refused" && relay?.refusal === "sign-in")
           signIn.push(key);
         else if (!relay || state === "refused") unheld.push(key);
-        if (state === "waiting" && (relay || starting(index))) pending = true;
+        if (
+          state === "waiting" &&
+          (relay ||
+            (starting(index) &&
+              (communities.badgeRoom?.(membership.id) ?? true)))
+        )
+          pending = true;
       }
       if (pending && !late) return;
       finish({ here, found, unchecked, unheld, signIn });

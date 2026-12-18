@@ -512,3 +512,51 @@ test.describe("a withheld link's menu", () => {
     ).toBeVisible();
   });
 });
+
+test.describe("a joined community no badge has room for", () => {
+  test.use({ productionBroker: true, iconCongestion: 1 });
+
+  test("doesn't hold back a link's miss until the deadline", async ({
+    page,
+    app,
+  }) => {
+    const missing = "e".repeat(64);
+    const reads = () =>
+      app.report.queries
+        .filter(({ filter }) => filter.ids?.includes(missing))
+        .map(({ community }) => community)
+        .sort();
+    // Background sessions start in a fixed order.
+    await page.addInitScript(() => {
+      Math.random = () => 0.5;
+    });
+    await open(page, app);
+    await expect
+      .poll(() =>
+        app.report.queries.some(
+          ({ community, filter }) =>
+            community === "secondary" && filter.kinds?.includes(39000),
+        ),
+      )
+      .toBe(true);
+    const message = app.append(
+      "primary",
+      "alpha",
+      `[Missing message](buzz://message?channel=alpha&id=${missing})`,
+    );
+    const link = linkRow(page, message.id).getByRole("link").first();
+    await expect(link).toBeVisible();
+    await page.clock.install();
+    await link.press("Enter");
+    await expect
+      .poll(reads, { timeout: 4_000 })
+      .toEqual(["primary", "secondary"]);
+    // Well inside the lookup's 10s deadline.
+    await page.clock.runFor(1_000);
+    await expect(
+      page.getByText("Open Saved 0, then try the link again.", {
+        exact: true,
+      }),
+    ).toBeVisible({ timeout: 1_000 });
+  });
+});

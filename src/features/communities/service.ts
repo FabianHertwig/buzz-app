@@ -570,6 +570,17 @@ export function createCommunities(
      * for whatever reason, oldest first. For following those sessions, each
      * read with `retained`: it never connects, promotes or keeps one. */
     held: (): readonly string[] => [...sessions.keys()],
+    /** Whether a badge-only session for `id` could open now: none is held,
+     * it wasn't closed for other work, and the badge allowance has room. */
+    badgeRoom(id: string) {
+      id = communityDestination(id).id;
+      return (
+        !!connect &&
+        !sessions.has(id) &&
+        !closed.has(id) &&
+        sessions.size < sessionLimit - 1
+      );
+    },
     /** The relay sessions held now, for checks that must cover every held
      * community, such as work an app restart would lose. */
     heldSessions: () =>

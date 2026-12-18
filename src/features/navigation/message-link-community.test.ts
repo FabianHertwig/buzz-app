@@ -31,6 +31,8 @@ type Community = {
   /** What looking up a channel the roster omits finds: a public channel
    * the viewer can open, or a failed lookup. */
   lookup?: "public" | "fails" | "held";
+  /** No badge has room to start this community's session. */
+  noRoom?: true;
   name?: string;
 };
 
@@ -156,6 +158,7 @@ function world(setup: Record<string, Community>) {
       held.add(listener);
       return () => held.delete(listener);
     },
+    badgeRoom: (id) => !setup[id]?.noRoom,
   };
   return {
     communities,
@@ -349,6 +352,21 @@ it("ends a channel lookup still running at the deadline", async () => {
   await vi.advanceTimersByTimeAsync(1_000);
   await expect(lookup).resolves.toMatchObject({ here: "incomplete" });
   expect(t.lookupSignals.map((signal) => signal.aborted)).toEqual([true]);
+});
+
+it("doesn't wait for a community no badge has room to start", async () => {
+  vi.useFakeTimers();
+  const t = world({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { held: false, noRoom: true },
+  });
+  const lookup = look(t.communities);
+  await vi.advanceTimersByTimeAsync(0);
+  await expect(lookup).resolves.toMatchObject({
+    here: "absent",
+    unchecked: [there],
+    unheld: [there],
+  });
 });
 
 it("tells a failed read apart from a verified absence", async () => {
