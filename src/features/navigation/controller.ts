@@ -776,6 +776,19 @@ export function createNavigationController(
         effects.push(() => operation.controller.abort(NAVIGATION_ABORTED));
       });
     },
+    /** Host-only: put away an incoming link's failure once something else
+     * handles the link. The visit beneath it opens again. */
+    dismissIngress() {
+      transaction(() => {
+        if (!disposed && snapshot.ingress)
+          void start(
+            snapshot.attempt.focus,
+            false,
+            snapshot.attempt.sidebar,
+            true,
+          );
+      });
+    },
     /** Keep pre-navigation recovery separate from the previous history visit. */
     fail(reason: OpenFailure, retry?: () => Promise<OpenResult>) {
       transaction(() => {

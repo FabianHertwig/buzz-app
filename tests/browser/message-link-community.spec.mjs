@@ -693,3 +693,32 @@ test("a desktop link survives the older Messages visit recovering on reconnect",
   await expect(communitySwitcher(page, "Secondary")).toBeVisible();
   await expect(linkRow(page, target.id).first()).toBeVisible();
 });
+
+test("a missed desktop link does not trap later community switches in Personal space", async ({
+  page,
+  app,
+}) => {
+  await nativeLinks(page);
+  await open(page, app);
+  await selectCommunity(page, "Secondary");
+  await expect(composer(page)).toBeVisible();
+  await selectCommunity(page, "Primary");
+  await expect(composer(page)).toBeVisible();
+  await selectCommunity(page, "Personal space");
+
+  await page.evaluate(
+    (url) => window.deliverLink(url),
+    `buzz://message?channel=alpha&id=${"f".repeat(64)}`,
+  );
+  const retry = page.getByRole("button", { name: "Try again", exact: true });
+  await expect(retry).toBeVisible();
+  await selectCommunity(page, "Primary");
+  await retry.click();
+  await expect(
+    page.getByText("We couldn’t find this message in your communities", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await selectCommunity(page, "Secondary");
+  await expect(composer(page)).toBeVisible();
+});

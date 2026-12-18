@@ -37,6 +37,8 @@ export type DeepLinkHost = Readonly<{
   navigation: Pick<Navigation, "open" | "snapshot" | "subscribe">;
   /** Host-only: record an ingress that produced no destination. */
   fail(reason: OpenFailure, retry?: () => Promise<OpenResult>): void;
+  /** Host-only: put away that failure once something else handles the link. */
+  dismissIngress?(): void;
   /** Explain a link that names no Buzz destination. */
   rejected(): void;
   /** A newer link names a destination, so an earlier rejection's notice is stale. */
@@ -288,8 +290,12 @@ export function bindDeepLinks(
             recover: true,
           },
         )
-      )
+      ) {
+        // The lookup places the link or explains it from here on, so a
+        // failure it left must not hold the app's next moves for a Retry.
+        host.dismissIngress?.();
         return Promise.resolve({ status: "cancelled" });
+      }
       return host.navigation.open(target);
     }
     if (step.fail === "invalid-target") return reject(client, incoming.launch);

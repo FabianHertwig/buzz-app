@@ -194,6 +194,7 @@ function harness(
       log.push(`fail:${reason}`);
       controller.fail(reason, retry);
     }),
+    dismissIngress: () => controller.dismissIngress(),
     rejected: vi.fn(() => {
       log.push("rejected");
     }),
@@ -1588,6 +1589,38 @@ it("uses the newer desktop link when the same visit recovers during the shell re
     await settle();
     expect(l.routed.map(({ url }) => url)).toEqual([messageLink, otherLink]);
     expect(l.messageLinks.cancel).toHaveBeenCalledOnce();
+  } finally {
+    t.stop();
+  }
+});
+
+it("keeps no dead ingress Retry after a community lookup handles the held link", async () => {
+  const l = lookups();
+  const t = harness(
+    { status: "ready", viewer, selected: null },
+    [messageLink],
+    l.messageLinks,
+  );
+  try {
+    await vi.waitFor(() =>
+      expect(t.host.navigation.snapshot().retryable).toBe(true),
+    );
+    t.become({ selected: origin });
+    await t.host.navigation.retry();
+    expect(l.routed.map(({ url }) => url)).toEqual([messageLink]);
+    // The lookup answers for the link now: its failure is put away, so a
+    // community switch navigates again.
+    expect(t.host.navigation.snapshot()).not.toHaveProperty("ingress");
+    const snapshot = t.host.navigation.snapshot();
+    if (snapshot.ingress && snapshot.retryable) {
+      // The lookup misses and opens no page. If the ingress remains, Retry
+      // must still be able to reach the URL.
+      await t.host.navigation.retry();
+      expect(l.routed.map(({ url }) => url)).toEqual([
+        messageLink,
+        messageLink,
+      ]);
+    }
   } finally {
     t.stop();
   }
