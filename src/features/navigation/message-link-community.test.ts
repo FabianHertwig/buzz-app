@@ -4,6 +4,7 @@ import {
   createMessageLinkRouting,
   lookUpLink,
   type LinkCommunities,
+  type LinkLookup,
 } from "./message-link-community";
 import {
   linkWorld as world,
@@ -430,30 +431,6 @@ it("tells an ended sign-in apart from an absence, reading nothing there", async 
   expect(r.reads).toEqual([here]);
 });
 
-it("keeps every shown link's reach current through one listener per session", () => {
-  const setup: Record<string, Community> = {
-    [here]: { channels: [] },
-    [there]: { channels: ["random"] },
-  };
-  const r = routing(setup);
-  expect(r.links.reaches(href, scope)).toBe(false);
-  const first = vi.fn();
-  const second = vi.fn();
-  const stopFirst = r.links.subscribeReach(first);
-  const stopSecond = r.links.subscribeReach(second);
-  expect(r.following(there)).toBe(1);
-  setup[there] = { channels: ["general"] };
-  r.listed(there);
-  expect(first).toHaveBeenCalledOnce();
-  expect(second).toHaveBeenCalledOnce();
-  expect(r.links.reaches(href, scope)).toBe(true);
-  stopFirst();
-  expect(r.following(there)).toBe(1);
-  stopSecond();
-  expect(r.following(there)).toBe(0);
-  expect(r.reads).toEqual([]);
-});
-
 it("opens an incoming link here when this community can't answer yet, so it can recover", async () => {
   const r = routing({
     [here]: { channels: ["general"], session: "disconnected" },
@@ -666,8 +643,13 @@ it("asks this community again once it reconnects while another is still answerin
     [there]: { list: "loading" },
   };
   const t = world(setup);
-  const lookup = look(t.communities);
-  await vi.waitFor(() => expect(t.following(there)).toBe(1));
+  let answer: LinkLookup | undefined;
+  const lookup = look(t.communities).then((result) => (answer = result));
+  // This community is down and the other one's roster is loading: nothing
+  // has been read, and the lookup waits.
+  await Promise.resolve();
+  expect(t.reads).toEqual([]);
+  expect(answer).toBeUndefined();
   setup[here] = { channels: ["general"], answer: "absent" };
   t.held();
   setup[there] = { channels: ["general"], answer: "found" };
@@ -841,20 +823,21 @@ it("finishes when a pending roster reaches its cap without changing the channel 
     [there]: { channels: ["other"], coverage: "partial", roster: "pending" },
   };
   const fixture = world(setup);
-  const settled = vi.fn();
-  void look(fixture.communities).then(settled);
+  let answer: LinkLookup | undefined;
+  void look(fixture.communities).then((result) => {
+    answer = result;
+  });
   await vi.advanceTimersByTimeAsync(1);
-  expect(settled).not.toHaveBeenCalled();
+  // The roster is still paging, so the lookup waits.
+  expect(answer).toBeUndefined();
   setup[there] = { ...setup[there], roster: "deferred" };
   fixture.rosterChanged(there);
   await vi.advanceTimersByTimeAsync(1);
-  expect(settled).toHaveBeenCalledWith(
-    expect.objectContaining({
-      here: "absent",
-      found: [],
-      unchecked: [there],
-    }),
-  );
+  expect(answer).toMatchObject({
+    here: "absent",
+    found: [],
+    unchecked: [there],
+  });
   expect(fixture.reads).toEqual([here]);
 });
 

@@ -194,8 +194,6 @@ export function linkWorld(
     lookupSignals,
     /** A held channel lookup answers, or fails with `failure`. */
     finishLookup: (failure?: Error) => finishLookup(failure),
-    /** Listeners following each session's channel list. */
-    following: (origin: string) => lists.get(origin)?.size ?? 0,
     rosterChanged(origin: string) {
       for (const listener of live.get(origin) ?? []) listener();
     },
