@@ -30,6 +30,7 @@ import type { CommunityReader } from "../../features/communities/service";
 import { AgentSaveButton } from "../../features/agents/AgentSaveButton";
 import { Input } from "../../shared/design-system/ui/Input";
 import { Button } from "../../shared/design-system/ui/Button";
+import { echo, setup } from "../../features/agents/service-setup";
 import { AgentDetails } from "./AgentDetails";
 import {
   AccountRecoverySheet,
@@ -44,6 +45,58 @@ vi.mock("../builderlab/oauth/browser", async (original) => ({
 }));
 
 afterEach(cleanup);
+
+it("saves shared channel switches immediately and explains a failed save", async () => {
+  const { service, ctx } = await setup({ identities: [echo] });
+  function Details() {
+    const { agents } = useSyncExternalStore(
+      service.subscribe,
+      service.snapshot,
+    );
+    const agent = agents[0];
+    if (!agent) throw new Error("Missing agent");
+    const types = service.types();
+    return (
+      <AgentDetails
+        agents={service}
+        agent={agent}
+        type={types.find((t) => t.key === agent.type)}
+        types={types}
+        channels={[]}
+        memories={undefined}
+        onRemoved={() => {}}
+        messageAction={() => null}
+      />
+    );
+  }
+  const user = userEvent.setup();
+  const view = render(<Details />);
+  try {
+    await user.click(screen.getByRole("tab", { name: "Settings" }));
+    const parent = screen.getByRole("switch", { name: "Minimize my mentions" });
+    const child = { name: "Keep expanded for me" };
+    expect(parent).not.toBeChecked();
+    expect(screen.queryByRole("switch", child)).toBeNull();
+    await user.click(parent);
+    const keep = await screen.findByRole("switch", child);
+    expect(keep).not.toBeChecked();
+    await user.click(keep);
+    await waitFor(() => expect(keep).toBeChecked());
+    const failed = deferred<void>();
+    vi.spyOn(service, "setSharedChannels").mockReturnValueOnce(failed.promise);
+    await user.click(parent);
+    expect(keep).toHaveAttribute("aria-disabled", "true");
+    await act(async () => failed.reject(new Error("Offline")));
+    expect(screen.getByRole("alert")).toHaveTextContent("Offline");
+    expect(parent).toBeChecked();
+    await user.click(parent);
+    await waitFor(() => expect(parent).not.toBeChecked());
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    view.unmount();
+    await ctx.fiber.dispose();
+  }
+});
 
 it("keeps one provider footer across tabs and measures its changing height for the scroll area", async () => {
   const signedIn = deferred<void>();

@@ -4,7 +4,11 @@
 import { notesOf } from "./plugin-notes";
 import { retryRead } from "../relay/read-retry";
 import type { EventData, RelayEvent } from "../relay/events";
-import { type SettingsSchema, syncedSettings } from "./agent-config";
+import {
+  type SettingsSchema,
+  sharedChannelsOf,
+  syncedSettings,
+} from "./agent-config";
 import { routedSettings } from "./synced-route";
 import {
   ARTIFACT_KIND,
@@ -256,9 +260,12 @@ export function settingsDiff(before: string, after: string): FieldChange[] {
   // A route shows as the model it is in a config.
   const fields = (content: string) => {
     const body = parse(content) ?? {};
+    const shared = sharedChannelsOf(body);
     return {
       ...routedSettings(body, (body.settings ?? {}) as Record<string, string>),
       ...mcpFields(body.mcpServers),
+      "Minimize my mentions": shared?.minimizeMentions ?? false,
+      "Keep expanded for me": shared?.keepExpandedForOwner ?? false,
     } as Record<string, unknown>;
   };
   const a = fields(before);
@@ -391,13 +398,13 @@ export function revertTemplate(
   // isn't a setting to undo.
   const reverted = parse(content);
   if (expected.type === "buzz.agent.settings" && reverted) {
-    const { pluginNotes: _, mcpServers, ...rest } = reverted;
+    const { pluginNotes: _, mcpServers, sharedChannels, ...rest } = reverted;
     // A deleted or unreadable head has none to keep: the target's stay.
     const current = restore ? undefined : parse(head.content);
     const notes = notesOf(current ?? reverted);
     content = JSON.stringify({
       ...rest,
-      ...(target.pubkey === settings?.owner && { mcpServers }),
+      ...(target.pubkey === settings?.owner && { mcpServers, sharedChannels }),
       ...(notes && { pluginNotes: notes }),
     });
   }

@@ -1,3 +1,4 @@
+import { mentionPolicy } from "../../features/agents/mention-policy";
 import type { PluginModule } from "../../plugins/api";
 import { registerAttention } from "../../features/agents/attention-command";
 import { registerDiscovery } from "../../features/agents/attention-discovery";
@@ -78,6 +79,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       component: () => <ExternalConnectionSettings connection={connection} />,
     });
   }
+  ctx.conversation.registerMinimizationPolicy?.(mentionPolicy(agents));
   ctx.conversation.registerAttachment({
     id: "agent-card",
     title: "Agent card",

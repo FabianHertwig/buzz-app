@@ -195,9 +195,11 @@ export function createConfigWriter(deps: WriteDeps) {
           title: side.title,
           content: edited(
             head,
-            !head || head.pubkey === deps.owner || fields.mcpServers
+            !head || head.pubkey === deps.owner
               ? fields
-              : { ...fields, mcpServers: undefined },
+              : // Never sign another member's server list or let them opt
+                // the owner into minimizing messages on an unrelated save.
+                { mcpServers: undefined, sharedChannels: undefined, ...fields },
           ),
           ...(head ? { op: "update", prev: head.id } : { op: "create" }),
           extra: carried(head, extra),

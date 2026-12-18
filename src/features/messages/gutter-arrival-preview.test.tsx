@@ -23,6 +23,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
 import { SubtaskIcon } from "../../shared/design-system/icons";
+import { mentionPolicy } from "../agents/mention-policy";
+import type { Agent } from "../agents/types";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 import type {
   ConversationExtensions,
@@ -772,6 +774,52 @@ it("leaves an ineligible card full size and falls back through a failed title, b
   expect(screen.queryByText("Flag file")).toBeNull();
 });
 
+it("keeps a minimized mention expanded only for its author while both switches are on", () => {
+  let sharedChannels: Agent["sharedChannels"];
+  const listeners = new Set<() => void>();
+  const policy = mentionPolicy({
+    find: (key) =>
+      key === "nova" ? ({ owner: VIEWER, sharedChannels } as Agent) : undefined,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  const options = {
+    additions: { minimizationPolicies: contribution(policy) },
+    gutterMode: false,
+    initialRows: [
+      makeMessage("request", {
+        authorId: VIEWER,
+        mentions: ["other", "nova"],
+        threadTitle: true,
+        content: "Review the plan",
+      }),
+    ],
+  };
+  const title = () =>
+    screen.queryByRole("button", { name: /Thread by .*Review the plan/ });
+  const owner = createHarness(options);
+  expect(title()).toBeVisible();
+  const change = (minimizeMentions: boolean, keepExpandedForOwner: boolean) => {
+    sharedChannels = { minimizeMentions, keepExpandedForOwner };
+    act(() => {
+      for (const notify of listeners) notify();
+    });
+  };
+  change(true, false);
+  expect(title()).toBeVisible();
+  change(true, true);
+  expect(title()).toBeNull();
+  expect(screen.getByText("Review the plan")).toBeVisible();
+  change(false, true);
+  expect(title()).toBeVisible();
+  change(true, true);
+  owner.view.unmount();
+  createHarness({ ...options, viewer: PEER });
+  expect(title()).toBeVisible();
+});
+
 it("classifies short single-line titles as full and longer, multi-line, or attachment titles as bounded previews", () => {
   const short = describeArrivalPreview(
     makeMessage("m1", {
@@ -797,7 +845,6 @@ it("classifies short single-line titles as full and longer, multi-line, or attac
   const multiline = describeArrivalPreview(
     makeMessage("m4", {
       threadTitle: true,
-      threadTitleFromEdit: true,
       content: "Design review summary\nSecond line carries supporting details.",
     }),
   );

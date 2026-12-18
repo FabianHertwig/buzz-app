@@ -2247,6 +2247,7 @@ async function mountUploadComposer(
     allowChannelBroadcast?: boolean;
     sourceRootId?: string;
     sourceMessages?: boolean;
+    channelType?: "stream" | "forum";
     sourcePrivacy?: "private" | "dm" | "solo" | "public";
     channelType?: "forum" | "stream";
     scheduling?: boolean;
@@ -2556,6 +2557,104 @@ const firstMentionTool = {
   snapshot: () => firstMentionTools,
   subscribe: () => () => {},
 };
+
+it.each([
+  "stream",
+  "forum",
+  "off",
+  "other owner",
+  "agents only",
+  "unknown profile",
+  "dm",
+  "solo",
+  "huddle",
+  "reply",
+  "forward",
+] as const)(
+  "signs a thread title only for owner mentions in shared channels (%s)",
+  async (scenario) => {
+    const peer = keypair();
+    const agent = {
+      ...first,
+      key: first.pubkey,
+      owner: "",
+      type: "test/agent",
+      sharedChannels: { minimizeMentions: scenario !== "off" },
+    };
+    const snapshot = { status: "ready", agents: [agent] };
+    const agents = {
+      snapshot: () => snapshot,
+      subscribe: () => () => {},
+      types: () => empty,
+      joinable: () => empty,
+      sessionState: () => "unavailable",
+      find: (key: string) => (key === first.pubkey ? agent : undefined),
+    } as unknown as Agents;
+    const empty: never[] = [];
+    const h = await mountUploadComposer({
+      agents,
+      channelType: scenario === "forum" ? "forum" : "stream",
+      ...(scenario === "dm" || scenario === "solo"
+        ? { sourcePrivacy: scenario }
+        : {}),
+      ...(scenario === "reply" ? { threadRootId: second.pubkey } : {}),
+      sourceMessages: scenario === "forward",
+      huddle: scenario === "huddle",
+      members: [first.pubkey, peer.pubkey],
+      profiles:
+        scenario === "unknown profile"
+          ? []
+          : [
+              profile(peer, {
+                name: "Mika",
+                is_agent: scenario === "agents only",
+              }),
+            ],
+      extensions: {
+        tools: firstMentionTool,
+        inline: { snapshot: () => empty, subscribe: () => () => {} },
+      },
+    });
+    agent.owner =
+      scenario === "other owner" ? peer.pubkey : (h.owner.session.viewer ?? "");
+    if (scenario === "forward") {
+      const id = h.owner.session.messages.send("channel", "Plan");
+      await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+      const { forwardClipboard } = await import("./forward-clipboard");
+      const payload = forwardClipboard(
+        {
+          version: 1,
+          origin: "https://relay.example.test",
+          channelId: "channel",
+          id,
+        },
+        "Plan",
+      );
+      fireEvent.paste(h.input(), {
+        clipboardData: {
+          getData: (type: string) =>
+            type === "text/html" ? payload.html : payload.text,
+          items: [],
+        },
+      });
+      await screen.findByRole("button", { name: "Remove forwarded message" });
+    }
+    h.fill("Review the plan\nCheck the dates");
+    fireEvent.click(screen.getByRole("button", { name: "First Honey" }));
+    await waitFor(() => expect(h.send()).toBeEnabled());
+    fireEvent.click(h.send());
+    await waitFor(() =>
+      expect(h.publish).toHaveBeenCalledTimes(scenario === "forward" ? 2 : 1),
+    );
+    const event = h.publish.mock.calls.at(-1)?.[0];
+    expect(event?.tags).toContainEqual(["p", first.pubkey]);
+    expect(event?.tags.filter(([name]) => name === "thread-title")).toEqual(
+      scenario === "stream" || scenario === "forum"
+        ? [["thread-title", "1"]]
+        : [],
+    );
+  },
+);
 
 /** Runs work in the commit that holds the composer, and its cleanup in the
  * commit that closes it, after the composer's own layout cleanup. */

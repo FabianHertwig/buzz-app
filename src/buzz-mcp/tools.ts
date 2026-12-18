@@ -2468,7 +2468,7 @@ async function post(
         created_at: 0,
       },
     ]);
-    if (!row || !isThreadTitleLine(row))
+    if (!row || /[\r\n]/.test(row.content.trim()) || !isThreadTitleLine(row))
       throw new Error(
         "A thread title must be one line of text (or attachments) at the channel's top level (pass channel and omit reply), with audience everyone or agents. Nothing was posted.",
       );

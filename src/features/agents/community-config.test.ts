@@ -13,6 +13,8 @@ import {
   AgentConfigStore,
   CONFIG_STORAGE_KEY,
   syncedSettings,
+  sharedChannelsOf,
+  settingsProblem,
 } from "./agent-config";
 import {
   artifactD,
@@ -90,6 +92,7 @@ async function mcpHead(
         version: 1,
         agentType: "example/echo",
         settings: { model: "a" },
+        sharedChannels: { minimizeMentions: true, keepExpandedForOwner: true },
         mcpServers,
       }),
     }),
@@ -478,6 +481,7 @@ describe("a newly selected channel", () => {
         model: "a",
       });
       expect("mcpServers" in JSON.parse(copy?.content ?? "{}")).toBe(kept);
+      expect("sharedChannels" in JSON.parse(copy?.content ?? "{}")).toBe(kept);
     }
   });
 
@@ -928,6 +932,41 @@ describe("saving and History", () => {
     expect(head().tags.some((tag) => tag[0] === "note")).toBe(false);
   });
 
+  it("round trips shared channel settings through a harness-only edit and offline reload", async () => {
+    const typed = {
+      ...agent,
+      schema: { model: "string" },
+      config: { model: "a" },
+    } as const;
+    const f = setup({ owner: getPublicKey(key) });
+    await f.configs.attach([typed]);
+    const d = await artifactD("buzz.agent.settings", channel);
+    const head = () => {
+      const revision = f.heads.get(d);
+      if (!revision) throw new Error("Missing settings revision");
+      return revision;
+    };
+    expect(sharedChannelsOf(JSON.parse(head().content))).toBeUndefined();
+    const value = { minimizeMentions: true, keepExpandedForOwner: false };
+    expect(
+      (await f.configs.saveSharedChannels(typed.pubkey, value, head().id))
+        .status,
+    ).toBe("saved");
+    // The older client's allowlist only checks settings. Its normal edit
+    // carries forward fields outside the harness schema.
+    const body = JSON.parse(head().content);
+    expect(settingsProblem(typed.schema, body.settings)).toBeUndefined();
+    expect(body.settings).toEqual({ model: "a" });
+    await f.configs.save(typed, { model: "b" }, { settings: head().id });
+    const binding = f.configs.binding(typed.pubkey)?.settings;
+    if (!binding) throw new Error("Missing settings");
+    const reload = new AgentConfigStore(f.storage).state(binding.subject).head;
+    expect(JSON.parse(reload?.content ?? "{}")).toMatchObject({
+      settings: { model: "b" },
+      sharedChannels: value,
+    });
+  });
+
   it("never carries another member's MCP servers forward under the owner's key", async () => {
     const typed = {
       ...agent,
@@ -952,6 +991,9 @@ describe("saving and History", () => {
         (await f.configs.save(typed, model, { settings: head?.id ?? null }))
           .settings?.status,
       ).toBe("saved");
+      expect(
+        "sharedChannels" in JSON.parse(f.heads.get(d)?.content ?? "{}"),
+      ).toBe(kept);
       expect("mcpServers" in JSON.parse(f.heads.get(d)?.content ?? "{}")).toBe(
         kept,
       );

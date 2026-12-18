@@ -53,9 +53,6 @@ export function isThreadTitleLine(
 ): boolean {
   return (
     !!row.threadTitle &&
-    // A claim on the original covers the one line the author sent; a claim
-    // made in an edit covers the content the author keeps.
-    (!!row.threadTitleFromEdit || !/[\r\n]/.test(row.content.trim())) &&
     !!threadTitleText(row.content, row.attachments) &&
     !row.threadRootId &&
     (startsThreads || row.replyCount > 0) &&
@@ -89,7 +86,7 @@ export function canClaimThreadTitle(row: ChannelMessage): boolean {
   return (
     !row.messageData &&
     !!(row.sourceContent ?? row.content).trim() &&
-    isThreadTitleLine({ ...row, threadTitle: true, threadTitleFromEdit: true })
+    isThreadTitleLine({ ...row, threadTitle: true })
   );
 }
 

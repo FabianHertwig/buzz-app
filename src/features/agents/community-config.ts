@@ -8,7 +8,9 @@ import type { RelaySession } from "../relay/session";
 import {
   type AgentConfigStore,
   pickSettings,
+  sharedChannelsOf,
   type SettingsSchema,
+  type SharedChannels,
   type Subject,
 } from "./agent-config";
 import {
@@ -96,6 +98,9 @@ export function fields(
     version: 1,
     agentType: agent.type,
     settings: { ...kept, ...own.settings },
+    // Seed a local preference on first sync. Later harness edits always
+    // leave the owner's preference on the current head alone.
+    ...(!head && { sharedChannels: sharedChannelsOf(config) }),
     // Undefined drops a mark the head had: the agent is off Recommended.
     preset: onRecommended(config) ? PRESET : undefined,
     // Beside `settings`, so versions without routes never see one as a
@@ -481,7 +486,9 @@ export function agentConfigs(
     const body = JSON.parse(head.content) as Record<string, unknown>;
     await writer.save(
       local,
-      head.pubkey === owner ? body : { ...body, mcpServers: undefined },
+      head.pubkey === owner
+        ? body
+        : { ...body, mcpServers: undefined, sharedChannels: undefined },
       null,
     );
   }
@@ -723,6 +730,15 @@ export function agentConfigs(
       const prev = template.tags.find(([name]) => name === "prev")?.[1];
       if (!prev) throw new Error("A revert names the revision it replaces");
       return writer.revise(synced(pubkey, side), template, prev);
+    },
+    /** A switch revises only its own field, preserving the harness config
+     * and any unsaved edits in the settings form. */
+    saveSharedChannels(
+      pubkey: string,
+      sharedChannels: SharedChannels,
+      base: string,
+    ) {
+      return writer.save(synced(pubkey, "settings"), { sharedChannels }, base);
     },
     /** Saves each synced side the edit changed, as the next revision of the
      * head its editor opened. Sides are independent: one can save while the

@@ -1240,6 +1240,22 @@ it("keeps a team's imported members when the team cannot be saved, and changes n
   expect(service.snapshot().teams).toEqual(teams);
 });
 
+it("keeps local shared channel settings through a harness save and restart", async () => {
+  const storage = memoryStorage();
+  const first = await setup({ storage, identities: [echo] });
+  expect(first.service.find(bot)?.sharedChannels).toBeUndefined();
+  const value = { minimizeMentions: true, keepExpandedForOwner: true };
+  await first.service.setSharedChannels(bot, value);
+  await first.service.save(bot, { config: { reply: "Hello" } });
+  await first.ctx.fiber.dispose();
+  const next = await setup({ storage, identities: [echo] });
+  expect(next.service.find(bot)).toMatchObject({
+    sharedChannels: value,
+    config: { reply: "Hello" },
+  });
+  await next.ctx.fiber.dispose();
+});
+
 it("saves MCP servers without config sync for a type with no synced settings", async () => {
   const { service } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });

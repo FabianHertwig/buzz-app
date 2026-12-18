@@ -1109,7 +1109,7 @@ it("draws a thread title's inline content, such as custom emoji, on its line", (
     cleanup();
   }
 });
-it("keeps a thread title's spoilers hidden, and the full row when it holds more than a title", () => {
+it("flattens multiline titles, hides spoilers and keeps renderer cards", () => {
   const subscribe = () => () => {};
   const empty: never[] = [];
   const title = { ...row, threadTitle: true as const };
@@ -1133,23 +1133,9 @@ it("keeps a thread title's spoilers hidden, and the full row when it holds more 
     }).parentElement;
     expect(line?.textContent).toContain("Release details [Spoiler]");
     expect(line?.textContent).not.toContain("surprise");
-    // An edit that adds a body shows the whole message.
     rerender(
       <MessageRow
-        row={{ ...title, content: "Release\n\nThe details", edited: true }}
-        {...props}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
-    expect(screen.getByText("The details")).toBeInTheDocument();
-    // A claim made in an edit covers the whole body, flattened onto the line.
-    rerender(
-      <MessageRow
-        row={{
-          ...title,
-          threadTitleFromEdit: true,
-          content: "Release\n\nThe details",
-        }}
+        row={{ ...title, content: "Release\n\nThe details" }}
         {...props}
       />,
     );
@@ -1158,6 +1144,14 @@ it("keeps a thread title's spoilers hidden, and the full row when it holds more 
         name: /^Thread by Alex: Release The details, /,
       }),
     ).toBeInTheDocument();
+    rerender(
+      <MessageRow
+        row={{ ...title, content: "Release\n\nThe details" }}
+        {...props}
+        layout="thread"
+      />,
+    );
+    expect(screen.getByText("The details")).toBeVisible();
     // A message renderer that claims the root keeps its card.
     const cards = [
       {
@@ -1422,8 +1416,6 @@ it("shows attachment-bearing and file-only thread titles safely, and opens their
       }),
     ).toBeInTheDocument();
 
-    // Original claim with single-line text + attachment collapses; multi-line
-    // text + attachment on an original claim stays expanded.
     rerender(
       <MessageRow
         row={{
@@ -1442,21 +1434,6 @@ it("shows attachment-bearing and file-only thread titles safely, and opens their
         name: /^Thread by Alex: One line, 1 attachment, /,
       }),
     ).toBeInTheDocument();
-
-    rerender(
-      <MessageRow
-        row={{
-          ...row,
-          threadTitle: true,
-          content: "First line\nSecond line",
-          sourceContent:
-            "First line\nSecond line\n\n![shot.png](<https://relay.test/media/shot.png>)",
-          attachments: [shot],
-        }}
-        {...props}
-      />,
-    );
-    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
   } finally {
     cleanup();
   }
