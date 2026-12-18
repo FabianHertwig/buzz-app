@@ -297,8 +297,8 @@ export function ChannelThreadRows({
                   }
                   unread={hiddenUnread}
                   label={channelName}
-                  more={`${hidden} more`}
-                  moreLabel={`${hidden} more in ${channelName}`}
+                  more="See more"
+                  moreLabel={`See ${hidden} more in ${channelName}`}
                   aria-haspopup={popOut ? "dialog" : undefined}
                   aria-expanded={popOut ? popped : undefined}
                   onClick={(event) =>

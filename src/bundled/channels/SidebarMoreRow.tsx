@@ -10,7 +10,7 @@ type ItemProps = Omit<
 
 /** A sidebar list's last row while some of it doesn't show. Hidden unreads
  * take it: "N more unread" with the unread dot. Otherwise it reads `more`,
- * the list's own wording for the rest ("See all", "N more"), and leads on
+ * the list's own wording for the rest ("See all", "See more"), and leads on
  * with a caret. A nav card and a conversation's thread list both end this
  * way. The row remounts when it changes between the two, so a focused row
  * never turns into the other action under the person's Enter. */
