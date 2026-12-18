@@ -32,7 +32,7 @@ export function apply(ctx) {
   ctx.pages.register({
     id: "main",
     title: "Hello",
-    primary: true, // adds a navigation entry; without it the page is search/deep-link only
+    primary: true, // adds a navigation entry; independent of search visibility
     component: function Hello() {
       const [count, setCount] = React.useState(0);
       return React.createElement(
@@ -45,6 +45,8 @@ export function apply(ctx) {
   });
 }
 ```
+
+Pages appear in Search and Voice Jump by default. Set `searchable: false` to omit a page from both while preserving deep links. Omit `primary` too for a link-only page. Check `ctx.pages.pageSearchVisibility === true` for support. Older hosts ignore the flag and may list the page. This setting does not restrict access.
 
 ## Contract rules
 
@@ -107,7 +109,7 @@ Each line is the main call. Read the types for every field.
 
 | Inject | For | Main call |
 | --- | --- | --- |
-| `pages` | A page, optionally in navigation | `ctx.pages.register({ id, title, component, primary? })` |
+| `pages` | A page, optionally in navigation | `ctx.pages.register({ id, title, component, primary?, searchable? })` |
 | `pages` | A quick view: a body in the host's search-style palette | `ctx.pages.registerQuickView({ id, title, component })`, then `ctx.pages.openQuickView(id)`, for example from a shortcut. The component gets `close()`; call it after opening something. Check that `registerQuickView` exists first; older hosts lack it. |
 | `pages` | A group of your rows in Buzz search | `ctx.pages.registerSearchSupplement?.({ id, title, search(request), subscribe? })`, below. Older hosts lack it. |
 | `panels` | A side panel for a link or target | `ctx.panels.register({ id, title, matches(target), component })` |

@@ -979,11 +979,9 @@ test("a line placed just short of the latest reply stays in view", async ({
   const reopen = async () => {
     for (let index = 0; index < 6; index++) app.reply(root.id);
     await expect(button).toHaveAccessibleName(/Observed unread replies/);
-    // The shorter viewport can leave the button clipped by the timeline's
-    // edge, and the click's own scroll would land in Virtua's pointer hold.
-    await button.evaluate((element) =>
-      element.scrollIntoView({ block: "center" }),
-    );
+    // The timeline follows its latest message, so it returns to its end on
+    // every row update and a scroll made here would not last. Each viewport
+    // below shows the whole button there.
     await clickRow(page, button);
     await expect(line).toBeVisible();
     await expect(history).not.toHaveAttribute("data-positioning");
@@ -1012,9 +1010,12 @@ test("a line placed just short of the latest reply stays in view", async ({
   };
   await button.click();
   await close();
-  // Six new replies well over the viewport start at their line.
+  // Six new replies well over the viewport start at their line. The height
+  // is bounded on both sides: at 400 the timeline's edge clips the button, and
+  // from 482 the replies overflow by less than the bottom tolerance.
   const { width } = page.viewportSize();
-  await page.setViewportSize({ width, height: 400 });
+  const short = 440;
+  await page.setViewportSize({ width, height: short });
   const overflowing = await reopen();
   expect(overflowing.block - overflowing.height).toBeGreaterThan(80);
   expect(Math.abs(overflowing.top)).toBeLessThan(1);
@@ -1022,7 +1023,7 @@ test("a line placed just short of the latest reply stays in view", async ({
   // The next six overflow it by less than the bottom tolerance.
   await page.setViewportSize({
     width,
-    height: Math.round(400 + overflowing.block - overflowing.height - 40),
+    height: Math.round(short + overflowing.block - overflowing.height - 40),
   });
   const placed = await reopen();
   expect(placed.below).toBeGreaterThan(0);

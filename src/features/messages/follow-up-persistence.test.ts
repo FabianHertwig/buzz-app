@@ -511,6 +511,55 @@ it("does not create another message after restart between Outbox save and queue 
   expect(followUpStorage(scope).load()).toEqual([]);
 });
 
+it("keeps a row whose delivery state cannot be read when another window removes it", async () => {
+  const owner = fixture(scope, [], true);
+  await owner.owner.ready;
+  const id = owner.enqueue();
+  const peer = fixture(scope, [], true);
+  await peer.owner.ready;
+  const key = `buzz-view.v1:${JSON.stringify([scope, `follow-up:${id}`])}`;
+  // The Outbox accepts the send, then queue cleanup is interrupted.
+  const cleanup = vi
+    .spyOn(Storage.prototype, "removeItem")
+    .mockImplementation(() => {
+      throw new Error("Cleanup failed");
+    });
+  owner.queue.sendNow(id);
+  await vi.waitFor(() =>
+    expect(owner.queue.snapshot()[0]?.error).toBe("Cleanup failed"),
+  );
+  cleanup.mockRestore();
+  const saved = localStorage.getItem(key);
+  expect(JSON.parse(saved ?? "null")).toMatchObject({ id, sending: true });
+  // Only the peer's first read of the row fails.
+  const getItem = Storage.prototype.getItem;
+  let failures = 0;
+  const reads = vi
+    .spyOn(Storage.prototype, "getItem")
+    .mockImplementation(function (this: Storage, name) {
+      if (name === key && failures++ === 0)
+        throw new Error("Storage temporarily unavailable");
+      return getItem.call(this, name);
+    });
+  peer.queue.remove(id);
+  await vi.waitFor(() =>
+    expect(peer.queue.snapshot()[0]?.error).toBe(
+      "Queued message storage is unavailable. Try again.",
+    ),
+  );
+  reads.mockRestore();
+  expect(failures).toBe(1);
+  expect(localStorage.getItem(key)).toBe(saved);
+  // Trying again finds the Outbox receipt instead of erasing the row.
+  peer.queue.remove(id);
+  await vi.waitFor(() =>
+    expect(peer.queue.snapshot()[0]).toMatchObject({ sending: true }),
+  );
+  expect(localStorage.getItem(key)).toBe(saved);
+  expect(owner.send).toHaveBeenCalledOnce();
+  expect(peer.send).not.toHaveBeenCalled();
+});
+
 it("waits for a recovered unknown receipt before releasing the next resumed row", async () => {
   const first = fixture();
   const id = first.enqueue();

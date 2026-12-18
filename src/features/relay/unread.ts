@@ -446,6 +446,7 @@ const rowPreviewMentions = (row: ChannelMessage) => ({
     : {}),
   ...(row.edited ? { edited: true as const } : {}),
   ...(row.attachmentSeams ? { attachmentSeams: row.attachmentSeams } : {}),
+  ...(row.sentFromThread ? { sentFromThread: row.sentFromThread } : {}),
 });
 
 /** Folded Inbox preview and verified thread root for one retained message. */
