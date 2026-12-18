@@ -445,7 +445,9 @@ export type PluginDeviceSettings = DeviceSettings &
   Readonly<{
     /** Adds the plugin's own setting until its scope ends or the returned
      * function is called. Throws when `id` or any other part is malformed,
-     * or the key is taken. Older hosts lack it: check before calling. */
+     * or the key is taken. Older hosts lack it: check before calling.
+     * Never register secrets, sign-in, grants or consent, spending, models or
+     * anything destructive: every agent running here can change it. */
     register?(setting: PluginSetting): () => void;
   }>;
 
