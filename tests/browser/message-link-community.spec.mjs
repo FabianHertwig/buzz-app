@@ -1,6 +1,12 @@
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { channels, test, expect } from "./fixture.mjs";
-import { communitySwitcher, openPage, selectCommunity } from "./navigation.mjs";
+import {
+  communitySwitcher,
+  openPage,
+  openSettings,
+  selectCommunity,
+  settingsDialog,
+} from "./navigation.mjs";
 import { open, settle } from "./timeline.mjs";
 
 // Both fixture communities hold an Alpha with the same channel ID, so a link
@@ -721,4 +727,99 @@ test("a missed desktop link does not trap later community switches in Personal s
   ).toBeVisible();
   await selectCommunity(page, "Secondary");
   await expect(composer(page)).toBeVisible();
+});
+
+test.describe("a desktop link's notice over Settings", () => {
+  const tabKey = (browserName) =>
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+  /** Fails the exact reads of `id` in each community while it is listed. */
+  async function failReads(page, app, id, failing) {
+    await page.route("**/api/relay/*/query", (route) => {
+      const community = /\/api\/relay\/([^/]+)\/query/.exec(
+        route.request().url(),
+      )?.[1];
+      if (!failing.has(community) || !route.request().postData()?.includes(id))
+        return route.continue();
+      // The fixture admits the console errors of failures it injected.
+      app.report.startupFailures ??= [];
+      app.report.startupFailures.push(route.request().url());
+      return route.fulfill({ status: 502, json: { error: "Fixture offline" } });
+    });
+  }
+  /** Delivers a link to `id` while Settings is open, and moves focus from
+   * Settings to the notice titled `title` with F6, past its Dismiss. */
+  async function reachNotice(page, app, browserName, id, title) {
+    await nativeLinks(page);
+    await open(page, app);
+    await openSettings(page);
+    await page.evaluate(
+      (url) => window.deliverLink(url),
+      `buzz://message?channel=alpha&id=${id}`,
+    );
+    const notice = page.getByRole("dialog", { name: title });
+    // Failed reads give up by the lookup's 10-second deadline at the latest.
+    await expect(notice).toBeVisible({ timeout: 15_000 });
+    await settingsDialog(page)
+      .getByRole("button", { name: "Close Settings", exact: true })
+      .focus();
+    await page.keyboard.press("F6");
+    const card = page.locator("[data-sonner-toast]", { has: notice });
+    await expect(card).toBeFocused();
+    await page.keyboard.press(tabKey(browserName));
+    await expect(
+      card.getByRole("button", { name: "Dismiss notification", exact: true }),
+    ).toBeFocused();
+    await page.keyboard.press(tabKey(browserName));
+    return notice;
+  }
+
+  test("F6 reaches the community choice, and Enter opens the message there", async ({
+    page,
+    app,
+    browserName,
+  }) => {
+    const target = secondaryMessage(app, "Chosen over Settings");
+    // Primary can't answer, so the choice is the person's.
+    await failReads(page, app, target.id, new Set(["primary"]));
+    const notice = await reachNotice(
+      page,
+      app,
+      browserName,
+      target.id,
+      "This message is in Secondary",
+    );
+    await expect(
+      notice.getByRole("button", { name: "Open in Secondary", exact: true }),
+    ).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+    await expect(page.getByText("Chosen over Settings").first()).toBeVisible();
+    await expect(settingsDialog(page)).toHaveCount(0);
+  });
+
+  test("F6 reaches Try again, and Enter finds the message once it can", async ({
+    page,
+    app,
+    browserName,
+  }) => {
+    const target = secondaryMessage(app, "Retried over Settings");
+    const failing = new Set(["primary", "secondary"]);
+    await failReads(page, app, target.id, failing);
+    const notice = await reachNotice(
+      page,
+      app,
+      browserName,
+      target.id,
+      "Couldn’t find this message",
+    );
+    await expect(
+      notice.getByRole("button", { name: "Try again", exact: true }),
+    ).toBeFocused();
+    failing.clear();
+    await page.keyboard.press("Enter");
+    await expect(communitySwitcher(page, "Secondary")).toBeVisible();
+    await expect(page.getByText("Retried over Settings").first()).toBeVisible();
+  });
 });

@@ -59,6 +59,8 @@ export function MessageLinkNotice({ notices }: { notices: LinkNotices }) {
       tone={notice.kind === "choose" ? "info" : "warning"}
       timeout={notice.kind === "missing" ? 8000 : 0}
       onDismiss={() => notices.clear(notice.id)}
+      // A choice or Retry stays reachable from a dialog open beneath it.
+      reachableOverModal={notice.open.length > 0 || !!notice.retry}
     >
       {notice.open.map((community) => (
         <Button key={community.name} size="sm" onClick={community.open}>
