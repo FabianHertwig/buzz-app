@@ -158,10 +158,12 @@ function checkedSchema(key: string, schema: unknown): SettingSchema {
       !Number.isSafeInteger(maximum) ||
       !Number.isSafeInteger(multipleOf) ||
       (minimum as number) > (maximum as number) ||
+      // Keeps the step check's subtraction exact.
+      !Number.isSafeInteger((maximum as number) - (minimum as number)) ||
       (multipleOf as number) <= 0
     )
       throw new Error(
-        `${key}: an integer schema needs integer minimum ≤ maximum and a positive multipleOf`,
+        `${key}: an integer schema needs integer minimum ≤ maximum within a safe span and a positive multipleOf`,
       );
     return Object.freeze({
       type,
@@ -278,11 +280,13 @@ export function createDeviceSettings<const K extends string>(
         const wanted = new Set(
           [...current().values()].map(({ definition }) => definition.subscribe),
         );
-        for (const [subscribe, stop] of [...joined])
+        for (const [subscribe, stop] of [...joined]) {
+          if (!live) return;
           if (!wanted.has(subscribe)) {
             joined.delete(subscribe);
             stopSafely(stop);
           }
+        }
         for (const subscribe of wanted) {
           if (!live) return;
           if (joined.has(subscribe)) continue;

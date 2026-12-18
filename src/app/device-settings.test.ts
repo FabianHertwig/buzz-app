@@ -563,6 +563,12 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
     { type: "string" },
     { type: "string", enum: [] },
     { type: "integer", minimum: 2, maximum: 1, multipleOf: 1 },
+    {
+      type: "integer",
+      minimum: -2,
+      maximum: Number.MAX_SAFE_INTEGER,
+      multipleOf: 2,
+    },
     { type: "number" },
   ])
     expect(() => rows.register({ ...own, id: "bad", schema })).toThrow(
