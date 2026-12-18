@@ -144,7 +144,7 @@
     "allow-plugin-import-discard",
     "allow-plugin-update-check",
     "allow-plugin-update-preview",
-    "allow-isolated-probe",
+    "allow-isolated-page",
     "allow-isolated-begin",
     "allow-isolated-render",
     "allow-isolated-cancel",

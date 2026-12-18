@@ -32,7 +32,10 @@ afterEach(async () => {
 
 it("leaves the marker absent when the packaged sandbox cannot be proven", async () => {
   const ctx = root();
-  vi.mocked(invoke).mockRejectedValue(new Error("invalid signature"));
+  vi.mocked(invoke)
+    .mockResolvedValueOnce("page")
+    .mockResolvedValueOnce("probe")
+    .mockRejectedValueOnce(new Error("invalid signature"));
   await provideIsolatedRuntime(ctx);
   expect(ctx.reflect.get("isolatedRuntime")).toBeUndefined();
 });
@@ -41,7 +44,10 @@ const protocol = "genui.layout.v1";
 const source = "function render(s) { return s }";
 async function harness() {
   const ctx = root();
-  vi.mocked(invoke).mockResolvedValueOnce("page");
+  vi.mocked(invoke)
+    .mockResolvedValueOnce("page")
+    .mockResolvedValueOnce("probe")
+    .mockResolvedValueOnce(bytes("42").buffer);
   await provideIsolatedRuntime(ctx);
   const services = new Map<string, IsolatedRuntime>();
   const runtime = new PluginRuntime(ctx, async ({ manifest }) => ({
@@ -156,11 +162,17 @@ it("makes bad frames and overlapping renders terminal", async () => {
     .mockResolvedValue(undefined);
   await expect(open(lost).render(bytes("{}"))).rejects.toThrow();
   const session = open(lost);
+  const ready = deferred<string>();
+  vi.mocked(invoke)
+    .mockReturnValueOnce(ready.promise)
+    .mockResolvedValueOnce("unwanted")
+    .mockResolvedValueOnce(bytes("1").buffer);
   const pending = session.render(bytes("{}"));
   await Promise.all([
     expect(session.render(bytes("{}"))).rejects.toThrow(),
     expect(pending).rejects.toThrow(),
   ]);
+  ready.resolve("late");
   expect(lost).toHaveBeenCalledTimes(3);
 });
 

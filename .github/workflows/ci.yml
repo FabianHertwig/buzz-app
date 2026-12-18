@@ -139,7 +139,7 @@ jobs:
           native=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
-            grep -qE '^(src-tauri|crates|vendor|\.cargo|\.github/actions|src/bundled/mesh-compute/compute)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$|^src/.*\.(json|sql)$' <<< "$changed" || native=false
+            grep -qE '^scripts/[^/]*isolated-js\.sh$|^(src-tauri|crates|vendor|\.cargo|\.github/actions|src/bundled/mesh-compute/compute)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$|^src/.*\.(json|sql)$' <<< "$changed" || native=false
           fi
           echo "native=$native" >> "$GITHUB_OUTPUT"
       - uses: $/.github/actions/setup
@@ -172,6 +172,11 @@ jobs:
           mkdir -p test-results/protection
           set -o pipefail
           ./bin/cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- host_process host_command managed::tests window_state::tests writing_tools_affordance::tests federated_identity:: dpop:: 2>&1 | tee test-results/protection/native.log
+      - name: Isolated JavaScript and sandbox boundary
+        if: steps.native-changes.outputs.native == 'true'
+        run: |
+          source bin/activate-hermit
+          bash scripts/test-isolated-js.sh
       - name: Protection test evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

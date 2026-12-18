@@ -19,14 +19,78 @@ function cancel(id: string) {
   void invoke("isolated_cancel", { id }).catch(() => {});
 }
 
+async function execute(
+  page: string,
+  source: Uint8Array,
+  bytes: Uint8Array,
+  signal: AbortSignal,
+) {
+  check(bytes, true);
+  const frame = new Uint8Array(8 + source.length + bytes.length);
+  const lengths = new DataView(frame.buffer);
+  lengths.setUint32(0, source.length);
+  frame.set(source, 4);
+  lengths.setUint32(4 + source.length, bytes.length);
+  frame.set(bytes, 8 + source.length);
+  // Keep just this frame while native capacity is busy. A consumer
+  // can coalesce newer snapshots until render settles. No native queue.
+  let id: string | null = null;
+  for (let attempt = 0; attempt <= 22 && !signal.aborted; attempt++) {
+    id = await invoke<string | null>("isolated_begin", { page });
+    if (id !== null || signal.aborted) break;
+    await new Promise<void>((resolve) => {
+      const retry = setTimeout(done, 50);
+      function done() {
+        clearTimeout(retry);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+  if (!id) throw new Error(unavailable);
+  if (signal.aborted) {
+    cancel(id);
+    throw new Error(unavailable);
+  }
+  const reservation = id;
+  const stop = () => cancel(reservation);
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    const response = await invoke<ArrayBuffer>("isolated_render", frame, {
+      headers: { "x-buzz-job": id },
+    });
+    if (signal.aborted || !(response instanceof ArrayBuffer))
+      throw new Error(unavailable);
+    const result = new Uint8Array(response);
+    check(result, true);
+    return result;
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
+}
+
 export async function provideIsolatedRuntime(root: Context) {
   if (!isTauri() || location.protocol !== "tauri:") return;
-  const page = await withTimeout(
-    invoke<string>("isolated_probe"),
-    unavailable,
-    1750,
-  ).catch(() => undefined);
-  if (!page || root.fiber.uid === null) return;
+  // Exercise the same raw IPC, job header and reply path as a real render.
+  const probe = new AbortController();
+  async function verify() {
+    const page = await invoke<string>("isolated_page");
+    const encoder = new TextEncoder();
+    const result = await execute(
+      page,
+      encoder.encode("function render(s){return s}"),
+      encoder.encode("42"),
+      probe.signal,
+    );
+    if (new TextDecoder().decode(result) !== "42") return;
+    return page;
+  }
+  const verified = await withTimeout(verify(), unavailable, 1750)
+    .catch(() => undefined)
+    .finally(() => probe.abort());
+  if (!verified || root.fiber.uid === null) return;
+  const page = verified;
   let sessions = 0;
   const starts: number[] = [];
 
@@ -58,8 +122,7 @@ export async function provideIsolatedRuntime(root: Context) {
       check(bundle, false);
       const source = new Uint8Array(bundle);
       let closed = false;
-      let job: string | undefined;
-      let retry: ReturnType<typeof setTimeout> | undefined;
+      const controller = new AbortController();
       let rejectPending: ((error: Error) => void) | undefined;
 
       const release = ctx.effect(() => () => close(true));
@@ -74,8 +137,7 @@ export async function provideIsolatedRuntime(root: Context) {
         sessions--;
         unsubscribe();
         release();
-        clearTimeout(retry);
-        if (job) cancel(job);
+        controller.abort();
         rejectPending?.(new Error(unavailable));
         if (lost) {
           try {
@@ -84,44 +146,6 @@ export async function provideIsolatedRuntime(root: Context) {
             /* Another session must still be revoked. */
           }
         }
-      }
-
-      async function execute(bytes: Uint8Array) {
-        check(bytes, true);
-        const frame = new Uint8Array(8 + source.length + bytes.length);
-        const lengths = new DataView(frame.buffer);
-        lengths.setUint32(0, source.length);
-        frame.set(source, 4);
-        lengths.setUint32(4 + source.length, bytes.length);
-        frame.set(bytes, 8 + source.length);
-        // Keep just this frame while native capacity is busy. A consumer
-        // can coalesce newer snapshots until render settles. No native queue.
-        let id: string | null = null;
-        for (let attempt = 0; attempt <= 22 && !closed; attempt++) {
-          id = await invoke<string | null>("isolated_begin", { page });
-          if (id !== null || closed) break;
-          await new Promise<void>((resolve) => {
-            retry = setTimeout(resolve, 50);
-          });
-        }
-        if (!id) throw new Error(unavailable);
-        if (closed) {
-          cancel(id);
-          throw new Error(unavailable);
-        }
-        job = id;
-        const response = await invoke<ArrayBuffer>("isolated_render", frame, {
-          headers: { "x-buzz-job": id },
-        });
-        if (
-          closed ||
-          !(response instanceof ArrayBuffer) ||
-          !pluginCallerActive(ctx)
-        )
-          throw new Error(unavailable);
-        const result = new Uint8Array(response);
-        check(result, true);
-        return result;
       }
 
       return {
@@ -135,17 +159,20 @@ export async function provideIsolatedRuntime(root: Context) {
           });
           try {
             const result = await withTimeout(
-              Promise.race([execute(bytes), stopped]),
+              Promise.race([
+                execute(page, source, bytes, controller.signal),
+                stopped,
+              ]),
               unavailable,
               1800,
             );
-            if (closed) throw new Error(unavailable);
+            if (closed || !pluginCallerActive(ctx))
+              throw new Error(unavailable);
             return result;
           } catch {
             close(true);
             throw new Error(unavailable);
           } finally {
-            job = undefined;
             rejectPending = undefined;
           }
         },

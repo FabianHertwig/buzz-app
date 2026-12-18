@@ -2,7 +2,7 @@
 // registers it. Installing a plugin still requires trusting its author.
 declare module "@deepseek-ai/cordis" {
   interface Context {
-    isolatedRuntime: IsolatedRuntime;
+    isolatedRuntime?: IsolatedRuntime;
   }
 }
 

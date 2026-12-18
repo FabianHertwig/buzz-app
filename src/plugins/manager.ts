@@ -114,15 +114,11 @@ export function createPluginManager(
   let preloading = false;
   let pendingKey: string | null = null;
   let reconcileSeq = 0;
-  const isolation = provideIsolatedRuntime(ctx).catch(() => undefined);
+  // Optional isolation must never delay plugin or chat startup.
+  void provideIsolatedRuntime(ctx).catch(() => {});
   const runtime = new PluginRuntime(
     ctx,
-    async (plugin) => {
-      const module = await loadModule(plugin);
-      // Let core startup proceed while the optional desktop probe runs.
-      if (!builtInIds.has(plugin.manifest.id)) await isolation;
-      return module;
-    },
+    loadModule,
     undefined,
     // Reading, preloading enabled lazy chunks, or retrying a read that failed:
     // recovery the user must act on is settled.

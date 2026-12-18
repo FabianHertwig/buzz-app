@@ -977,7 +977,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_import_install,
         plugin_import_discard,
         #[cfg(target_os = "macos")]
-        isolated::isolated_probe,
+        isolated::isolated_page,
         #[cfg(target_os = "macos")]
         isolated::isolated_begin,
         #[cfg(target_os = "macos")]
@@ -1525,7 +1525,12 @@ pub fn run() {
         .menu(close_menu::menu)
         .on_menu_event(close_menu::handle)
         // Replaces Tauri's own handler, which only reloads.
-        .on_web_content_process_terminate(page_recovery::terminated);
+        .on_web_content_process_terminate(|webview| {
+            if webview.label() == "main" {
+                webview.state::<isolated::Supervisor>().reset(false);
+            }
+            page_recovery::terminated(webview);
+        });
     // Register the updater only in configured release builds; omit it locally.
     #[cfg(buzz_updater_enabled)]
     let builder = if tauri::is_dev() {

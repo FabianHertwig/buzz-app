@@ -25,7 +25,7 @@ It kills and waits for the child on failure. Guest diagnostics stay private.
 | Limit | Enforcement |
 | --- | --- |
 | 16 MiB VM heap, 512 KiB VM stack | Allocator exits on exhaustion, interpreter checks stack depth |
-| 96 MiB peak RSS | Reject on final Darwin resource accounting, separate from the hard VM heap cap |
+| 96 MiB peak RSS | Sample while waiting for I/O and check peak usage at exit |
 | 1 CPU second | Child resource limit and final CPU accounting |
 | 1.5 seconds wall time per native reservation | Supervisor checks during I/O and exit, child also has a three-second alarm |
 | 4 reservations, 12 starts per rolling second | Native process-wide admission including probes |

@@ -1193,7 +1193,8 @@ Keep actions, storage, authorization and fallback controls in trusted code.
 Look up `ctx.reflect.get("isolatedRuntime")` at use time. Require
 `runtime?.protocol === "genui.layout.v1"`. Older versions, browsers,
 development hosts and builds without a verified macOS helper have no service.
-Keep the ordinary view when unavailable. Never run guest source in the app.
+The probe runs in parallel with startup. Keep the ordinary view while it is
+pending or unavailable. Never run guest source in the app.
 
 - `runtime.open({protocol: runtime.protocol, bundle, onLoss})` snapshots a
   UTF-8 JavaScript `Uint8Array` synchronously and returns a session or throws.

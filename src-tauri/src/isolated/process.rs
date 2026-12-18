@@ -39,7 +39,13 @@ impl Budget<'_> {
         (Instant::now() < self.deadline && !self.cancel.load(Ordering::Acquire)).then_some(())
     }
 
-    fn transfer(&self, stream: &UnixStream, mut bytes: &mut [u8], write: bool) -> Option<()> {
+    fn transfer(
+        &self,
+        child: &Child,
+        stream: &UnixStream,
+        mut bytes: &mut [u8],
+        write: bool,
+    ) -> Option<()> {
         let mut poll = libc::pollfd {
             fd: stream.as_raw_fd(),
             events: if write { libc::POLLOUT } else { libc::POLLIN },
@@ -52,7 +58,28 @@ impl Budget<'_> {
             // following I/O is nonblocking even on a spurious wakeup.
             match unsafe { libc::poll(&mut poll, 1, 10) } {
                 -1 => return None,
-                0 => continue,
+                0 => {
+                    // The allocator hard-limits VM memory. Also stop a process
+                    // whose total resident set grows while the VM is busy.
+                    // Exited children can disappear here, so check peak RSS
+                    // again via wait4 before delivering even a short frame.
+                    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+                    let size = std::mem::size_of_val(&info) as i32;
+                    // SAFETY: sized, writable out-parameter for our own child.
+                    let read = unsafe {
+                        libc::proc_pidinfo(
+                            child.0,
+                            libc::PROC_PIDTASKINFO,
+                            0,
+                            (&raw mut info).cast(),
+                            size,
+                        )
+                    };
+                    if read == size && info.pti_resident_size > RSS {
+                        return None;
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let n = if write {
@@ -119,19 +146,19 @@ fn exchange(
     mut request: Vec<u8>,
 ) -> Option<Vec<u8>> {
     let mut ready = [0];
-    budget.transfer(&host, &mut ready, false)?;
+    budget.transfer(&child, &host, &mut ready, false)?;
     if ready != *b"R" {
         return None;
     }
-    budget.transfer(&host, &mut request, true)?;
+    budget.transfer(&child, &host, &mut request, true)?;
     let mut header = [0; 4];
-    budget.transfer(&host, &mut header, false)?;
+    budget.transfer(&child, &host, &mut header, false)?;
     let n = u32::from_be_bytes(header) as usize;
     if !(1..=LIMIT).contains(&n) {
         return None;
     }
     let mut result = vec![0; n];
-    budget.transfer(&host, &mut result, false)?;
+    budget.transfer(&child, &host, &mut result, false)?;
     budget.finish(child)?;
     if (&host).read(&mut ready).ok()? != 0 {
         return None;
@@ -163,7 +190,7 @@ mod tests {
         let run = |source: &str, input: &str, wall: Duration, cancel: bool| {
             let (host, peer) = UnixStream::pair().unwrap();
             host.set_nonblocking(true).unwrap();
-            let child = Command::new(std::env::var_os("TEST_ISOLATED_JS").unwrap())
+            let mut child = Command::new(std::env::var_os("TEST_ISOLATED_JS").unwrap())
                 .env_clear()
                 .current_dir("/")
                 .stdin(OwnedFd::from(peer.try_clone().unwrap()))
@@ -191,15 +218,8 @@ mod tests {
                 };
                 exchange(Child(pid), host, budget, request)
             });
-            // SAFETY: nonblocking wait with no output pointer.
-            assert_eq!(
-                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-                -1
-            );
-            assert_eq!(
-                io::Error::last_os_error().raw_os_error(),
-                Some(libc::ECHILD)
-            );
+            // The supervisor already collected the exit status on every path.
+            assert_eq!(child.wait().unwrap_err().raw_os_error(), Some(libc::ECHILD));
             result
         };
         let wall = Duration::from_millis(1500);
@@ -214,7 +234,7 @@ mod tests {
         for invalid in [
             "function render(){return {}}",
             "function render(){return '月'.repeat(100000)}",
-            "function render(){try { return 'x'.repeat(32000000) } catch {return '1'}}",
+            "function render(){try { return String('x'.repeat(32000000).length) } catch {return '1'}}",
             "function render(){throw 42}",
             "import {x} from 'file:///no-module'; function render(){return '1'}",
             "for(;;){}",

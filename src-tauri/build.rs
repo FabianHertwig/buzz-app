@@ -246,7 +246,7 @@ fn main() {
             "plugin_import_url",
             "plugin_import_install",
             "plugin_import_discard",
-            "isolated_probe",
+            "isolated_page",
             "isolated_begin",
             "isolated_render",
             "isolated_cancel",

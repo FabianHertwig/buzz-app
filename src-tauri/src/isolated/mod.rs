@@ -1,4 +1,4 @@
-//! A page gets an opaque generation after an end-to-end sandbox probe.
+//! A page gets an opaque generation. The service probes through the render path.
 //! Reserve before delivering bytes so cancellation can win even if IPC reorders.
 mod process;
 
@@ -6,7 +6,7 @@ use process::LIMIT;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::time::{Duration, Instant};
 use tauri::{ipc, Runtime, State, Webview};
@@ -29,38 +29,52 @@ struct Pool {
 }
 
 #[derive(Clone)]
-pub(crate) struct Supervisor(Arc<Mutex<Pool>>);
+pub(crate) struct Supervisor {
+    pool: Arc<Mutex<Pool>>,
+    reaped: Arc<Condvar>,
+}
 
 impl Default for Supervisor {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(Pool {
-            page: Uuid::new_v4().to_string(),
-            jobs: HashMap::new(),
-            starts: VecDeque::new(),
-            closed: false,
-        })))
+        Self {
+            pool: Arc::new(Mutex::new(Pool {
+                page: Uuid::new_v4().to_string(),
+                jobs: HashMap::new(),
+                starts: VecDeque::new(),
+                closed: false,
+            })),
+            reaped: Arc::default(),
+        }
     }
 }
 
 impl Supervisor {
     pub fn reset(&self, shutdown: bool) {
-        if let Ok(mut pool) = self.0.lock() {
+        if let Ok(mut pool) = self.pool.lock() {
             pool.closed |= shutdown;
             pool.page = Uuid::new_v4().to_string();
             pool.jobs.retain(|_, job| {
                 job.cancel.store(true, Ordering::Release);
                 job.running
             });
+            // AppKit can exit without running Rust destructors. Allow active
+            // waiters to collect their children before the hard exit path.
+            if shutdown {
+                drop(
+                    self.reaped
+                        .wait_timeout_while(pool, WALL, |p| !p.jobs.is_empty()),
+                );
+            }
         }
     }
 
-    fn reserve(&self, page: Option<&str>) -> Reply<Option<(String, String)>> {
-        let mut pool = self.0.lock().map_err(|_| UNAVAILABLE)?;
+    fn reserve(&self, page: &str) -> Reply<Option<String>> {
+        let mut pool = self.pool.lock().map_err(|_| UNAVAILABLE)?;
         let now = Instant::now();
         pool.jobs.retain(|_, job| job.running || now < job.deadline);
         pool.starts
             .retain(|t| now.duration_since(*t) < Duration::from_secs(1));
-        if pool.closed || page.is_some_and(|p| p != pool.page) {
+        if pool.closed || page != pool.page {
             return Err(UNAVAILABLE);
         }
         if pool.jobs.len() >= 4 || pool.starts.len() >= 12 {
@@ -76,11 +90,11 @@ impl Supervisor {
                 running: false,
             },
         );
-        Ok(Some((pool.page.clone(), id)))
+        Ok(Some(id))
     }
 
     fn cancel(&self, id: &str) {
-        if let Ok(mut pool) = self.0.lock() {
+        if let Ok(mut pool) = self.pool.lock() {
             if let Some(job) = pool.jobs.get(id) {
                 job.cancel.store(true, Ordering::Release);
                 if !job.running {
@@ -92,7 +106,7 @@ impl Supervisor {
 
     async fn run(&self, id: String, bytes: &[u8]) -> Reply<Vec<u8>> {
         let (deadline, cancel) = {
-            let mut pool = self.0.lock().map_err(|_| UNAVAILABLE)?;
+            let mut pool = self.pool.lock().map_err(|_| UNAVAILABLE)?;
             let job = pool
                 .jobs
                 .get_mut(&id)
@@ -101,14 +115,15 @@ impl Supervisor {
             job.running = true;
             (job.deadline, job.cancel.clone())
         };
-        let pool = self.clone();
+        let supervisor = self.clone();
         let frame = valid_request(bytes).then(|| bytes.to_vec());
         tauri::async_runtime::spawn_blocking(move || {
             let answer = frame
                 .and_then(|request| process::execute(request, deadline, &cancel))
                 .filter(|b| json(b));
-            let mut locked = pool.0.lock().map_err(|_| UNAVAILABLE)?;
+            let mut locked = supervisor.pool.lock().map_err(|_| UNAVAILABLE)?;
             locked.jobs.remove(&id);
+            supervisor.reaped.notify_all();
             answer
                 .filter(|_| !cancel.load(Ordering::Acquire) && Instant::now() < deadline)
                 .ok_or(UNAVAILABLE)
@@ -153,18 +168,16 @@ fn main_page<R: Runtime>(webview: &Webview<R>) -> Reply<()> {
 }
 
 #[tauri::command]
-pub(crate) async fn isolated_probe<R: Runtime>(
+pub(crate) fn isolated_page<R: Runtime>(
     webview: Webview<R>,
-    state: State<'_, Supervisor>,
+    state: State<Supervisor>,
 ) -> Reply<String> {
     main_page(&webview)?;
-    let (page, id) = state.reserve(None)?.ok_or(UNAVAILABLE)?;
-    let js = b"function render(s){return s}";
-    let mut frame = (js.len() as u32).to_be_bytes().to_vec();
-    frame.extend(js);
-    frame.extend(b"\0\0\0\x02{}");
-    let result = state.run(id, &frame).await?;
-    (result == b"{}").then_some(page).ok_or(UNAVAILABLE)
+    let pool = state.pool.lock().map_err(|_| UNAVAILABLE)?;
+    if pool.closed {
+        return Err(UNAVAILABLE);
+    }
+    Ok(pool.page.clone())
 }
 
 #[tauri::command]
@@ -174,7 +187,7 @@ pub(crate) fn isolated_begin<R: Runtime>(
     page: String,
 ) -> Reply<Option<String>> {
     main_page(&webview)?;
-    Ok(state.reserve(Some(&page))?.map(|(_, id)| id))
+    state.reserve(&page)
 }
 
 #[tauri::command]
@@ -211,31 +224,34 @@ mod tests {
     #[tokio::test]
     async fn cancelled_and_previous_page_jobs_cannot_deliver() {
         let host = Supervisor::default();
-        let (page, cancelled) = host.reserve(None).unwrap().unwrap();
+        let page = host.pool.lock().unwrap().page.clone();
+        let cancelled = host.reserve(&page).unwrap().unwrap();
         host.cancel(&cancelled);
-        let (_, pending) = host.reserve(Some(&page)).unwrap().unwrap();
+        let pending = host.reserve(&page).unwrap().unwrap();
         host.reset(false);
-        assert!(host.reserve(Some(&page)).is_err());
+        assert!(host.reserve(&page).is_err());
         for id in [cancelled, pending] {
             assert!(host.run(id, b"\0\0\0\x01x\0\0\0\x010").await.is_err());
         }
         host.reset(true);
-        assert!(host.reserve(None).is_err());
+        assert!(host.reserve(&page).is_err());
     }
 
     #[test]
     fn reservations_are_bounded_even_across_reload_and_cancellation() {
         let host = Supervisor::default();
         for _ in 0..3 {
+            let page = host.pool.lock().unwrap().page.clone();
             let ids: Vec<_> = (0..4)
-                .map(|_| host.reserve(None).unwrap().unwrap().1)
+                .map(|_| host.reserve(&page).unwrap().unwrap())
                 .collect();
-            assert!(host.reserve(None).unwrap().is_none());
+            assert!(host.reserve(&page).unwrap().is_none());
             for id in ids {
                 host.cancel(&id);
             }
             host.reset(false);
         }
-        assert!(host.reserve(None).unwrap().is_none());
+        let page = host.pool.lock().unwrap().page.clone();
+        assert!(host.reserve(&page).unwrap().is_none());
     }
 }
