@@ -11,7 +11,13 @@ import {
 import { subscribeRelayTraffic } from "./live";
 import { NativeSocket } from "./native-socket";
 import { parseReadSnapshot } from "./read-state-snapshot";
-import { keypair, message, signed, verifyTestSignatures } from "./testing";
+import {
+  keypair,
+  message,
+  signed,
+  unsigned,
+  verifyTestSignatures,
+} from "./testing";
 
 vi.mock("@tauri-apps/api/core", () => {
   class MockChannel<T> {
@@ -988,7 +994,12 @@ describe("broker-live.ts attested stream trust, message frames, and queue compac
     const author = keypair();
     const total = 2_200;
     const events = Array.from({ length: total }, (_, index) =>
-      message(author, "general", `q-${index}`, 1_700_000_000 + index),
+      unsigned(author, {
+        kind: 9,
+        content: `q-${index}`,
+        created_at: 1_700_000_000 + index,
+        tags: [["h", "general"]],
+      }),
     );
     const encoder = new TextEncoder();
     const chunkSize = 550;
@@ -1038,7 +1049,7 @@ describe("broker-live.ts attested stream trust, message frames, and queue compac
     try {
       subscription.update(["general"], ["general"]);
       await vi.waitFor(() => expect(receivedIds).toHaveLength(total), {
-        timeout: 10_000,
+        timeout: 4_000,
       });
       expect(receivedIds).toEqual(events.map((event) => event.id));
     } finally {
