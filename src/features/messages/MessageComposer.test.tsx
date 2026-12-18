@@ -27058,3 +27058,206 @@ it("lists a queued message's chip items, read-only, as release will sign them", 
   expect(list).toHaveTextContent("Second note");
   expect(within(list).queryByRole("button")).toBeNull();
 });
+
+const signedWith = (
+  content: string,
+  tokens: Parameters<typeof messageTokenTags>[0],
+) => ({
+  content,
+  chips: {
+    content,
+    tags: [
+      ...messageTokenTags(tokens),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)],
+    ],
+  },
+});
+const appendToEdit = (h: ReturnType<typeof mount>, text: string) => {
+  act(() => {
+    const end = h.input().value.length;
+    h.input().setSelectionRange(end, end);
+  });
+  act(() => h.input().insertText(text));
+};
+
+it("keeps a chip that couldn't come back as a chip through a sent message's edit", async () => {
+  const { h, signed } = sentChipEdit(sentWithPlan("Plan or Plan"));
+  await waitFor(() => expect(h.input()).toHaveValue("Plan or Plan"));
+  expect(within(h.input()).queryByRole("button", { name: /^Plan/ })).toBeNull();
+  appendToEdit(h, " today");
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledOnce();
+  expect(signed).toEqual([
+    [
+      ...messageTokenTags([sentPlan]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest("Plan or Plan today")],
+    ],
+  ]);
+});
+
+it("drops a restored chip the user removes and keeps one that never came back", async () => {
+  const notes = { ...sentPlan, id: "notes", label: "Notes" };
+  const content = "See Plan, Notes or Notes";
+  const { h, seen, signed } = sentChipEdit(
+    signedWith(content, [sentPlan, notes]),
+  );
+  await within(h.input()).findByRole("button", { name: "Plan, 2 items" });
+  act(() => {
+    expect(seen.chips?.remove("plan")).toBe(true);
+  });
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledOnce();
+  const sent = String(h.messages.edit.mock.calls[0]?.[1]);
+  expect(signed).toEqual([
+    [
+      ...messageTokenTags([notes]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(sent)],
+    ],
+  ]);
+});
+
+it("refuses a sent message's edit whose kept chips no longer fit, keeping the draft", async () => {
+  const big = (id: string) => ({
+    kind: "plugin" as const,
+    id,
+    label: id.toUpperCase(),
+    owner: "test/fixture",
+    items: [{ id: "i", text: id.repeat(4000) }],
+  });
+  // Kept chips near 12 KB beside text near 15 KB: one message, just.
+  const content = `A or A, B or B, C or C ${"あ".repeat(5000)}`;
+  const { h } = sentChipEdit(
+    signedWith(content, [big("a"), big("b"), big("c")]),
+  );
+  await waitFor(() => expect(h.input()).toHaveValue(content));
+  // More text no longer fits beside them.
+  appendToEdit(h, "あ".repeat(500));
+  h.submit();
+  expect(h.messages.edit).not.toHaveBeenCalled();
+  expect(
+    await screen.findByText(
+      "This message and its chips are too large to send together. Remove a chip or shorten the message.",
+    ),
+  ).toBeVisible();
+  expect(screen.getByText("Editing message")).toBeVisible();
+  expect(h.input()).toHaveValue(`${content}${"あ".repeat(500)}`);
+});
+
+it("keeps a queued message's chip that couldn't come back as a chip through its edit", async () => {
+  localStorage.setItem("buzz-follow-up-behavior.v1", "queue");
+  let chips: ComposerAccessoryProps["chips"];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = mount();
+  h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
+  const activity = {
+    status: "unavailable",
+    records: [],
+    turns: [],
+    typing: [],
+    local: [
+      {
+        agent: first.pubkey,
+        channelId: "channel",
+        messageId: "previous",
+        state: "working",
+        scope: "scope",
+        threadRootId: "",
+        startedAt: 1,
+      },
+    ],
+  };
+  const channelList = {
+    status: "ready",
+    channels: [
+      {
+        id: "channel",
+        channelType: "solo",
+        creator: "viewer",
+        members: [first.pubkey],
+      },
+    ],
+  };
+  h.retarget({
+    ownSoloConversation: true,
+    requireMention: true,
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+    session: {
+      ...h.session,
+      viewer: "viewer",
+      channels: { ...h.session.channels, list: () => channelList },
+      channelWrites: {
+        refreshMembership: async () => ({
+          id: "channel",
+          members: [first.pubkey],
+        }),
+        addAgents: vi.fn(),
+      },
+      agentActivity: {
+        activate: () => () => {},
+        snapshot: () => activity,
+        subscribe: () => () => {},
+      },
+    } as unknown as RelaySession,
+  });
+  const issue = {
+    id: "i",
+    label: "#123: Draft",
+    items: [
+      { id: "a", text: "First note" },
+      { id: "b", text: "Second note" },
+    ],
+  };
+  h.fill("**Heads up:** see ");
+  act(() => {
+    const end = h.input().value.length;
+    h.input().setSelectionRange(end, end);
+  });
+  act(() => {
+    expect(chips?.insert(issue)).toBe(true);
+  });
+  act(() => {
+    h.commands().insertMention(first);
+  });
+  // Its label also stands in the text, so the edit can't restore it.
+  act(() => h.input().insertText(" #123: Draft"));
+  await choicesLoaded();
+  h.submit();
+  const queue = await screen.findByRole("region", {
+    name: "Queued follow-ups",
+  });
+  const saved = () =>
+    Object.keys(localStorage)
+      .filter((key) => key.includes("follow-up:"))
+      .map((key) => JSON.parse(localStorage.getItem(key) ?? "null"));
+  await userEvent.click(
+    within(queue).getByRole("button", { name: "Edit queued message" }),
+  );
+  await waitFor(() => expect(h.input().value).toContain("#123: Draft"));
+  expect(within(h.input()).queryByRole("button", { name: /#123/ })).toBeNull();
+  appendToEdit(h, " now");
+  await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(saved()[0]?.text).toMatch(/ now$/));
+  expect(saved()[0]?.tokens).toEqual([
+    { kind: "plugin", ...issue, owner: "test/fixture" },
+  ]);
+});

@@ -296,6 +296,45 @@ export function chipPlaces(
   return places;
 }
 
+const chipKey = (token: ComposerToken) =>
+  JSON.stringify([
+    token.kind,
+    token.id,
+    token.kind === "skill"
+      ? token.target
+      : token.kind === "plugin"
+        ? token.owner
+        : "",
+  ]);
+
+/** The plugin chips of `opened`, a message's chips when its edit opened,
+ * that didn't come back as chips in `restored`: their label is said twice,
+ * sits in code, a link or a bare URL, or was changed. The edit keeps them
+ * unchanged. Folder and skill chips carry no items and act on whoever the
+ * message wakes, so one the user never saw as a chip isn't kept. */
+export function unrestoredChips(
+  opened: readonly ComposerToken[],
+  restored: readonly ComposerToken[],
+) {
+  const back = new Set(restored.map(chipKey));
+  return opened.filter(
+    (token) => token.kind === "plugin" && !back.has(chipKey(token)),
+  );
+}
+
+/** The chips an edit signs: those in its draft, then the ones that never
+ * came back as chips, unless the draft has taken one's place since. */
+export function editedChips(
+  draft: readonly ComposerToken[],
+  unrestored: readonly ComposerToken[],
+) {
+  const inDraft = new Set(draft.map(chipKey));
+  return [
+    ...draft,
+    ...unrestored.filter((token) => !inDraft.has(chipKey(token))),
+  ];
+}
+
 /** The chips a draft's message signs. */
 export function draftTokens(draft: Pick<MentionDraft, "document">) {
   return composerChips(readComposerSnapshot(draft.document)).map(

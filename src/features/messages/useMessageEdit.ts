@@ -12,7 +12,7 @@ import type { ComposerSession } from "./composer-session";
 import { composerMarkdown } from "./composer-markdown";
 import type { MentionDraft } from "./mention-draft";
 import type { ComposerToken } from "./composer-token";
-import { signMessageTokens } from "./message-tokens";
+import { messageTokenTags, signMessageTokens } from "./message-tokens";
 
 /** The outbox entry is an event of `kind` aimed at message `id`. */
 const targets = (item: OutgoingEvent, kind: number, id: string) =>
@@ -191,6 +191,8 @@ export function useMessageEdit(session: ComposerSession, restore: () => void) {
       }
       try {
         const content = validateMessageEdit(target, source(target), body);
+        // Refuse, keeping the draft, chips that no longer fit with the text.
+        if (chips) messageTokenTags(chips.tokens, content);
         // Without the editor's chips, the edit keeps those its text names.
         const sourceId = current.attachmentSourceId ?? current.id;
         const publish = () =>
