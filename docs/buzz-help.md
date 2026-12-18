@@ -800,6 +800,12 @@ quiet, your own agents can't mention you there, and they are told to ask
 another way. A message that went quiet stays quiet if its conversation leaves
 the list, until Buzz restarts. **Mark unread** still works on it.
 
+A plugin can hand an agent a file to attach, even an agent running elsewhere,
+on desktop (macOS and Windows). The handoff ends with the first send Buzz
+confirms, which frees its local copy; to share it again, link that message's
+attachment. If a send fails or its outcome is unknown, check the conversation
+before sending again.
+
 A plugin can offer a button such as **Connect** to open a private credential
 window when you click it or activate it with the keyboard. You can also choose
 **Set** or **Replace** under **Credentials** in the plugin’s details. Check

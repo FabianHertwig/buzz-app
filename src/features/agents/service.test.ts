@@ -29795,24 +29795,37 @@ describe("full external agent access", () => {
       const worker = new TextEncoder().encode("worker sentinel");
       const app = new TextEncoder().encode("app-held sentinel");
       const readFile = vi.fn(async () => worker);
-      const raw = vi.fn(async (command: string) => {
-        if (command !== "app_agent_read_managed_source")
+      let posted = 0;
+      const raw = vi.fn(async (command: string, args?: unknown) => {
+        if (command === "app_agent_read_managed_source")
+          return app.slice().buffer;
+        if (command !== "app_agent_publish")
           throw new Error(`Unexpected native command: ${command}`);
-        return app.slice().buffer;
+        // Native confirmation, as the relay would echo the signed event.
+        const { pubkey, event: template } = args as {
+          pubkey: string;
+          event: { kind: number; content: string; tags: string[][] };
+        };
+        return event(`p${++posted}`, { pubkey, ...template });
       });
+      tauri.invoke = raw;
       const f = await fixture(["agent"], {
         ...(reader === "beside a worker reader" && { readFile }),
-        // The adapter's own resolver, so only raw invoke is substituted.
+        // The adapter's own source reads and sends, so only raw invoke is
+        // substituted.
         extend: ({ native }) => {
           tauri.desktop = true;
           const production = nativeAgents();
           tauri.desktop = false;
+          if (!production) throw new Error("expected the native adapter");
           Object.assign(native, {
-            readManagedSource: production?.readManagedSource,
+            readManagedSource: production.readManagedSource,
+            publish: vi.fn(production.publish),
           });
         },
       });
-      tauri.invoke = raw;
+      const nativeCalls = (name: string) =>
+        raw.mock.calls.filter(([command]) => command === name);
       try {
         const tasks = f.ctx.extend({
           pluginOwner: Object.freeze({ id: "buzz.tasks", revision: "one" }),
@@ -29847,10 +29860,9 @@ describe("full external agent access", () => {
           files: [{ managedSource: source, name: "report.pdf" }],
         });
         expect(sent.result.isError).toBeUndefined();
-        expect(raw).toHaveBeenCalledExactlyOnceWith(
-          "app_agent_read_managed_source",
-          { source, ...recipient },
-        );
+        expect(nativeCalls("app_agent_read_managed_source")).toEqual([
+          ["app_agent_read_managed_source", { source, ...recipient }],
+        ]);
         expect(readFile).not.toHaveBeenCalled();
         expect(f.native.upload).toHaveBeenCalledExactlyOnceWith(
           member(bot),
@@ -29867,8 +29879,28 @@ describe("full external agent access", () => {
         expect(posted[0]?.[1].content).toContain(
           "https://files.example.test/report",
         );
-        // A source send carries no cleanup hint.
-        expect((posted[0] as unknown[] | undefined)?.[2]).toBeUndefined();
+        // Native gets the app's read→upload note beside the event it signs,
+        // and no path cleanup hint.
+        const [sending] = nativeCalls("app_agent_publish").filter(
+          ([, args]) => (args as { event: { kind: number } }).event.kind === 9,
+        );
+        expect(sending?.[1]).toEqual({
+          ...recipient,
+          event: {
+            kind: 9,
+            content: posted[0]?.[1].content,
+            tags: posted[0]?.[1].tags,
+          },
+          managedSources: [
+            {
+              managedSource: source,
+              url: "https://files.example.test/report",
+              sha256: appHash,
+              size: app.length,
+            },
+          ],
+        });
+        expect(JSON.stringify(posted[0]?.[1].tags)).not.toContain(source);
         // An ordinary path still uses only the configured reader: the
         // worker's bytes, or nothing without one.
         f.native.upload.mockClear();
@@ -29878,7 +29910,12 @@ describe("full external agent access", () => {
           audience: "everyone",
           files: ["/worker/report.pdf"],
         });
-        expect(raw).toHaveBeenCalledOnce();
+        expect(nativeCalls("app_agent_read_managed_source")).toHaveLength(1);
+        expect(
+          nativeCalls("app_agent_publish").filter(
+            ([, args]) => "managedSources" in (args as object),
+          ),
+        ).toHaveLength(1);
         if (reader === "beside a worker reader") {
           expect(path.result.isError).toBeUndefined();
           expect(f.native.upload).toHaveBeenCalledExactlyOnceWith(

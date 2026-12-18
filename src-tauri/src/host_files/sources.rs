@@ -30,8 +30,7 @@ const FULL: &str = "Too many managed sources are open; try again later";
 const UNSUPPORTED: &str = "Managed sources are not supported on this platform";
 
 /// Whether this build can anchor a source's reads; see [`anchored_read`].
-/// Windows runs the source lifecycle under test only until it has passed there.
-pub(crate) const SUPPORTED: bool = cfg!(any(unix, all(windows, test)));
+pub(crate) const SUPPORTED: bool = cfg!(any(unix, windows));
 
 /// The retained sources and the epoch that local plugin management advances.
 /// Every request captures the epoch on entry, before it waits for admission

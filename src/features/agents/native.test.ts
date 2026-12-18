@@ -4,6 +4,7 @@ import { hasEventProof } from "../relay/events";
 import { keypair, nativeSignatureChecks, signed } from "../relay/testing";
 import { nativeAgents, unconfirmedAgentEvent } from "./native";
 import { importedEmojiPicture } from "./import-picture";
+import { shareManagedSources } from "../host/managed-sources";
 
 vi.mock("./import-picture", () => ({ importedEmojiPicture: vi.fn() }));
 
@@ -295,11 +296,28 @@ it("keeps managed attachment hints out of the signed event and preserves absent-
     ...member,
     event: template,
   });
+  // The app's own source notes ride a separate argument, never the event.
+  const sharing = { ...template };
+  const managedSources = [
+    {
+      managedSource: "12345678-1234-4234-8234-123456789abc",
+      url: "https://example.test/media",
+      sha256: "b".repeat(64),
+      size: 5,
+    },
+  ];
+  shareManagedSources(sharing, managedSources);
+  await native.publish(member, sharing);
+  expect(invoke).toHaveBeenLastCalledWith("app_agent_publish", {
+    ...member,
+    event: template,
+    managedSources,
+  });
 });
 
-it("reads a managed source as raw native bytes for the member, only off Windows", async () => {
+it("reads a managed source as raw native bytes for the member", async () => {
   const read = native.readManagedSource;
-  if (!read) throw new Error("expected managed sources off Windows");
+  if (!read) throw new Error("expected managed sources");
   const source = "12345678-1234-4234-8234-123456789abc";
   const bytes = new Uint8Array([0, 159, 255]);
   vi.mocked(invoke)
@@ -315,10 +333,4 @@ it("reads a managed source as raw native bytes for the member, only off Windows"
   await expect(read(member, source)).rejects.toThrow(
     "Invalid managed source bytes",
   );
-  vi.stubGlobal("navigator", { ...navigator, platform: "Win32" });
-  try {
-    expect(nativeAgents()).not.toHaveProperty("readManagedSource");
-  } finally {
-    vi.unstubAllGlobals();
-  }
 });

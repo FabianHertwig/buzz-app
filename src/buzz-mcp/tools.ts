@@ -61,7 +61,11 @@ import {
   verifiedProfileSubject,
 } from "../features/relay/verified-profile";
 import { imageType } from "../features/relay/attachment-limits";
-import { MANAGED_SOURCE } from "../features/host/managed-sources";
+import {
+  MANAGED_SOURCE,
+  type SharedManagedSource,
+  shareManagedSources,
+} from "../features/host/managed-sources";
 import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
 import { threadReference } from "../features/relay/thread-reference";
 import {
@@ -2520,6 +2524,7 @@ async function post(
     channel === tools.context.channel
   )
     verifiedSubthreadReplyAnchors.set(template, root);
+  shareManagedSources(template, files.sources);
   const event = await (files.managedAttachments.length
     ? tools.client.publish(template, {
         managedAttachments: files.managedAttachments,
@@ -3802,16 +3807,37 @@ class Tools {
     // Bound bookkeeping, not ordinary attachment count. On overflow omit all hints.
     const candidates = new Map<string, ManagedAttachment | null>();
     let overflow = false;
+    // Each source this send read and uploaded, by token; a token uploaded
+    // twice with different receipts completes nothing.
+    const sources = new Map<string, SharedManagedSource | null>();
     for (const entry of entries) {
       if (isSource(entry)) {
-        // The app reads it for this agent; it is never a cleanup candidate.
+        // The app reads it for this agent; it is never a path cleanup candidate.
         const read = this.client.readManagedSource;
         if (!read)
           throw new Error("Managed source attachments are unavailable here.");
-        const data = await read(entry.managedSource);
+        const { managedSource } = entry;
+        const data = await read(managedSource);
         const upload = await this.client.upload(
           data,
           sniff(data) ?? entry.type ?? "application/octet-stream",
+        );
+        const previous = sources.get(managedSource);
+        const shared = {
+          managedSource,
+          url: upload.url,
+          sha256: upload.sha256,
+          size: upload.size,
+        };
+        sources.set(
+          managedSource,
+          previous === undefined ||
+            (previous &&
+              previous.url === shared.url &&
+              previous.sha256 === shared.sha256 &&
+              previous.size === shared.size)
+            ? shared
+            : null,
         );
         const name = shownName(entry);
         tags.push([...imeta(upload), `filename ${name}`]);
@@ -3869,6 +3895,9 @@ class Tools {
       links,
       managedAttachments: [...candidates.values()].filter(
         (candidate): candidate is ManagedAttachment => candidate !== null,
+      ),
+      sources: [...sources.values()].filter(
+        (source): source is SharedManagedSource => source !== null,
       ),
     };
   }

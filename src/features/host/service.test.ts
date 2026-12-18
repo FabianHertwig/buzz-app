@@ -1412,33 +1412,22 @@ it("issues a managed source only on request, with its recipient, and requires ex
   }
 });
 
-it("has no managed sources on Windows and refuses a recipient there before IPC", async () => {
+it("offers managed sources on Windows desktop as elsewhere, never in a browser", async () => {
   vi.stubGlobal("navigator", { ...navigator, platform: "Win32" });
-  const { fiber, host } = await oncePlugin();
   try {
-    expect(host.managedSources).toBeUndefined();
-    await expect(
-      host.saveBytes?.(new Uint8Array([1]), { sha256: byteHash, recipient }),
-    ).rejects.toThrow("unsupported");
-    await expect(
-      host.retrieveFile?.({
-        url: "https://example.test/report.pdf",
-        maxBytes: 3,
-        recipient,
-      }),
-    ).rejects.toThrow("unsupported");
-    expect(invoke).not.toHaveBeenCalled();
-    // Plain saves are unchanged.
-    vi.mocked(invoke).mockResolvedValueOnce(byteSaved);
-    await expect(
-      host.saveBytes?.(new Uint8Array(3), { sha256: byteHash }),
-    ).resolves.toEqual(byteSaved);
+    const { fiber, host } = await oncePlugin();
+    try {
+      expect(host.managedSources).toBe(true);
+    } finally {
+      await fiber.dispose();
+    }
   } finally {
-    await fiber.dispose();
+    vi.unstubAllGlobals();
   }
-  vi.unstubAllGlobals();
   vi.mocked(isTauri).mockReturnValue(false);
-  expect((await oncePlugin()).host.managedSources).toBeUndefined();
+  const { host } = await oncePlugin();
+  expect(host.managedSources).toBeUndefined();
+  expect(host.retrieveFile).toBeUndefined();
 });
 
 it("rejects malformed save results and never retries unknown saves", async () => {

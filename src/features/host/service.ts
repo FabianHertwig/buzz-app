@@ -17,7 +17,7 @@ import { PluginSecretEntryButton } from "./CredentialEntryButton";
 import { communityDestination } from "../communities/destination";
 import type { CommunityReader } from "../communities/service";
 import { isBundledOwner } from "../../plugins/provenance";
-import { MANAGED_SOURCE, managedSourcePlatform } from "./managed-sources";
+import { MANAGED_SOURCE } from "./managed-sources";
 
 export type HostListedFile = Readonly<{ path: string; mtimeMs: number }>;
 export type HostFileStat = Readonly<{
@@ -185,7 +185,8 @@ export type HostPage = Readonly<{
 /** The app agent, by its key and community, that a new managed file is for. */
 export type HostManagedRecipient = Readonly<{ pubkey: string; relay: string }>;
 /** An opaque token only that recipient can attach to an ordinary send, until
- * the plugin is disabled, the page reloads, the agent changes or the app quits. */
+ * the first send Buzz confirms that shares it, the plugin is disabled, the
+ * page reloads, the agent changes or the app quits. */
 export type HostManagedSource = Readonly<{ managedSource: string }>;
 export type HostSavedBytes = Readonly<{
   path: string;
@@ -525,7 +526,7 @@ export interface Host {
     }>,
   ) => Promise<HostSavedBytes>;
   /** True where `saveBytes` and `retrieveFile` can issue a source for an
-   * eligible app agent of the same owner; absent elsewhere, including Windows.
+   * eligible app agent of the same owner, on desktop; absent in a browser.
    * Issuing never sends: the agent decides whether to attach it. */
   readonly managedSources?: true | undefined;
   /** One GET saved as a managed file, for a plugin whose manifest declares
@@ -679,9 +680,7 @@ export class HostService extends Service implements Host, HostFileWrites {
   }
 
   get managedSources(): true | undefined {
-    return this.ctx.pluginOwner && isTauri() && managedSourcePlatform()
-      ? true
-      : undefined;
+    return this.ctx.pluginOwner && isTauri() ? true : undefined;
   }
 
   get retrieveFile():
@@ -692,8 +691,6 @@ export class HostService extends Service implements Host, HostFileWrites {
     if (!owner || !isTauri()) return undefined;
     return async (input) => {
       if (!validFileRequest(input)) throw new Error("Invalid file request");
-      if (input.recipient && !this.managedSources)
-        throw new Error("Managed sources are unsupported on this host");
       const lifetime = byteLifetime(ctx);
       try {
         const reply = await invoke<unknown>("plugin_host_retrieve_file", {
@@ -1525,8 +1522,6 @@ export class HostService extends Service implements Host, HostFileWrites {
         throw new Error("Invalid managed file recipient");
       if (releaseAfterSend === true)
         throw new Error("A managed source cannot also release after send");
-      if (!this.managedSources)
-        throw new Error("Managed sources are unsupported on this host");
     }
     const size = bytes.byteLength;
     const lifetime = byteLifetime(ctx);

@@ -1128,7 +1128,11 @@ call: async (client) => {
 },
 ```
 
-The marker and `managedRecipient` are missing in older Buzz versions, in a browser, and on Windows, so check for them. A request with a `recipient` is refused rather than saved without a source, and it can't be combined with `releaseAfterSend`. Only the agent you named can use the token. It stops working when your plugin is disabled or updated, the page reloads, the agent changes or Buzz quits, and the file's expiry ends it too. Save again in the same job if it has stopped working. Sending it creates no cleanup hint, so the file stays until it expires.
+Managed sources work in the desktop app on macOS and Windows. The marker and `managedRecipient` are missing in older Buzz versions and in a browser, so check for them. A request with a `recipient` is refused rather than saved without a source, and it can't be combined with `releaseAfterSend`. On Windows, the managed-files folder must be open only to you, the system and administrators; if an older setup left it wider, ordinary saves still work there but a `recipient` is refused.
+
+Only the agent you named can use the token, and it is a one-time handoff, not an archive. The first send that shares it and that Buzz confirms ends it, and Buzz deletes the file before counting its next save; to share the same file again, link that message's attachment. A failed send, or one whose outcome Buzz couldn't confirm, leaves the token as it was, so check the conversation before sending again. The token also stops working when your plugin is disabled or updated, the page reloads, the agent changes or Buzz quits, and the file's expiry ends it too. Save again in the same job if it has stopped working. `deleteManagedFile` removes an unsent one.
+
+Unsent files count toward the managed-files limit (16 files, 64 MiB) until they're sent, deleted or expire; Buzz never removes an unsent one to make room, and refuses a new save instead. A retrieval can therefore download its whole body before that refusal. Because sent files are cleared first, one job can hand off many files in turn. Buzz keeps this bookkeeping only while it runs: after a crash or restart, leftover files wait for their expiry.
 
 ## Inline embeds on desktop
 

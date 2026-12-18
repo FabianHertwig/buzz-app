@@ -11,6 +11,7 @@ import { expect, it, vi } from "vitest";
 import { isThreadTitleLine } from "../features/messages/thread-title-line";
 import { eventDto } from "../features/relay/events";
 import { foldMessages } from "../features/relay/fold";
+import { sharedManagedSources } from "../features/host/managed-sources";
 import { keypair, signed } from "../features/relay/testing";
 import type { BuzzClient, BuzzEvent, Filter, Memory, Template } from "./client";
 import { respond } from "./rpc";
@@ -7735,7 +7736,7 @@ it.each(["send", "reply_in_subthread"])(
 const SOURCE = "12345678-1234-4234-8234-123456789abc";
 
 it.each(["send", "reply_in_subthread"])(
-  "%s attaches a managed source the app reads for the agent, beside a path, with no cleanup hint for it",
+  "%s attaches a managed source the app reads for the agent, beside a path, completing nothing for differing receipts",
   async (name) => {
     const { client, published } = fake(community);
     const app = new TextEncoder().encode("app-held report");
@@ -7797,6 +7798,9 @@ it.each(["send", "reply_in_subthread"])(
         ],
       },
     );
+    // Two uploads of one source with different receipts complete neither.
+    const template = vi.mocked(client.publish).mock.lastCall?.[0];
+    expect(template && sharedManagedSources(template)).toBeUndefined();
     const tags = published[0]?.tags ?? [];
     expect(tags).toContainEqual(
       expect.arrayContaining(["filename Q3 report.pdf"]),
@@ -7806,24 +7810,33 @@ it.each(["send", "reply_in_subthread"])(
   },
 );
 
-it("sends a managed source alone with no cleanup hint at all", async () => {
-  const { client } = fake(community);
+it("notes a managed source's upload receipt once, on the template alone", async () => {
+  const { client, published } = fake(community);
   client.readManagedSource = vi.fn(async () => PNG);
-  vi.mocked(client.upload).mockResolvedValue({
+  const receipt = {
     url: "https://relay/media/x.png",
     sha256: createHash("sha256").update(PNG).digest("hex"),
     size: PNG.length,
-    type: "image/png",
-  });
+  };
+  vi.mocked(client.upload).mockResolvedValue({ ...receipt, type: "image/png" });
   await callTool(client, { channel: "chan" }, "send", {
     text: "chart",
     audience: "everyone",
-    files: [{ managedSource: SOURCE, type: "text/plain" }],
+    files: [
+      { managedSource: SOURCE, type: "text/plain" },
+      { managedSource: SOURCE },
+    ],
   });
   // The bytes' own type wins over the hint.
-  expect(client.upload).toHaveBeenCalledExactlyOnceWith(PNG, "image/png");
-  expect(vi.mocked(client.publish).mock.lastCall).toHaveLength(1);
+  expect(client.upload).toHaveBeenNthCalledWith(1, PNG, "image/png");
   expect(client.read).not.toHaveBeenCalled();
+  // No publish option and nothing in the event names the source.
+  const [template, ...options] = vi.mocked(client.publish).mock.lastCall ?? [];
+  expect(options).toEqual([]);
+  expect(template && sharedManagedSources(template)).toEqual([
+    { managedSource: SOURCE, ...receipt },
+  ]);
+  expect(JSON.stringify(published[0])).not.toContain(SOURCE);
 });
 
 it.each([

@@ -852,6 +852,8 @@ it("drops the options argument entirely when localAttachments is false and only 
   });
   // The two-argument form keeps the existing publish arity with no options.
   expect(publish).toHaveBeenCalledExactlyOnceWith(event, expect.any(Function));
+  // The template itself goes on, so the app's own source notes on it survive.
+  expect(publish.mock.lastCall?.[0]).toBe(event);
 });
 
 it("refuses publish once the owning turn has ended, whether localAttachments is true or false", async () => {

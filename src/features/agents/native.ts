@@ -20,7 +20,7 @@ import { effectiveEditDto, effectiveEditFilter } from "../relay/effective-edit";
 import { verifyNativeSignatures } from "../relay/native";
 import { parseEvents } from "../relay/transport";
 import { importedEmojiPicture } from "./import-picture";
-import { managedSourcePlatform } from "../host/managed-sources";
+import { sharedManagedSources } from "../host/managed-sources";
 
 /** A plugin agent's identity in one community as native custody reports it;
  * never the key. The saved identities are the agent list: one for each
@@ -351,19 +351,23 @@ export const nativeAgents = (): AgentsNative | undefined =>
           invoke("app_agent_delete", { pubkey, relay }),
         forget: ({ pubkey, relay }) =>
           invoke("app_agent_forget", { pubkey, relay }),
-        publish: ({ pubkey, relay }, event, options) =>
-          invoke("app_agent_publish", {
+        publish: ({ pubkey, relay }, event, options) => {
+          // The app's own read→upload notes, never a publish option.
+          const managedSources = sharedManagedSources(event);
+          return invoke("app_agent_publish", {
             pubkey,
             relay,
             ...(options?.managedAttachments && {
               managedAttachments: options.managedAttachments,
             }),
+            ...(managedSources && { managedSources }),
             event: {
               kind: event.kind,
               content: event.content,
               tags: event.tags ?? [],
             },
-          }),
+          });
+        },
         signMessage: async ({ pubkey, relay, owner }, event) =>
           eventDto(
             await invoke("app_agent_sign_message", {
@@ -429,18 +433,16 @@ export const nativeAgents = (): AgentsNative | undefined =>
           invoke("app_agent_media", { pubkey, relay, url }),
         gitAuth: ({ pubkey, relay }, owner, repo) =>
           invoke("app_agent_git_auth", { pubkey, relay, owner, repo }),
-        ...(managedSourcePlatform() && {
-          readManagedSource: async ({ pubkey, relay }, source) => {
-            const data = await invoke("app_agent_read_managed_source", {
-              source,
-              pubkey,
-              relay,
-            });
-            if (!(data instanceof ArrayBuffer))
-              throw new Error("Invalid managed source bytes");
-            return new Uint8Array(data);
-          },
-        }),
+        readManagedSource: async ({ pubkey, relay }, source) => {
+          const data = await invoke("app_agent_read_managed_source", {
+            source,
+            pubkey,
+            relay,
+          });
+          if (!(data instanceof ArrayBuffer))
+            throw new Error("Invalid managed source bytes");
+          return new Uint8Array(data);
+        },
         remember: ({ pubkey, relay }, slug, body, after) =>
           invoke("app_agent_remember", { pubkey, relay, slug, body, after }),
         publishProfile: ({ pubkey, relay }, force) =>
