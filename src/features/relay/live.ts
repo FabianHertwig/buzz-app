@@ -87,13 +87,9 @@ export const SETUP_TIMEOUT_MS = 10_000;
 export const VERIFY_QUEUE_FRAMES = 32_768;
 export const VERIFY_QUEUE_BYTES = 64 * 1024 * 1024;
 export const VERIFY_BATCH_SIZE = 64;
+// Control and membership kinds flush immediately before side effects such as 44100 grant().
 export const COALESCE_EXCLUDED_KINDS: ReadonlySet<number> = new Set([
-  13534,
-  39000,
-  39002,
-  44100,
-  44101,
-  OBSERVER_KIND,
+  13534, 39000, 39002, 44100, 44101,
 ]);
 const MAX_QUOTA_RETRIES = 3;
 const BASE_RECONNECT_DELAY = 500;

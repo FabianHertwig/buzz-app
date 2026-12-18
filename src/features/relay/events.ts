@@ -130,7 +130,7 @@ export function createEventVerifier(
         const offloadable: PreparedEvent[] = [];
         const fallbackSigned: PreparedEvent[] = [];
         for (const event of pending) {
-          if (hasWellFormedStrings(event)) {
+          if (hasWellFormedStrings(event) && fitsOffloadBudget(event)) {
             offloadable.push(event);
           } else if (getEventHash(event) === event.id) {
             fallbackSigned.push(event);
@@ -183,7 +183,6 @@ export function createEventVerifier(
     events.map((event) => {
       if (offloadsHash && getEventHash(event) !== event.id)
         throw invalidEvent();
-      remember(event);
       event[verifiedSymbol] = true;
       return admit(event as VerifiedEvent);
     });
@@ -210,6 +209,31 @@ export type EventVerifier = Readonly<{
 
 const invalidEvent = () =>
   new Error("Relay supplied a malformed or invalidly signed event");
+
+const MAX_OFFLOAD_EVENT_BYTES = 2 * 1024 * 1024;
+const utf8Encoder = new TextEncoder();
+
+function fitsOffloadBudget(event: Event): boolean {
+  let maxBytes =
+    event.id.length +
+    event.pubkey.length +
+    event.sig.length +
+    event.content.length * 3;
+  for (const tag of event.tags) {
+    for (const item of tag) maxBytes += item.length * 3;
+  }
+  if (maxBytes <= MAX_OFFLOAD_EVENT_BYTES) return true;
+  let exact =
+    event.id.length +
+    event.pubkey.length +
+    event.sig.length +
+    utf8Encoder.encode(event.content).byteLength;
+  for (const tag of event.tags) {
+    for (const item of tag) exact += utf8Encoder.encode(item).byteLength;
+    if (exact > MAX_OFFLOAD_EVENT_BYTES) return false;
+  }
+  return exact <= MAX_OFFLOAD_EVENT_BYTES;
+}
 
 function isWellFormedString(value: string): boolean {
   for (let i = 0; i < value.length; i++) {

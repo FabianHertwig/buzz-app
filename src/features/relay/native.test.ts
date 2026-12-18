@@ -19,6 +19,8 @@ import {
   nativeRelayRequest,
   nativeRelaySigner,
   nativeWriteKinds,
+  verifyNativeEvents,
+  verifyNativeSignatures,
   verifyNativeStored,
 } from "./native";
 import { ApiPaused } from "./http-admission";
@@ -191,6 +193,63 @@ it("verifies stored events through native signature checks without connecting", 
     verifyNativeStored([{ ...profile, content: "changed" }]),
   ).rejects.toThrow();
   expect(requests).toEqual([]);
+});
+it("chunks large native verification batches within Rust claim and byte limits and honors AbortSignal", async () => {
+  const claim = {
+    id: "a".repeat(64),
+    pubkey: "b".repeat(64),
+    sig: "c".repeat(128),
+  };
+  const manyClaims = Array.from({ length: 4098 }, () => claim);
+  const previous = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "relay_verify_signatures") {
+      const { claims } = args as { claims: Array<typeof claim> };
+      if (claims.length > 4096) throw new Error("too many claims");
+      return claims.map(() => true);
+    }
+    if (command === "relay_verify_events") {
+      const { events } = args as { events: Array<{ content: string }> };
+      const totalBytes = events.reduce(
+        (sum, item) => sum + item.content.length,
+        0,
+      );
+      if (totalBytes > 2 * 1024 * 1024) throw new Error("batch too large");
+      return events.map(() => true);
+    }
+    return previous?.(command, args);
+  });
+
+  const claimResults = await verifyNativeSignatures(manyClaims);
+  expect(claimResults).toHaveLength(4098);
+  expect(claimResults.every(Boolean)).toBe(true);
+
+  const largeEvent = signed(viewer, {
+    kind: 9,
+    tags: [["h", "general"]],
+    content: "x".repeat(1_200_000),
+  });
+  const eventResults = await verifyNativeEvents([largeEvent, largeEvent]);
+  expect(eventResults).toEqual([true, true]);
+
+  const aborted = new AbortController();
+  aborted.abort(new Error("cancelled"));
+  await expect(
+    verifyNativeEvents([largeEvent], aborted.signal),
+  ).rejects.toThrow("cancelled");
+
+  const midAbort = new AbortController();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "relay_verify_events") {
+      midAbort.abort(new Error("stopped mid-chunk"));
+      const { events } = args as { events: unknown[] };
+      return events.map(() => true);
+    }
+    return previous?.(command, args);
+  });
+  await expect(
+    verifyNativeEvents([largeEvent, largeEvent], midAbort.signal),
+  ).rejects.toThrow("stopped mid-chunk");
 });
 it("requires the relay self key, never its operator contact pubkey", async () => {
   vi.mocked(invoke).mockResolvedValueOnce({

@@ -1,10 +1,4 @@
-import {
-  eventDto,
-  type EventData,
-  type EventVerifier,
-  type PreparedEvent,
-  type RelayEvent,
-} from "./events.ts";
+import { eventDto, type EventData, type RelayEvent } from "./events.ts";
 import {
   READ_SNAPSHOT_BYTES,
   READ_SNAPSHOT_EVENTS,
@@ -13,7 +7,7 @@ import { record } from "./read-state-model.ts";
 import { yieldToHost } from "./yield.ts";
 
 function jsonStringBytes(value: string): number {
-  let bytes = 2; // surrounding quotes
+  let bytes = 2;
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code < 0x80) {
@@ -34,14 +28,16 @@ function jsonStringBytes(value: string): number {
       }
     } else if (code < 0x800) {
       bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
-      const next = value.charCodeAt(i + 1);
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
       if (next >= 0xdc00 && next <= 0xdfff) {
         bytes += 4;
         i++;
       } else {
-        bytes += 3;
+        bytes += 6;
       }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6;
     } else {
       bytes += 3;
     }
@@ -55,9 +51,6 @@ function uintDigits(value: number): number {
 }
 
 function jsonEventBytes(event: EventData & { sig: string }): number {
-  // {"id":"<64>","pubkey":"<64>","sig":"<128>","created_at":N,"kind":K,"tags":[...],"content":C}
-  // Fixed ASCII keys + punctuation + quotes around id(64), pubkey(64), sig(128):
-  // {"id":"","pubkey":"","sig":"","created_at":,"kind":,"tags":[],"content":} = 73 + 64 + 64 + 128 = 329
   let bytes =
     329 +
     uintDigits(event.created_at) +
@@ -108,12 +101,17 @@ export function isReadSnapshotFilter(raw: unknown, viewer: string): boolean {
   );
 }
 /** Complete at the writer's cut only; not a CAS revision, message total or live cursor. */
+export type VerifySnapshotEvents = (
+  events: readonly unknown[],
+  signal?: AbortSignal,
+) => Promise<RelayEvent[]>;
+
 export async function parseReadSnapshot(
   raw: unknown,
   viewer: string,
   communityId: string,
   signal?: AbortSignal,
-  verify?: EventVerifier,
+  verifyEvents?: VerifySnapshotEvents,
 ): Promise<RelayEvent[]> {
   if (
     !record(raw) ||
@@ -128,13 +126,18 @@ export async function parseReadSnapshot(
   )
     throw new Error("Complete read-state snapshot unavailable or mismatched");
   const coordinates = new Set<string>();
-  let totalBytes = 2; // surrounding []
-  if (verify) {
-    const prepared: PreparedEvent[] = [];
-    const yieldEvery = verify.offloadsHash ? 256 : 64;
-    for (let i = 0; i < raw.events.length; i++) {
+  let totalBytes = 2;
+  if (verifyEvents) {
+    signal?.throwIfAborted();
+    const verified = await verifyEvents(raw.events, signal);
+    signal?.throwIfAborted();
+    if (verified.length !== raw.events.length)
+      throw new Error("Relay supplied a malformed or invalidly signed event");
+    for (let i = 0; i < verified.length; i++) {
       signal?.throwIfAborted();
-      const event = verify.prepare(raw.events[i]);
+      const event = verified[i];
+      if (!event)
+        throw new Error("Relay supplied a malformed or invalidly signed event");
       totalBytes += (i > 0 ? 1 : 0) + jsonEventBytes(event);
       if (totalBytes > READ_SNAPSHOT_BYTES)
         throw new Error(
@@ -146,15 +149,8 @@ export async function parseReadSnapshot(
       if (coordinates.has(coordinate))
         throw new Error("Snapshot contains duplicate coordinates");
       coordinates.add(coordinate);
-      prepared.push(event);
-      if ((i + 1) % yieldEvery === 0 && i + 1 < raw.events.length)
-        await yieldToHost();
     }
-    const checked = await verify.settle(prepared, signal);
-    signal?.throwIfAborted();
-    if (!checked.every((event): event is RelayEvent => event !== undefined))
-      throw new Error("Relay supplied a malformed or invalidly signed event");
-    return checked;
+    return verified;
   }
   const events: RelayEvent[] = [];
   for (let i = 0; i < raw.events.length; i++) {

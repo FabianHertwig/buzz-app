@@ -279,7 +279,10 @@ export interface ReadTransport {
   readonly profiling?: RelayProfiler;
   /** Verifies events read back from device storage as a relay read does, with
    * the host's batch check. Rejects on any bad record or host failure. */
-  verifyStored?(values: readonly unknown[]): Promise<RelayEvent[]>;
+  verifyStored?(
+    values: readonly unknown[],
+    signal?: AbortSignal,
+  ): Promise<RelayEvent[]>;
   /** Verified incoming traffic. The session owns this subscription and fences late delivery. */
   subscribe?(callbacks: LiveCallbacks): LiveSubscription;
   /** Stable community endpoint identity for durable session partitioning. */
@@ -843,7 +846,8 @@ export async function connectBrokerTransport(
   const scheduledSends = parseScheduledSendLimits(session.scheduledSends);
   return {
     profiling,
-    verifyStored: (values) => parseEvents(values, verify),
+    verifyStored: (values, verifySignal) =>
+      parseEvents(values, verify, verifySignal),
     ...(Number.isSafeInteger(session.liveLag)
       ? { liveLag: session.liveLag as number }
       : {}),
@@ -927,6 +931,7 @@ export async function connectBrokerTransport(
                 presence: presence.receive,
               }),
               verifySignatures,
+              { trustHostVerification: base === "" },
             );
             presence.attach(traffic);
             return { ...traffic, publishTyping: publish };
@@ -1346,7 +1351,8 @@ export async function connectBrokerTransport(
                 session.viewer as string,
                 session.readStateCommunity as string,
                 signal,
-                verify,
+                (events, verifySignal) =>
+                  parseEvents(events, verify, verifySignal),
               );
             });
           },
@@ -1772,7 +1778,8 @@ export async function connectSignedTransport(
   const upload = signer.upload?.bind(signer);
   return {
     profiling,
-    verifyStored: (values) => parseEvents(values, verify),
+    verifyStored: (values, verifySignal) =>
+      parseEvents(values, verify, verifySignal),
     ...(upload ? { uploadAttachment: hostUpload(upload, httpOrigin) } : {}),
     ...(liveLag !== undefined ? { liveLag } : {}),
     observePresence: presence.observe,

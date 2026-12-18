@@ -38,10 +38,20 @@ const MAX_FRAME = 8 * 1024 * 1024;
 const MAX_RETRY_MS = 30_000;
 /** A generation owns its stream, parser, retry and heartbeat. Interest changes
  * use the same host owner so they cannot interrupt pending publications. */
+export interface BrokerLiveOptions {
+  /** Trust same-origin host attestation headers (`X-Buzz-Live-Verified: 1`) on `/stream`. */
+  readonly trustHostVerification?: boolean;
+}
+
+function isSameOriginPath(endpoint: string): boolean {
+  return endpoint.startsWith("/") && !endpoint.startsWith("//");
+}
+
 export function subscribeBrokerTraffic(
   endpoint: string,
   callbacks: LiveCallbacks,
   verifySignatures: SignatureVerifier,
+  options?: BrokerLiveOptions,
 ): LiveSubscription {
   let closed = false,
     generation = 0,
@@ -213,9 +223,12 @@ export function subscribeBrokerTraffic(
       let opened: number | undefined;
       let drainError: unknown;
       try {
+        const sameOriginEndpoint = isSameOriginPath(endpoint);
         const response = await fetch(`${endpoint}/stream`, {
           method: "POST",
           credentials: "same-origin",
+          ...(sameOriginEndpoint ? { mode: "same-origin" as const } : {}),
+          redirect: "error",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             channels,
@@ -251,6 +264,10 @@ export function subscribeBrokerTraffic(
           throw new Error("Invalid live broker control identity");
         streamId = identity ?? undefined;
         const brokerVerified =
+          options?.trustHostVerification === true &&
+          sameOriginEndpoint &&
+          !response.redirected &&
+          response.type === "basic" &&
           response.headers.get("x-buzz-live-verified") === "1";
         opened = Date.now();
         if (startingInterests !== interestRevision) sendInterests();
