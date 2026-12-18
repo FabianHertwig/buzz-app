@@ -260,11 +260,11 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-/* This conversation's share above today's total, inside the Send-row chip. */
+/* This conversation's share centered above today's total, inside the Send-row chip. */
 .spendStack {
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
+  align-items: center;
   line-height: 1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
