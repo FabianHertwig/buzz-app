@@ -180,9 +180,9 @@ jobs:
 
       - name: Verify release DMG
         env:
+          CHECK_ISOLATED: ${{ vars.BUZZ_BUILD_ISOLATED_RUNTIME }}
           SIGNED_DMG: ${{ steps.codesign.outputs.signed-dmg-path }}
           LIPO_ARCH: ${{ matrix.lipo }}
-          CHECK_ISOLATED: ${{ vars.BUZZ_BUILD_ISOLATED_RUNTIME }}
         run: |
           app_dir=$(mktemp -d "$RUNNER_TEMP/verify-release.XXXXXX")
           hdiutil attach "$SIGNED_DMG" -readonly -nobrowse -mountpoint "$app_dir" >/dev/null
