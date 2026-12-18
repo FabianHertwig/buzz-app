@@ -1,6 +1,7 @@
 import { viewerMember } from "../../features/relay/membership";
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -58,6 +59,8 @@ import type { Navigation } from "../../features/navigation/controller";
 import type { PageNavigation } from "../../features/navigation/service";
 import { targetKey } from "../../features/navigation/targets";
 import { buzzLinkTarget } from "../../features/navigation/buzz-links";
+import { MessageLinksContext } from "../../features/navigation/MessageLinksContext";
+import { openFromTabHost } from "../../features/navigation/message-link-community";
 import { panelOpening, type PanelOpening } from "../../features/panels/service";
 import {
   profileHistoryBase,
@@ -307,15 +310,19 @@ export function BestieConversation({
       }),
     );
   };
+  const messageLinks = useContext(MessageLinksContext);
   const openLink = (url: string, pane?: "main" | "side") => {
     if (!session.viewer) return false;
-    const target = buzzLinkTarget(url, {
+    const linkScope = {
       viewer: session.viewer,
       communityOrigin: scope.slice(0, -65),
+    };
+    return openFromTabHost(messageLinks, navigator, url, linkScope, () => {
+      const target = buzzLinkTarget(url, linkScope);
+      if (!target || !ownsCurrentVisit()) return false;
+      openFromTab(navigator, target, pane);
+      return true;
     });
-    if (!target || !ownsCurrentVisit()) return false;
-    openFromTab(navigator, target, pane);
-    return true;
   };
   const secondary = useConversationTabs({
     state,

@@ -446,7 +446,28 @@ type Placing = Readonly<{
    * other holds it, so its visit recovers once this community reconnects,
    * as an incoming link's does. */
   recover?: boolean;
+  /** Present it here, too, when no joined community holds it: the caller
+   * shows a missing message in place, in the tab or pane it opens. */
+  missingHere?: boolean;
 }>;
+
+/** Opens a link from a conversation tab host. A message link another
+ * joined community may hold is looked up first and takes `here`, the host's
+ * own placement, only once this community holds it; a link to another
+ * joined community opens there. */
+export function openFromTabHost(
+  links: Pick<MessageLinkRouting, "route" | "elsewhere"> | undefined,
+  navigation: Pick<Navigation, "open">,
+  url: string,
+  scope: NavigationScope,
+  here: () => boolean,
+): boolean {
+  if (links?.route(url, scope, here) || here()) return true;
+  const elsewhere = links?.elsewhere(url, scope.viewer);
+  if (!elsewhere) return false;
+  void navigation.open(elsewhere);
+  return true;
+}
 
 /** Routes community-less message links across the viewer's joined
  * communities. A newer navigation, click or key cancels a lookup in progress,
@@ -465,6 +486,8 @@ export function createMessageLinkRouting(
   } = {},
 ) {
   let active: AbortController | undefined;
+  // While a lookup presents its link here, the host's own opener runs again.
+  let placingHere = 0;
   let shown: { id: number; attempt: string } | undefined;
   // What `reaches` reads changes with the held sessions and their channel
   // lists. Its subscribers share one listener per held session.
@@ -520,7 +543,20 @@ export function createMessageLinkRouting(
     link: Link,
     placing: Placing,
   ) {
-    const { here, open = navigation.open, recover = false } = placing;
+    const {
+      open = navigation.open,
+      recover = false,
+      missingHere = false,
+    } = placing;
+    // Presenting here is this link's placement, not a new one to look up.
+    const here = () => {
+      placingHere++;
+      try {
+        return placing.here();
+      } finally {
+        placingHere--;
+      }
+    };
     active?.abort();
     const controller = new AbortController();
     active = controller;
@@ -548,8 +584,10 @@ export function createMessageLinkRouting(
       // A link that can't be checked here and wasn't found elsewhere opens
       // here, where its visit can recover by itself, when the caller asks.
       // A community that refused the viewer keeps its sign-in guidance.
+      const complete = local === "absent" && !unchecked.length;
       if (
         local === "found" ||
+        (missingHere && complete && !found.length) ||
         (recover &&
           local === "incomplete" &&
           !found.length &&
@@ -559,7 +597,6 @@ export function createMessageLinkRouting(
         if (here() === false) void open(target);
         return;
       }
-      const complete = local === "absent" && !unchecked.length;
       if (found.length === 1 && complete) {
         void open(relocated(target, found[0] ?? ""));
         return;
@@ -606,6 +643,7 @@ export function createMessageLinkRouting(
       const message = communityless(href);
       const target = message && buzzLinkTarget(href, scope);
       if (
+        placingHere ||
         !message ||
         target?.kind !== "conversation" ||
         !needsLookup(communities, scope, message)

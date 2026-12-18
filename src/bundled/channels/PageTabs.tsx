@@ -46,6 +46,7 @@ import {
 } from "../../features/relay/react";
 import { splitPartition } from "../../features/relay/partition";
 import { MessageLinksContext } from "../../features/navigation/MessageLinksContext";
+import { openFromTabHost } from "../../features/navigation/message-link-community";
 import { channelIcon } from "../../features/channels/channel-icon";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { PanelDock } from "../../features/panels/PanelDock";
@@ -356,15 +357,13 @@ export function PageTabs({
         openFromTab(host.navigation, target, pane);
         return true;
       };
-      // A message link without a community may be another joined one's; it
-      // keeps this pane once this community is confirmed to hold it.
-      if (messageLinks?.route(url, { viewer, communityOrigin }, here))
-        return true;
-      if (here()) return true;
-      const elsewhere = messageLinks?.elsewhere(url, viewer);
-      if (!elsewhere) return false;
-      void host.navigation.open(elsewhere);
-      return true;
+      return openFromTabHost(
+        messageLinks,
+        host.navigation,
+        url,
+        { viewer, communityOrigin },
+        here,
+      );
     },
     fallbackFocus,
     mainPane: true,

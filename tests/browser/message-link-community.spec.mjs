@@ -560,3 +560,57 @@ test.describe("a joined community no badge has room for", () => {
     ).toBeVisible({ timeout: 1_000 });
   });
 });
+
+test.describe("under Inline", () => {
+  test.use({
+    threadPlacement: "inline",
+    productionBroker: true,
+    readState: true,
+    threadUnread: true,
+    historyCounts: { alpha: 20, beta: 1 },
+  });
+
+  test("Open link on a reply this community holds reads its thread over the channel the reader is in", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const root = app.histories
+      .get("primary/alpha")
+      .find((row) => row.content === "Thread root 0");
+    const reply = app.append(
+      "primary",
+      "alpha",
+      "Linked inline reply",
+      true,
+      false,
+      root.id,
+    );
+    await page.locator('button[data-channel-id="beta"]').click();
+    await expect(
+      page.getByRole("textbox", { name: "Message #Beta", exact: true }),
+    ).toBeVisible();
+    const message = app.append(
+      "primary",
+      "beta",
+      `See <buzz://message?channel=alpha&id=${reply.id}&thread=${root.id}>`,
+    );
+    const link = linkRow(page, message.id).getByRole("link").first();
+    await link.focus();
+    await link.press("Shift+F10");
+    await page
+      .getByRole("menu")
+      .getByRole("menuitem", { name: "Open link", exact: true })
+      .click();
+    const sheet = page
+      .locator("[data-details-sheet-surface]")
+      .and(page.getByRole("dialog", { name: "Thread", exact: true }));
+    await expect(sheet.getByText("Linked inline reply")).toBeVisible();
+    await expect
+      .poll(() =>
+        page.evaluate(() => history.state.buzzNavigationV1.entry.target),
+      )
+      .toMatchObject({ channelId: "beta", inline: root.id });
+    await expect(communitySwitcher(page, "Primary")).toBeVisible();
+  });
+});

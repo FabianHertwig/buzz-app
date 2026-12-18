@@ -348,6 +348,7 @@ export function MessageLink({
     // Focusing the link above can request a preview. A failed activation
     // already has a notice, so don't announce a pending read over it.
     if (opened || preview) setIntent(undefined);
+    return opened;
   };
   const navigation = {
     target: "_blank",
@@ -622,12 +623,18 @@ export function MessageLink({
                   if (opened) setUnavailable(false);
                   return opened;
                 };
-                // A link another joined community may hold takes its tab only
-                // once this community is confirmed to hold the message.
-                if (partition && messageLinks?.route(url, partition, openTab))
-                  return;
                 // A workspace that cannot show the thread opens it as a click would.
-                if (!openTab()) openInternal();
+                const here = () => openTab() || openInternal();
+                // A link another joined community may hold takes its tab only
+                // once this community is confirmed to hold the message, or
+                // none does: the tab shows it missing.
+                if (
+                  !partition ||
+                  !messageLinks?.route(url, partition, here, {
+                    missingHere: true,
+                  })
+                )
+                  here();
               }}
             >
               <MenuIcon>

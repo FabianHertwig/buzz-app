@@ -43,6 +43,7 @@ import { readView, writeView } from "../../shared/view-state";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { rememberFirstAgent } from "./FirstAgentWelcome";
 import { PinnedBestie } from "./PinnedBestie";
+import { MessageLinksContext } from "../../features/navigation/MessageLinksContext";
 import { bestieInlineTarget, bestieRoute, bestieThreadTarget } from "./routes";
 import { BestieNavigationProvider } from "../../app/shell/BestieNavigation";
 import { useBestieConversation } from "../../app/shell/bestie-context";
@@ -138,6 +139,7 @@ async function fixture({
   archived = false,
   withReply = false,
   hasOlder = false,
+  rootText = "Are you there?",
 } = {}) {
   // jsdom has no native scrolling; thread reveals still use this DOM boundary.
   HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -172,7 +174,7 @@ async function fixture({
     ]);
     return id;
   }
-  const root = message(viewer, pollenDM, "Are you there?", 1_700_000_000);
+  const root = message(viewer, pollenDM, rootText, 1_700_000_000);
   const response = message(
     keypair(),
     pollenDM,
@@ -1271,4 +1273,38 @@ it("opens the DM an addition lands in, when Bestie's Members starts or finds ano
       channelId: fizzDM,
     }),
   );
+});
+
+it("looks up a message link another joined community may hold before opening it from Bestie", async () => {
+  const other = "a".repeat(64);
+  const link = `buzz://message?channel=elsewhere&id=${other}`;
+  const f = await fixture({
+    existing: true,
+    withReply: true,
+    rootText: `[Elsewhere](${link})`,
+  });
+  rememberFirstAgent(f.scope, pollen);
+  f.choose(pollen);
+  const route = vi.fn(() => true);
+  const links = {
+    route,
+    reaches: () => true,
+    subscribeReach: () => () => {},
+    elsewhere: () => null,
+  };
+  render(
+    <MessageLinksContext value={links}>{f.element()}</MessageLinksContext>,
+  );
+  const anchor = await screen.findByRole("link", { name: /Elsewhere/ });
+  const before = f.navigator.snapshot().attempt.id;
+  await userEvent.setup().click(anchor);
+  await waitFor(() =>
+    expect(route).toHaveBeenCalledWith(
+      link,
+      { viewer: f.viewer, communityOrigin: "https://test.example" },
+      expect.any(Function),
+    ),
+  );
+  // Nothing opens here before the lookup places it.
+  expect(f.navigator.snapshot().attempt.id).toBe(before);
 });

@@ -649,6 +649,28 @@ it("clears its notice when a newer incoming link cancels it", async () => {
   expect(r.notices.snapshot()).toBeUndefined();
 });
 
+it("presents a link no joined community holds here when its host shows it missing in place", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "absent" },
+    [there]: { channels: ["general"], answer: "absent" },
+  });
+  r.links.route(href, scope, r.local, { missingHere: true });
+  await vi.waitFor(() => expect(r.local).toHaveBeenCalledOnce());
+  expect(r.notices.snapshot()).toBeUndefined();
+});
+
+it("leaves a link to its host's own opener while placing it here", async () => {
+  const r = routing({
+    [here]: { channels: ["general"], answer: "found" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  const again = vi.fn(() => r.links.route(href, scope, r.local));
+  r.links.route(href, scope, again);
+  await vi.waitFor(() => expect(again).toHaveBeenCalledOnce());
+  expect(again).toHaveReturnedWith(false);
+  expect(r.reads.filter((origin) => origin === here)).toHaveLength(1);
+});
+
 it("places nothing once a newer intent cancels the lookup", async () => {
   vi.useFakeTimers();
   const r = routing({
