@@ -826,7 +826,6 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "resolved preview",
       "avatar",
       "open",
-      "muted",
       "loading",
       "muted",
       "unresolved",
