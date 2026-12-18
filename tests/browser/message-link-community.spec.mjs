@@ -366,3 +366,39 @@ test.describe("a channel another community lists later", () => {
     await expect(page.getByText("Listed after the link").first()).toBeVisible();
   });
 });
+
+test.describe("a public channel this community's roster omits", () => {
+  const publicChannel = "6f70656e-0000-4000-8000-000000000001";
+  test.use({
+    openSearch: true,
+    channelIds: [...channels, publicChannel],
+    // Secondary lists the same channel ID, so the link looks for it there.
+    unlistedChannels: { primary: [publicChannel] },
+  });
+
+  test("a deep link to it opens here without asking another community", async ({
+    page,
+    app,
+  }) => {
+    const root = app.histories.get(`primary/${publicChannel}`)[0];
+    await nativeLinks(page);
+    await open(page, app);
+    await page.evaluate(
+      (url) => window.deliverLink(url),
+      `buzz://message?channel=${publicChannel}&id=${root.id}`,
+    );
+    await expect(
+      page.getByText("Public conversation root").first(),
+    ).toBeVisible();
+    await expect(communitySwitcher(page, "Primary")).toBeVisible();
+    await expect(
+      page.getByText("We couldn’t find this message in your communities"),
+    ).toHaveCount(0);
+    expect(
+      app.report.queries.filter(
+        ({ community, filter }) =>
+          community === "secondary" && JSON.stringify(filter).includes(root.id),
+      ),
+    ).toEqual([]);
+  });
+});

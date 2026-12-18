@@ -172,10 +172,11 @@ export function needsLookup(
   return !shown && mayBeElsewhere(communities, scope, link);
 }
 
-/** Asks the community in `scope` first. Only once it has missed, or couldn't
- * answer, does it read other joined communities, and only those whose own
- * list holds the channel. Sessions still starting are waited for until
- * `waitMs`; whatever is unsettled then is unchecked. */
+/** Asks the community in `scope` first, looking its channel up when its roster
+ * omits it. Only once it has missed, or couldn't answer, does it read other
+ * joined communities, and only those whose own list holds the channel.
+ * Sessions still starting are waited for until `waitMs`; whatever is
+ * unsettled then is unchecked. */
 export function lookUpLink(
   communities: LinkCommunities,
   scope: NavigationScope,
@@ -224,6 +225,30 @@ export function lookUpLink(
           read(session, (answer) => {
             here = answer;
           });
+        } else if (state === "unlisted" && session?.channels.resolve) {
+          // The joined roster omits public channels the viewer can still
+          // open: look the channel up, as opening it does, before missing.
+          here = "reading";
+          session.channels
+            .resolve([link.channelId], { signal, priority: "foreground" })
+            .then(
+              () => {
+                if (done || signal.aborted) return;
+                if (
+                  listing(communities.retained(scope), link.channelId) ===
+                  "listed"
+                )
+                  return read(session, (answer) => {
+                    here = answer;
+                  });
+                here = "absent";
+                evaluate();
+              },
+              () => {
+                here = "incomplete";
+                evaluate();
+              },
+            );
         } else if (state === "unlisted") here = "absent";
         else if (state === "unreachable" || state === "refused")
           here = "incomplete";

@@ -28,6 +28,9 @@ type Community = {
   /** The held session can't be read: its socket is down, or the community
    * refused this account because its sign-in ended. */
   session?: "disconnected" | "signed-out";
+  /** What looking up a channel the roster omits finds: a public channel
+   * the viewer can open, or a failed lookup. */
+  lookup?: "public" | "fails" | "held";
   name?: string;
 };
 
@@ -37,10 +40,29 @@ function world(setup: Record<string, Community>) {
   const reads: string[] = [];
   const held = new Set<() => void>();
   const lists = new Map<string, Set<() => void>>();
+  const lookups: string[] = [];
+  let finishLookup = () => {};
+  const lookupHeld = new Promise<void>((resolve) => {
+    finishLookup = resolve;
+  });
   const session = (origin: string): RelaySession => {
     const community = () => setup[origin] ?? {};
+    const opened = new Set<string>();
     return {
       channels: {
+        ...(community().lookup && {
+          async resolve(ids: readonly string[]) {
+            lookups.push(origin);
+            if (community().lookup === "fails")
+              throw new Error("Lookup failed");
+            if (community().lookup === "held") await lookupHeld;
+            for (const id of ids) opened.add(id);
+          },
+          get: (id: string) =>
+            opened.has(id) || community().channels?.includes(id)
+              ? { id }
+              : undefined,
+        }),
         list: () => ({
           status: community().list ?? "ready",
           channels: (community().channels ?? []).map((channel) => ({
@@ -133,6 +155,9 @@ function world(setup: Record<string, Community>) {
   return {
     communities,
     reads,
+    lookups,
+    /** A held channel lookup answers. */
+    finishLookup: () => finishLookup(),
     /** Listeners following each session's channel list. */
     following: (origin: string) => lists.get(origin)?.size ?? 0,
     /** A session's channel list changed. */
@@ -214,6 +239,48 @@ it("reports a timed-out community as unchecked beside a match", async () => {
     unheld: [],
     signIn: [],
   });
+});
+
+it("looks up a public channel this community's roster omits before missing", async () => {
+  const t = world({
+    [here]: { channels: [], lookup: "public", answer: "found" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  await expect(look(t.communities)).resolves.toMatchObject({
+    here: "found",
+    found: [],
+  });
+  expect(t.lookups).toEqual([here]);
+  expect(t.reads).toEqual([here]);
+});
+
+it("counts a failed channel lookup here as unchecked, not absent", async () => {
+  const t = world({
+    [here]: { channels: [], lookup: "fails" },
+    [there]: { channels: ["general"], answer: "absent" },
+  });
+  await expect(look(t.communities)).resolves.toMatchObject({
+    here: "incomplete",
+    found: [],
+  });
+  // Another community's own list never prompts a lookup there.
+  expect(t.lookups).toEqual([here]);
+  expect(t.reads).not.toContain(here);
+});
+
+it("reads nothing after a cancelled channel lookup answers", async () => {
+  const t = world({
+    [here]: { channels: [], lookup: "held", answer: "found" },
+    [there]: { channels: ["general"], answer: "found" },
+  });
+  const cancel = new AbortController();
+  const lookup = lookUpLink(t.communities, scope, link, cancel.signal);
+  await vi.waitFor(() => expect(t.lookups).toEqual([here]));
+  cancel.abort();
+  await expect(lookup).resolves.toMatchObject({ here: "incomplete" });
+  t.finishLookup();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(t.reads).toEqual([]);
 });
 
 it("tells a failed read apart from a verified absence", async () => {
