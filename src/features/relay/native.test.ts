@@ -67,7 +67,9 @@ const received = new Map<string, Uint8Array[]>();
 let uploadResponse: () => { status?: number; body: unknown };
 const cancels: string[] = [];
 let hangUploads = false;
-let preparedResponse: (() => { status?: number; body: unknown }) | undefined;
+let preparedResponse:
+  | (() => { status?: number; body: unknown; localError?: string })
+  | undefined;
 const owners: ReturnType<typeof createOutbox>[] = [];
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -159,7 +161,10 @@ beforeEach(() => {
         : uploadResponse();
       return {
         status: result.status ?? 200,
-        headers: {},
+        headers:
+          "localError" in result
+            ? { "x-buzz-preparation-error": result.localError }
+            : {},
         body:
           typeof result.body === "string"
             ? result.body
@@ -1142,6 +1147,40 @@ it("opens direct messages through a purpose-bound command and validates the resu
   ).rejects.toThrow("invalid direct message");
 });
 
+it("signs reminder deletions through their own command and checks the event it returns", async () => {
+  const transport = await connectNativeTransport(community);
+  const signDeletion = transport.reminders?.signDeletion;
+  assert.exists(signDeletion);
+  const d = "0123456789abcdef0123456789abcdef";
+  const intent = { d, createdAt: 1_700_000_000 };
+  const coordinate = ["a", `30300:${viewer.pubkey}:${d}`];
+  const k = ["k", "30300"];
+  const event = (tags: string[][], kind = 5, key = viewer) =>
+    signed(key, { kind, content: "", tags, created_at: intent.createdAt });
+  const good = event([coordinate, k]);
+  vi.mocked(invoke).mockResolvedValueOnce(good);
+  expect(
+    await signDeletion(intent, new AbortController().signal),
+  ).toMatchObject({ id: good.id, kind: 5 });
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_sign_reminder_deletion",
+    { intent },
+  ]);
+  // Another coordinate, author or kind, or a deletion the relay would refuse
+  // for lacking its `k`, never reaches the writer.
+  for (const bad of [
+    event([["a", `30300:${viewer.pubkey}:${"f".repeat(32)}`], k]),
+    event([coordinate, k], 5, relay),
+    event([coordinate, k], 30300),
+    event([coordinate]),
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(bad);
+    await expect(
+      signDeletion(intent, new AbortController().signal),
+    ).rejects.toThrow("Invalid reminder deletion");
+  }
+});
+
 it("hands the command's refusal words to every caller as an Error, so an addition can ask", async () => {
   const transport = await connectNativeTransport(community);
   assert.exists(transport.openDirectMessage);
@@ -1570,6 +1609,7 @@ it("uploads exact bytes natively and validates the relay descriptor", async () =
 it.each([
   [422, { error: "metadata forbidden" }, "metadata"],
   [500, "internal error", "failed"],
+  [503, { code: "broken_ffmpeg" }, "failed"],
 ])(
   "maps relay upload status %i to a user-facing failure",
   async (status, body, code) => {
@@ -1929,6 +1969,14 @@ it("prepares HEIC and video in the native upload without dev-broker fetches", as
     size: 7,
   });
   expect(uploads.at(-1)?.headers["x-buzz-preparation"]).toBe("video:avi");
+  preparedResponse = () => ({
+    status: 503,
+    localError: "broken_ffmpeg",
+    body: {},
+  });
+  await expect(
+    transport.uploadAttachment(avi, new AbortController().signal),
+  ).rejects.toMatchObject({ code: "broken_ffmpeg" });
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -1939,7 +1987,11 @@ it("refuses native preparation failures and does not accept a mismatched prepare
     [new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 104, 101, 105, 99])],
     "a.heic",
   );
-  preparedResponse = () => ({ status: 503, body: { code: "ffmpeg" } });
+  preparedResponse = () => ({
+    status: 503,
+    localError: "ffmpeg",
+    body: { code: "ffmpeg" },
+  });
   await expect(
     transport.uploadAttachment(heic, new AbortController().signal),
   ).rejects.toMatchObject({ code: "ffmpeg" });

@@ -98,6 +98,7 @@ export function renderedRowIndex(
 export type MembershipPart = {
   text: string;
   id?: string;
+  eventId?: string | undefined;
   preview?: { label: string; members: readonly { id: string; name: string }[] };
 };
 
@@ -108,16 +109,21 @@ export function membershipDescription(
   resolveName?: (id: string, fallback: string) => string,
   agents?: ReadonlySet<string>,
 ) {
-  const latest = new Map<string, MembershipChange>();
+  const latest = new Map<string, MembershipChange & { eventId: string }>();
   for (const row of rows)
     if (row.membership && visibleMembership(row.membership))
-      latest.set(row.membership.target, row.membership);
+      latest.set(row.membership.target, { ...row.membership, eventId: row.id });
   const changes = [...latest.values()];
   const first = changes[0];
   if (!first) return { targets: [], parts: [], text: "", title: "" };
   const targets = [...latest.keys()];
-  const name = (id: string, subject = false): MembershipPart => ({
+  const name = (
+    id: string,
+    subject = false,
+    eventId = latest.get(id)?.eventId,
+  ): MembershipPart => ({
     id,
+    eventId,
     text:
       id === viewer
         ? subject
@@ -207,7 +213,7 @@ export function membershipDescription(
     parts = [
       lead,
       plain(` ${first.target === viewer ? "were" : "was"} removed by `),
-      name(first.actor),
+      name(first.actor, false, first.eventId),
       ...alongWith(","),
     ];
   } else {
@@ -215,7 +221,7 @@ export function membershipDescription(
     const action = sameAdder
       ? [
           plain(` ${first.target === viewer ? "were added" : "added"} by `),
-          name(first.actor),
+          name(first.actor, false, first.eventId),
         ]
       : [plain(` ${first.target === viewer ? "were" : "was"} added`)];
     parts = [lead, ...action, ...alongWith(sameAdder ? "," : "")];

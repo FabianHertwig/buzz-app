@@ -496,6 +496,7 @@ export function createThreadView({
               ...row,
               delivery: item.delivery,
               deliveryError: item.error,
+              deliveryNoticeOnError: item.held && item.waits,
             })
           : row;
       }),

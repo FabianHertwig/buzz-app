@@ -410,6 +410,7 @@
     max-height: none;
   }
   .buzz-dialog-backdrop[data-contained][data-placement="inline"] {
+    background: transparent;
     position: absolute;
   }
   .buzz-dialog[data-contained][data-placement="inline"] {

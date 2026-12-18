@@ -605,6 +605,31 @@ export type GutterMark = Readonly<{
   open?(message: ChannelMessage): boolean;
 }>;
 
+/** Hides the thread composer's channel broadcast choice, "Also send to
+ * channel". Buzz asks while it renders a thread and again when a listener
+ * given to `subscribe` is called, so `hide` must answer at once from local
+ * state and may be asked often, including where the host offers no choice.
+ *
+ * Any one policy that answers exactly `true` hides the choice and clears a
+ * check the viewer made, and Buzz then asks no further policy. Any other
+ * answer leaves the choice to the host's usual eligibility rules and to other
+ * policies. A `hide` that throws counts as false and is logged, so a policy
+ * that fails does not hide the choice: it shows wherever the host offers it,
+ * unless another policy hides it. Policies can only hide: none can show a
+ * choice the host would not offer. */
+export type ThreadBroadcastPolicy = Readonly<{
+  id: string;
+  hide(
+    context: Readonly<{
+      channelId: string;
+      threadRootId: string;
+      /** Whether a loaded root or reply was posted by another person. */
+      hasOtherHuman: boolean;
+    }>,
+  ): boolean;
+  subscribe(listener: () => void): () => void;
+}>;
+
 export type ConversationExtensions = Readonly<{
   gutterMarks?: ContributionReader<GutterMark>;
   attachments?: ContributionReader<AttachmentRenderer>;
@@ -624,6 +649,7 @@ export type ConversationExtensions = Readonly<{
   annotators?: ContributionReader<ComposerAnnotator>;
   sendGates?: ContributionReader<SendGate>;
   detailsPolicies?: ContributionReader<DetailsPolicy>;
+  threadBroadcastPolicies?: ContributionReader<ThreadBroadcastPolicy>;
   composerDefaults?: ContributionReader<ComposerDefault>;
 }>;
 /** Who a conversation's top-level composer starts addressed to, such as the
@@ -759,6 +785,9 @@ export type CompletionQuery = Readonly<{
 export type CompletionPending = Readonly<{
   name: string;
   resolve(signal: AbortSignal): Promise<CompletionResolution>;
+  /** Bundled providers only: the typed `@.name` settles as a name given
+   * without notifying them. */
+  quiet?: true | undefined;
 }>;
 /** The recipient; null for prose; or, when only longer known names kept the
  * name from selecting over the complete choice set, those names, each

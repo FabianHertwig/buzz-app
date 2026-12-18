@@ -243,6 +243,7 @@ export function ChannelsPage({
   archive,
   read,
   membership,
+  communityInvites,
   seen,
   focus,
   claimsMessageLinks,
@@ -255,6 +256,9 @@ export function ChannelsPage({
   communities?: CommunityReader | undefined;
   /** The viewer's community role, for the auto-join switch in Channel settings. */
   membership?: CommunityMembership | undefined;
+  /** The community's Membership settings exist to open, so Share access can
+   * point its owners and admins there. */
+  communityInvites?: boolean | undefined;
   relay: RelayData;
   navigation?: PageNavigation | undefined;
   navigator: Navigation;
@@ -427,6 +431,7 @@ export function ChannelsPage({
           agents={agents}
           communities={communities}
           membership={membership}
+          communityInvites={communityInvites}
           seen={seen}
           claimsMessageLinks={claimsMessageLinks}
           claimsThreadOpens={claimsThreadOpens}
@@ -443,6 +448,8 @@ function LiveNewMessage(
   const { channels } = useChannelList(props.session.channels);
   return <NewMessage {...props} channels={channels} />;
 }
+
+const subscribeNever = () => () => {};
 
 function ChannelWorkspace({
   extensions,
@@ -462,6 +469,7 @@ function ChannelWorkspace({
   read,
   focus,
   membership,
+  communityInvites,
   seen,
   claimsMessageLinks,
   claimsThreadOpens,
@@ -470,6 +478,9 @@ function ChannelWorkspace({
   chatMenus?: Conversation["chatMenus"] | undefined;
   agents?: Agents | undefined;
   membership?: CommunityMembership | undefined;
+  /** The community's Membership settings exist to open, so Share access can
+   * point its owners and admins there. */
+  communityInvites?: boolean | undefined;
   companion?: ReactNode;
   communities?: CommunityReader | undefined;
   scope: string;
@@ -962,6 +973,20 @@ function ChannelWorkspace({
   const membersRequested =
     navigation?.target.kind === "conversation" &&
     navigation.target.panel === "members";
+  // This page stays presented beneath Settings and the join dialog. Members
+  // stays its visit's state throughout, so nothing behind it wakes; only its
+  // dialog steps aside while a covering visit is on screen, and returns with
+  // its own.
+  const visitEntryId = navigation?.entryId;
+  const visitCovered = () => {
+    const entry = navigator?.snapshot().entry;
+    return !!entry && (entry.id !== visitEntryId || !!entry.target.join);
+  };
+  const membersCovered = useSyncExternalStore(
+    navigator?.subscribe ?? subscribeNever,
+    visitCovered,
+    visitCovered,
+  );
   const membersOpen =
     (navigator ? membersRequested : membersChannel === current?.id) &&
     !!current &&
@@ -3968,12 +3993,14 @@ function ChannelWorkspace({
       style={split.style}
       className={`${styles.board} ${panelStyles.splitMotion}`}
     >
-      {current && membersOpen && (
+      {current && membersOpen && !membersCovered && (
         <ChannelMembersDialog
           key={current.id}
           session={queries}
           channelId={current.id}
           communities={communities}
+          membership={communityInvites ? membership : undefined}
+          navigator={navigator}
           // Routed Members is a navigation visit; without a navigator it is local.
           visit={!!navigator}
           close={() => setMembersOpen(false)}

@@ -21,12 +21,17 @@ import { SYNCED_TEAMS_KEY } from "./team-config";
 import { TEAM_MOVES_KEY } from "./team-migration";
 import {
   localStore,
+  type AgentStateEntry,
   type AgentStore,
   ARCHIVE_UNCHECKED_KEY,
   RECORD_PREFIX,
   STORAGE_KEY,
+  type SaveOnto,
+  StaleWrite,
+  UnsavedWrite,
   TEAMS_KEY,
   UNFINISHED_KEY,
+  WAKES_PREFIX,
 } from "./store";
 
 export { localStore, type AgentStore } from "./store";
@@ -45,6 +50,7 @@ export function isAgentKey(key: string) {
     key === AUTO_RESUME_KEY ||
     key.startsWith(AUTO_RESUMED_PREFIX) ||
     key.startsWith(RECORD_PREFIX) ||
+    key.startsWith(WAKES_PREFIX) ||
     key.startsWith("buzz.agent.execution.v1:") ||
     key.startsWith("buzz.agents.session-admission.v1:") ||
     // The standing instructions plugins gave agents' conversations.
@@ -103,6 +109,17 @@ export function executionStorage(fallback: AgentStore): AgentStore {
   });
 }
 
+/** What saving a key only over the value expected did. */
+export type SetIf =
+  | { status: "saved" }
+  | {
+      status: "changed";
+      current: string | null;
+      /** The file that holds `current`, when the native side tells. */
+      version?: string | null;
+    }
+  | { status: "unsaved"; error: string };
+
 /** Session admission's records of single requests: one per admitted turn,
  * with no end. session-admission.ts reads them only through `read` and saves
  * them only through `add`, which both reach the files, so the start copy
@@ -121,20 +138,36 @@ type Native = Readonly<{
   load(key?: string, skip?: readonly string[]): Promise<Record<string, string>>;
   /** The saved keys that start with `prefix`, read without the others. */
   scan?(prefix: string): Promise<Record<string, string>>;
+  entry?(key: string): Promise<AgentStateEntry | null>;
   set(key: string, value: string | null): Promise<void>;
   /** Saves `value` only if no file holds `key`, in one step; resolves with
    * what the file held when one did, else null. */
   add?(key: string, value: string): Promise<string | null>;
+  /** Saves `value` under an agent record's `key` only while it holds
+   * `expected` (null: nothing), in one step another program can't come
+   * between, and with a `version`, only while it is still that file, even
+   * replaced with the same text; an empty `version`, for a file not known,
+   * saves nothing while one holds the key, and tells which. Rejects only when
+   * the save failed after the file was replaced. */
+  setIf?(
+    key: string,
+    value: string,
+    expected: string | null,
+    version?: string | null,
+  ): Promise<SetIf>;
 }>;
 
 const native: Native = {
   load: (key, skip) => invoke("app_agent_state_load", { key, skip }),
   scan: (prefix) => invoke("app_agent_state_load", { prefix }),
+  entry: (key) => invoke("app_agent_state_entry", { key }),
   set: async (key, value) => {
     await invoke("app_agent_state_set", { key, value });
   },
   add: (key, value) =>
     invoke("app_agent_state_set", { key, value, absent: true }),
+  setIf: (key, value, expected, version) =>
+    invoke("app_agent_state_set_if", { key, value, expected, version }),
 };
 
 /** Agent storage holds this key once every agent key in localStorage was
@@ -184,6 +217,8 @@ export async function loadAgentStorage(
               key.startsWith(prefix),
             ),
           )),
+      files.setIf,
+      files.entry,
     );
     const moved: string[] = [];
     for (let index = 0; index < local.length; index++) {
@@ -247,6 +282,10 @@ export async function loadAgentStorage(
   }
 }
 
+/** How many times a save onto what a key holds is made again while other
+ * programs keep saving it. */
+const SAVE_ONTO_TRIES = 6;
+
 /** Agent storage holds a copy in memory and saves updates in order.
  * Atomic inserts wait only for writes to the same key. A failed write puts
  * back the saved value, so callers can retry it. */
@@ -259,6 +298,8 @@ export function fileStore(
   },
   read?: (key: string) => Promise<string | null>,
   scan?: AgentStore["scan"],
+  setIf?: Native["setIf"],
+  entry?: AgentStore["readEntry"],
 ): AgentStore {
   /** What each key's file holds, as far as this program saved it. */
   const durable = new Map(items);
@@ -267,18 +308,99 @@ export function fileStore(
   /** Counts every change to `items`. */
   let revision = 0;
   let queue: Promise<unknown> = Promise.resolve();
-  const write = (key: string, value: string | null, absent = false) => {
+  /** Saves `value` onto what `key` holds, in one step with reading it: onto
+   * what the file holds, or what this program last saved when it can't be
+   * read, and again onto what it holds instead each time another program
+   * saved it since. Where the files tell which file holds it, `until` is
+   * told too, and the save goes ahead only onto that file. */
+  const saveOnto = async (
+    key: string,
+    value: string,
+    until: SaveOnto,
+    setIf: NonNullable<Native["setIf"]>,
+  ) => {
+    let known = true;
+    let version: string | null | undefined;
+    let expected = await (entry
+      ? entry(key).then((held) => {
+          version = held?.version ?? null;
+          return held?.value ?? null;
+        })
+      : (read ?? (async () => durable.get(key) ?? null))(key)
+    ).catch(() => {
+      known = false;
+      // Which file holds it isn't known: the files say, before saving.
+      version = entry ? "" : undefined;
+      return durable.get(key) ?? null;
+    });
+    for (let tries = 0; tries < SAVE_ONTO_TRIES; tries++) {
+      const saved = until(expected, value, version);
+      // Onto a copy that may be out of date, it may only seem to no longer
+      // apply.
+      if (saved === false)
+        throw known
+          ? new StaleWrite()
+          : new UnsavedWrite(
+              `Agent state ${key} could not be read before saving`,
+            );
+      if (saved === null) {
+        await save(key, null);
+        return null;
+      }
+      const done = await setIf(key, saved, expected, version);
+      if (done.status === "saved") return saved;
+      if (done.status === "unsaved")
+        throw new UnsavedWrite(`Agent state ${key} was not saved`, {
+          cause: done.error,
+        });
+      expected = done.current;
+      version = done.version;
+      known = true;
+    }
+    throw new UnsavedWrite(`Agent state ${key} kept changing while saving`);
+  };
+  const write = (
+    key: string,
+    value: string | null,
+    absent = false,
+    until?: SaveOnto,
+  ) => {
     const same = pending.get(key)?.catch(() => {});
     const before = absent
       ? (same ?? Promise.resolve())
       : Promise.all([queue, same]);
-    const next = before.then(async () =>
-      absent && value !== null ? add(key, value) : save(key, value),
-    );
+    const next = before.then(async () => {
+      if (
+        until &&
+        setIf &&
+        value !== null &&
+        !absent &&
+        key.startsWith(RECORD_PREFIX)
+      )
+        return saveOnto(key, value, until, setIf);
+      // Onto what is saved now, not what this program last saved: another
+      // program may have written it since.
+      const saved = until
+        ? until(
+            read
+              ? await read(key).catch((error: unknown) => {
+                  throw new UnsavedWrite(
+                    `Agent state ${key} could not be read before saving`,
+                    { cause: error },
+                  );
+                })
+              : (durable.get(key) ?? null),
+            value,
+          )
+        : value;
+      if (saved === false) throw new StaleWrite();
+      if (absent && saved !== null) return (await add(key, saved)) ?? saved;
+      await save(key, saved);
+      return saved;
+    });
     pending.set(key, next);
     const done = next.then(
-      (held) => {
-        const kept = held ?? value;
+      (kept) => {
         if (kept === null) durable.delete(key);
         else durable.set(key, kept);
         if (pending.get(key) !== next) return kept;
@@ -290,7 +412,8 @@ export function fileStore(
         return kept;
       },
       (error: unknown) => {
-        console.error(`Agent state ${key} was not saved`, error);
+        if (!(error instanceof StaleWrite))
+          console.error(`Agent state ${key} was not saved`, error);
         if (pending.get(key) === next) {
           pending.delete(key);
           const kept = durable.get(key);
@@ -305,12 +428,22 @@ export function fileStore(
     return done;
   };
   return Object.freeze({
+    ...(read && { durableTimerHandoff: true as const }),
     keys: () => [...items.keys()],
     get: (key: string) => items.get(key) ?? null,
     read: async (key: string) => {
-      await pending.get(key);
+      // A dropped write saved nothing, so what is saved is read as it is.
+      await pending.get(key)?.catch((error: unknown) => {
+        if (!(error instanceof StaleWrite)) throw error;
+      });
       return read ? read(key) : (durable.get(key) ?? null);
     },
+    ...(entry && {
+      readEntry: async (key: string) => {
+        await pending.get(key);
+        return entry(key);
+      },
+    }),
     scan: async (prefix: string) => {
       await Promise.all(
         [...pending]
@@ -323,11 +456,11 @@ export function fileStore(
             [...durable].filter(([key]) => key.startsWith(prefix)),
           );
     },
-    set: async (key: string, value: string | null) => {
+    set: async (key: string, value: string | null, until?: SaveOnto) => {
       if (value === null) items.delete(key);
       else items.set(key, value);
       revision++;
-      await write(key, value);
+      await write(key, value, false, until);
     },
     add: async (key: string, value: string) => {
       const held = items.get(key);

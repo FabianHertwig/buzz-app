@@ -147,6 +147,7 @@ import { useComposerScope } from "./composer-overlay";
 import { projectForward } from "../relay/fold";
 import styles from "./Messages.module.css";
 import { isAttachmentOnly, ownsSurface } from "./message-grouping";
+import { effectiveMessageAuthor, isVerifiedRelay } from "./activity-groups";
 import { LinkPreviews } from "./LinkPreviews";
 import { useAttachmentRenderers } from "../conversation/AttachmentView";
 import { LinkDismissalScope } from "./LinkDismissalScope";
@@ -182,7 +183,11 @@ import {
   MenuSubmenuTrigger,
 } from "../../shared/design-system/ui/Menu";
 import { useReportMessage } from "./ReportMessageDialog";
-import { messageCopyLink, messageCopyText } from "./message-copy";
+import {
+  messageCopyHtml,
+  messageCopyLink,
+  messageCopyText,
+} from "./message-copy";
 import { avatarMedia, identityPicture } from "../../shared/avatar-source";
 import { useSavedThreadDraft, useThreadDraft } from "./draft-places";
 import { useMissingThreadRoot } from "./missing-thread-roots";
@@ -262,6 +267,11 @@ export type MessageRowProps = {
   /** A one-line thread title's own tap, in place of opening its thread.
    * Reply, the reply count and accessories still use `onOpenThread`. */
   onOpenTitle?: (() => void) | undefined;
+  /** Controlled expanded state for a verified relayed row so host transitions
+   * preserve manual open state across remounts. */
+  relayOpen?: boolean | undefined;
+  /** Notifies the host when a verified relayed row toggles open or closed. */
+  onRelayOpenChange?: ((messageId: string, open: boolean) => void) | undefined;
   onReply?: ((messageId: string) => void) | undefined;
   /** False: existing threads open, but the row offers none to start or reply in. */
   startsThreads?: boolean;
@@ -314,7 +324,7 @@ type MessageContentProps = InternalMessageRowProps & {
   /** The thread summary's avatars leave out the message's author. */
   summaryWithoutAuthor?: boolean;
   renderMessage?: (
-    message: ReactNode,
+    messageContent: () => ReactElement,
     trigger: RefObject<HTMLButtonElement | null>,
     parts: Readonly<{
       /** The row's thread summary control, as accessories decorate it, or
@@ -1525,6 +1535,9 @@ function MessageRowContent({
       copyText={() =>
         messageCopyText(row, directory.profiles, directory.agents)
       }
+      copyHtml={() =>
+        messageCopyHtml(row, directory.profiles, directory.agents)
+      }
       toolbarItems={
         <RowActions
           registry={extensions?.actions}
@@ -1969,7 +1982,9 @@ function MessageRowContent({
       </div>
     )
   );
-  const message = (
+  // A title line uses the summary, actions and reactions alone. Build the
+  // full message and its own summary only when the renderer includes it.
+  const messageContent = () => (
     <div
       data-message-id={renderMessage ? undefined : row.id}
       aria-current={!renderMessage && threadOpen ? true : undefined}
@@ -2279,7 +2294,7 @@ function MessageRowContent({
   return renderMessage ? (
     <>
       {messageActions(
-        renderMessage(message, menuTrigger, {
+        renderMessage(messageContent, menuTrigger, {
           summary: summaryThread ? summaryContent(false) : null,
           response: responseContent(),
           reactions: withoutReactions ? null : reactionContent,
@@ -2295,9 +2310,9 @@ function MessageRowContent({
       {overlays}
     </>
   ) : row.membership || row.huddle ? (
-    message
+    messageContent()
   ) : (
-    messageActions(message, true)
+    messageActions(messageContent(), true)
   );
 }
 // A mounted row can distinguish a new numeric request from its initial props.
@@ -2387,7 +2402,7 @@ export const MessageRow = memo(function AudienceMessageRow(
             {branchSummary}
           </>
         )
-      ) : row.relayedFrom?.verified ? (
+      ) : isVerifiedRelay(row) ? (
         <>
           <RelayedMessageRow {...line} />
           {branchSummary}
@@ -2520,11 +2535,13 @@ function AgentsMessageRow(
     failure ||
     activity?.container === "bubble" ||
     activity?.container === "standalone";
+  const authorId = effectiveMessageAuthor(row);
+  const liveParticipants = useMemo(() => [authorId], [authorId]);
   const live = useActivityIndicator(
     session,
     row,
     activity?.ownsLive ?? false,
-    undefined,
+    liveParticipants,
     activity?.requestId,
   );
   const active = live || (activity?.active ?? false);
@@ -2536,7 +2553,7 @@ function AgentsMessageRow(
           session,
           channelId: row.channelId,
           threadRootId: row.threadRootId,
-          pubkey: row.authorId,
+          pubkey: authorId,
           requestId: activity.requestId,
           presence: true,
         }
@@ -2569,14 +2586,18 @@ function AgentsMessageRow(
   const resolveName = useChannelIdentityNames(references, row.channelId);
   // This row names people and agents only.
   const directory = useReferenceDirectory(references, participantProfiles, []);
-  const { recipients, body } = useMemo(
+  const shown = useMemo(() => withoutRelayNoticeRow(row), [row]);
+  const { recipients: addressedRecipients, body } = useMemo(
     () =>
       addressedMessage(
-        row,
-        profileMentionParts(row, directory.profiles, directory.agents),
+        shown,
+        profileMentionParts(shown, directory.profiles, directory.agents),
       ),
-    [row, directory.profiles, directory.agents],
+    [shown, directory.profiles, directory.agents],
   );
+  const recipients = row.relayedFrom?.verified
+    ? addressedRecipients.filter((pubkey) => pubkey !== authorId)
+    : addressedRecipients;
   const person = (pubkey: string, profile: Profile | undefined) => {
     const name = resolveName(pubkey, profile?.name ?? pubkey.slice(0, 10));
     const agent =
@@ -2590,7 +2611,12 @@ function AgentsMessageRow(
       shape: agent ? ("squircle" as const) : ("circle" as const),
     };
   };
-  const author = person(row.authorId, props.profile);
+  const author = person(
+    authorId,
+    authorId === row.authorId
+      ? props.profile
+      : directory.profiles.get(authorId),
+  );
   const to = recipients.map((pubkey) =>
     person(pubkey, directory.profiles.get(pubkey)),
   );
@@ -2625,13 +2651,13 @@ function AgentsMessageRow(
   const content = (
     <FullMessageRow
       {...props}
-      shownRow={row}
+      shownRow={shown}
       alignViewer={false}
       day={false}
       layout="continuation"
       stackPrevious
       stackNext
-      renderMessage={(message, trigger) =>
+      renderMessage={(messageContent, trigger) =>
         failure ? (
           <div data-message-id={row.id} data-message-notice="execution-failure">
             <ActivityDisclosure
@@ -2660,7 +2686,7 @@ function AgentsMessageRow(
                 )
               }
             >
-              {message}
+              {messageContent()}
             </ActivityDisclosure>
           </div>
         ) : (
@@ -2674,6 +2700,7 @@ function AgentsMessageRow(
             data-viewer-message={
               !flat &&
               (props.alignViewer ?? true) &&
+              !row.relayedFrom?.verified &&
               !row.workflowOwnerId &&
               row.authorId === (props.viewer ?? session?.viewer)
                 ? ""
@@ -2730,7 +2757,7 @@ function AgentsMessageRow(
                   <RemoteWorkIcon
                     session={session}
                     viewer={props.viewer ?? session?.viewer}
-                    pubkey={row.authorId}
+                    pubkey={authorId}
                     active={active}
                   />
                 )}
@@ -2760,7 +2787,9 @@ function AgentsMessageRow(
                 aria-hidden={!open || undefined}
               >
                 <div className={styles.activityExpansionContent}>
-                  <div className={styles.audienceContent}>{message}</div>
+                  <div className={styles.audienceContent}>
+                    {messageContent()}
+                  </div>
                 </div>
               </Collapsible.Panel>
             </Collapsible.Root>
@@ -2816,6 +2845,24 @@ function AgentsMessageRow(
   );
 }
 
+/** Returns a copy of a verified relayed row with its relay notice stripped and
+ * attachment seams shifted to match the stripped content. */
+function withoutRelayNoticeRow(row: ChannelMessage): ChannelMessage {
+  if (!row.relayedFrom?.verified) return row;
+  const content = withoutRelayNotice(row.content, row.relayedFrom.notice);
+  if (content === row.content) return row;
+  const removed = row.content.length - content.length;
+  // Attachment seams are offsets into the content, so they move with it.
+  const attachmentSeams = row.attachmentSeams?.flatMap((seam) =>
+    seam >= removed ? [seam - removed] : [],
+  );
+  return {
+    ...row,
+    content,
+    ...(attachmentSeams ? { attachmentSeams } : {}),
+  };
+}
+
 /** Another agent's message that its owner relayed here from another chat. It
  * reads as that agent's quiet line, never as the signer's own message, and
  * opens to the text without the notice older clients show in its place. */
@@ -2823,7 +2870,9 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
   const { row, session, media, participantProfiles, agentPubkeys } = props;
   const source = row.relayedFrom;
   const references = props.references ?? session;
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const controlled = props.relayOpen !== undefined;
+  const open = controlled ? props.relayOpen : localOpen;
   const keepMounted = props.keepMounted;
   useEffect(() => {
     if (open) return keepMounted?.(row.id);
@@ -2837,19 +2886,7 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
   const showTime = useMessageTimeVisible(references?.channels, row.channelId);
   // The button's name carries the full date, so it follows time zone changes.
   useLocalDay();
-  const shown = useMemo(() => {
-    const content = withoutRelayNotice(row.content, row.relayedFrom?.notice);
-    const removed = row.content.length - content.length;
-    // Attachment seams are offsets into the content, so they move with it.
-    const attachmentSeams = row.attachmentSeams?.flatMap((seam) =>
-      seam >= removed ? [seam - removed] : [],
-    );
-    return {
-      ...row,
-      content,
-      ...(attachmentSeams ? { attachmentSeams } : {}),
-    };
-  }, [row]);
+  const shown = useMemo(() => withoutRelayNoticeRow(row), [row]);
   if (!source) return null;
   const name = (pubkey: string) =>
     resolveName(
@@ -2885,7 +2922,7 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
       layout="continuation"
       stackPrevious
       stackNext
-      renderMessage={(message, trigger) => (
+      renderMessage={(messageContent, trigger) => (
         <div
           className={styles.relayedRow}
           data-relayed=""
@@ -2895,7 +2932,10 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
           {props.day && <DayDivider createdAt={row.createdAt} />}
           <Collapsible.Root
             open={open}
-            onOpenChange={setOpen}
+            onOpenChange={(next) => {
+              if (!controlled) setLocalOpen(next);
+              props.onRelayOpenChange?.(row.id, next);
+            }}
             className={styles.relayedEntry}
             data-highlight-surface=""
             data-thread-open={props.threadOpen || undefined}
@@ -2985,7 +3025,7 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
               aria-hidden={!open || undefined}
             >
               <div className={styles.relayedBody}>
-                {message}
+                {messageContent()}
                 <p className={styles.relayedFooter}>
                   Sent as{" "}
                   {row.authorId === (props.viewer ?? session?.viewer)
@@ -3029,15 +3069,28 @@ function ThreadTitleRow(props: MessageRowProps) {
   const { row, session, media, agentPubkeys, onOpenThread } = props;
   const references = props.references ?? session;
   const resolveName = useChannelIdentityNames(references, row.channelId);
+  // This row reads only author profiles, never channel mentions.
+  const directory = useReferenceDirectory(
+    references,
+    props.participantProfiles,
+    [],
+  );
   const showTime = useMessageTimeVisible(references?.channels, row.channelId);
   // The button's name carries the full date, so it follows time zone changes.
   useLocalDay();
+  const authorId = effectiveMessageAuthor(row);
+  const authorProfile =
+    authorId === row.authorId
+      ? props.profile
+      : (directory.profiles.get(authorId) ??
+        session?.profiles.snapshot().get(authorId));
   const name = resolveName(
-    row.authorId,
-    props.profile?.name ?? row.authorId.slice(0, 10),
+    authorId,
+    authorProfile?.name ?? authorId.slice(0, 10),
   );
-  const bodyTitle = threadTitleText(row.content);
-  const title = bodyTitle || threadTitleText(row.content, row.attachments);
+  const shown = useMemo(() => withoutRelayNoticeRow(row), [row]);
+  const bodyTitle = threadTitleText(shown.content);
+  const title = bodyTitle || threadTitleText(shown.content, row.attachments);
   // The line shows the kind badge its gutter mark and hover row show.
   const mark = matchingGutterMark(
     useGutterMarks(props.extensions?.gutterMarks),
@@ -3053,7 +3106,7 @@ function ThreadTitleRow(props: MessageRowProps) {
   return (
     <FullMessageRow
       {...props}
-      shownRow={row}
+      shownRow={shown}
       withToolbar
       opensRow
       summaryWithoutAuthor
@@ -3063,7 +3116,7 @@ function ThreadTitleRow(props: MessageRowProps) {
       stackPrevious
       stackNext
       renderMessage={(
-        _message,
+        _messageContent,
         trigger,
         { summary, response, reactions, toolbar, rowRef, open },
       ) => (
@@ -3098,14 +3151,16 @@ function ThreadTitleRow(props: MessageRowProps) {
               <span className={styles.relayedAvatar} aria-hidden="true">
                 <AgentAvatar
                   session={session}
-                  agentPubkey={row.authorId}
+                  agentPubkey={authorId}
                   channelId={row.channelId}
-                  src={avatarMedia(props.profile?.picture, media)}
+                  src={avatarMedia(authorProfile?.picture, media)}
                   alt=""
                   fallback={name}
                   size="fill"
                   shape={
-                    agentPubkeys?.has(row.authorId) || props.profile?.isAgent
+                    row.relayedFrom?.verified ||
+                    agentPubkeys?.has(authorId) ||
+                    authorProfile?.isAgent
                       ? "squircle"
                       : "circle"
                   }
@@ -3121,7 +3176,7 @@ function ThreadTitleRow(props: MessageRowProps) {
                 {props.extensions && bodyTitle ? (
                   <InlineText
                     registry={props.extensions.inline}
-                    content={{ text: title, message: row }}
+                    content={{ text: title, message: shown }}
                     media={media}
                   />
                 ) : (

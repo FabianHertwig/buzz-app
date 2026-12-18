@@ -235,7 +235,8 @@ impl PreparedImport {
                     && candidate.publisher.is_none()
                     && target.sha256 == review.sha256
                     && candidate.revision == review.sha256
-                    && review.installed.sha256 != review.sha256
+                    // Reinstall may reapply the very same saved file.
+                    && (review.installed.sha256 != review.sha256 || **target == review.installed)
             })
             .ok_or_else(|| "The download isn't the plugin update you selected.".into())
     }
@@ -2076,6 +2077,27 @@ mod tests {
             apply().is_err(),
             "an update review only applies to its original revision"
         );
+
+        let installed = reviewed.url_source.clone().unwrap();
+        let reinstall = || ReviewedUrlUpdate {
+            id: id.into(),
+            sha256: installed.sha256.clone(),
+            installed: installed.clone(),
+        };
+        let mirror = prepare(
+            "https://mirror.example.com/next.json",
+            "export const revision = 2",
+            "1.0.0",
+        );
+        assert!(mirror.review_url_update(&manager, reinstall()).is_err());
+        let same = next("1.0.0")
+            .review_url_update(&manager, reinstall())
+            .unwrap();
+        same.install(&manager, &same.preview.token, ".").unwrap();
+        let reinstalled = find().unwrap();
+        assert!(reinstalled.enabled);
+        assert_eq!(reinstalled.revision, updated.revision);
+        assert_eq!(reinstalled.previous, updated.previous);
     }
 
     #[test]

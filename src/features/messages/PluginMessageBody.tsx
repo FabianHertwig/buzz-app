@@ -1,4 +1,8 @@
-import type { CSSProperties } from "react";
+import { useMemo, type CSSProperties, type ReactNode } from "react";
+import { MessagePreviewLink } from "../conversation/MessagePreviewLink";
+import type { Navigation } from "../navigation/controller";
+import { messagePreview } from "./message-preview";
+import styles from "./Messages.module.css";
 import { MessageBody } from "../conversation/MessageBody";
 import type { ConversationExtensions } from "../conversation/contracts";
 import { MessageMarkdown } from "./MessageMarkdown";
@@ -17,9 +21,14 @@ export type MessageBodyProps = Pick<
   | "onOpenLink"
   | "canOpenLink"
 > & {
-  /** Clamps the body to this many lines; omitted shows all of it. */
+  /** Host-only Markdown with native links, masked spoilers and no media
+   * or plugin renderers. Requires MessageBody.supportsPreview === true. */
+  preview?: true | undefined;
+  /** Clamps the ordinary body. Preview callers own clipping and link focus. */
   lines?: number | undefined;
 };
+
+const noMedia = () => undefined;
 
 export function PluginMessageBody({
   row,
@@ -30,9 +39,62 @@ export function PluginMessageBody({
   onOpenLink,
   canOpenLink,
   lines,
+  preview,
   extensions,
-}: MessageBodyProps & { extensions: ConversationExtensions }) {
+  navigation,
+}: MessageBodyProps & {
+  extensions: ConversationExtensions;
+  navigation?: Navigation | undefined;
+}) {
   const directory = useReferenceDirectory(session, participantProfiles);
+  const projection = useMemo(
+    () => (preview ? messagePreview(row) : undefined),
+    [preview, row],
+  );
+  if (projection !== undefined) {
+    const link = (url: string, label: ReactNode) => (
+      <MessagePreviewLink
+        url={url}
+        session={session}
+        scope={scope}
+        navigation={navigation}
+        onOpenLink={onOpenLink}
+        canOpenLink={canOpenLink}
+      >
+        {label}
+      </MessagePreviewLink>
+    );
+    const render = (part: MessageBodyProps["row"]) => (
+      <MessageMarkdown
+        row={part}
+        directory={directory}
+        session={session}
+        scope={session?.scope ?? scope}
+        participantProfiles={participantProfiles}
+        media={noMedia}
+        onOpenLink={onOpenLink}
+        interactive={false}
+        previewLink={link}
+      />
+    );
+    if (typeof projection === "string")
+      return (
+        <div className={styles.previewBody}>
+          <div className={styles.plainText}>{projection}</div>
+        </div>
+      );
+    return (
+      <div className={styles.previewBody}>
+        {projection.body && render(projection.body)}
+        {projection.quote && (
+          <blockquote>
+            <span className="text-label-sm">Forwarded message</span>
+            {render(projection.quote)}
+          </blockquote>
+        )}
+      </div>
+    );
+  }
   const markdown = (
     <MessageMarkdown
       row={row}

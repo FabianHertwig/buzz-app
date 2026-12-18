@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { matchFilters } from "nostr-tools/filter";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
+import { Context } from "@deepseek-ai/cordis";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BuzzClient } from "../../buzz-mcp/client";
 import { appClient } from "../../buzz-mcp/app-client";
@@ -20,6 +21,12 @@ import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import { eventDto } from "../../features/relay/events";
 import { keypair, signed } from "../../features/relay/testing";
 import { fileStore, localStore } from "../../features/agents/state";
+import {
+  createSessionAdmissions,
+  SESSION_ADMISSION_PREFIX,
+  type AgentSessionRouter,
+} from "../../features/agents/session-admission";
+import { memoryStorage } from "../../features/agents/test-fakes";
 import {
   PROMPTS_BUDGET,
   sessionPrompts,
@@ -2890,6 +2897,124 @@ it("stops a routed community wake before Claude receives its prompt", async () =
   } finally {
     release();
     await Promise.allSettled([running]);
+    f.runtime.dispose();
+  }
+});
+
+it("stops a local Claude request while its replacement router is getting ready", async () => {
+  const f = setup();
+  const ctx = new Context();
+  ctx.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const storage = memoryStorage();
+  const admissions = createSessionAdmissions(ctx, storage);
+  const install = (
+    revision: string,
+    router: Pick<AgentSessionRouter, "prepare" | "ready">,
+  ) =>
+    ctx.extend({ pluginOwner: { id: "example", revision } }).plugin((plugin) =>
+      admissions.register(plugin, {
+        id: "tasks",
+        matches: () => true,
+        ...router,
+      }),
+    );
+  let entered!: () => void;
+  let close!: () => void;
+  let readying!: () => void;
+  let open!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const closed = new Promise<void>((resolve) => {
+    close = resolve;
+  });
+  const replacing = new Promise<void>((resolve) => {
+    readying = resolve;
+  });
+  const opening = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const old = install("one", {
+    ready: async () => {},
+    prepare: async () => {
+      entered();
+      await closed;
+      throw new Error("Artifact collection closed");
+    },
+  });
+  await old.await();
+  const lifetime = new AbortController();
+  const running = f.deliver(pluginWake("1".repeat(64)), {
+    config: { ...DEFAULT_CONFIG, scope: "channel" },
+    signal: lifetime.signal,
+    prepareSession: (place, _deferred, requestSignal) =>
+      admissions.prepare({
+        ...place,
+        agent: self as AgentKey,
+        owner: alice,
+        harness: "example/claude",
+        communityOrigin: "https://example.org",
+        invocationId: WAKE_ID,
+        resumed: false,
+        signal: requestSignal ?? lifetime.signal,
+      }),
+  });
+  if (!running) throw new Error("Expected a conversation handoff");
+  let handed = false;
+  void running.then(
+    () => {
+      handed = true;
+    },
+    () => {},
+  );
+  try {
+    await Promise.race([
+      started,
+      running.then(() => {
+        throw new Error("The request skipped session admission");
+      }),
+    ]);
+    await old.dispose();
+    close();
+    await install("two", {
+      ready: async () => {
+        readying();
+        await opening;
+      },
+      prepare: async () => ({
+        association: { task: "replacement" },
+        context: "Replacement session context",
+      }),
+    }).await();
+    await Promise.race([
+      replacing,
+      running.then(() => {
+        throw new Error("The request skipped replacement readiness");
+      }),
+    ]);
+    const stop = f.interruptible.mock.calls[0]?.[0];
+    if (!stop) throw new Error("Expected a request stop control");
+    await stop();
+    await flush();
+    expect(handed).toBe(true);
+    open();
+    await running;
+    const outcomes = await Promise.all(
+      f.workingUntil.mock.calls.map(([done]) => done),
+    );
+    expect(outcomes).toContainEqual({ ok: true, stopped: true });
+    expect(f.claudes().flatMap((process) => process.prompts)).toEqual([]);
+    expect(
+      await storage.scan(`${SESSION_ADMISSION_PREFIX}["session",`),
+    ).toEqual({});
+  } finally {
+    close();
+    open();
+    await Promise.allSettled([running]);
+    await ctx.fiber.dispose();
     f.runtime.dispose();
   }
 });
@@ -6129,7 +6254,7 @@ it("retains a deferred remote community handoff until admission finishes", async
   });
   const order: string[] = [];
   const remote = {
-    target: { signal: new AbortController().signal },
+    target: { signal: new AbortController().signal, workingUntil: () => {} },
     run: vi.fn(async () => {
       order.push("addressed");
     }),

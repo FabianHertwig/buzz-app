@@ -1206,6 +1206,26 @@ function legacyPageFixture(
   return current;
 }
 
+it("completes a plugin install link when the overview opens", async () => {
+  const current = legacyPageFixture();
+  await findActivityRow();
+  let result!: ReturnType<typeof current.navigation.open>;
+  act(() => {
+    result = current.navigation.open({
+      version: 1,
+      kind: "settings",
+      section: "plugins",
+      pluginImport: {
+        id: "example.notes",
+        url: "https://plugins.example/notes.zip",
+        sha256: "a".repeat(64),
+      },
+    });
+  });
+  await screen.findByRole("dialog", { name: "Plugin details" });
+  await expect(result).resolves.toMatchObject({ status: "opened" });
+});
+
 // The scope is copied whatever the name, so each name and scope appears once.
 it.each([
   { name: "Inbox", scope: undefined },

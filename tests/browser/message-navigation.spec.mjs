@@ -1104,8 +1104,15 @@ for (const movedFocus of [false, true])
       });
       const region = thread(page);
       await expectThreadWindowLoaded(region);
+      // The exact reply shows with its first page; an older page then fills
+      // the scrollport and moves it down. Clicking before that lands can hit
+      // the row that moves into its place.
+      await expect
+        .poll(() => region.evaluate((el) => el.scrollHeight > el.clientHeight))
+        .toBe(true);
       const row = region.locator(`[data-message-id="${parent.id}"]`);
       await row.getByRole("button", { name: "Reveal spoiler" }).click();
+      await expect(row.locator('[data-revealed="true"]')).toHaveCount(1);
       const original = await row.elementHandle();
       const close = page.locator(
         '.buzz-tabs-item:has([data-tab-value^="thread:"][aria-selected="true"]) > button[aria-label^="Close "], button[aria-label="Close thread"]',

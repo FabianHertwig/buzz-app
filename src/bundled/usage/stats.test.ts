@@ -127,6 +127,100 @@ it("prices OpenAI models, at their long-prompt rates past 272K tokens", () => {
   ).toBeCloseTo(0.4 + 15 + 0.04);
   // Codex's coding snapshot is priced as its base model.
   expect(estimateCost("gpt-5.2-codex", full(1e6))?.usd).toBeCloseTo(1.75);
+  // GPT-6.3 Astra: $8 in, $40 out, $0.40 read per million (≤272K prompt),
+  // 2× input/cache and 1.5× output past 272K, plus dated snapshots.
+  expect(
+    estimateCost("gpt-6.3-astra", {
+      input: 1e5,
+      output: 1e5,
+      cacheRead: 1e5,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.8 + 4 + 0.04), partial: false });
+  expect(
+    estimateCost("gpt-6.3-astra", {
+      input: 1e5,
+      output: 1e5,
+      cacheRead: 2e5,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(1.6 + 6 + 0.16), partial: false });
+  expect(
+    estimateCost("gpt-6.3-astra-2026-12-11", {
+      input: 5e4,
+      output: 1e3,
+      cacheRead: 5e4,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.4 + 0.04 + 0.02), partial: false });
+});
+
+it("attributes GPT-6.3 Astra spend and model alongside mixed and unknown models", () => {
+  const result = stats(
+    [
+      {
+        agent: agent("astra"),
+        harness: "x/codex",
+        sessions: [
+          session("astra-session", [
+            seen(
+              today + 9 * HOUR,
+              { input: 1e5, output: 1e5, cacheRead: 1e5, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+            seen(
+              today + 10 * HOUR,
+              { input: 1e5, output: 1e5, cacheRead: 2e5, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+          ]),
+        ],
+      },
+      {
+        agent: agent("mixed"),
+        harness: "x/codex",
+        sessions: [
+          session("mixed-session", [
+            seen(
+              today + 11 * HOUR,
+              { input: 5e4, output: 1e3, cacheRead: 5e4, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+            seen(today + 12 * HOUR, full(1e4), "acme-unknown"),
+          ]),
+        ],
+      },
+      {
+        agent: agent("unknown"),
+        harness: "x/codex",
+        sessions: [
+          session("unknown-session", [
+            seen(today + 13 * HOUR, full(1e4), "acme-unknown"),
+          ]),
+        ],
+      },
+    ],
+    lastDays(now, 1),
+  );
+  expect(
+    result.agents.map((entry) => [entry.agent.name, entry.model, entry.cost]),
+  ).toEqual([
+    [
+      "astra",
+      "gpt-6.3-astra",
+      { value: expect.closeTo(4.84 + 7.76), partial: false },
+    ],
+    ["mixed", "gpt-6.3-astra", { value: expect.closeTo(0.46), partial: true }],
+    ["unknown", undefined, { partial: true }],
+  ]);
+  expect(result.cost).toEqual({
+    value: expect.closeTo(4.84 + 7.76 + 0.46),
+    partial: true,
+  });
+  expect(result.days.at(-1)?.costs.get("x/codex")).toEqual({
+    value: expect.closeTo(4.84 + 7.76 + 0.46),
+    partial: true,
+  });
 });
 
 it("totals the period, compares the previous one and ranks agents and sessions", () => {

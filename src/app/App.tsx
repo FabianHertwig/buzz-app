@@ -1,3 +1,8 @@
+import {
+  marketplaceCategory,
+  marketplaceCategoryRoute,
+  marketplaceRoute,
+} from "../features/marketplace/publisher-catalog";
 import { FullPageSurface } from "../shared/design-system/ui/FullPageSurface";
 import { navigationOwner } from "./shell/presentation";
 import { resolveSidebarContext } from "../features/sidebar/contracts";
@@ -60,11 +65,17 @@ import { registerAppShortcuts } from "./shortcuts";
 import { installComposerClickFocus } from "./focus-navigation";
 import type { AppServices } from "./services";
 import { Settings } from "./Settings";
+import {
+  LinkedPluginOverview,
+  type LinkedInstalledDetails,
+} from "./LinkedPluginOverview";
 import { SettingsSidebar } from "./SettingsSidebar";
 import { pendingManaged } from "../plugins/managed";
 import { RecoveryScreen } from "./RecoveryScreen";
 import { PageView } from "../features/pages/PageView";
 import {
+  linkedPluginOverview,
+  marketplaceTabRoute,
   pluginPageRoute,
   pluginPageTab,
   type PluginPageTab,
@@ -82,7 +93,11 @@ import { usePanelLauncher } from "./shell/usePanelLauncher";
 import { PanelLaunchers } from "./shell/PanelLaunchers";
 import { ShellBackdrops } from "../features/backdrops/ShellBackdrops";
 import { PanelCard } from "../features/panels/PanelCard";
-import { targetKey, type OpenTarget } from "../features/navigation/targets";
+import {
+  targetKey,
+  type OpenTarget,
+  type UrlPluginSource,
+} from "../features/navigation/targets";
 import { communityDestination } from "../features/communities/destination";
 import {
   joinOpening,
@@ -483,31 +498,28 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
   );
   const restoring = client.status === "loading" || !!connection.restoring;
   const settings = route.target.kind === "settings";
+  const linkedOverview = linkedPluginOverview(route.target);
+  const pluginsBehindLink =
+    linkedOverview && !route.failure ? route.pluginsOpener : undefined;
   const pluginsPage =
-    route.target.kind === "settings" && route.target.section === "plugins";
-  const settingsModal = settings && !pluginsPage;
-  const activePluginTab = pluginPageTab(route.target);
+    !!pluginsBehindLink ||
+    (route.target.kind === "settings" &&
+      route.target.section === "plugins" &&
+      !linkedOverview);
+  const settingsModal =
+    settings && !pluginsPage && (!linkedOverview || !!route.failure);
+  const activePluginTab = pluginPageTab(pluginsBehindLink ?? route.target);
   const openPluginsRoute = useCallback(
-    (tab: PluginPageTab, pluginId?: string, category?: string | null) => {
-      const tabRoute = pluginPageRoute(tab, category);
-      // Category Back matches the exact All target. An omitted scope differs
-      // from both a selected community and explicit Personal space (null).
-      const current = services.navigation.snapshot().entry.target;
-      const scope =
-        category !== undefined && current.kind === "settings"
-          ? current.scope
-          : selectedSettingsScope(services);
-      void services.navigation.open(
-        {
-          version: 1,
-          kind: "settings",
-          section: "plugins",
-          ...(tabRoute && { route: tabRoute }),
-          ...(pluginId && { pluginId }),
-          ...(scope !== undefined && { scope }),
-        },
-        { dismiss: category === null },
-      );
+    (tab: PluginPageTab, pluginId?: string) => {
+      const tabRoute = pluginPageRoute(tab);
+      void services.navigation.open({
+        version: 1,
+        kind: "settings",
+        section: "plugins",
+        ...(tabRoute && { route: tabRoute }),
+        ...(pluginId && { pluginId }),
+        scope: selectedSettingsScope(services),
+      });
     },
     [services],
   );
@@ -1254,6 +1266,97 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
       </LoadingRegion>
     </div>
   );
+  const renderSettings = (
+    request: PageNavigation | undefined,
+    linkedDetails?: LinkedInstalledDetails,
+  ) => (
+    <Settings
+      agents={services.agents}
+      decisions={services.decisions}
+      speech={services.speech}
+      plugins={plugins}
+      cards={services.settingsCards}
+      adminAccess={services.adminAccess}
+      communities={services.communities}
+      identity={services.identity}
+      federatedIdentity={services.federatedIdentity}
+      builderlabIdentity={services.firstRunFederatedIdentity}
+      appearance={services.appearance}
+      shortcuts={services.shortcuts}
+      shortcutBindings={services.shortcutBindings}
+      notifications={services.notifications}
+      shadowReports={services.shadowReports}
+      updates={services.updates}
+      installSchedule={services.installSchedule}
+      navigation={request}
+      installRequests={
+        pluginsPage || linkedDetails
+          ? services.pluginInstallRequests
+          : undefined
+      }
+      pluginsPage={pluginsPage || !!linkedDetails}
+      linkedDetails={linkedDetails}
+      activePluginTab={linkedDetails ? "installed" : activePluginTab}
+      backgroundCategory={
+        linkedDetails ? undefined : marketplaceCategory(pluginsBehindLink)
+      }
+      onPluginTabChange={openPluginsRoute}
+      onInstalledRoute={(id) => openPluginsRoute("installed", id)}
+      onMarketplaceRoute={(slug: string | null, source?: UrlPluginSource) =>
+        void services.navigation.open({
+          version: 1,
+          kind: "settings",
+          section: "plugins",
+          route: marketplaceTabRoute(marketplaceRoute(slug), activePluginTab),
+          ...(source ? { pluginImport: source } : {}),
+          scope: selectedSettingsScope(services),
+        })
+      }
+      onMarketplaceCategory={(category) => {
+        const current = services.navigation.snapshot().entry.target;
+        const scope =
+          current.kind === "settings"
+            ? current.scope
+            : selectedSettingsScope(services);
+        void services.navigation.open(
+          {
+            version: 1,
+            kind: "settings",
+            section: "plugins",
+            ...(category !== null && {
+              route: marketplaceTabRoute(
+                marketplaceCategoryRoute(category),
+                activePluginTab,
+              ),
+            }),
+            ...(scope !== undefined && { scope }),
+          },
+          { dismiss: category === null },
+        );
+      }}
+      onMarketplaceClosed={() => route.dismissMarketplaceProduct(request)}
+      navigationPane
+      onDeparturePending={(pending) => {
+        const client = services.communities.snapshot();
+        const attempt = route.state.attempt;
+        if (pending && client.viewer && client.selected)
+          setDeparture({
+            attempt,
+            viewer: client.viewer,
+            communityId: client.selected,
+          });
+        else if (!pending)
+          setDeparture((current) =>
+            current?.attempt === attempt ? null : current,
+          );
+      }}
+      onSection={openSettingsSection}
+      onPluginImportClosed={() => route.dismissPluginImport(request)}
+      onPluginDetailsClosed={() => route.dismissPluginDetails(request)}
+      onProvider={route.setSettingsProvider}
+      onUnsavedChange={setSettingsUnsaved}
+    />
+  );
   const settingsContent = (
     <div id="settings-content" className="h-full" tabIndex={-1}>
       {settingsUnavailable
@@ -1268,61 +1371,11 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
           hidden={settingsBlocked}
           inert={settingsBlocked}
         >
-          <Presented store={route.presented} resolve={route.requestFor}>
-            {(request) => (
-              <Settings
-                agents={services.agents}
-                decisions={services.decisions}
-                speech={services.speech}
-                plugins={plugins}
-                cards={services.settingsCards}
-                adminAccess={services.adminAccess}
-                communities={services.communities}
-                identity={services.identity}
-                federatedIdentity={services.federatedIdentity}
-                builderlabIdentity={services.firstRunFederatedIdentity}
-                appearance={services.appearance}
-                shortcuts={services.shortcuts}
-                shortcutBindings={services.shortcutBindings}
-                notifications={services.notifications}
-                shadowReports={services.shadowReports}
-                updates={services.updates}
-                installSchedule={services.installSchedule}
-                navigation={request}
-                installRequests={
-                  pluginsPage ? services.pluginInstallRequests : undefined
-                }
-                pluginsPage={pluginsPage}
-                activePluginTab={activePluginTab}
-                onPluginTabChange={openPluginsRoute}
-                onInstalledRoute={(id) => openPluginsRoute("installed", id)}
-                onPluginCategory={(category) =>
-                  openPluginsRoute("all", undefined, category)
-                }
-                navigationPane
-                onDeparturePending={(pending) => {
-                  const client = services.communities.snapshot();
-                  const attempt = route.state.attempt;
-                  if (pending && client.viewer && client.selected)
-                    setDeparture({
-                      attempt,
-                      viewer: client.viewer,
-                      communityId: client.selected,
-                    });
-                  else if (!pending)
-                    setDeparture((current) =>
-                      current?.attempt === attempt ? null : current,
-                    );
-                }}
-                onSection={openSettingsSection}
-                onPluginImportClosed={() => route.dismissPluginImport(request)}
-                onPluginDetailsClosed={() =>
-                  route.dismissPluginDetails(request)
-                }
-                onProvider={route.setSettingsProvider}
-                onUnsavedChange={setSettingsUnsaved}
-              />
-            )}
+          <Presented
+            store={route.presented}
+            resolve={pluginsBehindLink ? noRequest : route.requestFor}
+          >
+            {renderSettings}
           </Presented>
         </div>
       )}
@@ -1423,6 +1476,32 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
             )
           )}
         </AppShell>
+        {linkedOverview &&
+          workspaceElement &&
+          !launching &&
+          !route.waiting &&
+          !route.failure && (
+            <Presented store={route.presented} resolve={route.requestFor}>
+              {(request) => (
+                <LinkedPluginOverview
+                  navigation={request}
+                  key={route.state.entry.id}
+                  {...linkedOverview}
+                  renderInstalled={(details) =>
+                    renderSettings(undefined, details)
+                  }
+                  plugins={plugins}
+                  configuration={configuration}
+                  container={workspaceElement}
+                  holdReview={services.pluginInstallRequests.holdReview}
+                  onClose={route.leaveSettings}
+                  onManage={(pluginId) =>
+                    openPluginsRoute("installed", pluginId)
+                  }
+                />
+              )}
+            </Presented>
+          )}
         <Dialog
           // The inert launch surface would swallow the modal's initial focus.
           open={settingsModal && !launching}
