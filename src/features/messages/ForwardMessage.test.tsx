@@ -945,12 +945,10 @@ it("splits a colliding group label and deduplicates recipients when forwarding v
       pluginId: "test.crew",
       revision: "1",
       title: "Crew",
-      match: ({ text, start }) => {
-        const at = text.lastIndexOf("!", start - 1);
-        return at >= 0 && /^$|[\s`]$/.test(text.slice(0, at).slice(-1))
-          ? { start: at, end: start, query: text.slice(at + 1, start) }
-          : null;
-      },
+      match: ({ text, start }) =>
+        text.startsWith("%") && start > 0
+          ? { start: 0, end: start, query: text.slice(1, start) }
+          : null,
       component: CrewCompletion,
     },
   ];
@@ -962,7 +960,7 @@ it("splits a colliding group label and deduplicates recipients when forwarding v
   });
   await choose(user);
   const note = screen.getByRole("textbox", { name: "Note (optional)" });
-  await user.type(note, "!Crew");
+  await user.type(note, "%Crew");
   await user.click(await screen.findByRole("option", { name: /Morgan crew/ }));
   await user.keyboard("@Av");
   await user.click(await screen.findByRole("option", { name: /Avery Chen/ }));

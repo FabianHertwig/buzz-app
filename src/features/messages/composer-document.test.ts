@@ -910,6 +910,7 @@ it("saves a group chip as its members' mentions, which a build without groups re
       source: `@${person.name}`,
       recipient: person,
       ...(hint ? { group: hint } : {}),
+      reference: null,
       resource: null,
       semantic: null,
       pending: null,

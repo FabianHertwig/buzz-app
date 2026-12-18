@@ -1802,7 +1802,7 @@ export function EditableInput({
         recipient &&
         (quiet
           ? !draft.quiet?.some(
-              (person) => person.pubkey === recipient.pubkey,
+              (person) => person.pubkey === recipient?.pubkey,
             ) && quietPeople(draft.quiet) >= MAX_QUIET
           : distinctRecipients([...draft.recipients, recipient]).length > 32)
       )

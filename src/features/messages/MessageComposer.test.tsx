@@ -23930,7 +23930,10 @@ it("a group picked before a quiet name whose name starts its label is sent as it
       pluginId: "test.crew",
       revision: "1",
       title: "Crew",
-      match: bangAnywhere,
+      match: ({ text, start }) =>
+        text.startsWith("%") && start > 0
+          ? { start: 0, end: start, query: text.slice(1, start) }
+          : null,
       component: CrewCompletion,
     },
   ];
@@ -23945,7 +23948,7 @@ it("a group picked before a quiet name whose name starts its label is sent as it
     },
   );
   const user = userEvent.setup();
-  await user.type(h.input(), "!Crew");
+  await user.type(h.input(), "%Crew");
   await user.click(await screen.findByRole("option", { name: /Bea crew/ }));
   expect(
     within(h.input()).getByRole("img", { name: /^Group Bea crew/ }),
