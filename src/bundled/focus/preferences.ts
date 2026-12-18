@@ -43,6 +43,8 @@ export function createPreferences(
       current = parse(
         host?.localStorage.getItem(FOCUS_PREFERENCES_KEY) ?? null,
       );
+      // What is read back is saved, whatever an earlier save here did.
+      error = null;
     } catch {
       current = DEFAULT_PREFERENCES;
     }

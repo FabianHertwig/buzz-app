@@ -2,7 +2,11 @@ import type { PluginModule } from "../../plugins/api";
 import { TelescopeIcon } from "../../shared/design-system/icons/index";
 import { FocusBanner, FocusDialog, startFocus } from "./FocusDialog";
 import { FocusSettings } from "./FocusSettings";
-import { createPreferences } from "./preferences";
+import {
+  createPreferences,
+  type FocusLength,
+  focusLengths,
+} from "./preferences";
 import { createFocus } from "./state";
 import { bindFocusStatus, soloConversation } from "./status";
 
@@ -29,6 +33,26 @@ export const apply: PluginModule["apply"] = (ctx) => {
       focus.dispose();
       preferences.dispose();
     };
+  });
+  // Agents read and change the default Focus length with the settings tools.
+  ctx.inject(["deviceSettings"], (scope) => {
+    const settings = scope.deviceSettings;
+    if (typeof settings?.register !== "function") return;
+    settings.register({
+      id: "default_length",
+      description:
+        'How long Focus lasts when started from its dialog or shortcut, in seconds, or "today" for the rest of today.',
+      schema: {
+        type: "string",
+        enum: focusLengths.map(([length]) => length),
+      },
+      read: () => ({
+        value: preferences.snapshot().length,
+        unsaved: preferences.error(),
+      }),
+      write: (value) => preferences.set({ length: value as FocusLength }),
+      subscribe: preferences.subscribe,
+    });
   });
   const banner = () => <FocusBanner focus={focus} />;
   // Register the gate and the sidebar restriction only while Focus is on, so

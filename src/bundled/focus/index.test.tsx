@@ -16,7 +16,9 @@ import { NotificationsService } from "../../features/notifications/service";
 import type { StatusInput, UserStatus } from "../../features/relay/user-status";
 import { SettingsCardsService } from "../../features/settings/service";
 import { ShortcutsService } from "../../features/shortcuts/service";
+import { provideDeviceSettings } from "../../app/device-settings";
 import { PluginRuntime } from "../../plugins/runtime";
+import { createAppearance } from "../../shared/theme/service";
 import * as focusPlugin from "./index";
 import { FOCUS_KEY } from "./state";
 import { FOCUS_STATUS } from "./status";
@@ -40,6 +42,9 @@ function setup(initial?: StatusInput, others = new Map<string, unknown>()) {
   contexts.push(ctx);
   const runtime = new PluginRuntime(ctx, async () => focusPlugin);
   ctx.effect(() => () => runtime.dispose());
+  const appearance = createAppearance(window);
+  ctx.effect(() => () => appearance.dispose());
+  const { settings } = provideDeviceSettings(ctx, appearance);
   const navigation = provideNavigation(ctx).navigation;
   const show = vi.fn(async () => {});
   const notifications = new NotificationsService(
@@ -122,6 +127,7 @@ function setup(initial?: StatusInput, others = new Map<string, unknown>()) {
   };
   return {
     ctx,
+    settings,
     save,
     notifications,
     sidebarScope,
@@ -348,4 +354,31 @@ it("Focus badges a Solo chat in a community that isn't selected, whatever is sel
     unreads.dispose();
     random.mockRestore();
   }
+});
+
+it("lets agents read and set the default Focus length while it runs", async () => {
+  const t = setup();
+  t.enable();
+  await vi.waitFor(() =>
+    expect(t.settings.get("buzz.focus.default_length")).toMatchObject({
+      value: "3600",
+      saved: true,
+      schema: { type: "string", enum: ["1800", "3600", "7200", "today"] },
+    }),
+  );
+  expect(t.settings.set("buzz.focus.default_length", "today").value).toBe(
+    "today",
+  );
+  expect(
+    JSON.parse(localStorage.getItem("buzz-focus-preferences.v1") ?? ""),
+  ).toEqual({
+    length: "today",
+  });
+  expect(() => t.settings.set("buzz.focus.default_length", "60")).toThrow();
+  t.disable();
+  await vi.waitFor(() =>
+    expect(() => t.settings.get("buzz.focus.default_length")).toThrow(
+      "No Buzz setting",
+    ),
+  );
 });

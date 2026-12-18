@@ -1,12 +1,12 @@
 import {
   useEffect,
   useRef,
-  useState,
   type MouseEvent,
   type ReactNode,
   type Ref,
 } from "react";
 import { docKey, docUrl, type DocCard } from "./model";
+import { type DocsView, setDocsView, useDocsView } from "./view-preference";
 import { plainText } from "../../features/markdown/plain-text";
 import {
   ArrowsClockwiseIcon,
@@ -39,17 +39,6 @@ import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import { DocAuthor, DocTime } from "./DocMetadata";
 import { MAX_QUERY_LENGTH } from "./working-route";
 import styles from "./DocsPage.module.css";
-
-const viewKey = "buzz-docs-view.v1";
-type DocsView = "grid" | "list";
-
-function initialView(): DocsView {
-  try {
-    return localStorage.getItem(viewKey) === "list" ? "list" : "grid";
-  } catch {
-    return "grid";
-  }
-}
 
 const indexFolders = [
   { id: "shared", label: "Shared", Icon: UsersIcon },
@@ -131,8 +120,8 @@ export function DocsPage({
   open,
   browse,
 }: DocsPageProps) {
-  const [view, setView] = useState(initialView);
-  const list = view === "list";
+  const shown = useDocsView();
+  const list = shown === "list";
   const foldersRef = useRef<HTMLDivElement>(null);
   const docsCrumbRef = useRef<HTMLButtonElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
@@ -289,7 +278,7 @@ export function DocsPage({
                 <Tabs<DocsView>
                   label="Docs view"
                   variant="segmented-icons"
-                  value={view}
+                  value={shown}
                   items={[
                     {
                       value: "grid",
@@ -303,12 +292,8 @@ export function DocsPage({
                     },
                   ]}
                   onValueChange={(next) => {
-                    setView(next);
-                    try {
-                      localStorage.setItem(viewKey, next);
-                    } catch {
-                      // Keep switching available when device storage is disabled.
-                    }
+                    // Switches even when device storage is disabled.
+                    setDocsView(next);
                   }}
                 />
                 {!folder && (

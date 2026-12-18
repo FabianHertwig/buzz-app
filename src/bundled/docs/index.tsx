@@ -9,6 +9,11 @@ import { workingRoute } from "./working-route";
 import { DocLink } from "./DocLink";
 import { DocsSettings } from "./DocsSettings";
 import { createImagePreference } from "./image-preference";
+import {
+  docsViewState,
+  setDocsView,
+  subscribeDocsView,
+} from "./view-preference";
 import { NoteIcon } from "../../shared/design-system/icons";
 import styles from "../../shared/InlineReference.module.css";
 
@@ -40,6 +45,21 @@ export const apply: PluginModule["apply"] = (ctx) => {
       });
     },
   };
+  // Agents read and change the Docs view with the settings tools. Loading
+  // external images stays out: it is a privacy choice for the person alone.
+  ctx.inject(["deviceSettings"], (scope) => {
+    const settings = scope.deviceSettings;
+    if (typeof settings?.register !== "function") return;
+    settings.register({
+      id: "view",
+      description:
+        "Show the Docs page as a grid of cards or a list, on this device.",
+      schema: { type: "string", enum: ["grid", "list"] },
+      read: docsViewState,
+      write: (value) => setDocsView(value === "list" ? "list" : "grid"),
+      subscribe: subscribeDocsView,
+    });
+  });
   ctx.agents.addInstructions({
     id: "docs",
     text: "For document deliverables, prefer a live Doc to a .md attachment unless the person requests a file. Call doc_help for the create/verify/link/update workflow. Update the same Doc on follow-ups; never broaden sharing automatically. Docs, Canvas and published notes use separate tools.",

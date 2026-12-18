@@ -59,4 +59,6 @@ it("follows another window and reports a failed save", () => {
       key: FOCUS_PREFERENCES_KEY,
     } as unknown as StorageEvent);
   expect(preferences.snapshot().length).toBe("1800");
+  // The other window's save stands: nothing here is unsaved now.
+  expect(preferences.error()).toBeNull();
 });
