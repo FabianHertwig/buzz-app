@@ -465,8 +465,8 @@ function hostDeclarations(
             key: "deviceSettingWrites",
             signature:
               "Device settings: change Buzz's and plugins' preferences",
-            title: "Buzz settings:",
-            label: "Change Buzz settings on this device",
+            title: "Device settings:",
+            label: "Change Buzz and plugin settings on this device",
             hint: "Can change Buzz's appearance, clock, name and conversation preferences, and other plugins' preferences, as if you changed them in Settings.",
             icon: GearIcon,
             details: (

@@ -388,7 +388,15 @@ it("stops joining, and reports it, when added settings never settle, across ever
   const announce = () => {
     for (const listener of [...changes]) listener();
   };
-  const settings = createDeviceSettings([size], source);
+  const coreListeners = new Set<() => void>();
+  const core: DeviceSetting = {
+    ...size,
+    subscribe: (listener) => {
+      coreListeners.add(listener);
+      return () => void coreListeners.delete(listener);
+    },
+  };
+  const settings = createDeviceSettings([core], source);
   const reported = vi.spyOn(console, "error").mockImplementation(() => {});
   vi.stubGlobal("reportError", undefined);
   // Two subscriptions, each joining the other's growing backlog.
@@ -411,6 +419,11 @@ it("stops joining, and reports it, when added settings never settle, across ever
       String((error as Error)?.message).includes("1000 rounds"),
     ),
   ).toHaveLength(1);
+  // Reopened with the budget spent, the first join still hears Buzz's own.
+  for (const stop of stops.splice(0)) stop();
+  expect(coreListeners.size).toBe(0);
+  stops.push(settings.subscribe(() => {}));
+  expect(coreListeners.size).toBe(1);
   // The budget comes back after the task: a setting added then is joined
   // and heard.
   added.length = 0;
@@ -705,4 +718,79 @@ it("keeps telling one setting's changes after another sharing its listener set g
   expect(changed).toHaveBeenCalledTimes(1);
   stop();
   expect(own.size).toBe(0);
+});
+
+it("finishes, a task later, the join and delivery a spent budget left undone", async () => {
+  const added: DeviceSetting[] = [];
+  const changes = new Set<() => void>();
+  const settings = createDeviceSettings([size], {
+    entries: () => [...added],
+    subscribe: (listener: () => void) => {
+      changes.add(listener);
+      return () => void changes.delete(listener);
+    },
+  });
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("reportError", undefined);
+  const joined = new Set<number>();
+  // Adds another on each join, 1500 in all: more than one task's budget.
+  const restless = (n: number): DeviceSetting =>
+    addedSetting(`example.restless_${n}`, {
+      ...fake().setting,
+      subscribe: () => {
+        joined.add(n);
+        if (n < 1500) {
+          added.push(restless(n + 1));
+          for (const listener of [...changes]) listener();
+        }
+        return () => void joined.delete(n);
+      },
+    });
+  const heard = vi.fn();
+  const stop = settings.subscribe(heard);
+  added.push(restless(0));
+  for (const listener of [...changes]) listener();
+  expect(joined.has(1500)).toBe(false);
+  heard.mockClear();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(joined.has(1500)).toBe(true);
+  expect(heard).toHaveBeenCalled();
+  stop();
+  expect(joined.size).toBe(0);
+  vi.unstubAllGlobals();
+  reported.mockRestore();
+});
+
+it("stops the sources once a join that ended the last subscription is done", () => {
+  const added = new Set<DeviceSetting>();
+  const changes = new Set<() => void>();
+  const settings = createDeviceSettings([size], {
+    entries: () => [...added],
+    subscribe: (listener: () => void) => {
+      changes.add(listener);
+      return () => void changes.delete(listener);
+    },
+  });
+  const live = new Set<() => void>();
+  const setting = (key: string, quit = false) =>
+    addedSetting(key, {
+      ...fake().setting,
+      subscribe: (listener) => {
+        live.add(listener);
+        // Its own code ends the only subscription as it is joined.
+        if (quit) stop();
+        return () => void live.delete(listener);
+      },
+    });
+  added.add(setting("example.first"));
+  const heard = vi.fn();
+  const stop = settings.subscribe(heard);
+  expect(live.size).toBe(1);
+  // Joined after it, so the rest of the join still runs before closing.
+  added.add(setting("example.quitter", true));
+  added.add(setting("example.last"));
+  for (const listener of [...changes]) listener();
+  expect(heard).not.toHaveBeenCalled();
+  expect(live.size).toBe(0);
+  expect(changes.size).toBe(0);
 });

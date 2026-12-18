@@ -106,9 +106,6 @@ export type AddedSettings = Readonly<{
   subscribe(listener: () => void): () => void;
 }>;
 
-/** Whether `key` is a well-formed setting key, `area.name`. */
-export const isSettingKey = (key: string) => KEY.test(key);
-
 /** A checked, frozen copy of an added setting, so its owner can't change what
  * `set` admits after adding it. Throws when any part is malformed. */
 export function addedSetting(
@@ -205,14 +202,18 @@ export function createDeviceSettings<const K extends string>(
   // one never replaces a definition here or an earlier one with its key.
   // Joins and re-deliveries in one synchronous task share one budget, renewed
   // after the task, so a plugin that adds a setting on every join, or feeds
-  // its own changes back, can't hang the window.
-  // Each round is one pass over the sources, so the budget sits far above
-  // what plugins starting together use (one round per registration). Once it
-  // runs out, settings added later in that task, legitimate ones included,
-  // aren't joined until the next change after it.
+  // its own changes back, synchronously, can't hang the window. Each round is
+  // one pass over the sources, so the budget sits far above what plugins
+  // starting together use (one round per registration). When it runs out,
+  // the join and delivery left undone run once more in a later task; if that
+  // runs out too, they wait for the next change.
   const JOIN_ROUNDS = 1000;
   let roundsLeft = JOIN_ROUNDS;
   let renewing = false;
+  let owed = false;
+  let recovering = false;
+  // Set below: joins again and tells every subscriber.
+  let recover = () => {};
   const spendRound = () => {
     if (!renewing) {
       renewing = true;
@@ -222,12 +223,27 @@ export function createDeviceSettings<const K extends string>(
       });
     }
     if (roundsLeft-- > 0) return true;
-    if (roundsLeft === -1)
+    if (roundsLeft === -1) {
       report(
         new Error(
           `Buzz settings kept changing while joining their sources or telling subscribers; stopped after ${JOIN_ROUNDS} rounds`,
         ),
       );
+      // A task later, not a microtask, so a plugin that never settles can't
+      // keep the window from painting.
+      if (!recovering && !owed) {
+        owed = true;
+        setTimeout(() => {
+          owed = false;
+          recovering = true;
+          try {
+            recover();
+          } finally {
+            recovering = false;
+          }
+        }, 0);
+      }
+    }
     return false;
   };
   const current = (): Map<string, Entry<K>> => {
@@ -349,21 +365,18 @@ export function createDeviceSettings<const K extends string>(
     if (joining) untold = true;
     else notify();
   };
-  // A source can call back, and so end every subscription, while this runs:
-  // check `open` after each.
+  // The sources never close mid-join: `closeIfIdle` waits for it to end.
   const join = () => {
     const wanted = new Set(
       [...current().values()].map(({ definition }) => definition.subscribe),
     );
     for (const [subscribe, stop] of [...joined]) {
-      if (!open) return;
       if (!wanted.has(subscribe)) {
         joined.delete(subscribe);
         stopSafely(stop);
       }
     }
     for (const subscribe of wanted) {
-      if (!open) return;
       if (joined.has(subscribe)) continue;
       let stop: unknown;
       try {
@@ -378,8 +391,7 @@ export function createDeviceSettings<const K extends string>(
         // A plugin's is left unjoined while that setting stays added.
         report(error);
       }
-      if (open) joined.set(subscribe, stop);
-      else stopSafely(stop);
+      joined.set(subscribe, stop);
     }
   };
   // `first`: the first subscription always joins once, so Buzz's own
@@ -392,7 +404,7 @@ export function createDeviceSettings<const K extends string>(
         else if (!spendRound()) break;
         stale = false;
         join();
-      } while (stale && open);
+      } while (stale);
     } finally {
       joining = false;
     }
@@ -411,6 +423,15 @@ export function createDeviceSettings<const K extends string>(
       report(error);
     }
     untold = false;
+    notify();
+  };
+  recover = () => {
+    if (!open) return;
+    try {
+      refresh();
+    } catch (error) {
+      report(error);
+    }
     notify();
   };
   // Frozen: plugins and agents share this one object.
@@ -506,7 +527,9 @@ export type PluginDeviceSettings = DeviceSettings &
   Readonly<{
     /** Adds the plugin's own setting until its scope ends or the returned
      * function is called. Throws when `id` or any other part is malformed,
-     * or the key is taken. Older hosts lack it: check before calling.
+     * the key is taken, or the plugin's ID is or overlaps one of Buzz's own
+     * setting areas, such as `appearance`. Older hosts lack it: check before
+     * calling.
      * Never register secrets, sign-in, grants or consent, spending, models or
      * anything destructive: every agent running here can change it. */
     register?(setting: PluginSetting): () => void;

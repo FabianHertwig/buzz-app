@@ -8,7 +8,8 @@ import type { Tool } from "./tools";
 
 const key = {
   type: "string",
-  description: "A key settings_list gives, such as appearance.mode.",
+  description:
+    "A key settings_list gives, such as appearance.mode, or a plugin's, such as buzz.github.show_cards.",
 } as const;
 const tool = (
   name: BuzzToolName,
@@ -32,21 +33,21 @@ const tool = (
 export const SETTINGS_TOOLS: readonly Tool[] = [
   tool(
     "settings_list",
-    "Buzz's settings on this device that you can change for your owner when they ask: each key, its allowed values, current value and whether it is saved.",
+    "Buzz's settings on this device, and those plugins register, that you can change for your owner when they ask: each key, its allowed values, current value and whether it is saved.",
     {},
     [],
     { readOnlyHint: true },
   ),
   tool(
     "settings_get",
-    "One Buzz setting, as settings_list gives it.",
+    "One Buzz or plugin setting, as settings_list gives it.",
     { key },
     ["key"],
     { readOnlyHint: true },
   ),
   tool(
     "settings_set",
-    "Change one Buzz setting on this device, for your owner, at once. value must be exactly one of its allowed values. The answer is the setting as it now is; saved false means it is active but could not be saved.",
+    "Change one Buzz or plugin setting on this device, for your owner, at once. value must be exactly one of its allowed values. The answer is the setting as it now is; saved false means it is active but could not be saved.",
     {
       key,
       value: {

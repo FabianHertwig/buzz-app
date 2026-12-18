@@ -575,8 +575,12 @@ it("lists plugins' own settings while they run, under their plugin's ID", async 
     "lowercase letters",
   );
   expect(() => rows.register(own)).toThrow("is taken");
+  // Buzz's own areas aren't any plugin's, existing keys or new ones.
   expect(() => service("appearance").register({ ...own, id: "mode" })).toThrow(
-    "appearance.mode is taken",
+    "appearance is Buzz's own area",
+  );
+  expect(() => service("appearance").register({ ...own, id: "theme" })).toThrow(
+    "appearance is Buzz's own area",
   );
   const scope = scopes.get("example.rows-plus");
   const forged = scope
@@ -751,4 +755,73 @@ it("tells a subscriber that subscribes again on each change once per registratio
     });
   expect(heard).toBe(1);
   stop();
+});
+
+it("hears the rest when a plugin setting's subscribe throws, and reports it once", async () => {
+  const appearance = createAppearance(window);
+  const root = new Context();
+  const scopes = new Map<string, CordisContext>();
+  const runtime = new PluginRuntime(root, async ({ manifest }) => ({
+    apply: (ctx) => void scopes.set(manifest.id, ctx),
+  }));
+  const { settings } = provideDeviceSettings(root, appearance);
+  runtime.reconcile([
+    {
+      manifest: { id: "example.rows", name: "Rows", apiVersion: 1 as const },
+      source: "external" as const,
+      enabled: true,
+      revision: "one",
+      previous: null,
+      reloadable: true,
+      error: null,
+    },
+  ]);
+  await vi.waitFor(() => expect(scopes.size).toBe(1));
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("reportError", undefined);
+  const service = scopes.get("example.rows")?.reflect.get("deviceSettings");
+  const base = {
+    description: "A preference.",
+    schema: { type: "boolean" },
+    read: () => ({ value: false }),
+    write: () => {},
+  } as const;
+  service.register({
+    ...base,
+    id: "broken",
+    subscribe: () => {
+      throw new Error("can't listen");
+    },
+  });
+  let value = false;
+  const listeners = new Set<() => void>();
+  service.register({
+    ...base,
+    id: "working",
+    read: () => ({ value }),
+    write: (next: unknown) => {
+      value = next === true;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  });
+  const heard = vi.fn();
+  let stop = () => {};
+  expect(() => {
+    stop = settings.subscribe(heard);
+  }).not.toThrow();
+  expect(
+    reported.mock.calls.filter(([error]) =>
+      String((error as Error)?.message).includes("can't listen"),
+    ),
+  ).toHaveLength(1);
+  settings.set("example.rows.working", true);
+  expect(heard).toHaveBeenCalledTimes(1);
+  stop();
+  expect(listeners.size).toBe(0);
+  vi.unstubAllGlobals();
+  reported.mockRestore();
 });

@@ -355,7 +355,7 @@ it("discloses device setting writes only when declared, and counts adding them a
     ...manifest(false),
     host: { deviceSettingWrites },
   });
-  const label = { name: /Change Buzz settings on this device/ };
+  const label = { name: /Change Buzz and plugin settings on this device/ };
   render(<PluginAccessReview manifest={writes(false)} />);
   expect(screen.queryByRole("button", label)).toBeNull();
   cleanup();

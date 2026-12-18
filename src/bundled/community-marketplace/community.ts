@@ -315,7 +315,7 @@ function hostOf(raw: unknown): Listing["host"] | null {
     ...(host.publicImages ? ["Load images from any public website"] : []),
     ...(host.publicPages ? ["Read link previews from any public website"] : []),
     ...(host.deviceSettingWrites
-      ? ["Change Buzz settings on this device"]
+      ? ["Change Buzz and plugin settings on this device"]
       : []),
     ...(host.webhookGateway
       ? ["Create, list and delete your webhooks in a community"]

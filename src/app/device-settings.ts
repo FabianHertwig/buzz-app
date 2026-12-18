@@ -59,7 +59,8 @@ export const deviceSettings = (appearance: Appearance) =>
 export type DeviceSettingKey = ReturnType<typeof coreSettings>[number]["key"];
 
 /** A plugin's setting keys start with its ID, `-` made `_`. Plugin IDs hold
- * only lowercase letters, digits, `.` and `-`, so each area is one plugin's. */
+ * only lowercase letters, digits, `.` and `-`, so each area is one plugin's;
+ * `register` refuses an area that overlaps Buzz's own. */
 const pluginArea = (pluginId: string) => pluginId.replaceAll("-", "_");
 const SETTING_ID = /^[a-z][a-z0-9_]*$/;
 
@@ -84,6 +85,20 @@ export function provideDeviceSettings(
   const reservations = createReservations();
   const definitions = coreSettings(appearance);
   const coreKeys = new Set<string>(definitions.map(({ key }) => key));
+  // Buzz's own areas, such as `appearance`: no plugin's area may be one,
+  // sit inside one, or hold one, so a plugin's key never reads as Buzz's.
+  // A new core area narrows what installed plugins may register: check it
+  // against existing plugin IDs before adding one.
+  const coreAreas = new Set(
+    definitions.map(({ key }) => key.slice(0, key.lastIndexOf("."))),
+  );
+  const overlapsCore = (area: string) =>
+    [...coreAreas].some(
+      (core) =>
+        core === area ||
+        core.startsWith(`${area}.`) ||
+        area.startsWith(`${core}.`),
+    );
   const added: AddedSettings = {
     entries: () =>
       contributions.snapshot().map((contribution) => contribution.definition),
@@ -129,7 +144,12 @@ export function provideDeviceSettings(
         throw new Error(
           `Setting id ${JSON.stringify(id)} needs lowercase letters, digits and _, starting with a letter`,
         );
-      const key = `${pluginArea(owner.id)}.${id}`;
+      const area = pluginArea(owner.id);
+      if (overlapsCore(area))
+        throw new Error(
+          `Plugin ${owner.id} can't register settings: ${area} is Buzz's own area`,
+        );
+      const key = `${area}.${id}`;
       if (coreKeys.has(key) || reservations.held(this.ctx, key))
         throw new Error(`Buzz setting ${key} is taken`);
       const definition = addedSetting(key, setting);
