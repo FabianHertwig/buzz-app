@@ -151,7 +151,9 @@ impl SeenHost {
 
 #[cfg(not(unix))]
 #[derive(Clone, Default)]
-pub(crate) struct SeenHost;
+pub(crate) struct SeenHost {
+    _private: (),
+}
 
 #[cfg(not(unix))]
 impl SeenHost {
@@ -315,11 +317,12 @@ mod tests {
         drop(after_erase);
 
         let replacement = dir.path().join("replacement.sqlite3");
-        let replacement_host = SeenHost::default();
-        replacement_host
-            .merge(&replacement, "alice", &["plugin/replaced".into()])
-            .unwrap();
-        drop(replacement_host);
+        {
+            let replacement_host = SeenHost::default();
+            replacement_host
+                .merge(&replacement, "alice", &["plugin/replaced".into()])
+                .unwrap();
+        }
         let _ = std::fs::remove_file(path.with_extension("sqlite3-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite3-shm"));
         std::fs::rename(&replacement, &path).unwrap();
