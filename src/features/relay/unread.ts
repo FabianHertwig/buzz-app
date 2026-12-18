@@ -381,6 +381,9 @@ const REPAIR_OVERLAP = LIVE_RESUME_LAG;
 /** Rows one repair read asks for per batch. A read that returns this many may
  * have been cut off, and says nothing about what lay beyond the cut. */
 const REPAIR_LIMIT = 500;
+/** The viewer's own replies read once per session for their threads. */
+const PARTICIPATION_LIMIT = 500;
+const PARTICIPATION_DAYS = 14;
 const MESSAGES_LIMIT = 200;
 const MESSAGES_MAX = 500;
 /** Retained evidence bounds. A full window drops its oldest rows down to the
@@ -892,6 +895,14 @@ export function createUnread({
   // message in its channel (deleted, unreachable, or the fetch failed). Misses
   // stay cached, so snapshots never refetch them; a reset clears them.
   const followedRootLookups = new Map<string, RelayEvent | null | "pending">();
+  // `channel:root` of every thread the viewer replied in, with their newest
+  // reply's time: one read of the viewer's own recent replies across joined
+  // channels, extended by every reply of theirs the index sees. The evidence
+  // sample is the community's newest events, so busy channels push the
+  // viewer's older replies out of it; this keeps their threads listed for the
+  // session. It never clears with the index.
+  const participated = new Map<string, number>();
+  let participationRead = false;
   const followedListeners = new Set<() => void>();
   // Relay lookups for parents the sampled window cannot decide. They are kept
   // apart from counted evidence: fetched events never count, never fill the
@@ -986,6 +997,7 @@ export function createUnread({
     if (event.pubkey === viewer) {
       own.set(event.id, channel);
       ownThreads.add(conversationKey(channel, reference?.rootId ?? event.id));
+      if (reference) participate(channel, reference.rootId, event.created_at);
       if (parentId) {
         joined.add(`${channel}:${parentId}`);
         // A later reply of the viewer outlives the window that showed it.
@@ -1148,7 +1160,7 @@ export function createUnread({
     if (explicit !== undefined) return explicit;
     return (
       (threadRootId !== undefined &&
-        ownThreads.has(conversationKey(channelId, threadRootId))) ||
+        ownThread(conversationKey(channelId, threadRootId))) ||
       own.get(parentId) === channelId ||
       joined.has(conversationKey(channelId, parentId))
     );
@@ -1823,9 +1835,81 @@ export function createUnread({
   }
   /** `following` without the access check: an explicit choice, otherwise
    * writing or replying anywhere in the thread. */
+  /** The viewer wrote or replied in the thread, from the sample or from the
+   * participation read. */
+  function ownThread(key: string) {
+    return ownThreads.has(key) || participated.has(key);
+  }
+  function participate(channelId: string, rootId: string, at: number) {
+    const key = conversationKey(channelId, rootId);
+    participated.set(key, Math.max(participated.get(key) ?? 0, at));
+  }
+  /** One read of the viewer's own replies over the last two weeks across the
+   * joined channels (128 per request, the relay's cap), once per session after
+   * the first observation. A full page pages back once; a second full page
+   * stops and logs, leaving older threads to the sample and explicit follows. */
+  async function readParticipation(generation: number, ids: readonly string[]) {
+    if (participationRead) return;
+    participationRead = true;
+    const since = Math.floor(Date.now() / 1000) - PARTICIPATION_DAYS * 86400;
+    const found: RelayEvent[] = [];
+    try {
+      for (let offset = 0; offset < ids.length; offset += 128) {
+        const batch = ids.slice(offset, offset + 128);
+        let until: number | undefined;
+        for (let page = 0; page < 2; page++) {
+          const rows = await reader.read(
+            [
+              {
+                kinds: [9],
+                authors: [viewer],
+                "#h": batch,
+                since,
+                limit: PARTICIPATION_LIMIT,
+                ...(until === undefined ? {} : { until }),
+              },
+            ],
+            {
+              signal: AbortSignal.any([
+                lifetime.signal,
+                AbortSignal.timeout(10000),
+              ]),
+              priority: "background",
+            },
+          );
+          if (closed || generation !== epoch) return;
+          found.push(...rows);
+          if (rows.length < PARTICIPATION_LIMIT) break;
+          const oldest = Math.min(...rows.map((event) => event.created_at));
+          if (page === 1 || oldest === until) {
+            console.warn(
+              "[unread] participation read filled twice; older replied threads rely on the sample",
+            );
+            break;
+          }
+          until = oldest;
+        }
+      }
+    } catch {
+      // Threads keep what the sample and explicit follows list.
+      if (closed || generation !== epoch) return;
+    }
+    const changed = new Set<string>();
+    for (const event of found) {
+      const channel = channelOf(event);
+      const reference = threadReference(event);
+      if (event.pubkey !== viewer || !channel || !reference) continue;
+      if (!allowed(channel)) continue;
+      participate(channel, reference.rootId, event.created_at);
+      changed.add(channel);
+    }
+    if (!changed.size) return;
+    publish(changed);
+    for (const listener of [...followedListeners]) listener();
+  }
   function followingRoot(channelId: string, rootId: string) {
     const key = conversationKey(channelId, rootId);
-    return choices().get(key) ?? ownThreads.has(key);
+    return choices().get(key) ?? ownThread(key);
   }
   function lookupFollowedRoot(channelId: string, rootId: string) {
     if (followedRootLookups.has(rootId)) return;
@@ -1880,6 +1964,16 @@ export function createUnread({
       if (entry.parentId) replied.add(id);
       else heldRoots.add(id);
       last.set(id, Math.max(last.get(id) ?? 0, entry.event.created_at));
+    }
+    // A thread the viewer replied in has a reply: theirs. Its activity is at
+    // least their newest reply; replies by others outside the sample are not
+    // seen, so the time is coarse but only moves forward.
+    for (const [key, at] of participated) {
+      if (!key.startsWith(`${channelId}:`)) continue;
+      const id = key.slice(channelId.length + 1);
+      if (!followingRoot(channelId, id)) continue;
+      replied.add(id);
+      last.set(id, Math.max(last.get(id) ?? 0, at));
     }
     const followed = new Set(replied);
     // Explicit follows sync and never age out, so a thread stays listed until
@@ -3032,6 +3126,7 @@ export function createUnread({
         sampled = true;
         publish();
         void findHomes(generation);
+        void readParticipation(generation, ids);
       } catch (cause) {
         if (!current()) return;
         freshness = "stale";
@@ -3546,7 +3641,7 @@ export function createUnread({
       indexEvidence();
       // The reference's automatic follow, which `conversation` applies to
       // every reply under the root: the viewer wrote or replied in the thread.
-      return ownThreads.has(key);
+      return ownThread(key);
     },
     async follow(channelId, rootId, following) {
       if (closed || !allowed(channelId) || !/^[0-9a-f]{64}$/i.test(rootId))
