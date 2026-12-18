@@ -16,7 +16,7 @@ import {
 import {
   adoptConversionNotice,
   conversionNotice,
-  conversionNoticeClaim,
+  postConversionNotice,
 } from "../relay/conversion-notice";
 import { viewerMember } from "../relay/membership";
 import { PublishRejected } from "../relay/outbox";
@@ -176,18 +176,14 @@ export function ConvertDirectMessage({
           );
         }
       });
-      if (notice.current) notice.current.release();
-      // Already converted by an earlier attempt, or a host without held sends.
-      else if (
-        !outbox
-          .snapshot()
-          .some(
-            ({ event, delivery }) =>
-              delivery !== "failed" &&
-              conversionNoticeClaim(event)?.command === command,
-          )
-      )
-        outbox.send(conversionNotice(id, command, channelName));
+      // Converted. Without a notice of this attempt, an earlier attempt
+      // converted it or the host has no held sends; one whose held attempt
+      // timed out meanwhile is posted again.
+      postConversionNotice(
+        outbox,
+        conversionNotice(id, command, channelName),
+        notice.current,
+      );
       notice.current = undefined;
       if (active.aborted) return;
       notify("Converted to channel.", "success");

@@ -29,6 +29,7 @@ import { useConversionLine } from "../messages/useConversionLine";
 import {
   conversionNotice,
   IN_FLIGHT_MS,
+  postConversionNotice,
   settleConversionNotices,
 } from "../relay/conversion-notice";
 import { foldMessages } from "../relay/fold";
@@ -355,7 +356,7 @@ it("after a restart, sends a saved notice whose conversion landed and drops one 
       ],
     },
   });
-  const retry = vi.fn();
+  const send = vi.fn((_input: EventTemplate) => "fresh");
   const dismiss = vi.fn(async (_id: string) => {});
   const settle = settleConversionNotices(
     {
@@ -364,7 +365,7 @@ it("after a restart, sends a saved notice whose conversion landed and drops one 
         saved("landed", "c".repeat(64)),
         saved("lost", "d".repeat(64)),
       ],
-      retry,
+      send,
       dismiss,
     },
     viewer,
@@ -372,18 +373,28 @@ it("after a restart, sends a saved notice whose conversion landed and drops one 
       command === "c".repeat(64) ? { by: viewer } : undefined,
   );
   vi.useFakeTimers();
-  // The landed one is sent at once. The missing one may still be in flight
-  // from just before the restart, so it is kept and asked about again.
+  // The landed one is sent at once, as a new copy: the saved one may be
+  // older than the relay takes, and was never published. The missing one may
+  // still be in flight from just before the restart, so it is kept and asked
+  // about again.
   expect(await settle.again()).toBe(false);
-  expect(retry.mock.calls.map(([sent]) => sent)).toEqual(["landed"]);
-  expect(dismiss).not.toHaveBeenCalled();
+  expect(send.mock.calls.map(([sent]) => sent.tags)).toEqual([
+    [
+      ["h", id],
+      ["conversion", "c".repeat(64), "launch"],
+    ],
+  ]);
+  expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual(["landed"]);
   await vi.advanceTimersByTimeAsync(IN_FLIGHT_MS);
-  expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual(["lost"]);
+  expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual([
+    "landed",
+    "lost",
+  ]);
   settle.stop();
 });
 
 it("after a restart, sends a notice whose conversion shows up on a later read", async () => {
-  const retry = vi.fn();
+  const send = vi.fn((_input: EventTemplate) => "fresh");
   const dismiss = vi.fn(async (_id: string) => {});
   let landed = false;
   const settle = settleConversionNotices(
@@ -406,7 +417,7 @@ it("after a restart, sends a notice whose conversion shows up on a later read", 
           },
         },
       ],
-      retry,
+      send,
       dismiss,
     },
     viewer,
@@ -414,15 +425,54 @@ it("after a restart, sends a notice whose conversion shows up on a later read", 
   );
   // The first read finds no conversion yet: neither sent nor dropped.
   expect(await settle.again()).toBe(false);
-  expect(retry).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
   expect(dismiss).not.toHaveBeenCalled();
   // A refresh, once the relay has it, sends it exactly once.
   landed = true;
   expect(await settle.again()).toBe(true);
   expect(await settle.again()).toBe(true);
-  expect(retry.mock.calls.map(([sent]) => sent)).toEqual(["late"]);
-  expect(dismiss).not.toHaveBeenCalled();
+  expect(send).toHaveBeenCalledOnce();
+  expect(dismiss.mock.calls.map(([dropped]) => dropped)).toEqual(["late"]);
   settle.stop();
+});
+
+it("posts a new copy of a notice whose held attempt timed out before the conversion was confirmed", () => {
+  const command = "c".repeat(64);
+  const template = conversionNotice(id, command, "launch");
+  const queued = (eventId: string, delivery: "sending" | "failed") => ({
+    held: true as const,
+    delivery,
+    event: { ...template, id: eventId, pubkey: viewer, created_at: 1 },
+  });
+  const run = (items: ReturnType<typeof queued>[]) => {
+    const send = vi.fn((_input: EventTemplate) => "fresh");
+    const dismiss = vi.fn(async (_id: string) => {});
+    const hold = { id: "held", release: vi.fn(), refuse: vi.fn() };
+    postConversionNotice(
+      { snapshot: () => items, send, dismiss } as never,
+      template,
+      hold,
+    );
+    return { send, dismiss, hold };
+  };
+  // Still held: releasing it is all it needs.
+  const live = run([queued("held", "sending")]);
+  expect(live.hold.release).toHaveBeenCalledOnce();
+  expect(live.send).not.toHaveBeenCalled();
+  expect(live.dismiss).not.toHaveBeenCalled();
+  // Timed out while held: releasing would send nothing, so a copy replaces it.
+  const expired = run([queued("held", "failed")]);
+  expect(expired.hold.release).not.toHaveBeenCalled();
+  expect(expired.hold.refuse).toHaveBeenCalledOnce();
+  expect(expired.send).toHaveBeenCalledExactlyOnceWith(template);
+  expect(expired.dismiss).toHaveBeenCalledExactlyOnceWith("held");
+  // A copy already on its way is the one: no second line.
+  const copied = run([
+    queued("held", "failed"),
+    { ...queued("fresh", "sending"), held: undefined as never },
+  ]);
+  expect(copied.send).not.toHaveBeenCalled();
+  expect(copied.dismiss).toHaveBeenCalledExactlyOnceWith("held");
 });
 
 it("still posts the notice when the dialog closes on an uncertain conversion that landed", async () => {

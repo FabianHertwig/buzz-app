@@ -36,6 +36,46 @@ export const IN_FLIGHT_MS = 30_000;
 type Settler = { adopt(notice: HeldNotice): void };
 const settlers = new WeakMap<object, Settler>();
 
+/** Posts the notice of a conversion known to have landed. A live hold is
+ * released. A notice that can no longer go out as it is, because its attempt
+ * timed out while held or it was saved by an earlier run of the app and may
+ * be too old for the relay to take, is replaced by a new copy; it was never
+ * published, so the copy is the only one. */
+export function postConversionNotice(
+  outbox: Pick<Outbox, "snapshot" | "send" | "dismiss">,
+  template: Pick<EventData, "kind" | "content" | "tags">,
+  held?: HeldNotice,
+) {
+  const queued = outbox.snapshot();
+  const own = held && queued.find(({ event }) => event.id === held.id);
+  if (held && own && own.delivery !== "failed") return held.release();
+  held?.refuse();
+  const command = conversionNoticeClaim(template)?.command;
+  const replaced = new Set(
+    queued
+      .filter(
+        ({ event, held: saved, delivery }) =>
+          conversionNoticeClaim(event)?.command === command &&
+          (event.id === held?.id || saved || delivery === "failed"),
+      )
+      .map(({ event }) => event.id),
+  );
+  // Another copy is already on its way or delivered.
+  if (
+    !queued.some(
+      ({ event }) =>
+        !replaced.has(event.id) &&
+        conversionNoticeClaim(event)?.command === command,
+    )
+  )
+    outbox.send({
+      kind: template.kind,
+      content: template.content,
+      tags: template.tags.map((tag) => [...tag]),
+    });
+  for (const id of replaced) void outbox.dismiss(id).catch(() => {});
+}
+
 /** Hand over a held notice whose conversion is uncertain. The stored
  * conversion decides: the notice is sent if it landed and dropped if it did
  * not, now or once the relay can answer. */
@@ -58,7 +98,7 @@ export function adoptConversionNotice(
  * after a notice was handed over or restored, a missing conversion is asked
  * about again, not taken as an answer. */
 export function settleConversionNotices(
-  outbox: Pick<Outbox, "ready" | "snapshot" | "retry" | "dismiss">,
+  outbox: Pick<Outbox, "ready" | "snapshot" | "send" | "dismiss">,
   viewer: string,
   prove: (
     channelId: string,
@@ -117,8 +157,8 @@ export function settleConversionNotices(
       }
       undecided.delete(id);
       if (by === viewer) {
-        if (live) live.release();
-        else outbox.retry(id, undefined, async () => {});
+        // Read again: a held attempt may have timed out during the proof.
+        postConversionNotice(outbox, item.event, live);
       } else {
         live?.refuse();
         await outbox.dismiss(id).catch(() => {});
