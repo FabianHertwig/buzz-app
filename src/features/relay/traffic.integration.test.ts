@@ -2,7 +2,7 @@ import { assert, afterEach, expect, it, vi } from "vitest";
 import type { EventTemplate } from "nostr-tools";
 import { createRelaySession } from "./session";
 import { foldMessages } from "./fold";
-import { PublishRejected, type OutgoingEvent } from "./outbox";
+import { PublishNotSent, PublishRejected, type OutgoingEvent } from "./outbox";
 import { ReadError, RelayReadTooLarge } from "./errors";
 import type { RelayEvent } from "./events";
 import {
@@ -500,6 +500,35 @@ it("merges incoming traffic, stale reads, own echoes, and edit rollback through 
   h.emit([message(other, "c", "late", 1700000002)]);
   expect(view.snapshot()).toBe(snapshot);
   expect(h.stop).toHaveBeenCalledTimes(1);
+});
+
+it("does not publish an edit that failed during a thread title read", async () => {
+  const root = message(
+    viewer,
+    "c",
+    "Original",
+    Math.floor(Date.now() / 1000) - 60,
+  );
+  const h = fixture([root]);
+  await h.open();
+  const overlays = h.staleRead();
+  const claim = h.session.messages.setThreadTitle(root, true);
+  await flush();
+  const edit = h.session.messages.edit(root.id, "Unsent correction", root.id);
+  await h.sign();
+  const publication = h.publications.shift();
+  assert.exists(publication);
+  publication.result.reject(new PublishNotSent("Rate limited"));
+  await flush();
+  overlays.resolve([]);
+  await expect(claim).rejects.toThrow();
+  assert.exists(h.session.outbox);
+  expect(h.session.outbox.snapshot().map((item) => item.event.id)).toEqual([
+    edit,
+  ]);
+  h.session.outbox.retry(edit);
+  await flush();
+  expect(h.publications.map((item) => item.event.id)).toEqual([edit]);
 });
 
 it("makes a thread title from the body the relay holds, never an edit the relay refused", async () => {

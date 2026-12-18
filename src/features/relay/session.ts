@@ -4777,10 +4777,25 @@ export function createRelaySession(
                 original.id,
                 ...[...edits, ...received].map((event) => event.id),
               ]);
-              const pending = local().flatMap(({ event, signed, refused }) =>
-                !refused && (event.kind === 40003 || event.kind === 5)
-                  ? [signed ?? event]
-                  : [],
+              const pending = local().flatMap(
+                ({ event, signed, refused, delivery }) => {
+                  if (refused || (event.kind !== 40003 && event.kind !== 5))
+                    return [];
+                  // An edit can start or fail during the reads above. Copying
+                  // its body into a title would bypass the author's retry choice.
+                  if (
+                    event.kind === 40003 &&
+                    delivery !== "accepted" &&
+                    delivery !== "seen" &&
+                    event.tags.some(
+                      ([name, value]) => name === "e" && value === original.id,
+                    )
+                  )
+                    throw new Error(
+                      "Finish or discard the pending edit before changing the message display.",
+                    );
+                  return [signed ?? event];
+                },
               );
               for (const event of pending)
                 if (
