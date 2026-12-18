@@ -362,14 +362,16 @@ export function bindDeepLinks(
           }
         }
         if (url === undefined) continue;
-        // A newer link supersedes a lookup still placing an earlier one.
-        host.messageLinks?.cancel();
+        // A newer link supersedes a lookup still placing an earlier one, once
+        // it is taken: a read the person's switch outdated stops nothing.
         if (isSignInLink(url)) {
+          host.messageLinks?.cancel();
           requestSignIn();
           continue;
         }
         const plugin = parseBuzzLink(url)?.format === "plugin-install";
         if (epoch !== clientEpoch && !plugin) continue;
+        host.messageLinks?.cancel();
         const client = communities.snapshot();
         const invite = parseInviteLink(url);
         const authorization = parseExternalAuthorization(url);

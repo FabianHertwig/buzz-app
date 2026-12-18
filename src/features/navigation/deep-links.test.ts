@@ -1530,3 +1530,34 @@ it("a lookup's local open doesn't excuse a later switch while a link is read", a
     t.stop();
   }
 });
+
+it.each([
+  ["viewer", { viewer: "c".repeat(64) }],
+  ["selection", { selected: elsewhere }],
+] as const)(
+  "a link read across a %s change stops no lookup",
+  async (_change, next) => {
+    const l = lookups();
+    const t = harness(ready, [messageLink], l.messageLinks);
+    try {
+      await vi.waitFor(() => expect(l.routed).toHaveLength(1));
+      l.messageLinks.cancel.mockClear();
+      let deliver = () => {};
+      t.take.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            deliver = () => resolve([otherLink]);
+          }),
+      );
+      for (const fn of t.watchers) fn();
+      await vi.waitFor(() => expect(t.take).toHaveBeenCalledTimes(2));
+      t.become(next);
+      deliver();
+      await settle();
+      expect(l.routed).toHaveLength(1);
+      expect(l.messageLinks.cancel).not.toHaveBeenCalled();
+    } finally {
+      t.stop();
+    }
+  },
+);
