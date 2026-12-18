@@ -51,7 +51,9 @@ export function TodaySpend({
   if (!today?.agents) return null;
   const { result } = today;
   const where = threadRootId ? "This thread" : "This channel";
-  const here = channelId
+  // Only a conversation agents spent in today leads the pill: otherwise
+  // it shows today's total alone, as before.
+  const spentHere = channelId
     ? conversationCost(
         today.usage,
         channelId,
@@ -59,6 +61,7 @@ export function TodaySpend({
         dayStart(today.now),
       )
     : undefined;
+  const here = spentHere?.value ? spentHere : undefined;
   const listed = result.agents.slice(0, SHOWN_AGENTS);
   const more = result.agents.length - listed.length;
   const usage = () => {

@@ -173,3 +173,15 @@ it("shows this thread's share above today's total", async () => {
     }),
   ).toBeTruthy();
 });
+
+it("shows today's total alone where agents spent nothing today", async () => {
+  const store = todayStore(host([agent("Pixel")], () => [session("a", 2)]));
+  render(
+    <TodaySpend store={store} openUsage={vi.fn()} channelId="channel-9" />,
+  );
+  expect(
+    await screen.findByRole("button", {
+      name: "Estimated agent spend today: $2.00",
+    }),
+  ).toBeTruthy();
+});
