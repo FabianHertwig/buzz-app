@@ -322,3 +322,37 @@ it("hears a setting added while it joins its sources", () => {
   expect(listeners.get("example.b")?.size).toBe(0);
   expect(changes.size).toBe(0);
 });
+
+it("stops joining, and reports it, when added settings never settle", () => {
+  const added: DeviceSetting[] = [];
+  const changes = new Set<() => void>();
+  const source = {
+    entries: () => [...added],
+    subscribe: (listener: () => void) => {
+      changes.add(listener);
+      return () => void changes.delete(listener);
+    },
+  };
+  // Every join of this source adds another with a fresh subscribe.
+  const restless = (n: number): DeviceSetting =>
+    addedSetting(`example.restless_${n}`, {
+      ...fake().setting,
+      subscribe: () => {
+        added.push(restless(n + 1));
+        for (const listener of changes) listener();
+        return () => {};
+      },
+    });
+  added.push(restless(0));
+  const reported = vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.stubGlobal("reportError", undefined);
+  const settings = createDeviceSettings([size], source);
+  const stop = settings.subscribe(() => {});
+  expect(reported).toHaveBeenCalledWith(
+    expect.objectContaining({ message: expect.stringContaining("100 rounds") }),
+  );
+  expect(added.length).toBeLessThan(200);
+  stop();
+  vi.unstubAllGlobals();
+  reported.mockRestore();
+});

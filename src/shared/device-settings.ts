@@ -319,10 +319,21 @@ export function createDeviceSettings<const K extends string>(
         }
         joining = true;
         try {
-          do {
+          // Settled plugins stop adding within a few rounds; one that adds
+          // on every join would otherwise hang every setting here.
+          for (let round = 0; ; round++) {
             stale = false;
             join();
-          } while (stale && live);
+            if (!stale || !live) break;
+            if (round === 99) {
+              report(
+                new Error(
+                  "Buzz settings kept changing while joining their sources; stopped after 100 rounds",
+                ),
+              );
+              break;
+            }
+          }
         } finally {
           joining = false;
         }
