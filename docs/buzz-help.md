@@ -802,9 +802,9 @@ the list, until Buzz restarts. **Mark unread** still works on it.
 
 A plugin can hand an agent a file to attach, even an agent running elsewhere,
 on desktop (macOS and Windows). The handoff ends with the first send Buzz
-confirms, which frees its local copy; to share it again, link that message's
-attachment. If a send fails or its outcome is unknown, check the conversation
-before sending again.
+confirms, and a later save tries to remove the local copy; to share it again,
+link that message's attachment. If a send fails or the agent got no answer,
+check the conversation before sending again: it may have been sent.
 
 A plugin can offer a button such as **Connect** to open a private credential
 window when you click it or activate it with the keyboard. You can also choose
