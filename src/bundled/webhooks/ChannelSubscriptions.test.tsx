@@ -181,13 +181,17 @@ async function setup({
       for (const listener of archiveListeners) listener();
     },
   };
+  const profileListeners = new Set<() => void>();
   const session = {
     viewer: VIEWER,
     archives,
     readRemote,
     profiles: {
       snapshot: () => knownProfiles,
-      subscribe: () => () => {},
+      subscribe: (listener: () => void) => {
+        profileListeners.add(listener);
+        return () => profileListeners.delete(listener);
+      },
       ensure: async () => {},
       owner: (pubkey: string) => owners[pubkey],
     },
@@ -272,6 +276,11 @@ async function setup({
     publish: () => act(() => publish()),
     subscribed,
     discover,
+    forgetOwner: (agent: string) =>
+      act(() => {
+        delete owners[agent];
+        for (const listener of profileListeners) listener();
+      }),
     archiveOnRelay: (agent: string) => {
       archived = [...archived, agent];
     },
@@ -555,6 +564,32 @@ it("distinguishes duplicate integration names by owner and puts yours first", as
   fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
   await screen.findByRole("region", { name: "Subscription detail" });
   expect(shown(must(rows()[0]))).toContain("Owner Rowan");
+});
+
+it("keeps the displayed integration while editing when ownership changes", async () => {
+  const { send, memberAdministration, forgetOwner } = await setup({
+    duplicateNames: true,
+  });
+  await screen.findByRole("combobox", { name: "Integration" });
+  fireEvent.change(screen.getByRole("textbox", { name: "Filter" }), {
+    target: { value: "false" },
+  });
+  forgetOwner(PAGERDUTY);
+  expect(await optionsOf("Integration")).toEqual([
+    "Webhook (Owner Rowan)",
+    "Webhook (Unknown owner)",
+  ]);
+  fireEvent.click(screen.getByRole("button", { name: "Subscribe" }));
+  await screen.findByRole("region", { name: "Subscription detail" });
+  expect(memberAdministration.run).toHaveBeenCalledWith(CHANNEL, {
+    pubkey: PAGERDUTY,
+    expectedRole: "absent",
+    role: "member",
+  });
+  expect(sent(send, 0)).toMatchObject({
+    p: PAGERDUTY,
+    content: JSON.stringify({ version: 1, filter: "false" }),
+  });
 });
 
 it("offers no integration to subscribe until the channel's subscriptions have loaded", async () => {

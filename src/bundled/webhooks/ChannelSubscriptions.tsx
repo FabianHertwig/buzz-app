@@ -410,7 +410,10 @@ function ChannelSubscriptions({
               key={`${current?.agent ?? ADD}:${form}`}
               value={filter}
               disabled={!!busy || !canManage}
-              onChange={setFilter}
+              onChange={(value) => {
+                if (adding) setAgent(chosen);
+                setFilter(value);
+              }}
             />
             {!canManage && (
               <p role="status" className={styles.help}>
