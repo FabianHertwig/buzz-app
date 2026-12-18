@@ -80,7 +80,7 @@ function setup({
   const clamp = (value) =>
     viewport.max === undefined
       ? value
-      : Math.trunc(Math.min(value, viewport.max));
+      : Math.trunc(Math.max(0, Math.min(value, viewport.max)));
   for (const method of ["scrollTo", "scrollBy"])
     viewport[method] = (options) => {
       calls.push({
@@ -719,6 +719,41 @@ it("holds the top rows when a removal past the held range lands before a flushed
   c.driver.U();
 });
 
+function pixelWheel(viewport, deltaY) {
+  viewport.dispatchEvent(
+    Object.assign(new Event("wheel"), { deltaMode: 0, deltaX: 0, deltaY }),
+  );
+}
+
+it("keeps the upward buffer when a message and a gutter gap measure before one scroll event", () => {
+  const c = setup({ offset: 1000 });
+  // A fractional Mac mouse notch still needs corrections during the glide.
+  pixelWheel(c.viewport, -100.25);
+  c.viewport.scrollTop = 900;
+  c.viewport.dispatchEvent(new Event("scroll"));
+  const readingUp = c.store.$(200);
+  // The message grows, then its mark adds a smaller amount of clearance.
+  // The browser reports the two corrections together with the next wheel step.
+  c.store.h(3, [[1, 170]]);
+  c.driver.te();
+  c.store.h(3, [[2, 106]]);
+  c.driver.te();
+  c.viewport.scrollTop -= 30;
+  c.viewport.dispatchEvent(new Event("scroll"));
+  expect(c.viewport.scrollTop).toBe(946);
+  expect(c.store.$(200)[0]).toBeLessThanOrEqual(readingUp[0]);
+  // The rows shrink back just as the reader wheels down. The net movement
+  // is smaller than the corrections but in the opposite direction.
+  c.store.h(3, [[1, 100]]);
+  c.driver.te();
+  c.store.h(3, [[2, 100]]);
+  c.driver.te();
+  c.viewport.scrollTop += 100;
+  c.viewport.dispatchEvent(new Event("scroll"));
+  expect(c.store.$(200)[0]).toBeGreaterThan(readingUp[0]);
+  c.driver.U();
+});
+
 // A flushed correction holds the mounted range until its own scroll event. A
 // correction that moves nothing, or that another write undoes in the same task,
 // raises none. Idle must still buffer both sides, or a held row just below the
@@ -919,6 +954,133 @@ it("keeps coalesced upward scrolling when a row above shrinks near the bottom", 
   c.driver.U();
 });
 
+it("keeps Mac trackpad momentum through shrinking gutter rows and the finger lift", () => {
+  const c = setup({ offset: 1500 });
+  c.store.h(2);
+  const move = (deltaY) => {
+    // WKWebView can already have moved before the wheel listener runs.
+    c.viewport.scrollTop += deltaY;
+    pixelWheel(c.viewport, deltaY);
+    c.viewport.dispatchEvent(new Event("scroll"));
+  };
+  const onScreen = () => c.store.i(15) - c.viewport.scrollTop;
+  move(-30);
+  // The collapsed rows above would clamp a viewport only 30px from the end.
+  c.store.h(3, [
+    [0, 0],
+    [1, 0],
+  ]);
+  c.driver.te();
+  expect(c.store.t() - c.viewport.scrollTop).toBe(530);
+  expect(onScreen()).toBe(30);
+  expect(c.store.index(c.viewport.scrollTop)).toBe(14);
+  c.viewport.dispatchEvent(new Event("scrollend")); // finger lifts
+  c.driver.te();
+  expect(c.calls).toEqual([]);
+  move(-40); // native momentum continues
+  c.store.h(3, [[2, 6]]);
+  c.driver.te();
+  expect(onScreen()).toBe(70);
+  expect(c.calls).toEqual([]);
+  vi.advanceTimersByTime(150);
+  c.driver.te();
+  expect(c.calls).toHaveLength(1);
+  expect(c.viewport.scrollTop).toBe(1136);
+  expect(onScreen()).toBe(70);
+  c.driver.U();
+});
+
+it.each([
+  { action: "swipe", top: 200 },
+  { action: "swipe", top: 50 },
+  { action: "swipe", top: 0 },
+  { action: "swipe", top: 0, growth: true, landed: 200 },
+  { action: "Home", top: 0 },
+  { action: "Command-Up", top: 0, margin: 32 },
+  { action: "Home", top: 0, growth: true, tail: -10 },
+  { action: "Home", top: 0, growth: true, tail: -10, gap: true, landed: 200 },
+  { action: "Home", top: 0, growth: true, down: true, tail: 10 },
+  { action: "Home", top: 0, growth: true, down: true, tail: -10, landed: 200 },
+  { action: "Home", top: 0, growth: true, delayed: true },
+])(
+  "fills the viewport at the top after %o",
+  ({
+    action,
+    top,
+    growth,
+    delayed,
+    down,
+    tail,
+    gap,
+    landed = 0,
+    margin = 0,
+  }) => {
+    const c = setup({ offset: down ? 300 : 350 });
+    c.store.h(7, margin);
+    c.store.h(2);
+    let mounted;
+    c.store.M((mask) => {
+      if (mask & 1) {
+        mounted = c.store.$();
+        c.viewport.max = margin + c.store.t() - c.store.o();
+        c.driver.te();
+      }
+    });
+    const delta = down ? 50 : -50;
+    pixelWheel(c.viewport, delta);
+    c.viewport.scrollTop += delta;
+    c.viewport.dispatchEvent(new Event("scroll"));
+    // Hold a 200px shrink (100px of measured list left above us) or growth.
+    if (growth) c.store.h(3, [[down ? 3 : 0, 300]]);
+    else
+      c.store.h(3, [
+        [0, 0],
+        [1, 0],
+      ]);
+    const key = {
+      Home: { key: "Home" },
+      "Command-Up": { key: "ArrowUp", metaKey: true },
+    }[action];
+    if (key) c.viewport.dispatchEvent(Object.assign(new Event("keydown"), key));
+    if (key && !growth) {
+      // Native Home crosses the translated list start before reaching zero.
+      // Row 3 must never move back up or overshoot its final position.
+      const rowYAt = (offset) => {
+        c.viewport.scrollTop = offset;
+        c.viewport.dispatchEvent(new Event("scroll"));
+        return margin + c.store.i(3) - c.viewport.scrollTop;
+      };
+      expect(rowYAt(210 + margin)).toBe(90);
+      expect(rowYAt(190 + margin)).toBe(Math.min(110, 100 + margin));
+      // A resize below the reader must not interrupt Home in the margin.
+      c.store.h(3, [[5, 115]]);
+      expect(c.viewport.scrollTop).toBe(190 + margin);
+      expect(rowYAt(100)).toBe(100 + margin);
+    }
+    if (gap) {
+      // Native Home keeps scrolling while wheel input pauses between gestures.
+      vi.advanceTimersByTime(100);
+      c.viewport.scrollTop = 150;
+      c.viewport.dispatchEvent(new Event("scroll"));
+      vi.advanceTimersByTime(100);
+    }
+    if (tail) pixelWheel(c.viewport, tail);
+    c.viewport.scrollTop = top;
+    if (delayed) vi.advanceTimersByTime(150);
+    else c.viewport.dispatchEvent(new Event("scroll"));
+    // A clamped write at zero may never deliver another scroll event.
+    // Growth keeps the swiped row anchored, but Home shows the entire first row.
+    expect(c.viewport.scrollTop).toBe(landed);
+    expect(c.store.i(growth ? 0 : 2)).toBe(0);
+    expect(mounted[0]).toBeLessThanOrEqual(growth ? 0 : 2);
+    const last = mounted[1];
+    expect(
+      margin + c.store.i(last) + c.sizes.m(last) - c.viewport.scrollTop,
+    ).toBeGreaterThanOrEqual(c.store.o());
+    c.driver.U();
+  },
+);
+
 it("holds Linux WebKit resize compensation until the wheel's scroll-end, then corrects the net once", () => {
   for (const release of ["scrollend", "idle"]) {
     const c = setup({ platform: "Linux x86_64", agent: "X11; Linux x86_64" });
@@ -1068,22 +1230,29 @@ it("lands a held Linux WebKit correction with a prepend during the wheel", () =>
   c.driver.U();
 });
 
-it("lands navigation to the last row at the rendered end with a correction held", async () => {
-  const c = linuxWheel();
-  const height = c.store.t() - 1500; // the viewport, from the end at 1500
-  c.scroll(1250);
-  c.store.h(3, [[0, 150]]);
-  c.driver.te();
-  expect(c.calls).toEqual([]);
-  c.viewport.max = c.store.t() - height; // the list renders the grown size
-  expect(c.viewport.max).toBe(1550);
-  await c.driver.ee(19, { align: "end" });
-  c.driver.te();
-  c.viewport.dispatchEvent(new Event("scroll"));
-  c.driver.te();
-  expect(c.viewport.scrollTop).toBe(1550);
-  c.driver.U();
-});
+it.each(["MacIntel", "Linux x86_64"])(
+  "lands navigation to the last row at the rendered end with a correction held on %s",
+  async (platform) => {
+    const c = setup({ platform });
+    c.store.h(2);
+    c.store.M((mask) => {
+      if (mask & 1) c.viewport.max = c.store.t() - c.store.o();
+    });
+    pixelWheel(c.viewport, -50);
+    c.viewport.scrollTop = 1250;
+    c.viewport.dispatchEvent(new Event("scroll"));
+    c.store.h(3, [[0, 150]]);
+    c.driver.te();
+    expect(c.calls).toEqual([]);
+    expect(c.viewport.max).toBe(platform === "MacIntel" ? 1500 : 1550);
+    await c.driver.ee(19, { align: "end" });
+    c.driver.te();
+    c.viewport.dispatchEvent(new Event("scroll"));
+    c.driver.te();
+    expect(c.viewport.scrollTop).toBe(1550);
+    c.driver.U();
+  },
+);
 
 it("renders a held Linux WebKit correction at scroll-end before a later navigation", async () => {
   const c = setup({

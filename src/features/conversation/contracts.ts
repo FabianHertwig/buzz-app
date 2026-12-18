@@ -521,14 +521,47 @@ export type MessageAction = Readonly<{
   /** Sorts the action among the other plugin actions of its group, and among
    * toolbar actions; lower first, then by contribution key. Defaults to 0. */
   order?: number;
-  /** Mounted on activation, or inside the menu for `menu`; call close() to dismiss. */
+  /** Mounted on activation, or inside the menu for `menu`; call close() to
+   * dismiss. A `menu` component of an action with `popover` also gets
+   * `openPopover`. */
   component: ComponentType<
     TargetOpener & {
       message: ChannelMessage;
       session: RelaySession;
       close(): void;
+      /** Shows this action's `popover` beside `from`, the menu item that
+       * asked, once the menu has closed. Ignored once the menu is gone or
+       * when `from` isn't on the page. Absent on older hosts, outside the
+       * message menu, and on actions without `popover`. */
+      openPopover?: ((from: Element) => void) | undefined;
     }
   >;
+  /**
+   * A short form for the message, such as a custom value after a menu
+   * component's presets. Only a `menu` action can have one, and its
+   * component opens it by calling `openPopover(from)` from a menu item that
+   * closes the menu, with that item. The host reads where the item is at
+   * that call, then draws the popover beside that spot once the menu has
+   * closed, with `title` as its heading and accessible name. It moves with
+   * the message as the timeline scrolls. The host owns its dismissal (Escape
+   * or a press outside), focus and teardown: it closes when the component
+   * calls `close()`, the action stops matching, the row goes away, the
+   * conversation is hidden or another of the row's actions opens. The plugin
+   * owns the title and the content. Pure presentation: it grants no
+   * authority beyond what the component already holds. Hosts that support
+   * it set `conversation.messageActionPopovers`; older hosts ignore it and
+   * never pass `openPopover`.
+   */
+  popover?: Readonly<{
+    title: string;
+    component: ComponentType<
+      TargetOpener & {
+        message: ChannelMessage;
+        session: RelaySession;
+        close(): void;
+      }
+    >;
+  }>;
   /**
    * Optional presentation beside the message timestamp, such as a state mark.
    * Rendered only while `matches` passes: hiding the menu entry hides the mark.
@@ -572,6 +605,31 @@ export type GutterMark = Readonly<{
   open?(message: ChannelMessage): boolean;
 }>;
 
+/** Hides the thread composer's channel broadcast choice, "Also send to
+ * channel". Buzz asks while it renders a thread and again when a listener
+ * given to `subscribe` is called, so `hide` must answer at once from local
+ * state and may be asked often, including where the host offers no choice.
+ *
+ * Any one policy that answers exactly `true` hides the choice and clears a
+ * check the viewer made, and Buzz then asks no further policy. Any other
+ * answer leaves the choice to the host's usual eligibility rules and to other
+ * policies. A `hide` that throws counts as false and is logged, so a policy
+ * that fails does not hide the choice: it shows wherever the host offers it,
+ * unless another policy hides it. Policies can only hide: none can show a
+ * choice the host would not offer. */
+export type ThreadBroadcastPolicy = Readonly<{
+  id: string;
+  hide(
+    context: Readonly<{
+      channelId: string;
+      threadRootId: string;
+      /** Whether a loaded root or reply was posted by another person. */
+      hasOtherHuman: boolean;
+    }>,
+  ): boolean;
+  subscribe(listener: () => void): () => void;
+}>;
+
 export type ConversationExtensions = Readonly<{
   gutterMarks?: ContributionReader<GutterMark>;
   attachments?: ContributionReader<AttachmentRenderer>;
@@ -591,6 +649,7 @@ export type ConversationExtensions = Readonly<{
   annotators?: ContributionReader<ComposerAnnotator>;
   sendGates?: ContributionReader<SendGate>;
   detailsPolicies?: ContributionReader<DetailsPolicy>;
+  threadBroadcastPolicies?: ContributionReader<ThreadBroadcastPolicy>;
   composerDefaults?: ContributionReader<ComposerDefault>;
 }>;
 /** Who a conversation's top-level composer starts addressed to, such as the

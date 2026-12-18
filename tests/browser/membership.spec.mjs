@@ -436,11 +436,11 @@ burstTest(
     });
     await others.hover();
     const popup = page.getByRole("dialog", {
-      name: "People who were added (602)",
+      name: "Members who were added (602)",
     });
     await expect(popup).toBeVisible();
     const people = popup.getByRole("region", {
-      name: "People who were added",
+      name: "Members who were added",
       exact: true,
     });
     await expect(people.getByRole("listitem")).toHaveCount(602);

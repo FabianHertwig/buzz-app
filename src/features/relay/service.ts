@@ -219,6 +219,11 @@ export function provideRelay(
           verifiedProfiles: savedVerifiedProfileAuthority(
             startup?.verifiedProfiles,
           ),
+          // What the relay last advertised, so saved channels whose roster a
+          // membership authority signs show before the connection.
+          ...(startup?.membershipAuthority === true
+            ? { membershipAuthority: true as const }
+            : {}),
           query: () =>
             Promise.reject(
               new ReadError(

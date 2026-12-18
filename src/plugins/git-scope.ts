@@ -4,7 +4,10 @@ import type { GitScope } from "./types";
 export const gitScope = (
   commit: string | undefined,
   path: string | undefined,
+  follow = false,
 ): [GitScope] | [] => {
   const folder = path === "." ? undefined : path;
-  return commit || folder ? [{ commit, path: folder }] : [];
+  return commit || folder
+    ? [{ commit, path: folder, ...(commit && follow && { follow }) }]
+    : [];
 };

@@ -44,6 +44,7 @@ import {
   type ThreadFollowStorage,
 } from "./thread-follows";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import type { TimingSamples } from "./timing-samples";
 import {
   agentSender,
   relayedAgentPending,
@@ -453,6 +454,7 @@ const rowPreviewMentions = (row: ChannelMessage) => ({
     : {}),
   ...(row.edited ? { edited: true as const } : {}),
   ...(row.attachmentSeams ? { attachmentSeams: row.attachmentSeams } : {}),
+  ...(row.sentFromThread ? { sentFromThread: row.sentFromThread } : {}),
 });
 
 /** Folded Inbox preview and verified thread root for one retained message. */
@@ -595,6 +597,7 @@ export function createUnread({
   notify = (listener) => listener(),
   follows = memoryThreadFollows(),
   incrementalInbox = true,
+  foldTiming,
 }: {
   reads: ReturnType<typeof createReadState>;
   channels: ChannelQueries;
@@ -610,6 +613,8 @@ export function createUnread({
   follows?: ThreadFollowStorage;
   /** Off, every Inbox projection rebuilds all channels. */
   incrementalInbox?: boolean;
+  /** Durations of uncached channel folds, for shadow diagnostics. */
+  foldTiming?: TimingSamples | undefined;
 }) {
   let closed = false,
     epoch = 0;
@@ -1010,6 +1015,7 @@ export function createUnread({
   function folded(channelId: string) {
     let rows = foldedRows.get(channelId);
     if (!rows) {
+      const startedAt = foldTiming?.start();
       indexEvidence();
       const own = foldRows.get(channelId) ?? [];
       // The overlays of its rows, and those of the overlays (a deleted edit).
@@ -1035,6 +1041,7 @@ export function createUnread({
           agentOwner: profiles?.owner && agentOwner,
         },
       );
+      foldTiming?.add(foldTiming.since(startedAt));
       foldedRows.set(channelId, rows);
     }
     return rows;
@@ -1112,6 +1119,8 @@ export function createUnread({
   // The viewer's own deleted messages, so neither a stored lookup result nor
   // one still in flight can outlive them.
   const retracted = new Set<string>();
+  const ownRetracted = (event: RelayEvent) =>
+    event.pubkey === viewer && retracted.has(event.id);
   // The viewer's messages behind positive lookups, kept so a deletion from
   // another client can be verified (see `event`) after the window drops them.
   // They are not counted evidence. Evicting one forgets the lookups it backs,
@@ -1241,16 +1250,15 @@ export function createUnread({
     return channel;
   }
   /** Adds a just-stored live event to a valid index as `indexEvidence` would
-   * after it, or says it cannot: only another person's content event that no
-   * stored or fetched event named first qualifies. Everything it could change
-   * (a tombstone, a reply's root, the viewer's own conversations and lookup
-   * witnesses) comes from such a reference or from the viewer's authorship. */
+   * after it, or says it cannot: only a content event that no stored or
+   * fetched event named first qualifies. Everything it could change (a
+   * tombstone, a reply's root) comes from such a reference. The viewer's own
+   * conversations and lookup witnesses it feeds are set by `indexContent`,
+   * and read per channel, which `accept` already marks changed. A retracted
+   * message of the viewer waits for the rebuild: its deletion may be later in
+   * the batch, and a witness recorded now would outlive it. */
   function extendIndex(event: RelayEvent) {
-    if (
-      !contentKind(event) ||
-      event.pubkey === viewer ||
-      referenced.has(event.id)
-    )
+    if (!contentKind(event) || referenced.has(event.id) || ownRetracted(event))
       return false;
     markReferenced(event);
     const channel = indexContent(event);
@@ -3475,7 +3483,7 @@ export function createUnread({
           contentKind(event) &&
           channelOf(event) === channelId &&
           !removed.has(`${event.pubkey}:${event.id}`) &&
-          !(event.pubkey === viewer && retracted.has(event.id));
+          !ownRetracted(event);
         // Once per batch, before the cache can drop a root a held reply needs.
         if (lookupEvents.size + fetched.length > 1024) verifyHeldRoots();
         for (const event of fetched) if (live(event)) keep(event);

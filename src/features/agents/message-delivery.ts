@@ -2,6 +2,7 @@ import { bytesToHex } from "nostr-tools/utils";
 import type { BuzzClient } from "../../buzz-mcp/client";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import type { RelayEvent } from "../relay/events";
+import { readErrorKind } from "../relay/errors";
 import type { RelaySession } from "../relay/session";
 import type { AgentKey } from "./membership";
 import {
@@ -29,6 +30,7 @@ type WakeStatus = "pending" | "delivered" | "dropped" | "unknown";
 export type AgentMessageReceipt = Readonly<{
   operationId: string;
   status: PostStatus;
+  waitingForAddress?: true;
   eventId?: string;
   wakeStatus?: WakeStatus;
 }>;
@@ -72,14 +74,17 @@ export type MessageDeliveryRow = Readonly<{
 }>;
 
 type LocalAccess = "allowed" | "denied" | "unknown";
+type Address = "verified" | "invalid" | "missing";
 type DeliveryHost = Readonly<{
   /** Reserves a wake until the journal settles, or returns null during restart. */
   holdWakeClaim?(): (() => void) | null;
-  access(
+  access(operation: Operation, route: MessageRoute): LocalAccess;
+  address(operation: Operation, route: MessageRoute): Address;
+  recoverAddress(
     operation: Operation,
     route: MessageRoute,
-    admission?: true,
-  ): LocalAccess;
+    signal: AbortSignal,
+  ): Promise<Address>;
   /** Whether `sign` also posts, as for a caller whose provider holds its
    * key. Its `sign` must answer the same event again for the same `id`. */
   postsWhenSigning?(operation: Operation): boolean;
@@ -254,6 +259,32 @@ export class AgentMessageOutbox {
     return this.finish(row, row.attempted ? "unknown" : "refused", eventId);
   }
 
+  private async resolveAddress(
+    operation: Operation,
+    row: MessageDeliveryRow,
+    signal: AbortSignal,
+    access: () => LocalAccess,
+  ) {
+    const journal = messageJournal();
+    if (!(await journal.hasAddress(row.partition, row.route))) {
+      const paused = this.pauseDelivery(access(), row);
+      if (paused) return paused;
+      const address = await this.host
+        .recoverAddress(operation, row.route, signal)
+        .catch((error: unknown) => {
+          if (readErrorKind(error) === "denied") return "invalid";
+          throw error;
+        });
+      signal.throwIfAborted();
+      if (address !== "verified") return this.refuse(row);
+    }
+    return journal.change(row.key, (current) => {
+      if (!pending(row, current)) return current;
+      const { waitingForAddress: _, ...receipt } = current.receipt;
+      return { ...current, receipt };
+    });
+  }
+
   private async deliver(queued: MessageDeliveryRow, signal: AbortSignal) {
     const [partition, plugin, caller] = queued.key;
     const operation = { partition, plugin, caller };
@@ -261,6 +292,8 @@ export class AgentMessageOutbox {
       signal.aborted ? "unknown" : this.host.access(operation, queued.route);
     const paused = this.pauseDelivery(access(), queued);
     if (paused) return paused;
+    if (queued.receipt.waitingForAddress)
+      return this.resolveAddress(operation, queued, signal, access);
     // A post made while signing has no receipt until a read confirms it.
     const row =
       queued.signed || !this.host.postsWhenSigning?.(operation)
@@ -271,7 +304,7 @@ export class AgentMessageOutbox {
               : current,
           );
     if (!pending(queued, row)) return;
-    // Access can end during that write, and nothing guards the signer's post.
+    // Avoid recording an attempt if access already ended during the write.
     const beforeSign = row === queued ? "allowed" : access();
     // Nothing was posted yet, so a first attempt stays unattempted.
     if (beforeSign === "unknown" && !queued.attempted)
@@ -298,8 +331,6 @@ export class AgentMessageOutbox {
     signal.throwIfAborted();
     const reconciled =
       row.attempted && (await this.host.confirmed(operation, signed));
-    const pausedBeforeSend = this.pauseDelivery(access(), row, signed.id);
-    if (pausedBeforeSend) return pausedBeforeSend;
     if (reconciled) return this.finish(row, "confirmed", signed.id);
     if (expired(signed)) return this.refuse(row, signed.id);
     return this.publish(operation, row, signed, access);
@@ -348,10 +379,21 @@ export class AgentMessageOutbox {
     const digest = bytesToHex(
       new Uint8Array(await crypto.subtle.digest("SHA-256", intent)),
     );
-    const row = await messageJournal().change(key, (existing) => {
+    const journal = messageJournal();
+    const verified =
+      route.root && (await journal.hasAddress(operation.partition, route));
+    const row = await journal.change(key, (existing) => {
       check();
       if (existing) return existing;
-      if (this.host.access(operation, route, true) !== "allowed")
+      if (this.host.access(operation, route) !== "allowed")
+        throw new Error(
+          "Posting access to this exact conversation is unavailable",
+        );
+      const address =
+        verified || !route.root
+          ? "verified"
+          : this.host.address(operation, route);
+      if (address === "invalid")
         throw new Error(
           "Posting access to this exact conversation is unavailable",
         );
@@ -367,6 +409,7 @@ export class AgentMessageOutbox {
         receipt: {
           operationId: key[3],
           status: "queued",
+          ...(address === "missing" ? { waitingForAddress: true } : {}),
           ...(route.wake ? { wakeStatus: "pending" } : {}),
         },
       };

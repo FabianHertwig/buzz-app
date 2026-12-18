@@ -5,6 +5,7 @@ import {
   openExplorePlugins,
   openPage,
   openSettings,
+  pluginsPage,
   settingsDialog,
   settingsSections,
 } from "./navigation.mjs";
@@ -201,16 +202,16 @@ test("category returns to the same place in All and one more Back leaves Plugins
         const target = { version: 1, kind: "settings", section: "plugins" };
         location.hash = `#buzz=${encodeURIComponent(JSON.stringify(target))}`;
       });
-    const more = button(page, "Show more in Engineering");
+    const category = button(page, /^Engineering [0-9]+ plugins?$/);
     for (const back of ["Go back", "Back"]) {
-      await more.scrollIntoViewIfNeeded();
-      await more.click();
+      await category.scrollIntoViewIfNeeded();
+      await category.click();
       await expect(button(page, "Back")).toBeVisible();
       await button(page, back).click();
-      await expect(more).toBeInViewport();
+      await expect(category).toBeInViewport();
     }
     await button(page, "Go back").click();
-    await expect(page.getByRole("region", { name: "Plugins" })).toBeHidden();
+    await expect(pluginsPage(page)).toBeHidden();
   }
 });
 

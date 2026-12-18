@@ -18,6 +18,52 @@ export async function withRevision(
   return { ...session, revision };
 }
 
+type Kept<T> = Readonly<{ inputs: readonly unknown[]; value: Promise<T> }>;
+/** A store of what `make` gave for an object, by slot, while its inputs are
+ * the same objects: a read that finds a session unchanged hands it on as it
+ * is, rather than taking a revision of all its usage again. */
+export function revisions<T>() {
+  const kept = new WeakMap<object, Map<string, Kept<T>>>();
+  return (
+    owner: object,
+    slot: string,
+    inputs: readonly unknown[],
+    make: () => Promise<T>,
+  ): Promise<T> => {
+    const slots = kept.get(owner) ?? new Map<string, Kept<T>>();
+    kept.set(owner, slots);
+    const found = slots.get(slot);
+    if (
+      found?.inputs.length === inputs.length &&
+      found.inputs.every((input, index) => input === inputs[index])
+    )
+      return found.value;
+    const value = make();
+    const entry = { inputs, value };
+    slots.set(slot, entry);
+    // A failed one is made again next time.
+    value.catch(() => {
+      if (slots.get(slot) === entry) slots.delete(slot);
+    });
+    return value;
+  };
+}
+
+const withField = revisions<SessionUsage>();
+/** `session` with `field` set to `value` and its revision taken again. */
+const revisedWith = (
+  session: SessionUsage,
+  field: "wake" | "launcherSessionId",
+  value: string,
+) =>
+  withField(session, field, [value], () => {
+    const { revision: _revision, ...usage } = session;
+    return withRevision({
+      ...usage,
+      ...(field === "wake" ? { wake: value } : { launcherSessionId: value }),
+    });
+  });
+
 /** Runs each `work` once one of `places` is free. */
 export function limited(places: number) {
   let busy = 0;
@@ -49,9 +95,7 @@ export function withWakes(
   return Promise.all(
     sessions.map((session) => {
       const wake = wakes.get(session.id);
-      if (!wake) return session;
-      const { revision: _revision, ...usage } = session;
-      return withRevision({ ...usage, wake });
+      return wake ? revisedWith(session, "wake", wake) : session;
     }),
   );
 }
@@ -67,9 +111,9 @@ export function withLauncherSessionIds(
   return Promise.all(
     sessions.map((session) => {
       const launcherSessionId = ids.get(session.id);
-      if (!launcherSessionId) return session;
-      const { revision: _revision, ...usage } = session;
-      return withRevision({ ...usage, launcherSessionId });
+      return launcherSessionId
+        ? revisedWith(session, "launcherSessionId", launcherSessionId)
+        : session;
     }),
   );
 }

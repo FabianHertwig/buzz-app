@@ -11,6 +11,16 @@ import {
   PluginNavigationControls,
 } from "./NavigationControls";
 
+const plugin = (id: string, name: string): PluginInfo => ({
+  manifest: { id, name, apiVersion: 1 },
+  enabled: true,
+  source: "external",
+  revision: "1",
+  previous: null,
+  reloadable: true,
+  error: null,
+});
+
 it("opens plugin panels inline or from overflow and retires disabled contributions", async () => {
   const root = new Context();
   const runtime = new PluginRuntime(root, async ({ manifest }) => ({
@@ -32,15 +42,6 @@ it("opens plugin panels inline or from overflow and retires disabled contributio
     },
   }));
   const controls = new NavigationToolbarService(root);
-  const plugin = (id: string, name: string): PluginInfo => ({
-    manifest: { id, name, apiVersion: 1 },
-    enabled: true,
-    source: "external",
-    revision: "1",
-    previous: null,
-    reloadable: true,
-    error: null,
-  });
   const recent = plugin("tool-10", "Recently viewed");
   const broken = plugin("tool-2", "Broken plugin");
   const user = userEvent.setup();
@@ -103,6 +104,54 @@ it("opens plugin panels inline or from overflow and retires disabled contributio
     expect(
       screen.getByRole("button", { name: broken.manifest.name }),
     ).toBeTruthy();
+  } finally {
+    unmount();
+    await runtime.dispose();
+    await root.fiber.dispose();
+  }
+});
+
+it("keeps a panel closed when its control moves inline and then back to overflow", async () => {
+  const root = new Context();
+  const runtime = new PluginRuntime(root, async ({ manifest }) => ({
+    inject: ["navigationToolbar"],
+    apply(ctx) {
+      ctx.navigationToolbar?.register({
+        id: "panel",
+        title: manifest.name,
+        icon: <svg />,
+        content: () => <p>{manifest.name} panel</p>,
+      });
+    },
+  }));
+  const controls = new NavigationToolbarService(root);
+  const plugins = ["A", "B", "C", "D", "E"].map((name) =>
+    plugin(`tool-${name.toLowerCase()}`, name),
+  );
+  const room = createToolbarRoom();
+  room.measure(96, 32);
+  const user = userEvent.setup();
+  const { unmount } = render(
+    <PluginNavigationControls controls={controls} room={room} />,
+  );
+  try {
+    await act(async () => runtime.reconcile(plugins));
+    await user.click(
+      await screen.findByRole("button", { name: "More plugin controls" }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "C" }));
+    await screen.findByRole("dialog", { name: "C" });
+
+    await act(async () => runtime.reconcile(plugins.slice(1)));
+    await screen.findByRole("button", { name: "C" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "C" })).toBeNull(),
+    );
+
+    await act(async () => runtime.reconcile(plugins));
+    await screen.findByRole("button", { name: "A" });
+    expect(screen.queryByRole("button", { name: "C" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "C" })).toBeNull();
   } finally {
     unmount();
     await runtime.dispose();

@@ -24,6 +24,7 @@ it("carries scoped native hooks over guest stdio and retires callback URLs", asy
     readFile: async () => {
       throw new Error("No file read in this test");
     },
+    workingUntil: () => {},
     dispose: async () => {
       child?.stdin?.end();
       await exit;

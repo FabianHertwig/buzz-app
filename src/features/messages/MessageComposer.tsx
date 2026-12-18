@@ -70,7 +70,11 @@ import {
   markdownRanges,
 } from "./composer-document";
 import { useMessageEdit, lastEditableMessage } from "./useMessageEdit";
-import { editMentionText, messageEditText } from "./message-edit";
+import {
+  editMentionText,
+  messageEditDraft,
+  messageEditText,
+} from "./message-edit";
 import { MEDIA_TARGET_TAG, type ChannelMessage } from "../relay/contracts";
 import { useListedChannel } from "../relay/listed-channel";
 import { FileDropOverlay } from "./FileDropOverlay";
@@ -501,6 +505,8 @@ export type MessageComposerProps = {
     sendButton?: false;
     /** Below the composer's own limit when the host's payload is smaller. */
     maxLength?: number;
+    /** Hears while a send prepares, before it submits. */
+    onPending?: (pending: boolean) => void;
     /** `addressed`: the toolbar's agents, when they are held apart from the text. */
     submit: (
       draft: MentionDraft,
@@ -797,6 +803,8 @@ function Composer({
   const sendHeld = useRef(replyHeld);
   sendHeld.current = replyHeld;
   const [sending, setSending] = useState(false);
+  const onPending = submission?.onPending;
+  useEffect(() => onPending?.(sending), [onPending, sending]);
   const sendAttempt = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => sendAttempt.current?.abort(), []);
   useLayoutEffect(() => {
@@ -1422,14 +1430,14 @@ function Composer({
           ]),
         ]
       : pubkeys;
-  // Read at send time, as `addressed` is rendered. A reference addresses
-  // nobody, so it goes along with whoever the message is for.
-  const sendRecipients = () => {
-    const { text, recipients: typed } = valueRef.current;
-    return routing
+  /** Who a draft's send is for. A reference addresses nobody, so it goes
+   * along with whoever the message is for. */
+  const audienceOf = ({ text, recipients: typed }: MentionDraft) =>
+    routing
       ? soloAudience(text, typed, routed, (key) => !referenced(key)).recipients
       : typed;
-  };
+  // Read at send time, as `addressed` is rendered.
+  const sendRecipients = () => audienceOf(valueRef.current);
   const compactingNow = (
     recipients = sendRecipients().map((item) => item.pubkey),
   ) =>
@@ -1591,6 +1599,12 @@ function Composer({
   const [linkEdit, setLinkEdit] = useState<ComposerLinkEdit | null>(null);
   if (!active && linkEdit) setLinkEdit(null);
   const { enabled: markdownAsTyped } = useMarkdownAsTypedPreference();
+  // Editing reopens a message as typed: formatted, unless typed Markdown stays
+  // source text on this device.
+  const editDraft = (body: string) =>
+    markdownAsTyped
+      ? mentionDraft(body)
+      : messageEditDraft(body, submission?.maxLength ?? 16000);
   const [activeFormats, setActiveFormats] = useState<readonly ComposerFormat[]>(
     [],
   );
@@ -1807,7 +1821,7 @@ function Composer({
     (threadRootId
       ? []
       : (session.channels.window?.(channelId).rows ?? [])
-    ).filter((row) => !row.threadRootId);
+    ).filter((row) => !row.threadRootId || row.channelBroadcast);
   // A member not yet known to be an agent (say, an unloaded profile) is a
   // person: routing stays off and mentions in the text decide.
   const routing =
@@ -1845,6 +1859,27 @@ function Composer({
       : value.recipients.filter((person) => referenced(person.pubkey));
   const outsidePlace =
     place?.channelType === "dm" ? "DM" : solo ? "chat" : "channel";
+  /** Recipients the draft sends as references, so it names them without
+   * notifying them. */
+  const mutedRecipients =
+    outsidePlace !== "channel"
+      ? [
+          ...namedOnly.map((person) => person.pubkey),
+          ...(editing.target || submission ? [] : outside.muted),
+        ]
+      : editing.target || submission
+        ? undefined
+        : outside.muted;
+  /** Who the message notifies, so the draft draws their names as the sent
+   * message will: an edit keeps the recipients it was sent with, and a draft
+   * notifies whoever its send is for but the muted ones. */
+  const notified = editing.target
+    ? "mentions" in editing.target
+      ? editing.target.mentions
+      : []
+    : audienceOf(value)
+        .map((person) => person.pubkey)
+        .filter((key) => !mutedRecipients?.includes(key));
   const named = routing
     ? recipients.filter((person) => !referenced(person.pubkey))
     : recipients;
@@ -2601,9 +2636,7 @@ function Composer({
       value: valueRef.current,
       restore: input.current.checkpoint(),
     };
-    const next = mentionDraft(
-      editing.start(current, (body) => composerMarkdown(mentionDraft(body))),
-    );
+    const next = editing.start(current, editDraft);
     valueRef.current = next;
     updateDraft(next);
     input.current.reset(next);
@@ -2645,7 +2678,7 @@ function Composer({
         saveDraft: lease.save,
         cancelDraft: lease.cancel,
       });
-      const next = mentionDraft(body);
+      const next = editDraft(body);
       valueRef.current = next;
       updateDraft(next);
       input.current.reset(next);
@@ -2716,7 +2749,7 @@ function Composer({
         : text.endsWith(`\n\n${links}`)
           ? text.slice(0, -links.length - 2)
           : undefined;
-    const next = mentionDraft(caption ?? text);
+    const next = editDraft(caption ?? text);
     const at = item.sendAt ?? Math.floor(Date.now() / 1000);
     const kept = (name: string, marker?: string) =>
       item.message?.tags.find(
@@ -4105,7 +4138,81 @@ function Composer({
         throw new Error(
           "Only your available agents can be mentioned in Solo chats. Remove the unavailable recipient and retry.",
         );
+      // An agent only an earlier Buzz runs would not answer; offer it here
+      // first. In Solo, a name outside the chat that isn't one of your agents
+      // is only a reference, so it is never offered. Other submissions hand
+      // off as before: a tag there only refers to someone.
+      const chat = solo ? mentionChannel(session, channelId) : undefined;
+      const member = (key: string) => !!chat?.members?.includes(key);
+      const known = () => [
+        ...session.agentChoices.snapshot().identities,
+        ...(pickedAgents(session.agentChoices) ?? []),
+      ];
+      // Admission reads agents again before adding anyone outside the chat; a
+      // new chat's start only for a name it doesn't know. Read as it will, so
+      // the offer and the delivery agree on which names are yours.
+      if (
+        solo &&
+        capturedRecipients.some(
+          (person) =>
+            !member(person.pubkey) &&
+            (!submission ||
+              !known().some((agent) => agent.pubkey === person.pubkey)),
+        )
+      ) {
+        setSending(true);
+        await session.agentChoices.refresh();
+        attempt.signal.throwIfAborted();
+      }
+      const yours = known();
+      const lookup = oldAgents.find(
+        submission && !solo
+          ? []
+          : solo
+            ? capturedRecipients.filter(
+                (person) =>
+                  member(person.pubkey) ||
+                  yours.some((agent) => agent.pubkey === person.pubkey),
+              )
+            : capturedRecipients,
+      );
+      // The draft and its agents stay locked while the lookup reads.
+      if (lookup instanceof Promise) setSending(true);
+      let old = lookup instanceof Promise ? await lookup : lookup;
+      const notYours = (key: string) =>
+        !yours.some((agent) => agent.pubkey === key);
+      if (solo && !submission && old.some((agent) => notYours(agent.pubkey))) {
+        // Only the cached roster made these candidates; a fresh one decides.
+        const fresh = await session.channelWrites.refreshMembership(channelId);
+        attempt.signal.throwIfAborted();
+        old = old.filter(
+          (agent) =>
+            !notYours(agent.pubkey) || fresh.members?.includes(agent.pubkey),
+        );
+      }
+      let declinedImports: readonly string[] = [];
+      if (old.length) {
+        setSending(true);
+        setError(undefined);
+        const decision = await oldAgents.ask(
+          old,
+          attempt.signal,
+          () =>
+            valueRef.current === captured &&
+            sameAttachmentSelection(sendingFiles(), capturedAttachments) &&
+            permitted.current,
+        );
+        if (decision === null) return;
+        declinedImports = decision;
+      }
       if (submission) {
+        // The lookup yielded; an edited or stopped draft is not this send.
+        attempt.signal.throwIfAborted();
+        if (
+          valueRef.current !== captured ||
+          !sameAttachmentSelection(sendingFiles(), capturedAttachments)
+        )
+          return;
         // SoloDraft filters the captured choices against its final recipient set.
         submission.submit(
           captured,
@@ -4122,7 +4229,6 @@ function Composer({
       // Undo for the agents this send added, offered once the message is out.
       let announceAdded = (_id: string, _root: string) => {};
       let recipients = capturedRecipients.map((item) => item.pubkey);
-      let declinedImports: readonly string[] = [];
       if (soloConversation || ownSoloConversation) {
         admission.current = true;
         setAdmitting(true);
@@ -4131,23 +4237,6 @@ function Composer({
           fromPill,
         ));
       } else if (recipients.length) {
-        // An agent only an earlier Buzz runs would not answer; offer it here first.
-        const lookup = oldAgents.find(captured.recipients);
-        const old = lookup instanceof Promise ? await lookup : lookup;
-        if (old.length) {
-          setSending(true);
-          setError(undefined);
-          const decision = await oldAgents.ask(
-            old,
-            attempt.signal,
-            () =>
-              valueRef.current === captured &&
-              sameAttachmentSelection(sendingFiles(), capturedAttachments) &&
-              permitted.current,
-          );
-          if (decision === null) return;
-          declinedImports = decision;
-        }
         const channel = session.channels
           .list()
           .channels.find((item) => item.id === channelId);
@@ -5464,17 +5553,9 @@ function Composer({
                 channelId={channelId}
                 extensions={extensions}
                 emoji={emojiCatalog.entries}
-                muted={
-                  outsidePlace !== "channel"
-                    ? [
-                        ...namedOnly.map((person) => person.pubkey),
-                        ...(editing.target || submission ? [] : outside.muted),
-                      ]
-                    : editing.target || submission
-                      ? undefined
-                      : outside.muted
-                }
+                muted={mutedRecipients}
                 mutedPlace={outsidePlace}
+                notified={notified}
                 onRemoveMention={leadingCommands.removeMention}
                 onSemanticPaste={(data) => {
                   const reference = pastedForward(data);

@@ -1,4 +1,4 @@
-import { threadReference } from "./thread-reference";
+import { threadChannel, threadReference } from "./thread-reference";
 import type { LocalAgentSource } from "../agents/local-activity";
 // FOUNDATION: One relay session owns reads, local intent, delivery and shared views.
 import { mergeLegacyWorkspaces } from "./workspace-migration";
@@ -158,6 +158,7 @@ import {
 import { PRODUCT_FEEDBACK_KIND } from "./product-feedback";
 import { attemptEnded } from "./withdraw";
 import type { MediaSize, ReadTransport } from "./transport";
+import { createTimingSamples } from "./timing-samples";
 import type {
   LiveGlobal,
   LiveProvenance,
@@ -165,6 +166,7 @@ import type {
   LiveSubscription,
 } from "./live";
 import {
+  hasEventProof,
   hasTag,
   type ReadFilter,
   type RelayEvent,
@@ -193,6 +195,8 @@ import {
 } from "./thread-follows";
 import { createMessages, replyInvocationIntents } from "./messages";
 import { folderFallbackAdmissions } from "../agents/turn-folder-fallback";
+import { messageRoute } from "../agents/message-delivery-intent";
+import { messageAddressRegistrations } from "../agents/message-delivery-storage";
 import { createOwnerMentionStore } from "./owner-mentions";
 import { retryRead } from "./read-retry";
 import { foldMessages, messageAuthor } from "./fold";
@@ -304,6 +308,30 @@ function isOwnReadStateFilter(filter: ReadFilter, viewer: string | undefined) {
 }
 
 /** Compose once per relay/viewer. Plugins get one interface; the host owns disposal. */
+type AgentMessageAddress = Readonly<{
+  channel: string;
+  root?: string | undefined;
+  replyTo?: string | undefined;
+}>;
+
+function checkAgentMessageAddress(
+  { channel, root, replyTo }: AgentMessageAddress,
+  event: (id: string) => EventData | undefined,
+) {
+  if (!root) return replyTo ? "invalid" : "verified";
+  const inChannel = (item: EventData) =>
+    (item.kind === 9 || item.kind === 40002) && threadChannel(item) === channel;
+  const head = event(root);
+  if (head && (!inChannel(head) || threadReference(head))) return "invalid";
+  const parent = replyTo ? event(replyTo) : undefined;
+  if (
+    parent &&
+    (!inChannel(parent) || threadReference(parent)?.rootId !== root)
+  )
+    return "invalid";
+  return head && (!replyTo || parent) ? "verified" : "missing";
+}
+
 export function createRelaySession(
   transport: ReadTransport | null,
   options: ChannelStoreOptions & {
@@ -342,6 +370,17 @@ export function createRelaySession(
   let closed = false;
   // Thread views share the store's clock; thread() shadows `options`.
   const storeNow = options.now;
+  const activityMode = options.activityMode ?? activityV1Mode();
+  // Shadow timing reads clocks only when this session reports it.
+  const sampleTiming =
+    !!transport && activityMode !== "off" && !!options.shadowReports;
+  const foldTiming = createTimingSamples(sampleTiming, (listener) =>
+    notify(listener),
+  );
+  const publishTiming = createTimingSamples(sampleTiming, (listener) =>
+    notify(listener),
+  );
+  const sessionStartedAt = foldTiming.start();
   const storeCachedOnly = !!options.cachedOnly;
   const lifetime = new AbortController();
   let uploadLifetime = new AbortController();
@@ -636,6 +675,16 @@ export function createRelaySession(
   }
   function retainedEvent(id: string) {
     return retainedThreadEvent(id) ?? retainedChannelEvent(id);
+  }
+  function localAgentAddressEvent(id: string) {
+    return recent.peek(id)?.event ?? retainedEvent(id) ?? unread.event(id);
+  }
+  function provenAgentAddressEvent(id: string) {
+    const event = localAgentAddressEvent(id);
+    if (event && hasEventProof(event)) return event;
+    // A new thread can be bound before its signed root comes back from the relay.
+    const signed = rawLocal().find(({ event }) => event.id === id)?.signed;
+    if (signed && hasEventProof(signed)) return signed;
   }
   const canReadRemote = (id: string) =>
     !options.cachedOnly && canAccess(id) && !channels.queries.get?.(id)?.cached;
@@ -1727,6 +1776,8 @@ export function createRelaySession(
           relayAuthor: transport.relayAuthor,
           archiveAuthority: transport.archiveAuthority,
           channelIdentity: transport.channelIdentity,
+          membershipAuthority: transport.membershipAuthority,
+          relayCommunity: transport.readState?.communityId,
           ...(transport.liveLag !== undefined
             ? { liveLag: transport.liveLag }
             : {}),
@@ -1952,6 +2003,185 @@ export function createRelaySession(
   const readScope = transport
     ? transportPartition(transport)
     : relayPartition("offline", "");
+  const addressRegistration =
+    !!transport && !options.cachedOnly && typeof indexedDB !== "undefined";
+
+  function canRegisterMessageAddress(channel: string) {
+    if (closed || revoking || cacheClearing || options.cachedOnly) return false;
+    if (channels.queries.revoked?.(channel)) return false;
+    const summary = channels.queries.get?.(channel);
+    return (
+      !!summary &&
+      !summary.cached &&
+      !summary.metadataCached &&
+      !summary.pending &&
+      !summary.metadataPending &&
+      !summary.archived &&
+      (summary.channelType === "stream" || summary.channelType === "forum") &&
+      canAccess(channel)
+    );
+  }
+
+  async function recoverMessageAddress(
+    route: AgentMessageAddress,
+    signal: AbortSignal,
+    requireProof = false,
+  ) {
+    const lookup = requireProof
+      ? provenAgentAddressEvent
+      : localAgentAddressEvent;
+    const { channel, root, replyTo } = route;
+    const known = new Map(
+      [root, replyTo].flatMap((id) => {
+        const event = id && lookup(id);
+        return event ? [[event.id, event] as const] : [];
+      }),
+    );
+    const local = checkAgentMessageAddress(route, (id) => known.get(id));
+    if (local !== "missing") return local;
+    const ids = [root, replyTo].filter(
+      (id): id is string => !!id && !known.has(id),
+    );
+    const events = await relayRead(
+      [
+        {
+          kinds: [9, 40002],
+          "#h": [channel],
+          ids,
+          limit: ids.length,
+          consistency: "strong",
+        },
+      ],
+      { signal, priority: "background" },
+    );
+    signal.throwIfAborted();
+    for (const event of events) {
+      if (ids.includes(event.id) && (!requireProof || hasEventProof(event)))
+        known.set(event.id, event);
+    }
+    return checkAgentMessageAddress(route, (id) => known.get(id));
+  }
+
+  const addressRecoveryWaitingForChannel = new Map<string, number>();
+  let addressRecoveryAfterReconnect = false;
+  let addressRecoveryConnection = 0;
+  async function recoverRegisteredAddresses() {
+    const journal = messageAddressRegistrations();
+    const registrations = await journal.addressRecoveries(readScope);
+    addressRecoveryWaitingForChannel.clear();
+    addressRecoveryAfterReconnect = false;
+    for (const registration of registrations) {
+      if (closed) return;
+      const { route, expiresAt } = registration;
+      const { channel } = route;
+      const epoch = accessEpoch;
+      const current = () => !closed && epoch === accessEpoch;
+      if (expiresAt <= Date.now() || channels.queries.revoked?.(channel)) {
+        await journal.settleAddressRecovery(
+          readScope,
+          registration,
+          false,
+          current,
+        );
+        continue;
+      }
+      const waitForChannel = () => {
+        const previous = addressRecoveryWaitingForChannel.get(channel) ?? 0;
+        addressRecoveryWaitingForChannel.set(
+          channel,
+          Math.max(previous, expiresAt),
+        );
+      };
+      if (!canRegisterMessageAddress(channel)) {
+        waitForChannel();
+        continue;
+      }
+      const connection = addressRecoveryConnection;
+      const proof = await finiteRead(
+        [{ "#h": [channel], limit: 1 }],
+        {
+          // The reader owns distinct deadlines for queueing and dispatch.
+          signal: AbortSignal.timeout(Math.max(0, expiresAt - Date.now())),
+        },
+        (signal) => {
+          if (!current() || !canRegisterMessageAddress(channel))
+            throw new DOMException(
+              "Stale message address recovery",
+              "AbortError",
+            );
+          return recoverMessageAddress(route, signal, true);
+        },
+      ).catch(() => undefined);
+      if (!canRegisterMessageAddress(channel)) {
+        waitForChannel();
+        continue;
+      }
+      if (proof !== undefined && current())
+        await journal.settleAddressRecovery(
+          readScope,
+          registration,
+          proof === "verified",
+          () => current() && canRegisterMessageAddress(channel),
+        );
+      // Unrelated access changes retire reads for the whole session. A still
+      // eligible destination can recover with the new epoch on this connection.
+      if (epoch !== accessEpoch) scheduleAddressRecovery();
+      else if (proof === undefined) {
+        if (addressRecoveryConnection !== connection) scheduleAddressRecovery();
+        else addressRecoveryAfterReconnect = true;
+      }
+    }
+  }
+
+  let addressRecoveryScheduled = false;
+  let addressRecoveryRunning = false;
+  function scheduleAddressRecovery() {
+    if (closed || addressRecoveryScheduled) return;
+    addressRecoveryScheduled = true;
+    if (addressRecoveryRunning) return;
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      addressRecoveryScheduled = false;
+      addressRecoveryRunning = true;
+      void recoverRegisteredAddresses()
+        .catch(() => {})
+        .finally(() => {
+          addressRecoveryRunning = false;
+          if (addressRecoveryScheduled) {
+            addressRecoveryScheduled = false;
+            scheduleAddressRecovery();
+          }
+        });
+    }, 0);
+    timers.add(timer);
+  }
+
+  async function registerMessageAddress(input: AgentMessageAddress) {
+    let route: Required<AgentMessageAddress>;
+    try {
+      const { channel, root, replyTo } = messageRoute({
+        channel: input.channel,
+        root: input.root,
+        replyTo: input.replyTo,
+      });
+      route = { channel, root, replyTo };
+    } catch {
+      return "unavailable" as const;
+    }
+    if (!route.root || !canRegisterMessageAddress(route.channel))
+      return "unavailable" as const;
+    const proof = checkAgentMessageAddress(route, provenAgentAddressEvent);
+    if (proof === "invalid") return "unavailable" as const;
+    const epoch = accessEpoch;
+    const result = await messageAddressRegistrations().registerAddress(
+      readScope,
+      route,
+      proof === "verified",
+      () => epoch === accessEpoch && canRegisterMessageAddress(route.channel),
+    );
+    if (result === "needs-recovery") scheduleAddressRecovery();
+    return result;
+  }
   const readStorage =
     options.readStateStorage ??
     browserReadStateStorage(readScope, transport?.viewer ?? "");
@@ -1968,6 +2198,7 @@ export function createRelaySession(
     broadcastName: transport?.readState
       ? `buzz-read-state:${readScope}`
       : undefined,
+    publishTiming,
   });
   // Synced follow choices share the read-state journal and publisher lock;
   // the device-local store is only the one-time legacy import.
@@ -2001,6 +2232,7 @@ export function createRelaySession(
       : {}),
     notify,
     follows: threadFollows,
+    foldTiming,
   });
   threadRoot = unread.threadRoot;
   retainedQuiet = unread.agentQuiet;
@@ -2033,7 +2265,6 @@ export function createRelaySession(
   // The relay's read state, when this build enables it (`activityV1Mode`) and
   // the relay serves `/buzz/v1`. Marks stay held until the NIP-RS carryover
   // settles. Otherwise unchanged.
-  const activityMode = options.activityMode ?? activityV1Mode();
   const relayActivity =
     transport?.activityApi && activityMode !== "off"
       ? createActivityStore({
@@ -2506,8 +2737,9 @@ export function createRelaySession(
               ? error.message
               : "Mention rejected before dispatch",
           );
+    let verified: string | undefined;
     try {
-      await preflightMentions(event, signal, waits);
+      verified = await preflightMentions(event, signal, waits);
     } catch (error) {
       throw rejected(error);
     }
@@ -2518,6 +2750,18 @@ export function createRelaySession(
           generation !== liveGeneration ||
           epoch !== accessEpoch ||
           cleared !== cacheClearEpoch
+        )
+          throw new PublishDeferred(MEMBERSHIP_MOVED);
+        // The signer the preflight verified must still be the settled one:
+        // metadata naming another authority puts the channel in transition
+        // without revoking access, and the members held then are no answer.
+        const channelId = event.tags.find(([name]) => name === "h")?.[1];
+        const now = channelId
+          ? channels.queries.membership?.(channelId)
+          : undefined;
+        if (
+          verified !== undefined &&
+          (now?.signer !== verified || now.status !== "settled")
         )
           throw new PublishDeferred(MEMBERSHIP_MOVED);
         validateMentionEvent(event);
@@ -2534,7 +2778,7 @@ export function createRelaySession(
     event: EventData,
     signal?: AbortSignal,
     waits = false,
-  ) {
+  ): Promise<string | undefined> {
     validateMentionEvent(event);
     if (event.kind !== 9 || !event.tags.some(([name]) => name === "p")) return;
     if (!transport) throw new Error("Relay is unavailable");
@@ -2543,60 +2787,122 @@ export function createRelaySession(
     const epoch = accessEpoch;
     const generation = liveGeneration;
     const cleared = cacheClearEpoch;
-    const events = await requests
-      .readMentionRoster(
-        {
-          kinds: [39002],
-          consistency: "strong",
-          authors: [transport.relayAuthor],
-          "#d": [channelId],
-          limit: 1,
-        },
-        waits ? "background" : "foreground",
-        signal,
+    // NIP-MA: the roster is the signer's whose chain discovery reached, once it
+    // has caught up. A list applied below can move the chain (a handoff names
+    // the next authority), so the check repeats against the signer it moved
+    // to: the handoff list says who was a member before, not now.
+    for (let attempt = 0; ; attempt++) {
+      const signer = await settledSigner(channelId, signal, waits);
+      const events = await requests
+        .readMentionRoster(
+          {
+            kinds: [39002],
+            consistency: "strong",
+            authors: [signer],
+            "#d": [channelId],
+            limit: 1,
+          },
+          waits ? "background" : "foreground",
+          signal,
+        )
+        .catch((error: unknown) => {
+          if (!waits || closed || signal?.aborted || !isTransientFailure(error))
+            throw error;
+          throw new PublishDeferred(
+            error instanceof Error ? error.message : "Relay read failed",
+          );
+        });
+      signal?.throwIfAborted();
+      if (
+        closed ||
+        epoch !== accessEpoch ||
+        generation !== liveGeneration ||
+        cleared !== cacheClearEpoch
       )
-      .catch((error: unknown) => {
-        if (!waits || closed || signal?.aborted || !isTransientFailure(error))
-          throw error;
-        throw new PublishDeferred(
-          error instanceof Error ? error.message : "Relay read failed",
+        throw new PublishDeferred(MEMBERSHIP_MOVED);
+      // Transport verifies signatures. Require positive evidence at this exact
+      // authority/coordinate; an empty or failed read is unknown, never permission.
+      const roster = events[0];
+      const coordinates = roster?.tags.filter(([name]) => name === "d");
+      if (
+        events.length !== 1 ||
+        !roster ||
+        roster.kind !== 39002 ||
+        roster.pubkey !== signer ||
+        !hasTag(roster, "d", channelId) ||
+        coordinates?.length !== 1 ||
+        coordinates[0]?.length !== 2
+      )
+        throw new Error(
+          "Could not verify current channel membership; refresh and retry",
         );
-      });
-    signal?.throwIfAborted();
-    if (
-      closed ||
-      epoch !== accessEpoch ||
-      generation !== liveGeneration ||
-      cleared !== cacheClearEpoch
-    )
-      throw new PublishDeferred(MEMBERSHIP_MOVED);
-    // Transport verifies signatures. Require positive evidence at this exact
-    // authority/coordinate; an empty or failed read is unknown, never permission.
-    const roster = events[0];
-    const coordinates = roster?.tags.filter(([name]) => name === "d");
-    if (
-      events.length !== 1 ||
-      !roster ||
-      roster.kind !== 39002 ||
-      roster.pubkey !== transport.relayAuthor ||
-      !hasTag(roster, "d", channelId) ||
-      coordinates?.length !== 1 ||
-      coordinates[0]?.length !== 2
-    )
-      throw new Error(
-        "Could not verify current channel membership; refresh and retry",
-      );
-    accept([roster]);
-    validateMentionEvent(event); // A newer live removal beats an older read result.
-    if (
-      !hasTag(roster, "p", transport.viewer) ||
-      event.tags.some(
-        ([name, key]) => name === "p" && !hasTag(roster, "p", key ?? ""),
+      accept([roster]);
+      // The answer comes first: applying a handoff replaces the members held
+      // with a list that is no longer current, so recipients are not judged
+      // by it until the chain says whose list is.
+      const now = channels.queries.membership?.(channelId);
+      if (now && (now.signer !== signer || now.status !== "settled")) {
+        // The list moved the chain, or the signer's own list is still owed.
+        if (attempt >= MENTION_HOPS)
+          throw new PublishDeferred(MEMBERSHIP_MOVED);
+        continue;
+      }
+      validateMentionEvent(event); // A newer live removal beats an older read result.
+      // The recipients are judged by the roster discovery holds after applying
+      // this response, never the raw one: a list discovery refused already put
+      // the channel in transition above.
+      const held = channels.appliedRoster(channelId);
+      if (!held || held.pubkey !== signer)
+        throw new PublishDeferred(
+          "Could not verify current channel membership; refresh and retry",
+        );
+      if (
+        !hasTag(held, "p", transport.viewer) ||
+        event.tags.some(
+          ([name, key]) => name === "p" && !hasTag(held, "p", key ?? ""),
+        )
       )
-    )
-      throw new Error(
-        "A selected recipient is no longer a channel member; remove them or refresh membership",
+        throw new Error(
+          "A selected recipient is no longer a channel member; remove them or refresh membership",
+        );
+      return now ? signer : undefined;
+    }
+  }
+  const MENTION_HOPS = 4;
+  /** The key to ask for this channel's roster: the signer discovery's chain
+   * reached, after following the chain to what the relay says. A channel
+   * still in transition has no answer: the check defers. */
+  async function settledSigner(
+    channelId: string,
+    signal: AbortSignal | undefined,
+    waits: boolean,
+  ) {
+    const queries = channels.queries;
+    if (!queries.membership)
+      return (
+        queries.get?.(channelId)?.membershipAuthority ??
+        transport?.relayAuthor ??
+        ""
       );
+    if (queries.membership(channelId)?.status !== "settled")
+      await queries
+        .settleMembership?.([channelId], {
+          ...(signal ? { signal } : {}),
+          consistency: "strong",
+        })
+        .catch((error: unknown) => {
+          if (!waits || closed || signal?.aborted || !isTransientFailure(error))
+            throw error;
+          throw new PublishDeferred(
+            error instanceof Error ? error.message : "Relay read failed",
+          );
+        });
+    const answer = queries.membership(channelId);
+    if (answer?.status !== "settled")
+      throw new PublishDeferred(
+        "Channel membership is changing; refresh and retry",
+      );
+    return answer.signer;
   }
   const channelWrites = createChannelWrites(
     writes?.outbox,
@@ -2646,6 +2952,7 @@ export function createRelaySession(
     { read: (filters, settings) => readVerified(filters, settings, false) },
     transport?.channelIdentity === true,
     transport?.memberAdministration,
+    transport?.membershipAuthority === true,
   );
   startingChannel = (id) => channelWrites.starting(id);
   cancelPendingRosterReads = channelWrites.cancelPendingRosterReads;
@@ -3590,7 +3897,11 @@ export function createRelaySession(
   const stopLiveRecovery = live.subscribe(() => {
     const connected = live.snapshot().status === "connected";
     // The live layer owns its own reconnect recovery; retry the rest.
-    if (connected && !liveWasConnected) recovery?.retryNow(liveRecovery);
+    if (connected && !liveWasConnected) {
+      recovery?.retryNow(liveRecovery);
+      addressRecoveryConnection++;
+      if (addressRecoveryAfterReconnect) scheduleAddressRecovery();
+    }
     liveWasConnected = connected;
   });
   function ownsMessages(messages: object): boolean {
@@ -4230,13 +4541,10 @@ export function createRelaySession(
       {
         channel,
         root,
-        replyTo,
       }: Readonly<{
         channel: string;
         root?: string | undefined;
-        replyTo?: string | undefined;
       }>,
-      admission?: true,
     ): "allowed" | "denied" | "unknown" {
       if (closed || revoking || cacheClearing || options.cachedOnly)
         return "unknown";
@@ -4266,26 +4574,18 @@ export function createRelaySession(
         !["owner", "admin", "member", "bot"].includes(entries[0]?.[3] ?? "")
       )
         return "denied";
-      if (!root) return summary.channelType === "forum" ? "denied" : "allowed";
-      // A committed root/parent proof names immutable signed events. They need
-      // not still be in the history cache after restarting the app.
-      if (!admission) return "allowed";
-      const event = (id: string) =>
-        recent.peek(id)?.event ?? retainedEvent(id) ?? unread.event(id);
-      const inChannel = (item: EventData) =>
-        (item.kind === 9 || item.kind === 40002) &&
-        item.tags.filter(([name]) => name === "h").length === 1 &&
-        item.tags.some(([name, id]) => name === "h" && id === channel);
-      const head = event(root);
-      if (!head) return "unknown";
-      if (!inChannel(head) || threadReference(head)) return "denied";
-      if (!replyTo) return "allowed";
-      const parent = event(replyTo);
-      if (!parent) return "unknown";
-      return inChannel(parent) && threadReference(parent)?.rootId === root
-        ? "allowed"
-        : "denied";
+      return !root && summary.channelType === "forum" ? "denied" : "allowed";
     },
+    agentMessageAddress(route: AgentMessageAddress) {
+      return checkAgentMessageAddress(route, localAgentAddressEvent);
+    },
+    recoverAgentMessageAddress: (
+      route: AgentMessageAddress,
+      signal: AbortSignal,
+    ) => recoverMessageAddress(route, signal),
+    /** Saves exact thread proof for later sends in this account and community.
+     * This uses local history first and grants no posting permission. */
+    ...(addressRegistration ? { registerMessageAddress } : {}),
     /** An owned bounded thread reader. Dispose on close; the session retains access/lifetime authority. */
     thread(
       channelId: string,
@@ -5310,6 +5610,63 @@ export function createRelaySession(
       subscribeMuted: (listener) =>
         sidebarPreferences.queries.subscribe(listener),
     });
+  const isBadgeReady = () => {
+    const list = channels.queries.list();
+    if (
+      list.status !== "ready" ||
+      list.coverage === "partial" ||
+      list.rosterAsOf === undefined
+    )
+      return false;
+    if (list.channels.some((channel) => channel.metadataPending)) return false;
+    const pref = sidebarPreferences.queries.snapshot();
+    return (
+      (pref.status === "ready" && !pref.cached) || pref.status === "unsupported"
+    );
+  };
+  /** Session-clock ms until each source synced and the badge's member list
+   * and preferences loaded; set once. */
+  let relayReadyMs: number | undefined;
+  let nipRsReadyMs: number | undefined;
+  const latchReady = () => {
+    const pending =
+      nipRsReadyMs === undefined ||
+      (relayActivity !== undefined && relayReadyMs === undefined);
+    if (!pending || !isBadgeReady()) return false;
+    const now = foldTiming.since(sessionStartedAt);
+    const rs = reads.snapshot();
+    const before = [relayReadyMs, nipRsReadyMs];
+    if (rs.capability === "unsupported" || rs.completeness !== "unknown")
+      nipRsReadyMs ??= now;
+    if (relayActivity?.healthSnapshot().firstReadyKind) relayReadyMs ??= now;
+    return before[0] !== relayReadyMs || before[1] !== nipRsReadyMs;
+  };
+  const shadowTiming = () => {
+    latchReady();
+    return {
+      ...(relayReadyMs !== undefined ? { relayReadyMs } : {}),
+      ...(nipRsReadyMs !== undefined ? { nipRsReadyMs } : {}),
+      nipRsCalcSamples: foldTiming.samples(),
+      nipRsPublishSamples: publishTiming.samples(),
+    };
+  };
+  /** Readiness tells at once; samples arrive later, coalesced. */
+  const subscribeShadowTiming = (listener: () => void) => {
+    const ready = () => {
+      if (latchReady()) listener();
+    };
+    const stops = [
+      foldTiming.subscribe(listener),
+      publishTiming.subscribe(listener),
+      reads.subscribe(ready),
+      ...(relayActivity ? [relayActivity.subscribe(ready)] : []),
+      channels.queries.subscribeList(ready, { traffic: false }),
+      sidebarPreferences.queries.subscribe(ready),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  };
   const shadowComparer =
     relayActivity && activityMode !== "off"
       ? createShadowComparer({
@@ -5352,22 +5709,7 @@ export function createRelaySession(
             channels.queries.subscribeList(listener, { traffic: false }),
           subscribePreferences: (listener) =>
             sidebarPreferences.queries.subscribe(listener),
-          badgeReady: () => {
-            const list = channels.queries.list();
-            if (
-              list.status !== "ready" ||
-              list.coverage === "partial" ||
-              list.rosterAsOf === undefined
-            )
-              return false;
-            if (list.channels.some((channel) => channel.metadataPending))
-              return false;
-            const pref = sidebarPreferences.queries.snapshot();
-            return (
-              (pref.status === "ready" && !pref.cached) ||
-              pref.status === "unsupported"
-            );
-          },
+          badgeReady: isBadgeReady,
           ...(options.badgeGates && transport?.viewer && transport.scope
             ? (() => {
                 const gates = options.badgeGates;
@@ -5403,11 +5745,15 @@ export function createRelaySession(
           relayActivity && shadowComparer
             ? {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: relayActivity.relayStatus,
                   carryover: relayActivity.isCarried ? "done" : "held",
                   summary: shadowComparer.snapshot(),
                   health: relayActivity.healthSnapshot(),
+                  timing: shadowTiming(),
                   recentMismatches: shadowComparer.recentMismatches(),
                 }),
                 subscribe: (listener) => {
@@ -5430,20 +5776,26 @@ export function createRelaySession(
                     listener();
                   });
                   const stopComparer = shadowComparer.subscribe(listener);
+                  const stopTiming = subscribeShadowTiming(listener);
                   return () => {
                     stopStore();
                     stopComparer();
+                    stopTiming();
                   };
                 },
               }
             : {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: "unsupported",
                   carryover: "held",
                   summary: emptyShadowSummary(),
+                  timing: shadowTiming(),
                 }),
-                subscribe: () => () => {},
+                subscribe: subscribeShadowTiming,
               },
         )
       : undefined;
@@ -5451,6 +5803,8 @@ export function createRelaySession(
     "abort",
     () => {
       stopShadowReport?.();
+      foldTiming.dispose();
+      publishTiming.dispose();
       shadowComparer?.dispose();
       relayBinding?.dispose();
     },
@@ -6037,6 +6391,29 @@ export function createRelaySession(
   const stopInterests = channels.queries.subscribeList(updateInterests, {
     traffic: false,
   });
+  let addressRecoveryStarted = false;
+  const stopAddressRecovery = addressRegistration
+    ? channels.queries.subscribeList(
+        () => {
+          if (
+            !addressRecoveryStarted &&
+            channels.queries.list().status === "ready"
+          ) {
+            addressRecoveryStarted = true;
+            scheduleAddressRecovery();
+          }
+          for (const [channel, expiresAt] of addressRecoveryWaitingForChannel) {
+            if (expiresAt <= Date.now())
+              addressRecoveryWaitingForChannel.delete(channel);
+            else if (canRegisterMessageAddress(channel)) {
+              addressRecoveryWaitingForChannel.delete(channel);
+              scheduleAddressRecovery();
+            }
+          }
+        },
+        { traffic: false },
+      )
+    : undefined;
   updateInterests();
   refreshChannelActivity();
 
@@ -6127,6 +6504,7 @@ export function createRelaySession(
       details.dispose();
       memberAdministration.dispose();
       stopInterests();
+      stopAddressRecovery?.();
       stopHintGuard();
       stopWarmPreferences();
       for (const view of [...artifactSyncs]) view.dispose();

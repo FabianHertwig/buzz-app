@@ -18,7 +18,10 @@ import { AttachmentView } from "../conversation/AttachmentView";
 import { ComposerAttachmentViewer } from "./ComposerAttachmentViewer";
 import { UPLOAD_FAILURES } from "../relay/attachments";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: () => true,
+  invoke: vi.fn(async () => null),
+}));
 
 function voiceRenderers() {
   let renderer!: AttachmentRenderer;
@@ -322,40 +325,60 @@ it("does not fall back to an untrusted original when canonical media cannot be r
   expect(create).not.toHaveBeenCalled();
 });
 
-it("hands retry focus to an audio draft's player and falls back when it cannot play", async () => {
-  const file = new File(["mp3"], "Take.mp3", { type: "audio/mpeg" });
-  const props = {
-    disabled: false,
-    retry: vi.fn(),
-    remove: vi.fn(),
-    media: () => undefined,
-  };
-  const { container, rerender } = render(
-    <ComposerAttachments
-      {...props}
-      items={[{ id: "take", file, status: "error", error: "Upload failed." }]}
-    />,
-  );
-  const retryButton = screen.getByRole("button", { name: "Retry Take.mp3" });
-  act(() => retryButton.focus());
-  fireEvent.click(retryButton);
-  rerender(
-    <ComposerAttachments
-      {...props}
-      items={[{ id: "take", file, status: "queued" }]}
-    />,
-  );
-  await waitFor(() =>
-    expect(document.activeElement).toBe(
-      screen.getByRole("button", { name: "Play Take.mp3" }),
-    ),
-  );
-  const audio = container.querySelector("audio");
-  assert(audio);
-  fireEvent.error(audio);
-  expect(screen.queryByRole("button", { name: "Play Take.mp3" })).toBeNull();
-  expect(screen.getByRole("button", { name: "Preview Take.mp3" })).toBeTruthy();
-});
+it.each(["Retry", "Repair"])(
+  "hands %s focus to an audio draft's player and falls back when it cannot play",
+  async (action) => {
+    const file = new File(["mp3"], "Take.mp3", { type: "audio/mpeg" });
+    if (action === "Repair")
+      vi.spyOn(file, "slice").mockReturnValue({
+        arrayBuffer: async () => new ArrayBuffer(0),
+      } as Blob);
+    const props = {
+      disabled: false,
+      retry: vi.fn(),
+      remove: vi.fn(),
+      media: () => undefined,
+    };
+    const { container, rerender } = render(
+      <ComposerAttachments
+        {...props}
+        items={[
+          {
+            id: "take",
+            file,
+            status: "error",
+            error: "Upload failed.",
+            encoderIssue: action === "Repair" ? "broken_ffmpeg" : undefined,
+          },
+        ]}
+      />,
+    );
+    const retryButton = screen.getByRole("button", {
+      name: action === "Repair" ? "Repair for Take.mp3" : "Retry Take.mp3",
+    });
+    act(() => retryButton.focus());
+    fireEvent.click(retryButton);
+    await waitFor(() => expect(props.retry).toHaveBeenCalledWith("take"));
+    rerender(
+      <ComposerAttachments
+        {...props}
+        items={[{ id: "take", file, status: "queued" }]}
+      />,
+    );
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: "Play Take.mp3" }),
+      ),
+    );
+    const audio = container.querySelector("audio");
+    assert(audio);
+    fireEvent.error(audio);
+    expect(screen.queryByRole("button", { name: "Play Take.mp3" })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Preview Take.mp3" }),
+    ).toBeTruthy();
+  },
+);
 
 it("keeps an audio draft playing its local file when the upload lands", () => {
   const file = new File(["mp3"], "Take.mp3", { type: "audio/mpeg" });

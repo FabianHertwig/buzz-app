@@ -1,4 +1,5 @@
 import { type Mock, vi } from "vitest";
+import { createHash } from "node:crypto";
 // A stand-in for the `claude` binary's stream-json protocol, and the
 // plugin's native steps run for real, for tests.
 import {
@@ -420,7 +421,21 @@ export function fsHost(home: string): NativeHost {
     envPresent: async () => false,
     readFile: async (path, { cwd } = {}) =>
       new Uint8Array(readFileSync(resolve(expand(cwd ?? "~"), expand(path)))),
-    readFilePage: async (path, start, end) => {
+    readFilePage: async (path, start, end, verifiedPrefix) => {
+      if (verifiedPrefix !== undefined) {
+        const file = readFileSync(path);
+        const hash = createHash("sha256").update(file.subarray(0, start));
+        if (hash.copy().digest("hex") !== verifiedPrefix)
+          throw new Error("Transcript prefix changed");
+        const bytes = file.subarray(start, end);
+        return {
+          bytes,
+          size: file.length,
+          prefixSha256: hash
+            .update(bytes.subarray(0, bytes.lastIndexOf(10) + 1))
+            .digest("hex"),
+        };
+      }
       const fd = openSync(path, "r");
       try {
         const bytes = Buffer.alloc(end - start);

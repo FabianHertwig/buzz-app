@@ -176,6 +176,8 @@ export type ToolServer = (
   contextTokens?: number,
   /** The serving session's pinned snapshot, when its sessions pin one. */
   pinned?: unknown,
+  /** The serving work can distinguish normal completion from cancellation. */
+  normalCompletionReason?: string,
 ) => Promise<unknown>;
 
 /** The provider, model and thinking level a session's turns run on; empty is

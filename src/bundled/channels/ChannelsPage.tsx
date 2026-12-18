@@ -173,6 +173,7 @@ import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import {
   useChannelList,
+  sameRosterChannel,
   useChannelRoster,
   useRelayConnection,
 } from "../../features/relay/react";
@@ -241,6 +242,7 @@ export function ChannelsPage({
   archive,
   read,
   membership,
+  communityInvites,
   seen,
   focus,
   claimsMessageLinks,
@@ -253,6 +255,9 @@ export function ChannelsPage({
   communities?: CommunityReader | undefined;
   /** The viewer's community role, for the auto-join switch in Channel settings. */
   membership?: CommunityMembership | undefined;
+  /** The community's Membership settings exist to open, so Share access can
+   * point its owners and admins there. */
+  communityInvites?: boolean | undefined;
   relay: RelayData;
   navigation?: PageNavigation | undefined;
   navigator: Navigation;
@@ -425,6 +430,7 @@ export function ChannelsPage({
           agents={agents}
           communities={communities}
           membership={membership}
+          communityInvites={communityInvites}
           seen={seen}
           claimsMessageLinks={claimsMessageLinks}
           claimsThreadOpens={claimsThreadOpens}
@@ -441,6 +447,8 @@ function LiveNewMessage(
   const { channels } = useChannelList(props.session.channels);
   return <NewMessage {...props} channels={channels} />;
 }
+
+const subscribeNever = () => () => {};
 
 function ChannelWorkspace({
   extensions,
@@ -460,6 +468,7 @@ function ChannelWorkspace({
   read,
   focus,
   membership,
+  communityInvites,
   seen,
   claimsMessageLinks,
   claimsThreadOpens,
@@ -468,6 +477,9 @@ function ChannelWorkspace({
   chatMenus?: Conversation["chatMenus"] | undefined;
   agents?: Agents | undefined;
   membership?: CommunityMembership | undefined;
+  /** The community's Membership settings exist to open, so Share access can
+   * point its owners and admins there. */
+  communityInvites?: boolean | undefined;
   companion?: ReactNode;
   communities?: CommunityReader | undefined;
   scope: string;
@@ -704,18 +716,63 @@ function ChannelWorkspace({
     !!draft ||
     (navigation?.target.kind === "page" &&
       navigation.target.route?.params === "empty");
+  const listedDestination =
+    !emptyDestination && destinationChannel
+      ? (channels.find((channel) => channel.id === destinationChannel) ??
+        // The sidebar omits some joined channels that can still be opened.
+        list.channels.find((channel) => channel.id === destinationChannel))
+      : undefined;
+  const previewChannelId = emptyDestination
+    ? undefined
+    : destinationChannel
+      ? !listedDestination && previewAvailable
+        ? destinationChannel
+        : undefined
+      : !navigation
+        ? visiblePreviewChannel
+        : undefined;
+  // Unlisted public previews are excluded from the joined roster, so subscribe
+  // to that preview's own metadata while it is open (e.g. an admin archiving it).
+  // `channels.get` allocates a fresh summary on each call, so cache the last
+  // snapshot by non-activity roster equality for useSyncExternalStore stability.
+  const lastPreview = useRef<
+    | {
+        queries: RelaySession["channels"];
+        id: string;
+        summary: ChannelSummary | undefined;
+      }
+    | undefined
+  >(undefined);
+  const readPreview = useCallback(() => {
+    if (!previewChannelId) return undefined;
+    const next = queries.channels.get?.(previewChannelId);
+    const prior = lastPreview.current;
+    if (
+      prior?.queries === queries.channels &&
+      prior.id === previewChannelId &&
+      (prior.summary === next ||
+        (prior.summary !== undefined &&
+          next !== undefined &&
+          sameRosterChannel(prior.summary, next)))
+    )
+      return prior.summary;
+    lastPreview.current = {
+      queries: queries.channels,
+      id: previewChannelId,
+      summary: next,
+    };
+    return next;
+  }, [queries.channels, previewChannelId]);
+  const previewChannel = useSyncExternalStore(
+    previewChannelId ? queries.channels.subscribeList : noSubscribe,
+    readPreview,
+    readPreview,
+  );
   const requestedDestination = emptyDestination
     ? undefined
     : destinationChannel
-      ? (channels.find((channel) => channel.id === destinationChannel) ??
-        // The sidebar omits some joined channels that can still be opened.
-        list.channels.find((channel) => channel.id === destinationChannel) ??
-        (previewAvailable
-          ? queries.channels.get?.(destinationChannel)
-          : undefined))
-      : ((!navigation && visiblePreviewChannel
-          ? queries.channels.get?.(visiblePreviewChannel)
-          : undefined) ??
+      ? (listedDestination ?? previewChannel)
+      : (previewChannel ??
         channels.find((channel) => channel.id === selected) ??
         // A computed choice stays put while its channel is listed, so a channel
         // flagged or added later never swaps the one being read.
@@ -915,6 +972,20 @@ function ChannelWorkspace({
   const membersRequested =
     navigation?.target.kind === "conversation" &&
     navigation.target.panel === "members";
+  // This page stays presented beneath Settings and the join dialog. Members
+  // stays its visit's state throughout, so nothing behind it wakes; only its
+  // dialog steps aside while a covering visit is on screen, and returns with
+  // its own.
+  const visitEntryId = navigation?.entryId;
+  const visitCovered = () => {
+    const entry = navigator?.snapshot().entry;
+    return !!entry && (entry.id !== visitEntryId || !!entry.target.join);
+  };
+  const membersCovered = useSyncExternalStore(
+    navigator?.subscribe ?? subscribeNever,
+    visitCovered,
+    visitCovered,
+  );
   const membersOpen =
     (navigator ? membersRequested : membersChannel === current?.id) &&
     !!current &&
@@ -3795,6 +3866,7 @@ function ChannelWorkspace({
           parent={(linkedInlineThread && inlineView?.parent) || undefined}
           rootId={inlineThread}
           messageId={addressed?.inlineMessage}
+          revealReply={addressed?.inlineReveal}
           linkNavigation={inlineLinkNavigation}
           // Drawn behind the person's choice, it leaves focus where they put it.
           revealsFocus={!inlineBehindChoice}
@@ -3805,6 +3877,7 @@ function ChannelWorkspace({
               ? navigation
               : undefined
           }
+          opening={inlineThread === requestedInline ? navigation : undefined}
           // A layer over the thread grows the thread to fit it.
           tall={
             !!layerTarget &&
@@ -3894,12 +3967,14 @@ function ChannelWorkspace({
       style={split.style}
       className={`${styles.board} ${panelStyles.splitMotion}`}
     >
-      {current && membersOpen && (
+      {current && membersOpen && !membersCovered && (
         <ChannelMembersDialog
           key={current.id}
           session={queries}
           channelId={current.id}
           communities={communities}
+          membership={communityInvites ? membership : undefined}
+          navigator={navigator}
           // Routed Members is a navigation visit; without a navigator it is local.
           visit={!!navigator}
           close={() => setMembersOpen(false)}
@@ -4362,3 +4437,5 @@ export function ConversationIcon({
     <Icon size="1rem" />
   );
 }
+
+const noSubscribe = () => () => {};

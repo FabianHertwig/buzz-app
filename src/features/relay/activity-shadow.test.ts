@@ -11,6 +11,7 @@ import {
   totals,
 } from "./activity-relay-fixture";
 import {
+  aggregateShadowHealth,
   compareUnread,
   createShadowComparer,
   createShadowReportRegistry,
@@ -19,10 +20,14 @@ import {
   SHADOW_DEBOUNCE_MS,
   SHADOW_PERSISTENCE_MS,
   type ShadowBase,
+  type ShadowCommunityReport,
   type ShadowMember,
   type ShadowRelayState,
 } from "./activity-shadow";
-import { createActivityStore } from "./activity-store";
+import {
+  type ActivityHealthSnapshot,
+  createActivityStore,
+} from "./activity-store";
 import type {
   ThreadActivitySnapshot,
   UnreadCapability,
@@ -975,25 +980,148 @@ describe("createShadowComparer", () => {
   });
 });
 
-it("sums health across sessions with p50/p95 settle times", () => {
-  const writes = { blocked: 0, invalid: 0, unknown: 0, held: 0, dropped: 0 };
-  const reads = { since: 0, fill: 0, reset: 0, failures: 0, retryAfter: 0 };
-  const source = (applied: number, settleSamples: number[]) => ({
-    snapshot: () => ({
-      mode: "shadow" as const,
-      relay: "ready" as const,
-      carryover: "done" as const,
-      summary: emptyShadowSummary(),
-      health: { writes: { ...writes, applied }, reads, settleSamples },
-    }),
-    subscribe: () => () => {},
-  });
+it("sums health across sessions with p50/p95 settle times and preserves monotonic totals when sessions unregister", () => {
+  const makeSource = (
+    writes: {
+      applied: number;
+      blocked: number;
+      invalid: number;
+      unknown: number;
+      held: number;
+      dropped: number;
+    },
+    reads: {
+      since: number;
+      fill: number;
+      reset: number;
+      failures: number;
+      retryAfter: number;
+    },
+    settleSamples: number[],
+  ) => {
+    let state = { writes, reads, settleSamples };
+    const listeners = new Set<() => void>();
+    return {
+      source: {
+        snapshot: () => ({
+          mode: "shadow" as const,
+          relay: "ready" as const,
+          carryover: "done" as const,
+          summary: emptyShadowSummary(),
+          health: state,
+        }),
+        subscribe: (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+      update(next: typeof state) {
+        state = next;
+        for (const listener of listeners) listener();
+      },
+    };
+  };
+
   const registry = createShadowReportRegistry();
-  registry.register(source(3, [100, 200, 300, 400, 500]));
-  registry.register(source(7, [600, 700, 800, 900, 1000]));
-  const { health } = registry.snapshot() ?? {};
-  expect(health?.writes.applied).toBe(10);
-  expect(health?.settleMs).toEqual({ count: 10, p50: 500, p95: 1000 });
+  const sessionA = makeSource(
+    { applied: 100, blocked: 1, invalid: 0, unknown: 2, held: 3, dropped: 1 },
+    { since: 4, fill: 1, reset: 0, failures: 1, retryAfter: 0 },
+    [100, 200, 300, 400, 500],
+  );
+  const sessionB = makeSource(
+    { applied: 50, blocked: 2, invalid: 1, unknown: 0, held: 5, dropped: 2 },
+    { since: 6, fill: 2, reset: 1, failures: 0, retryAfter: 1 },
+    [600, 700, 800, 900, 1000],
+  );
+  const unregisterA = registry.register(sessionA.source);
+  const unregisterB = registry.register(sessionB.source);
+
+  const combined = registry.snapshot()?.health;
+  expect(combined?.writes).toEqual({
+    applied: 150,
+    blocked: 3,
+    invalid: 1,
+    unknown: 2,
+    held: 8,
+    dropped: 3,
+  });
+  expect(combined?.reads).toEqual({
+    since: 10,
+    fill: 3,
+    reset: 1,
+    failures: 1,
+    retryAfter: 1,
+  });
+  expect(combined?.settleMs).toEqual({ count: 10, p50: 500, p95: 1000 });
+
+  // Unregistering session B preserves its cumulative write/read totals,
+  // while `writes.held` and `settleMs` reflect only active session A.
+  unregisterB();
+  const afterB = registry.snapshot()?.health;
+  expect(afterB?.writes).toEqual({
+    applied: 150,
+    blocked: 3,
+    invalid: 1,
+    unknown: 2,
+    held: 3,
+    dropped: 3,
+  });
+  expect(afterB?.reads).toEqual({
+    since: 10,
+    fill: 3,
+    reset: 1,
+    failures: 1,
+    retryAfter: 1,
+  });
+  expect(afterB?.settleMs).toEqual({ count: 5, p50: 300, p95: 500 });
+
+  // Subsequent writes on session A advance totals monotonically by exact delta.
+  sessionA.update({
+    writes: {
+      applied: 103,
+      blocked: 1,
+      invalid: 0,
+      unknown: 2,
+      held: 1,
+      dropped: 1,
+    },
+    reads: { since: 5, fill: 1, reset: 0, failures: 1, retryAfter: 0 },
+    settleSamples: [100, 200, 300, 400, 500],
+  });
+  expect(registry.snapshot()?.health.writes).toEqual({
+    applied: 153,
+    blocked: 3,
+    invalid: 1,
+    unknown: 2,
+    held: 1,
+    dropped: 3,
+  });
+
+  // Unregistering the last session clears snapshot to undefined, and a later
+  // session continues from the retired cumulative totals.
+  unregisterA();
+  expect(registry.snapshot()).toBeUndefined();
+  const sessionC = makeSource(
+    { applied: 2, blocked: 0, invalid: 0, unknown: 0, held: 4, dropped: 0 },
+    { since: 1, fill: 0, reset: 0, failures: 0, retryAfter: 0 },
+    [250],
+  );
+  registry.register(sessionC.source);
+  expect(registry.snapshot()?.health.writes).toEqual({
+    applied: 155,
+    blocked: 3,
+    invalid: 1,
+    unknown: 2,
+    held: 4,
+    dropped: 3,
+  });
+  expect(registry.snapshot()?.health.reads.since).toBe(12);
+  expect(registry.snapshot()?.health.settleMs).toEqual({
+    count: 1,
+    p50: 250,
+    p95: 250,
+  });
+
   registry.dispose();
 });
 
@@ -1021,4 +1149,97 @@ it("copies a report without conversation ids or names", () => {
       kind: "unexplained",
     },
   ]);
+});
+
+const healthOf = (
+  applied: number,
+  since: number,
+  extra: Partial<ActivityHealthSnapshot> = {},
+): ActivityHealthSnapshot => ({
+  writes: { applied, blocked: 0, invalid: 0, unknown: 0, held: 0, dropped: 0 },
+  reads: { since, fill: 1, reset: 0, failures: 0, retryAfter: 0 },
+  settleSamples: [100],
+  ...extra,
+});
+
+it("groups shadow reports per community, keeps retired counters per origin and shares a frozen list", async () => {
+  vi.stubEnv("DEV", false);
+  const registry = createShadowReportRegistry();
+  const notified = vi.fn();
+  registry.subscribe(notified);
+  const source = (origin: string, applied: number, since: number) => ({
+    snapshot: () => ({
+      communityOrigin: origin,
+      mode: "shadow" as const,
+      relay: applied ? ("ready" as const) : ("unsupported" as const),
+      carryover: applied ? ("done" as const) : ("held" as const),
+      summary: emptyShadowSummary(),
+      ...(applied ? { health: healthOf(applied, since) } : {}),
+    }),
+    subscribe: () => () => {},
+  });
+  const stopBeta = registry.register(source("wss://beta.example.org", 10, 4));
+  const stopAlpha = registry.register(source("wss://alpha.example.org", 0, 0));
+  // Listeners hear later, never inside the change.
+  expect(notified).not.toHaveBeenCalled();
+  await new Promise((resolve) => setTimeout(resolve));
+  expect(notified).toHaveBeenCalledTimes(1);
+
+  const list = registry.communities();
+  expect(list.map((c) => [c.communityOrigin, c.relay, c.carryover])).toEqual([
+    ["wss://alpha.example.org", "unsupported", "held"],
+    ["wss://beta.example.org", "ready", "done"],
+  ]);
+  expect(list[1]?.health).toMatchObject({
+    writes: { applied: 10 },
+    reads: { since: 4 },
+  });
+  expect(Object.isFrozen(list)).toBe(true);
+  expect(() => (list as ShadowCommunityReport[]).pop()).toThrow(TypeError);
+
+  // A reconnect keeps beta's retired counters without bleeding into alpha.
+  stopBeta();
+  const stopBeta2 = registry.register(source("wss://beta.example.org", 3, 2));
+  expect(registry.communities()[0]?.health.writes.applied).toBe(0);
+  expect(registry.communities()[1]?.health).toMatchObject({
+    writes: { applied: 13 },
+    reads: { since: 6 },
+  });
+  expect(registry.snapshot()?.health.writes.applied).toBe(13);
+  stopAlpha();
+  stopBeta2();
+  expect(registry.communities()).toEqual([]);
+  registry.dispose();
+  vi.unstubAllEnvs();
+});
+
+it("aggregates NIP-RS vs relay timing stats across sessions", () => {
+  const health = aggregateShadowHealth(
+    [
+      healthOf(1, 2, { readSamples: [40, 80], firstReadyKind: "since" }),
+      healthOf(1, 0, { readSamples: [160], firstReadyKind: "fill" }),
+    ],
+    [
+      {
+        relayReadyMs: 120,
+        nipRsReadyMs: 450,
+        nipRsCalcSamples: [1.5, 4.5],
+        nipRsPublishSamples: [300],
+      },
+      {
+        relayReadyMs: 310,
+        nipRsReadyMs: 920,
+        nipRsCalcSamples: [9.5],
+        nipRsPublishSamples: [500, 900],
+      },
+    ],
+  );
+  expect(health.timing).toEqual({
+    relayReadyMs: 310,
+    relayStart: "fill",
+    nipRsReadyMs: 920,
+    relayReadMs: { count: 3, p50: 80, p95: 160 },
+    nipRsCalcMs: { count: 3, p50: 4.5, p95: 9.5 },
+    nipRsPublishMs: { count: 3, p50: 500, p95: 900 },
+  });
 });
