@@ -354,8 +354,7 @@ function titleDecisionOnly(
  * shows: the newest edit's content, trimmed as every edit must be, the
  * attachments of `attachmentSourceId` (the event the fold took them from,
  * else `event`), the custom emoji the fold takes, and the newest observed
- * edit's created_at, which the edit must follow, and `replaced`, the event
- * whose text and chips the fold shows. `events` holds the edits and
+ * edit's created_at, which the edit must follow. `events` holds the edits and
  * deletions read for `event`; content comes only from its signer's edits, so
  * the caller refuses a message whose shown edit is an agent owner's. */
 export function threadTitleDecision(
@@ -363,12 +362,7 @@ export function threadTitleDecision(
   events: readonly EventData[],
   claimed: boolean,
   attachmentSourceId?: string,
-): {
-  content: string;
-  tags: string[][];
-  after: number | undefined;
-  replaced: EventData;
-} {
+): { content: string; tags: string[][]; after: number | undefined } {
   const about = (item: EventData, id: string) =>
     item.tags.some(([name, value]) => name === "e" && value === id);
   const has = (item: EventData, name: string) =>
@@ -396,10 +390,8 @@ export function threadTitleDecision(
       events.find((item) => item.id === attachmentSourceId)) ||
     event;
   const emoji = newest && has(newest, "emoji") ? newest : event;
-  const shown = newest ?? event;
-  const content = shown.content.trim();
   return {
-    content,
+    content: (newest?.content ?? event.content).trim(),
     tags: [
       ...media.tags.filter((tag) => tag[0] === "imeta").map((tag) => [...tag]),
       ...emoji.tags.filter((tag) => tag[0] === "emoji").map((tag) => [...tag]),
@@ -408,8 +400,39 @@ export function threadTitleDecision(
     after: observed.length
       ? Math.max(...observed.map((edit) => edit.created_at))
       : undefined,
-    replaced: shown,
   };
+}
+
+/** A loaded message's chips as its row shows them: the fold of the message
+ * with its edits and deletions, and the deletions of those edits, from
+ * `events`. Undefined when the message isn't there or shows none. */
+export function currentMessageChips(
+  id: string,
+  events: readonly EventData[],
+  relayAuthor: string,
+  signingAuthority?: string,
+): ChannelMessage["chips"] {
+  const original = events.find((event) => event.id === id);
+  const channelId = original?.tags.find(([name]) => name === "h")?.[1];
+  if (!original || !channelId) return undefined;
+  const names = (event: EventData, ids: ReadonlySet<string>) =>
+    event.tags.some(([name, value]) => name === "e" && ids.has(value ?? ""));
+  const about = events.filter((event) => names(event, new Set([id])));
+  const edits = new Set(
+    about.filter((event) => event.kind === 40003).map((event) => event.id),
+  );
+  const removals = events.filter(
+    (event) => (event.kind === 5 || event.kind === 9005) && names(event, edits),
+  );
+  const related = [
+    ...new Map(
+      [original, ...about, ...removals].map((event) => [event.id, event]),
+    ).values(),
+  ];
+  return foldMessages(channelId, relayAuthor, related, {
+    includeReplies: true,
+    ...(signingAuthority ? { signingAuthority } : {}),
+  }).find((row) => row.id === id)?.chips;
 }
 
 export function foldMessages(

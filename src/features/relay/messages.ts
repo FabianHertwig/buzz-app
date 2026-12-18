@@ -19,7 +19,6 @@ import {
   type ChannelMessage,
 } from "./contracts";
 import { messageAuthor, threadTitleDecision } from "./fold";
-import { compareIds } from "./message-order";
 import { isThreadContent, threadReference } from "./thread-reference";
 import { threadExcerpt } from "../markdown/plain-text";
 import { reactionTarget as reactionTargetId } from "./reaction-target";
@@ -27,7 +26,8 @@ import { safeMessageUrl } from "./message-content";
 import type { EventData, ReadFilter } from "./events";
 import type { Outbox, OutboxRecovery, OutgoingEvent } from "./outbox";
 import {
-  editMessageTokenTags,
+  composerSigning,
+  keptMessageTokenTags,
   MESSAGE_TOKENS_TEXT_TAG,
   signedMessageTokenTags,
   tokensTextDigest,
@@ -109,9 +109,9 @@ export function createMessages(
   ) => Promise<
     { row: ChannelMessage; events: readonly EventData[] } | undefined
   >,
-  /** Loaded edits (40003) naming this message id, this device's unsent ones
-   * included. */
-  editsOf: (id: string) => readonly EventData[] = () => [],
+  /** A loaded message's chips as its row shows them: the fold's result,
+   * edits and their deletions included. */
+  currentChips: (id: string) => ChannelMessage["chips"] = () => undefined,
 ) {
   const writer = (
     kind: number,
@@ -343,50 +343,40 @@ export function createMessages(
           !attachmentSource.tags.some(([name]) => name === "imeta")))
     )
       throw new Error("Reload the message before editing its attachments.");
-    // The text the edit replaces, as the fold shows it: the newest loaded
-    // edit of the message by its signer, else the message. The fold takes
-    // chips only from those, so no caller can bring back chips an edit
-    // removed, or name chips the message never had.
-    const replaced =
-      editsOf(messageId)
-        .filter(
-          (item) =>
-            item.kind === 40003 &&
-            item.pubkey === original.pubkey &&
-            item.tags.some(([name, id]) => name === "e" && id === messageId) &&
-            item.tags.some(([name, id]) => name === "h" && id === channelId),
-        )
-        .sort(
-          (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
-        )[0] ?? original;
-    // Chips the composer signs, or the ones the replaced text had that the
-    // new text still names; the linked copy carries the same. An agent
-    // owner's edit carries none: readers take chips only from the signer of
-    // the message, as they do its message-data.
-    const chipTags = ownerEdit
-      ? []
-      : editMessageTokenTags(text(content), replaced);
-    const sendEdit = (targetId: string) =>
+    // The chips the composer signs go on the edited message; taken now, so
+    // no later send takes them.
+    const composed = composerSigning()
+      ? signedMessageTokenTags(text(content))
+      : undefined;
+    // Every other edit keeps each target's current chips, as its row shows
+    // them, bound to the new text: a sent-to-channel copy keeps its own.
+    // Readers take chips only from the message's signer, as they do its
+    // message-data, so an edit signed by anyone else, an agent owner's or one
+    // of a relay-signed message, carries none, and no item text goes out.
+    const chipTags = (target: EventData) =>
+      ownerEdit || !viewer || target.pubkey !== viewer
+        ? []
+        : target.id === messageId && composed
+          ? composed
+          : keptMessageTokenTags(text(content), currentChips(target.id));
+    const sendEdit = (target: EventData) =>
       writer(40003, channelId, ownerEdit ? authorization : undefined).send({
         kind: 40003,
         content: text(content),
         tags: [
           ["h", channelId],
-          ["e", targetId],
+          ["e", target.id],
           ...attachmentSource.tags.filter((tag) => tag[0] === "imeta"),
           ...emojiTags(content),
-          ...chipTags,
+          ...chipTags(target),
         ],
       });
-      change(targetId);
-      return id;
-    };
-    const id = sendEdit(messageId);
+    const id = sendEdit(original);
     // A sent-to-channel copy and its thread reply are one message to the author:
     // mirror the edit onto the counterpart. Best effort; the primary edit stands.
     for (const other of linkedCopies(original, channelId)) {
       try {
-        sendEdit(other.id);
+        sendEdit(other);
       } catch {
         // Counterpart unavailable; leave it as-is.
       }
@@ -996,10 +986,9 @@ export function createMessages(
       );
     },
     /** Supply the current folded attachmentSourceId, or the row ID for
-     * original media. The edit keeps each chip of the text it replaces (the
-     * newest loaded edit by the message's signer, else the message) whose
-     * label the new text still holds once outside code, bound to the new
-     * text. A host composer signs its own with `signMessageTokens` instead. */
+     * original media. The edit keeps the message's chips as its row shows
+     * them, bound to the new text; a host composer signs its own with
+     * `signMessageTokens` instead. */
     edit: (messageId: string, content: string, attachmentSourceId: string) =>
       edit(messageId, content, attachmentSourceId),
     /** `setThreadTitle` accepts eligible top-level messages that carry
@@ -1073,7 +1062,7 @@ export function createMessages(
           ["e", original.id],
           ...decision.tags,
           // The chips the message shows stay, bound to its trimmed text.
-          ...editMessageTokenTags(decision.content, decision.replaced),
+          ...keptMessageTokenTags(decision.content, row.chips),
         ],
         ...(decision.after !== undefined ? { supersedes: decision.after } : {}),
       });

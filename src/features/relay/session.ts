@@ -203,9 +203,8 @@ import { folderFallbackAdmissions } from "../agents/turn-folder-fallback";
 import { messageRoute } from "../agents/message-delivery-intent";
 import { messageAddressRegistrations } from "../agents/message-delivery-storage";
 import { createOwnerMentionStore } from "./owner-mentions";
-import { createOwnMessages } from "./own-messages";
-import { isRetryableRead, retryRead } from "./read-retry";
-import { foldMessages, messageAuthor } from "./fold";
+import { retryRead } from "./read-retry";
+import { currentMessageChips, foldMessages, messageAuthor } from "./fold";
 import {
   createThreadView,
   deletionTargets,
@@ -4988,10 +4987,11 @@ export function createRelaySession(
               return row && { row, events };
             }
           : undefined,
-        // An edit keeps the chips of the text the fold shows: its newest
-        // edit by the message's signer, from what this window holds.
-        (id) => [
-          ...new Map(
+        // An edit keeps a message's chips as its row shows them, from what
+        // this window holds.
+        (id) =>
+          currentMessageChips(
+            id,
             [
               // A write the relay refused isn't an edit anyone sees.
               ...local().flatMap(({ event, signed, refused }) =>
@@ -5000,17 +5000,10 @@ export function createRelaySession(
               ...recent.entries().map(([, item]) => item.event),
               ...retainedThreadEvents(),
               ...retainedChannelEvents(),
-            ]
-              .filter(
-                (event) =>
-                  event.kind === 40003 &&
-                  event.tags.some(
-                    ([name, value]) => name === "e" && value === id,
-                  ),
-              )
-              .map((event) => [event.id, event]),
-          ).values(),
-        ],
+            ],
+            transport?.relayAuthor ?? "",
+            transport?.archiveAuthority,
+          ),
       ),
       /** UI eligibility only; signing/publication recheck the same role proof. */
       canRetry(event: Pick<EventData, "kind" | "tags">) {

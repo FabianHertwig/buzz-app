@@ -2,7 +2,8 @@ import { expect, it } from "vitest";
 import { composerTokenText, type ComposerToken } from "./composer-token";
 import {
   chipPlaces,
-  editMessageTokenTags,
+  composerSigning,
+  keptMessageTokenTags,
   MESSAGE_TOKENS_TAG,
   MESSAGE_TOKENS_TEXT_TAG,
   messageTokenTags,
@@ -285,11 +286,11 @@ it("measures chips as the signed event holds them, and the text and chips togeth
   );
 });
 
-it("keeps in an edit each chip whose label its new text still holds once outside code", () => {
+it("keeps every one of a message's current chips through an edit, bound to the new text", () => {
   const plan: ComposerToken = {
     kind: "plugin",
     id: "plan",
-    label: "Launch plan",
+    label: "Plan",
     owner: "example/plans",
     items: [{ id: "ship", text: "Ship it" }],
   };
@@ -299,44 +300,31 @@ it("keeps in an edit each chip whose label its new text still holds once outside
     label: "Notes",
     owner: "example/plans",
   };
-  const before = "See Launch plan and Notes";
-  const replaced = {
+  const before = "Plan or Plan";
+  const chips = {
     content: before,
     tags: [
       ...messageTokenTags([plan, notes]),
       [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(before)],
     ],
   };
-  const kept = (content: string) => {
-    const tags = editMessageTokenTags(content, replaced);
-    return tags.length ? readMessageTokens({ content, tags }) : [];
-  };
-  // Both labels stay, so both chips do, items and all, bound to the new text.
-  const after = "Please see Launch plan and Notes today";
-  expect(editMessageTokenTags(after, replaced)).toEqual([
-    ...messageTokenTags([plan, notes]),
-    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(after)],
-  ]);
-  // A label gone, said twice, or in code takes its chip with it.
-  expect(kept("See Launch plan")).toEqual([plan]);
-  expect(kept("Notes: Launch plan, then Launch plan again")).toEqual([notes]);
-  expect(kept("See `Launch plan` and Notes")).toEqual([notes]);
-  expect(kept("Nothing here")).toEqual([]);
-  // Chips no longer bound to the text they replace carry nothing.
+  // Said twice, or gone from the text: every chip stays, items and all.
+  for (const after of ["<Plan> or Plan", "Nothing here"])
+    expect(keptMessageTokenTags(after, chips)).toEqual([
+      ...messageTokenTags([plan, notes]),
+      [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(after)],
+    ]);
+  // Chips no longer bound to their text are already gone.
   expect(
-    editMessageTokenTags(after, { ...replaced, content: "Other text" }),
+    keptMessageTokenTags("Plan", { ...chips, content: "Other text" }),
   ).toEqual([]);
-  expect(editMessageTokenTags(after, undefined)).toEqual([]);
-  // A composer's own chips win, even none.
-  expect(
-    signMessageTokens([], () => editMessageTokenTags(after, replaced)),
-  ).toEqual([]);
-  expect(
-    signMessageTokens([notes], () => editMessageTokenTags(after, replaced)),
-  ).toEqual([
-    ...messageTokenTags([notes]),
-    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(after)],
-  ]);
+  expect(keptMessageTokenTags("Plan", undefined)).toEqual([]);
+});
+
+it("tells whether a host composer is signing, even no chips", () => {
+  expect(composerSigning()).toBe(false);
+  expect(signMessageTokens([], composerSigning)).toBe(true);
+  expect(composerSigning()).toBe(false);
 });
 
 it("places a chip only where one of its forms stands alone between word boundaries", () => {

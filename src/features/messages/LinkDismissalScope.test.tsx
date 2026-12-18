@@ -336,6 +336,28 @@ it("keeps a message's chips, items and all, bound to the rewritten text", async 
   ]);
 });
 
+it("keeps a chip whose label the text says twice", async () => {
+  const plan = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Plan",
+    owner: "example/plans",
+    items: [{ id: "i", text: "Ship it" }],
+  };
+  const text = `${content}: Plan or Plan`;
+  const h = await fixture("viewer", "none", 1, text, undefined, (body) => [
+    ...messageTokenTags([plan]),
+    ["buzz-tokens-text", tokensTextDigest(body)],
+  ]);
+  await waitFor(() => expect(faces.at(-2)?.dismiss).toBeDefined());
+  await act(async () => {
+    await faces.at(-2)?.dismiss?.();
+  });
+  await waitFor(() => expect(h.published).toHaveLength(1));
+  const edit = h.published[0];
+  expect(readMessageTokens(edit as RelayEvent)).toEqual([plan]);
+});
+
 it("leaves out a chip an earlier edit removed", async () => {
   const plan = {
     kind: "plugin" as const,

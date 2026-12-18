@@ -3,7 +3,6 @@ import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils.js";
 import {
   composerChips,
   composerSchema,
-  markdownRanges,
   projectComposerDocument,
   readComposerSnapshot,
 } from "./composer-document";
@@ -129,8 +128,8 @@ export function withoutChipContext(
   });
 }
 
-// Undefined outside `signMessageTokens`: an edit made then keeps the chips
-// its text still names.
+// Undefined outside `signMessageTokens`: an edit made then keeps the
+// message's current chips.
 let signing: readonly ComposerToken[] | undefined;
 /** Host composers and `ctx.conversation.publish` only: the first message
  * `send` or `reply` that `publish` makes synchronously carries these chips,
@@ -198,31 +197,29 @@ export function readMessageTokens(event: {
   }
 }
 
-/** The chip tags for an edit of a sent message to `content`: inside
- * `signMessageTokens`, the chips its composer signs, which may be none;
- * otherwise those of `replaced`, the message as the editor saw it, whose
- * labels `content` still holds once outside code, bound to `content`. */
-export function editMessageTokenTags(
+/** Whether a host composer is signing a message's chips now, inside
+ * `signMessageTokens`, even none. */
+export function composerSigning() {
+  return signing !== undefined;
+}
+
+/** The chip tags that keep `chips`, a message's current chips as its row
+ * carries them, through an edit to `content`: every chip, as it is, bound
+ * to the new text. An edit made outside the composer never removes chips;
+ * one that no longer fits inline shows under the text. Chips that don't
+ * parse, or no longer match their text, are already gone and stay gone. */
+export function keptMessageTokenTags(
   content: string,
-  replaced:
-    | { content: string; tags: readonly (readonly string[])[] }
-    | undefined,
+  chips: { content: string; tags: readonly (readonly string[])[] } | undefined,
 ) {
-  if (signing !== undefined) return signedMessageTokenTags(content);
-  if (!replaced) return [];
+  if (!chips) return [];
   let tokens: readonly ComposerToken[];
   try {
-    tokens = readMessageTokens(replaced);
+    tokens = readMessageTokens(chips);
   } catch {
     return [];
   }
-  const placed = new Set(
-    chipPlaces(content, tokens, markdownRanges(content).literal).map(
-      (place) => place.index,
-    ),
-  );
-  const kept = tokens.filter((_, index) => placed.has(index));
-  const tags = messageTokenTags(kept, content);
+  const tags = messageTokenTags(tokens, content);
   return tags.length
     ? [...tags, [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)]]
     : tags;

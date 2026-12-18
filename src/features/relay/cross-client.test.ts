@@ -295,12 +295,12 @@ describe("cross-client rich content compatibility", () => {
     ]);
     const chippedEdit = signed(alice, {
       kind: 40003,
-      content: "  Plan review today\n",
+      content: "  Plan or Plan today\n",
       created_at: now + 22,
       tags: [
         ["h", channel],
         ["e", chipped.id],
-        ...chipTags("  Plan review today\n"),
+        ...chipTags("  Plan or Plan today\n"),
       ],
     });
     const gone = message(alice, channel, "Deleted", 14);
@@ -476,13 +476,13 @@ describe("cross-client rich content compatibility", () => {
     const chipClaim = outbox
       .snapshot()
       .find((item) => item.event.id === chipClaimId)?.event;
-    expect(chipClaim?.content).toBe("Plan review today");
+    expect(chipClaim?.content).toBe("Plan or Plan today");
     expect(
       chipClaim?.tags.filter(([name]) => name?.startsWith("buzz-tokens")),
-    ).toEqual(chipTags("Plan review today"));
+    ).toEqual(chipTags("Plan or Plan today"));
     expect(
       fold([chipped, chippedEdit, chipClaim as EventData])?.chips,
-    ).toMatchObject({ content: "Plan review today" });
+    ).toMatchObject({ content: "Plan or Plan today" });
     // Rows the title line or edit can't keep: empty wire content, details,
     // structured message-data, a reply, someone else's message, one deleted
     // since it loaded, and one showing its agent owner's edit.
