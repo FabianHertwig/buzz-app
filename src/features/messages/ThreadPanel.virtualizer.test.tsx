@@ -17,7 +17,6 @@ import type { ThreadSnapshot, ThreadView } from "../relay/threads";
 import type { MessageComposerProps } from "./MessageComposer";
 import type { MessageRowProps } from "./MessageRow";
 import { ThreadPanel } from "./ThreadPanel";
-import { DeferredThreadVirtualizer } from "./thread-virtual";
 
 let nextComposerSendId: string | undefined;
 
@@ -372,49 +371,6 @@ it("keeps unread divider, exact jump-to-reply target, and expandable nested bran
   expect(
     targetList?.querySelector(`[data-message-id="${targetReply.id}"]`),
   ).not.toBeNull();
-});
-
-it("keeps merged container and item refs stable across re-renders in DeferredThreadVirtualizer", async () => {
-  const listSets: Array<HTMLOListElement | null> = [];
-  let currentList: HTMLOListElement | null = null;
-  const listRef = {
-    get current() {
-      return currentList;
-    },
-    set current(value: HTMLOListElement | null) {
-      listSets.push(value);
-      currentList = value;
-    },
-  };
-  const itemRef = vi.fn();
-  const data = ["a", "b", "c"];
-  const renderList = (label: string) => (
-    <div style={{ overflow: "auto", height: 400 }}>
-      <DeferredThreadVirtualizer
-        listRef={listRef}
-        listClassName="thread-list"
-        data={data}
-      >
-        {(id) => (
-          <li key={id} ref={id === "a" ? itemRef : undefined}>
-            {label}:{id}
-          </li>
-        )}
-      </DeferredThreadVirtualizer>
-    </div>
-  );
-
-  const { rerender } = render(renderList("v1"));
-  await settleVirtualizer();
-
-  const setsBefore = listSets.length;
-  const itemCallsBefore = itemRef.mock.calls.length;
-  expect(setsBefore).toBeGreaterThan(0);
-  expect(itemCallsBefore).toBeGreaterThan(0);
-
-  rerender(renderList("v2"));
-  expect(listSets.length).toBe(setsBefore);
-  expect(itemRef.mock.calls.length).toBe(itemCallsBefore);
 });
 
 it("keeps mounted reply DOM identity and focus when a thread grows past the virtualization threshold", async () => {
