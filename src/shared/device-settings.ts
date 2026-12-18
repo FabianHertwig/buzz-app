@@ -342,6 +342,8 @@ export function createDeviceSettings<const K extends string>(
     }
     closeIfIdle();
   };
+  // Every callback handed to a source, so one handed back is recognised.
+  const issued = new WeakSet<() => void>();
   const heard = () => {
     if (!open) return;
     if (joining) untold = true;
@@ -365,7 +367,11 @@ export function createDeviceSettings<const K extends string>(
       if (joined.has(subscribe)) continue;
       let stop: unknown;
       try {
-        stop = subscribe(heard);
+        // Its own callback: two sources may share one listener set, and
+        // one's unsubscribe must not remove the other's.
+        const callback = () => heard();
+        issued.add(callback);
+        stop = subscribe(callback);
       } catch (error) {
         // Buzz's own settings must be heard: the subscriber learns at once.
         if (core.has(subscribe)) throw error;
@@ -423,9 +429,9 @@ export function createDeviceSettings<const K extends string>(
     subscribe(listener: () => void): () => void {
       if (typeof listener !== "function")
         throw new TypeError("subscribe takes a function");
-      // A source handing back the registry's own listener would only feed
-      // every change to itself: the registry already tells everyone.
-      if (listener === heard) return () => {};
+      // A source handing back one of the registry's own callbacks would only
+      // feed every change to itself: the registry already tells everyone.
+      if (issued.has(listener)) return () => {};
       const subscriber = { listener, nested: joining };
       if (!open) {
         open = true;
@@ -439,9 +445,13 @@ export function createDeviceSettings<const K extends string>(
       }
       subscribers.add(subscriber);
       // Subscribed from inside a join: the join tells everyone when done.
+      // Changes made while it joined are told once the caller holds its
+      // stop function, unless it has stopped by then.
       if (untold && !joining) {
         untold = false;
-        notify();
+        queueMicrotask(() => {
+          if (subscribers.has(subscriber)) notify();
+        });
       }
       let live = true;
       return () => {

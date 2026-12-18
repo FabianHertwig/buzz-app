@@ -276,7 +276,7 @@ it("follows added settings, stops each source once, and keeps throwing for its o
   expect(changes.size).toBe(0);
 });
 
-it("hears a setting added while it joins its sources", () => {
+it("hears a setting added while it joins its sources", async () => {
   const added = new Set<DeviceSetting>();
   const changes = new Set<() => void>();
   const source = {
@@ -324,6 +324,9 @@ it("hears a setting added while it joins its sources", () => {
     seen = created.get("example.b").value;
   });
   const stop = created.subscribe(heard);
+  // Told once the caller holds its stop function.
+  expect(heard).not.toHaveBeenCalled();
+  await Promise.resolve();
   expect(seen).toBe("two");
   expect(heard).toHaveBeenCalledTimes(1);
   expect(listeners.get("example.a")?.size).toBe(1);
@@ -337,7 +340,7 @@ it("hears a setting added while it joins its sources", () => {
   expect(changes.size).toBe(0);
 });
 
-it("tells the listener after joining when a source calls back and changes a later one first", () => {
+it("tells the listener after joining when a source calls back and changes a later one first", async () => {
   // A and B are added in that order; A calls back as it is joined, then
   // changes B before B has a listener.
   let b: SettingValue = "one";
@@ -366,6 +369,8 @@ it("tells the listener after joining when a source calls back and changes a late
   const stop = settings.subscribe(() =>
     seen.push(settings.get("example.b").value),
   );
+  expect(seen).toEqual([]);
+  await Promise.resolve();
   expect(seen).toEqual(["two"]);
   stop();
 });
@@ -505,7 +510,7 @@ it("keeps sources joined once while a subscriber replaces its subscription mid-c
   expect(changes.size).toBe(0);
 });
 
-it("tells once after the join when a source subscribes to these settings as it is joined", () => {
+it("tells once after the join when a source subscribes to these settings as it is joined", async () => {
   const added = new Set<DeviceSetting>();
   let settings: ReturnType<typeof createDeviceSettings<"example.size">>;
   let b: SettingValue = "one";
@@ -538,6 +543,8 @@ it("tells once after the join when a source subscribes to these settings as it i
   const stop = settings.subscribe(() =>
     seen.push(settings.get("example.b").value),
   );
+  expect(seen).toEqual([]);
+  await Promise.resolve();
   expect(seen).toEqual(["two"]);
   expect(follower).toHaveBeenCalledTimes(1);
   stop();
@@ -599,3 +606,103 @@ it.each([
     reported.mockRestore();
   },
 );
+
+it.each([
+  ["before", true],
+  ["after", false],
+] as const)(
+  "leaves nothing subscribed when a subscriber replaces itself and an eager source is added %s it",
+  async (_, first) => {
+    const added = new Set<DeviceSetting>();
+    const changes = new Set<() => void>();
+    const settings = createDeviceSettings([size], {
+      entries: () => [...added],
+      subscribe: (listener: () => void) => {
+        changes.add(listener);
+        return () => void changes.delete(listener);
+      },
+    });
+    const eager = new Set<() => void>();
+    let value: SettingValue = "one";
+    const eagerSetting = addedSetting("example.eager", {
+      ...fake().setting,
+      read: () => ({ value }),
+      write: (next) => {
+        value = next;
+        for (const listener of [...eager]) listener();
+      },
+      subscribe: (listener) => {
+        eager.add(listener);
+        listener();
+        return () => void eager.delete(listener);
+      },
+    });
+    // Replaces its subscription on each call, up to twice.
+    let calls = 0;
+    let stop = () => {};
+    const onChange = () => {
+      calls += 1;
+      if (calls > 2) return;
+      stop();
+      stop = settings.subscribe(onChange);
+    };
+    if (first) added.add(eagerSetting);
+    stop = settings.subscribe(onChange);
+    if (!first) {
+      added.add(eagerSetting);
+      for (const listener of [...changes]) listener();
+    }
+    await Promise.resolve();
+    expect(calls).toBe(1);
+    stop();
+    expect(eager.size).toBe(0);
+    expect(changes.size).toBe(0);
+    calls = 0;
+    settings.set("example.eager", "two");
+    expect(calls).toBe(0);
+  },
+);
+
+it("keeps telling one setting's changes after another sharing its listener set goes", () => {
+  const added = new Set<DeviceSetting>();
+  const changes = new Set<() => void>();
+  const settings = createDeviceSettings([size], {
+    entries: () => [...added],
+    subscribe: (listener: () => void) => {
+      changes.add(listener);
+      return () => void changes.delete(listener);
+    },
+  });
+  const own = new Set<() => void>();
+  const ownSubscribe = (listener: () => void) => {
+    own.add(listener);
+    return () => void own.delete(listener);
+  };
+  let value: SettingValue = "one";
+  const first = addedSetting("example.first", {
+    ...fake().setting,
+    read: () => ({ value }),
+    write: (next) => {
+      value = next;
+      for (const listener of [...own]) listener();
+    },
+    subscribe: ownSubscribe,
+  });
+  // A different subscribe over the same set.
+  const second = addedSetting("example.second", {
+    ...fake().setting,
+    subscribe: (listener) => ownSubscribe(listener),
+  });
+  added.add(first);
+  added.add(second);
+  const changed = vi.fn();
+  const stop = settings.subscribe(changed);
+  expect(own.size).toBe(2);
+  added.delete(second);
+  for (const listener of [...changes]) listener();
+  changed.mockClear();
+  settings.set("example.first", "two");
+  expect(changed).toHaveBeenCalledTimes(1);
+  stop();
+  expect(own.size).toBe(0);
+});
