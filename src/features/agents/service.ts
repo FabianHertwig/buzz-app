@@ -5266,7 +5266,9 @@ export class AgentsService extends Service implements Agents {
     if (!identity || !agent || !type || identity.protection)
       throw new Error("This agent's settings aren't available here");
     this.refuseUnfinishedRemoval(key);
-    if (!type.syncedSettings) {
+    // A previously synced agent keeps its settings head even after moving
+    // to a harness without its own synced fields.
+    if (!type.syncedSettings && agent.configBase?.settings === undefined) {
       // Local harnesses share the home record across membership keys.
       await this.change(identity.pubkey, (saved) => {
         const record = saved ?? this.settingsOf(identity);
@@ -6760,7 +6762,18 @@ export class AgentsService extends Service implements Agents {
     try {
       await this.change(
         pubkey,
-        (saved) => ({ ...(saved ?? this.settingsOf(identity)), config }),
+        (saved) => {
+          const record = saved ?? this.settingsOf(identity);
+          // A local preference belongs to the agent across harness changes.
+          // The first sync seeds its settings from this record.
+          const sharedChannels = sharedChannelsOf(record.config);
+          if (!sharedChannels && !sharedChannelsOf(config))
+            return { ...record, config };
+          return {
+            ...record,
+            config: { ...(config as object), sharedChannels },
+          };
+        },
         // Shown with its new type, only once its config is saved.
         () => {
           this.identities = this.identities.map((saved) =>
@@ -9246,8 +9259,8 @@ export class AgentsService extends Service implements Agents {
     const type = this.types().find((entry) => entry.key === identity.type);
     if (!type || identity.protection) return;
     const settings = this.configBinding(identity).settings;
-    if (!type.syncedSettings) return sharedChannelsOf(record.config);
-    if (!settings || !isSynced(this.configStore, settings)) return;
+    if (!settings || !isSynced(this.configStore, settings))
+      return sharedChannelsOf(record.config);
     const { state, head } = this.configStore.state(settings.subject);
     if (state === "present" && head?.pubkey === identity.owner)
       return sharedChannelsOf(headFields(head));

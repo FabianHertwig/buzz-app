@@ -936,7 +936,10 @@ describe("saving and History", () => {
     const typed = {
       ...agent,
       schema: { model: "string" },
-      config: { model: "a" },
+      config: {
+        model: "a",
+        sharedChannels: { minimizeMentions: true, keepExpandedForOwner: true },
+      },
     } as const;
     const f = setup({ owner: getPublicKey(key) });
     await f.configs.attach([typed]);
@@ -946,7 +949,9 @@ describe("saving and History", () => {
       if (!revision) throw new Error("Missing settings revision");
       return revision;
     };
-    expect(sharedChannelsOf(JSON.parse(head().content))).toBeUndefined();
+    expect(sharedChannelsOf(JSON.parse(head().content))).toEqual(
+      typed.config.sharedChannels,
+    );
     const value = { minimizeMentions: true, keepExpandedForOwner: false };
     expect(
       (await f.configs.saveSharedChannels(typed.pubkey, value, head().id))

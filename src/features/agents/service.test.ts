@@ -1290,7 +1290,7 @@ it("shows only the owner's shared channel settings and reports a conflicting syn
   }
 });
 
-it("keeps local shared channel settings through a harness save and restart", async () => {
+it("keeps local shared channel settings through a harness save, restart and switch", async () => {
   const storage = memoryStorage();
   const first = await setup({ storage, identities: [echo] });
   expect(first.service.find(bot)?.sharedChannels).toBeUndefined();
@@ -1302,6 +1302,18 @@ it("keeps local shared channel settings through a harness save and restart", asy
   expect(next.service.find(bot)).toMatchObject({
     sharedChannels: value,
     config: { reply: "Hello" },
+  });
+  next.plugin.agents.register({
+    ...next.type,
+    id: "second",
+    title: "Second",
+  });
+  await next.service.retype(bot, "example/second", {
+    config: { reply: "New" },
+  });
+  expect(next.service.find(bot)).toMatchObject({
+    sharedChannels: value,
+    config: { reply: "New" },
   });
   await next.ctx.fiber.dispose();
 });
