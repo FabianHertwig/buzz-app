@@ -4242,7 +4242,7 @@ export function createRelaySession(
       }
       if (listedDm())
         void details.capability
-          .load(message.channelId, lifetime.signal)
+          .listConverted?.(message.channelId, lifetime.signal)
           .catch(() => {});
       return true;
     },

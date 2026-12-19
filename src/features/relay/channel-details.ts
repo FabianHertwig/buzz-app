@@ -8,6 +8,7 @@ import type { RelayEvent } from "./events";
 import { PublishRejected } from "./outbox";
 import {
   lifecycleChannelId,
+  lifecycleRecord,
   lifecycleSettings,
 } from "./channel-lifecycle-protocol";
 import {
@@ -77,6 +78,9 @@ export interface ChannelDetailsCapability {
    * asking for again: after a reconnect, and once channels are listed.
    * Read it with `subscribe`. */
   conversionProofEpoch?(): number;
+  /** Reads the conversation again and, where it is no longer a DM, lists it
+   * as the channel it is, with its members' roles. */
+  listConverted?(id: string, signal?: AbortSignal): Promise<void>;
   snapshot(id: string): DetailsAttempt | undefined;
   subscribe(listener: () => void): () => void;
 }
@@ -252,6 +256,41 @@ export function createChannelDetails({
     if (!matchesDetails(details, draft)) throw new Error(uncertain);
     return { details, metadata };
   }
+  /** The conversation as the relay holds it now. Once that is no longer a
+   * DM, its details and its members' roles are listed together, here, before
+   * anything else is asked: every path that learns of a conversion reads
+   * through this. */
+  async function current(id: string, signal: AbortSignal) {
+    if (!reader)
+      throw new Error("Channel editing is unavailable on this connection.");
+    const events = await reader.read(
+      [39000, 39001, 39002].map((kind) => ({
+        kinds: [kind],
+        consistency: "strong" as const,
+        authors: [relayAuthor],
+        "#d": [id],
+        limit: 1,
+      })),
+      { signal, fresh: true, priority: "foreground" },
+    );
+    signal.throwIfAborted();
+    assertAccess(id);
+    const { details, metadata } = detailsSettings(
+      events,
+      id,
+      viewer,
+      relayAuthor,
+    );
+    const { channelType } = lifecycleSettings(events, id, viewer, relayAuthor);
+    if (channelType !== "dm")
+      acceptDiscovery([
+        metadata,
+        ...[39001, 39002].flatMap(
+          (kind) => lifecycleRecord(events, kind, id, relayAuthor) ?? [],
+        ),
+      ]);
+    return { details, channelType };
+  }
   async function convertDirectMessage(
     channelId: string,
     name: string,
@@ -268,33 +307,7 @@ export function createChannelDetails({
     return owned(
       id,
       async (signal) => {
-        const state = async () => {
-          const events = await converting.read(
-            [39000, 39001, 39002].map((kind) => ({
-              kinds: [kind],
-              consistency: "strong" as const,
-              authors: [relayAuthor],
-              "#d": [id],
-              limit: 1,
-            })),
-            { signal, fresh: true, priority: "foreground" },
-          );
-          signal.throwIfAborted();
-          assertAccess(id);
-          const { details, metadata } = detailsSettings(
-            events,
-            id,
-            viewer,
-            relayAuthor,
-          );
-          const { channelType } = lifecycleSettings(
-            events,
-            id,
-            viewer,
-            relayAuthor,
-          );
-          return { details, metadata, channelType };
-        };
+        const state = () => current(id, signal);
         // The viewer's own stored conversion under this name.
         const converted = async () => {
           const stored = await converting.read(
@@ -321,16 +334,14 @@ export function createChannelDetails({
         };
         const before = await state();
         if (before.channelType !== "dm") {
+          // Already a channel, and listed as one. This read only decides
+          // whether the attempt was the viewer's own.
           if (
             before.channelType !== "stream" ||
             before.details.name !== name ||
             !(await converted())
-          ) {
-            // Already a channel: show it as one before saying so.
-            acceptDiscovery([before.metadata]);
+          )
             throw new AlreadyConverted();
-          }
-          acceptDiscovery([before.metadata]);
           return;
         }
         const sign = async (
@@ -366,7 +377,6 @@ export function createChannelDetails({
           const after = await state();
           if (after.channelType !== "stream" || after.details.name !== name)
             throw new Error(uncertain);
-          acceptDiscovery([after.metadata]);
         } catch (error) {
           if (error instanceof Error && error.name === "AbortError")
             throw error;
@@ -374,7 +384,6 @@ export function createChannelDetails({
             // Refused because another member converted it first: say so.
             const now = await state().catch(() => undefined);
             if (!now || now.channelType === "dm") throw error;
-            acceptDiscovery([now.metadata]);
             throw new AlreadyConverted(error.reason);
           }
           throw new Error(
@@ -443,7 +452,13 @@ export function createChannelDetails({
   const capability: ChannelDetailsCapability = Object.freeze({
     available: !!reader && !!writer,
     ...(reader
-      ? { conversionProof, conversionProofEpoch: () => proofEpoch }
+      ? {
+          conversionProof,
+          conversionProofEpoch: () => proofEpoch,
+          async listConverted(id: string, caller?: AbortSignal) {
+            await owned(id, (signal) => current(id, signal), caller);
+          },
+        }
       : {}),
     ...(directMessageConversion && reader && writer && messages
       ? { convertDirectMessage }

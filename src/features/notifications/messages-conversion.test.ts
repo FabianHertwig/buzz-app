@@ -52,37 +52,47 @@ async function staleDm(
   return { ...h, notice, arrive, type };
 }
 
-it("shows no alert for the notice of a conversion whose change never arrived, and lists the conversation as a channel", async () => {
-  let answer!: (stored: RelayEvent[]) => void;
-  const asked = new Promise<RelayEvent[]>((resolve) => {
-    answer = resolve;
-  });
-  const h = await staleDm(() => asked);
-  // An earlier direct message alerts, so nothing else holds the next one.
-  h.emit(
-    [
+it.each([
+  ["", false],
+  [", stored without a description", true],
+] as const)(
+  "shows no alert for the notice of a conversion whose change never arrived%s, and lists the conversation as a channel",
+  async (_case, bare) => {
+    let answer!: (stored: RelayEvent[]) => void;
+    const asked = new Promise<RelayEvent[]>((resolve) => {
+      answer = resolve;
+    });
+    const h = await staleDm(() => asked);
+    // An earlier direct message alerts, so nothing else holds the next one.
+    h.emit(
+      [
+        signed(h.peer, {
+          kind: 9,
+          content: "hello",
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [["h", id]],
+        }),
+      ],
+      "live",
+      id,
+    );
+    await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+    h.arrive();
+    // Held while the relay is asked.
+    await flush();
+    expect(h.show).toHaveBeenCalledOnce();
+    const command = directMessageConversionTemplate(id, "launch", h.notice);
+    answer([
       signed(h.peer, {
-        kind: 9,
-        content: "hello",
-        created_at: Math.floor(Date.now() / 1000),
-        tags: [["h", id]],
+        ...command,
+        tags: command.tags.filter(([key]) => !bare || key !== "about"),
       }),
-    ],
-    "live",
-    id,
-  );
-  await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
-  h.arrive();
-  // Held while the relay is asked.
-  await flush();
-  expect(h.show).toHaveBeenCalledOnce();
-  answer([
-    signed(h.peer, directMessageConversionTemplate(id, "launch", h.notice)),
-  ]);
-  await vi.waitFor(() => expect(h.type()).toBe("stream"));
-  await flush();
-  expect(h.show).toHaveBeenCalledOnce();
-});
+    ]);
+    await vi.waitFor(() => expect(h.type()).toBe("stream"));
+    await flush();
+    expect(h.show).toHaveBeenCalledOnce();
+  },
+);
 
 it.each([
   ["no stored conversion names it", () => () => []],
@@ -101,6 +111,27 @@ it.each([
         ),
       ),
     ],
+  ],
+  [
+    "the stored conversion names it beside a tag no conversion has",
+    (h: { peer: ReturnType<typeof keypair>; notice: RelayEvent }) => () => {
+      const command = directMessageConversionTemplate(id, "launch", h.notice);
+      return [
+        signed(h.peer, { ...command, tags: [...command.tags, ["p", id]] }),
+      ];
+    },
+  ],
+  [
+    "the stored conversion names two messages",
+    (h: { peer: ReturnType<typeof keypair>; notice: RelayEvent }) => () => {
+      const command = directMessageConversionTemplate(id, "launch", h.notice);
+      return [
+        signed(h.peer, {
+          ...command,
+          tags: [...command.tags, ["e", "0".repeat(64)]],
+        }),
+      ];
+    },
   ],
   ["the lookup fails", () => () => Promise.reject(new Error("offline"))],
 ] as const)(

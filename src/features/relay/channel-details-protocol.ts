@@ -283,6 +283,16 @@ export function embeddedConversionNotice(
   } catch {
     throw new Error("Invalid channel details command.");
   }
+  // Read by key: a stored conversion may omit `about`. No key twice, and
+  // none but a conversion's own.
+  const keys = event.tags.map((tag) => tag[0]);
+  const known =
+    new Set(keys).size === keys.length &&
+    keys.every((key) =>
+      ["h", "name", "about", "channel_type", "e"].includes(key ?? ""),
+    );
+  const one = (key: string) =>
+    known ? event.tags.find((tag) => tag[0] === key)?.[1] : undefined;
   const hex = (value: unknown, length: number) =>
     typeof value === "string" &&
     value.length === length &&
@@ -304,10 +314,11 @@ export function embeddedConversionNotice(
     new TextEncoder().encode(notice.content).length > NOTICE_BYTES ||
     JSON.stringify(notice.tags) !==
       JSON.stringify([
-        ["h", event.tags[0]?.[1]],
-        ["conversion", event.tags[1]?.[1]],
+        ["h", one("h")],
+        ["conversion", one("name")],
       ]) ||
-    event.tags[4]?.[1] !== notice.id ||
+    !known ||
+    one("e") !== notice.id ||
     // The id and signature are the notice's own: no altered text.
     !verifyEvent({ ...notice })
   )
