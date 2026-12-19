@@ -99,6 +99,7 @@ import { ClaudeProcess } from "../../bundled/claude-code/claude";
 import { fakeSpawn } from "../../bundled/claude-code/claude-testing";
 import { ConversationPresentation } from "../conversation/ConversationPresentation";
 import { AgentsContext } from "../agents/react";
+import { mentionPolicy } from "../agents/mention-policy";
 import type { Agents, Models } from "../agents/service";
 import { ONLY_AGENTS_JOIN } from "../relay/direct-message-policy";
 import { SETTLE_MS } from "./ComposerLinkPreviews";
@@ -2562,6 +2563,7 @@ it.each([
   "stream",
   "forum",
   "off",
+  "Agents disabled",
   "other owner",
   "agents only",
   "unknown profile",
@@ -2583,7 +2585,10 @@ it.each([
       key: first.pubkey,
       owner: "",
       type: "test/agent",
-      sharedChannels: { minimizeMentions: scenario !== "off" },
+      sharedChannels: {
+        minimizeMentions: scenario !== "off",
+        keepExpandedForOwner: scenario !== "stream",
+      },
     };
     const snapshot = { status: "ready", agents: [agent] };
     const agents = {
@@ -2595,6 +2600,15 @@ it.each([
       find: (key: string) => (key === first.pubkey ? agent : undefined),
     } as unknown as Agents;
     const empty: never[] = [];
+    const policy = mentionPolicy(agents);
+    const entry = {
+      ...policy,
+      pluginId: "buzz.agents",
+      key: `buzz.agents/${policy.id}`,
+      revision: "1",
+    };
+    bundledContribution(entry);
+    let policies = [entry];
     const h = await mountUploadComposer({
       agents,
       channelType: scenario === "forum" ? "forum" : "stream",
@@ -2615,6 +2629,10 @@ it.each([
               }),
             ],
       extensions: {
+        minimizationPolicies: {
+          snapshot: () => policies,
+          subscribe: () => () => {},
+        },
         ...(scenario === "forum" && {
           sendGates: {
             subscribe: () => () => {},
@@ -2663,6 +2681,8 @@ it.each([
     h.fill("Review the plan\nCheck the dates");
     fireEvent.click(screen.getByRole("button", { name: "First Honey" }));
     await waitFor(() => expect(h.send()).toBeEnabled());
+    // Unloading Agents withdraws its policy but leaves the agent and draft.
+    if (scenario === "Agents disabled") policies = [];
     fireEvent.click(h.send());
     if (scenario === "forum") {
       const { session, message } = await held.promise;

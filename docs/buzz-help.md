@@ -583,8 +583,9 @@ if that desktop app is up and running.
   mentions** to send top-level messages tagging that agent as thread titles
   when another person is in the channel. Open the thread for the full text.
   **Keep expanded for me** shows those messages in full only to you. Both
-  switches start off and apply only on this device. DMs, Solo chats, Huddles
-  and replies stay unchanged.
+  switches start off and apply only on this device. Disabling the Agents
+  plugin pauses both settings until you enable it again. DMs, Solo chats,
+  Huddles and replies stay unchanged.
 - **Harness** in an agent's settings moves a local agent to another harness
   when you save. Saving stops whatever it is working on, in every community,
   and Buzz asks whether to resume the requests it stopped: **Resume** gives each

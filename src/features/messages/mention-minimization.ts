@@ -1,5 +1,7 @@
 import type { Agents } from "../agents/types";
 import { knownAgentPubkeys } from "../agents/known";
+import { mentionPolicyActive } from "../agents/mention-policy";
+import type { ConversationExtensions } from "../conversation/contracts";
 import { isHuddleRoom } from "../huddle/lifecycle";
 import { soloHasPeople } from "../solo/people";
 import type { ComposerSession } from "./composer-session";
@@ -12,6 +14,7 @@ export function minimizeMention(
   channelId: string,
   recipients: readonly string[],
   agents: Agents,
+  policies: ConversationExtensions["minimizationPolicies"],
   signal: AbortSignal,
 ): boolean | Promise<boolean> {
   const { viewer } = session;
@@ -19,6 +22,7 @@ export function minimizeMention(
     const channel = mentionChannel(session, channelId);
     if (
       !viewer ||
+      !mentionPolicyActive(policies) ||
       (channel?.channelType !== "stream" && channel?.channelType !== "forum") ||
       channel.huddle ||
       isHuddleRoom(channel.description) ||
