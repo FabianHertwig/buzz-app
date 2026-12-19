@@ -4,7 +4,7 @@ import { AvatarCropFrame } from "../../features/profiles/AvatarCrop";
 import { useAvatarPreview } from "../../features/profiles/use-avatar-preview";
 import { BuilderlabLogoIcon } from "../../shared/design-system/icons";
 import type { AvatarSelection } from "./AgentAvatarPicker";
-import { AgentPortrait } from "./AgentCard";
+import { AgentPortrait } from "../../features/agents/AgentCard";
 import styles from "./AgentCreate.module.css";
 import { EmojiSwap } from "./EmojiSwap";
 

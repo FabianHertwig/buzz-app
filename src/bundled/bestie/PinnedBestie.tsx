@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { AgentPortrait } from "../agents/AgentCard";
+import { AgentPortrait } from "../../features/agents/AgentCard";
 import type { ConversationExtensions } from "../../features/conversation/contracts";
 import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
 import type { Navigation } from "../../features/navigation/controller";

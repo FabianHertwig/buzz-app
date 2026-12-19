@@ -1,11 +1,11 @@
 // An agent as a card: its portrait large, its name, and one line about it.
 // Pack avatars play their animation; any other picture shows still.
 import type { ComponentProps, ReactNode } from "react";
-import { agentAvatars } from "../../features/agents/avatar-packs";
+import { agentAvatars } from "./avatar-packs";
 import { StarFilledIcon } from "../../shared/design-system/icons";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
-import { useAvatarPreview } from "../../features/profiles/use-avatar-preview";
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { useAvatarPreview } from "../profiles/use-avatar-preview";
+import { ProfileBackdrop } from "../profiles/ProfileBackdrop";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import styles from "./AgentCard.module.css";
 import { PackedAgentAvatar } from "./PackedAgentAvatar";

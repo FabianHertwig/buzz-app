@@ -44,7 +44,8 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import styles from "./AgentsPage.module.css";
-import cardStyles from "./AgentCard.module.css";
+import cardStyles from "../../features/agents/AgentCard.module.css";
+import gridStyles from "./AgentCard.module.css";
 import {
   AgentBrowse,
   NoImportTypes,
@@ -54,7 +55,11 @@ import {
 } from "./AgentBrowse";
 import { AgentShareDialog } from "./AgentShareDialog";
 import type { SharedAgent } from "../../features/agents/shared-agents";
-import { AgentCard, AgentPortrait, TeamCard } from "./AgentCard";
+import {
+  AgentCard,
+  AgentPortrait,
+  TeamCard,
+} from "../../features/agents/AgentCard";
 import { AgentInventoryDrag, DraggableAgentRow } from "./AgentInventoryDrag";
 import { useAgentOrder } from "./agent-order";
 import { AgentCreateDialog, TypeIcon } from "./AgentCreateDialog";
@@ -589,7 +594,7 @@ export function AgentsPage({
     firstAgent &&
     (agentImports.length > 0 || legacy === null || !!legacy?.warnings.length);
   const starts = (
-    <div className={cardStyles.starts}>
+    <div className={gridStyles.starts}>
       {canImport && (
         <NewAgentTile
           fullWidth
@@ -1379,7 +1384,7 @@ function InventoryGrid({
     onSelect(target, () => focusCard(grid.current, target));
   };
   return (
-    <div ref={grid} className={cardStyles.grid} data-agent-grid="">
+    <div ref={grid} className={gridStyles.grid} data-agent-grid="">
       {newAgent}
       {agents.length > 0 && (
         // biome-ignore lint/a11y/useSemanticElements: This is a wrapping layout grid of interactive cards, not tabular data.
@@ -2231,7 +2236,7 @@ function ImportAgents({
       ) : (
         <section
           aria-label="Agents to import"
-          className={cardStyles.grid}
+          className={gridStyles.grid}
           data-import=""
         >
           {elsewhere.map((agent) => (
@@ -2682,7 +2687,7 @@ function Teams({
   const byKey = new Map(saved.map((agent) => [agent.pubkey, agent]));
   return (
     <div className="grid gap-4">
-      <div className={cardStyles.grid}>
+      <div className={gridStyles.grid}>
         {newTeam}
         {teams.length > 0 && (
           <ul className="contents" aria-label="Teams">

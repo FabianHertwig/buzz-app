@@ -52,7 +52,10 @@ import {
   canonicalPublicKey,
   formatPublicKey,
 } from "../../shared/identity/public-key";
-import { AgentCardBackdrop, AgentPortrait } from "./AgentCard";
+import {
+  AgentCardBackdrop,
+  AgentPortrait,
+} from "../../features/agents/AgentCard";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
@@ -64,7 +67,8 @@ import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import { agentAvatars } from "../../features/agents/avatar-packs";
 import hero from "../../features/profiles/ProfileHero.module.css";
 import pageStyles from "./AgentsPage.module.css";
-import cardStyles from "./AgentCard.module.css";
+import cardStyles from "../../features/agents/AgentCard.module.css";
+import gridStyles from "./AgentCard.module.css";
 import styles from "./AgentBrowse.module.css";
 
 type Importing = Readonly<{
@@ -216,7 +220,7 @@ function SharedAgentList({
           description="Try another name, creator, or what it does."
         />
       )}
-      <div ref={grid} className={cardStyles.grid}>
+      <div ref={grid} className={gridStyles.grid}>
         {results.map(({ agent, positions }) => {
           const sharer = sharers.profile(agent.owner)?.name;
           return (

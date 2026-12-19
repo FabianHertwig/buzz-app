@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { useAgentPortraitSource } from "../agents/AgentCard";
+import { useAgentPortraitSource } from "../../features/agents/AgentCard";
 import messageStyles from "../../features/messages/Messages.module.css";
 import { RobotIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";

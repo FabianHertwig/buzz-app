@@ -74,7 +74,10 @@ import {
   canonicalPublicKey,
   formatPublicKey,
 } from "../../shared/identity/public-key";
-import { AgentPortrait, useAgentPortraitSource } from "./AgentCard";
+import {
+  AgentPortrait,
+  useAgentPortraitSource,
+} from "../../features/agents/AgentCard";
 import { AgentIdentityDialog } from "./AgentIdentityDialog";
 import { useNamePrompt, useShake } from "./useNamePrompt";
 import { AgentTabs } from "./AgentTabs";

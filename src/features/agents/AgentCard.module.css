@@ -1,0 +1,372 @@
+@reference "../../shared/styles/globals.css";
+
+/* An agent or team as a card: one soft control surface. */
+.card {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  min-width: 0;
+  min-height: 15.25rem;
+  padding: var(--space-8) var(--space-3) var(--space-4);
+  border: 1px solid transparent;
+  border-radius: var(--radius-container);
+  /* A resting card is a quiet fill, not a hovered row: it stays neutral until
+     quiet controls take the accent. */
+  background: var(--interaction-fill);
+  text-align: center;
+  user-select: none;
+}
+.agentCard {
+  --profile-backdrop-mask: linear-gradient(to bottom, black, 25%, transparent);
+  --profile-backdrop-filter: blur(40px) saturate(4);
+  --profile-backdrop-scale: 2;
+  --profile-backdrop-opacity: 0.64;
+  /* Keep filtered artwork static so hover never recomposites the foreground. */
+  --profile-backdrop-duration: 0s;
+  gap: var(--space-6);
+  border: 0;
+  justify-content: flex-end;
+  padding: calc(var(--space-8) * 2 + var(--space-2)) var(--space-6)
+    var(--space-6);
+}
+/* Static grain sits above the blurred/faded artwork, below card content. */
+.grain {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background-image: url("../../shared/assets/card-grain.png");
+  background-size: 128px 128px;
+  opacity: 0.02;
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .grain {
+    display: none;
+  }
+}
+.identity {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+.card:is([role="option"], [role="gridcell"]) {
+  cursor: pointer;
+}
+/* While a save is pending the selection stays, so the other cards grey as
+   the panel's other section tabs do. */
+[aria-busy="true"] > [role="row"] > .card[role="gridcell"] {
+  cursor: progress;
+}
+[aria-busy="true"]
+  > [role="row"]
+  > .card[role="gridcell"]:not([aria-selected="true"]) {
+  opacity: 0.5;
+}
+.card:is([aria-selected="true"], [data-selected="true"]) {
+  border-color: var(--border-prominent);
+  box-shadow: var(--shadow-sm);
+}
+/* Selection is persistent; decorative artwork does not react to hover. */
+.agentCard:is([aria-selected="true"], [data-selected="true"]) {
+  --profile-backdrop-opacity: 0.76;
+  box-shadow:
+    inset 0 0 0 1px var(--border-prominent),
+    var(--shadow-sm);
+}
+@media (forced-colors: active) {
+  .agentCard:is([aria-selected="true"], [data-selected="true"]) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+html[data-keyboard-navigation] .card:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+.card:is(button) {
+  width: 100%;
+  cursor: pointer;
+}
+.card:is(button):hover {
+  background: var(--surface-hover);
+}
+/* A team's first members, overlapped in one portrait-sized row. */
+.crew {
+  display: flex;
+  justify-content: center;
+  height: 6rem;
+}
+.crewPortrait {
+  width: 4.5rem;
+  height: 4.5rem;
+  align-self: center;
+}
+.crewPortrait + .crewPortrait {
+  margin-left: calc(var(--space-5) * -1);
+}
+.crewPortrait > :is(img, video) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.portrait {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: clamp(4rem, 16cqw, 8rem);
+  height: clamp(4rem, 16cqw, 8rem);
+}
+/* Solid photos need less area than the transparent pack artwork. */
+.portrait > [class~="buzz-avatar-status"] {
+  width: 75%;
+  height: 75%;
+}
+.card[data-unavailable] .portrait {
+  opacity: 0.5;
+}
+.portrait > :is(img, video) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.name {
+  /* Balance the gaps around the name against the inset photo edge. */
+  margin-block: calc(-1 * var(--space-2)) var(--space-2);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.identity .name {
+  margin-block: 0;
+}
+/* Keep photos at their existing size without invisible spacing around them. */
+.agentCard
+.portrait:has(
+  > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+      .buzz-avatar-status
+    )
+) {
+  width: clamp(3rem, 12cqw, 6rem);
+  height: clamp(3rem, 12cqw, 6rem);
+}
+.agentCard .portrait > [class~="buzz-avatar-status"] {
+  width: 100%;
+  height: 100%;
+}
+.detail {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  color: var(--text-secondary);
+  font-size: var(--text-body-sm-size, 0.8125rem);
+}
+/* Match the xs card model selector so static harness badges align with it. */
+.agentCard .detail {
+  min-height: var(--space-6);
+}
+.detailText {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sharer {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.actions {
+  --interaction-fill: var(--interaction-selected);
+  --interaction-hover: var(--interaction-pressed);
+  max-width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
+.menu {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+}
+
+.bestie {
+  position: absolute;
+  top: var(--space-2);
+  left: var(--space-2);
+  pointer-events: none;
+}
+
+/* Fade in the whole badge while the star celebrates, without moving the pill. */
+.bestie[data-celebrating] {
+  animation: bestie-reveal calc(var(--duration-settle) * 2) ease-out both;
+}
+@keyframes bestie-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.bestieStars {
+  position: relative;
+  display: inline-flex;
+  width: var(--space-4);
+  height: var(--space-4);
+  flex: 0 0 auto;
+}
+.bestieStar {
+  display: inline-flex;
+}
+.bestie[data-celebrating] .bestieStar {
+  animation: bestie-pop calc(var(--duration-settle) * 4) var(--easing-settle)
+    both;
+}
+.bestie[data-celebrating] .bestieStar > svg {
+  animation: bestie-turn calc(var(--duration-settle) * 4) var(--easing-enter)
+    both;
+}
+@keyframes bestie-turn {
+  0%,
+  12% {
+    transform: rotate(-180deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+.bestieSpark {
+  color: var(--affordance-accent-prominent);
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  opacity: 0;
+  animation: bestie-spark calc(var(--duration-settle) * 4) var(--easing-settle)
+    both;
+}
+.bestieSpark:nth-child(2) {
+  --spark-x: -1.25rem;
+  --spark-y: -1rem;
+  --spark-turn: -24deg;
+}
+.bestieSpark:nth-child(3) {
+  --spark-x: 1.25rem;
+  --spark-y: 0.875rem;
+  --spark-turn: 20deg;
+}
+.bestieDot {
+  width: var(--space-1h);
+  height: var(--space-1h);
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+.bestieTriangle {
+  width: var(--space-2);
+  height: var(--space-2);
+}
+.bestieSpark:nth-child(4) {
+  --spark-x: -0.625rem;
+  --spark-y: 1.125rem;
+  --spark-turn: -12deg;
+  --spark-opacity: 0.45;
+}
+.bestieSpark:nth-child(5) {
+  --spark-x: 0.625rem;
+  --spark-y: -1.5rem;
+  --spark-turn: 14deg;
+  --spark-opacity: 0.65;
+}
+.bestieSpark:nth-child(6) {
+  --spark-x: -1.5rem;
+  --spark-y: 0.375rem;
+  --spark-turn: -38deg;
+  --spark-opacity: 0.6;
+}
+.bestieSpark:nth-child(7) {
+  --spark-x: 1.5rem;
+  --spark-y: -0.625rem;
+  --spark-turn: 32deg;
+  --spark-opacity: 0.35;
+}
+/* Let the Bestie confirmation close before the celebration begins. */
+.bestie[data-celebrating],
+.bestie[data-celebrating] .bestieStar,
+.bestie[data-celebrating] .bestieStar > svg,
+.bestieSpark {
+  animation-delay: 500ms;
+}
+@keyframes bestie-pop {
+  0%,
+  12% {
+    color: var(--affordance-accent-prominent);
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  32% {
+    color: var(--affordance-accent-prominent);
+    opacity: 1;
+    transform: translateY(-0.375rem) scale(2.4);
+  }
+  48% {
+    color: var(--affordance-accent-prominent);
+    transform: translateY(-0.25rem) scale(2.1);
+  }
+  76% {
+    transform: scale(0.9);
+  }
+  100% {
+    color: inherit;
+    opacity: 1;
+    transform: none;
+  }
+}
+/* Confetti leaves the center and keeps drifting out as it fades. */
+@keyframes bestie-spark {
+  0%,
+  18% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.95);
+  }
+  36% {
+    opacity: var(--spark-opacity, 1);
+    transform: translate(
+        calc(-50% + var(--spark-x)),
+        calc(-50% + var(--spark-y))
+      )
+      rotate(var(--spark-turn)) scale(1.15);
+  }
+  85%,
+  100% {
+    opacity: 0;
+    transform: translate(
+        calc(-50% + var(--spark-x) * 2),
+        calc(-50% + var(--spark-y) * 2)
+      )
+      rotate(calc(var(--spark-turn) * 2)) scale(0.75);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bestie[data-celebrating],
+  .bestie[data-celebrating] .bestieStar,
+  .bestie[data-celebrating] .bestieStar > svg {
+    animation: none;
+  }
+  .bestieSpark {
+    display: none;
+    animation: none;
+  }
+}

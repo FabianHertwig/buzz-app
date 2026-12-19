@@ -46,6 +46,7 @@ and token in both themes.
 | Content that's loading | `LoadingRegion`: it stays quiet for the first second, so fast loads don't flicker |
 | A transient result | The shared Toast; a copy button shows its own result, see [Copy feedback](#copy-feedback) |
 | A person or agent | `Avatar`; see [Identity shapes](#identity-shapes) |
+| An agent or team as a card | `AgentCard` and `TeamCard` in `features/agents/AgentCard.tsx`; `AgentPortrait` for the picture alone. The card shows and the page decides what a click does. Not in the viewer: they read media through the session |
 
 Use `NavigationSectionHeading` for workspace and channel headings. Its
 `overlay` actions can cover the trailing edge of the label on pointer
