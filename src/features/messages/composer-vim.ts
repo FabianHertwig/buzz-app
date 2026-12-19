@@ -7,7 +7,12 @@ import {
 } from "prosemirror-state";
 import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
 import { closeHistory, redo, undo } from "prosemirror-history";
-import type { Fragment, Node as EditorNode, Slice } from "prosemirror-model";
+import type {
+  Fragment,
+  Mark,
+  Node as EditorNode,
+  Slice,
+} from "prosemirror-model";
 
 export type ComposerInputMode = "standard" | "vim";
 export type VimMode = "normal" | "insert" | "visual" | "visual-line";
@@ -388,8 +393,10 @@ function moveWordForward(
   loc: CursorLocation,
   count: number,
   bigWord: boolean,
-  forOperator: boolean,
+  operator: VimOperator | null,
 ): MotionResult {
+  const forOperator = operator !== null;
+  const forChange = operator === "c";
   const flat = flattenUnits(lines);
   if (!flat.length) {
     return { pos: loc.line.from, lineIndex: loc.line.index };
@@ -397,6 +404,29 @@ function moveWordForward(
 
   let idx = findFlatIndex(flat, loc.line.index, loc.col);
   for (let step = 0; step < count; step++) {
+    const isLastStep = step === count - 1;
+    const startLine = at(flat, idx).lineIndex;
+    const startClass = classifyChar(at(flat, idx).unit, bigWord);
+
+    // In `cw` / `cW`, stop at the inclusive end of the current word on the
+    // final step when starting on a non-whitespace character, preserving
+    // any separating whitespace.
+    if (forChange && isLastStep && startClass !== "space") {
+      while (
+        idx + 1 < flat.length &&
+        at(flat, idx + 1).lineIndex === startLine &&
+        classifyChar(at(flat, idx + 1).unit, bigWord) === startClass
+      ) {
+        idx++;
+      }
+      const target = at(flat, idx);
+      return {
+        pos: target.unit.from,
+        lineIndex: target.lineIndex,
+        inclusive: true,
+      };
+    }
+
     if (idx >= flat.length - 1) {
       if (forOperator) {
         const last = at(flat, flat.length - 1);
@@ -404,8 +434,6 @@ function moveWordForward(
       }
       break;
     }
-    const startLine = at(flat, idx).lineIndex;
-    const startClass = classifyChar(at(flat, idx).unit, bigWord);
     // Advance past current word/punct class
     if (startClass !== "space") {
       while (
@@ -1214,9 +1242,10 @@ function resolveMotion(
   count: number,
   explicitCount: boolean,
   desiredCol: number | null,
-  forOperator: boolean,
+  operator: VimOperator | null,
   lastFind: FindCommand | null,
 ): MotionResult | null {
+  const forOperator = operator !== null;
   const { line, col } = loc;
 
   switch (key) {
@@ -1297,9 +1326,9 @@ function resolveMotion(
       };
     }
     case "w":
-      return moveWordForward(lines, loc, count, false, forOperator);
+      return moveWordForward(lines, loc, count, false, operator);
     case "W":
-      return moveWordForward(lines, loc, count, true, forOperator);
+      return moveWordForward(lines, loc, count, true, operator);
     case "b":
       return moveWordBackward(lines, loc, count, false);
     case "B":
@@ -1383,7 +1412,6 @@ function executeMotion(
         to = targetUnit.to;
       }
     }
-    // In `cw` / `cW`, Vim behaves like `ce` when starting on a non-whitespace char
     applyCharwiseOperator(view, operator, from, to);
     return;
   }
@@ -1471,6 +1499,7 @@ export function createComposerVimPlugin(
         } else if (
           prev.enabled &&
           tr.docChanged &&
+          !tr.getMeta("history$") &&
           oldState.doc.textContent.length > 0 &&
           newState.doc.textContent.length === 0 &&
           prev.mode !== "insert"
@@ -1626,8 +1655,15 @@ export function createComposerVimPlugin(
         pluginState.mode === "normal"
       ) {
         const count = Math.max(1, Number.parseInt(pluginState.count, 10) || 1);
+        const dispatchHistory = (tr: Transaction) => {
+          tr.setMeta(composerVimPluginKey, {
+            type: "patch",
+            patch: {},
+          } satisfies VimMeta);
+          view.dispatch(tr);
+        };
         for (let i = 0; i < count; i++) {
-          if (!redo(view.state, view.dispatch)) break;
+          if (!redo(view.state, dispatchHistory)) break;
         }
         const clamped = clampNormalPos(
           view.state.doc,
@@ -1894,7 +1930,7 @@ export function createComposerVimPlugin(
       totalCount,
       explicitCount,
       pluginState.desiredCol,
-      !!pluginState.operator,
+      pluginState.operator,
       pluginState.lastFind,
     );
     if (motionResult) {
@@ -2007,13 +2043,41 @@ export function createComposerVimPlugin(
 
       if (key === "~") {
         const { from, to } = view.state.selection;
-        const text = view.state.doc.textBetween(from, to, "\n");
-        const toggled = [...text]
-          .map((ch) =>
-            ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
-          )
-          .join("");
-        const tr = closeHistory(view.state.tr).insertText(toggled, from, to);
+        const edits: Array<{
+          from: number;
+          to: number;
+          text: string;
+          marks: readonly Mark[];
+        }> = [];
+        view.state.doc.nodesBetween(from, to, (node, pos) => {
+          if (!node.isText || !node.text) return;
+          const start = Math.max(from, pos);
+          const end = Math.min(to, pos + node.nodeSize);
+          if (start >= end) return;
+          const sliceText = node.text.slice(start - pos, end - pos);
+          const toggled = [...sliceText]
+            .map((ch) =>
+              ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase(),
+            )
+            .join("");
+          if (toggled !== sliceText) {
+            edits.push({
+              from: start,
+              to: end,
+              text: toggled,
+              marks: node.marks,
+            });
+          }
+        });
+        const tr = closeHistory(view.state.tr);
+        for (let i = edits.length - 1; i >= 0; i--) {
+          const edit = at(edits, i);
+          tr.replaceWith(
+            edit.from,
+            edit.to,
+            view.state.schema.text(edit.text, edit.marks),
+          );
+        }
         tr.setSelection(
           TextSelection.create(tr.doc, clampNormalPos(tr.doc, from)),
         );
@@ -2021,6 +2085,7 @@ export function createComposerVimPlugin(
           view,
           tr,
           clearPending({ mode: "normal", visualAnchor: null }),
+          edits.length > 0,
         );
         return true;
       }
@@ -2242,8 +2307,15 @@ export function createComposerVimPlugin(
         return true;
       }
       case "u": {
+        const dispatchHistory = (tr: Transaction) => {
+          tr.setMeta(composerVimPluginKey, {
+            type: "patch",
+            patch: {},
+          } satisfies VimMeta);
+          view.dispatch(tr);
+        };
         for (let i = 0; i < totalCount; i++) {
-          if (!undo(view.state, view.dispatch)) break;
+          if (!undo(view.state, dispatchHistory)) break;
         }
         const clamped = clampNormalPos(
           view.state.doc,

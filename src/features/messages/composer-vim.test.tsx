@@ -263,17 +263,17 @@ describe("composer Vim mode", () => {
     ed.press("P");
     expect(ed.text()).toBe("wto wto three");
 
-    // cw deletes word and enters insert mode
+    // cw deletes word (preserving separating whitespace) and enters insert mode
     ed.press("0");
     ed.keys("cw");
     expect(ed.input).toHaveAttribute("data-vim-mode", "insert");
-    expect(ed.text()).toBe("wto three");
+    expect(ed.text()).toBe(" wto three");
 
     // r replaces single char in Normal mode
     ed.press("Escape");
-    ed.press("0");
+    ed.press("w");
     ed.keys("rX");
-    expect(ed.text()).toBe("Xto three");
+    expect(ed.text()).toBe(" Xto three");
   });
 
   it("supports linewise operators dd/yy/p/P/o/O and cc", () => {
@@ -416,6 +416,74 @@ describe("composer Vim mode", () => {
     expect(ed.text()).toBe("one\ntwo\nthree");
     ed.keys("GVkkd");
     expect(ed.text()).toBe("");
+  });
+
+  it("preserves @mention atoms when toggling case with ~ in Visual mode", () => {
+    const pubkey = "b".repeat(64);
+    const initial: MentionDraft = {
+      text: "hi @Alice ok",
+      recipients: [{ pubkey, name: "Alice", start: 3, end: 9 }],
+    };
+    const ed = mountVimEditor(initial);
+    ed.setRange(0);
+    ed.press("Escape");
+
+    // Select the entire line in Visual mode and toggle case with ~
+    ed.keys("v$~");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
+    expect(ed.text()).toBe("HI @Alice OK");
+    expect(ed.draft().recipients).toHaveLength(1);
+    expect(ed.draft().recipients[0]).toMatchObject({ pubkey, name: "Alice" });
+  });
+
+  it("resolves cw and cW to the current word end, preserving separating whitespace", () => {
+    const ed = mountVimEditor("one two");
+    ed.setRange(0);
+    ed.press("Escape");
+
+    // cw on "one two" deletes only "one" and enters Insert mode before " two"
+    ed.keys("cw");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "insert");
+    expect(ed.text()).toBe(" two");
+
+    // Undo and check single-character word "a b"
+    ed.press("Escape");
+    ed.press("u");
+    const ed2 = mountVimEditor("a b");
+    ed2.setRange(0);
+    ed2.press("Escape");
+    ed2.keys("cw");
+    expect(ed2.input).toHaveAttribute("data-vim-mode", "insert");
+    expect(ed2.text()).toBe(" b");
+
+    // Check cW on "foo.bar baz" deletes "foo.bar" and keeps " baz"
+    const ed3 = mountVimEditor("foo.bar baz");
+    ed3.setRange(0);
+    ed3.press("Escape");
+    ed3.keys("cW");
+    expect(ed3.input).toHaveAttribute("data-vim-mode", "insert");
+    expect(ed3.text()).toBe(" baz");
+  });
+
+  it("stays in Normal mode when u undoes back to an empty draft so Ctrl-r can redo", () => {
+    const ed = mountVimEditor("");
+    // Insert text into an initially empty composer, then Escape -> Normal
+    act(() => {
+      ed.input.insertText("hello");
+    });
+    expect(ed.text()).toBe("hello");
+    ed.press("Escape");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
+
+    // Undo back to empty: must stay in Normal mode, not treat as external reset
+    ed.press("u");
+    expect(ed.text()).toBe("");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
+
+    // Ctrl-r redoes the insertion in Normal mode
+    ed.press("r", { ctrlKey: true });
+    expect(ed.text()).toBe("hello");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
   });
 
   it("prevents plain Enter from sending in Normal mode while allowing Mod+Enter and Insert Enter", () => {
