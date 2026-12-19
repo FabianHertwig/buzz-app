@@ -206,6 +206,7 @@ import {
   agentPageRecovered,
   agentStorage,
   executionStorage,
+  usingAgentStorageFallback,
   type AgentStore,
 } from "./state";
 import { MentionListeners } from "./mention-listeners";
@@ -5257,6 +5258,10 @@ export class AgentsService extends Service implements Agents {
     if (!agent || agent.protection || !this.liveAgent(key))
       throw new Error("This agent's settings aren't available here");
     this.refuseUnfinishedRemoval(key);
+    if (usingAgentStorageFallback())
+      throw new Error(
+        "Agent storage is unavailable. Restart Buzz before changing shared channel settings.",
+      );
     const preference = sharedChannelsKey(agent);
     const saved = Object.freeze({
       minimizeMentions: value.minimizeMentions === true,

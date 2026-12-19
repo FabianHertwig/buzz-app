@@ -1283,6 +1283,31 @@ it("ignores shared channel switches copied through an older client's model save"
   }
 });
 
+it("refuses to save mention switches while desktop agent storage is unavailable", async () => {
+  const local = memoryStorage();
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  const storage = await loadAgentStorage(local, {
+    load: async () => {
+      throw new Error("denied");
+    },
+    set: local.set,
+  });
+  error.mockRestore();
+  vi.stubGlobal("isTauri", true);
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const { service, ctx } = await setup({ storage, identities: [echo] });
+  onTestFinished(() => ctx.fiber.dispose());
+  await expect(
+    service.setSharedChannels(bot, {
+      minimizeMentions: true,
+      keepExpandedForOwner: false,
+    }),
+  ).rejects.toThrow(/storage/i);
+  expect(service.find(bot)?.sharedChannels).toBeUndefined();
+});
+
 it("keeps local shared channel settings through a harness save, restart and switch", async () => {
   const storage = memoryStorage();
   const first = await setup({ storage, identities: [echo] });

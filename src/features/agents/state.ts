@@ -93,6 +93,9 @@ export function agentStorage(): AgentStore {
   return loaded ?? localStore();
 }
 
+/** After recovery, existing native values win over this window's writes. */
+export const usingAgentStorageFallback = () => isTauri() && !loaded;
+
 /** A window without native storage cannot know which agents are bound. */
 export function executionStorage(fallback: AgentStore): AgentStore {
   if (!isTauri()) return fallback;
