@@ -82,6 +82,9 @@ export type ChannelSummary = Readonly<{
   /** A DM of only the viewer and agents, as the sidebar's labels found it.
    * Presentation only. */
   agentDm?: true | undefined;
+  /** An Agents row for an agent or team with no DM yet, not a conversation:
+   * the members its first send opens a DM with. App-local only. */
+  agentRoster?: readonly string[] | undefined;
 }>;
 export type Profile = Readonly<{
   /** Relay-signed name assertion; display only, never account access. */

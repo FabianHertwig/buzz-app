@@ -13,6 +13,7 @@ import { TypingDots } from "../../shared/design-system/ui/TypingDots";
 import {
   openProfileTranscript,
   profileActivityViewTarget,
+  profileTarget,
 } from "../../features/profiles/target";
 import type { Agents } from "../../features/agents/service";
 import { SoloDraft } from "../../features/solo/SoloDraft";
@@ -2316,7 +2317,9 @@ function ChannelWorkspace({
     const activityAgent = handoff?.activityAgent.current;
     if (activityAgent && activityAgent.channelId === currentId) {
       const { transcript } = activityAgent;
-      const target = profileActivityViewTarget(activityAgent.agent);
+      const target = activityAgent.profile
+        ? profileTarget(activityAgent.agent, { agent: true })
+        : profileActivityViewTarget(activityAgent.agent);
       const panel = target && panels.resolve(target);
       if (target && panel) {
         panelTrigger.current = activityAgent.trigger;
@@ -3914,6 +3917,8 @@ function ChannelWorkspace({
             focusRequest={pendingComposerFocus ?? 0}
           />
         )}
+      {/* Matching the empty body above it: the composer centered. */}
+      {agentView === "new" && <div className="flex-1" />}
       {inlineThread && current && !(agentView && !linkedInlineThread) && (
         <InlineThreadSheet
           key={
@@ -4099,6 +4104,7 @@ function ChannelWorkspace({
               intent={messageDraft?.intent}
               workspace={messageDraft?.workspace}
               starred={messageDraft?.starred}
+              agentChat={messageDraft?.agentChat}
               host={{ relay, panels, navigation: navigator }}
               session={queries}
               scope={scope}
@@ -4110,7 +4116,21 @@ function ChannelWorkspace({
                 handoff?.clearPreparingDm();
                 if (behindSettings()) return;
                 setSent({ channelId, id });
-                select(channelId);
+                if (!messageDraft?.agentChat) return select(channelId);
+                // An Agents row's first send starts its first chat.
+                rememberChatStart(scope, channelId, id);
+                writeView(scope, "selected-channel", channelId);
+                if (navigator && viewer)
+                  void navigator.open({
+                    version: 1,
+                    kind: "conversation",
+                    scope: {
+                      viewer,
+                      communityOrigin: scope.slice(0, -(viewer.length + 1)),
+                    },
+                    channelId,
+                    inline: id,
+                  });
               }}
             />
           ) : draft?.linked && !linkedSource ? (

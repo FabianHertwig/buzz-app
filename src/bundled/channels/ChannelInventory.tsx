@@ -153,7 +153,8 @@ import { NewWorkspace } from "../../features/solo/NewWorkspace";
 import { useSidebarStartup } from "./useSidebarStartup";
 import { useChannelLabels } from "./useChannelLabels";
 import { AgentsNewMenu } from "./AgentsNewMenu";
-import { openTeamDm } from "../../features/channels/agent-dm";
+import { agentRosterRows, openTeamDm } from "../../features/channels/agent-dm";
+import { useAgentsSnapshot } from "../../features/agents/react";
 import { useAgentDmLabels } from "./useAgentDmLabels";
 import { useHiddenDms } from "./useHiddenDms";
 import { resurfaceHiddenDms } from "../../features/relay/dm-resurfacing";
@@ -571,6 +572,28 @@ export function ChannelInventory({
     undefined,
     agentDms,
   );
+  // Every agent and team of the viewer's has an Agents row, a DM or not.
+  const agentsSnapshot = useAgentsSnapshot(agents);
+  const rosterRows = useMemo(
+    () =>
+      viewer
+        ? agentRosterRows(
+            (agentsSnapshot?.agents ?? []).filter(
+              (agent) => !agent.deleting && !agent.unfinished,
+            ),
+            agentTeams,
+            list.channels,
+            viewer,
+          )
+        : [],
+    [viewer, agentsSnapshot, agentTeams, list.channels],
+  );
+  // Only for their faces: the rows keep their agent and team names.
+  const { profiles: rosterProfiles } = useChannelLabels(
+    rosterRows,
+    queries.profiles,
+    queries.names,
+  );
   const unreadDmPreviews = useMemo(
     () => unreadPreviews(channels, dmProfiles, queries.media),
     [channels, dmProfiles, queries.media],
@@ -751,7 +774,9 @@ export function ChannelInventory({
   const cards = useMemo(
     () =>
       sidebarSections(
-        sidebarChannels,
+        rosterRows.length
+          ? [...sidebarChannels, ...rosterRows]
+          : sidebarChannels,
         preferences.data,
         new Set([...hiddenDms.hiddenIds, ...dmVisibility.hidden]),
         chatsOnly,
@@ -762,6 +787,7 @@ export function ChannelInventory({
     [
       hasPages,
       sidebarChannels,
+      rosterRows,
       preferences.data,
       hiddenDms.hiddenIds,
       dmVisibility.hidden,
@@ -1179,6 +1205,64 @@ export function ChannelInventory({
       openActivityMessage(channelId, messageId, root ? messageId : undefined);
     },
     [queries, openActivityMessage],
+  );
+  // An Agents row opens its new chat view; an agent's also opens its
+  // profile in a side tab. A row with no DM yet opens a new message to its
+  // members, whose first send makes the DM.
+  const agentRowIds = useMemo(
+    () => new Map(rosterRows.map((row) => [row.id, row])),
+    [rosterRows],
+  );
+  const selectRow = useCallback(
+    (id: string) => {
+      const roster = agentRowIds.get(id)?.agentRoster;
+      if (roster) {
+        if (!viewer || relay.snapshot().session !== queries) return;
+        void navigator.open(
+          newMessageTarget(
+            {
+              viewer,
+              communityOrigin: scope.slice(0, -(viewer.length + 1)),
+            },
+            roster,
+            undefined,
+            true,
+          ),
+        );
+        return;
+      }
+      const channel = agentDmIds.has(id)
+        ? channels.find((row) => row.id === id)
+        : undefined;
+      const face =
+        channel?.participants?.length === 1
+          ? channel.participants[0]
+          : undefined;
+      if (face && activityAgent)
+        activityAgent.current = {
+          channelId: id,
+          agent: face,
+          trigger:
+            activeChannelRows(sidebar.list.current).find(
+              (row) => row.dataset.channelId === id,
+            ) ?? null,
+          profile: true,
+        };
+      select(id);
+    },
+    [
+      agentRowIds,
+      agentDmIds,
+      channels,
+      activityAgent,
+      sidebar.list,
+      select,
+      viewer,
+      relay,
+      queries,
+      navigator,
+      scope,
+    ],
   );
   const openAgentActivity = useCallback(
     (channelId: string, agent: string, messageId: string | undefined) => {
@@ -1932,6 +2016,8 @@ export function ChannelInventory({
       anchor?: HTMLElement,
       triggerId?: string,
     ) => {
+      // An Agents row with no DM yet has no conversation to act on.
+      if (channel.agentRoster) return;
       readAction.reset();
       removedRowFocus.current = undefined;
       recoveryFocus.current = undefined;
@@ -3009,7 +3095,8 @@ export function ChannelInventory({
                                   <ChannelSidebarItem
                                     profile={
                                       identity && "face" in identity
-                                        ? dmProfiles.get(identity.face)
+                                        ? (dmProfiles.get(identity.face) ??
+                                          rosterProfiles.get(identity.face))
                                         : undefined
                                     }
                                     key={channel.id}
@@ -3031,7 +3118,7 @@ export function ChannelInventory({
                                       actingOn === channel.id ||
                                       lifecycleDialog?.channel.id === channel.id
                                     }
-                                    onSelect={select}
+                                    onSelect={selectRow}
                                     navigation={navigator}
                                     pendingClick={pendingChatClick}
                                     onRename={
@@ -3044,12 +3131,13 @@ export function ChannelInventory({
                                     onOpenMessage={openActivityMessage}
                                     onOpenWorkingAgent={openWorkingAgent}
                                     onOpenAgentActivity={openAgentActivity}
-                                    menuEnabled
+                                    menuEnabled={!channel.agentRoster}
                                     actionsMenuHandle={actionsMenuHandle}
                                     actionsMenuOpen={rowActionsOpen}
                                     sectionKey={section.key}
                                     selectFrame={
-                                      regions.managed.has(channel.id)
+                                      regions.managed.has(channel.id) ||
+                                      channel.agentRoster
                                         ? undefined
                                         : DraggableChannel
                                     }

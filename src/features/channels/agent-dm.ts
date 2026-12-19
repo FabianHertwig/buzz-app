@@ -1,3 +1,4 @@
+import type { ChannelSummary } from "../relay/contracts";
 type TeamLike = Readonly<{
   id: string;
   name: string;
@@ -51,3 +52,54 @@ export const openTeamDm = (
   team: TeamLike,
   signal: AbortSignal,
 ) => directMessages.open(team.members, signal, true);
+
+/** Agents rows for the viewer's agents and teams that have no DM yet, so
+ * each has a way in before the first chat. Not conversations: a row's id is
+ * local, and its first send opens the DM. */
+export function agentRosterRows(
+  agents: readonly Readonly<{ pubkey: string; name: string }>[],
+  teams: readonly TeamLike[],
+  channels: readonly ChannelSummary[],
+  viewer: string,
+): ChannelSummary[] {
+  const key = (members: readonly string[]) =>
+    [...new Set(members.filter((pubkey) => pubkey !== viewer))]
+      .sort()
+      .join(",");
+  const existing = new Set(
+    channels
+      .filter((channel) => channel.channelType === "dm" && !channel.archived)
+      .map((channel) => key(channel.participants ?? [])),
+  );
+  const rows = [
+    ...agents.map((agent) => ({
+      id: `agent-roster:${agent.pubkey}`,
+      name: agent.name,
+      members: [agent.pubkey],
+    })),
+    ...teams.map((team) => ({
+      id: `agent-roster:team:${team.id}`,
+      name: team.name,
+      members: team.members,
+    })),
+  ];
+  const seen = new Set<string>();
+  return rows.flatMap(({ id, name, members }) => {
+    const set = key(members);
+    if (!set || existing.has(set) || seen.has(set)) return [];
+    seen.add(set);
+    const participants = set.split(",");
+    return [
+      {
+        id,
+        name,
+        channelType: "dm" as const,
+        participants,
+        agentDm: true as const,
+        agentRoster: participants,
+      },
+    ];
+  });
+}
+
+export const isAgentRosterId = (id: string) => id.startsWith("agent-roster:");

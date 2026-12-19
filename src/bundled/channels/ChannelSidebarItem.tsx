@@ -133,7 +133,8 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
   // Every conversation in Messages (channel, DM or chat) lists the threads
   // you started, replied in or follow under its row.
   const tiled = useContext(SidebarCardDisplayContext) === "icons";
-  const threadsHere = !tiled;
+  // An Agents row with no DM yet has no threads, unread or menu to show.
+  const threadsHere = !tiled && !channel.agentRoster;
   const followed = useFollowedThreads(session, channel.id);
   // An agent DM lists its chats: the grouping its chat view reads.
   const agentDm = channel.channelType === "dm" && !!channel.agentDm;
