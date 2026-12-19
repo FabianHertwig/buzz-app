@@ -1240,68 +1240,79 @@ it("keeps a team's imported members when the team cannot be saved, and changes n
   expect(service.snapshot().teams).toEqual(teams);
 });
 
-it("shows only the owner's shared channel settings and reports a conflicting sync", async () => {
+it("ignores shared channel switches copied through an older client's model save", async () => {
   const subject: Subject = {
     owner: viewer,
     community: "https://relay.example.test",
     subject: bot,
-    channel: "9b353519-f4fe-4757-aef4-bec6cc0ae54c",
+    channel,
     type: "buzz.agent.settings",
   };
   const { service, ctx } = await setup({
     identities: [echo],
     binding: () => ({ settings: { mode: "synced", subject } }),
-    syncedSettings: { schema: {}, withSynced: (config) => config },
+    syncedSettings: {
+      schema: { model: "string" },
+      withSynced: (config, settings) => ({ ...config, ...settings }),
+    },
   });
-  try {
-    const { configStore, communityConfigs } = internals(service);
-    const value = { minimizeMentions: true, keepExpandedForOwner: true };
-    const revise = (id: string, pubkey: string) =>
-      configStore.applyRead(subject, configStore.capture(subject), {
-        kind: "head",
-        event: event(id, {
-          kind: 45010,
-          pubkey,
-          tags: [["op", "create"]],
-          content: JSON.stringify({
-            version: 1,
-            settings: {},
-            sharedChannels: value,
-          }),
+  onTestFinished(() => ctx.fiber.dispose());
+  const { configStore } = internals(service);
+  // Stable 1.0.21 keeps unknown fields even when the owner edits another
+  // member's revision. Neither signature is consent to change the switches.
+  const sharedChannels = { minimizeMentions: true, keepExpandedForOwner: true };
+  for (const [model, pubkey] of [
+    ["a", other],
+    ["b", viewer],
+  ] as const) {
+    configStore.applyRead(subject, configStore.capture(subject), {
+      kind: "head",
+      event: event(model, {
+        kind: 45010,
+        pubkey,
+        tags: [["op", "update"]],
+        content: JSON.stringify({
+          version: 1,
+          settings: { model },
+          sharedChannels,
         }),
-      });
-    revise("1", other);
-    expect(service.find(bot)?.sharedChannels).toBeUndefined();
-    communityConfigs.set(subject.community, {
-      dispose: () => {},
-      attach: async () => {},
-      saveSharedChannels: async () => {
-        // Another device published the owner's preference first.
-        revise("2", viewer);
-        return { status: "conflict" };
-      },
+      }),
     });
-    await expect(
-      service.setSharedChannels(bot, { ...value, keepExpandedForOwner: false }),
-    ).rejects.toThrow(/changed elsewhere/);
-    expect(service.find(bot)?.sharedChannels).toEqual(value);
-  } finally {
-    await ctx.fiber.dispose();
+    expect(service.find(bot)?.config).toMatchObject({ model });
+    expect(service.find(bot)?.sharedChannels).toBeUndefined();
   }
 });
 
 it("keeps local shared channel settings through a harness save, restart and switch", async () => {
   const storage = memoryStorage();
   const first = await setup({ storage, identities: [echo] });
+  const writing = runnerGate();
+  const pending = runnerGate();
+  const write = storage.set;
+  vi.spyOn(storage, "set").mockImplementationOnce(async (...args) => {
+    writing.resolve();
+    await pending.promise;
+    return write(...args);
+  });
   expect(first.service.find(bot)?.sharedChannels).toBeUndefined();
   const value = { minimizeMentions: true, keepExpandedForOwner: true };
-  await first.service.setSharedChannels(bot, value);
-  await first.service.save(bot, { config: { reply: "Hello" } });
+  // Save the open form before the switch has finished writing.
+  const toggle = first.service.setSharedChannels(bot, value);
+  await writing.promise;
+  expect(first.service.find(bot)?.sharedChannels).toBeUndefined();
+  const save = first.service.save(bot, { config: { workspace: "/tmp/agent" } });
+  pending.resolve();
+  await Promise.all([toggle, save]);
   await first.ctx.fiber.dispose();
-  const next = await setup({ storage, identities: [echo] });
+  const next = await setup({
+    storage,
+    identities: [echo, { ...echo, pubkey: sibling }],
+  });
+  expect(next.service.find(sibling)?.sharedChannels).toBeUndefined();
+  expect(next.service.find(bot)?.config).not.toHaveProperty("sharedChannels");
   expect(next.service.find(bot)).toMatchObject({
     sharedChannels: value,
-    config: { reply: "Hello" },
+    config: { workspace: "/tmp/agent" },
   });
   next.plugin.agents.register({
     ...next.type,
@@ -1329,7 +1340,7 @@ it("saves MCP servers without config sync for a type with no synced settings", a
   ).toEqual(list);
 });
 
-it("refuses MCP servers and shared channel settings until a synced type is bound", async () => {
+it("refuses MCP servers for a synced type until its settings are bound", async () => {
   const f = await setup();
   f.plugin.agents.register({
     id: "synced",
@@ -1348,13 +1359,6 @@ it("refuses MCP servers and shared channel settings until a synced type is bound
   await expect(
     f.service.setMcp(bot, { servers: [], enabledInherited: ["tools"] }),
   ).rejects.toThrow("MCP servers can be set once this agent's config syncs");
-  await expect(
-    f.service.setSharedChannels(bot, {
-      minimizeMentions: true,
-      keepExpandedForOwner: false,
-    }),
-  ).rejects.toThrow();
-  expect(f.service.find(bot)?.sharedChannels).toBeUndefined();
   expect(save).not.toHaveBeenCalled();
   expect(f.service.find(bot)?.config).not.toHaveProperty("mcpServers");
   await f.ctx.fiber.dispose();

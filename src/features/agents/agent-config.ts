@@ -281,22 +281,6 @@ function live(
 const same = (entry: Entry, next: Pick<Entry, "state" | "head">) =>
   entry.state === next.state && entry.head?.id === next.head?.id;
 
-export type SharedChannels = Readonly<{
-  minimizeMentions: boolean;
-  keepExpandedForOwner: boolean;
-}>;
-
-/** Beside the harness settings, so older clients keep this field when editing
- * a revision and never validate it against their strict settings schema. */
-export function sharedChannelsOf(config: unknown): SharedChannels | undefined {
-  const value = isRecord(config) && config.sharedChannels;
-  if (isRecord(value))
-    return {
-      minimizeMentions: value.minimizeMentions === true,
-      keepExpandedForOwner: value.keepExpandedForOwner === true,
-    };
-}
-
 /** One synced setting: free text or one of a fixed set. */
 export type SettingRule = "string" | readonly string[];
 export type SettingsSchema = Readonly<Record<string, SettingRule>>;

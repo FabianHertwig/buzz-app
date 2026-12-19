@@ -64,12 +64,7 @@ import { AgentProtectionService } from "../agent-protection/service";
 import { createLocalAgentActivity } from "./local-activity";
 import { remoteStop } from "./remote-stop";
 import { bindKeepAwake } from "./keep-awake";
-import {
-  AgentConfigStore,
-  sharedChannelsOf,
-  type SharedChannels,
-  type Subject,
-} from "./agent-config";
+import { AgentConfigStore, type Subject } from "./agent-config";
 import { isSynced, resolveStart } from "./agent-start";
 import {
   type CommunityConfig,
@@ -298,6 +293,10 @@ import { agentKey, pubkeyOf, type AgentKey } from "./membership";
 import {
   readArchiveUnchecked,
   readRecords,
+  readSharedChannels,
+  sharedChannelsKey,
+  SHARED_CHANNELS_PREFIX,
+  type SharedChannels,
   recordKey,
   sameTimerState,
   savedTimerMoved,
@@ -1033,6 +1032,7 @@ export class AgentsService extends Service implements Agents {
   /** Each membership's settings as saved, by key, and as the owner and the
    * agent see them. Its home record also keeps the agent's config. */
   private records: Record<AgentKey, AgentRecord>;
+  private readonly sharedChannels: Map<string, SharedChannels>;
   /** Each membership's last change in its queue, until it settles. */
   private readonly changes = new Map<AgentKey, Promise<void>>();
   /** How many changes other than timer progress each membership has queued. */
@@ -1251,6 +1251,7 @@ export class AgentsService extends Service implements Agents {
     void migrateWatchFilters(storage);
     void migrateWatchKeywords(storage);
     this.records = readRecords(storage);
+    this.sharedChannels = readSharedChannels(storage);
     void splitLegacyRecords(storage, this.records);
     void splitLegacyCheckpoints(storage);
     this.unfinished = freezeArray(readUnfinished(storage));
@@ -5225,13 +5226,11 @@ export class AgentsService extends Service implements Agents {
     // Its MCP servers change only through `setMcp` too: a save keeps the
     // list the owner published, and drops one they didn't, never signing it.
     const {
-      sharedChannels: _sharedChannels,
       pluginNotes: _,
       mcpServers: __,
       mcpPaused: ___,
       ...config
     } = change.config as {
-      sharedChannels?: unknown;
       pluginNotes?: unknown;
       mcpServers?: unknown;
       mcpPaused?: unknown;
@@ -5240,14 +5239,12 @@ export class AgentsService extends Service implements Agents {
       | { mcpServers?: unknown; mcpPaused?: unknown }
       | undefined;
     const notes = notesOf(live);
-    const sharedChannels = sharedChannelsOf(live);
     return this.saveAs(
       key,
       {
         ...change,
         config: {
           ...config,
-          ...(sharedChannels && { sharedChannels }),
           ...(notes && { pluginNotes: notes }),
           mcpServers: live?.mcpPaused ? undefined : live?.mcpServers,
         },
@@ -5255,43 +5252,21 @@ export class AgentsService extends Service implements Agents {
       onRevision,
     );
   }
-  async setSharedChannels(
-    key: AgentKey,
-    value: SharedChannels,
-    onRevision?: (previous: string, next: string) => void,
-  ) {
-    const identity = this.liveMember(key);
-    const agent = this.liveAgent(key);
-    const type = this.types().find((entry) => entry.key === identity?.type);
-    if (!identity || !agent || !type || identity.protection)
+  async setSharedChannels(key: AgentKey, value: SharedChannels) {
+    const agent = this.liveMember(key);
+    if (!agent || agent.protection || !this.liveAgent(key))
       throw new Error("This agent's settings aren't available here");
     this.refuseUnfinishedRemoval(key);
-    const base = agent.configBase?.settings;
-    // A previously synced agent keeps its settings head even after moving
-    // to a harness without its own synced fields.
-    if (!type.syncedSettings && base === undefined) {
-      // Local harnesses share the home record across membership keys.
-      await this.change(identity.pubkey, (saved) => {
-        const record = saved ?? this.settingsOf(identity);
-        return {
-          ...record,
-          config: { ...(record.config as object), sharedChannels: value },
-        };
-      });
-      return;
-    }
-    const live = this.communityConfigs.get(this.configHome(identity));
-    if (!live || !base || agent.configProblem)
-      throw new Error(
-        agent.configProblem ?? "Connect and sync this agent's settings first",
-      );
-    const result = await live.saveSharedChannels(identity.pubkey, value, base);
-    if (result.status === "conflict" || result.status === "superseded")
-      throw new Error(
-        "These settings changed elsewhere. Check the new values and try again.",
-      );
-    if (result.status !== "saved") throw new Error(saveProblem(result));
-    onRevision?.(base, result.head.id);
+    const preference = sharedChannelsKey(agent);
+    const saved = Object.freeze({
+      minimizeMentions: value.minimizeMentions === true,
+      keepExpandedForOwner: value.keepExpandedForOwner === true,
+    });
+    await this.queued(agent.pubkey, async () => {
+      await this.storage.set(preference, JSON.stringify(saved));
+      this.sharedChannels.set(preference, saved);
+      this.update();
+    });
   }
 
   async setMcp(key: AgentKey, list: McpList) {
@@ -6762,18 +6737,7 @@ export class AgentsService extends Service implements Agents {
     try {
       await this.change(
         pubkey,
-        (saved) => {
-          const record = saved ?? this.settingsOf(identity);
-          // A local preference belongs to the agent across harness changes.
-          // The first sync seeds its settings from this record.
-          const sharedChannels = sharedChannelsOf(record.config);
-          if (!sharedChannels && !sharedChannelsOf(config))
-            return { ...record, config };
-          return {
-            ...record,
-            config: { ...(config as object), sharedChannels },
-          };
-        },
+        (saved) => ({ ...(saved ?? this.settingsOf(identity)), config }),
         // Shown with its new type, only once its config is saved.
         () => {
           this.identities = this.identities.map((saved) =>
@@ -8819,6 +8783,13 @@ export class AgentsService extends Service implements Agents {
     else if (!next) {
       if (this.storage.get(recordKey(key)) !== null)
         await removeRecord(this.storage, key);
+      // The home record lasts until the last membership is removed.
+      for (const preference of this.sharedChannels.keys()) {
+        if (!preference.startsWith(`${SHARED_CHANNELS_PREFIX}${key}:`))
+          continue;
+        await this.storage.set(preference, null);
+        this.sharedChannels.delete(preference);
+      }
       await removeSessionPrompts(this.storage, key);
       await removeStandaloneSessions(this.storage, key);
       await removeAttentionWakes(this.storage, key);
@@ -9255,15 +9226,17 @@ export class AgentsService extends Service implements Agents {
       },
     };
   }
-  private sharedChannels(identity: Member, record: AgentRecord) {
-    const type = this.types().find((entry) => entry.key === identity.type);
-    if (!type || identity.protection) return;
-    const settings = this.configBinding(identity).settings;
-    if (!settings || !isSynced(this.configStore, settings))
-      return sharedChannelsOf(record.config);
-    const { state, head } = this.configStore.state(settings.subject);
-    if (state === "present" && head?.pubkey === identity.owner)
-      return sharedChannelsOf(headFields(head));
+  private sharedChannelsFor(agent: Agent | Member) {
+    return agent.protection
+      ? undefined
+      : this.sharedChannels.get(sharedChannelsKey(agent));
+  }
+  private withSharedChannels(agent: Agent): Agent {
+    const sharedChannels = this.sharedChannelsFor(agent);
+    // Keep the same config object so an open form retains its draft.
+    return agent.sharedChannels === sharedChannels
+      ? agent
+      : Object.freeze({ ...agent, sharedChannels });
   }
   private view(identity: Member, record: AgentRecord): Agent {
     const editor = this.editorConfig(identity, record.config as object);
@@ -9292,7 +9265,7 @@ export class AgentsService extends Service implements Agents {
       }),
       ...(attentionProblem && { attentionProblem }),
       config: editor?.config ?? record.config,
-      sharedChannels: this.sharedChannels(identity, record),
+      sharedChannels: this.sharedChannelsFor(identity),
       ...(editor && { configBase: editor.base }),
       ...(editor?.problem && { configProblem: editor.problem }),
       ...(this.archiveUnchecked(identity.key) && { archiveUnchecked: true }),
@@ -10272,6 +10245,7 @@ export class AgentsService extends Service implements Agents {
       }
       alive.push(
         prior &&
+          prior.owner === identity.owner &&
           prior.name === identity.name &&
           prior.picture === identity.picture &&
           prior.type === identity.type &&
@@ -10292,7 +10266,7 @@ export class AgentsService extends Service implements Agents {
           prior.configProblem === editor?.problem &&
           prior.archiveUnchecked === this.archiveUnchecked(identity.key) &&
           prior.deleting === identity.deleting
-          ? prior
+          ? this.withSharedChannels(prior)
           : this.view(identity, record),
       );
     }

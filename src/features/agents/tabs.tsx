@@ -2,7 +2,7 @@
 // profile panel): the type's tabs, settings, and Memory.
 // Memory is relay-backed for both local and hosted agents. Agents classified
 // as `elsewhere` expose no sections in these views.
-import { createContext, useId, useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import {
   MemoryPanel,
   type AgentMemories,
@@ -277,12 +277,6 @@ function HostSettings({ host }: { host: AgentSettingsHost }) {
   );
 }
 
-/** A switch alongside a harness form may save a settings-only revision.
- * Advance just that base when the form still holds its predecessor. */
-export const SettingsRevision = createContext<
-  ((previous: string, next: string) => void) | undefined
->(undefined);
-
 /** Saves a type tab's config as a revision of the synced heads it opened
  * with, so an edit made over a stale view conflicts instead of overwriting.
  * Each save moves the base to what it saved. */
@@ -334,17 +328,7 @@ function EditorBase({
           )}
         </p>
       )}
-      <SettingsRevision.Provider
-        value={(previous, next) =>
-          setBase((opened) =>
-            opened?.settings === previous
-              ? { ...opened, settings: next }
-              : opened,
-          )
-        }
-      >
-        {editor}
-      </SettingsRevision.Provider>
+      {editor}
     </>
   );
 }

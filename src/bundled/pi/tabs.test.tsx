@@ -18,6 +18,7 @@ import type {
   RegisteredAgentType,
 } from "../../features/agents/service";
 import type { ChannelLabel } from "../../features/channels/channel-icon";
+import { openAgentSettings } from "../agents/settings-testing";
 import { AgentTabs } from "../agents/AgentTabs";
 import { type Config, DEFAULT_CONFIG, type Place } from "./runtime";
 import { type Provider, type Providers, PiSetup } from "./setup";
@@ -615,6 +616,20 @@ it("keeps Try again's providers for what the dialog's Use allows", async () => {
     "aria-disabled",
     "true",
   );
+});
+
+it("leaves Pi settings without a discard prompt after a shared channel switch", async () => {
+  const { SettingsTab } = createTabs({
+    setup: new PiSetup(fakePi()),
+    runtime: fakeRuntime(),
+  });
+  const { user, toggle } = await openAgentSettings(SettingsTab);
+  await user.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  const memory = screen.getByRole("tab", { name: "Memory" });
+  await user.click(memory);
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(memory).toHaveAttribute("aria-selected", "true");
 });
 
 it("guards an invalid Pi provider draft through an agent tab switch", async () => {

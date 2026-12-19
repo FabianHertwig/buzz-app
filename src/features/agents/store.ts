@@ -309,6 +309,34 @@ function parsed(text: string | null): unknown {
   }
 }
 
+/** These switches affect messages the owner signs. A config channel editor
+ * can supply fields that older clients copy into an owner-signed revision,
+ * so only the owner's device can opt in, independently of harness settings. */
+export type SharedChannels = Readonly<{
+  minimizeMentions: boolean;
+  keepExpandedForOwner: boolean;
+}>;
+export const SHARED_CHANNELS_PREFIX = "buzz.agent.shared-channels.v1:";
+export const sharedChannelsKey = (agent: { pubkey: string; owner: string }) =>
+  `${SHARED_CHANNELS_PREFIX}${agent.pubkey}:${agent.owner}`;
+
+export function readSharedChannels(storage: AgentStore) {
+  const preferences = new Map<string, SharedChannels>();
+  for (const key of storage.keys()) {
+    if (!key.startsWith(SHARED_CHANNELS_PREFIX)) continue;
+    const saved = parsed(storage.get(key)) as Partial<SharedChannels> | null;
+    if (saved)
+      preferences.set(
+        key,
+        Object.freeze({
+          minimizeMentions: saved.minimizeMentions === true,
+          keepExpandedForOwner: saved.keepExpandedForOwner === true,
+        }),
+      );
+  }
+  return preferences;
+}
+
 function legacyRecords(storage: AgentStore): Record<string, AgentRecord> {
   const stored = parsed(storage.get(STORAGE_KEY));
   if (

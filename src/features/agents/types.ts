@@ -37,7 +37,7 @@ import type {
 } from "../agent-protection/service";
 import type { StepOrigin } from "./local-activity";
 import type { TurnFolderErrorCode } from "./turn-folder-fallback";
-import type { SettingsSchema, SharedChannels, Subject } from "./agent-config";
+import type { SettingsSchema, Subject } from "./agent-config";
 import type { Mode } from "./agent-start";
 import type { ConfigBase, Side } from "./community-config";
 import type { Expected, SnapshotRead } from "./agent-config-artifacts";
@@ -111,7 +111,7 @@ import type {
 import type { MentionRefusal } from "./owner-attestation";
 import type { AgentKey } from "./membership";
 import type { AgentStore } from "./state";
-import type { AgentRecord, SkippedObject, Team } from "./store";
+import type { AgentRecord, SharedChannels, SkippedObject, Team } from "./store";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import type { DefaultAgentControl } from "../solo/default-agent";
 import type { AgentPlugins } from "../../plugins/requests";
@@ -177,7 +177,7 @@ export type Agent<Config = unknown> = Readonly<{
   attentionProblem?: string;
   /** Its type's settings, the same in each of its communities. */
   config: Config;
-  /** How the owner sends and views top-level mentions of this agent. */
+  /** How the owner sends and views mentions of this agent on this device. */
   sharedChannels?: SharedChannels | undefined;
   /** The synced head each synced side's editor opens; Save revises it. */
   configBase?: ConfigBase;
@@ -2226,11 +2226,8 @@ export type Agents = {
   /** Saves the owner's change. Its name and config change in every
    * community the agent is in; its picture and attention only in this one. */
   save(agent: AgentKey, change: AgentChange): Promise<void>;
-  setSharedChannels?(
-    agent: AgentKey,
-    value: SharedChannels,
-    onRevision?: (previous: string, next: string) => void,
-  ): Promise<void>;
+  /** Saves only this owner's device preference, independently of Save. */
+  setSharedChannels?(agent: AgentKey, value: SharedChannels): Promise<void>;
   /** Saves `list` as the agent's MCP servers with its settings, which sync
    * it. */
   setMcp?(agent: AgentKey, list: McpList): Promise<void>;

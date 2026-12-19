@@ -1133,17 +1133,22 @@ it("flattens multiline titles, hides spoilers and keeps renderer cards", () => {
     }).parentElement;
     expect(line?.textContent).toContain("Release details [Spoiler]");
     expect(line?.textContent).not.toContain("surprise");
-    rerender(
-      <MessageRow
-        row={{ ...title, content: "Release\n\nThe details" }}
-        {...props}
-      />,
-    );
-    expect(
-      screen.getByRole("button", {
-        name: /^Thread by Alex: Release The details, /,
-      }),
-    ).toBeInTheDocument();
+    // An ordinary edit keeps the original title claim, even with a new body.
+    for (const edit of [{}, { edited: true as const }]) {
+      rerender(
+        <MessageRow
+          row={{ ...title, ...edit, content: "Release\n\nThe details" }}
+          {...props}
+        />,
+      );
+      expect(
+        screen.getByRole("button", {
+          name: edit.edited
+            ? /^Thread by Alex: Release The details \(edited\), /
+            : /^Thread by Alex: Release The details, /,
+        }),
+      ).toBeInTheDocument();
+    }
     rerender(
       <MessageRow
         row={{ ...title, content: "Release\n\nThe details" }}

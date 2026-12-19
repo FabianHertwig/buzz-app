@@ -1,5 +1,13 @@
 import type { AgentExecutionBinding } from "../../features/agents/execution";
 import { TranscriptFocus } from "../../features/agents/ActivityTranscript";
+import { openAgentSettings } from "../agents/settings-testing";
+import {
+  AgentConfigStore,
+  type Subject,
+} from "../../features/agents/agent-config";
+import { memoryStorage } from "../../features/agents/test-fakes";
+import { bot, channel, viewer } from "../../features/agents/service-testing";
+import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { AgentTabs } from "../agents/AgentTabs";
 import type {
   Agent,
@@ -2669,6 +2677,57 @@ it("cancels a Codex login when its setup dialog closes", async () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
   );
   expect(await screen.findByRole("button", { name: "Sign in" })).toBeEnabled();
+});
+
+it("saves a pending Workspace edit after toggling shared channel mentions on a synced agent", async () => {
+  const storage = memoryStorage();
+  const subject: Subject = {
+    owner: viewer,
+    community: "https://relay.example.test",
+    subject: bot,
+    channel,
+    type: "buzz.agent.settings",
+  };
+  const store = new AgentConfigStore(storage);
+  const head = finalizeEvent(
+    {
+      kind: 45010,
+      created_at: 1,
+      tags: [["op", "create"]],
+      content: JSON.stringify({
+        version: 1,
+        agentType: "example/echo",
+        settings: {},
+      }),
+    },
+    generateSecretKey(),
+  );
+  store.applyRead(subject, store.capture(subject), {
+    kind: "head",
+    event: head,
+  });
+  const { user, service, toggle } = await openAgentSettings(
+    fixture().tabs.SettingsTab,
+    {
+      storage,
+      binding: () => ({ settings: { mode: "synced", subject } }),
+      syncedSettings: { schema: {}, withSynced: (config) => ({ ...config }) },
+    },
+  );
+  const workspace = screen.getByLabelText("Workspace");
+  await user.clear(workspace);
+  await user.type(workspace, "/tmp/kept-draft");
+  await user.click(toggle);
+  await waitFor(() => expect(toggle).toBeChecked());
+  expect(workspace).toHaveValue("/tmp/kept-draft");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(service.find(bot)).toMatchObject({
+      config: { workspace: "/tmp/kept-draft" },
+      configBase: { settings: head.id },
+      sharedChannels: { minimizeMentions: true },
+    }),
+  );
 });
 
 it.each(["Identity", "Settings"])(
