@@ -197,12 +197,30 @@ import { LiveStatus } from "./LiveStatus";
 import {
   ConversationChannel,
   ConversationComposer,
+  ConversationThread,
+  ConversationTimeline,
 } from "../../features/conversation/Conversation";
+import { ComposerScopeProvider } from "../../features/messages/composer-overlay";
+import {
+  OTHER_MESSAGES,
+  markChatSeen,
+  rememberChatReply,
+  rememberChatStart,
+  useAgentChats,
+} from "../../features/channels/agent-chats";
+import { plainText } from "../../features/markdown/plain-text";
+import {
+  readThreadName,
+  threadNameKey,
+  useThreadNamesRevision,
+} from "./thread-names";
+import { useAgentDmLabels } from "./useAgentDmLabels";
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import { OpenCommunitySwitcher } from "../../features/communities/CommunityPicker";
 import type {
   Attachment,
   ChannelSummary,
+  ChannelWindow,
 } from "../../features/relay/contracts";
 import { readView, writeView } from "../../shared/view-state";
 import { useChannelLabels } from "./useChannelLabels";
@@ -608,10 +626,15 @@ function ChannelWorkspace({
       ),
     [list.channels],
   );
+  // The nav's own test, so this page and the Agents section agree on which
+  // DMs read as agent chats.
+  const { labels: agentDmLabels } = useAgentDmLabels(queries, agents, viewer);
   const { channels, joined, profiles } = useChannelLabels(
     roster,
     queries.profiles,
     queries.names,
+    undefined,
+    agentDmLabels,
   );
   const metadataPending = list.channels.some(
     (channel) => channel.metadataPending,
@@ -2514,6 +2537,89 @@ function ChannelWorkspace({
   // Another conversation's thread, which a link to it opened over this one.
   const linkedInlineThread =
     !!inlineThread && !!inlineChannelId && inlineChannelId !== currentId;
+  // A DM of only the viewer and agents reads as chats: with no chat picked,
+  // a new chat view (no feed, just the composer); a picked chat as the main
+  // view; and the rest as one Other messages feed. The grouping is display
+  // only; see agent-chats.
+  const agentDm = current?.channelType === "dm" && !!current.agentDm && !cached;
+  const agentChats = useAgentChats(queries, currentId ?? "", agentDm);
+  const agentView: "new" | "chat" | "other" | undefined = !agentDm
+    ? undefined
+    : !inlineThread || linkedInlineThread
+      ? "new"
+      : agentChats.other.some((row) => row.id === inlineThread)
+        ? "other"
+        : "chat";
+  const agentChat =
+    agentView === "chat"
+      ? agentChats.chats.find((chat) => chat.root.id === inlineThread)
+      : undefined;
+  useThreadNamesRevision(scope);
+  const agentChatName =
+    agentChat && currentId
+      ? readThreadName(scope, threadNameKey(currentId, agentChat.root.id)) ||
+        plainText(agentChat.root.content, { limit: 160 }) ||
+        "Chat"
+      : undefined;
+  const openAgentChat = (rootId: string) => {
+    const target = navigator?.snapshot().entry.target;
+    if (!navigator || target?.kind !== "conversation" || !currentId) return;
+    void navigator.open({
+      version: 1,
+      kind: "conversation",
+      scope: target.scope,
+      channelId: currentId,
+      inline: rootId,
+    });
+  };
+  const onAgentChatStart = (id: string) => {
+    onComposerSend(id);
+    if (!currentId) return;
+    rememberChatStart(scope, currentId, id);
+    openAgentChat(id);
+  };
+  const otherNewest = agentChats.other.at(-1)?.createdAt ?? 0;
+  useEffect(() => {
+    if (!currentId) return;
+    if (agentChat)
+      markChatSeen(scope, currentId, agentChat.root.id, agentChat.lastActiveAt);
+    else if (agentView === "other" && otherNewest)
+      markChatSeen(scope, currentId, OTHER_MESSAGES, otherNewest);
+  }, [scope, currentId, agentChat, agentView, otherNewest]);
+  // No feed reads the DM's rows here, so its unread is settled while shown:
+  // the nav carries each chat's unread itself.
+  const agentReadId = agentView ? currentId : undefined;
+  const agentDmUnread = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) =>
+        agentReadId
+          ? queries.unread.subscribe(
+              { kind: "channel", channelId: agentReadId },
+              listener,
+            )
+          : () => {},
+      [queries, agentReadId],
+    ),
+    () => !!agentReadId && channelHasUnread(queries.unread, agentReadId),
+  );
+  useEffect(() => {
+    if (agentReadId && agentDmUnread)
+      void queries.unread.markChannelRead(agentReadId).catch(() => {});
+  }, [agentReadId, agentDmUnread, queries]);
+  const otherWindow = useMemo<ChannelWindow | undefined>(
+    () =>
+      agentView === "other" && currentId
+        ? {
+            channelId: currentId,
+            status: "ready",
+            rows: agentChats.other,
+            hasMore: false,
+            loadingOlder: false,
+            error: undefined,
+          }
+        : undefined,
+    [agentView, currentId, agentChats.other],
+  );
   const inlineView =
     inlineThread && inlineChannelId
       ? secondary.inlineThread(
@@ -3582,6 +3688,33 @@ function ChannelWorkspace({
       {children}
     </ChannelHeaderMenu>
   );
+  const agentPane =
+    !current || !agentView ? null : agentView === "new" ? (
+      <div className="flex-1" />
+    ) : otherWindow ? (
+      <ConversationTimeline
+        key={`other:${current.id}`}
+        window={otherWindow}
+        marksRead={false}
+        // Replying to one turns it into a chat and opens it.
+        onOpenThread={(_messageId, rootId) => {
+          rememberChatStart(scope, current.id, rootId);
+          openAgentChat(rootId);
+        }}
+      />
+    ) : inlineThread ? (
+      <ComposerScopeProvider rootId={inlineThread}>
+        <ConversationThread
+          key={`chat:${inlineThread}`}
+          messageId={inlineThread}
+          threadRootId={inlineThread}
+          groupedReplies={agentChat?.answers}
+          onSend={(id) =>
+            rememberChatReply(scope, current.id, id, inlineThread)
+          }
+        />
+      </ComposerScopeProvider>
+    ) : null;
   const body = (
     <div className={styles.conversationBody}>
       {/* The pill mounts with its text, so announce changes in the existing status. */}
@@ -3601,53 +3734,56 @@ function ChannelWorkspace({
         ref={historyContainer}
         className={`relative flex min-h-0 flex-col${current ? " flex-1" : ""}`}
       >
-        {current ? (
-          <ChannelBody
-            onContentReady={setContentReadyChannel}
-            offerMessageLinks={
-              chatLook || secondary.selectedMain === "conversation"
-            }
-            viewer={viewer}
-            key={current.id}
-            cached={cached}
-            // The composer below mounts TypingIndicator for members of a live channel.
-            // While a page is offered the thread, the visit isn't the
-            // timeline's to restore or settle.
-            navigation={
-              !inlineLinkNavigation &&
-              heldThread !== navigation &&
-              (!requestedMessage ||
-                exact?.inTimeline ||
-                (contextTarget &&
-                  !detailReply &&
-                  navigation?.target.kind === "conversation" &&
-                  navigation.target.detail))
-                ? navigation
-                : undefined
-            }
-            holding={contextHolding}
-            inlineTarget={contextTarget}
-            openThreadRootId={
-              highlightedThread ? rootOfTab(highlightedThread) : undefined
-            }
-            onOpenThread={openThread}
-            revealMessageId={
-              sent?.channelId === current.id ? sent.id : undefined
-            }
-          />
-        ) : removed ? null : (
-          <div
-            className={styles.empty}
-            data-buzz-launch-pending={
-              resolving && !navigation?.signal.aborted ? "required" : undefined
-            }
-          >
-            {resolving
-              ? "Checking conversation access…"
-              : "Select a channel to read it."}
-            <ComposerRecoveryNotice recovery={queries.recovery} />
-          </div>
-        )}
+        {agentPane ??
+          (current ? (
+            <ChannelBody
+              onContentReady={setContentReadyChannel}
+              offerMessageLinks={
+                chatLook || secondary.selectedMain === "conversation"
+              }
+              viewer={viewer}
+              key={current.id}
+              cached={cached}
+              // The composer below mounts TypingIndicator for members of a live channel.
+              // While a page is offered the thread, the visit isn't the
+              // timeline's to restore or settle.
+              navigation={
+                !inlineLinkNavigation &&
+                heldThread !== navigation &&
+                (!requestedMessage ||
+                  exact?.inTimeline ||
+                  (contextTarget &&
+                    !detailReply &&
+                    navigation?.target.kind === "conversation" &&
+                    navigation.target.detail))
+                  ? navigation
+                  : undefined
+              }
+              holding={contextHolding}
+              inlineTarget={contextTarget}
+              openThreadRootId={
+                highlightedThread ? rootOfTab(highlightedThread) : undefined
+              }
+              onOpenThread={openThread}
+              revealMessageId={
+                sent?.channelId === current.id ? sent.id : undefined
+              }
+            />
+          ) : removed ? null : (
+            <div
+              className={styles.empty}
+              data-buzz-launch-pending={
+                resolving && !navigation?.signal.aborted
+                  ? "required"
+                  : undefined
+              }
+            >
+              {resolving
+                ? "Checking conversation access…"
+                : "Select a channel to read it."}
+              <ComposerRecoveryNotice recovery={queries.recovery} />
+            </div>
+          ))}
         {current && !composing && (
           // No composer here: the recovery line sits above the join notice,
           // in the gap the history leaves above it.
@@ -3721,6 +3857,8 @@ function ChannelWorkspace({
         />
       )}
       {current &&
+        agentView !== "chat" &&
+        agentView !== "other" &&
         !current.archived &&
         current.viewerRole !== "guest" &&
         (!current.readOnly || current.cached) && (
@@ -3771,12 +3909,12 @@ function ChannelWorkspace({
                   }
                 : undefined
             }
-            onSend={onComposerSend}
+            onSend={agentView === "new" ? onAgentChatStart : onComposerSend}
             onCommand={handleCommand}
             focusRequest={pendingComposerFocus ?? 0}
           />
         )}
-      {inlineThread && current && (
+      {inlineThread && current && !(agentView && !linkedInlineThread) && (
         <InlineThreadSheet
           key={
             resolvedInline.current?.root === inlineThread
@@ -4197,7 +4335,7 @@ function ChannelWorkspace({
                     items={[
                       {
                         id: "conversation",
-                        label: current?.name ?? "Channels",
+                        label: agentChatName ?? current?.name ?? "Channels",
                         icon: <CurrentChannelIcon size="1rem" />,
                         content: (
                           <div

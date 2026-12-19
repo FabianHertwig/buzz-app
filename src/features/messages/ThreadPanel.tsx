@@ -110,6 +110,9 @@ import { markThreadRoot } from "./missing-thread-roots";
 
 export type ThreadPanelProps = {
   intro?: ReactNode;
+  /** An agent DM's chat: agent top-level posts grouped into this thread,
+   * shown among its replies. Display only. */
+  groupedReplies?: readonly ChannelMessage[] | undefined;
   /** A workspace's card over the end of the replies, as in a channel. */
   trailing?: ConversationWorkspaceProps["trailing"];
   extensions?: ConversationExtensions | undefined;
@@ -631,6 +634,7 @@ function OwnedThreadPanel({
   onDraftSaved,
   onSend,
   onResolvedRoot,
+  groupedReplies,
 }: ThreadPanelProps) {
   const [view, setView] = useState<ThreadView>();
   const [error, setError] = useState<string>();
@@ -733,6 +737,7 @@ function OwnedThreadPanel({
       onOpenLink={onOpenLink}
       onOpenMediaReview={onOpenMediaReview}
       canOpenLink={canOpenLink}
+      groupedReplies={groupedReplies}
     />
   ) : (
     <MessageLoading label="Loading thread…" placeholders={false} />
@@ -774,7 +779,9 @@ function ThreadMessages({
   selectionFailure,
   onResolvedRoot,
   routePending,
+  groupedReplies,
 }: {
+  groupedReplies?: ThreadPanelProps["groupedReplies"];
   intro?: ReactNode;
   trailing?: ThreadPanelProps["trailing"];
   subthreadId?: string | undefined;
@@ -846,11 +853,26 @@ function ThreadMessages({
   );
   const [joinNoticeHeight, setJoinNoticeHeight] = useState(0);
   const [joining, setJoining] = useState(false);
-  const snapshot = useSyncExternalStore(
+  const threadSnapshot = useSyncExternalStore(
     view.subscribe,
     view.snapshot,
     view.snapshot,
   );
+  // An agent DM's chat shows the agents' top-level answers among its
+  // replies. Display only: they stay top-level on the relay.
+  const snapshot = useMemo(() => {
+    if (!groupedReplies?.length) return threadSnapshot;
+    const held = new Set(threadSnapshot.replies.map((reply) => reply.id));
+    const extra = groupedReplies.filter((reply) => !held.has(reply.id));
+    if (!extra.length) return threadSnapshot;
+    const at = (row: ChannelMessage) => row.createdAtMs ?? row.createdAt * 1000;
+    return {
+      ...threadSnapshot,
+      replies: [...threadSnapshot.replies, ...extra].sort(
+        (a, b) => at(a) - at(b),
+      ),
+    };
+  }, [threadSnapshot, groupedReplies]);
   const messageRenderers = useSyncExternalStore(
     extensions?.messages?.subscribe ?? noSubscribe,
     extensions?.messages?.snapshot ?? noContributions,

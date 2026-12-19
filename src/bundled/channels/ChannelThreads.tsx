@@ -197,6 +197,15 @@ export function threadName(scope: string, thread: FollowedThread) {
  * Resting on the last row pops the whole list out beside it, as more of the
  * nav: the conversation's own row (`head`), then every thread. Clicking the
  * last row opens the list as the sidebar's subnav, as a card's See all does. */
+/** An agent DM's rows beyond its chats: which chats have unread answers,
+ * and the top-level messages that aren't chats. */
+export type AgentDmRows = Readonly<{
+  unread: ReadonlySet<string>;
+  /** Other messages' ids, oldest first. */
+  other: readonly string[];
+  otherUnread: boolean;
+}>;
+
 export function ChannelThreadRows({
   session,
   channelId,
@@ -204,7 +213,9 @@ export function ChannelThreadRows({
   threads,
   head,
   onOpenThread,
+  agent,
 }: {
+  agent?: AgentDmRows | undefined;
   session: RelaySession;
   channelId: string;
   channelName: string;
@@ -214,7 +225,14 @@ export function ChannelThreadRows({
   head?: ((close: () => void) => ReactNode) | undefined;
   onOpenThread: (channelId: string, rootId: string) => void;
 }) {
-  const unread = useThreadUnread(session, channelId, threads);
+  const threadUnread = useThreadUnread(session, channelId, threads);
+  // An agent's grouped answer counts as a reply to its chat.
+  const unread = useMemo(() => {
+    if (!agent?.unread.size) return threadUnread;
+    const merged = new Map(threadUnread);
+    for (const root of agent.unread) merged.set(root, UNREAD);
+    return merged;
+  }, [threadUnread, agent]);
   // Re-render when a thread is renamed here or on its tab.
   useThreadNamesRevision(session.scope);
   const shown = useShownThread(channelId);
@@ -231,7 +249,18 @@ export function ChannelThreadRows({
   const revealHidden = useCallback((row: HTMLLIElement | null) => {
     row?.scrollIntoView({ block: "nearest" });
   }, []);
-  if (!threads.length) return null;
+  const otherIds = agent?.other ?? [];
+  if (!threads.length && !otherIds.length) return null;
+  // Other messages opens at its newest message, the address the page reads.
+  const otherRow = otherIds.length > 0 && (
+    <li>
+      <OtherMessagesRow
+        unread={!!agent?.otherUnread}
+        selected={shown !== undefined && otherIds.includes(shown)}
+        onOpen={() => onOpenThread(channelId, otherIds.at(-1) ?? "")}
+      />
+    </li>
+  );
   // A click in the nav always goes to that thread, even when it is the one
   // already shown.
   const openListed = (rootId: string) => onOpenThread(channelId, rootId);
@@ -341,6 +370,7 @@ export function ChannelThreadRows({
             </div>
           </li>
         )}
+        {otherRow}
       </ul>
       {hidden > 0 && subnav && (
         <SidebarSectionSubnav
@@ -413,6 +443,40 @@ export function ThreadRow({
             }}
           />
         )}
+      </div>
+    </div>
+  );
+}
+
+/** An agent DM's top-level messages that aren't chats, in one row last
+ * under it, outside the thread cap. */
+function OtherMessagesRow({
+  unread,
+  selected,
+  onOpen,
+}: {
+  unread: boolean;
+  selected: boolean;
+  onOpen: () => void;
+}) {
+  return (
+    <div
+      className={styles.row}
+      data-other-messages=""
+      data-ordinary={unread || undefined}
+      data-selected={selected || undefined}
+    >
+      <div className={styles.select}>
+        <NavigationItem
+          type="button"
+          variant="row"
+          selected={selected}
+          icon={<span className={styles.iconSpace} aria-hidden="true" />}
+          label={
+            <FadingLabel className={styles.label}>Other messages</FadingLabel>
+          }
+          onClick={onOpen}
+        />
       </div>
     </div>
   );

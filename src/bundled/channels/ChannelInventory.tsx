@@ -154,8 +154,7 @@ import { useSidebarStartup } from "./useSidebarStartup";
 import { useChannelLabels } from "./useChannelLabels";
 import { AgentsNewMenu } from "./AgentsNewMenu";
 import { openTeamDm } from "../../features/channels/agent-dm";
-import { visibleTeams } from "../../features/agents/visible-teams";
-import { useAgentsSnapshot } from "../../features/agents/react";
+import { useAgentDmLabels } from "./useAgentDmLabels";
 import { useHiddenDms } from "./useHiddenDms";
 import { resurfaceHiddenDms } from "../../features/relay/dm-resurfacing";
 import { useSidebarPreferences } from "./useSidebarPreferences";
@@ -560,20 +559,10 @@ export function ChannelInventory({
   );
   const lifecycleFocus = useRef<string | undefined>(undefined);
   const lifecycleTrigger = useRef<HTMLElement | undefined>(undefined);
-  const agentLibrary = useSyncExternalStore(
-    queries.agentChoices.subscribe,
-    queries.agentChoices.snapshot,
-    queries.agentChoices.snapshot,
-  );
-  const agentsSnapshot = useAgentsSnapshot(agents);
-  const agentTeams = useMemo(
-    () => (agents && agentsSnapshot ? visibleTeams(agents) : []),
-    [agents, agentsSnapshot],
-  );
-  const agentDms = useMemo(
-    () =>
-      viewer ? { viewer, library: agentLibrary, teams: agentTeams } : undefined,
-    [viewer, agentLibrary, agentTeams],
+  const { teams: agentTeams, labels: agentDms } = useAgentDmLabels(
+    queries,
+    agents,
+    viewer,
   );
   const { channels, profiles: dmProfiles } = useChannelLabels(
     list.channels,
@@ -1144,10 +1133,37 @@ export function ChannelInventory({
     },
     [viewer, relay, queries, activityThread, sidebar.list, navigator, scope],
   );
+  const agentDmIds = useMemo(
+    () =>
+      new Set(
+        channels
+          .filter((channel) => channel.agentDm)
+          .map((channel) => channel.id),
+      ),
+    [channels],
+  );
   const openActivityThread = useCallback(
-    (channelId: string, rootId: string) =>
-      openActivityMessage(channelId, rootId, rootId),
-    [openActivityMessage],
+    (channelId: string, rootId: string) => {
+      // An agent DM's chat is its main view: the inline address, never a
+      // thread tab.
+      if (agentDmIds.has(channelId)) {
+        if (!viewer || relay.snapshot().session !== queries) return;
+        writeView(scope, "selected-channel", channelId);
+        void navigator.open({
+          version: 1,
+          kind: "conversation",
+          channelId,
+          inline: rootId,
+          scope: {
+            viewer,
+            communityOrigin: scope.slice(0, -(viewer.length + 1)),
+          },
+        });
+        return;
+      }
+      openActivityMessage(channelId, rootId, rootId);
+    },
+    [agentDmIds, openActivityMessage, viewer, relay, queries, scope, navigator],
   );
   const openWorkingAgent = useCallback(
     (channelId: string, _agent: string, messageId: string | undefined) => {
@@ -2731,7 +2747,26 @@ export function ChannelInventory({
                                   .then(select)
                                   .catch(() => {});
                               }}
-                              newMessage={() => newChat()}
+                              // A DM, not New chat's labelled channel, so it
+                              // lands in Agents.
+                              newMessage={() => {
+                                if (
+                                  viewer &&
+                                  relay.snapshot().session === queries
+                                )
+                                  void navigator.open(
+                                    newMessageTarget(
+                                      {
+                                        viewer,
+                                        communityOrigin: scope.slice(
+                                          0,
+                                          -(viewer.length + 1),
+                                        ),
+                                      },
+                                      [],
+                                    ),
+                                  );
+                              }}
                             />
                           ) : section.key === "solo" ? (
                             <IconButton

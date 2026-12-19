@@ -27,9 +27,11 @@ import {
   DotsThreeIcon,
 } from "../../shared/design-system/icons/index";
 import type { FollowedThread } from "../../features/relay/unread";
+import { useAgentChats } from "../../features/channels/agent-chats";
 import { useShownThread } from "../../features/channel-navigation/nav-thread";
 import {
   ChannelThreadRows,
+  type AgentDmRows,
   useFollowedThreads,
   useThreadsExpanded,
 } from "./ChannelThreads";
@@ -132,15 +134,61 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
   // you started, replied in or follow under its row.
   const tiled = useContext(SidebarCardDisplayContext) === "icons";
   const threadsHere = !tiled;
-  const threads = useFollowedThreads(session, channel.id);
+  const followed = useFollowedThreads(session, channel.id);
+  // An agent DM lists its chats: the grouping its chat view reads.
+  const agentDm = channel.channelType === "dm" && !!channel.agentDm;
+  const agentChats = useAgentChats(session, channel.id, agentDm && threadsHere);
+  const threads = useMemo(() => {
+    if (!agentDm) return followed;
+    const replied = new Map(
+      followed.map((thread) => [thread.rootId, thread.lastActiveAt]),
+    );
+    return agentChats.chats
+      .map(
+        (chat): FollowedThread => ({
+          channelId: channel.id,
+          rootId: chat.root.id,
+          authorId: chat.root.authorId,
+          preview: chat.root.content,
+          createdAt: chat.root.createdAt,
+          lastActiveAt: Math.max(
+            chat.lastActiveAt,
+            replied.get(chat.root.id) ?? 0,
+          ),
+        }),
+      )
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+  }, [agentDm, followed, agentChats.chats, channel.id]);
+  const agent = useMemo(
+    () =>
+      agentDm
+        ? {
+            unread: new Set(
+              agentChats.chats
+                .filter((chat) => chat.unread)
+                .map((chat) => chat.root.id),
+            ),
+            other: agentChats.other.map((row) => row.id),
+            otherUnread: agentChats.otherUnread,
+          }
+        : undefined,
+    [agentDm, agentChats],
+  );
   const [expandedChoice, toggleExpanded] = useThreadsExpanded(
     session.scope,
     channel.id,
   );
-  const expanded = threadsHere && threads.length > 0 && expandedChoice;
+  const expanded =
+    threadsHere &&
+    (threads.length > 0 || !!agent?.other.length) &&
+    expandedChoice;
   const threadRoots = useMemo(
-    () => new Set(threads.map((thread) => thread.rootId)),
-    [threads],
+    () =>
+      new Set([
+        ...threads.map((thread) => thread.rootId),
+        ...(agent?.other ?? []),
+      ]),
+    [threads, agent],
   );
   // Solo is bold for any unread, as a DM is, and for anything that needs you:
   // its row has no count, so bold is the only cue the edge pill can lead to.
@@ -154,7 +202,9 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
     expanded,
   );
   const needs = useNeedsYou(session, channel.id);
-  const ordinary = backlog || (solo && needs.waiting);
+  // An expanded agent DM has no feed: its chats carry its unread.
+  const ordinary =
+    (backlog && !(agentDm && expanded)) || (solo && needs.waiting);
   return (
     <ChannelSidebarItemCore
       {...props}
@@ -165,7 +215,13 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
       muted={muted}
       threads={
         threadsHere
-          ? { threads, roots: threadRoots, expanded, toggle: toggleExpanded }
+          ? {
+              threads,
+              roots: threadRoots,
+              expanded,
+              toggle: toggleExpanded,
+              agent,
+            }
           : undefined
       }
     />
@@ -239,6 +295,8 @@ function ChannelSidebarItemCore({
         roots: ReadonlySet<string>;
         expanded: boolean;
         toggle: () => void;
+        /** An agent DM's chat state, from the same grouping as its view. */
+        agent?: AgentDmRows | undefined;
       }
     | undefined;
 }) {
@@ -259,7 +317,8 @@ function ChannelSidebarItemCore({
         ? ("channel" as const)
         : ("solo" as const)
       : undefined;
-  const expandable = !!threads?.threads.length;
+  const expandable =
+    !!threads?.threads.length || !!threads?.agent?.other.length;
   // An open thread listed under the row carries the fill; its channel
   // doesn't.
   const shownThread = useShownThread(channel.id);
@@ -573,6 +632,7 @@ function ChannelSidebarItemCore({
               threads={threads.threads}
               head={headRow}
               onOpenThread={onOpenThread}
+              agent={threads.agent}
             />
           )}
         </div>
