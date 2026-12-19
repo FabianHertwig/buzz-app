@@ -618,6 +618,69 @@ it("reads a linked thread of another joined channel over the conversation, and g
   host.dispose();
 });
 
+it("keeps an agent DM on screen, which shows no timeline to settle its visit", async () => {
+  const host = createNavigationController(createMemoryHistory());
+  const h = await page(
+    "stream",
+    host.navigation,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    true,
+  );
+  const agent = keypair().pubkey;
+  const choices = {
+    ...h.session.agentChoices.snapshot(),
+    identities: [{ pubkey: agent, name: "Rivet" }],
+  };
+  Object.defineProperty(h.session, "agentChoices", {
+    value: { ...h.session.agentChoices, snapshot: () => choices },
+  });
+  const list = h.session.channels.list();
+  h.setChannelList({
+    ...list,
+    channels: [
+      ...list.channels,
+      {
+        id: "crew",
+        name: "Rivet",
+        channelType: "dm",
+        members: [h.viewer, agent],
+        participants: [h.viewer, agent],
+      },
+    ],
+  });
+  let opened: Promise<unknown> | undefined;
+  act(() => {
+    opened = host.navigation.open({
+      version: 1,
+      kind: "conversation",
+      scope: { viewer: h.viewer, communityOrigin: "https://relay.test" },
+      channelId: "crew",
+    });
+  });
+  const { attempt } = host.navigation.snapshot();
+  h.present({
+    entryId: attempt.entry.id,
+    openingId: attempt.id,
+    target: attempt.entry.target,
+    signal: attempt.signal,
+    position: () => undefined,
+    savePosition() {},
+    forSession() {
+      return this;
+    },
+    passThrough: () => () => {},
+    complete: (result) => host.complete(attempt, result),
+    resolve: (target) => host.resolve(attempt, target),
+  });
+  expect(document.querySelector("[data-channel-timeline]")).toBeNull();
+  expect(await opened).toEqual({ status: "opened" });
+  host.dispose();
+});
+
 // A panel read over a thread of another channel, and a second target whose
 // tab is already open, so the panel's own navigation leaves the dialog.
 const first = "https://app.example/first";

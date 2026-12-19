@@ -2611,6 +2611,30 @@ function ChannelWorkspace({
     if (agentReadId && agentDmUnread)
       void queries.unread.markChannelRead(agentReadId).catch(() => {});
   }, [agentReadId, agentDmUnread, queries]);
+  // The inline reader owns this link's acknowledgement while it verifies the
+  // reply and root. The channel timeline cannot settle the visit ahead of it.
+  const inlineLinkNavigation =
+    inlineThread &&
+    navigation?.target.kind === "conversation" &&
+    !navigation.target.messageId &&
+    messageLinkOffer(navigation)
+      ? navigation
+      : undefined;
+  // No timeline is mounted here to settle the visit, so the view on screen
+  // does: left pending, its deadline would replace it with a failure. A thread
+  // link still settles its own visit.
+  const agentVisit =
+    agentView &&
+    navigation?.target.kind === "conversation" &&
+    !inlineLinkNavigation &&
+    !routedThread &&
+    heldThread !== navigation &&
+    (!requestedMessage || exact?.inTimeline || contextTarget)
+      ? navigation
+      : undefined;
+  useEffect(() => {
+    agentVisit?.complete({ status: "opened" });
+  }, [agentVisit]);
   // An Agents row asks for its agent's profile beside the chat. A request,
   // not a navigation handoff: clicking the DM already shown opens no new
   // visit, and the page applies it once the DM is the one shown.
@@ -2656,15 +2680,6 @@ function ChannelWorkspace({
           inlineThread,
           addressed?.inlineMessage,
         )
-      : undefined;
-  // The inline reader owns this link's acknowledgement while it verifies the
-  // reply and root. The channel timeline cannot settle the visit ahead of it.
-  const inlineLinkNavigation =
-    inlineThread &&
-    navigation?.target.kind === "conversation" &&
-    !navigation.target.messageId &&
-    messageLinkOffer(navigation)
-      ? navigation
       : undefined;
   // The selection when the inline sheet began holding its visit for pages.
   // Choosing another tab meanwhile ends the offer, as it does a held tab's:
