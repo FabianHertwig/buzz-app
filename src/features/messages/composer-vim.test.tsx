@@ -355,6 +355,69 @@ describe("composer Vim mode", () => {
     expect(ed.text()).toBe("hi @Alice ok");
   });
 
+  it("preserves @mention atoms across charwise and linewise delete/yank and put", () => {
+    const pubkey = "a".repeat(64);
+    const initial: MentionDraft = {
+      text: "hi @Alice ok",
+      recipients: [{ pubkey, name: "Alice", start: 3, end: 9 }],
+    };
+    const ed = mountVimEditor(initial);
+    ed.setRange(0);
+    ed.press("Escape");
+
+    // Jump to @Alice, delete with x, move to end of line ($), put with p
+    ed.keys("wx$p");
+    expect(ed.text()).toBe("hi  ok@Alice");
+    expect(ed.draft().recipients).toHaveLength(1);
+    expect(ed.draft().recipients[0]).toMatchObject({ pubkey, name: "Alice" });
+
+    // Linewise yy + p preserves @Alice on the duplicated line
+    ed.keys("yyp");
+    expect(ed.text()).toBe("hi  ok@Alice\nhi  ok@Alice");
+    expect(ed.draft().recipients).toHaveLength(2);
+    expect(ed.draft().recipients.every((r) => r.pubkey === pubkey)).toBe(true);
+  });
+
+  it("keeps emoji and non-BMP Unicode characters intact across Escape, x, and r", () => {
+    const ed = mountVimEditor("hi 😀");
+    // Place cursor after the emoji (end of "hi 😀" = 5 UTF-16 code units)
+    ed.setRange(5);
+    ed.press("Escape");
+
+    // Escape should land at the start of 😀 (offset 3), not inside its surrogate pair
+    expect(ed.selection().start).toBe(3);
+
+    // x deletes the whole emoji without leaving an unpaired surrogate
+    ed.press("x");
+    expect(ed.text()).toBe("hi ");
+
+    // u restores, then r replaces the whole emoji cleanly
+    ed.press("u");
+    expect(ed.text()).toBe("hi 😀");
+    ed.keys("r!");
+    expect(ed.text()).toBe("hi !");
+  });
+
+  it("preserves the active endpoint when extending Visual-Line selection upward with Vk", () => {
+    const ed = mountVimEditor("one\ntwo\nthree");
+    ed.setRange(0);
+    ed.press("Escape");
+
+    // Go to third line ("three"), enter Visual-Line mode, extend upward with k
+    ed.keys("GVk");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "visual-line");
+    // Deleting should remove both the second and third lines, leaving only "one"
+    ed.press("d");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
+    expect(ed.text()).toBe("one");
+
+    // Undo and verify Vkk extends all the way up to line 1
+    ed.press("u");
+    expect(ed.text()).toBe("one\ntwo\nthree");
+    ed.keys("GVkkd");
+    expect(ed.text()).toBe("");
+  });
+
   it("prevents plain Enter from sending in Normal mode while allowing Mod+Enter and Insert Enter", () => {
     const received: { key: string; defaultPrevented: boolean }[] = [];
     const ed = mountVimEditor("line1\nline2", {

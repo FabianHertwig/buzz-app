@@ -7,7 +7,7 @@ import {
 } from "prosemirror-state";
 import { Decoration, DecorationSet, type EditorView } from "prosemirror-view";
 import { closeHistory, redo, undo } from "prosemirror-history";
-import type { Node as EditorNode } from "prosemirror-model";
+import type { Fragment, Node as EditorNode, Slice } from "prosemirror-model";
 
 export type ComposerInputMode = "standard" | "vim";
 export type VimMode = "normal" | "insert" | "visual" | "visual-line";
@@ -24,6 +24,8 @@ type FindKind = "f" | "F" | "t" | "T";
 type VimRegister = Readonly<{
   text: string;
   linewise: boolean;
+  slice?: Slice | null;
+  lineFragments?: readonly Fragment[] | null;
 }>;
 
 type FindCommand = Readonly<{
@@ -103,6 +105,8 @@ type VimMeta =
   | { type: "set-enabled"; enabled: boolean }
   | { type: "set-mode"; mode: VimMode }
   | { type: "patch"; patch: Partial<VimPluginState> };
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 const INITIAL_REGISTER: VimRegister = { text: "", linewise: false };
 
@@ -234,11 +238,10 @@ function extractLines(doc: EditorNode): LineInfo[] {
     node.forEach((child) => {
       if (child.isText && child.text) {
         const text = child.text;
-        for (let i = 0; i < text.length; i++) {
-          const ch = text.charAt(i);
-          const charFrom = offset + i;
-          const charTo = charFrom + 1;
-          if (ch === "\n") {
+        for (const { segment, index } of graphemes.segment(text)) {
+          const charFrom = offset + index;
+          const charTo = charFrom + segment.length;
+          if (segment === "\n" || segment === "\r\n") {
             const sep = { from: charFrom, to: charTo };
             flushLine(charFrom, sep);
             lineFrom = charTo;
@@ -247,7 +250,7 @@ function extractLines(doc: EditorNode): LineInfo[] {
             units.push({
               from: charFrom,
               to: charTo,
-              char: ch,
+              char: segment,
               isAtom: false,
             });
           }
@@ -793,15 +796,10 @@ function selectVisualRange(
     const anchorLoc = locatePos(lines, anchorPos, true);
     const headLoc = locatePos(lines, headPos, true);
     if (anchorLoc && headLoc) {
-      const startLine =
-        anchorLoc.line.index <= headLoc.line.index
-          ? anchorLoc.line
-          : headLoc.line;
-      const endLine =
-        anchorLoc.line.index <= headLoc.line.index
-          ? headLoc.line
-          : anchorLoc.line;
-      return TextSelection.create(doc, startLine.from, endLine.to);
+      if (headLoc.line.index >= anchorLoc.line.index) {
+        return TextSelection.create(doc, anchorLoc.line.from, headLoc.line.to);
+      }
+      return TextSelection.create(doc, anchorLoc.line.to, headLoc.line.from);
     }
   }
 
@@ -822,6 +820,20 @@ function selectVisualRange(
   return TextSelection.create(doc, from, to);
 }
 
+function buildLinewiseRegister(
+  doc: EditorNode,
+  lines: readonly LineInfo[],
+  startIdx: number,
+  endIdx: number,
+): VimRegister {
+  const slice = lines.slice(startIdx, endIdx + 1);
+  return {
+    text: slice.map(lineText).join("\n"),
+    linewise: true,
+    lineFragments: slice.map((l) => doc.slice(l.from, l.to).content),
+  };
+}
+
 function deleteLineRange(
   view: EditorView,
   lines: readonly LineInfo[],
@@ -834,11 +846,12 @@ function deleteLineRange(
   const first = at(lines, clampedStart);
   const last = at(lines, clampedEnd);
 
-  const yanked = lines
-    .slice(clampedStart, clampedEnd + 1)
-    .map(lineText)
-    .join("\n");
-  const register: VimRegister = { text: yanked, linewise: true };
+  const register = buildLinewiseRegister(
+    view.state.doc,
+    lines,
+    clampedStart,
+    clampedEnd,
+  );
 
   const tr = closeHistory(view.state.tr);
 
@@ -979,7 +992,10 @@ function putRegister(
   register: VimRegister,
   before: boolean,
 ): void {
-  if (!register.text) return;
+  const hasContent = register.linewise
+    ? Boolean(register.lineFragments?.length || register.text)
+    : Boolean((register.slice && register.slice.size > 0) || register.text);
+  if (!hasContent) return;
   const lines = extractLines(view.state.doc);
   const loc = locatePos(lines, view.state.selection.head, true);
   if (!loc) return;
@@ -990,6 +1006,7 @@ function putRegister(
   if (register.linewise) {
     const isCode = line.blockNode.type.spec.code;
     const pasteLines = register.text.split("\n");
+    const fragments = register.lineFragments;
     if (isCode) {
       if (before) {
         tr.insertText(`${register.text}\n`, line.from);
@@ -1019,9 +1036,18 @@ function putRegister(
     } else if (!before && line.sepAfter && view.state.schema.nodes.hard_break) {
       const hardBreak = view.state.schema.nodes.hard_break;
       const inserted: EditorNode[] = [];
-      for (const text of pasteLines) {
-        inserted.push(hardBreak.create());
-        if (text) inserted.push(view.state.schema.text(text));
+      if (fragments?.length) {
+        for (const frag of fragments) {
+          inserted.push(hardBreak.create());
+          frag.forEach((child) => {
+            inserted.push(child);
+          });
+        }
+      } else {
+        for (const text of pasteLines) {
+          inserted.push(hardBreak.create());
+          if (text) inserted.push(view.state.schema.text(text));
+        }
       }
       tr.insert(line.to, inserted);
       const nextLines = extractLines(tr.doc);
@@ -1037,9 +1063,18 @@ function putRegister(
     } else if (before && line.sepBefore && view.state.schema.nodes.hard_break) {
       const hardBreak = view.state.schema.nodes.hard_break;
       const inserted: EditorNode[] = [];
-      for (const text of pasteLines) {
-        if (text) inserted.push(view.state.schema.text(text));
-        inserted.push(hardBreak.create());
+      if (fragments?.length) {
+        for (const frag of fragments) {
+          frag.forEach((child) => {
+            inserted.push(child);
+          });
+          inserted.push(hardBreak.create());
+        }
+      } else {
+        for (const text of pasteLines) {
+          if (text) inserted.push(view.state.schema.text(text));
+          inserted.push(hardBreak.create());
+        }
       }
       tr.insert(line.from, inserted);
       const nextLines = extractLines(tr.doc);
@@ -1055,11 +1090,20 @@ function putRegister(
     } else {
       const paragraph = view.state.schema.nodes.paragraph;
       if (paragraph) {
-        const nodes = pasteLines.map((text) =>
-          text
-            ? paragraph.create(null, view.state.schema.text(text))
-            : paragraph.create(),
-        );
+        const nodes = fragments?.length
+          ? fragments.map((frag, idx) => {
+              const created = paragraph.createAndFill(null, frag);
+              if (created) return created;
+              const fallback = pasteLines[idx] ?? "";
+              return fallback
+                ? paragraph.create(null, view.state.schema.text(fallback))
+                : paragraph.create();
+            })
+          : pasteLines.map((text) =>
+              text
+                ? paragraph.create(null, view.state.schema.text(text))
+                : paragraph.create(),
+            );
         const insertAt = before
           ? line.blockPos
           : line.blockPos + line.blockNode.nodeSize;
@@ -1089,9 +1133,20 @@ function putRegister(
     : unit
       ? unit.to
       : line.to;
-  tr.insertText(register.text, insertAt);
-  const endPos = Math.max(insertAt, insertAt + register.text.length - 1);
-  tr.setSelection(TextSelection.create(tr.doc, clampNormalPos(tr.doc, endPos)));
+  if (register.slice && register.slice.size > 0) {
+    tr.replace(insertAt, insertAt, register.slice);
+    const afterInsert = tr.mapping.map(insertAt, 1);
+    const endPos = afterInsert > insertAt ? afterInsert - 1 : insertAt;
+    tr.setSelection(
+      TextSelection.create(tr.doc, clampNormalPos(tr.doc, endPos)),
+    );
+  } else {
+    tr.insertText(register.text, insertAt);
+    const endPos = Math.max(insertAt, insertAt + register.text.length - 1);
+    tr.setSelection(
+      TextSelection.create(tr.doc, clampNormalPos(tr.doc, endPos)),
+    );
+  }
   dispatchPatch(view, tr, clearPending({ desiredCol: null }));
 }
 
@@ -1104,7 +1159,8 @@ function applyCharwiseOperator(
   const start = Math.min(from, to);
   const end = Math.max(from, to);
   const yanked = view.state.doc.textBetween(start, end, "\n", "\uFFFC");
-  const register: VimRegister = { text: yanked, linewise: false };
+  const slice = start < end ? view.state.doc.slice(start, end) : null;
+  const register: VimRegister = { text: yanked, linewise: false, slice };
 
   if (operator === "y") {
     const tr = view.state.tr.setSelection(
@@ -1297,16 +1353,17 @@ function executeMotion(
       const startIdx = Math.min(loc.line.index, result.lineIndex);
       const endIdx = Math.max(loc.line.index, result.lineIndex);
       if (operator === "y") {
-        const yanked = lines
-          .slice(startIdx, endIdx + 1)
-          .map(lineText)
-          .join("\n");
         dispatchPatch(
           view,
           view.state.tr,
           clearPending({
             ...extraPatch,
-            register: { text: yanked, linewise: true },
+            register: buildLinewiseRegister(
+              view.state.doc,
+              lines,
+              startIdx,
+              endIdx,
+            ),
           }),
           false,
         );
@@ -1668,7 +1725,7 @@ export function createComposerVimPlugin(
       }
 
       if (awaiting === "r") {
-        if (key.length === 1) {
+        if ([...graphemes.segment(key)].length === 1) {
           const unit = loc.line.units[loc.col];
           if (unit) {
             const tr = closeHistory(view.state.tr);
@@ -1781,14 +1838,17 @@ export function createComposerVimPlugin(
         loc.line.index + totalCount - 1,
       );
       if (pluginState.operator === "y") {
-        const yanked = lines
-          .slice(loc.line.index, endIdx + 1)
-          .map(lineText)
-          .join("\n");
         dispatchPatch(
           view,
           view.state.tr,
-          clearPending({ register: { text: yanked, linewise: true } }),
+          clearPending({
+            register: buildLinewiseRegister(
+              view.state.doc,
+              lines,
+              loc.line.index,
+              endIdx,
+            ),
+          }),
           false,
         );
         return true;
@@ -1913,10 +1973,6 @@ export function createComposerVimPlugin(
             const startIdx = Math.min(anchorLoc.line.index, loc.line.index);
             const endIdx = Math.max(anchorLoc.line.index, loc.line.index);
             if (op === "y") {
-              const yanked = lines
-                .slice(startIdx, endIdx + 1)
-                .map(lineText)
-                .join("\n");
               const clamped = clampNormalPos(
                 view.state.doc,
                 at(lines, startIdx).from,
@@ -1929,7 +1985,12 @@ export function createComposerVimPlugin(
                 clearPending({
                   mode: "normal",
                   visualAnchor: null,
-                  register: { text: yanked, linewise: true },
+                  register: buildLinewiseRegister(
+                    view.state.doc,
+                    lines,
+                    startIdx,
+                    endIdx,
+                  ),
                 }),
                 false,
               );
@@ -2127,14 +2188,17 @@ export function createComposerVimPlugin(
           lines.length - 1,
           loc.line.index + totalCount - 1,
         );
-        const yanked = lines
-          .slice(loc.line.index, endIdx + 1)
-          .map(lineText)
-          .join("\n");
         dispatchPatch(
           view,
           view.state.tr,
-          clearPending({ register: { text: yanked, linewise: true } }),
+          clearPending({
+            register: buildLinewiseRegister(
+              view.state.doc,
+              lines,
+              loc.line.index,
+              endIdx,
+            ),
+          }),
           false,
         );
         return true;
