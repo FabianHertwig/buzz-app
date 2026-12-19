@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditableInput } from "./EditableInput";
 import type { ComposerInputElement } from "./composer-dom";
+import { composerMarkdown } from "./composer-markdown";
 import type { ComposerInputMode, VimState } from "./composer-vim";
 import { mentionDraft, type MentionDraft } from "./mention-draft";
 import {
@@ -463,6 +464,51 @@ describe("composer Vim mode", () => {
     ed3.keys("cW");
     expect(ed3.input).toHaveAttribute("data-vim-mode", "insert");
     expect(ed3.text()).toBe(" baz");
+  });
+
+  it("handles cw, cW, dw, and w on an empty line without borrowing the previous line", () => {
+    const ed = mountVimEditor("one\n\nthree");
+    // Place cursor on the empty line (line index 1, offset 4)
+    ed.setRange(4);
+    ed.press("Escape");
+
+    // cw on an empty line enters Insert mode without deleting from "one"
+    ed.keys("cw");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "insert");
+    expect(ed.text()).toBe("one\n\nthree");
+
+    // cW on an empty line also leaves the preceding line intact
+    ed.press("Escape");
+    ed.keys("cW");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "insert");
+    expect(ed.text()).toBe("one\n\nthree");
+
+    // dw on an empty line deletes nothing and stays in Normal mode
+    ed.press("Escape");
+    ed.keys("dw");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
+    expect(ed.text()).toBe("one\n\nthree");
+
+    // Plain w on an empty line advances to "three" without touching "one"
+    ed.keys("wx");
+    expect(ed.text()).toBe("one\n\nhree");
+  });
+
+  it("preserves text marks when replacing a character with r", () => {
+    const ed = mountVimEditor("hello world");
+    // Bold "world" (offsets 6..11)
+    ed.setRange(6, 11);
+    act(() => {
+      ed.input.toggleFormat("bold");
+    });
+    expect(composerMarkdown(ed.draft())).toBe("hello **world**");
+
+    // Replace the first and middle characters of the bold word using r
+    ed.setRange(0);
+    ed.press("Escape");
+    ed.keys("wrWllrL");
+    expect(ed.text()).toBe("hello WoLld");
+    expect(composerMarkdown(ed.draft())).toBe("hello **WoLld**");
   });
 
   it("stays in Normal mode when u undoes back to an empty draft so Ctrl-r can redo", () => {

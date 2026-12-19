@@ -402,9 +402,37 @@ function moveWordForward(
     return { pos: loc.line.from, lineIndex: loc.line.index };
   }
 
-  let idx = findFlatIndex(flat, loc.line.index, loc.col);
-  for (let step = 0; step < count; step++) {
-    const isLastStep = step === count - 1;
+  let idx: number;
+  let remainingSteps = count;
+
+  if (loc.line.units.length === 0) {
+    if (forOperator) {
+      return { pos: loc.line.from, lineIndex: loc.line.index };
+    }
+    const firstAfter = flat.findIndex(
+      (item) => item.lineIndex > loc.line.index,
+    );
+    if (firstAfter === -1) {
+      return { pos: loc.line.from, lineIndex: loc.line.index };
+    }
+    idx = firstAfter;
+    while (
+      idx < flat.length &&
+      classifyChar(at(flat, idx).unit, bigWord) === "space"
+    ) {
+      idx++;
+    }
+    if (idx >= flat.length) {
+      const last = at(flat, flat.length - 1);
+      return { pos: last.unit.from, lineIndex: last.lineIndex };
+    }
+    remainingSteps = count - 1;
+  } else {
+    idx = findFlatIndex(flat, loc.line.index, loc.col);
+  }
+
+  for (let step = 0; step < remainingSteps; step++) {
+    const isLastStep = step === remainingSteps - 1;
     const startLine = at(flat, idx).lineIndex;
     const startClass = classifyChar(at(flat, idx).unit, bigWord);
 
@@ -475,7 +503,18 @@ function moveWordBackward(
     return { pos: loc.line.from, lineIndex: loc.line.index };
   }
 
-  let idx = findFlatIndex(flat, loc.line.index, loc.col);
+  let idx: number;
+  if (loc.line.units.length === 0) {
+    const firstAfter = flat.findIndex(
+      (item) => item.lineIndex > loc.line.index,
+    );
+    idx = firstAfter === -1 ? flat.length : firstAfter;
+    if (idx === 0) {
+      return { pos: loc.line.from, lineIndex: loc.line.index };
+    }
+  } else {
+    idx = findFlatIndex(flat, loc.line.index, loc.col);
+  }
   for (let step = 0; step < count; step++) {
     if (idx <= 0) {
       idx = 0;
@@ -511,7 +550,18 @@ function moveWordEnd(
     return { pos: loc.line.from, lineIndex: loc.line.index, inclusive: true };
   }
 
-  let idx = findFlatIndex(flat, loc.line.index, loc.col);
+  let idx: number;
+  if (loc.line.units.length === 0) {
+    const firstAfter = flat.findIndex(
+      (item) => item.lineIndex > loc.line.index,
+    );
+    if (firstAfter === -1) {
+      return { pos: loc.line.from, lineIndex: loc.line.index, inclusive: true };
+    }
+    idx = firstAfter - 1;
+  } else {
+    idx = findFlatIndex(flat, loc.line.index, loc.col);
+  }
   for (let step = 0; step < count; step++) {
     if (idx >= flat.length - 1) {
       idx = flat.length - 1;
@@ -1765,7 +1815,14 @@ export function createComposerVimPlugin(
           const unit = loc.line.units[loc.col];
           if (unit) {
             const tr = closeHistory(view.state.tr);
-            tr.replaceWith(unit.from, unit.to, view.state.schema.text(key));
+            const marks = unit.isAtom
+              ? undefined
+              : view.state.doc.nodeAt(unit.from)?.marks;
+            tr.replaceWith(
+              unit.from,
+              unit.to,
+              view.state.schema.text(key, marks),
+            );
             tr.setSelection(TextSelection.create(tr.doc, unit.from));
             dispatchPatch(view, tr, clearPending());
             return true;
