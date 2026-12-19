@@ -298,7 +298,11 @@ it.each([
     ];
     if (failed) read.mockRejectedValueOnce(new Error("relay unavailable"));
     else read.mockImplementationOnce(() => new Promise(() => {}));
-    const confirming = membership.refresh(promoted, "https://primary.example");
+    const confirming = membership.refresh(
+      promoted,
+      "https://primary.example",
+      membership.snapshot().version,
+    );
     if (failed) await confirming;
     expect(
       membership.snapshot().error !== undefined ||
@@ -352,7 +356,11 @@ it("shows a live roster with the accepted change but holds it until the writer d
   const promoted = (members: readonly { role: string }[]) =>
     members.some(({ role }) => role === "admin");
   read.mockResolvedValueOnce([]);
-  const confirming = membership.refresh(promoted, "https://primary.example");
+  const confirming = membership.refresh(
+    promoted,
+    "https://primary.example",
+    membership.snapshot().version,
+  );
   for (const listener of live) listener({ events: [roster("admin", 2)] });
   await confirming;
   expect(membership.snapshot()).toMatchObject({
@@ -375,25 +383,24 @@ it("holds an accepted change for the community that received it", async () => {
   const { membership, read, switchTo } = setup("owner");
   const release = membership.ensure();
   await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+  const before = membership.snapshot().version;
   const strong = [
     { kinds: [13534], authors: [relayKey], limit: 1, consistency: "strong" },
   ];
-  const ordinary = [{ kinds: [13534], authors: [relayKey], limit: 1 }];
   const promoted = (members: readonly { role: string }[]) =>
     members.some(({ role }) => role === "admin");
   // The receipt returns after the viewer switched to another community.
   switchTo("https://secondary.example");
   await vi.waitFor(() => expect(membership.snapshot().status).toBe("ready"));
-  await membership.refresh(promoted, "https://primary.example");
-  expect(read).toHaveBeenLastCalledWith(strong, expect.anything());
+  const reads = read.mock.calls.length;
+  await membership.refresh(promoted, "https://primary.example", before);
+  expect(read).toHaveBeenCalledTimes(reads);
   expect(membership.snapshot().error).toBeUndefined();
-  release();
-  const again = membership.ensure();
-  await vi.waitFor(() => expect(membership.snapshot().refreshing).toBe(false));
-  expect(read).toHaveBeenLastCalledWith(ordinary, expect.anything());
   // Back in the community that took the command, the change is still held.
+  read.mockResolvedValueOnce([roster("owner", 1)]);
   switchTo("https://primary.example");
-  await vi.waitFor(() => expect(membership.snapshot().status).toBe("ready"));
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(reads + 1));
+  await vi.waitFor(() => expect(membership.snapshot().refreshing).toBe(false));
   expect(read).toHaveBeenLastCalledWith(strong, expect.anything());
   expect(membership.snapshot().error).toBe(
     "Could not load members: the relay did not return the current list",
@@ -402,10 +409,48 @@ it("holds an accepted change for the community that received it", async () => {
   await membership.refresh();
   expect(membership.snapshot()).toMatchObject({ role: "admin" });
   expect(membership.snapshot().error).toBeUndefined();
-  again();
+  release();
   membership.dispose();
   vi.unstubAllGlobals();
 });
+
+it.each([
+  [
+    "reverses it",
+    [
+      ["member", viewer, "owner"],
+      ["member", "b".repeat(64), "member"],
+    ],
+  ],
+  ["removes the member", [["member", viewer, "owner"]]],
+])(
+  "settles an accepted change when a newer writer roster %s",
+  async (_, tags) => {
+    const { membership, read } = setup("owner");
+    const release = membership.ensure();
+    await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+    const before = membership.snapshot().version;
+    const bob = "b".repeat(64);
+    const promotedBob = (
+      members: readonly { pubkey: string; role: string }[],
+    ) => members.some(({ pubkey, role }) => pubkey === bob && role === "admin");
+    // The writer still serves the roster the command was issued against.
+    read.mockResolvedValueOnce([roster("owner", 1)]);
+    await membership.refresh(promotedBob, "https://primary.example", before);
+    expect(membership.snapshot().error).toBeDefined();
+    // Another admin's later change supersedes ours.
+    read.mockResolvedValueOnce([{ ...roster("owner", 2), tags }]);
+    await membership.refresh();
+    expect(membership.snapshot()).toMatchObject({
+      role: "owner",
+      refreshing: false,
+    });
+    expect(membership.snapshot().error).toBeUndefined();
+    release();
+    membership.dispose();
+    vi.unstubAllGlobals();
+  },
+);
 
 it("marks an explicit refresh that returns no newer roster as unconfirmed until a read succeeds", async () => {
   const { membership, live, read } = setup("owner");
@@ -555,6 +600,7 @@ it("confirms a change only from the writer's answer, not live history merged dur
         ({ pubkey, role }) => pubkey === "b".repeat(64) && role === "admin",
       ),
     "https://primary.example",
+    membership.snapshot().version,
   );
   await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
   const read = wire.next();

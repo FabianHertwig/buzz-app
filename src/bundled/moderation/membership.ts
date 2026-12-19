@@ -12,6 +12,8 @@ export type MembershipSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   members: readonly Member[] | null;
   role?: Role;
+  /** The displayed roster's version, to order a later confirmation against. */
+  version?: RosterVersion;
   refreshing: boolean;
   error?: string;
 }>;
@@ -21,7 +23,8 @@ const initial: MembershipSnapshot = Object.freeze({
   members: null,
   refreshing: false,
 });
-const newestFirst = (a: EventData, b: EventData) =>
+type RosterVersion = Readonly<{ created_at: number; id: string }>;
+const newestFirst = (a: RosterVersion, b: RosterVersion) =>
   b.created_at - a.created_at || a.id.localeCompare(b.id);
 const UNCONFIRMED =
   "Could not load members: the relay did not return the current list";
@@ -36,8 +39,14 @@ export function createCommunityMembership(relay: RelayData) {
   let controller: AbortController | undefined;
   let explicitRefresh = false;
   // Accepted changes the writer has not shown yet, by the community that
-  // received each command.
-  const expected = new Map<string, (members: readonly Member[]) => boolean>();
+  // received each command, with the roster that command was issued against.
+  const expected = new Map<
+    string,
+    {
+      reflects: (members: readonly Member[]) => boolean;
+      before: RosterVersion | undefined;
+    }
+  >();
   // A live (not replayed) roster arrived during the current confirmation.
   let liveConfirmed = false;
   let disposed = false;
@@ -62,13 +71,6 @@ export function createCommunityMembership(relay: RelayData) {
     }
     return connection;
   };
-  /** Settles `community`'s change against the writer's `members`; true once
-   * nothing is outstanding there. */
-  const settled = (community: string, members: readonly Member[] | null) => {
-    const reflects = expected.get(community);
-    if (reflects && members && reflects(members)) expected.delete(community);
-    return !expected.has(community);
-  };
   const publishRoster = (
     event: EventData | undefined,
     author: string,
@@ -83,6 +85,9 @@ export function createCommunityMembership(relay: RelayData) {
       status: "ready",
       members,
       ...(role ? { role } : {}),
+      ...(event
+        ? { version: { created_at: event.created_at, id: event.id } }
+        : {}),
       refreshing,
       ...(error ? { error } : {}),
     });
@@ -151,6 +156,7 @@ export function createCommunityMembership(relay: RelayData) {
       status: retained ? "ready" : "loading",
       members: retained,
       ...(value.role ? { role: value.role } : {}),
+      ...(value.version ? { version: value.version } : {}),
       refreshing: true,
     });
     try {
@@ -174,10 +180,26 @@ export function createCommunityMembership(relay: RelayData) {
         : await connection.session.read([filter], settings);
       if (owner.signal.aborted || capturedKey !== key) return;
       const latest = [...events].sort(newestFirst)[0];
-      if (latestRoster && (!latest || newestFirst(latest, latestRoster) > 0)) {
+      const stale =
+        !latest || (!!latestRoster && newestFirst(latest, latestRoster) > 0);
+      const pending = expected.get(community);
+      // The relay commits a change before acknowledging it, so a writer roster
+      // at least as current as the display settles it by showing the change
+      // or a later roster that superseded it.
+      if (
+        fresh &&
+        pending &&
+        latest &&
+        !stale &&
+        (pending.reflects(membersFromSnapshot(latest, author)) ||
+          !pending.before ||
+          newestFirst(latest, pending.before) < 0)
+      )
+        expected.delete(community);
+      const held = fresh && expected.has(community);
+      if (latestRoster && stale) {
         // A confirmation that saw no roster at least as new holds the change.
-        const unconfirmed =
-          fresh && (!liveConfirmed || expected.has(community));
+        const unconfirmed = held || (fresh && !liveConfirmed);
         publish({
           ...value,
           refreshing: false,
@@ -185,13 +207,12 @@ export function createCommunityMembership(relay: RelayData) {
         });
         return;
       }
-      const members = latest ? membersFromSnapshot(latest, author) : null;
       publishRoster(
         latest,
         author,
         viewer,
         false,
-        fresh && !settled(community, members) ? UNCONFIRMED : undefined,
+        held ? UNCONFIRMED : undefined,
       );
     } catch (reason) {
       if (owner.signal.aborted || capturedKey !== key || disposed) return;
@@ -208,6 +229,7 @@ export function createCommunityMembership(relay: RelayData) {
         status: value.members ? "ready" : "error",
         members: value.members,
         ...(value.role ? { role: value.role } : {}),
+        ...(value.version ? { version: value.version } : {}),
         refreshing: false,
         error: `Could not load members: ${message(reason)}`,
       });
@@ -242,13 +264,24 @@ export function createCommunityMembership(relay: RelayData) {
         }
       };
     },
-    /** Reads the writer; with `reflects`, until the writer's roster for
-     * `community`, which received the command, shows that accepted change. */
-    refresh(
+    /** Reads the writer. With `reflects`, holds `community`, which took the
+     * command against roster `before`, until its writer settles that change;
+     * a receipt for another community waits until it is active again. */
+    async refresh(
       reflects?: (members: readonly Member[]) => boolean,
       community?: string,
+      before?: RosterVersion,
     ) {
-      if (reflects && community) expected.set(community, reflects);
+      if (reflects && community) {
+        expected.set(community, { reflects, before });
+        const active = current();
+        if (
+          active.status !== "ready" ||
+          !active.scope ||
+          communityFromScope(active.scope) !== community
+        )
+          return;
+      }
       return load(true);
     },
     dispose() {

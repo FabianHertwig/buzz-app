@@ -226,6 +226,8 @@ function Members({
       setError(STALE);
       throw new Error(STALE);
     }
+    // The roster this command is issued against, and the community it goes to.
+    const before = membershipState.version;
     setBusy(true);
     setError("");
     setNotice("");
@@ -238,7 +240,7 @@ function Members({
       }
       setNotice("Change accepted by the relay.");
       // Stay busy until the writer's roster reflects the change, so no stale row acts.
-      await refresh(reflects(change), community);
+      await refresh(reflects(change), community, before);
     } finally {
       setBusy(false);
     }

@@ -14,7 +14,12 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { RelayData } from "../../features/relay/service";
 import { mediaUrl } from "../../features/relay/transport";
 import { publicKeyLabels } from "../../shared/identity/public-key";
-import { allowedActions, membersFromSnapshot } from "./api";
+import {
+  allowedActions,
+  membersFromSnapshot,
+  reflects,
+  type MemberChange,
+} from "./api";
 import { CommunityAdmin } from "./CommunityAdmin";
 import { createCommunityMembership } from "./membership";
 
@@ -78,6 +83,38 @@ it("reads roles only from the relay-signed member list", () => {
       relayKey,
     ),
   ).toEqual([]);
+});
+
+it("recognizes each accepted change in a roster, including a no-op add", () => {
+  const members = membersFromSnapshot(
+    snapshot([...roster, ["grant", member, "maintainer"]]),
+    relayKey,
+  );
+  const shown = (change: MemberChange) => reflects(change)(members);
+  expect(shown({ action: "add", pubkey: member, role: "admin" })).toBe(true);
+  expect(shown({ action: "add", pubkey: "9".repeat(64), role: "member" })).toBe(
+    false,
+  );
+  expect(shown({ action: "role", pubkey: member, role: "admin" })).toBe(false);
+  expect(shown({ action: "role", pubkey: member, role: "member" })).toBe(true);
+  expect(shown({ action: "remove", pubkey: member })).toBe(false);
+  expect(shown({ action: "remove", pubkey: "9".repeat(64) })).toBe(true);
+  expect(
+    shown({
+      action: "grant",
+      pubkey: member,
+      grant: "maintainer",
+      enabled: true,
+    }),
+  ).toBe(true);
+  expect(
+    shown({
+      action: "grant",
+      pubkey: member,
+      grant: "maintainer",
+      enabled: false,
+    }),
+  ).toBe(false);
 });
 
 it("offers only actions the relay permission matrix allows", () => {

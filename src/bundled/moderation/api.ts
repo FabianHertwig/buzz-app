@@ -139,6 +139,9 @@ export function reflects(change: MemberChange) {
     switch (change.action) {
       case "remove":
         return !member;
+      // Adding someone who is already a member keeps their role.
+      case "add":
+        return !!member;
       case "grant":
         return (
           !!member && member.grants.includes(change.grant) === change.enabled
