@@ -438,17 +438,13 @@ const channelExpr = () =>
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 it("lists the supported providers and delivery modes and asks for a channel expression only when the provider selects the channel", async () => {
   await setup();
   await ready();
-  expect(await options("Provider")).toEqual([
-    "PagerDuty",
-    "GitHub",
-    "Buildkite",
-    "Custom",
-  ]);
+  expect(await options("Provider")).toEqual(["PagerDuty", "GitHub", "Custom"]);
   expect(await options("Updates")).toEqual([
     "Post a new message",
     "Reply in thread",
@@ -639,7 +635,39 @@ it("sends a required secret with the first registration", async () => {
   expect(screen.queryByDisplayValue("chosen-secret")).toBeNull();
 });
 
+it("does not offer Buildkite or register a sender on another relay", async () => {
+  vi.stubEnv("VITE_BUZZ_BUILDKITE_RELAYS", "https://relay.example.org.other");
+  const { requests } = await setup();
+  await ready();
+  expect(await options("Provider")).not.toContain("Buildkite");
+  expect(requests.filter((entry) => entry.path === REGISTER)).toHaveLength(0);
+});
+
+it.each(["Provider", "Delivery"])(
+  "reveals the required Buildkite channel when choosing %s first",
+  async (first) => {
+    vi.stubEnv("VITE_BUZZ_BUILDKITE_RELAYS", "https://relay.example.org");
+    await setup();
+    await ready();
+    expect(advanced().open).toBe(false);
+    const delivery = () =>
+      choose("Delivery", "Provider selects the destination channel");
+    if (first === "Delivery") await delivery();
+    await choose("Provider", "Buildkite");
+    if (first === "Provider") await delivery();
+    expect(advanced().open).toBe(true);
+    fireEvent.change(must(channelExpr()), {
+      target: { value: "payload.channel" },
+    });
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Create webhook" })
+        .disabled,
+    ).toBe(false);
+  },
+);
+
 it("registers Buildkite before saving its webhook token and a message for build events", async () => {
+  vi.stubEnv("VITE_BUZZ_BUILDKITE_RELAYS", "https://relay.example.org");
   const { webhookGateway } = await setup();
   await ready();
   await choose("Provider", "GitHub");
@@ -649,6 +677,7 @@ it("registers Buildkite before saving its webhook token and a message for build 
   create();
 
   await screen.findByText("Webhook created");
+  expect(screen.getByText(/HMAC.*build\.finished.*Reset secret/)).toBeTruthy();
   const body = must(webhookGateway.createIntegration.mock.calls[0]?.[1]);
   expect(body).toMatchObject({
     provider: "buildkite",
@@ -661,6 +690,7 @@ it("registers Buildkite before saving its webhook token and a message for build 
   fireEvent.change(secretField(), { target: { value: "buildkite-token" } });
   fireEvent.click(screen.getByRole("button", { name: "Save secret" }));
   await screen.findByText("Secret saved. It can't be read back.");
+  expect(screen.queryByText(/HMAC.*build\.finished.*Reset secret/)).toBeNull();
   expect(webhookGateway.putIntegrationSecret.mock.calls[0]?.[2]).toMatchObject({
     revision: 2,
     secret: "buildkite-token",

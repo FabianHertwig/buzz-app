@@ -1013,9 +1013,11 @@ the decision; agents can read recent decisions with `smart_routing_log`.
   **Acknowledge** and **Resolve** on a PagerDuty incident, which run as you
   through the community's sign-in server. Where a community runs a webhook
   gateway, the **Webhooks** page lists them, and its **Create a webhook**
-  keyboard shortcut creates one and shows its URL. For Buildkite, create the webhook, use its URL in Buildkite, enable HMAC
+  keyboard shortcut creates one and shows its URL. When Buildkite is available,
+  create the webhook, use its URL in Buildkite, enable HMAC
   signatures and select only `build.finished`. Save the Buildkite webhook token
-  as the signing secret in Buzz before expecting deliveries. Subscribe a channel
+  as the signing secret in Buzz before expecting deliveries. If you leave setup, reopen the webhook and choose
+  **Reset secret** to finish. Subscribe a channel
   and verify with a completed build.
   In **Advanced formatting**,
   preview a **Message data expression** with a sample payload before creating

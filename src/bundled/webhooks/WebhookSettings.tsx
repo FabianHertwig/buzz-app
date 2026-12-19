@@ -243,6 +243,13 @@ function Secret({
     );
   return (
     <>
+      {provider.provider === "buildkite" && !reset && !saved && (
+        <p className={styles.help}>
+          Enable HMAC signatures in Buildkite and select only build.finished.
+          Save the webhook token below to verify deliveries. If you leave now,
+          reopen the webhook and choose Reset secret to finish setup.
+        </p>
+      )}
       <Field
         label={reset ? "New signing secret" : "Signing secret"}
         description={
@@ -544,7 +551,14 @@ function Form({
   onSecretSaved: (id: string, settings: unknown) => void;
 }) {
   const relay = httpsOrigin(community);
-  const first = PROVIDERS[0];
+  // Discovery gives the gateway origin but does not advertise provider support.
+  const buildkiteEnabled = (import.meta.env.VITE_BUZZ_BUILDKITE_RELAYS ?? "")
+    .split(",")
+    .some((origin: string) => origin.trim() === relay);
+  const providers = PROVIDERS.filter(
+    (entry) => entry.provider !== "buildkite" || buildkiteEnabled,
+  );
+  const first = providers[0];
   const preset = first && PROVIDER_DEFAULTS[first.provider];
   const [name, setName] = useState(first?.name ?? "");
   const [providerId, setProviderId] = useState(first?.provider ?? "");
@@ -565,7 +579,7 @@ function Form({
   const [sent, setSent] = useState(false);
   const busy = step >= 0 && !finished && !error;
   const authorize = host.prepareRemoteAgentAuthorization;
-  const provider = PROVIDERS.find((entry) => entry.provider === providerId);
+  const provider = providers.find((entry) => entry.provider === providerId);
   const lifetime = useRef(new AbortController());
   useEffect(() => {
     const mounted = new AbortController();
@@ -584,7 +598,12 @@ function Form({
     setProviderId(next?.provider ?? "");
     setExpressions(defaults ?? DEFAULT_EXPRESSIONS);
     setBehaviour(defaults?.behaviour ?? "new_message");
-    setAdvanced((open) => open || !defaults);
+    setAdvanced(
+      (open) =>
+        open ||
+        !defaults ||
+        (mode === "caller_selects_channel" && !defaults.channel.trim()),
+    );
   }
 
   const edit = (key: keyof Expressions) => (value: string) =>
@@ -686,10 +705,10 @@ function Form({
           value={providerId}
           disabled={bound}
           groups={choices(
-            PROVIDERS.map((entry) => [entry.provider, entry.name] as const),
+            providers.map((entry) => [entry.provider, entry.name] as const),
           )}
           onValueChange={(id) =>
-            chooseProvider(PROVIDERS.find((entry) => entry.provider === id))
+            chooseProvider(providers.find((entry) => entry.provider === id))
           }
         />
       </fieldset>
@@ -702,7 +721,14 @@ function Form({
           value={mode}
           disabled={bound}
           groups={choices(DELIVERY_MODES)}
-          onValueChange={(next) => setMode(next as DeliveryMode)}
+          onValueChange={(next) => {
+            setMode(next as DeliveryMode);
+            if (
+              next === "caller_selects_channel" &&
+              !expressions.channel.trim()
+            )
+              setAdvanced(true);
+          }}
         />
       </fieldset>
       <details
