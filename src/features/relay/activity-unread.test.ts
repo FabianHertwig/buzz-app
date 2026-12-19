@@ -99,7 +99,8 @@ function nipRs() {
     subscribeActivity: () => () => {},
     reading: () => ({
       view() {},
-      observe: async (ids: readonly string[]) => ids,
+      observe: async (ids: readonly string[], individual?: string) =>
+        individual ? [...ids, individual] : ids,
       catchUp: async () => true,
       dispose() {},
     }),
@@ -430,6 +431,68 @@ test("dwell reads only messages that tag you; bottom dwell marks through", async
       },
     ],
   ]);
+});
+
+test.each(["mark_read", "mark_through"])(
+  "interior pauses share pending and confirmed %s until a new read intent",
+  async (type) => {
+    const tags = [
+      ["e", ROOT_A, "", "root"],
+      ["e", ROOT_B, "", "reply"],
+      ["p", me.pubkey],
+    ];
+    const mention = message(peer, CHANNEL, "first", 6, tags);
+    const next = message(peer, CHANNEL, "next", 7, tags);
+    const h = await setup([mention, next], ROWS, [], undefined, false);
+    await h.loaded();
+    const visit = {};
+    const pause = (id: string) => {
+      const lease = h.unread.reading(CHANNEL, ROOT_A, visit);
+      return type === "mark_read"
+        ? lease.observe([], id)
+        : lease.catchUp(id, ROOT_A, true);
+    };
+    await pause(mention.id);
+    await pause(mention.id);
+    h.store.settleCarryover();
+    await vi.waitFor(() => expect(h.store.heldCount).toBe(0));
+    await h.unread.markUnreadLocal({ kind: "channel", channelId: DM });
+    await pause(mention.id);
+    await pause(next.id);
+    await vi.waitFor(() => expect(h.store.heldCount).toBe(0));
+    await h.unread.markUnreadLocal({
+      kind: "thread",
+      channelId: CHANNEL,
+      rootId: ROOT_A,
+    });
+    await pause(next.id);
+    await vi.waitFor(() => expect(h.store.heldCount).toBe(0));
+    expect(
+      h.sent
+        .flat()
+        .map((i) => [i.type, "messageId" in i ? i.messageId : undefined]),
+    ).toEqual([
+      [type, mention.id],
+      ["mark_unread", undefined],
+      [type, next.id],
+      ["mark_unread", undefined],
+      [type, next.id],
+    ]);
+  },
+);
+
+test("a failed interior read can be sent on a later pause", async () => {
+  const h = await setup();
+  await h.loaded();
+  h.relay.write({}, { status: 404 });
+  const visit = {};
+  for (let i = 0; i < 2; i++) {
+    await h.unread
+      .reading(CHANNEL, undefined, visit)
+      .catchUp(hex("a"), undefined, true);
+    await vi.waitFor(() => expect(h.store.heldCount).toBe(0));
+  }
+  expect(h.sent.flat()).toHaveLength(2);
 });
 
 test("entering a channel sends nothing", async () => {

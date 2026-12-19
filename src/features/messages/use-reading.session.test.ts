@@ -29,6 +29,7 @@ async function setup(
     post: (content: string, at: number, tags?: string[][]) => RelayEvent,
     viewer: string,
   ) => RelayEvent[],
+  dm = false,
 ) {
   const viewer = keypair(),
     relay = keypair(),
@@ -73,7 +74,7 @@ async function setup(
   );
   receive([
     roster(relay, "room", [viewer.pubkey], 10),
-    metadata(relay, "room", "Room", 10),
+    metadata(relay, "room", "Room", 10, dm ? [["t", "dm"]] : []),
     ...events,
   ]);
   const { session } = owner;
@@ -154,31 +155,34 @@ it("a latest message too tall to fit is read from its start, once it fills most 
   expect(h.unread(before)).toBe(false);
 });
 
-it("a tall newest reply nested above another reads alone, leaving the one below unread", async () => {
-  const h = await setup((post, viewer) => {
-    const root = post("root", 11);
-    const reply = (content: string, at: number, parent = root) =>
-      post(content, at, [
-        ["e", root.id, "", "root"],
-        ["e", parent.id, "", "reply"],
-        ["p", viewer],
-      ]);
-    const first = reply("first", 12);
-    return [root, first, reply("below", 13), reply("tall", 14, first)];
-  });
-  const [root, first, below, tall] = h.events as [
-    RelayEvent,
-    RelayEvent,
-    RelayEvent,
-    RelayEvent,
-  ];
-  h.show([
-    [first, -60, 100],
-    [tall, 40, 1000],
-    [below, 1040, 100],
-  ]);
-  h.read(tall, root.id);
-  await h.dwell();
-  expect(h.unread(tall)).toBe(false);
-  expect(h.unread(below)).toBe(true);
-});
+it.each([false, true])(
+  "a tall nested reply leaves its unseen sibling unread (DM %s)",
+  async (dm) => {
+    const h = await setup((post, viewer) => {
+      const root = post("root", 11);
+      const reply = (content: string, at: number, parent = root) =>
+        post(content, at, [
+          ["e", root.id, "", "root"],
+          ["e", parent.id, "", "reply"],
+          ["p", viewer],
+        ]);
+      const first = reply("first", 12);
+      return [root, first, reply("below", 13), reply("tall", 14, first)];
+    }, dm);
+    const [root, first, below, tall] = h.events as [
+      RelayEvent,
+      RelayEvent,
+      RelayEvent,
+      RelayEvent,
+    ];
+    h.show([
+      [first, -60, 100],
+      [tall, 40, 1000],
+      [below, 1040, 100],
+    ]);
+    h.read(tall, root.id);
+    await h.dwell();
+    expect(h.unread(tall)).toBe(dm);
+    expect(h.unread(below)).toBe(true);
+  },
+);

@@ -96,9 +96,11 @@ export function useReading({
   const catchUpId = useEffectEvent(() => catchUpMessageId ?? latestMessageId);
   // A ref, not an effect event: unread attention asks whether a row is shown
   // while it renders.
+  const latestRow = useRef(latestMessageId);
   const trailingEdge = useRef(trailing);
   const covering = useRef(covers);
   useLayoutEffect(() => {
+    latestRow.current = latestMessageId;
     trailingEdge.current = trailing;
     covering.current = covers;
   });
@@ -269,27 +271,30 @@ export function useReading({
         yield* item.querySelectorAll<HTMLElement>("[data-message-id]");
       }
     }
-    /** The rows read where they are, and the latest message once the reader has
-     * caught up to it: the list's end shows its end, or it ends the list, is
-     * too tall to fit and fills most of the view. */
+    // Viewing a tall row is independent of whether it can advance a read mark.
     function measure() {
       const viewport = element.getBoundingClientRect();
       const covers = covering.current();
       const latest = latestId();
       const ids: string[] = [];
-      let caughtUp = bottomId();
+      let tall: string | undefined;
+      let terminal = false;
       for (const row of candidates(viewport)) {
         const id = row.dataset.messageId;
         if (!id) continue;
         if (id === latest && fills(row, viewport, covers)) {
-          // A thread nests replies under their parents, so older ones can
-          // follow the latest unseen. It is then read alone.
-          if (endsList(row)) caughtUp = id;
-          else ids.push(id);
+          tall = id;
+          terminal = endsList(row) && catchUpId() === id;
         } else if (shown(row, viewport, covers)) ids.push(id);
-        if (ids.length >= 128) break;
+        if (ids.length + Number(!!tall) >= 128) break;
       }
-      return { ids, caughtUp };
+      return {
+        ids,
+        tall,
+        terminal,
+        bottom: bottomId(),
+        viewed: tall ? [...ids, tall] : ids,
+      };
     }
     function fills(
       row: HTMLElement,
@@ -335,7 +340,12 @@ export function useReading({
       const row = [
         ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
       ].find((row) => row.dataset.messageId === id);
-      return !!row && shown(row, element.getBoundingClientRect());
+      if (!row) return false;
+      const viewport = element.getBoundingClientRect();
+      return (
+        shown(row, viewport) ||
+        (id === latestRow.current && fills(row, viewport, covering.current()))
+      );
     };
     function bottomId() {
       const latest = latestId();
@@ -416,8 +426,8 @@ export function useReading({
         lease?.dispose();
         return;
       }
-      const { ids, caughtUp: latest } = measure();
-      if (!ids.length && !latest) {
+      const { ids, tall, terminal, bottom, viewed } = measure();
+      if (!viewed.length && !bottom) {
         // A completed measurement that shows no row, unlike a handoff's.
         const empty = lease ?? (showing ? acquire() : undefined);
         try {
@@ -431,8 +441,8 @@ export function useReading({
       handle = lease ?? acquire();
       if (!handle) return;
       try {
-        handle.view(ids, viewing);
-        showing = !!ids.length;
+        handle.view(viewed, viewing);
+        showing = !!viewed.length;
       } catch {
         cancel();
         return;
@@ -447,9 +457,18 @@ export function useReading({
         const visible = new Set(now.ids);
         // A row appearing only at the end of the interval has not had a dwell.
         const remained = ids.filter((id) => visible.has(id));
-        const caughtUp = latest && latest === now.caughtUp && !restoring?.();
+        const filled = tall && tall === now.tall ? tall : undefined;
+        const atBottom = bottom && bottom === now.bottom;
+        const through =
+          (atBottom || (filled && terminal && now.terminal)) && !restoring?.()
+            ? catchUpId()
+            : undefined;
+        // Older siblings may follow a nested reply. A broadcast can also
+        // lie beyond the channel cutoff. Neither earns a prefix read.
+        const individual =
+          filled && !terminal && !now.terminal ? filled : undefined;
         if (
-          (remained.length || caughtUp) &&
+          (remained.length || through || individual) &&
           session.unread.sync().capability === "frontier-sync" &&
           handle
         ) {
@@ -464,15 +483,18 @@ export function useReading({
           observed.view([], () => false);
           try {
             handle = session.unread.reading(channelId, rootId, visit);
-            handle.view([...visible], viewing);
-            showing = !!visible.size;
+            handle.view(now.viewed, viewing);
+            showing = !!now.viewed.length;
           } catch {
             handle = undefined;
           }
-          const through = caughtUp ? catchUpId() : undefined;
           void (async () => {
-            if (through) await observed.catchUp(through, rootId);
-            await observed.observe(remained);
+            if (through) {
+              if (atBottom) await observed.catchUp(through, rootId);
+              else await observed.catchUp(through, rootId, true);
+            }
+            if (individual) await observed.observe(remained, individual);
+            else await observed.observe(remained);
           })()
             .catch(() => {})
             .finally(() => {

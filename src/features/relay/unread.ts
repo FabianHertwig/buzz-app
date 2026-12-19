@@ -259,6 +259,8 @@ export type ReadingHandle = Readonly<{
    * leaving out any the lease declined; undefined from older hosts. */
   observe(
     messageIds: readonly string[],
+    /** An oversized row to read only where individual reads are possible. */
+    individual?: string,
   ): Promise<readonly string[] | undefined>;
   /** Bottom dwell through verified evidence; channel catch-up reads the
    * timeline's mentions and broadcasts by message, never other replies.
@@ -266,7 +268,11 @@ export type ReadingHandle = Readonly<{
    * lease is no longer valid (a newer Mark as unread), the message is not
    * the live bottom, or it is a broadcast reply. Undefined from older
    * hosts. */
-  catchUp(messageId: string, rootId?: string): Promise<boolean | undefined>;
+  catchUp(
+    messageId: string,
+    rootId?: string,
+    interior?: boolean,
+  ): Promise<boolean | undefined>;
   dispose(): void;
 }>;
 export interface UnreadCapability {
@@ -4413,7 +4419,10 @@ export function createUnread({
           }
           return true;
         },
-        async observe(ids: readonly string[]) {
+        async observe(visible: readonly string[], individual?: string) {
+          // Any DM witness advances a shared frontier, including unseen siblings.
+          const ids =
+            individual && !isDm(channelId) ? [...visible, individual] : visible;
           if (!valid() || ids.length > 128) return [];
           const dm = readDm(
             ids.map((id) => ({

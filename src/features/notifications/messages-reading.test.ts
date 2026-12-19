@@ -21,7 +21,7 @@ afterEach(async () => {
 function mountList(
   h: Awaited<ReturnType<typeof setup>>,
   ids: readonly string[],
-  { offscreen = false } = {},
+  { offscreen = false, tall = false } = {},
 ) {
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
   vi.stubGlobal(
@@ -41,6 +41,8 @@ function mountList(
   vi.spyOn(list, "getBoundingClientRect").mockReturnValue(
     new DOMRect(0, 0, 500, 500),
   );
+  vi.spyOn(list, "clientHeight", "get").mockReturnValue(500);
+  vi.spyOn(list, "scrollHeight", "get").mockReturnValue(2000);
   const items = ids.map((id) => {
     const item = document.createElement("div");
     item.dataset.messageId = id;
@@ -51,7 +53,12 @@ function mountList(
     vi
       .spyOn(item, "getBoundingClientRect")
       .mockReturnValue(
-        new DOMRect(0, (offscreen ? 600 : 100) + index * 100, 400, 100),
+        new DOMRect(
+          0,
+          (offscreen ? 600 : 100) + index * 100,
+          400,
+          tall ? 1000 : 100,
+        ),
       ),
   );
   const real = h.owner.session.unread;
@@ -73,6 +80,7 @@ function mountList(
   };
   renderHook(useReading, {
     initialProps: {
+      latestMessageId: tall ? ids.at(-1) : undefined,
       session: { unread } as unknown as RelaySession,
       channelId: "room",
       scroller: { current: list },
@@ -119,7 +127,13 @@ function holdPresentation(h: Awaited<ReturnType<typeof setup>>) {
     present: () => present?.(),
   };
 }
-it.each(["in view", "window blur", "scroll away", "row mutation"] as const)(
+it.each([
+  "in view",
+  "window blur",
+  "scroll away",
+  "row mutation",
+  "tall mutation",
+] as const)(
   "Notify while viewing: after the list's own dwell read, the alert follows the view (%s)",
   async (state) => {
     const h = await setup(undefined, undefined, undefined, undefined, true);
@@ -129,7 +143,7 @@ it.each(["in view", "window blur", "scroll away", "row mutation"] as const)(
     try {
       h.emit([row], "live");
       await vi.waitFor(() => expect(delivery.held()).toBe(true));
-      const list = mountList(h, [row.id]);
+      const list = mountList(h, [row.id], { tall: state === "tall mutation" });
       const attention = () => h.owner.session.unread.attention("room", row.id);
       // Dwell completes, and its write lease is released after the read.
       await vi.waitFor(() => expect(list.leases[0]?.disposed).toBe(true));
@@ -138,13 +152,13 @@ it.each(["in view", "window blur", "scroll away", "row mutation"] as const)(
       const frames = holdFrames();
       if (state === "window blur") window.dispatchEvent(new Event("blur"));
       if (state === "scroll away") list.scrollAway(0);
-      if (state === "row mutation") await list.mutate(0);
-      if (state === "scroll away" || state === "row mutation")
+      if (state.endsWith("mutation")) await list.mutate(0);
+      if (state === "scroll away" || state.endsWith("mutation"))
         expect(frames).toHaveLength(1);
       delivery.present();
       await flush();
       expect(h.show).toHaveBeenCalledTimes(
-        state === "in view" || state === "row mutation" ? 1 : 0,
+        state === "in view" || state.endsWith("mutation") ? 1 : 0,
       );
     } finally {
       delivery.present();

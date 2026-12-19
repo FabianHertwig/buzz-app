@@ -614,31 +614,70 @@ function relayReading(
   intents: ActivityIntents,
   send: Send,
   tagsYou: (id: string) => boolean,
+  store: ActivityStore,
+  versions: ReadonlyMap<string, number>,
 ) {
+  const last = new WeakMap<
+    object,
+    { intent: ReadIntent; version: number | undefined }
+  >();
   return (
     channelId: string,
     rootId?: string,
     visit?: object,
   ): ReadingHandle => {
     const handle = base.reading(channelId, rootId, visit);
+    // A multi-screen row can earn many dwells in one visit. Keep the actual
+    // queue object so failures and superseded writes don't look confirmed.
+    function fresh(intent: ReadIntent) {
+      if (
+        !visit ||
+        (intent.type !== "mark_through" && intent.type !== "mark_read")
+      )
+        return true;
+      const key = scopeKeyOf(intent.target);
+      const version = versions.get(key);
+      const prior = last.get(visit);
+      if (
+        prior?.intent.type === intent.type &&
+        prior.version === version &&
+        prior.intent.messageId === intent.messageId &&
+        scopeKeyOf(prior.intent.target) === key &&
+        store.pendingOrApplied(prior.intent)
+      )
+        return false;
+      last.set(visit, { intent, version });
+      return true;
+    }
     return Object.freeze({
       view: handle.view,
       dispose: handle.dispose,
       // Only what the lease read goes to the relay: a dwell a newer Mark as
       // unread invalidated must not clear it on every device.
-      async observe(messageIds: readonly string[]) {
-        const read = (await handle.observe(messageIds)) ?? [];
-        send(intents.messages(read.filter(tagsYou)));
+      async observe(messageIds: readonly string[], individual?: string) {
+        const read = (await handle.observe(messageIds, individual)) ?? [];
+        send(
+          intents
+            .messages(read.filter(tagsYou))
+            .filter(
+              (intent) =>
+                intent.type !== "mark_read" ||
+                intent.messageId !== individual ||
+                fresh(intent),
+            ),
+        );
+
         return read;
       },
-      async catchUp(messageId: string, replyRoot?: string) {
+      async catchUp(messageId: string, replyRoot?: string, interior?: boolean) {
         const read = (await handle.catchUp(messageId, replyRoot)) ?? false;
         if (!read) return false;
         const root = replyRoot ?? rootId;
         const target: ReadTarget = root
           ? { kind: "thread", channelId, rootId: root }
           : { kind: "channel", channelId };
-        send(intents.through(target, messageId));
+        const marks = intents.through(target, messageId);
+        send(interior ? marks.filter(fresh) : marks);
         return true;
       },
     });
@@ -732,8 +771,8 @@ function rowMarks(
   display: "local" | "relay",
   intents: ActivityIntents,
   send: Send,
+  versions: Map<string, number>,
 ) {
-  const versions = new Map<string, number>();
   const touchScope = (target: ActivityTarget) => {
     const key = scopeKeyOf(target);
     versions.set(key, (versions.get(key) ?? 0) + 1);
@@ -888,13 +927,14 @@ export function createActivityUnread({
     const found = event(id);
     return !!found && tagsViewer(found, viewer);
   };
+  const versions = new Map<string, number>();
   return Object.freeze<UnreadCapability>({
     ...base,
     ...(display === "relay"
       ? rowViews(base, rows, store, event, projection)
       : {}),
-    reading: relayReading(base, intents, send, tagsYou),
+    reading: relayReading(base, intents, send, tagsYou, store, versions),
     ...readMarks(base, intents, send),
-    ...rowMarks(base, rows, store, event, display, intents, send),
+    ...rowMarks(base, rows, store, event, display, intents, send, versions),
   });
 }

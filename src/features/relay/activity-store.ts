@@ -455,6 +455,18 @@ export class ActivityStore {
   private nipRsSettled: boolean;
   private heldSeq = 0;
   private held: HeldIntent[] = [];
+  private appliedMarks = new WeakSet<ReadIntent>();
+
+  /** A send can resolve while still held. Only the relay can confirm it.
+   * Dropped, rejected and exhausted marks are eligible on the next dwell. */
+  pendingOrApplied(intent: ReadIntent) {
+    return (
+      this.appliedMarks.has(intent) ||
+      this.heldInFlight.some((entry) => entry.intent === intent) ||
+      this.held.some((entry) => entry.intent === intent)
+    );
+  }
+
   private heldInFlight: HeldIntent[] = [];
   private heldDropped = 0;
   private heldFailures = 0;
@@ -1099,6 +1111,7 @@ export class ActivityStore {
               return;
             }
             if (outcome !== "applied") return;
+            this.appliedMarks.add(entry.intent);
             const row = this.list.rowFor(entry.intent);
             const newerRead =
               row !== undefined &&
@@ -1298,6 +1311,7 @@ export class ActivityStore {
    * page one. */
   clear() {
     this.epoch++;
+    this.appliedMarks = new WeakSet();
     this.stopTimers();
     this.refreshed = false;
     this.lastReadSuccessAt = 0;
