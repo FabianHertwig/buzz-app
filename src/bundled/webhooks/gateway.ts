@@ -14,7 +14,7 @@ export type UpdateBehaviour =
 export type WebhookGatewayProvider = Readonly<{
   provider: string;
   name: string;
-  secret: "required" | "optional" | "none";
+  secret: "required" | "optional" | "after" | "none";
 }>;
 
 const GATEWAY_MESSAGES: Readonly<Record<string, string>> = {
@@ -167,7 +167,7 @@ export function isVendor(provider: WebhookGatewayProvider) {
 export const PROVIDERS: readonly WebhookGatewayProvider[] = [
   { provider: "pagerduty", name: "PagerDuty", secret: "optional" },
   { provider: "github", name: "GitHub", secret: "required" },
-  { provider: "buildkite", name: "Buildkite", secret: "required" },
+  { provider: "buildkite", name: "Buildkite", secret: "after" },
   { provider: "internal", name: "Custom", secret: "optional" },
 ];
 

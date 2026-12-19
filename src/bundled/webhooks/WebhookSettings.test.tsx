@@ -639,29 +639,32 @@ it("sends a required secret with the first registration", async () => {
   expect(screen.queryByDisplayValue("chosen-secret")).toBeNull();
 });
 
-it("registers Buildkite with its required secret and a message for build events", async () => {
+it("registers Buildkite before saving its webhook token and a message for build events", async () => {
   const { webhookGateway } = await setup();
   await ready();
   await choose("Provider", "GitHub");
   fireEvent.change(secretField(), { target: { value: "github-secret" } });
   await choose("Provider", "Buildkite");
-  expect(secretField().value).toBe("");
-  const button = screen.getByRole<HTMLButtonElement>("button", {
-    name: "Create webhook",
-  });
-  expect(button.disabled).toBe(true);
-  fireEvent.change(secretField(), { target: { value: "buildkite-secret" } });
-  expect(button.disabled).toBe(false);
+  expect(screen.queryByLabelText("Signing secret")).toBeNull();
   create();
 
   await screen.findByText("Webhook created");
   const body = must(webhookGateway.createIntegration.mock.calls[0]?.[1]);
   expect(body).toMatchObject({
     provider: "buildkite",
-    secret: "buildkite-secret",
     delivery_mode: "channel_subscriptions",
   });
+  expect(body.secret).not.toBe("github-secret");
+  expect(typeof body.secret).toBe("string");
+  expect(String(body.secret).length).toBeGreaterThan(32);
   expect(body).not.toHaveProperty("group_key_action");
+  fireEvent.change(secretField(), { target: { value: "buildkite-token" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save secret" }));
+  await screen.findByText("Secret saved. It can't be read back.");
+  expect(webhookGateway.putIntegrationSecret.mock.calls[0]?.[2]).toMatchObject({
+    revision: 2,
+    secret: "buildkite-token",
+  });
   const render = (build: Record<string, unknown>) =>
     evaluatePreview({
       expression: String(body.message_expr),

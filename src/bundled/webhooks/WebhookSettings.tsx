@@ -641,6 +641,9 @@ function Form({
           expressions,
           revision: 1,
           ...(provider.secret === "required" && { secret: secret.trim() }),
+          ...(provider.secret === "after" && {
+            secret: crypto.randomUUID() + crypto.randomUUID(),
+          }),
         });
         setSent(true);
         const reply = await gateway.createIntegration(relay, pending.sent);
@@ -768,11 +771,7 @@ function Form({
           {provider.secret === "required" ? (
             <Field
               label="Signing secret"
-              description={
-                providerId === "buildkite"
-                  ? "Paste the webhook token from Buildkite. Choose HMAC signatures and select only build.finished for the pipelines you want."
-                  : `The secret you set in ${provider.name}'s webhook settings. It can't be read back.`
-              }
+              description={`The secret you set in ${provider.name}'s webhook settings. It can't be read back.`}
             >
               <Input
                 type="password"
@@ -784,9 +783,11 @@ function Form({
             </Field>
           ) : (
             <p className={styles.help}>
-              {isVendor(provider)
-                ? `${provider.name} shows a signing secret after you add the webhook there. Save it here right after you create the webhook.`
-                : "To have deliveries verified, save the secret your sender signs its requests with right after you create the webhook."}
+              {provider.secret === "after"
+                ? "After creating the webhook, add its URL in Buildkite, select HMAC signatures and build.finished, then save its token here. Deliveries cannot be verified until the token is saved."
+                : isVendor(provider)
+                  ? `${provider.name} shows a signing secret after you add the webhook there. Save it here right after you create the webhook.`
+                  : "To have deliveries verified, save the secret your sender signs its requests with right after you create the webhook."}
             </p>
           )}
         </fieldset>
@@ -846,7 +847,7 @@ function Form({
               : "Send your webhook requests to this URL:"}
           </p>
           <WebhookUrl url={registered.url} copyText={host.writeClipboardText} />
-          {provider.secret === "optional" && (
+          {(provider.secret === "optional" || provider.secret === "after") && (
             <Secret
               gateway={gateway}
               relay={relay}
