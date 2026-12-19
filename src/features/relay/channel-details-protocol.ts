@@ -269,10 +269,54 @@ export function conversionNoticeTemplate(
   };
 }
 
-/** The signed notice a conversion command carries in its content: a plain
- * message in the same channel, validly signed, by `signer` when given,
- * naming the same channel name and nothing else. Throws when it is anything
- * more. */
+/** What a stored conversion of `channel` proves: the notice its signer wrote
+ * for it, and the channel's name. The relay stores a conversion only after
+ * its own checks, on a group DM alone, so this reads just what ties the
+ * command to its notice and takes every form the relay admits: the notice's
+ * two tags in either order, the last `name`, and any other tag on the
+ * command. Undefined when the event proves nothing. */
+export function storedConversion(
+  event: RelayEvent,
+  channel: string,
+): { notice: string; name: string } | undefined {
+  const tagged = (key: string) => event.tags.filter((tag) => tag[0] === key);
+  const refs = tagged("e");
+  const name = tagged("name").at(-1)?.[1];
+  if (
+    !convertsDirectMessage(event) ||
+    !name ||
+    refs.length !== 1 ||
+    refs[0]?.length !== 2 ||
+    !tagged("h").some((tag) => tag[1] === channel)
+  )
+    return undefined;
+  try {
+    const notice = JSON.parse(event.content);
+    const tags: unknown = notice?.tags;
+    if (
+      notice?.kind !== 9 ||
+      notice.id !== refs[0][1] ||
+      notice.pubkey !== event.pubkey ||
+      !Array.isArray(tags) ||
+      tags.length !== 2 ||
+      !tags.every((tag) => Array.isArray(tag) && tag.length === 2) ||
+      !tags.some((tag) => tag[0] === "h" && tag[1] === channel) ||
+      !tags.some((tag) => tag[0] === "conversion" && tag[1] === name) ||
+      // Both are their signer's own: no altered text.
+      !verifyEvent({ ...notice }) ||
+      !verifyEvent({ ...event })
+    )
+      return undefined;
+    return { notice: notice.id, name };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The signed notice a conversion command this app sends carries in its
+ * content: a plain message in the same channel, validly signed, by `signer`
+ * when given, naming the same channel name and nothing else. Throws when it
+ * is anything more. */
 export function embeddedConversionNotice(
   event: Pick<EventTemplate, "content" | "tags">,
   signer?: string,
@@ -283,16 +327,12 @@ export function embeddedConversionNotice(
   } catch {
     throw new Error("Invalid channel details command.");
   }
-  // Read by key: a stored conversion may omit `about`. No key twice, and
-  // none but a conversion's own.
-  const keys = event.tags.map((tag) => tag[0]);
-  const known =
-    new Set(keys).size === keys.length &&
-    keys.every((key) =>
-      ["h", "name", "about", "channel_type", "e"].includes(key ?? ""),
-    );
+  // What this app sends, in the order it sends it. A stored conversion is
+  // read by `storedConversion`, which takes whatever the relay admits.
   const one = (key: string) =>
-    known ? event.tags.find((tag) => tag[0] === key)?.[1] : undefined;
+    event.tags.filter((tag) => tag[0] === key).length === 1
+      ? event.tags.find((tag) => tag[0] === key)?.[1]
+      : undefined;
   const hex = (value: unknown, length: number) =>
     typeof value === "string" &&
     value.length === length &&
@@ -317,7 +357,6 @@ export function embeddedConversionNotice(
         ["h", one("h")],
         ["conversion", one("name")],
       ]) ||
-    !known ||
     one("e") !== notice.id ||
     // The id and signature are the notice's own: no altered text.
     !verifyEvent({ ...notice })

@@ -17,7 +17,7 @@ import {
   detailsSettings,
   detailsTemplate,
   directMessageConversionTemplate,
-  embeddedConversionNotice,
+  storedConversion,
   sameLabels,
   validateDetailsDraft,
   summaryAccess,
@@ -428,21 +428,11 @@ export function createChannelDetails({
           { signal, fresh: true },
         );
         for (const event of events) {
-          const name = event.tags.find(([key]) => key === "name")?.[1];
-          if (
-            !name ||
-            !convertsDirectMessage(event) ||
-            !event.tags.some(([key, value]) => key === "h" && value === id)
-          )
-            continue;
-          try {
-            // The conversion's signer wrote the message it carries.
-            if (embeddedConversionNotice(event, event.pubkey).id === notice) {
-              const proof = { by: event.pubkey, name };
-              proofs.set(key, proof);
-              return proof;
-            }
-          } catch {}
+          const stored = storedConversion(event, id);
+          if (stored?.notice !== notice) continue;
+          const proof = { by: event.pubkey, name: stored.name };
+          proofs.set(key, proof);
+          return proof;
         }
         return undefined;
       },

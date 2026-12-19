@@ -17,6 +17,7 @@ const id = "11111111-1111-4111-8111-111111111111";
  * holds the channel's records and whatever conversions the test stores. */
 async function staleDm(
   conversions: (filters: readonly ReadFilter[]) => unknown,
+  swapped = false,
 ) {
   const h = await setup();
   const members = [h.viewer.pubkey, h.peer.pubkey, keypair().pubkey];
@@ -47,22 +48,28 @@ async function staleDm(
     h.owner.session.channels
       .list()
       .channels.find((channel) => channel.id === id)?.channelType;
-  const notice = signed(h.peer, conversionNoticeTemplate(id, "launch"));
+  const template = conversionNoticeTemplate(id, "launch");
+  const notice = signed(h.peer, {
+    ...template,
+    tags: swapped ? [...template.tags].reverse() : template.tags,
+  });
   const arrive = () => h.emit([notice], "live", id);
   return { ...h, notice, arrive, type };
 }
 
 it.each([
-  ["", false],
-  [", stored without a description", true],
+  ["", "sent"],
+  [", stored without a description", "bare"],
+  [", its notice's tags in the other order", "swapped"],
+  [", stored with another client's tag", "client"],
 ] as const)(
   "shows no alert for the notice of a conversion whose change never arrived%s, and lists the conversation as a channel",
-  async (_case, bare) => {
+  async (_case, form) => {
     let answer!: (stored: RelayEvent[]) => void;
     const asked = new Promise<RelayEvent[]>((resolve) => {
       answer = resolve;
     });
-    const h = await staleDm(() => asked);
+    const h = await staleDm(() => asked, form === "swapped");
     // An earlier direct message alerts, so nothing else holds the next one.
     h.emit(
       [
@@ -85,7 +92,10 @@ it.each([
     answer([
       signed(h.peer, {
         ...command,
-        tags: command.tags.filter(([key]) => !bare || key !== "about"),
+        tags: [
+          ...command.tags.filter(([key]) => form !== "bare" || key !== "about"),
+          ...(form === "client" ? [["client", "example"]] : []),
+        ],
       }),
     ]);
     await vi.waitFor(() => expect(h.type()).toBe("stream"));
@@ -113,12 +123,39 @@ it.each([
     ],
   ],
   [
-    "the stored conversion names it beside a tag no conversion has",
+    "the stored conversion's notice was altered after signing",
     (h: { peer: ReturnType<typeof keypair>; notice: RelayEvent }) => () => {
       const command = directMessageConversionTemplate(id, "launch", h.notice);
       return [
-        signed(h.peer, { ...command, tags: [...command.tags, ["p", id]] }),
+        signed(h.peer, {
+          ...command,
+          content: JSON.stringify({
+            ...JSON.parse(command.content),
+            content: `${h.notice.content} `,
+          }),
+        }),
       ];
+    },
+  ],
+  [
+    "someone else signed the stored conversion",
+    (h: { notice: RelayEvent }) => () => [
+      signed(
+        keypair(),
+        directMessageConversionTemplate(id, "launch", h.notice),
+      ),
+    ],
+  ],
+  [
+    "the stored conversion is for another channel",
+    (h: { peer: ReturnType<typeof keypair>; notice: RelayEvent }) => () => {
+      const other = "22222222-2222-4222-8222-222222222222";
+      const command = directMessageConversionTemplate(
+        other,
+        "launch",
+        h.notice,
+      );
+      return [signed(h.peer, command)];
     },
   ],
   [
