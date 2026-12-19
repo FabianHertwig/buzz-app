@@ -1223,9 +1223,14 @@ export function ChannelInventory({
             channelId,
             agent: face,
             trigger:
+              // The DM's own row once it lists, not the local row it replaced.
+              activeChannelRows(sidebar.list.current).find(
+                (item) => item.dataset.channelId === channelId,
+              ) ??
               activeChannelRows(sidebar.list.current).find(
                 (item) => item.dataset.channelId === id,
-              ) ?? null,
+              ) ??
+              null,
             profile: true,
           };
       };
@@ -1236,13 +1241,8 @@ export function ChannelInventory({
             profileOf(channelId, roster.length === 1 ? roster[0] : undefined);
             select(channelId);
           })
-          .catch((reason: unknown) =>
-            notify(
-              reason instanceof Error
-                ? reason.message
-                : `Couldn’t open ${row?.name ?? "this chat"}.`,
-              "error",
-            ),
+          .catch(() =>
+            notify(`Couldn’t open ${row?.name ?? "this chat"}.`, "error"),
           );
         return;
       }
