@@ -5580,6 +5580,7 @@ export function createRelaySession(
             snapshot: unread.capability.snapshot,
             activity: unread.capability.activity,
             shadowState: unread.shadowState,
+            shadowRead: unread.shadowRead,
             subscribeShadowDirty: unread.subscribeShadowDirty,
           },
           store: relayActivity,

@@ -114,6 +114,14 @@ function makeSession(
       kind === "dm" ? [["t", "dm"]] : [],
     ),
   ];
+  // One self-authored message gives NIP-RS observed local evidence (read) for
+  // this channel while the relay lists it unread.
+  const seeded = signed(viewer, {
+    kind: 9,
+    content: "seeded",
+    created_at: 11,
+    tags: [["h", options.channelId]],
+  });
   const saved = {
     v: 1,
     marker: "100.5",
@@ -121,7 +129,7 @@ function makeSession(
       conversationRow(options.channelId, {
         kind,
         unread: true,
-        preview: hex("a"),
+        preview: seeded.id,
       }),
     ],
     totals: totals(kind === "dm" ? { dm: 1 } : { channel: 1 }),
@@ -150,16 +158,7 @@ function makeSession(
   owners.push(owner);
   if (options.loadRoster !== false) owner.session.channels.ensureList();
   receive(channelEvents);
-  // Seed one self-authored message so NIP-RS has observed local evidence (read)
-  // for this channel while the relay lists it unread.
-  receive([
-    signed(viewer, {
-      kind: 9,
-      content: "seeded",
-      created_at: 11,
-      tags: [["h", options.channelId]],
-    }),
-  ]);
+  receive([seeded]);
   return {
     owner,
     relay,
@@ -486,8 +485,11 @@ it("includes manual whole-thread marks (Undo) in shadow comparison whether the r
     v: 1,
     marker: "100.5",
     rows: [
-      conversationRow(CHANNEL, { unread: false }),
-      threadRow(rootEvent.id, CHANNEL, { unread: false }),
+      conversationRow(CHANNEL, { unread: false, preview: rootEvent.id }),
+      threadRow(rootEvent.id, CHANNEL, {
+        unread: false,
+        preview: replyEvent.id,
+      }),
     ],
     totals: totals(),
   };

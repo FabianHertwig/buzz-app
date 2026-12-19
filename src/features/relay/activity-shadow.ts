@@ -18,6 +18,7 @@ import type {
 import {
   rowUnread,
   type ShadowChannelState,
+  type ShadowRead,
   type UnreadCapability,
 } from "./unread";
 
@@ -37,31 +38,64 @@ export const SHADOW_MISMATCH_KINDS = [
   "device-mark",
   "muted",
   "quiet-agents",
+  "agents-only",
+  "opened",
+  "channel-read",
   "other-device-read",
+  "thread-reply",
+  "never-read",
   "pending-write",
   "unexplained",
 ] as const;
 
 export type ShadowMismatchKind = (typeof SHADOW_MISMATCH_KINDS)[number];
 
-/** What can explain a mismatch other than a device mark, in priority order. */
+/** Every kind but `unexplained`, in priority order. The last six are how the
+ * two sources differ by design:
+ * - `agents-only`: a reply for agents lights its thread on the relay, never
+ *   in NIP-RS.
+ * - `opened`: opening a channel, or reading one message alone, clears its
+ *   NIP-RS row; the relay's stays unread until a read through its newest
+ *   message.
+ * - `channel-read`: reading a channel to its end also reads its threads in
+ *   NIP-RS; the relay keeps each thread's own position.
+ * - `other-device-read`: read on a device that only writes NIP-RS.
+ * - `thread-reply`: NIP-RS also lights the channel row for a thread's reply;
+ *   the relay lights only the thread's.
+ * - `never-read`: NIP-RS counts a scope with no saved read state as unread,
+ *   and the carryover leaves those read on the relay. */
 const EXPLANATIONS = [
+  "device-mark",
   "pending-write",
   "muted",
   "quiet-agents",
+  "agents-only",
+  "opened",
+  "channel-read",
   "other-device-read",
-] as const;
+  "thread-reply",
+  "never-read",
+] as const satisfies readonly ShadowMismatchKind[];
 
 export type ShadowMismatchCounts = Readonly<Record<ShadowDirection, number>>;
 export type ShadowKindCounts = Readonly<Record<ShadowMismatchKind, number>>;
 
+/** Rows left out because NIP-RS on this device cannot decide them. */
 export type ShadowSkippedCounts = Readonly<{
+  /** Member channels, DMs and solo chats. */
   noEvidence: number;
+  /** Threads the relay lists. */
+  threads: number;
+  /** How many of both the relay has unread: showing the relay's state would
+   * light them, though this device shows nothing. */
+  unread: number;
 }>;
 
 export type ShadowSummary = Readonly<{
   compared: Readonly<Record<ShadowScope, number>>;
   mismatch: Readonly<Record<ShadowScope, ShadowMismatchCounts>>;
+  /** The part of `mismatch` whose kind is `unexplained`. */
+  unexplained: Readonly<Record<ShadowScope, ShadowMismatchCounts>>;
   skipped: ShadowSkippedCounts;
   kinds: ShadowKindCounts;
 }>;
@@ -122,6 +156,12 @@ export type ShadowBase = Pick<UnreadCapability, "snapshot" | "activity"> &
     /** Passive no-fetch, no-refold read returning `undefined` when a channel
      * has no local evidence yet. Preferred over `snapshot`/`activity`. */
     shadowState?: (channelId: string) => ShadowChannelState | undefined;
+    /** How NIP-RS came to show a relay row's newest message as read. */
+    shadowRead?: (
+      channelId: string,
+      preview: Readonly<{ id: string; createdAt: number }>,
+      rootId?: string,
+    ) => ShadowRead;
   }>;
 export type ShadowRelayState = Pick<ActivityState, "rows" | "totals">;
 
@@ -166,7 +206,8 @@ function blankSummary(): Draft<ShadowSummary> {
   return {
     compared: scoped(() => 0),
     mismatch: scoped(() => ({ relayOnly: 0, nipRsOnly: 0 })),
-    skipped: { noEvidence: 0 },
+    unexplained: scoped(() => ({ relayOnly: 0, nipRsOnly: 0 })),
+    skipped: { noEvidence: 0, threads: 0, unread: 0 },
     kinds: Object.fromEntries(
       SHADOW_MISMATCH_KINDS.map((kind) => [kind, 0]),
     ) as Record<ShadowMismatchKind, number>,
@@ -174,9 +215,13 @@ function blankSummary(): Draft<ShadowSummary> {
 }
 
 function freezeSummary(summary: Draft<ShadowSummary>): ShadowSummary {
-  for (const scope of SHADOW_SCOPES) Object.freeze(summary.mismatch[scope]);
+  for (const scope of SHADOW_SCOPES) {
+    Object.freeze(summary.mismatch[scope]);
+    Object.freeze(summary.unexplained[scope]);
+  }
   Object.freeze(summary.compared);
   Object.freeze(summary.mismatch);
+  Object.freeze(summary.unexplained);
   Object.freeze(summary.skipped);
   Object.freeze(summary.kinds);
   return Object.freeze(summary);
@@ -184,14 +229,15 @@ function freezeSummary(summary: Draft<ShadowSummary>): ShadowSummary {
 
 function summarize(
   compared: Readonly<Record<ShadowScope, number>>,
-  noEvidence: number,
+  skipped: ShadowSkippedCounts,
   mismatches: Iterable<ShadowMismatch>,
 ): ShadowSummary {
   const summary = blankSummary();
   Object.assign(summary.compared, compared);
-  summary.skipped.noEvidence = noEvidence;
+  Object.assign(summary.skipped, skipped);
   for (const { scope, direction, kind } of mismatches) {
     summary.mismatch[scope][direction]++;
+    if (kind === "unexplained") summary.unexplained[scope][direction]++;
     summary.kinds[kind]++;
   }
   return freezeSummary(summary);
@@ -207,10 +253,16 @@ export function sumShadowSummaries(
   const total = blankSummary();
   for (const summary of summaries) {
     total.skipped.noEvidence += summary.skipped.noEvidence;
+    total.skipped.threads += summary.skipped.threads;
+    total.skipped.unread += summary.skipped.unread;
     for (const scope of SHADOW_SCOPES) {
       total.compared[scope] += summary.compared[scope];
       total.mismatch[scope].relayOnly += summary.mismatch[scope].relayOnly;
       total.mismatch[scope].nipRsOnly += summary.mismatch[scope].nipRsOnly;
+      total.unexplained[scope].relayOnly +=
+        summary.unexplained[scope].relayOnly;
+      total.unexplained[scope].nipRsOnly +=
+        summary.unexplained[scope].nipRsOnly;
     }
     for (const kind of SHADOW_MISMATCH_KINDS) {
       total.kinds[kind] += summary.kinds[kind];
@@ -582,11 +634,10 @@ function diffUnread(
 ): {
   compared: Record<ShadowScope, number>;
   entries: DiffEntry[];
-  noEvidence: number;
+  skipped: ShadowSkippedCounts;
 } {
-  const compared = blankSummary().compared;
+  const { compared, skipped } = blankSummary();
   const entries: DiffEntry[] = [];
-  let noEvidence = 0;
 
   const conversations = new Map<string, ActivityRow>();
   const relayThreadsByChannel = new Map<string, Map<string, ActivityRow>>();
@@ -604,12 +655,12 @@ function diffUnread(
   }
 
   let baseBadgeUnread = false;
-  let baseBadgeAttention = 0;
-  let baseBadgeUnreadWithoutMarks = false;
-  let baseBadgeAttentionWithoutMarks = 0;
-  let badgeHasMarks = false;
-  const badgeNonMarkKinds = new Set<ShadowMismatchKind>();
-  let deferBadge = !badgeReady;
+  const badgeKinds: Record<ShadowDirection, Set<ShadowMismatchKind>> = {
+    relayOnly: new Set(),
+    nipRsOnly: new Set(),
+  };
+  /** A skipped row is unread on the relay, so it may be all the badge shows. */
+  let skippedUnread = false;
   const localStates = new Map<string, ShadowChannelState>();
   const inBadge = (channelId: string) => !badgeAllows || badgeAllows(channelId);
   const relayHasUnreadFor = (channelId: string) => {
@@ -627,30 +678,32 @@ function diffUnread(
     return false;
   };
 
-  /** Records a mismatch and classifies it: a device mark wins, then the first
-   * `EXPLANATIONS` entry that applies, else `unexplained`. */
+  /** Records a mismatch as the first of `EXPLANATIONS` that applies, else
+   * `unexplained`. `causes` holds what the caller already knows. */
   const flag = (
     member: ShadowMember,
     scope: ShadowScope,
     direction: ShadowDirection,
-    deviceMark: boolean,
-    mutedDisagrees: boolean,
+    causes: Readonly<Partial<Record<ShadowMismatchKind, boolean>>>,
+    read: ShadowRead | undefined,
     rootId?: string,
   ) => {
     const id = member.id;
-    const kind: ShadowMismatchKind = deviceMark
-      ? "device-mark"
-      : context?.pendingWrite?.(id, rootId)
-        ? "pending-write"
-        : mutedDisagrees
-          ? "muted"
-          : context?.quietAgents?.(id, rootId)
-            ? "quiet-agents"
-            : direction === "relayOnly" &&
-                context?.otherDeviceRead?.(id, rootId)
-              ? "other-device-read"
-              : "unexplained";
-    if (kind !== "device-mark" && inBadge(id)) badgeNonMarkKinds.add(kind);
+    const applies: Partial<Record<ShadowMismatchKind, boolean | undefined>> = {
+      ...causes,
+      "pending-write": context?.pendingWrite?.(id, rootId),
+      "quiet-agents": context?.quietAgents?.(id, rootId),
+      "agents-only": direction === "relayOnly" && read === "agents-only",
+      opened: direction === "relayOnly" && read === "seen",
+      "channel-read": direction === "relayOnly" && read === "channel-read",
+      "other-device-read":
+        direction === "relayOnly" &&
+        (read === undefined || read === "read") &&
+        context?.otherDeviceRead?.(id, rootId),
+    };
+    const kind =
+      EXPLANATIONS.find((explanation) => applies[explanation]) ?? "unexplained";
+    if (inBadge(id)) badgeKinds[direction].add(kind);
     entries.push({
       key: rootId ? `${scope}:${id}:${rootId}` : `${scope}:${id}`,
       scope,
@@ -662,16 +715,22 @@ function diffUnread(
     });
   };
 
+  const skipConversation = (channelId: string) => {
+    skipped.noEvidence++;
+    const row = conversations.get(channelId);
+    if (row?.unread && !row.muted) skipped.unread++;
+    if (inBadge(channelId) && relayHasUnreadFor(channelId))
+      skippedUnread = true;
+  };
+
   for (const member of members) {
     let snap: ReturnType<ShadowBase["snapshot"]>;
-    const includedInBadge = inBadge(member.id);
     if (cachedLocal || base.shadowState) {
       const local = cachedLocal
         ? cachedLocal.get(member.id)
         : base.shadowState?.(member.id);
       if (!local) {
-        noEvidence++;
-        if (includedInBadge && relayHasUnreadFor(member.id)) deferBadge = true;
+        skipConversation(member.id);
         continue;
       }
       localStates.set(member.id, local);
@@ -684,18 +743,26 @@ function diffUnread(
     // has no channel-level evidence yet: skip row/attention comparison, count it
     // under `skipped.noEvidence`, and defer badge comparison when it could affect the badge.
     if (snap.coverage === "unknown" && snap.manual === "none") {
-      noEvidence++;
-      if (includedInBadge && relayHasUnreadFor(member.id)) deferBadge = true;
+      skipConversation(member.id);
       continue;
     }
     const localUnread = rowUnread(snap, member.kind === "dm", member.muted);
+    const read =
+      !localUnread && row?.preview && !row.muted
+        ? base.shadowRead?.(member.id, row.preview)
+        : undefined;
+    if (read === "unknown") {
+      skipConversation(member.id);
+      continue;
+    }
     const rowOrBase = snap.row ?? snap;
     const localAttentionCount = rowOrBase.attentionCount ?? 0;
     const localAttention = localAttentionCount > 0;
 
     // Compute local state with device-only message marks removed so
     // `device-mark` is attributed only when removing marks resolves the diff.
-    const sharedRow = localStates.get(member.id)?.sharedRow;
+    const local = localStates.get(member.id);
+    const sharedRow = local?.sharedRow;
     const markedCount = Math.max(
       snap.marked?.count ?? 0,
       snap.row?.markedCount ?? 0,
@@ -713,13 +780,7 @@ function diffUnread(
         (member.kind === "dm" || !member.muted || attentionWithoutMarks > 0));
     const localAttentionWithoutMarks = attentionWithoutMarks > 0;
 
-    if (includedInBadge) {
-      if (localUnread) baseBadgeUnread = true;
-      baseBadgeAttention += localAttentionCount;
-      if (localUnreadWithoutMarks) baseBadgeUnreadWithoutMarks = true;
-      baseBadgeAttentionWithoutMarks += attentionWithoutMarks;
-      if (markedCount > 0 || markedAttention > 0) badgeHasMarks = true;
-    }
+    if (localUnread && inBadge(member.id)) baseBadgeUnread = true;
 
     const relayUnread = row ? (row.muted ? localAttention : row.unread) : false;
     const relayAttention =
@@ -739,16 +800,22 @@ function diffUnread(
     compared[member.kind]++;
     const compareAttention = snap.coverage === "observed";
     if (compareAttention) compared.attention++;
-    else if (includedInBadge && relayHasUnreadFor(member.id)) deferBadge = true;
 
-    const mutedDisagrees = member.muted !== !!row?.muted;
+    const muted = member.muted !== !!row?.muted;
+    const timeline = snap.manual === "none" ? local?.timelineRow : undefined;
     if (unreadMismatch) {
       flag(
         member,
         member.kind,
         relayUnread ? "relayOnly" : "nipRsOnly",
-        markedCount > 0 && localUnreadWithoutMarks === relayUnread,
-        mutedDisagrees,
+        {
+          "device-mark":
+            markedCount > 0 && localUnreadWithoutMarks === relayUnread,
+          muted,
+          "thread-reply": localUnread && timeline?.observedCount === 0,
+          "never-read": localUnread && !!local?.neverRead,
+        },
+        read,
       );
     }
     if (compareAttention && attentionMismatch) {
@@ -756,19 +823,33 @@ function diffUnread(
         member,
         "attention",
         relayAttention ? "relayOnly" : "nipRsOnly",
-        markedAttention > 0 && localAttentionWithoutMarks === relayAttention,
-        mutedDisagrees,
+        {
+          "device-mark":
+            markedAttention > 0 &&
+            localAttentionWithoutMarks === relayAttention,
+          muted,
+          "thread-reply": localAttention && timeline?.attentionCount === 0,
+          "never-read": localAttention && !!local?.neverRead,
+        },
+        read,
       );
     }
   }
 
+  const skipThread = (row: ActivityRow) => {
+    skipped.threads++;
+    if (row.unread && !row.muted) skipped.unread++;
+  };
+
   for (const member of members) {
-    if ((cachedLocal || base.shadowState) && !localStates.has(member.id))
-      continue;
     const relayThreads = relayThreadsByChannel.get(member.id);
+    if ((cachedLocal || base.shadowState) && !localStates.has(member.id)) {
+      relayThreads?.forEach(skipThread);
+      continue;
+    }
     const localState = localStates.get(member.id);
     const unknownChannel = localState?.snapshot.coverage === "unknown";
-    const localInfo = localState
+    const localInfo: ShadowChannelState["threads"] = localState
       ? localState.threads
       : new Map(
           (base.activity(member.id).items ?? []).map((item) => [
@@ -784,65 +865,78 @@ function diffUnread(
     for (const [rootId, info] of localInfo) {
       if (info.unread) roots.add(rootId);
     }
-    if (relayThreads && !unknownChannel) {
-      for (const rootId of relayThreads.keys()) roots.add(rootId);
+    for (const [rootId, row] of relayThreads ?? []) {
+      if (!unknownChannel) roots.add(rootId);
+      else if (!roots.has(rootId)) skipThread(row);
     }
     const parentRow = conversations.get(member.id);
     for (const rootId of roots) {
-      compared.thread++;
       const row = relayThreads?.get(rootId);
       const info = localInfo.get(rootId);
       const localThreadUnread = info?.unread ?? false;
       const relayThreadUnread = row ? !row.muted && row.unread : false;
+      const read =
+        !localThreadUnread && row && base.shadowRead
+          ? row.preview
+            ? base.shadowRead(member.id, row.preview, rootId)
+            : "unknown"
+          : undefined;
+      if (row && read === "unknown") {
+        skipThread(row);
+        if (relayThreadUnread && inBadge(member.id)) skippedUnread = true;
+        continue;
+      }
+      compared.thread++;
       if (relayThreadUnread !== localThreadUnread) {
         flag(
           member,
           "thread",
           relayThreadUnread ? "relayOnly" : "nipRsOnly",
-          Boolean(info?.marked) && !info?.unmarkedUnread && !relayThreadUnread,
-          Boolean(row?.muted) || member.muted !== !!parentRow?.muted,
+          {
+            "device-mark":
+              Boolean(info?.marked) &&
+              !info?.unmarkedUnread &&
+              !relayThreadUnread,
+            muted: Boolean(row?.muted) || member.muted !== !!parentRow?.muted,
+            "never-read": !!info?.neverRead,
+          },
+          read,
           rootId,
         );
       }
     }
   }
 
-  if (relayRows.totals !== null && !deferBadge) {
-    compared.badge = 1;
+  // Only whether the badge shows is compared: NIP-RS counts unread messages
+  // and the relay unread rows, so equal state can give different numbers.
+  if (relayRows.totals !== null && badgeReady) {
     const { totals } = relayRows;
-    const relayBadgeAttention =
-      totals.dm + totals.solo + totals.thread + totals.mention;
-    const relayBadgeUnread = relayBadgeAttention + totals.channel > 0;
-    if (
-      relayBadgeUnread !== baseBadgeUnread ||
-      relayBadgeAttention !== baseBadgeAttention
-    ) {
-      const direction: ShadowDirection =
-        relayBadgeUnread && !baseBadgeUnread
-          ? "relayOnly"
-          : baseBadgeUnread && !relayBadgeUnread
-            ? "nipRsOnly"
-            : relayBadgeAttention > baseBadgeAttention
-              ? "relayOnly"
-              : "nipRsOnly";
-      const deviceMark =
-        badgeHasMarks &&
-        baseBadgeUnreadWithoutMarks === relayBadgeUnread &&
-        baseBadgeAttentionWithoutMarks === relayBadgeAttention;
-      // The badge is explained by whatever explains any of its conversations.
-      const kind: ShadowMismatchKind = deviceMark
-        ? "device-mark"
-        : (EXPLANATIONS.find(
-            (explanation) =>
-              badgeNonMarkKinds.has(explanation) ||
-              (explanation === "pending-write" &&
-                context?.hasAnyPendingWrite?.()),
-          ) ?? "unexplained");
-      entries.push({ key: "badge", scope: "badge", direction, kind });
+    const relayBadgeUnread =
+      totals.channel +
+        totals.dm +
+        totals.solo +
+        totals.thread +
+        totals.mention >
+      0;
+    if (baseBadgeUnread || !relayBadgeUnread || !skippedUnread) {
+      compared.badge = 1;
+      if (relayBadgeUnread !== baseBadgeUnread) {
+        const direction = relayBadgeUnread ? "relayOnly" : "nipRsOnly";
+        // One source shows nothing unread, so the badge differs for as long
+        // as any row does: it is explained only when all of them are.
+        const kinds = badgeKinds[direction];
+        const kind: ShadowMismatchKind = kinds.has("unexplained")
+          ? "unexplained"
+          : (EXPLANATIONS.find((explanation) => kinds.has(explanation)) ??
+            (context?.hasAnyPendingWrite?.()
+              ? "pending-write"
+              : "unexplained"));
+        entries.push({ key: "badge", scope: "badge", direction, kind });
+      }
     }
   }
 
-  return { compared, entries, noEvidence };
+  return { compared, entries, skipped };
 }
 
 /** Pure point-in-time comparison between NIP-RS base unread state and relay
@@ -854,13 +948,11 @@ export function compareUnread(
   badgeAllows?: (channelId: string) => boolean,
   context?: ShadowCompareContext,
 ): ShadowSummary {
-  const { compared, entries, noEvidence } = diffUnread(
-    base,
-    relayRows,
-    members,
-    { context, badgeAllows },
-  );
-  return summarize(compared, noEvidence, entries);
+  const { compared, entries, skipped } = diffUnread(base, relayRows, members, {
+    context,
+    badgeAllows,
+  });
+  return summarize(compared, skipped, entries);
 }
 
 export type ShadowComparerOptions = Readonly<{
@@ -978,7 +1070,7 @@ export function createShadowComparer({
 
     const currentMembers = members();
     const pendingKeys = store.pendingWriteKeys();
-    const { compared, entries, noEvidence } = diffUnread(
+    const { compared, entries, skipped } = diffUnread(
       base,
       state,
       currentMembers,
@@ -1056,7 +1148,7 @@ export function createShadowComparer({
           }, nextWait)
         : undefined;
 
-    publish(summarize(compared, noEvidence, confirmed), recentAdded);
+    publish(summarize(compared, skipped, confirmed), recentAdded);
   };
 
   const schedule = () => {

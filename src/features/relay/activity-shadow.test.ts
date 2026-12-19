@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ActivityRow, ActivityTotals } from "./activity-api";
 import {
   CHANNEL,
@@ -28,10 +28,15 @@ import {
   type ActivityHealthSnapshot,
   createActivityStore,
 } from "./activity-store";
-import type {
-  ThreadActivitySnapshot,
-  UnreadCapability,
-  UnreadSnapshot,
+import type { RelayEvent } from "./events";
+import { createReadState } from "./read-state";
+import { type ReadJournal, readJournal } from "./read-state-storage";
+import { keypair, message } from "./testing";
+import {
+  createUnread,
+  type ThreadActivitySnapshot,
+  type UnreadCapability,
+  type UnreadSnapshot,
 } from "./unread";
 
 afterEach(() => {
@@ -292,7 +297,7 @@ describe("compareUnread", () => {
     expect(Object.isFrozen(summary.mismatch)).toBe(true);
   });
 
-  it("classifies mismatches into device-mark, pending-write, muted, quiet-agents, other-device-read, and unexplained", () => {
+  it("classifies mismatches the comparison context explains, and leaves the rest unexplained", () => {
     const chMark = "ch-mark";
     const chPending = "ch-pending";
     const chMuted = "ch-muted";
@@ -339,7 +344,7 @@ describe("compareUnread", () => {
       quietAgents: (id) => id === chQuiet,
       otherDeviceRead: (id) => id === chOther,
     });
-    expect(summary.kinds).toEqual({
+    expect(summary.kinds).toMatchObject({
       "device-mark": 1,
       "pending-write": 1,
       muted: 1,
@@ -347,6 +352,37 @@ describe("compareUnread", () => {
       "other-device-read": 1,
       unexplained: 1,
     });
+    expect(summary.unexplained.channel).toEqual({ relayOnly: 1, nipRsOnly: 0 });
+  });
+
+  it("compares whether the badge shows, not its number, and explains it only when every row is explained", () => {
+    const members: ShadowMember[] = [
+      { id: CHANNEL, kind: "channel", muted: false },
+      { id: DM, kind: "dm", muted: false },
+    ];
+    // Three unread DM messages are one unread relay row.
+    const agreed = compareUnread(
+      makeBase({ [DM]: snap(DM, 3, 3) }),
+      relayState([row("dm", DM, DM, true)], totals({ dm: 1 })),
+      members,
+    );
+    expect(agreed.compared.badge).toBe(1);
+    expect(agreed.mismatch.badge).toEqual({ relayOnly: 0, nipRsOnly: 0 });
+
+    const differs = (explained: readonly string[]) =>
+      compareUnread(
+        makeBase({}),
+        relayState(
+          [row("channel", CHANNEL, CHANNEL, true), row("dm", DM, DM, true)],
+          totals({ channel: 1, dm: 1 }),
+        ),
+        members,
+        undefined,
+        { otherDeviceRead: (id) => explained.includes(id) },
+      );
+    expect(differs([CHANNEL]).unexplained.badge.relayOnly).toBe(1);
+    expect(differs([CHANNEL, DM]).mismatch.badge.relayOnly).toBe(1);
+    expect(differs([CHANNEL, DM]).unexplained.badge.relayOnly).toBe(0);
   });
 });
 
@@ -1241,5 +1277,196 @@ it("aggregates NIP-RS vs relay timing stats across sessions", () => {
     relayReadMs: { count: 3, p50: 80, p95: 160 },
     nipRsCalcMs: { count: 3, p50: 4.5, p95: 9.5 },
     nipRsPublishMs: { count: 3, p50: 500, p95: 900 },
+  });
+});
+
+/** The real NIP-RS engine for one channel, compared with given relay rows. */
+async function engine() {
+  const viewer = keypair();
+  const peer = keypair();
+  const channel = {
+    id: CHANNEL,
+    name: "room",
+    channelType: "stream",
+    members: [viewer.pubkey, peer.pubkey],
+  };
+  let journal: ReadJournal | undefined;
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => 0,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] } as never,
+    reads,
+    channels: {
+      list: () => ({ channels: [channel] }),
+      byId: () => channel,
+      subscribeList: () => () => {},
+    } as never,
+  });
+  onTestFinished(() => unread.dispose());
+  await reads.ready;
+  const newest = (event: RelayEvent) => ({
+    preview: {
+      id: event.id,
+      pubkey: event.pubkey,
+      createdAt: event.created_at,
+      text: event.content,
+    },
+  });
+  return {
+    viewer,
+    peer,
+    reads,
+    unread,
+    channelRow: (event: RelayEvent, isUnread: boolean): ActivityRow => ({
+      ...row("channel", CHANNEL, CHANNEL, isUnread),
+      ...newest(event),
+    }),
+    threadRow: (
+      root: string,
+      event: RelayEvent,
+      isUnread: boolean,
+    ): ActivityRow => ({
+      ...row("thread", root, CHANNEL, isUnread),
+      ...newest(event),
+    }),
+    compare: (
+      rows: readonly ActivityRow[],
+      context?: Parameters<typeof compareUnread>[4],
+    ) =>
+      compareUnread(
+        {
+          ...unread.capability,
+          shadowState: unread.shadowState,
+          shadowRead: unread.shadowRead,
+        },
+        relayState(rows),
+        [{ id: CHANNEL, kind: "channel", muted: false }],
+        undefined,
+        context,
+      ),
+  };
+}
+
+describe("differences by design, from real read state", () => {
+  it("names a channel never read, which the carryover leaves read on the relay", async () => {
+    const h = await engine();
+    const post = message(h.peer, CHANNEL, "post", 10);
+    h.unread.accept([post]);
+    const summary = h.compare([h.channelRow(post, false)]);
+    expect(summary.mismatch.channel.nipRsOnly).toBe(1);
+    expect(summary.kinds["never-read"]).toBe(1);
+
+    // Once it has been read, a later miss on the relay is not expected.
+    await h.reads.read(CHANNEL, 10, () => true);
+    const later = message(h.peer, CHANNEL, "later", 20);
+    h.unread.accept([later]);
+    const missed = h.compare([h.channelRow(later, false)]);
+    expect(missed.unexplained.channel.nipRsOnly).toBe(1);
+  });
+
+  it("names a channel opened without reading to the end, but not one that was read", async () => {
+    const h = await engine();
+    const first = message(h.peer, CHANNEL, "first", 10);
+    h.unread.accept([first]);
+    await h.reads.read(CHANNEL, 10, () => true);
+    const post = message(h.peer, CHANNEL, "post", 20);
+    h.unread.accept([post]);
+    await h.unread.capability.enterChannel(CHANNEL, true);
+    const opened = h.compare([h.channelRow(post, true)]);
+    expect(opened.mismatch.channel.relayOnly).toBe(1);
+    expect(opened.kinds.opened).toBe(1);
+
+    await h.reads.read(CHANNEL, 20, () => true);
+    const read = h.compare([h.channelRow(post, true)]);
+    expect(read.unexplained.channel.relayOnly).toBe(1);
+  });
+
+  it("names a channel NIP-RS lights only for a thread's reply", async () => {
+    const h = await engine();
+    const root = message(h.viewer, CHANNEL, "root", 10);
+    const reply = message(h.peer, CHANNEL, "reply", 20, [
+      ["e", root.id, "", "reply"],
+    ]);
+    h.unread.accept([root, reply]);
+    await h.reads.read(CHANNEL, 10, () => true);
+    const summary = h.compare([
+      h.channelRow(root, false),
+      h.threadRow(root.id, reply, true),
+    ]);
+    expect(summary.mismatch.thread).toEqual({ relayOnly: 0, nipRsOnly: 0 });
+    expect(summary.mismatch.channel.nipRsOnly).toBe(1);
+    expect(summary.kinds["thread-reply"]).toBe(2);
+    expect(summary.kinds.unexplained).toBe(0);
+  });
+
+  it("names why a thread is unread only on the relay: a reply for agents, a read of its channel, or a missed read", async () => {
+    const h = await engine();
+    const root = message(h.viewer, CHANNEL, "root", 10);
+    const reply = message(h.peer, CHANNEL, "for agents", 20, [
+      ["e", root.id, "", "reply"],
+      ["audience", "agents"],
+    ]);
+    h.unread.accept([root, reply]);
+    await h.reads.read(CHANNEL, 10, () => true);
+    const rows = [h.channelRow(root, false), h.threadRow(root.id, reply, true)];
+    const elsewhere = { otherDeviceRead: () => true };
+    const summary = h.compare(rows, elsewhere);
+    expect(summary.mismatch.thread.relayOnly).toBe(1);
+    expect(summary.kinds["agents-only"]).toBe(1);
+
+    // Reading the channel past the reply reads it in NIP-RS alone, and
+    // reading the thread is a read the relay should have had.
+    await h.reads.read(CHANNEL, 20, () => true);
+    expect(h.compare(rows, elsewhere).kinds["channel-read"]).toBe(1);
+    await h.reads.read(`thread:${root.id}`, 20, () => true);
+    expect(h.compare(rows, elsewhere).kinds["other-device-read"]).toBe(1);
+    expect(h.compare(rows).kinds.unexplained).toBe(1);
+  });
+
+  it("skips rows whose newest message this device never loaded, unless a read mark reaches it", async () => {
+    const h = await engine();
+    const post = message(h.peer, CHANNEL, "post", 10);
+    h.unread.accept([post]);
+    await h.reads.read(CHANNEL, 10, () => true);
+    const unloaded = message(h.peer, CHANNEL, "unloaded", 20);
+    const skipped = h.compare([
+      h.channelRow(unloaded, true),
+      h.threadRow("a-root", unloaded, true),
+      h.threadRow("b-root", unloaded, false),
+    ]);
+    // The channel and one thread would light up if the relay's state showed.
+    expect(skipped.skipped).toEqual({ noEvidence: 1, threads: 2, unread: 2 });
+    expect(skipped.compared).toMatchObject({ channel: 0, thread: 0 });
+
+    await h.reads.read(CHANNEL, 20, () => true);
+    const decided = h.compare([
+      h.channelRow(unloaded, true),
+      h.threadRow("a-root", unloaded, false),
+    ]);
+    expect(decided.skipped).toEqual({ noEvidence: 0, threads: 0, unread: 0 });
+    expect(decided.unexplained.channel.relayOnly).toBe(1);
+    expect(decided.compared.thread).toBe(1);
   });
 });

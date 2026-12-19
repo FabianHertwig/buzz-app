@@ -67,17 +67,43 @@ export type CarryoverPlanResult =
   | Readonly<{ kind: "retry" }>
   | Readonly<{ kind: "ready"; targets: readonly ActivityTarget[] }>;
 
+type ShadowThreadState = Readonly<{
+  unread: boolean;
+  marked: boolean;
+  unmarkedUnread?: boolean;
+  /** As on `ShadowChannelState`, for this thread. */
+  neverRead?: boolean;
+}>;
+
 /** Passive, no-fetch, no-refold unread state for one channel with observed local
  * evidence, used by debounced shadow comparison without triggering lookups or
  * message folding. */
 export type ShadowChannelState = Readonly<{
   snapshot: UnreadSnapshot;
-  threads: ReadonlyMap<
-    string,
-    Readonly<{ unread: boolean; marked: boolean; unmarkedUnread?: boolean }>
-  >;
+  threads: ReadonlyMap<string, ShadowThreadState>;
+  /** NIP-RS has no read state saved for this channel, so it is unread only by
+   * default and never carries over. */
+  neverRead?: boolean;
   sharedRow?: Readonly<{ observedCount: number; attentionCount: number }>;
+  /** What the row counts from the channel's own timeline, without replies
+   * that only show in a thread. */
+  timelineRow?: Readonly<{ observedCount: number; attentionCount: number }>;
 }>;
+
+/** How NIP-RS came to show a relay row's newest message as read:
+ * - `read`: a read mark for that conversation or thread reaches it;
+ * - `channel-read`: for a thread, only its channel's read mark does;
+ * - `seen`: only opening the row or reading that message alone cleared it;
+ * - `agents-only`: a message for agents, which never counts here;
+ * - `ignored`: it never counts for another reason, such as the viewer's own;
+ * - `unknown`: neither a mark nor loaded history can tell. */
+export type ShadowRead =
+  | "read"
+  | "channel-read"
+  | "seen"
+  | "agents-only"
+  | "ignored"
+  | "unknown";
 
 export type UnreadSnapshot = Readonly<{
   target: ReadTarget;
@@ -1848,6 +1874,8 @@ export function createUnread({
       rowMarked = 0,
       sharedRowCount = 0,
       sharedRowAttention = 0,
+      timelineRowCount = 0,
+      timelineRowAttention = 0,
       floorFrom = -Infinity,
       floorBefore = Infinity;
     const rowThreads = new Set<string>();
@@ -1924,6 +1952,10 @@ export function createUnread({
       rowCount++;
       if (hasAttention) rowAttention++;
       else if (msgMarked) rowMarked++;
+      if (!entry.parentId || entry.broadcast) {
+        timelineRowCount++;
+        if (hasAttention) timelineRowAttention++;
+      }
       if (options?.sharedCounts && isSharedUnread(entry, state, dm, cut)) {
         if (
           !options.fallbackThreadRoot ||
@@ -1957,6 +1989,8 @@ export function createUnread({
       rowMarked,
       sharedRowCount,
       sharedRowAttention,
+      timelineRowCount,
+      timelineRowAttention,
       rowThreadCount: rowThreads.size,
       manual,
       threads,
@@ -5046,6 +5080,15 @@ export function createUnread({
       ownValue(state.overrides, channelId),
       ownValue(state.frontiers, channelId),
     );
+  const channelStoredIn = (state: ReadState, channelId: string) =>
+    ownValue(state.frontiers, channelId) !== undefined ||
+    ownValue(state.frontiers, `activity:${channelId}`) !== undefined ||
+    ownValue(state.frontiers, seenKey(channelId)) !== undefined ||
+    overrideActive(
+      ownValue(state.overrides, channelId),
+      ownValue(state.frontiers, channelId),
+    ) ||
+    receiptChannels().has(channelId);
   const isChannelCutOff = (channelId: string, state: ReadState) =>
     !closed &&
     allowed(channelId) &&
@@ -5526,6 +5569,8 @@ export function createUnread({
         rowMarked,
         sharedRowCount,
         sharedRowAttention,
+        timelineRowCount,
+        timelineRowAttention,
         rowThreadCount,
         manual,
         threads: foldedThreads,
@@ -5536,16 +5581,12 @@ export function createUnread({
         sharedCounts: true,
         floor,
       });
-      const threads =
-        foldedThreads ??
-        new Map<
-          string,
-          Readonly<{
-            unread: boolean;
-            marked: boolean;
-            unmarkedUnread?: boolean;
-          }>
-        >();
+      const threads = new Map<string, ShadowThreadState>();
+      for (const [root, info] of foldedThreads ?? [])
+        threads.set(root, {
+          ...info,
+          neverRead: !threadStoredIn(state, channelId, root),
+        });
       // Include active whole-thread unread marks (e.g. Inbox Undo via `thread:`
       // local unread) from the version-cached index.
       for (const root of activeManualThreads(channelId, state)) {
@@ -5556,6 +5597,7 @@ export function createUnread({
           unmarkedUnread: true,
         });
       }
+      const neverRead = rowCount > 0 && !channelStoredIn(state, channelId);
       if (!evidence) {
         shadowFloors.delete(channelId);
         if (manual === "none" && threads.size === 0) return;
@@ -5601,11 +5643,55 @@ export function createUnread({
       return {
         snapshot,
         threads,
+        neverRead,
         sharedRow: Object.freeze({
           observedCount: sharedRowCount,
           attentionCount: sharedRowAttention,
         }),
+        timelineRow: Object.freeze({
+          observedCount: timelineRowCount,
+          attentionCount: timelineRowAttention,
+        }),
       };
+    },
+    /** For a relay row NIP-RS shows as read: how it came to. Fetches
+     * nothing. */
+    shadowRead(
+      channelId: string,
+      preview: Readonly<{ id: string; createdAt: number }>,
+      rootId?: string,
+    ): ShadowRead {
+      if (closed || !allowed(channelId)) return "unknown";
+      indexEvidence();
+      const state = reads.state();
+      const reaches = (...marks: (number | undefined)[]) =>
+        preview.createdAt <= (newestTime(...marks, reads.floor()) ?? -1);
+      const channel = ownValue(state.frontiers, channelId);
+      if (rootId) {
+        if (
+          reaches(
+            ownValue(state.frontiers, `thread:${rootId}`),
+            ownValue(state.frontiers, `thread-activity:${rootId}`),
+          )
+        )
+          return "read";
+        if (reaches(channel)) return "channel-read";
+      } else if (
+        reaches(channel, ownValue(state.frontiers, `activity:${channelId}`))
+      )
+        return "read";
+      if (tombstones.has(preview.id)) return "ignored";
+      const entry = byId.get(preview.id);
+      const dm = isDm(channelId);
+      if (!entry || undecided(entry, dm) || (rootId && entry.rootId !== rootId))
+        return "unknown";
+      if (entry.quiet) return "agents-only";
+      const counts = rootId ? activityEvidence(entry) : relevant(entry, dm);
+      if (counts && !selfAuthored(entry)) return "seen";
+      // Older messages this device never loaded may be unread.
+      return !rootId && isChannelCutOff(channelId, state)
+        ? "unknown"
+        : "ignored";
     },
     /** Single host-only carryover planner: owns all NIP-RS unread carryover
      * decisions inside the unread engine using one pinned retention floor per
@@ -5739,11 +5825,7 @@ export function createUnread({
           (ownValue(state.frontiers, `msg:${messageId}`) !== undefined ||
             ownValue(state.frontiers, `seen:msg:${messageId}`) !== undefined);
         const channelStored = ({ id, row, threads }: ListedChannel) =>
-          ownValue(state.frontiers, id) !== undefined ||
-          ownValue(state.frontiers, `activity:${id}`) !== undefined ||
-          ownValue(state.frontiers, `seen:${id}`) !== undefined ||
-          channelOverride(id, state) ||
-          receiptChannels().has(id) ||
+          channelStoredIn(state, id) ||
           hasReceiptOn(row?.preview?.id) ||
           threads.some((thread) => hasReceiptOn(thread.preview?.id));
         const sharedUnreadOf = (channel: ListedChannel) =>
