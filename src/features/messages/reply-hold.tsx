@@ -10,6 +10,13 @@ import { clearView, readView, writeView } from "../../shared/view-state";
 import type { RelaySession } from "../relay/session";
 import type { ComposerRecipientSet } from "../conversation/contracts";
 import { followUpQueue } from "./follow-up-queue";
+import { draftHasContent } from "./draft-content";
+import { composerMarkdown } from "./composer-markdown";
+import {
+  distinctTokens,
+  draftTokens,
+  messageTokenTags,
+} from "./message-tokens";
 import {
   composerSchema,
   projectComposerDocument,
@@ -207,26 +214,16 @@ export function MainComposer({
   );
 }
 
-const untouched = (draft: MentionDraft) =>
-  !draft.text.trim() &&
-  !draft.recipients.length &&
-  !draft.quiet?.length &&
-  !draft.chatCards?.length &&
-  !draft.gifs?.length &&
-  !draft.forward;
+const untouched = (draft: MentionDraft) => !draftHasContent(draft);
 
-/** Moves held text, and any agents picked for it, into the confirmed target's
- * draft. Of the held composer's own suggestions, only `members` go along. A
- * saved draft keeps its content and formatting, and the held text follows it
- * after an empty line. The held text is removed only after the draft has it,
- * so a repeated call adds nothing and a failed write loses nothing. Returns
- * whether the held slot no longer needs a carry. */
-export function carryHeldDraft(
-  scope: string,
-  from: string,
-  to: string,
-  members?: readonly string[],
-) {
+/** Moves held text into the confirmed target's draft. A saved draft keeps its
+ * content and formatting, and the held text follows it after an empty line.
+ * The held text is removed only after the draft has it, so a repeated call
+ * adds nothing and a failed write loses nothing. Plugin chips from both join
+ * the draft's row, each once; when they can't go together, as when two
+ * share an id but differ or they wouldn't fit one message, both drafts stay
+ * as they are. Returns whether the held slot no longer needs a carry. */
+export function carryHeldDraft(scope: string, from: string, to: string) {
   const stored = readView<unknown>(scope, from, null);
   if (stored === null) return true;
   const held = mentionDraft(stored);
@@ -247,20 +244,9 @@ export function carryHeldDraft(
   )
     return false;
   if (!untouched(held)) {
-    const previous = authored ? saved : mentionDraft("");
-    const incoming = withoutSuggestions(
-      held,
-      (key) => !authored && (!members || members.includes(key)),
-    );
-    if (
-      !untouched(incoming) &&
-      !writeView(
-        scope,
-        to,
-        savedDraft(untouched(previous) ? incoming : append(previous, incoming)),
-      )
-    )
-      return false;
+    const saved = mentionDraft(readView<unknown>(scope, to, ""));
+    const next = untouched(saved) ? stored : append(saved, held);
+    if (next === undefined || !writeView(scope, to, next)) return false;
   }
   try {
     clearView(scope, from, draftAgentsKey(from));
@@ -270,38 +256,12 @@ export function carryHeldDraft(
   return true;
 }
 
-function withoutSuggestions(
+function append(
+  saved: MentionDraft,
   held: MentionDraft,
-  keep: (pubkey: string) => boolean,
-): MentionDraft {
-  const doc = readComposerDocument(held, [
-    ...held.recipients,
-    ...(held.quiet ?? []),
-  ]);
-  const source = projectComposerDocument(doc);
-  const drop = (person: MentionRecipient) =>
-    (!!person.automatic || !!person.seeded) && !keep(person.pubkey);
-  if (!source.draft.recipients.some(drop)) return held;
-  const tr = EditorState.create({ doc }).tr;
-  for (const person of [...source.draft.recipients].reverse()) {
-    if (!drop(person)) continue;
-    const end = person.end + (source.draft.text[person.end] === " " ? 1 : 0);
-    tr.delete(source.position(person.start), source.position(end, -1));
-  }
-  const { pending: _pending, ...draft } = projectComposerDocument(tr.doc).draft;
-  const { quiet: _quiet, ...rest } = held;
-  return { ...rest, ...draft };
-}
-
-function append(saved: MentionDraft, held: MentionDraft): MentionDraft {
-  const first = readComposerDocument(saved, [
-    ...saved.recipients,
-    ...(saved.quiet ?? []),
-  ]);
-  const second = readComposerDocument(held, [
-    ...held.recipients,
-    ...(held.quiet ?? []),
-  ]);
+): MentionDraft | undefined {
+  const first = readComposerDocument(saved, saved.recipients);
+  const second = readComposerDocument(held, held.recipients);
   const doc = composerSchema.nodes.doc.create(
     null,
     first.content
@@ -317,10 +277,32 @@ function append(saved: MentionDraft, held: MentionDraft): MentionDraft {
     MAX_DRAFT_GIFS,
   );
   const forward = saved.forward ?? held.forward;
-  return {
+  const kept = (saved.chips ?? []).map((chip) => JSON.stringify(chip));
+  const chips = [
+    ...(saved.chips ?? []),
+    ...(held.chips ?? []).filter(
+      (chip) => !kept.includes(JSON.stringify(chip)),
+    ),
+  ];
+  const merged: MentionDraft = {
     ...draft,
     ...(chatCards.length ? { chatCards } : {}),
     ...(gifs.length ? { gifs } : {}),
     ...(forward ? { forward } : {}),
+    ...(chips.length ? { chips } : {}),
   };
+  if (!chips.length) return merged;
+  // Two plugin chips with one id but different items can't both go, nor can
+  // more chips than the tag holds or fits beside the text.
+  const ids = chips.map((chip) => JSON.stringify([chip.owner, chip.id]));
+  if (new Set(ids).size !== ids.length) return undefined;
+  try {
+    messageTokenTags(
+      distinctTokens(draftTokens(merged)),
+      composerMarkdown(merged),
+    );
+  } catch {
+    return undefined;
+  }
+  return merged;
 }

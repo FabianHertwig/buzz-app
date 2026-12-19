@@ -941,6 +941,20 @@ const outsideNotice = () =>
 const addSwitch = (name: string) =>
   screen.getByRole("switch", { name: `Add ${name} when I send` });
 
+it("sends a draft with a plugin chip as a message, never as a slash command that would drop the chip", async () => {
+  writeView("scope", "draft:channel", {
+    text: "/leave",
+    recipients: [],
+    chips: [heldPlan],
+  });
+  const onCommand = vi.fn(() => Promise.resolve(true));
+  const h = mount({ onCommand });
+  expect(h.input()).toHaveValue("/leave");
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(onCommand).not.toHaveBeenCalled();
+});
+
 it("consumes a handled slash command without publishing it", async () => {
   const onCommand = vi.fn((command: string) =>
     command === "/leave" ? Promise.resolve(true) : false,
@@ -997,6 +1011,50 @@ it("carries a held edit not yet saved to the target confirmed in the same render
   c.remount(true);
   expect(c.input()).toHaveProperty("value", "Quick words");
   expect(tool()).toHaveAttribute("data-held", "false");
+});
+
+const heldPlan = {
+  kind: "plugin" as const,
+  id: "plan",
+  label: "Plan",
+  owner: "test/fixture",
+  items: [{ id: "ship", text: "Ship it" }],
+};
+
+it("carries held text into a saved draft with text and a plugin chip, keeping both and its row", () => {
+  writeView("scope", "draft:channel", {
+    text: "Saved words",
+    recipients: [],
+    chips: [heldPlan],
+  });
+  const c = mount();
+  expect(c.input()).toHaveProperty("value", "Saved words");
+  c.holdReplies(true);
+  fillComposer(c.input(), "Quick words");
+  c.holdReplies(false);
+  expect(c.input()).toHaveProperty("value", "Saved words\n\nQuick words");
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  expect(readView("scope", "draft:channel", null)).toMatchObject({
+    text: "Saved words\n\nQuick words",
+    chips: [heldPlan],
+  });
+});
+
+it("never takes a saved draft holding only a plugin chip as untouched when held text arrives", () => {
+  writeView("scope", "draft:channel", {
+    text: "",
+    recipients: [],
+    chips: [heldPlan],
+  });
+  const c = mount();
+  c.holdReplies(true);
+  fillComposer(c.input(), "Quick words");
+  c.holdReplies(false);
+  expect(c.input().value).toContain("Quick words");
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  expect(readView("scope", "draft:channel", null)).toMatchObject({
+    chips: [heldPlan],
+  });
 });
 
 it("keeps held text in its editor until the release can move it", () => {
@@ -3544,6 +3602,59 @@ it("does not overwrite a later local edit when a background upload fails", async
   expect(
     screen.queryByRole("button", { name: "Retry failed send recovery" }),
   ).toBeNull();
+  expect(h.publish).not.toHaveBeenCalled();
+});
+
+it("does not overwrite a later plugin chip alone when a background upload fails, and Retry keeps it", async () => {
+  const seen: { chips: ComposerAccessoryProps["chips"] } = { chips: undefined };
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        seen.chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = await mountUploadComposer({
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: none,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+  });
+  attachByPaste(h.input(), attachmentFile("original.txt"));
+  await userEvent.type(h.input(), "original caption");
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.uploadCalls).toHaveLength(1));
+  await waitFor(() => expect(h.input()).toHaveValue(""));
+  // The follow-up holds only a chip, no text.
+  const chip = { id: "plan", label: "Plan", items: [{ id: "a", text: "A" }] };
+  act(() => {
+    expect(seen.chips?.insert(chip)).toBe(true);
+  });
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  await act(async () => h.uploadCalls[0]?.result.reject(new Error("offline")));
+  expect(h.input()).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  expect(readView(h.scope, "draft:channel", null)).toMatchObject({
+    chips: [{ kind: "plugin", ...chip, owner: "test/fixture" }],
+  });
+  const retry = await screen.findByRole("button", {
+    name: "Retry failed send recovery",
+  });
+  await userEvent.click(retry);
+  expect(h.input()).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  expect(seen.chips?.list).toEqual([chip]);
   expect(h.publish).not.toHaveBeenCalled();
 });
 
