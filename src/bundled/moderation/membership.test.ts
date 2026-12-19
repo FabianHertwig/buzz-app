@@ -549,7 +549,10 @@ it("keeps a newer roster read when an older replay arrives first", async () => {
   );
   const release = membership.ensure();
   for (const listener of replay) listener({ events: [roster("member", 2)] });
-  expect(membership.snapshot().role).toBe("member");
+  expect(membership.snapshot()).toMatchObject({
+    role: "member",
+    refreshing: true,
+  });
   finishRead([roster("admin", 3)]);
   await vi.waitFor(() => expect(membership.snapshot().role).toBe("admin"));
   expect(membership.snapshot().refreshing).toBe(false);

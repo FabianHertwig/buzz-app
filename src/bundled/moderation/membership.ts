@@ -37,7 +37,6 @@ export function createCommunityMembership(relay: RelayData) {
   let key = "";
   let latestRoster: EventData | undefined;
   let controller: AbortController | undefined;
-  let explicitRefresh = false;
   // Accepted changes the writer has not shown yet, by the community that
   // received each command, with the roster that command was issued against.
   const expected = new Map<
@@ -132,7 +131,7 @@ export function createCommunityMembership(relay: RelayData) {
             latest,
             author,
             viewer,
-            explicitRefresh && value.refreshing,
+            value.refreshing,
             confirmed ? undefined : value.error,
           );
         },
@@ -148,7 +147,6 @@ export function createCommunityMembership(relay: RelayData) {
     controller?.abort();
     const owner = new AbortController();
     controller = owner;
-    explicitRefresh = fresh;
     liveConfirmed = false;
     const capturedKey = key;
     const retained = value.status === "ready" ? value.members : null;
