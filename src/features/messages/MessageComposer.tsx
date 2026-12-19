@@ -4312,7 +4312,7 @@ function Composer({
       // Alone with agents, the toolbar keeps the agents; the next draft starts empty.
       const next = routing
         ? mentionDraft("")
-        : rememberedMentions(session, captured, recipients);
+        : rememberedMentions(session, captured, recipients, channelId);
       // Only agents this message still addresses are asked for a model or effort.
       const addressedNow = sessionTargets(recipients);
       const sentPicks: MentionPicks = Object.fromEntries(

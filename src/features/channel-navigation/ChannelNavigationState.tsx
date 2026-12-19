@@ -173,8 +173,6 @@ type ActivityAgent = {
   trigger: HTMLElement | null;
   /** The one conversation the agent works in, whose transcript to open. */
   transcript?: { rootId?: string };
-  /** Open the agent's profile, not its Activity: an Agents row's side tab. */
-  profile?: true;
 };
 type Handoff = State & {
   menuActions: ReturnType<typeof createMenuActions>;

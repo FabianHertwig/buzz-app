@@ -10,7 +10,9 @@ export function rememberedMentions(
   session: ComposerSession,
   draft: MentionDraft,
   notified: readonly string[],
+  channelId?: string,
 ): MentionDraft {
+  const partner = channelId ? dmPartner(session, channelId) : undefined;
   const agents = knownAgentPubkeys(
     session.profiles.snapshot(),
     session.agentChoices.snapshot(),
@@ -20,6 +22,7 @@ export function rememberedMentions(
       ? draft.recipients.filter(
           (item) =>
             agents.has(item.pubkey) &&
+            item.pubkey !== partner &&
             notified.includes(item.pubkey) &&
             !archivedMention(session, item.pubkey),
         )
@@ -34,7 +37,8 @@ export function rememberedMentions(
  * skipped, since a mention span must read `@Name`. */
 export function seedMentions(
   session: ComposerSession,
-  seed: Pick<ChannelMessage, "mentions">,
+  seed: Pick<ChannelMessage, "mentions"> &
+    Partial<Pick<ChannelMessage, "channelId">>,
 ): MentionDraft {
   const profiles = session.profiles.snapshot();
   const choices = session.agentChoices.snapshot().identities;
@@ -44,7 +48,12 @@ export function seedMentions(
       choices.find((agent) => agent.pubkey === pubkey)?.name;
     return name ? [{ pubkey, name }] : [];
   });
-  return rememberedMentions(session, followupDraft(candidates), seed.mentions);
+  return rememberedMentions(
+    session,
+    followupDraft(candidates),
+    seed.mentions,
+    seed.channelId,
+  );
 }
 
 /** Whether the evidence classifying a message's tagged keys has settled: the
@@ -125,4 +134,17 @@ export function seedAgents(
   if (local) return [local.pubkey];
   if (members.length) return members;
   return main && admits(main) ? [main] : [];
+}
+
+/** A one-to-one DM's other member. Its every message already reaches them
+ * (an agent partner is tagged on send), so no chip is remembered for them. */
+function dmPartner(session: ComposerSession, channelId: string) {
+  const channel = session.channels
+    .list()
+    .channels.find((item) => item.id === channelId);
+  if (channel?.channelType !== "dm") return undefined;
+  const others = (channel.participants ?? []).filter(
+    (pubkey) => pubkey !== session.viewer,
+  );
+  return others.length === 1 ? others[0] : undefined;
 }

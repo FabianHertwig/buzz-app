@@ -105,3 +105,19 @@ export function agentRosterRows(
 }
 
 export const isAgentRosterId = (id: string) => id.startsWith("agent-roster:");
+
+/** View-state key for an Agents row's ask to show its agent's profile. */
+export const AGENT_PROFILE_REQUEST = "agent-profile-request";
+export function agentProfileRequest(raw: string) {
+  try {
+    const value = JSON.parse(raw) as unknown;
+    if (
+      value &&
+      typeof value === "object" &&
+      typeof (value as { channelId?: unknown }).channelId === "string" &&
+      typeof (value as { agent?: unknown }).agent === "string"
+    )
+      return value as { channelId: string; agent: string; at: number };
+  } catch {}
+  return undefined;
+}

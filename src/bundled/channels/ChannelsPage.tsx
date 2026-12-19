@@ -209,6 +209,10 @@ import {
   rememberChatStart,
   useAgentChats,
 } from "../../features/channels/agent-chats";
+import {
+  AGENT_PROFILE_REQUEST,
+  agentProfileRequest,
+} from "../../features/channels/agent-dm";
 import { plainText } from "../../features/markdown/plain-text";
 import {
   readThreadName,
@@ -223,7 +227,7 @@ import type {
   ChannelSummary,
   ChannelWindow,
 } from "../../features/relay/contracts";
-import { readView, writeView } from "../../shared/view-state";
+import { readView, subscribeView, writeView } from "../../shared/view-state";
 import { useChannelLabels } from "./useChannelLabels";
 import { useComposerSent } from "./useComposerSent";
 import { showNavThread } from "../../features/channel-navigation/nav-thread";
@@ -2317,9 +2321,7 @@ function ChannelWorkspace({
     const activityAgent = handoff?.activityAgent.current;
     if (activityAgent && activityAgent.channelId === currentId) {
       const { transcript } = activityAgent;
-      const target = activityAgent.profile
-        ? profileTarget(activityAgent.agent, { agent: true })
-        : profileActivityViewTarget(activityAgent.agent);
+      const target = profileActivityViewTarget(activityAgent.agent);
       const panel = target && panels.resolve(target);
       if (target && panel) {
         panelTrigger.current = activityAgent.trigger;
@@ -2609,6 +2611,30 @@ function ChannelWorkspace({
     if (agentReadId && agentDmUnread)
       void queries.unread.markChannelRead(agentReadId).catch(() => {});
   }, [agentReadId, agentDmUnread, queries]);
+  // An Agents row asks for its agent's profile beside the chat. A request,
+  // not a navigation handoff: clicking the DM already shown opens no new
+  // visit, and the page applies it once the DM is the one shown.
+  const profileRequest = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) =>
+        subscribeView(scope, listener, AGENT_PROFILE_REQUEST),
+      [scope],
+    ),
+    () => JSON.stringify(readView<unknown>(scope, AGENT_PROFILE_REQUEST, null)),
+  );
+  useLayoutEffect(() => {
+    const request = agentProfileRequest(profileRequest);
+    if (!request || !agentView || request.channelId !== currentId) return;
+    writeView(scope, AGENT_PROFILE_REQUEST, null);
+    const target = profileTarget(request.agent, { agent: true });
+    const panel = target && panels.resolve(target);
+    if (!target || !panel) return;
+    panelTrigger.current =
+      document.querySelector<HTMLElement>(
+        `[data-channel-id="${CSS.escape(request.channelId)}"]`,
+      ) ?? null;
+    open({ channelId: request.channelId, panel, target }, true);
+  }, [profileRequest, agentView, currentId, scope, panels, open, panelTrigger]);
   const otherWindow = useMemo<ChannelWindow | undefined>(
     () =>
       agentView === "other" && currentId

@@ -153,7 +153,11 @@ import { NewWorkspace } from "../../features/solo/NewWorkspace";
 import { useSidebarStartup } from "./useSidebarStartup";
 import { useChannelLabels } from "./useChannelLabels";
 import { AgentsNewMenu } from "./AgentsNewMenu";
-import { agentRosterRows, openTeamDm } from "../../features/channels/agent-dm";
+import {
+  AGENT_PROFILE_REQUEST,
+  agentRosterRows,
+  openTeamDm,
+} from "../../features/channels/agent-dm";
 import { useAgentsSnapshot } from "../../features/agents/react";
 import { useAgentDmLabels } from "./useAgentDmLabels";
 import { useHiddenDms } from "./useHiddenDms";
@@ -1218,21 +1222,12 @@ export function ChannelInventory({
       const row = agentRowIds.get(id);
       const roster = row?.agentRoster;
       const profileOf = (channelId: string, face: string | undefined) => {
-        if (face && activityAgent)
-          activityAgent.current = {
+        if (face)
+          writeView(scope, AGENT_PROFILE_REQUEST, {
             channelId,
             agent: face,
-            trigger:
-              // The DM's own row once it lists, not the local row it replaced.
-              activeChannelRows(sidebar.list.current).find(
-                (item) => item.dataset.channelId === channelId,
-              ) ??
-              activeChannelRows(sidebar.list.current).find(
-                (item) => item.dataset.channelId === id,
-              ) ??
-              null,
-            profile: true,
-          };
+            at: Date.now(),
+          });
       };
       if (roster) {
         void queries.directMessages
@@ -1257,16 +1252,7 @@ export function ChannelInventory({
       );
       select(id);
     },
-    [
-      agentRowIds,
-      agentDmIds,
-      channels,
-      activityAgent,
-      sidebar.list,
-      select,
-      queries,
-      notify,
-    ],
+    [agentRowIds, agentDmIds, channels, select, queries, notify, scope],
   );
   const openAgentActivity = useCallback(
     (channelId: string, agent: string, messageId: string | undefined) => {
