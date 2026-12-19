@@ -511,6 +511,28 @@ describe("composer Vim mode", () => {
     expect(composerMarkdown(ed.draft())).toBe("hello **WoLld**");
   });
 
+  it("preserves the line boundary and next-line indentation on dw at end of line", () => {
+    const ed = mountVimEditor("one\n  two");
+    ed.setRange(0);
+    ed.press("Escape");
+    ed.keys("dw");
+    expect(ed.text()).toBe("\n  two");
+  });
+
+  it("does not match preceding-line brackets on an empty line for % or bracket text objects", () => {
+    const ed = mountVimEditor("(\n)\n\nthree");
+    ed.setRange(0);
+    ed.press("Escape");
+    // Move to the blank line after the closed pair
+    ed.keys("jj");
+    ed.keys("d%");
+    expect(ed.text()).toBe("(\n)\n\nthree");
+
+    // Bracket text object outside the closed pair on a blank line is also a no-op
+    ed.keys("di(");
+    expect(ed.text()).toBe("(\n)\n\nthree");
+  });
+
   it("stays in Normal mode when u undoes back to an empty draft so Ctrl-r can redo", () => {
     const ed = mountVimEditor("");
     // Insert text into an initially empty composer, then Escape -> Normal

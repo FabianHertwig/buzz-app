@@ -472,6 +472,21 @@ function moveWordForward(
         idx++;
       }
     }
+    // On the final operator-motion step, stay on the current line instead of
+    // consuming the newline and leading indentation of the next line.
+    if (forOperator && isLastStep) {
+      while (
+        idx < flat.length &&
+        at(flat, idx).lineIndex === startLine &&
+        classifyChar(at(flat, idx).unit, bigWord) === "space"
+      ) {
+        idx++;
+      }
+      if (idx >= flat.length || at(flat, idx).lineIndex !== startLine) {
+        return { pos: at(lines, startLine).to, lineIndex: startLine };
+      }
+      break;
+    }
     // Skip whitespace
     while (
       idx < flat.length &&
@@ -660,10 +675,12 @@ function findMatchingBracket(
   lines: readonly LineInfo[],
   loc: CursorLocation,
 ): MotionResult | null {
+  if (loc.line.units.length === 0) return null;
   const flat = flattenUnits(lines);
   if (!flat.length) return null;
 
   let idx = findFlatIndex(flat, loc.line.index, loc.col);
+  if (at(flat, idx).lineIndex !== loc.line.index) return null;
   // If cursor isn't on a bracket, scan forward on the current line for one
   if (!MATCHING_BRACKETS[at(flat, idx).unit.char]) {
     let scan = idx;
@@ -805,13 +822,18 @@ function resolveTextObject(
   const flat = flattenUnits(lines);
   if (!flat.length) return null;
   const idx = findFlatIndex(flat, line.index, col);
+  if (line.units.length === 0 && at(flat, idx).lineIndex > line.index) {
+    return null;
+  }
+  const cursorOnIdx =
+    line.units.length > 0 && at(flat, idx).lineIndex === line.index;
 
   // Find enclosing open delimiter searching backward
   let openIdx = -1;
   let depth = 0;
   for (let i = idx; i >= 0; i--) {
     const ch = at(flat, i).unit.char;
-    if (ch === closeChar && i !== idx) depth++;
+    if (ch === closeChar && !(cursorOnIdx && i === idx)) depth++;
     else if (ch === openChar) {
       if (depth === 0) {
         openIdx = i;
