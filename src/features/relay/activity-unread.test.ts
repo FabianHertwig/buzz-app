@@ -432,6 +432,145 @@ test("dwell reads only messages that tag you; bottom dwell marks through", async
   ]);
 });
 
+test("staying at the bottom marks through once while the relay row stays read", async () => {
+  const post = message(peer, CHANNEL, "hello", 5);
+  const h = await setup(
+    [post],
+    [conversationRow(CHANNEL, { unread: true, preview: post.id })],
+  );
+  await h.loaded();
+  const through = [
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL },
+      messageId: post.id,
+    },
+  ];
+  const dwell = () => h.unread.reading(CHANNEL).catchUp(post.id);
+  // A mark the relay refuses leaves the row unread, so the next dwell sends
+  // it again.
+  h.relay.write({ outcomes: ["invalid"], rows: [] });
+  await dwell();
+  await vi.waitFor(() => expect(h.store.heldCount).toBe(0));
+  for (let at = 0; at < 3; at++) await dwell();
+  await vi.waitFor(() => expect(h.store.heldCount).toBe(0));
+  expect(h.sent).toEqual([through, through]);
+  // Marked unread (here or on another device), it is marked again.
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: CHANNEL });
+  await dwell();
+  await dwell();
+  await h.written(4);
+  expect(h.sent.slice(2)).toEqual([
+    [{ type: "mark_unread", target: { channelId: CHANNEL } }],
+    through,
+  ]);
+});
+
+const ROOT = hex("9");
+const reply = (content: string, created: number, tags: string[][] = []) =>
+  message(peer, CHANNEL, content, created, [
+    ["e", ROOT, "", "root"],
+    ["e", ROOT, "", "reply"],
+    ...tags,
+  ]);
+
+/** Each case: the messages in arrival order, the timeline's bottom (the
+ * catch-up message), which ones the reader was shown, and the anchors sent. */
+test.each([
+  {
+    name: "an Also send to channel reply shown at the bottom",
+    root: undefined,
+    posts: () => {
+      const post = message(peer, CHANNEL, "post", 100);
+      return [post, reply("also sent", 200, [["broadcast", "1"]])];
+    },
+    bottom: 0,
+    shown: [0, 1],
+    anchors: [0, 1],
+  },
+  {
+    name: "an Also send to channel reply never shown",
+    root: undefined,
+    posts: () => [
+      message(peer, CHANNEL, "post", 100),
+      reply("also sent", 200, [["broadcast", "1"]]),
+    ],
+    bottom: 0,
+    shown: [0],
+    anchors: [0],
+  },
+  ...[undefined, ROOT].flatMap((root) => {
+    const post = (content: string, created: number, tags: string[][] = []) =>
+      root
+        ? reply(content, created, tags)
+        : message(peer, CHANNEL, content, created, tags);
+    const where = root ? "in a thread" : "in a channel";
+    return [
+      {
+        name: `a fast author clock ${where}`,
+        root,
+        // Arrives first, but its clock puts it below the next one.
+        posts: () => [post("ahead", 103), post("on time", 101)],
+        bottom: 0,
+        shown: [0],
+        anchors: [0, 1],
+      },
+      {
+        name: `the same second ${where}`,
+        root,
+        posts: () =>
+          [post("a", 100), post("b", 100)].sort((a, b) =>
+            b.id.localeCompare(a.id),
+          ),
+        bottom: 0,
+        shown: [0],
+        anchors: [0, 1],
+      },
+      {
+        name: `a delayed send ${where}`,
+        root,
+        posts: () => [post("live", 105), post("queued", 100)],
+        bottom: 0,
+        shown: [0],
+        anchors: [0, 1],
+      },
+      {
+        name: `a newer arrival never shown ${where}`,
+        root,
+        posts: () => [post("shown", 100), post("not yet", 110)],
+        bottom: 0,
+        shown: [0],
+        anchors: [0],
+      },
+    ];
+  }),
+])("bottom dwell marks the relay's newest message: $name", async (spec) => {
+  const posts = spec.posts();
+  const head = posts.at(-1) as RelayEvent;
+  const h = await setup(posts, [
+    spec.root
+      ? threadRow(spec.root, CHANNEL, { unread: true, preview: head.id })
+      : conversationRow(CHANNEL, { unread: true, preview: head.id }),
+  ]);
+  await h.loaded();
+  const reading = h.unread.reading(CHANNEL, spec.root);
+  reading.view(
+    spec.shown.map((at) => (posts[at] as RelayEvent).id),
+    () => true,
+  );
+  await reading.catchUp((posts[spec.bottom] as RelayEvent).id, spec.root);
+  await h.written(1);
+  expect(h.sent).toEqual([
+    spec.anchors.map((at) => ({
+      type: "mark_through",
+      target: spec.root
+        ? { channelId: CHANNEL, rootId: spec.root }
+        : { channelId: CHANNEL },
+      messageId: (posts[at] as RelayEvent).id,
+    })),
+  ]);
+});
+
 test("entering a channel sends nothing", async () => {
   const h = await setup();
   await h.loaded();

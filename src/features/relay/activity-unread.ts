@@ -28,6 +28,7 @@ import {
 import { agentAudience } from "./audience";
 import type { RelayEvent } from "./events";
 import type { InboxItem, InboxSnapshot } from "./inbox";
+import { compareMessages, eventMs } from "./message-order";
 import type { ReadMutationResult } from "./read-state";
 import type { ReadTarget } from "./read-state-model";
 import { threadReference } from "./thread-reference";
@@ -382,6 +383,14 @@ class RelayRows {
     return this.store.isCarried;
   }
 
+  /** Whether the relay lists `target` read, in a list read this session (a
+   * cached one may be old) and after carryover. */
+  listsRead(target: ReadTarget) {
+    return (
+      this.loaded() && this.store.isRefreshed && readOnRelay(this.row(target))
+    );
+  }
+
   row(target: ReadTarget) {
     const rows = this.index();
     return target.kind === "thread"
@@ -502,6 +511,39 @@ class ActivityIntents {
     });
   }
 
+  /** A bottom catch-up: through `messageId`, and through the relay row's
+   * preview when the reader was shown it or it sorts at or above `messageId`.
+   * The relay orders by arrival, not by the timeline's order, and counts an
+   * "Also send to channel" reply in the channel, so the timeline's bottom may
+   * not be the relay's newest message. */
+  catchUp(
+    target: ReadTarget,
+    messageId: string,
+    shown: ReadonlySet<string>,
+  ): ReadIntent[] {
+    const previewId = this.rows.row(target)?.preview?.id;
+    const anchors =
+      previewId &&
+      previewId !== messageId &&
+      (shown.has(previewId) || this.atOrAbove(previewId, messageId))
+        ? [messageId, previewId]
+        : [messageId];
+    return anchors.flatMap((id) => this.through(target, id));
+  }
+
+  /** Whether loaded message `id` sorts at or above loaded message `than`. */
+  private atOrAbove(id: string, than: string) {
+    const order = (found: RelayEvent | undefined) =>
+      found && {
+        id: found.id,
+        createdAt: found.created_at,
+        createdAtMs: eventMs(found),
+      };
+    const a = order(this.event(id));
+    const b = order(this.event(than));
+    return !!a && !!b && compareMessages(a, b) <= 0;
+  }
+
   through(target: ReadTarget, messageId: string): ReadIntent[] {
     return target.kind === "message"
       ? this.messages([target.messageId])
@@ -611,6 +653,7 @@ function rowViews(
  * scope through the message. */
 function relayReading(
   base: UnreadCapability,
+  rows: RelayRows,
   intents: ActivityIntents,
   send: Send,
   tagsYou: (id: string) => boolean,
@@ -621,8 +664,13 @@ function relayReading(
     visit?: object,
   ): ReadingHandle => {
     const handle = base.reading(channelId, rootId, visit);
+    // Every message this lease was shown.
+    const shown = new Set<string>();
     return Object.freeze({
-      view: handle.view,
+      view(ids, viewing) {
+        for (const id of ids) shown.add(id);
+        handle.view(ids, viewing);
+      },
       dispose: handle.dispose,
       // Only what the lease read goes to the relay: a dwell a newer Mark as
       // unread invalidated must not clear it on every device.
@@ -638,7 +686,12 @@ function relayReading(
         const target: ReadTarget = root
           ? { kind: "thread", channelId, rootId: root }
           : { kind: "channel", channelId };
-        send(intents.through(target, messageId));
+        // Staying at the bottom catches up again and again. A row the relay
+        // already lists read needs no mark: a mark still held or retrying
+        // shows read meanwhile, and one that fails, or a newer message or
+        // Mark as unread, lists it unread again. Muted rows never list unread.
+        if (rows.listsRead(target)) return true;
+        send(intents.catchUp(target, messageId, shown));
         return true;
       },
     });
@@ -893,7 +946,7 @@ export function createActivityUnread({
     ...(display === "relay"
       ? rowViews(base, rows, store, event, projection)
       : {}),
-    reading: relayReading(base, intents, send, tagsYou),
+    reading: relayReading(base, rows, intents, send, tagsYou),
     ...readMarks(base, intents, send),
     ...rowMarks(base, rows, store, event, display, intents, send),
   });

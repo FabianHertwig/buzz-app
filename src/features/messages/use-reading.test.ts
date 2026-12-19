@@ -690,6 +690,11 @@ it("a broadcast reply as the bottom row earns dwell but catches up through the t
     "top",
     undefined,
   );
+  // The lease was shown the reply, so the relay may read through it too.
+  expect(h.dwelled()?.view).toHaveBeenCalledWith(
+    ["broadcast"],
+    expect.any(Function),
+  );
 });
 it("without the broadcast bottom row fully shown, there is no catch-up through the top-level post", async () => {
   const h = setup({ latestMessageId: "broadcast", catchUpMessageId: "top" });
