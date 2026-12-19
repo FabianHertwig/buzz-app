@@ -325,8 +325,11 @@ export function createChannelDetails({
             before.channelType !== "stream" ||
             before.details.name !== name ||
             !(await converted())
-          )
+          ) {
+            // Already a channel: show it as one before saying so.
+            acceptDiscovery([before.metadata]);
             throw new AlreadyConverted();
+          }
           acceptDiscovery([before.metadata]);
           return;
         }
@@ -370,9 +373,9 @@ export function createChannelDetails({
           if (error instanceof PublishRejected) {
             // Refused because another member converted it first: say so.
             const now = await state().catch(() => undefined);
-            throw now && now.channelType !== "dm"
-              ? new AlreadyConverted(error.reason)
-              : error;
+            if (!now || now.channelType === "dm") throw error;
+            acceptDiscovery([now.metadata]);
+            throw new AlreadyConverted(error.reason);
           }
           throw new Error(
             "The conversion may have gone through. Convert again to check.",

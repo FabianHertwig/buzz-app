@@ -207,6 +207,20 @@ export function bindMessageNotifications(
           }
           return read();
         };
+        // A direct message tagged as a conversion's notice waits on one
+        // lookup: the notice of a conversion whose change this app missed
+        // belongs to a channel, where it earns no alert.
+        let notice: "wait" | "notice" | undefined;
+        if (message.conversion && category === "direct") {
+          notice = "wait";
+          void owned
+            .conversionNotice(message)
+            .catch(() => false)
+            .then((found) => {
+              notice = found ? "notice" : undefined;
+              notifications.revalidate();
+            });
+        }
         // Workflow output is the community's, not an agent's.
         const sender = message.workflowOwnerId
           ? () => "person" as const
@@ -240,6 +254,7 @@ export function bindMessageNotifications(
           () => {
             if (!valid() || Date.now() - message.createdAt * 1000 > 120000)
               return false;
+            if (notice === "notice") return false;
             // Before any wait: a plugin quieting the conversation, or its
             // mentions, meanwhile cancels the alert for good, as does
             // anything else that leaves the message ineligible.
@@ -278,6 +293,7 @@ export function bindMessageNotifications(
             }
             // Other people's agents never alert; the viewer's own agents
             // alert unless "Messages from your agents" is off.
+            if (notice) return "wait";
             const from = sender();
             if (from === "wait") return "wait";
             if (

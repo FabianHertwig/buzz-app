@@ -4218,6 +4218,34 @@ export function createRelaySession(
         ? verifiedRelayedAgent(sent, profiles.queries)
         : scopedRelayedAgent(quietAgents, profiles.queries, sent);
     },
+    /** Whether a message tagged as a conversion's notice, in a conversation
+     * still listed as a DM, is one: the stored conversion names this message
+     * and channel and has its signer. A found one means the change to a
+     * channel was missed, so the conversation's details are read again. A
+     * failed, late or empty lookup is false: the message alerts as any other. */
+    async conversionNotice(message: IncomingMessage) {
+      const listedDm = () =>
+        channels.queries
+          .list()
+          .channels.find((item) => item.id === message.channelId)
+          ?.channelType === "dm";
+      if (closed || !message.conversion || !listedDm()) return false;
+      try {
+        const proof = await details.capability.conversionProof?.(
+          message.channelId,
+          message.messageId,
+          AbortSignal.any([lifetime.signal, AbortSignal.timeout(4000)]),
+        );
+        if (closed || proof?.by !== message.authorId) return false;
+      } catch {
+        return false;
+      }
+      if (listedDm())
+        void details.capability
+          .load(message.channelId, lifetime.signal)
+          .catch(() => {});
+      return true;
+    },
     /** For the viewer's relay that unread kept as its agent's counted
      * mention: `wait` while the agent's ownership is unresolved, `lost` once
      * it no longer verifies as the viewer's agent. Otherwise undefined. */
@@ -6058,6 +6086,10 @@ export function createRelaySession(
                     : {}),
                   ...(event.pubkey === transport.viewer
                     ? { own: true as const }
+                    : {}),
+                  ...(event.kind === 9 &&
+                  event.tags.some(([key]) => key === "conversion")
+                    ? { conversion: true as const }
                     : {}),
                 };
               })(),

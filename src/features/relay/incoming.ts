@@ -19,6 +19,9 @@ export type IncomingMessage = Readonly<{
   relayedFrom?: string;
   /** The viewer signed it, relaying an agent's text. */
   own?: true;
+  /** A signed `conversion` tag: a claim that this is a conversion's notice,
+   * true only once the stored conversion carrying it is found. */
+  conversion?: true;
 }>;
 export type IncomingListener = (messages: readonly IncomingMessage[]) => void;
 /** Verified events from one delivery. `channelId` is the route's channel

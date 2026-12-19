@@ -15,6 +15,8 @@ import {
   conversionNoticeTemplate,
   directMessageConversionTemplate,
 } from "./channel-details-protocol";
+import type { RelayEvent } from "./events";
+import { PublishRejected } from "./outbox";
 
 const viewer = keypair(),
   relay = keypair();
@@ -153,3 +155,87 @@ it("alerts on a message by channel rules once the conversation's change has arri
   live.receive([notice], { phase: "live", channelId: id });
   expect(seen).toEqual(["direct", "none"]);
 });
+
+it.each([
+  ["another member converted it first", false],
+  ["the viewer's own conversion went through under another name", true],
+] as const)(
+  "lists the conversation as a channel when converting finds that %s",
+  async (_case, own) => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    const members = [viewer.pubkey, keypair().pubkey, keypair().pubkey];
+    // The relay's records. No live update of them ever reaches this app.
+    let type = "dm";
+    const stored: RelayEvent[] = [];
+    const at = () => (type === "dm" ? 20 : 30);
+    const records = () => [
+      metadata(relay, id, type === "dm" ? "Group DM" : "theirs", at(), [
+        ["t", type],
+        ["private"],
+      ]),
+      signed(relay, {
+        kind: 39001,
+        content: "",
+        created_at: at(),
+        tags: [
+          ["d", id],
+          ...(type === "dm" ? [] : [["p", members[1] ?? "", "owner"]]),
+        ],
+      }),
+      roster(relay, id, members, at()),
+    ];
+    const sign = async (template: Parameters<typeof signed>[1]) =>
+      signed(viewer, {
+        ...template,
+        tags: template.tags.map((tag) => [...tag]),
+      });
+    let live!: LiveCallbacks;
+    const owner = createRelaySession({
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      query: async (filters) => {
+        const kinds = filters.flatMap((filter) => filter.kinds ?? []);
+        if (kinds.includes(9002)) return stored;
+        return kinds.includes(39000) ? records() : [];
+      },
+      writer: { sign, publish: async () => {} },
+      channelDetails: {
+        sign,
+        publish: async () => {
+          type = "stream";
+          throw new PublishRejected("only a DM can become a channel");
+        },
+      },
+      directMessageConversion: true,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    } as Parameters<typeof createRelaySession>[0]);
+    owners.push(owner);
+    live.state({ status: "connected", routes: [] });
+    live.receive(records());
+    const listed = () =>
+      owner.session.channels.list().channels.find((item) => item.id === id)
+        ?.channelType;
+    expect(listed()).toBe("dm");
+    if (own) {
+      type = "stream";
+      stored.push(
+        signed(
+          viewer,
+          directMessageConversionTemplate(
+            id,
+            "theirs",
+            signed(viewer, conversionNoticeTemplate(id, "theirs")),
+          ),
+        ),
+      );
+    }
+    await expect(
+      owner.session.channelDetails.convertDirectMessage?.(id, "launch"),
+    ).rejects.toThrow();
+    expect(listed()).toBe("stream");
+  },
+);
