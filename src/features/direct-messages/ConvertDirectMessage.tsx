@@ -9,6 +9,7 @@ import type { ComponentProps } from "react";
 import type { ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import { AlreadyConverted } from "../relay/channel-details";
+import { CONVERSION_WARNING } from "../relay/channel-details-protocol";
 import {
   canonicalDetailsName,
   detailsDraftErrors,
@@ -145,7 +146,7 @@ export function ConvertDirectMessage({
       title="Convert to channel"
       size="compact"
       footerGap="compact"
-      description="Change this conversation to a private channel. It keeps its history and members. People added later can read the full history. This can’t be undone."
+      description={`Change this conversation to a private channel. It keeps its history and members. ${CONVERSION_WARNING} This can’t be undone.`}
       actions={
         <>
           <Button onClick={() => setOpen(false)} disabled={busy}>

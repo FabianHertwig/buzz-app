@@ -1,4 +1,7 @@
-import { CONVERSION_TEXT } from "../relay/channel-details-protocol";
+import {
+  CONVERSION_TEXT,
+  CONVERSION_WARNING,
+} from "../relay/channel-details-protocol";
 import type {
   ChannelMessage,
   MembershipChange,
@@ -255,7 +258,9 @@ export function conversionDescription(
           ? "You"
           : (resolveName?.(author, fallback) ?? fallback),
     },
-    { text: ` ${CONVERSION_TEXT}${row.conversion?.name ?? ""}` },
+    {
+      text: ` ${CONVERSION_TEXT}${row.conversion?.name ?? ""}. ${CONVERSION_WARNING}`,
+    },
   ];
   return {
     targets: [author],

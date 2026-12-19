@@ -242,6 +242,10 @@ export function detailsTemplate(
  * notice's own text and the line newer builds show in its place. */
 export const CONVERSION_TEXT =
   "changed this conversation to a private channel: ";
+/** What converting changes for the people already here. The same sentence
+ * closes the notice, the line shown in its place, and the dialog's warning. */
+export const CONVERSION_WARNING =
+  "Anyone added later can see all past messages.";
 /** Longest notice text the relay stores with a conversion, in UTF-8 bytes.
  * Any valid channel name fits with room to spare. */
 const NOTICE_BYTES = 2048;
@@ -257,7 +261,7 @@ export function conversionNoticeTemplate(
   return {
     kind: 9,
     created_at: Math.floor(Date.now() / 1000),
-    content: `I ${CONVERSION_TEXT}${name}`,
+    content: `I ${CONVERSION_TEXT}${name}. ${CONVERSION_WARNING}`,
     tags: [
       ["h", lifecycleChannelId(id)],
       ["conversion", name],

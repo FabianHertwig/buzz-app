@@ -99,7 +99,7 @@ if that desktop app is up and running.
     Any member of a group DM can turn it into a private channel with
     **⋯ → Convert to channel**: it keeps its history and members and
     then works like any private channel. The converter becomes its owner and
-    everyone else a member, and people added later can read the full history. It
+    everyone else a member. Anyone added later can see all past messages. It
     can't be undone, and one-to-one DMs can't be converted.
     A DM is named for its people. When agents are in it too, its sidebar row
     lists them after the name. A read one-to-one DM with an archived member leaves the sidebar; search

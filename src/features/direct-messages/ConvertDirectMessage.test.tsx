@@ -13,6 +13,7 @@ import { finalizeEvent, getPublicKey, type EventTemplate } from "nostr-tools";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import { createChannelDetails } from "../relay/channel-details";
 import {
+  CONVERSION_WARNING,
   conversionNoticeTemplate,
   directMessageConversionTemplate,
   validateDetailsTemplate,
@@ -550,4 +551,27 @@ it("shows the conversion line when the relay answers after a read that was cut s
   await waitFor(() =>
     expect(result.current).toEqual({ id: notice.id, name: "launch" }),
   );
+});
+
+it("warns about history in one sentence: before converting, in the notice, and on its line", () => {
+  const { session } = setup();
+  render(<ConvertDirectMessage session={session} id={id} close={() => {}} />);
+  // Before: the person deciding reads it in the dialog.
+  expect(screen.getByRole("dialog")).toHaveAccessibleDescription(
+    expect.stringContaining(CONVERSION_WARNING),
+  );
+  // After: every member reads it, on builds that show the message as it was
+  // signed and on builds that show the line in its place.
+  const event = finalizeEvent(
+    { ...conversionNoticeTemplate(id, "launch"), created_at: 100 },
+    key,
+  );
+  expect(event.content.endsWith(CONVERSION_WARNING)).toBe(true);
+  const [row] = foldMessages(id, relayAuthor, [event]);
+  assert.exists(row);
+  const [marked] = withConversionLine([row], { id: event.id, name: "launch" });
+  assert.exists(marked);
+  const shown = conversionDescription(marked, new Map(), viewer).text;
+  expect(shown.endsWith(CONVERSION_WARNING)).toBe(true);
+  expect(shown).toContain("launch");
 });
