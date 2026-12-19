@@ -77,6 +77,7 @@ import {
   DiscardChanges,
   useAgentSaveReports,
 } from "../../features/agents/AgentSaveButton";
+import { agentSummary as summaryOf } from "../../features/agents/AgentCard";
 import { useAgents, useChannelChoices } from "../../features/agents/react";
 import type { OldTeam, PortableAgent } from "../../features/agents/native";
 import type {
@@ -171,19 +172,6 @@ const names = (agents: readonly Agent[]) =>
     agents.map((agent) => agent.name),
   );
 const importReminderKey = "agent-community-import:dismissed";
-
-/** The type's one-line summary of an agent; its title when it has none. */
-function summaryOf(agent: Agent, type: RegisteredAgentType | undefined) {
-  if (agent.place === "elsewhere")
-    return type && !type.remote ? "On another device" : "Harness unavailable";
-  if (agent.unfinished) return "Setup unfinished";
-  if (!type) return "Type unavailable";
-  try {
-    return type.summary?.(agent).trim() || type.title;
-  } catch {
-    return type.title;
-  }
-}
 
 /** Pack avatars for the marketplace tile, apart from New agent's. */
 const MARKETPLACE_ART = [

@@ -153,11 +153,7 @@ import { NewWorkspace } from "../../features/solo/NewWorkspace";
 import { useSidebarStartup } from "./useSidebarStartup";
 import { useChannelLabels } from "./useChannelLabels";
 import { AgentsNewMenu } from "./AgentsNewMenu";
-import {
-  AGENT_PROFILE_REQUEST,
-  agentRosterRows,
-  openTeamDm,
-} from "../../features/channels/agent-dm";
+import { agentRosterRows, openTeamDm } from "../../features/channels/agent-dm";
 import { useAgentsSnapshot } from "../../features/agents/react";
 import { useAgentDmLabels } from "./useAgentDmLabels";
 import { useHiddenDms } from "./useHiddenDms";
@@ -1221,19 +1217,10 @@ export function ChannelInventory({
     (id: string) => {
       const row = agentRowIds.get(id);
       const roster = row?.agentRoster;
-      const profileOf = (channelId: string, face: string | undefined) => {
-        if (face)
-          writeView(scope, AGENT_PROFILE_REQUEST, {
-            channelId,
-            agent: face,
-            at: Date.now(),
-          });
-      };
       if (roster) {
         void queries.directMessages
           .open(roster, new AbortController().signal, true)
           .then((channelId) => {
-            profileOf(channelId, roster.length === 1 ? roster[0] : undefined);
             select(channelId);
           })
           .catch(() =>
@@ -1241,18 +1228,9 @@ export function ChannelInventory({
           );
         return;
       }
-      const channel = agentDmIds.has(id)
-        ? channels.find((row) => row.id === id)
-        : undefined;
-      profileOf(
-        id,
-        channel?.participants?.length === 1
-          ? channel.participants[0]
-          : undefined,
-      );
       select(id);
     },
-    [agentRowIds, agentDmIds, channels, select, queries, notify, scope],
+    [agentRowIds, select, queries, notify],
   );
   const openAgentActivity = useCallback(
     (channelId: string, agent: string, messageId: string | undefined) => {

@@ -209,10 +209,6 @@ import {
   rememberChatStart,
   useAgentChats,
 } from "../../features/channels/agent-chats";
-import {
-  AGENT_PROFILE_REQUEST,
-  agentProfileRequest,
-} from "../../features/channels/agent-dm";
 import { plainText } from "../../features/markdown/plain-text";
 import {
   readThreadName,
@@ -220,6 +216,13 @@ import {
   useThreadNamesRevision,
 } from "./thread-names";
 import { useAgentDmLabels } from "./useAgentDmLabels";
+import {
+  AgentCardCarousel,
+  AgentProblemLine,
+  AgentRecentChats,
+  recentChats,
+  useAgentDmCards,
+} from "./AgentDmIntro";
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import { OpenCommunitySwitcher } from "../../features/communities/CommunityPicker";
 import type {
@@ -227,7 +230,7 @@ import type {
   ChannelSummary,
   ChannelWindow,
 } from "../../features/relay/contracts";
-import { readView, subscribeView, writeView } from "../../shared/view-state";
+import { readView, writeView } from "../../shared/view-state";
 import { useChannelLabels } from "./useChannelLabels";
 import { useComposerSent } from "./useComposerSent";
 import { showNavThread } from "../../features/channel-navigation/nav-thread";
@@ -2583,6 +2586,36 @@ function ChannelWorkspace({
     rememberChatStart(scope, currentId, id);
     openAgentChat(id);
   };
+  // The new chat view's cards: the front one says who the message is to.
+  const introCards = useAgentDmCards(
+    queries,
+    agents,
+    agentView === "new" ? current : undefined,
+  );
+  const [introFront, setIntroFront] = useState<{
+    channelId: string;
+    index: number;
+  }>();
+  const frontIndex =
+    introFront && introFront.channelId === currentId
+      ? Math.min(introFront.index, Math.max(0, introCards.length - 1))
+      : 0;
+  const frontCard = introCards[frontIndex];
+  // An agent in front of its team is addressed through the usual mention,
+  // which only seeds an untouched draft; remove this to always address the
+  // team.
+  const frontAgent =
+    introCards.length > 1 && frontCard?.kind === "agent"
+      ? frontCard
+      : undefined;
+  const openAgentProfile = (pubkey: string, trigger: HTMLElement) => {
+    if (!currentId) return;
+    const target = profileTarget(pubkey, { agent: true });
+    const panel = target && panels.resolve(target);
+    if (!target || !panel) return;
+    panelTrigger.current = trigger;
+    open({ channelId: currentId, panel, target }, true);
+  };
   const otherNewest = agentChats.other.at(-1)?.createdAt ?? 0;
   useEffect(() => {
     if (!currentId) return;
@@ -2635,30 +2668,6 @@ function ChannelWorkspace({
   useEffect(() => {
     agentVisit?.complete({ status: "opened" });
   }, [agentVisit]);
-  // An Agents row asks for its agent's profile beside the chat. A request,
-  // not a navigation handoff: clicking the DM already shown opens no new
-  // visit, and the page applies it once the DM is the one shown.
-  const profileRequest = useSyncExternalStore(
-    useCallback(
-      (listener: () => void) =>
-        subscribeView(scope, listener, AGENT_PROFILE_REQUEST),
-      [scope],
-    ),
-    () => JSON.stringify(readView<unknown>(scope, AGENT_PROFILE_REQUEST, null)),
-  );
-  useLayoutEffect(() => {
-    const request = agentProfileRequest(profileRequest);
-    if (!request || !agentView || request.channelId !== currentId) return;
-    writeView(scope, AGENT_PROFILE_REQUEST, null);
-    const target = profileTarget(request.agent, { agent: true });
-    const panel = target && panels.resolve(target);
-    if (!target || !panel) return;
-    panelTrigger.current =
-      document.querySelector<HTMLElement>(
-        `[data-channel-id="${CSS.escape(request.channelId)}"]`,
-      ) ?? null;
-    open({ channelId: request.channelId, panel, target }, true);
-  }, [profileRequest, agentView, currentId, scope, panels, open, panelTrigger]);
   const otherWindow = useMemo<ChannelWindow | undefined>(
     () =>
       agentView === "other" && currentId
@@ -3734,7 +3743,29 @@ function ChannelWorkspace({
   );
   const agentPane =
     !current || !agentView ? null : agentView === "new" ? (
-      <div className="flex-1" />
+      <div className="flex min-h-0 flex-1 flex-col justify-end overflow-hidden">
+        <AgentCardCarousel
+          key={current.id}
+          cards={introCards}
+          front={frontIndex}
+          onFront={(index) => setIntroFront({ channelId: current.id, index })}
+          onOpenAgent={openAgentProfile}
+          onOpenTeam={openMembers}
+        />
+        <AgentProblemLine
+          card={frontCard}
+          onFinish={(pubkey) =>
+            void agents
+              ?.finish(pubkey)
+              .catch((reason: unknown) =>
+                notify(
+                  reason instanceof Error ? reason.message : String(reason),
+                  "error",
+                ),
+              )
+          }
+        />
+      </div>
     ) : otherWindow ? (
       <ConversationTimeline
         key={`other:${current.id}`}
@@ -3776,7 +3807,9 @@ function ChannelWorkspace({
         }
         tabIndex={-1}
         ref={historyContainer}
-        className={`relative flex min-h-0 flex-col${current ? " flex-1" : ""}`}
+        // A new agent chat sizes to its cards, so the cards and composer
+        // center as a pair over the space Recent hangs in below.
+        className={`relative flex min-h-0 flex-col${current ? (agentView === "new" ? " flex-auto" : " flex-1") : ""}`}
       >
         {agentPane ??
           (current ? (
@@ -3954,12 +3987,29 @@ function ChannelWorkspace({
                 : undefined
             }
             onSend={agentView === "new" ? onAgentChatStart : onComposerSend}
+            // An agent DM is addressed by name, not as a #channel.
+            {...(agentView === "new" && {
+              label: `Message ${frontCard?.name ?? current.name}`,
+              defaultMention: frontAgent && {
+                pubkey: frontAgent.pubkey,
+                name: frontAgent.name,
+                agent: true as const,
+              },
+            })}
             onCommand={handleCommand}
             focusRequest={pendingComposerFocus ?? 0}
           />
         )}
-      {/* Matching the empty body above it: the composer centered. */}
-      {agentView === "new" && <div className="flex-1" />}
+      {agentView === "new" && current && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <AgentRecentChats
+            scope={scope}
+            channelId={current.id}
+            chats={recentChats(agentChats.chats, frontAgent?.pubkey)}
+            onOpen={openAgentChat}
+          />
+        </div>
+      )}
       {inlineThread && current && !(agentView && !linkedInlineThread) && (
         <InlineThreadSheet
           key={

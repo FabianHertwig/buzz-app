@@ -3479,6 +3479,8 @@ function Composer({
     return true;
   };
   const seededRoute = useRef<string | undefined>(undefined);
+  // The page's `defaultMention` as this effect last saw it.
+  const pageDefaultSeen = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!presented) {
       autoTagged.current = undefined;
@@ -3576,6 +3578,25 @@ function Composer({
       pluginTag.current = automaticTag.current;
       workspaceTag.current = !!workspaceDefaults;
       autoTagged.current = draftKey;
+      return;
+    }
+    // The page's default follows the page while its tag is untouched, as a
+    // team DM's front card changes who a new chat goes to. Anything the viewer
+    // typed, tagged or attached stays as it is.
+    const pageDefault = pageDefaultMention?.pubkey;
+    const pageDefaultChanged = pageDefaultSeen.current !== pageDefault;
+    pageDefaultSeen.current = pageDefault;
+    if (
+      pageDefaultChanged &&
+      autoTagged.current === draftKey &&
+      automatic &&
+      !attachments.items.length
+    ) {
+      // With no page default, the draft seeds again as it would have.
+      const want = pageDefaultMention ? [pageDefaultMention] : [];
+      if (routedKey(tagged) !== routedKey(want) || !pageDefaultMention)
+        prefill(() => replaceRecipients(want));
+      if (!pageDefaultMention) autoTagged.current = undefined;
       return;
     }
     if (autoTagged.current === draftKey) return;

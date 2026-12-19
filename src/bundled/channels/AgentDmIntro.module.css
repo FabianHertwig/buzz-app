@@ -1,0 +1,97 @@
+@reference "../../shared/styles/globals.css";
+
+/* The cards stack in one cell, so every slot is the tallest card's height
+   and swiping never moves the composer below. Each slot is about one Agents
+   grid column wide and is the portrait's size container, so a face comes out
+   as it does on the Agents page. */
+.track {
+  --slot-width: 13rem;
+  display: grid;
+  justify-items: center;
+  flex-shrink: 0;
+  width: 100%;
+  padding-block: var(--space-2) var(--space-4);
+  overflow-x: clip;
+  touch-action: pan-y;
+}
+/* A faded edge, not a hard cut, past the neighbour on each side. */
+.track[data-many] {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 20%,
+    black 80%,
+    transparent
+  );
+  perspective: 60rem;
+}
+.slot {
+  grid-area: 1 / 1;
+  display: grid;
+  width: var(--slot-width);
+  container-type: inline-size;
+  z-index: calc(10 - var(--distance));
+  transform: translateX(calc(var(--offset) * var(--slot-width) * 0.78))
+    rotateY(calc(var(--offset) * -8deg)) scale(calc(1 - var(--distance) * 0.08));
+  transition:
+    transform var(--duration-settle) var(--ease-settle),
+    opacity var(--duration-settle) var(--ease-settle);
+}
+.slot > * {
+  height: 100%;
+}
+.slot:not([data-front]) {
+  opacity: 0.5;
+}
+.slot[data-edge] {
+  opacity: 0.2;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .track[data-many] {
+    perspective: none;
+  }
+  .slot {
+    transform: translateX(calc(var(--offset) * var(--slot-width) * 0.78))
+      scale(calc(1 - var(--distance) * 0.08));
+    transition: none;
+  }
+}
+
+/* Recent hangs below the composer and never moves it. */
+.recent {
+  display: flex;
+  flex-direction: column;
+  width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
+  margin-inline: auto;
+}
+.recentLabel {
+  padding-inline: var(--space-2);
+  padding-block-end: var(--space-1);
+  color: var(--text-subtle);
+}
+.recentTime {
+  color: var(--text-subtle);
+  white-space: nowrap;
+}
+
+/* Matches the composer's recovery line: quiet, just above the composer. */
+.problem {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  margin: 0 0 var(--space-1);
+  padding-inline: var(--space-3);
+  color: var(--text-secondary);
+}
+.problem > svg {
+  flex: none;
+}
+
+/* A short window gives up the cards before Recent or the composer. */
+@media (max-height: 36rem) {
+  .track {
+    display: none;
+  }
+}

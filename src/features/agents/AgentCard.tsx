@@ -7,8 +7,39 @@ import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import { useAvatarPreview } from "../profiles/use-avatar-preview";
 import { ProfileBackdrop } from "../profiles/ProfileBackdrop";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
+import type { Agent, RegisteredAgentType } from "./service";
 import styles from "./AgentCard.module.css";
 import { PackedAgentAvatar } from "./PackedAgentAvatar";
+
+/** The card's detail line: the type's one-line summary of an agent, its
+ * title when it has none, or what keeps the agent from answering. */
+export function agentSummary(
+  agent: Agent,
+  type: RegisteredAgentType | undefined,
+) {
+  return agentProblem(agent, type) ?? typeSummary(agent, type);
+}
+
+/** What keeps an agent from answering here, as its card names it. */
+export function agentProblem(
+  agent: Agent,
+  type: RegisteredAgentType | undefined,
+) {
+  if (agent.place === "elsewhere")
+    return type && !type.remote ? "On another device" : "Harness unavailable";
+  if (agent.unfinished) return "Setup unfinished";
+  if (!type) return "Type unavailable";
+  return undefined;
+}
+
+function typeSummary(agent: Agent, type: RegisteredAgentType | undefined) {
+  if (!type) return "Type unavailable";
+  try {
+    return type.summary?.(agent).trim() || type.title;
+  } catch {
+    return type.title;
+  }
+}
 
 type Portrayed = Readonly<{ name: string; picture?: string | undefined }>;
 
@@ -28,12 +59,15 @@ export function useAgentPortraitSource(agent: Portrayed, community?: string) {
 export function AgentPortrait({
   agent,
   community,
+  still,
 }: {
   agent: Portrayed;
   community?: string | undefined;
+  /** Show a pack avatar's still picture instead of its animation. */
+  still?: boolean | undefined;
 }) {
   const { pack, src } = useAgentPortraitSource(agent, community);
-  if (pack) return <PackedAgentAvatar avatar={pack} />;
+  if (pack && !still) return <PackedAgentAvatar avatar={pack} />;
   return (
     <Avatar
       src={src}
@@ -80,8 +114,11 @@ export function AgentCard({
   onBestieCelebrated,
   children,
   menu,
+  still,
   ...props
 }: Omit<ComponentProps<"div">, "className" | "children"> & {
+  /** Hold the portrait still, as a card set back behind another does. */
+  still?: boolean | undefined;
   /** Marks the explicitly saved Bestie without adding another card action. */
   isBestie?: boolean;
   celebrateBestie?: boolean;
@@ -160,7 +197,7 @@ export function AgentCard({
       )}
       {menu && <div className={styles.menu}>{menu}</div>}
       <span className={styles.portrait} aria-hidden="true">
-        <AgentPortrait agent={agent} community={community} />
+        <AgentPortrait agent={agent} community={community} still={still} />
       </span>
       <span className={styles.identity}>
         <span className={`${styles.name} text-label`}>{agent.name}</span>
@@ -181,9 +218,12 @@ export function AgentCard({
 export function TeamCard({
   name,
   members,
+  still,
   ...props
 }: Omit<ComponentProps<typeof SurfaceButton>, "className" | "children"> & {
   name: string;
+  /** Hold the portraits still, as a card set back behind another does. */
+  still?: boolean | undefined;
   members: readonly (Portrayed & { community?: string | undefined })[];
 }) {
   return (
@@ -192,7 +232,11 @@ export function TeamCard({
         {members.slice(0, 3).map((member, index) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: members may share names; order is stable.
           <span key={index} className={styles.crewPortrait}>
-            <AgentPortrait agent={member} community={member.community} />
+            <AgentPortrait
+              agent={member}
+              community={member.community}
+              still={still}
+            />
           </span>
         ))}
       </span>

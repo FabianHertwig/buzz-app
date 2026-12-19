@@ -58,7 +58,7 @@
   min-width: 0;
   max-width: 100%;
 }
-.card:is([role="option"], [role="gridcell"]) {
+.card:is([role="option"], [role="gridcell"], [role="button"]) {
   cursor: pointer;
 }
 /* While a save is pending the selection stays, so the other cards grey as
