@@ -45,12 +45,21 @@ function setup(available = true) {
   ];
   const rosterGate = deferred<ReturnType<typeof roster>>();
   const read = vi.fn(() => rosterGate.promise);
+  // Retry confirms with the writer's answer.
+  const readRemote = vi.fn(
+    (_filters: unknown, _options: unknown) => rosterGate.promise,
+  );
   let connection = {
     status: "ready",
     generation: 1,
     scope: `${origin}:${viewer}`,
     viewer,
-    session: { relayAuthor: authority, read, subscribeLive: () => () => {} },
+    session: {
+      relayAuthor: authority,
+      read,
+      readRemote,
+      subscribeLive: () => () => {},
+    },
   } as unknown as RelaySnapshot;
   let client = { status: "ready", selected: origin, viewer } as ClientSnapshot;
   const relayListeners = new Set<() => void>();
@@ -83,6 +92,7 @@ function setup(available = true) {
   return {
     access,
     read,
+    readRemote,
     request,
     discover,
     roster,
@@ -133,9 +143,13 @@ it("keeps roster failures distinct from denial and recovers on retry", async () 
     expect(f.access.status("buzz.moderation")).toBe("error"),
   );
   const retry = deferred<ReturnType<typeof f.roster>>();
-  f.read.mockReturnValueOnce(retry.promise);
+  f.readRemote.mockReturnValueOnce(retry.promise);
   f.access.retry("buzz.moderation");
   expect(f.access.status("buzz.moderation")).toBe("checking");
+  expect(f.readRemote).toHaveBeenCalledWith(
+    [{ kinds: [13534], authors: [authority], limit: 1, consistency: "strong" }],
+    expect.anything(),
+  );
   retry.resolve(f.roster("member"));
   await vi.waitFor(() =>
     expect(f.access.status("buzz.moderation")).toBe("denied"),
