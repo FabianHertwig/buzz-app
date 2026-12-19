@@ -129,6 +129,8 @@ function relay(
       return () => live.delete(listener);
     },
     read,
+    // Writer confirmations: the same scripted answers, without live merging.
+    readRemote: read,
     viewer,
     // The real sizing rewrite behind a pass-through proxy, as the session applies it.
     media: (url: string, size?: "small") =>
@@ -593,7 +595,10 @@ it("locks sharing tabs after an accepted add whose refresh fails", async () => {
   await user.click(screen.getByRole("tab", { name: "Add directly" }));
   expect(calls.filter((c) => c.route === "member")).toHaveLength(1);
   expect(calls.filter((c) => c.route === "invite")).toHaveLength(1);
-  // Read-only recovery inside the modal re-enables new writes.
+  // Read-only recovery re-enables new writes once the roster shows the addition.
+  read.mockResolvedValue([
+    snapshot([...roster, ["member", "3".repeat(64), "member"]]),
+  ]);
   await user.click(within(dialog).getByRole("button", { name: "Retry" }));
   await waitFor(() =>
     expect(

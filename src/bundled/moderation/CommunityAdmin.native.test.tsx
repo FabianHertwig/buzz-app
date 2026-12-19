@@ -139,6 +139,7 @@ function relay(viewer: string) {
   const session = {
     relayAuthor: relayKey,
     read,
+    readRemote: read,
     subscribeLive: (
       listener: (batch: { events: ReturnType<typeof snapshot>[] }) => void,
     ) => {

@@ -132,6 +132,23 @@ export function pastedInviteCode(
   return { code: link.code };
 }
 
+/** Whether a roster shows `change` applied. */
+export function reflects(change: MemberChange) {
+  return (members: readonly Member[]) => {
+    const member = members.find(({ pubkey }) => pubkey === change.pubkey);
+    switch (change.action) {
+      case "remove":
+        return !member;
+      case "grant":
+        return (
+          !!member && member.grants.includes(change.grant) === change.enabled
+        );
+      default:
+        return member?.role === change.role;
+    }
+  };
+}
+
 export async function changeMember(community: string, change: MemberChange) {
   const receipt = await communityRequest<{
     accepted?: boolean;

@@ -35,7 +35,12 @@ export function createCommunityMembership(relay: RelayData) {
   let latestRoster: EventData | undefined;
   let controller: AbortController | undefined;
   let explicitRefresh = false;
-  // A live (not replayed) roster arrived during the current explicit refresh.
+  // An accepted change no roster has shown yet, kept for its community until
+  // the writer or a live roster reflects it.
+  let expected:
+    | { scope: string; reflects: (members: readonly Member[]) => boolean }
+    | undefined;
+  // A live (not replayed) roster arrived during the current confirmation.
   let liveConfirmed = false;
   let disposed = false;
   let demands = 0;
@@ -56,8 +61,15 @@ export function createCommunityMembership(relay: RelayData) {
       stopLive = undefined;
       value = initial;
       latestRoster = undefined;
+      if (connection.status === "ready" && expected?.scope !== connection.scope)
+        expected = undefined;
     }
     return connection;
+  };
+  /** Settles the expected change against `members`; true once nothing is outstanding. */
+  const settled = (members: readonly Member[] | null) => {
+    if (expected && members && expected.reflects(members)) expected = undefined;
+    return !expected;
   };
   const publishRoster = (
     event: EventData | undefined,
@@ -77,7 +89,7 @@ export function createCommunityMembership(relay: RelayData) {
       ...(error ? { error } : {}),
     });
   };
-  const load = async (fresh: boolean, reacquired = false, retry = false) => {
+  const load = async (refresh: boolean, reacquired = false, retry = false) => {
     const connection = current();
     if (
       disposed ||
@@ -87,6 +99,8 @@ export function createCommunityMembership(relay: RelayData) {
     )
       return;
     const viewer = connection.viewer;
+    // An outstanding change is confirmed by the writer, whoever asks to load.
+    const fresh = refresh || !!expected;
     if (demands && !stopLive) {
       const session = connection.session;
       const subscribedKey = key;
@@ -108,12 +122,14 @@ export function createCommunityMembership(relay: RelayData) {
             return;
           // Replayed history shows a newer roster but confirms no write.
           if (!replay) liveConfirmed = true;
+          const confirmed =
+            !replay && settled(membersFromSnapshot(latest, author));
           publishRoster(
             latest,
             author,
             viewer,
             explicitRefresh && value.refreshing,
-            replay ? value.error : undefined,
+            confirmed ? undefined : value.error,
           );
         },
         { replay: true },
@@ -143,24 +159,27 @@ export function createCommunityMembership(relay: RelayData) {
       if (!community) throw new Error("Choose a connected community");
       const author = connection.session.relayAuthor;
       if (!author) throw new Error("Community authority unavailable");
-      // Confirming a change reads the writer: a replica can still serve the
-      // roster from before it.
-      const events = await connection.session.read(
-        [
-          {
-            kinds: [MEMBERSHIP_KIND],
-            authors: [author],
-            limit: 1,
-            ...(fresh ? { consistency: "strong" as const } : {}),
-          },
-        ],
-        { fresh: true, signal: owner.signal },
-      );
+      const filter = {
+        kinds: [MEMBERSHIP_KIND],
+        authors: [author],
+        limit: 1,
+      };
+      const settings = { fresh: true, signal: owner.signal };
+      // Confirming a change reads only the writer's answer: a replica can
+      // still serve the roster from before it, and live history merged into
+      // a page confirms nothing.
+      const events = fresh
+        ? await connection.session.readRemote(
+            [{ ...filter, consistency: "strong" }],
+            settings,
+          )
+        : await connection.session.read([filter], settings);
       if (owner.signal.aborted || capturedKey !== key) return;
       const latest = [...events].sort(newestFirst)[0];
       if (latestRoster && (!latest || newestFirst(latest, latestRoster) > 0)) {
-        // An explicit refresh that saw nothing newer can't confirm a change.
-        const unconfirmed = fresh && !liveConfirmed;
+        // A confirmation that saw no roster at least as new holds the change.
+        const unconfirmed =
+          fresh && (!liveConfirmed || !settled(value.members));
         publish({
           ...value,
           refreshing: false,
@@ -168,7 +187,14 @@ export function createCommunityMembership(relay: RelayData) {
         });
         return;
       }
-      publishRoster(latest, author, viewer);
+      const members = latest ? membersFromSnapshot(latest, author) : null;
+      publishRoster(
+        latest,
+        author,
+        viewer,
+        false,
+        fresh && !settled(members) ? UNCONFIRMED : undefined,
+      );
     } catch (reason) {
       if (owner.signal.aborted || capturedKey !== key || disposed) return;
       if (
@@ -218,7 +244,12 @@ export function createCommunityMembership(relay: RelayData) {
         }
       };
     },
-    refresh: () => load(true),
+    /** Reads the writer; with `reflects`, until a roster shows that accepted change. */
+    refresh(reflects?: (members: readonly Member[]) => boolean) {
+      const scope = current().scope;
+      if (reflects && scope) expected = { scope, reflects };
+      return load(true);
+    },
     dispose() {
       disposed = true;
       stop();

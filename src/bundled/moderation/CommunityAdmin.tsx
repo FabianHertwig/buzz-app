@@ -49,6 +49,7 @@ import {
   allowedActions,
   changeMember,
   MAINTAINER,
+  reflects,
   mintInvite,
   type Action,
   type Member,
@@ -236,8 +237,8 @@ function Members({
         throw reason;
       }
       setNotice("Change accepted by the relay.");
-      // Stay busy until the shared roster reflects the write, so no stale row acts.
-      await refresh();
+      // Stay busy until the writer's roster reflects the change, so no stale row acts.
+      await refresh(reflects(change));
     } finally {
       setBusy(false);
     }

@@ -1,5 +1,12 @@
 import { expect, it, vi } from "vitest";
 import type { RelayData } from "../../features/relay/service";
+import { createRelaySession } from "../../features/relay/session";
+import type { LiveCallbacks } from "../../features/relay/live";
+import {
+  keypair,
+  scriptedTransport,
+  signed,
+} from "../../features/relay/testing";
 import { createCommunityMembership, canManageMembership } from "./membership";
 
 const relayKey = "f".repeat(64);
@@ -33,6 +40,7 @@ function setup(role: "owner" | "admin" | "member") {
     session: {
       relayAuthor: relayKey,
       read,
+      readRemote: read,
       subscribeLive(
         listener: (batch: {
           events: ReturnType<typeof roster>[];
@@ -268,6 +276,69 @@ it.each([
   },
 );
 
+it.each([
+  ["pending", false],
+  ["failed", true],
+])(
+  "keeps an accepted change held when Settings reopens with its writer read %s",
+  async (_, failed) => {
+    const { membership, read } = setup("owner");
+    let release = membership.ensure();
+    await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+    const promoted = (members: readonly { role: string }[]) =>
+      members.some(({ role }) => role === "admin");
+    const strong = [
+      { kinds: [13534], authors: [relayKey], limit: 1, consistency: "strong" },
+    ];
+    if (failed) read.mockRejectedValueOnce(new Error("relay unavailable"));
+    else read.mockImplementationOnce(() => new Promise(() => {}));
+    const confirming = membership.refresh(promoted);
+    if (failed) await confirming;
+    expect(
+      membership.snapshot().error !== undefined ||
+        membership.snapshot().refreshing,
+    ).toBe(true);
+    // Settings closes, then reopens after the last consumer released it.
+    release();
+    // A replica would still serve the roster from before the change.
+    read.mockResolvedValueOnce([roster("owner", 1)]);
+    release = membership.ensure();
+    await vi.waitFor(() =>
+      expect(membership.snapshot().refreshing).toBe(false),
+    );
+    expect(read).toHaveBeenLastCalledWith(strong, expect.anything());
+    expect(membership.snapshot()).toMatchObject({
+      role: "owner",
+      error:
+        "Could not load members: the relay did not return the current list",
+    });
+    // Retry keeps waiting for the writer to show the change.
+    read.mockResolvedValueOnce([roster("owner", 1)]);
+    await membership.refresh();
+    expect(membership.snapshot().error).toBeDefined();
+    read.mockResolvedValueOnce([roster("admin", 2)]);
+    await membership.refresh();
+    expect(membership.snapshot()).toMatchObject({
+      role: "admin",
+      refreshing: false,
+    });
+    expect(membership.snapshot().error).toBeUndefined();
+    // Once confirmed, an ordinary reopen reads as usual.
+    release();
+    release = membership.ensure();
+    await vi.waitFor(() =>
+      expect(membership.snapshot().refreshing).toBe(false),
+    );
+    expect(read).toHaveBeenLastCalledWith(
+      [{ kinds: [13534], authors: [relayKey], limit: 1 }],
+      expect.anything(),
+    );
+    release();
+    membership.dispose();
+    vi.unstubAllGlobals();
+  },
+);
+
 it("marks an explicit refresh that returns no newer roster as unconfirmed until a read succeeds", async () => {
   const { membership, live, read } = setup("owner");
   const release = membership.ensure();
@@ -371,4 +442,81 @@ it("keeps a newer roster read when an older replay arrives first", async () => {
   expect(membership.snapshot().refreshing).toBe(false);
   release();
   membership.dispose();
+});
+
+it("confirms a change only from the writer's answer, not live history merged during it", async () => {
+  const viewerKey = keypair();
+  const relay = keypair();
+  const wire = scriptedTransport(viewerKey.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    ...wire.transport,
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  live.state({ status: "connected", routes: [] });
+  const before = signed(relay, {
+    kind: 13534,
+    created_at: 1,
+    content: "",
+    tags: [
+      ["member", viewerKey.pubkey, "owner"],
+      ["member", "b".repeat(64), "member"],
+    ],
+  });
+  const membership = createCommunityMembership({
+    snapshot: () => ({
+      status: "ready",
+      generation: 1,
+      scope: `https://primary.example:${viewerKey.pubkey}`,
+      viewer: viewerKey.pubkey,
+      session: owner.session,
+    }),
+    subscribe: () => () => {},
+  } as unknown as RelayData);
+  const release = membership.ensure();
+  await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
+  wire.next().respond([before]);
+  await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+
+  const confirming = membership.refresh((members) =>
+    members.some(
+      ({ pubkey, role }) => pubkey === "b".repeat(64) && role === "admin",
+    ),
+  );
+  await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
+  const read = wire.next();
+  expect(read.filters).toEqual([
+    {
+      kinds: [13534],
+      authors: [relay.pubkey],
+      limit: 1,
+      consistency: "strong",
+    },
+  ]);
+  // The pre-change roster replays while the writer is still answering.
+  live.receive([before], { phase: "replay" });
+  read.respond([]);
+  await confirming;
+  expect(membership.snapshot()).toMatchObject({
+    role: "owner",
+    refreshing: false,
+    error: "Could not load members: the relay did not return the current list",
+  });
+  // A plain Retry stays held while the writer answers with nothing, even when
+  // the pre-change roster is delivered again meanwhile.
+  const retry = membership.refresh();
+  await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
+  const again = wire.next();
+  live.receive([before], { phase: "live" });
+  again.respond([]);
+  await retry;
+  expect(membership.snapshot().error).toBe(
+    "Could not load members: the relay did not return the current list",
+  );
+  release();
+  membership.dispose();
+  owner.dispose();
 });
