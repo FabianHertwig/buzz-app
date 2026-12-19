@@ -15,7 +15,9 @@ import {
 import {
   AgentCard,
   TeamCard,
-  agentProblem,
+  type AgentProblem,
+  agentProblemOf,
+  agentProblemSentence,
   agentSummary,
 } from "../../features/agents/AgentCard";
 import { useAgentsSnapshot } from "../../features/agents/react";
@@ -51,10 +53,16 @@ export type IntroCard =
         /** The model, or what keeps it from answering, as the Agents page
          * says it. Absent for an agent that isn't the viewer's. */
         detail?: string | undefined;
-        problem?: string | undefined;
+        problem?: AgentProblem | undefined;
         /** Its setup can be finished from here. */
         unfinished?: boolean | undefined;
       }>);
+
+/** Only what stops an agent answering marks its card here: one on another
+ * computer may be answering fine from there. */
+function blocking(problem: AgentProblem | undefined) {
+  return problem === "elsewhere" ? undefined : problem;
+}
 
 const noTypes: readonly RegisteredAgentType[] = [];
 const noSubscribe = () => () => {};
@@ -104,7 +112,7 @@ export function useAgentDmCards(
         picture: own.picture ?? profile?.picture,
         community: own.relay || undefined,
         detail: agentSummary(own, type),
-        problem: agentProblem(own, type),
+        problem: blocking(agentProblemOf(own, type)),
         unfinished: !!own.unfinished && own.place !== "elsewhere",
       };
     });
@@ -177,8 +185,16 @@ export function AgentCardCarousel({
   const onPointerMove = (event: PointerEvent) => {
     const start = drag.current;
     if (!start) return;
+    // Released somewhere the track didn't hear it: the drag is over.
+    if (!(event.buttons & 1)) {
+      onPointerUp();
+      return;
+    }
     const dx = event.clientX - start.x;
     if (Math.abs(dx) < SWIPE) return;
+    // Once it's a drag, the track keeps the pointer until release, wherever
+    // that happens. Not before, so a plain click still reaches its card.
+    if (!start.moved) event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = { x: event.clientX, moved: true };
     dragged.current = true;
     move(dx < 0 ? 1 : -1);
@@ -223,6 +239,7 @@ export function AgentCardCarousel({
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
       onPointerCancel={onPointerUp}
+      onLostPointerCapture={onPointerUp}
     >
       {cards.map((card, index) => {
         const offset = index - front;
@@ -376,6 +393,8 @@ export function AgentProblemLine({
   onFinish: (pubkey: string) => void;
 }) {
   if (card?.kind !== "agent" || !card.problem) return null;
+  const sentence = agentProblemSentence(card.name, card.problem);
+  if (!sentence) return null;
   return (
     <p className={`${styles.problem} text-caption`}>
       <WarningCircleIcon
@@ -383,9 +402,7 @@ export function AgentProblemLine({
         className="text-warning"
         aria-hidden="true"
       />
-      <span>
-        {card.name}: {card.problem}
-      </span>
+      <span>{sentence}</span>
       {card.unfinished && (
         <Button
           size="inline"

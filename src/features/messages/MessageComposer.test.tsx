@@ -16394,6 +16394,24 @@ it("does not take focus when a default recipient arrives after mount", () => {
   }
 });
 
+it("addresses the agent brought to the front of a team chat, and keeps typed text", () => {
+  const h = mount();
+  expect(h.input()).toHaveValue("");
+  h.retarget({ defaultMention: first });
+  expect(h.input()).toHaveValue(`@${first.name} `);
+  expect(h.commands().recipients).toEqual([first]);
+  h.retarget({ defaultMention: second });
+  expect(h.input()).toHaveValue(`@${second.name} `);
+  expect(h.commands().recipients).toEqual([second]);
+  h.retarget({ defaultMention: undefined });
+  expect(h.input()).toHaveValue("");
+  expect(h.commands().recipients).toEqual([]);
+  h.retarget({ defaultMention: first });
+  h.fill(`@${first.name} hello`);
+  h.retarget({ defaultMention: second });
+  expect(h.input()).toHaveValue(`@${first.name} hello`);
+});
+
 it("edits the last message from an untouched automatic tag and restores that tag on cancel", () => {
   const h = mount({ defaultMention: second }, undefined, first.pubkey);
   h.setRows([editableMessage()]);

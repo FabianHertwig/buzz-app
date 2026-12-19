@@ -14,7 +14,9 @@
   overflow-x: clip;
   touch-action: pan-y;
 }
-/* A faded edge, not a hard cut, past the neighbour on each side. */
+/* A faded edge, not a hard cut, over the outer card on each side. The mask
+   is sized to the cards shown (front, a neighbour and an edge card each side)
+   and centered, so the fade lands on the outer cards at any pane width. */
 .track[data-many] {
   mask-image: linear-gradient(
     to right,
@@ -23,6 +25,9 @@
     black 80%,
     transparent
   );
+  mask-size: calc(var(--slot-width) * 4.1) 100%;
+  mask-position: center;
+  mask-repeat: no-repeat;
   perspective: 60rem;
 }
 .slot {

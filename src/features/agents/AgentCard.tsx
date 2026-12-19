@@ -20,16 +20,50 @@ export function agentSummary(
   return agentProblem(agent, type) ?? typeSummary(agent, type);
 }
 
-/** What keeps an agent from answering here, as its card names it. */
+const problems = {
+  // Not a fault: it may be answering from the other computer.
+  elsewhere: { label: "On another device", sentence: undefined },
+  harness: {
+    label: "Harness unavailable",
+    sentence: (name: string) => `${name}’s harness isn’t available`,
+  },
+  unfinished: {
+    label: "Setup unfinished",
+    sentence: (name: string) => `${name}’s setup isn’t finished`,
+  },
+  type: {
+    label: "Type unavailable",
+    sentence: (name: string) => `${name}’s type isn’t available`,
+  },
+} as const;
+
+export type AgentProblem = keyof typeof problems;
+
+/** What keeps an agent from answering here. */
+export function agentProblemOf(
+  agent: Agent,
+  type: RegisteredAgentType | undefined,
+): AgentProblem | undefined {
+  if (agent.place === "elsewhere")
+    return type && !type.remote ? "elsewhere" : "harness";
+  if (agent.unfinished) return "unfinished";
+  if (!type) return "type";
+  return undefined;
+}
+
+/** The problem as its card names it. */
 export function agentProblem(
   agent: Agent,
   type: RegisteredAgentType | undefined,
 ) {
-  if (agent.place === "elsewhere")
-    return type && !type.remote ? "On another device" : "Harness unavailable";
-  if (agent.unfinished) return "Setup unfinished";
-  if (!type) return "Type unavailable";
-  return undefined;
+  const problem = agentProblemOf(agent, type);
+  return problem && problems[problem].label;
+}
+
+/** What keeps the agent from answering, as a sentence about it. Undefined
+ * when it may be answering fine from elsewhere. */
+export function agentProblemSentence(name: string, problem: AgentProblem) {
+  return problems[problem].sentence?.(name);
 }
 
 function typeSummary(agent: Agent, type: RegisteredAgentType | undefined) {
