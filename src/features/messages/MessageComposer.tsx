@@ -108,6 +108,9 @@ import {
 import { rememberAgentsPreference } from "./mention-preferences";
 import { useSendWithModEnterPreference } from "./send-key-preference";
 import { useEditWithUpArrowPreference } from "./edit-key-preference";
+import { useComposerVimModePreference } from "./vim-mode-preference";
+import type { VimMode, VimState } from "./composer-vim";
+import { Badge, type BadgeTone } from "../../shared/design-system/ui/Badge";
 import { matches } from "../shortcuts/bindings";
 import { isApplePlatform } from "../shortcuts/format";
 import { firstAvailable, useStandingAgents } from "../solo/default-agent";
@@ -1623,6 +1626,8 @@ function Composer({
   );
   const sendWithModEnter = useSendWithModEnterPreference();
   const editWithUpArrow = useEditWithUpArrowPreference();
+  const vimModeEnabled = useComposerVimModePreference();
+  const [vimState, setVimState] = useState<VimState | null>(null);
   const pendingDraftSave = useRef<{
     timer: ReturnType<typeof setTimeout>;
     draft: MentionDraft;
@@ -5750,6 +5755,8 @@ function Composer({
                   if (textChanged && next.text.trim()) notifyTyping();
                 }}
                 onFormatsChange={setActiveFormats}
+                composerInputMode={vimModeEnabled ? "vim" : "standard"}
+                onVimStateChange={setVimState}
                 onEditLink={setLinkEdit}
                 onAnnotationMenu={
                   extensions?.annotators ? setAnnotationMenu : undefined
@@ -5848,7 +5855,7 @@ function Composer({
                   if (completion.keys.current?.(event)) return;
                   // Enter ends an emoticon as Space does, before it sends or
                   // breaks the line; an open completion list keeps Enter above.
-                  if (event.key === "Enter")
+                  if (event.key === "Enter" && !event.defaultPrevented)
                     event.currentTarget.convertEmoticon();
                   if (
                     event.key === "ArrowUp" &&
@@ -5893,6 +5900,7 @@ function Composer({
                   if (
                     !sendWithModEnter &&
                     event.key === "Enter" &&
+                    !event.defaultPrevented &&
                     !event.shiftKey &&
                     !event.altKey &&
                     !event.ctrlKey &&
@@ -6084,6 +6092,41 @@ function Composer({
                       onCheckedChange={setAlsoSendToChannel}
                     />
                   )}
+                  {vimModeEnabled &&
+                    (() => {
+                      const activeVim = vimState ?? {
+                        enabled: true,
+                        mode: "insert" as VimMode,
+                        pending: "",
+                      };
+                      const badge: Record<
+                        VimMode,
+                        { label: string; tone: BadgeTone }
+                      > = {
+                        normal: { label: "NORMAL", tone: "neutral" },
+                        insert: { label: "INSERT", tone: "success" },
+                        visual: { label: "VISUAL", tone: "warning" },
+                        "visual-line": { label: "V-LINE", tone: "warning" },
+                      };
+                      const info = badge[activeVim.mode];
+                      return (
+                        <span
+                          role="status"
+                          aria-label={`Vim mode: ${info.label}`}
+                          data-vim-indicator={activeVim.mode}
+                          className="inline-flex items-center gap-1"
+                        >
+                          {activeVim.pending && (
+                            <span className="font-mono text-caption text-subtle">
+                              {activeVim.pending}
+                            </span>
+                          )}
+                          <Badge size="xs" tone={info.tone}>
+                            {info.label}
+                          </Badge>
+                        </span>
+                      );
+                    })()}
                   <IconButton
                     variant={
                       draft.trim() ||

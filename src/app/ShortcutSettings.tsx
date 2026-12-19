@@ -40,6 +40,7 @@ import {
 import type { PluginManager } from "../plugins/manager";
 import { ownerName } from "../plugins/owner";
 import { editKeyPreference } from "../features/messages/edit-key-preference";
+import { vimModePreference } from "../features/messages/vim-mode-preference";
 
 type Row = Readonly<{
   key: string;
@@ -472,6 +473,12 @@ export function ShortcutSettings({
           label="Edit last message with Up Arrow"
           description="When the composer is empty, Up Arrow edits your most recent editable message instead of selecting messages."
           preference={editKeyPreference}
+        />
+        <MessageKeyPreference
+          title="Composer"
+          label="Vim mode in composer"
+          description="Use Vim Normal, Insert, and Visual modes while drafting messages. Press Escape to switch to Normal mode."
+          preference={vimModePreference}
         />
         {rows.length ? (
           <div className="grid gap-section-gap">

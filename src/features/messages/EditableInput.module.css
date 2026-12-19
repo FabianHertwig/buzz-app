@@ -230,11 +230,25 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   text-decoration: underline dotted;
   text-underline-offset: 3px;
 }
+.input[data-vim-mode="normal"],
+.input[data-vim-mode="visual"],
+.input[data-vim-mode="visual-line"] {
+  caret-color: transparent;
+}
+.vimBlockCursor {
+  background-color: var(--text-standard);
+  color: var(--surface-panel);
+}
+.vimBlockCursorEol {
+  display: inline-block;
+  min-width: 0.6ch;
+}
 
 @media (forced-colors: active) {
   .input::selection,
   .input ::selection,
-  .input[data-selection-inside] .token[data-editor-selected] {
+  .input[data-selection-inside] .token[data-editor-selected],
+  .vimBlockCursor {
     background-color: Highlight;
     color: HighlightText;
   }

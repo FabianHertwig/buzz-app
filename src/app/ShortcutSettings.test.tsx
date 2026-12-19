@@ -28,6 +28,7 @@ import { registerAppShortcuts, registerNavigationShortcuts } from "./shortcuts";
 import { PageSearch, type SearchServices } from "./shell/PageSearch";
 import { setSendWithModEnterPreference } from "../features/messages/send-key-preference";
 import { setEditWithUpArrowPreference } from "../features/messages/edit-key-preference";
+import { setComposerVimModePreference } from "../features/messages/vim-mode-preference";
 
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: vi.fn(() => false) }));
 
@@ -36,6 +37,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   setEditWithUpArrowPreference(false);
   setSendWithModEnterPreference(false);
+  setComposerVimModePreference(false);
   vi.mocked(isTauri).mockReturnValue(false);
   localStorage.clear();
 });
@@ -205,6 +207,7 @@ it("lists live host and plugin shortcuts without search or intro text and follow
     expect(groups).toEqual([
       "Sending messages",
       "Editing messages",
+      "Composer",
       "Buzz",
       "Shortcut counter",
       "Terminal",
@@ -1077,6 +1080,7 @@ it("keeps the host group distinct from a plugin whose manifest id is buzz", asyn
     ).toEqual([
       "Sending messages",
       "Editing messages",
+      "Composer",
       "Buzz",
       "Buzz plugin",
       "Shortcut counter",
@@ -1122,6 +1126,7 @@ it("names a host-owned feature's group and conflict owner from its manifest, and
     ).toEqual([
       "Sending messages",
       "Editing messages",
+      "Composer",
       "Buzz",
       "Emoji",
       "example.unlisted",
@@ -1342,6 +1347,7 @@ it("saves the Up Arrow editing choice and restores it when settings remounts", a
 it.each([
   ["Edit last message with Up Arrow", "buzz-edit-with-up-arrow.v1"],
   ["Require Ctrl+Enter to send", "buzz-send-with-mod-enter.v1"],
+  ["Vim mode in composer", "buzz-composer-vim-mode.v1"],
 ])(
   "keeps %s active on a storage failure and retries saving",
   async (label, key) => {
