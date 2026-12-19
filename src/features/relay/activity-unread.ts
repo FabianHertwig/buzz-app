@@ -543,6 +543,41 @@ class ActivityIntents {
     ];
   }
 
+  /** The channel mark a thread catch-up through `messageId` also owes: the
+   * relay counts an "Also send to channel" reply in the channel, so when the
+   * channel row is unread only for such a reply in this thread, reading the
+   * thread reads the channel through it. Sent only when local evidence holds
+   * nothing else unread in the channel, so the channel's read position never
+   * passes a top-level message the reader has not seen. */
+  broadcastThrough(
+    channelId: string,
+    rootId: string,
+    messageId: string,
+    shown: ReadonlySet<string>,
+  ): ReadIntent[] {
+    const channel: ReadTarget = { kind: "channel", channelId };
+    const row = this.rows.row(channel);
+    const previewId = row?.preview?.id;
+    if (!row?.unread || !previewId) return [];
+    const preview = this.event(previewId);
+    if (
+      !preview ||
+      threadReference(preview)?.rootId !== rootId ||
+      !this.counts(channel, preview) ||
+      !(shown.has(previewId) || this.atOrAbove(previewId, messageId))
+    )
+      return [];
+    const local = this.base.snapshot(channel);
+    if (
+      local.coverage !== "observed" ||
+      local.manual !== "none" ||
+      local.observedCount !== 0 ||
+      local.oldestUnreadId
+    )
+      return [];
+    return this.through(channel, previewId);
+  }
+
   /** Whether the relay counts `event` in `target`'s row: a thread's replies,
    * or a channel's top-level messages and "Also send to channel" replies. */
   private counts(target: ReadTarget, event: RelayEvent) {
@@ -723,10 +758,19 @@ function relayReading(
         const anchors = intents.catchUpAnchors(target, messageId, shown);
         const key = scopeKeyOf(activityTarget(target));
         const sent = caughtUp.get(key);
-        if (rows.listsRead(target) && anchors.every((id) => sent?.has(id)))
+        // Sent only while the channel row is unread, so it needs no dedupe.
+        const channel = root
+          ? intents.broadcastThrough(channelId, root, messageId, shown)
+          : [];
+        if (rows.listsRead(target) && anchors.every((id) => sent?.has(id))) {
+          send(channel);
           return true;
+        }
         caughtUp.set(key, new Set(anchors));
-        send(anchors.flatMap((id) => intents.through(target, id)));
+        send([
+          ...anchors.flatMap((id) => intents.through(target, id)),
+          ...channel,
+        ]);
         return true;
       },
     });

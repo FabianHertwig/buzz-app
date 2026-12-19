@@ -878,11 +878,19 @@ async function arrivalSession(
       activityApi: {
         async request(_path: string, body?: unknown) {
           const intents = (
-            body as { intents: { message_id: string }[] } | undefined
+            body as
+              | {
+                  intents: {
+                    message_id: string;
+                    target: { root_id?: string };
+                  }[];
+                }
+              | undefined
           )?.intents;
           if (intents) {
             marks.push(intents.map((i) => i.message_id));
-            for (const i of intents)
+            // A thread mark reads the thread, never the channel.
+            for (const i of intents.filter((i) => !i.target.root_id))
               through = Math.max(
                 through,
                 arrived.findIndex(({ id }) => id === i.message_id),
@@ -1019,5 +1027,57 @@ it.each([
     await lease(kind === "post" ? next.id : first.id, [first.id, next.id]);
     await vi.advanceTimersByTimeAsync(30_000);
     expect(h.marks).toHaveLength(sent);
+  },
+);
+
+it.each([
+  ["it is the only unread channel message", false],
+  ["an older top-level message is unseen", true],
+] as const)(
+  "an also-sent-to-channel reply read in its thread reads the channel when %s",
+  async (_case, olderUnseen) => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    onTestFinished(() => random.mockRestore());
+    const peer = keypair();
+    const now = Math.floor(Date.now() / 1000);
+    const root = message(peer, CHANNEL, "root", now - 100);
+    const h = await arrivalSession(root, peer);
+    h.session.channels.ensureList();
+    await h.session.unread.ensure();
+    h.receive([root], { phase: "live", channelId: CHANNEL });
+    h.state({ status: "connected", routes: [] });
+    h.established(undefined, { route: "membership", continuous: false });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const lease = async (id: string, shown: string[], rootId?: string) => {
+      const reading = h.session.unread.reading(CHANNEL, rootId);
+      reading.view(shown, () => true);
+      await vi.advanceTimersByTimeAsync(300);
+      await reading.catchUp(id, rootId);
+      reading.dispose();
+    };
+    await lease(root.id, [root.id]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.row()?.unread).toBe(false);
+
+    if (olderUnseen) {
+      const other = message(peer, CHANNEL, "other", now - 50);
+      h.arrived.push(other);
+      h.receive([other], { phase: "live", channelId: CHANNEL });
+    }
+    const reply = message(peer, CHANNEL, "reply", now - 10, [
+      ["e", root.id, "", "reply"],
+      ["broadcast", "1"],
+    ]);
+    h.arrived.push(reply);
+    h.receive([reply], { phase: "live", channelId: CHANNEL });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.row()?.preview?.id).toBe(reply.id);
+    expect(h.row()?.unread).toBe(true);
+
+    // The reader opens the thread alone and stays at its bottom.
+    await lease(reply.id, [root.id, reply.id], root.id);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.row()?.unread).toBe(olderUnseen);
   },
 );
