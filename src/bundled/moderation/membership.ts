@@ -77,7 +77,7 @@ export function createCommunityMembership(relay: RelayData) {
       ...(error ? { error } : {}),
     });
   };
-  const load = async (fresh: boolean, reacquired = false) => {
+  const load = async (fresh: boolean, reacquired = false, retry = false) => {
     const connection = current();
     if (
       disposed ||
@@ -121,6 +121,7 @@ export function createCommunityMembership(relay: RelayData) {
     }
     if (
       !fresh &&
+      !retry &&
       (value.status === "loading" || (value.status === "ready" && !reacquired))
     )
       return;
@@ -176,7 +177,8 @@ export function createCommunityMembership(relay: RelayData) {
         cancellationRetried !== capturedKey
       ) {
         cancellationRetried = capturedKey;
-        return load(true);
+        // Retry the cancelled read as it was: only a refresh confirms a change.
+        return load(fresh, reacquired, true);
       }
       publish({
         status: value.members ? "ready" : "error",

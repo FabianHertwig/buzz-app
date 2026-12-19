@@ -231,6 +231,43 @@ it("keeps an explicit refresh pending when a delayed live roster arrives", async
   membership.dispose();
 });
 
+it.each([
+  ["an ordinary read", false],
+  ["a refresh", true],
+])(
+  "retries %s cancelled by an access change as the same read",
+  async (_, refresh) => {
+    const { membership, read } = setup("owner");
+    const release = membership.ensure();
+    await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+    const cancelled = () =>
+      read.mockRejectedValueOnce(
+        new DOMException("Stale relay read", "AbortError"),
+      );
+    cancelled();
+    if (refresh) await membership.refresh();
+    else {
+      release();
+      membership.ensure();
+    }
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    const filter = {
+      kinds: [13534],
+      authors: [relayKey],
+      limit: 1,
+      ...(refresh ? { consistency: "strong" } : {}),
+    };
+    for (const call of [2, 3])
+      expect(read).toHaveBeenNthCalledWith(call, [filter], expect.anything());
+    await vi.waitFor(() =>
+      expect(membership.snapshot().refreshing).toBe(false),
+    );
+    expect(membership.snapshot().error).toBeUndefined();
+    membership.dispose();
+    vi.unstubAllGlobals();
+  },
+);
+
 it("marks an explicit refresh that returns no newer roster as unconfirmed until a read succeeds", async () => {
   const { membership, live, read } = setup("owner");
   const release = membership.ensure();
