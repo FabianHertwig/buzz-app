@@ -290,7 +290,10 @@ it("admits a conversion only with exactly its own notice", () => {
   expect(() =>
     validateDetailsTemplate({
       ...good.command,
-      content: good.command.content.replace("I changed", "We changed"),
+      content: JSON.stringify({
+        ...JSON.parse(good.command.content),
+        content: `${JSON.parse(good.command.content).content} `,
+      }),
     }),
   ).toThrow();
   // Only a conversion has content.
