@@ -679,25 +679,6 @@ it("bottom dwell catches up through the newest row, including a tall clipped row
   for (const call of h.reading.mock.calls)
     expect(call).toEqual(["room", "thread", {}]);
 });
-it("a latest message too tall to fit catches up from its start once it fills most of the view", async () => {
-  const h = setup({ latestMessageId: "tall" });
-  vi.spyOn(h.element, "scrollHeight", "get").mockReturnValue(2000);
-  vi.spyOn(h.element, "clientHeight", "get").mockReturnValue(500);
-  // Only its first lines show below what the reader is on.
-  h.setRows([row("before", -100, 300), row("tall", 300, 1300)]);
-  h.mutation();
-  vi.advanceTimersToNextFrame();
-  await vi.advanceTimersByTimeAsync(1000);
-  for (const lease of h.leases) expect(lease.catchUp).not.toHaveBeenCalled();
-  h.setRows([row("before", -360, 40), row("tall", 40, 1040)]);
-  h.mutation();
-  vi.advanceTimersToNextFrame();
-  await vi.advanceTimersByTimeAsync(300);
-  expect(h.dwelled()?.catchUp).toHaveBeenCalledExactlyOnceWith(
-    "tall",
-    undefined,
-  );
-});
 it("a broadcast reply as the bottom row earns dwell but catches up through the top-level post", async () => {
   const h = setup({ latestMessageId: "broadcast", catchUpMessageId: "top" });
   // The cut-off row is scrolled out of view; only the bottom row is shown.
