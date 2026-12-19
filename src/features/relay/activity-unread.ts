@@ -511,37 +511,56 @@ class ActivityIntents {
     });
   }
 
-  /** A bottom catch-up: through `messageId`, and through the relay row's
-   * preview when the reader was shown it or it sorts at or above `messageId`.
-   * The relay orders by arrival, not by the timeline's order, and counts an
-   * "Also send to channel" reply in the channel, so the timeline's bottom may
-   * not be the relay's newest message. */
-  catchUp(
+  /** The messages a bottom catch-up reads through: `messageId`, the newest
+   * shown message the relay counts in `target`, and the relay row's preview
+   * when the reader was shown it or it sorts at or above `messageId`. The
+   * relay orders by arrival, not by the timeline's order, and counts an "Also
+   * send to channel" reply in the channel, so the timeline's bottom may not
+   * be the relay's newest message, and a row listed before a replayed message
+   * still previews an older one. */
+  catchUpAnchors(
     target: ReadTarget,
     messageId: string,
     shown: ReadonlySet<string>,
-  ): ReadIntent[] {
+  ): string[] {
     const previewId = this.rows.row(target)?.preview?.id;
-    const anchors =
-      previewId &&
-      previewId !== messageId &&
-      (shown.has(previewId) || this.atOrAbove(previewId, messageId))
-        ? [messageId, previewId]
-        : [messageId];
-    return anchors.flatMap((id) => this.through(target, id));
+    const newest = [...shown]
+      .flatMap((id) => {
+        const found = this.event(id);
+        return found && this.counts(target, found) ? [order(found)] : [];
+      })
+      .sort(compareMessages)
+      .at(-1)?.id;
+    return [
+      ...new Set([
+        messageId,
+        ...(newest ? [newest] : []),
+        ...(previewId &&
+        (shown.has(previewId) || this.atOrAbove(previewId, messageId))
+          ? [previewId]
+          : []),
+      ]),
+    ];
+  }
+
+  /** Whether the relay counts `event` in `target`'s row: a thread's replies,
+   * or a channel's top-level messages and "Also send to channel" replies. */
+  private counts(target: ReadTarget, event: RelayEvent) {
+    if (target.kind === "message" || channelOf(event) !== target.channelId)
+      return false;
+    const rootId = threadReference(event)?.rootId;
+    if (target.kind === "thread") return rootId === target.rootId;
+    return (
+      !rootId ||
+      event.tags.some(([name, value]) => name === "broadcast" && value === "1")
+    );
   }
 
   /** Whether loaded message `id` sorts at or above loaded message `than`. */
   private atOrAbove(id: string, than: string) {
-    const order = (found: RelayEvent | undefined) =>
-      found && {
-        id: found.id,
-        createdAt: found.created_at,
-        createdAtMs: eventMs(found),
-      };
-    const a = order(this.event(id));
-    const b = order(this.event(than));
-    return !!a && !!b && compareMessages(a, b) <= 0;
+    const a = this.event(id);
+    const b = this.event(than);
+    return !!a && !!b && compareMessages(order(a), order(b)) <= 0;
   }
 
   through(target: ReadTarget, messageId: string): ReadIntent[] {
@@ -649,6 +668,13 @@ function rowViews(
   };
 }
 
+/** A message's place in the timeline's order. */
+const order = (event: RelayEvent) => ({
+  id: event.id,
+  createdAt: event.created_at,
+  createdAtMs: eventMs(event),
+});
+
 /** Dwell reads a mention, or a reply that tags you; bottom dwell reads its
  * scope through the message. */
 function relayReading(
@@ -658,6 +684,8 @@ function relayReading(
   send: Send,
   tagsYou: (id: string) => boolean,
 ) {
+  /** The messages each row's last catch-up read through. */
+  const caughtUp = new Map<string, ReadonlySet<string>>();
   return (
     channelId: string,
     rootId?: string,
@@ -687,11 +715,18 @@ function relayReading(
           ? { kind: "thread", channelId, rootId: root }
           : { kind: "channel", channelId };
         // Staying at the bottom catches up again and again. A row the relay
-        // already lists read needs no mark: a mark still held or retrying
-        // shows read meanwhile, and one that fails, or a newer message or
-        // Mark as unread, lists it unread again. Muted rows never list unread.
-        if (rows.listsRead(target)) return true;
-        send(intents.catchUp(target, messageId, shown));
+        // lists read needs no mark through messages already sent for it: a
+        // mark still held or retrying shows read meanwhile, and one that
+        // fails, or Mark as unread, lists it unread again. A message replayed
+        // after a reconnect is not on the row until its next read, so a new
+        // message is always sent. Muted rows never list unread.
+        const anchors = intents.catchUpAnchors(target, messageId, shown);
+        const key = scopeKeyOf(activityTarget(target));
+        const sent = caughtUp.get(key);
+        if (rows.listsRead(target) && anchors.every((id) => sent?.has(id)))
+          return true;
+        caughtUp.set(key, new Set(anchors));
+        send(anchors.flatMap((id) => intents.through(target, id)));
         return true;
       },
     });

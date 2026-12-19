@@ -827,3 +827,193 @@ it("on a relay without /buzz/v1, each confirmed NIP-RS publish refreshes the sha
   expect(publishCount()).toBe(1);
   shadowReports.dispose();
 });
+
+/** A session over a relay that keeps a read position by arrival. */
+async function arrivalSession(
+  first: RelayEvent,
+  peer: ReturnType<typeof keypair>,
+) {
+  const viewer = keypair();
+  const relayKey = keypair();
+  const arrived: RelayEvent[] = [first];
+  const rosterEvents = [
+    roster(relayKey, CHANNEL, [viewer.pubkey, peer.pubkey], 10),
+    metadata(relayKey, CHANNEL, CHANNEL, 10),
+  ];
+  const at = Math.floor(Date.now() / 1000) - 1000;
+  const nipRs = await signReadState(
+    {
+      slot: "a".repeat(32),
+      createdAt: at,
+      blob: { v: 1, client_id: "device-1", contexts: { [CHANNEL]: at } },
+    },
+    viewer.secret,
+    at,
+  );
+  let through = -1;
+  let marker = 0;
+  const marks: string[][] = [];
+  const row = () => {
+    const newest = arrived.at(-1) as RelayEvent;
+    return conversationRow(CHANNEL, {
+      unread: through < arrived.length - 1,
+      preview: newest.id,
+    });
+  };
+  let receive!: (e: readonly RelayEvent[], p?: LiveProvenance) => void;
+  let established!: LiveCallbacks["established"];
+  let state!: LiveCallbacks["state"];
+  let journal: ReadJournal | undefined;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relayKey.pubkey,
+      query: async (filters: { kinds?: number[] }[]) => {
+        const kinds = filters.flatMap((f) => f.kinds ?? []);
+        if (kinds.includes(30078)) return [nipRs];
+        if (kinds.includes(39002) || kinds.includes(39000)) return rosterEvents;
+        return [];
+      },
+      media: () => undefined,
+      activityApi: {
+        async request(_path: string, body?: unknown) {
+          const intents = (
+            body as { intents: { message_id: string }[] } | undefined
+          )?.intents;
+          if (intents) {
+            marks.push(intents.map((i) => i.message_id));
+            for (const i of intents)
+              through = Math.max(
+                through,
+                arrived.findIndex(({ id }) => id === i.message_id),
+              );
+            return Response.json({
+              outcomes: intents.map(() => ({ status: "applied" })),
+              rows: [row()],
+            });
+          }
+          return Response.json({
+            rows: [row()],
+            totals: totals(),
+            next: null,
+            marker: `100.${++marker}`,
+          });
+        },
+      },
+      readState: {
+        decode: async (events: readonly RelayEvent[]) =>
+          decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async () => {},
+      },
+      subscribe(callbacks: LiveCallbacks) {
+        receive = callbacks.receive;
+        established = callbacks.established;
+        state = callbacks.state;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    } as never,
+    {
+      readStateFloor: () => 0,
+      activityStorage: memoryStorage(undefined, {
+        v: 1,
+        carried: true,
+        mutesMoved: true,
+      }),
+      activityMode: "on" as const,
+      readPublisherLock: async (_s: unknown, work: () => unknown) => work(),
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        async update(change: (j: unknown) => unknown) {
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+        close() {},
+      },
+    } as never,
+  );
+  owners.push(owner);
+  receive(rosterEvents);
+  return {
+    session: owner.session,
+    arrived,
+    marks,
+    receive,
+    established,
+    state,
+    row: () =>
+      [...(owner.session.relayActivity?.snapshot().rows.values() ?? [])][0],
+  };
+}
+
+it.each([
+  ["live", "post"],
+  ["replay", "post"],
+  ["live", "also sent to channel"],
+  ["replay", "also sent to channel"],
+] as const)(
+  "a message read at the bottom is marked read on the relay (%s, %s)",
+  async (phase, kind) => {
+    vi.useFakeTimers();
+    const peer = keypair();
+    const now = Math.floor(Date.now() / 1000);
+    const first = message(peer, CHANNEL, "first", now - 100);
+    const h = await arrivalSession(first, peer);
+    h.session.channels.ensureList();
+    await h.session.unread.ensure();
+    h.receive([first], { phase: "live", channelId: CHANNEL });
+    h.state({ status: "connected", routes: [] });
+    h.established(undefined, { route: "membership", continuous: false });
+    await vi.advanceTimersByTimeAsync(20_000);
+    const lease = async (id: string, shown = [id]) => {
+      const reading = h.session.unread.reading(CHANNEL);
+      reading.view(shown, () => true);
+      await vi.advanceTimersByTimeAsync(300);
+      const read = await reading.catchUp(id);
+      await reading.observe(shown);
+      reading.dispose();
+      return read;
+    };
+    await lease(first.id);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.row()?.unread).toBe(false);
+
+    // The next message arrives while the reader sits at the bottom.
+    const next = message(
+      peer,
+      CHANNEL,
+      "next",
+      now - 10,
+      kind === "post"
+        ? []
+        : [
+            ["e", first.id, "", "reply"],
+            ["broadcast", "1"],
+          ],
+    );
+    h.arrived.push(next);
+    if (phase === "replay") {
+      h.state({ status: "retrying", routes: [] });
+      h.state({ status: "connected", routes: [] });
+    }
+    h.receive([next], { phase, channelId: CHANNEL });
+    if (phase === "replay")
+      h.established(undefined, { route: "membership", continuous: true });
+    // Its row mounts, so the timeline dwells once. Nothing else moves.
+    // The channel's catch-up message is its newest top-level post.
+    const read = await lease(kind === "post" ? next.id : first.id, [
+      first.id,
+      next.id,
+    ]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(read).toBe(true);
+    expect(h.row()?.preview?.id).toBe(next.id);
+    expect(h.row()?.unread).toBe(false);
+    // Staying at the bottom sends no more marks.
+    const sent = h.marks.length;
+    await lease(kind === "post" ? next.id : first.id, [first.id, next.id]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.marks).toHaveLength(sent);
+  },
+);
