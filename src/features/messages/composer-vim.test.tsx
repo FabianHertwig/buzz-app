@@ -580,6 +580,20 @@ describe("composer Vim mode", () => {
     expect(received.at(-1)).toEqual({ key: "Enter", defaultPrevented: false });
   });
 
+  it("collapses forward characterwise Visual selection onto the active character on Escape", () => {
+    const ed = mountVimEditor("abc");
+    ed.setRange(0);
+    ed.press("Escape");
+
+    // v selects "a", l extends to "b", Escape lands on "b", x deletes "b" -> "ac"
+    ed.press("v");
+    ed.press("l");
+    ed.press("Escape");
+    expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
+    ed.press("x");
+    expect(ed.text()).toBe("ac");
+  });
+
   it("persists the Vim mode preference in localStorage and defaults to off", () => {
     expect(composerVimModePreference()).toBe(false);
     expect(setComposerVimModePreference(true)).toBeNull();

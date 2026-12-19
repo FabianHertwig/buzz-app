@@ -1766,10 +1766,15 @@ export function createComposerVimPlugin(
       if (options.isPopupOpen()) return false;
 
       if (pluginState.mode === "visual" || pluginState.mode === "visual-line") {
-        const clamped = clampNormalPos(
-          view.state.doc,
-          view.state.selection.head,
-        );
+        const activeHead =
+          pluginState.mode === "visual" &&
+          view.state.selection.head > view.state.selection.anchor
+            ? Math.max(
+                view.state.selection.anchor,
+                view.state.selection.head - 1,
+              )
+            : view.state.selection.head;
+        const clamped = clampNormalPos(view.state.doc, activeHead);
         dispatchPatch(
           view,
           view.state.tr.setSelection(
