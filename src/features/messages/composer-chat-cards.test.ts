@@ -190,3 +190,36 @@ it.each([
     ).toBe(composerMarkdown(restored));
   },
 );
+
+describe("plugin chips", () => {
+  const chip = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Plan",
+    owner: "test/fixture",
+    items: [{ id: "ship", text: "Ship it" }],
+  };
+  it("keeps the chip row when restoring legacy chat attachments", () => {
+    const restored = restoreChatLinks(
+      mentionDraft({
+        text: "Saved",
+        recipients: [],
+        chatCards: [link],
+        chips: [chip],
+      }),
+    );
+    expect(restored.chatCards).toBeUndefined();
+    expect(restored.chips).toEqual([chip]);
+    expect(mentionDraft(JSON.parse(JSON.stringify(restored))).chips).toEqual([
+      chip,
+    ]);
+  });
+  it("keeps the chip row when staging chat cards", () => {
+    const staged = stageChatCards(
+      mentionDraft({ text: link, recipients: [], chips: [chip] }),
+      [],
+    );
+    expect(staged.chatCards).toEqual([link]);
+    expect(staged.chips).toEqual([chip]);
+  });
+});

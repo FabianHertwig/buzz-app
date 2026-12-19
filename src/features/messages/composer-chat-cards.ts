@@ -74,6 +74,7 @@ export function stageChatCards(
   return {
     ...projectComposerDocument(tr.doc).draft,
     ...(draft.gifs ? { gifs: draft.gifs } : {}),
+    ...(draft.chips ? { chips: draft.chips } : {}),
     chatCards: [
       ...new Set([
         ...(draft.chatCards ?? []),
@@ -116,5 +117,6 @@ export function restoreChatLinks(draft: MentionDraft): MentionDraft {
     ...projectComposerDocument(doc).draft,
     ...(draft.forward !== undefined ? { forward: draft.forward } : {}),
     ...(draft.gifs ? { gifs: draft.gifs } : {}),
+    ...(draft.chips ? { chips: draft.chips } : {}),
   };
 }

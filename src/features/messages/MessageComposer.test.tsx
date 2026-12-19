@@ -1040,6 +1040,27 @@ it("carries held text into a saved draft with text and a plugin chip, keeping bo
   });
 });
 
+it("keeps a saved draft's plugin chips when its older chat card is restored, through an edit and a reopen", () => {
+  const link = "[Session: PR 45 fixes](buzz://channel/session-id)";
+  writeView("scope", "draft:channel", {
+    text: "Saved words",
+    recipients: [],
+    chatCards: [link],
+    chips: [heldPlan],
+  });
+  const c = mount();
+  expect(c.input().value).toContain(link);
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+  fillComposer(c.input(), `${c.input().value} more`);
+  saveInFocus(c.input());
+  expect(readView("scope", "draft:channel", null)).toMatchObject({
+    chips: [heldPlan],
+  });
+  c.remount();
+  expect(c.input().value).toContain("more");
+  expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+});
+
 it("never takes a saved draft holding only a plugin chip as untouched when held text arrives", () => {
   writeView("scope", "draft:channel", {
     text: "",
