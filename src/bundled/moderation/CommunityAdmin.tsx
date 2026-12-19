@@ -238,7 +238,7 @@ function Members({
       }
       setNotice("Change accepted by the relay.");
       // Stay busy until the writer's roster reflects the change, so no stale row acts.
-      await refresh(reflects(change));
+      await refresh(reflects(change), community);
     } finally {
       setBusy(false);
     }

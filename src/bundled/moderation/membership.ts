@@ -35,11 +35,9 @@ export function createCommunityMembership(relay: RelayData) {
   let latestRoster: EventData | undefined;
   let controller: AbortController | undefined;
   let explicitRefresh = false;
-  // An accepted change no roster has shown yet, kept for its community until
-  // the writer or a live roster reflects it.
-  let expected:
-    | { scope: string; reflects: (members: readonly Member[]) => boolean }
-    | undefined;
+  // Accepted changes the writer has not shown yet, by the community that
+  // received each command.
+  const expected = new Map<string, (members: readonly Member[]) => boolean>();
   // A live (not replayed) roster arrived during the current confirmation.
   let liveConfirmed = false;
   let disposed = false;
@@ -61,15 +59,15 @@ export function createCommunityMembership(relay: RelayData) {
       stopLive = undefined;
       value = initial;
       latestRoster = undefined;
-      if (connection.status === "ready" && expected?.scope !== connection.scope)
-        expected = undefined;
     }
     return connection;
   };
-  /** Settles the expected change against `members`; true once nothing is outstanding. */
-  const settled = (members: readonly Member[] | null) => {
-    if (expected && members && expected.reflects(members)) expected = undefined;
-    return !expected;
+  /** Settles `community`'s change against the writer's `members`; true once
+   * nothing is outstanding there. */
+  const settled = (community: string, members: readonly Member[] | null) => {
+    const reflects = expected.get(community);
+    if (reflects && members && reflects(members)) expected.delete(community);
+    return !expected.has(community);
   };
   const publishRoster = (
     event: EventData | undefined,
@@ -99,8 +97,9 @@ export function createCommunityMembership(relay: RelayData) {
     )
       return;
     const viewer = connection.viewer;
+    const community = communityFromScope(connection.scope);
     // An outstanding change is confirmed by the writer, whoever asks to load.
-    const fresh = refresh || !!expected;
+    const fresh = refresh || (!!community && expected.has(community));
     if (demands && !stopLive) {
       const session = connection.session;
       const subscribedKey = key;
@@ -120,10 +119,10 @@ export function createCommunityMembership(relay: RelayData) {
             (latestRoster && newestFirst(latest, latestRoster) >= 0)
           )
             return;
-          // Replayed history shows a newer roster but confirms no write.
+          // Replayed history shows a newer roster but confirms no write, and
+          // only the writer confirms an accepted change.
           if (!replay) liveConfirmed = true;
-          const confirmed =
-            !replay && settled(membersFromSnapshot(latest, author));
+          const confirmed = !replay && !(community && expected.has(community));
           publishRoster(
             latest,
             author,
@@ -155,7 +154,6 @@ export function createCommunityMembership(relay: RelayData) {
       refreshing: true,
     });
     try {
-      const community = communityFromScope(connection.scope);
       if (!community) throw new Error("Choose a connected community");
       const author = connection.session.relayAuthor;
       if (!author) throw new Error("Community authority unavailable");
@@ -179,7 +177,7 @@ export function createCommunityMembership(relay: RelayData) {
       if (latestRoster && (!latest || newestFirst(latest, latestRoster) > 0)) {
         // A confirmation that saw no roster at least as new holds the change.
         const unconfirmed =
-          fresh && (!liveConfirmed || !settled(value.members));
+          fresh && (!liveConfirmed || expected.has(community));
         publish({
           ...value,
           refreshing: false,
@@ -193,7 +191,7 @@ export function createCommunityMembership(relay: RelayData) {
         author,
         viewer,
         false,
-        fresh && !settled(members) ? UNCONFIRMED : undefined,
+        fresh && !settled(community, members) ? UNCONFIRMED : undefined,
       );
     } catch (reason) {
       if (owner.signal.aborted || capturedKey !== key || disposed) return;
@@ -244,10 +242,13 @@ export function createCommunityMembership(relay: RelayData) {
         }
       };
     },
-    /** Reads the writer; with `reflects`, until a roster shows that accepted change. */
-    refresh(reflects?: (members: readonly Member[]) => boolean) {
-      const scope = current().scope;
-      if (reflects && scope) expected = { scope, reflects };
+    /** Reads the writer; with `reflects`, until the writer's roster for
+     * `community`, which received the command, shows that accepted change. */
+    refresh(
+      reflects?: (members: readonly Member[]) => boolean,
+      community?: string,
+    ) {
+      if (reflects && community) expected.set(community, reflects);
       return load(true);
     },
     dispose() {

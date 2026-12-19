@@ -78,6 +78,12 @@ function setup(role: "owner" | "admin" | "member") {
     role(next: "owner" | "admin" | "member") {
       currentRole = next;
     },
+    /** The relay switches to another community. */
+    switchTo(community: string) {
+      value.scope = `${community}:${viewer}`;
+      value.generation++;
+      for (const listener of listeners) listener();
+    },
   };
 }
 
@@ -292,7 +298,7 @@ it.each([
     ];
     if (failed) read.mockRejectedValueOnce(new Error("relay unavailable"));
     else read.mockImplementationOnce(() => new Promise(() => {}));
-    const confirming = membership.refresh(promoted);
+    const confirming = membership.refresh(promoted, "https://primary.example");
     if (failed) await confirming;
     expect(
       membership.snapshot().error !== undefined ||
@@ -338,6 +344,68 @@ it.each([
     vi.unstubAllGlobals();
   },
 );
+
+it("shows a live roster with the accepted change but holds it until the writer does", async () => {
+  const { membership, live, read } = setup("owner");
+  const release = membership.ensure();
+  await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+  const promoted = (members: readonly { role: string }[]) =>
+    members.some(({ role }) => role === "admin");
+  read.mockResolvedValueOnce([]);
+  const confirming = membership.refresh(promoted, "https://primary.example");
+  for (const listener of live) listener({ events: [roster("admin", 2)] });
+  await confirming;
+  expect(membership.snapshot()).toMatchObject({
+    role: "admin",
+    refreshing: false,
+    error: "Could not load members: the relay did not return the current list",
+  });
+  // Another live roster after the read still confirms nothing.
+  for (const listener of live) listener({ events: [roster("admin", 3)] });
+  expect(membership.snapshot().error).toBeDefined();
+  read.mockResolvedValueOnce([roster("admin", 3)]);
+  await membership.refresh();
+  expect(membership.snapshot().error).toBeUndefined();
+  release();
+  membership.dispose();
+  vi.unstubAllGlobals();
+});
+
+it("holds an accepted change for the community that received it", async () => {
+  const { membership, read, switchTo } = setup("owner");
+  const release = membership.ensure();
+  await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
+  const strong = [
+    { kinds: [13534], authors: [relayKey], limit: 1, consistency: "strong" },
+  ];
+  const ordinary = [{ kinds: [13534], authors: [relayKey], limit: 1 }];
+  const promoted = (members: readonly { role: string }[]) =>
+    members.some(({ role }) => role === "admin");
+  // The receipt returns after the viewer switched to another community.
+  switchTo("https://secondary.example");
+  await vi.waitFor(() => expect(membership.snapshot().status).toBe("ready"));
+  await membership.refresh(promoted, "https://primary.example");
+  expect(read).toHaveBeenLastCalledWith(strong, expect.anything());
+  expect(membership.snapshot().error).toBeUndefined();
+  release();
+  const again = membership.ensure();
+  await vi.waitFor(() => expect(membership.snapshot().refreshing).toBe(false));
+  expect(read).toHaveBeenLastCalledWith(ordinary, expect.anything());
+  // Back in the community that took the command, the change is still held.
+  switchTo("https://primary.example");
+  await vi.waitFor(() => expect(membership.snapshot().status).toBe("ready"));
+  expect(read).toHaveBeenLastCalledWith(strong, expect.anything());
+  expect(membership.snapshot().error).toBe(
+    "Could not load members: the relay did not return the current list",
+  );
+  read.mockResolvedValueOnce([roster("admin", 2)]);
+  await membership.refresh();
+  expect(membership.snapshot()).toMatchObject({ role: "admin" });
+  expect(membership.snapshot().error).toBeUndefined();
+  again();
+  membership.dispose();
+  vi.unstubAllGlobals();
+});
 
 it("marks an explicit refresh that returns no newer roster as unconfirmed until a read succeeds", async () => {
   const { membership, live, read } = setup("owner");
@@ -481,10 +549,12 @@ it("confirms a change only from the writer's answer, not live history merged dur
   wire.next().respond([before]);
   await vi.waitFor(() => expect(membership.snapshot().role).toBe("owner"));
 
-  const confirming = membership.refresh((members) =>
-    members.some(
-      ({ pubkey, role }) => pubkey === "b".repeat(64) && role === "admin",
-    ),
+  const confirming = membership.refresh(
+    (members) =>
+      members.some(
+        ({ pubkey, role }) => pubkey === "b".repeat(64) && role === "admin",
+      ),
+    "https://primary.example",
   );
   await vi.waitFor(() => expect(wire.pending).toHaveLength(1));
   const read = wire.next();
