@@ -152,6 +152,10 @@ import { SidebarGroupIcon } from "./SidebarGroupIcon";
 import { NewWorkspace } from "../../features/solo/NewWorkspace";
 import { useSidebarStartup } from "./useSidebarStartup";
 import { useChannelLabels } from "./useChannelLabels";
+import { AgentsNewMenu } from "./AgentsNewMenu";
+import { openTeamDm } from "../../features/channels/agent-dm";
+import { visibleTeams } from "../../features/agents/visible-teams";
+import { useAgentsSnapshot } from "../../features/agents/react";
 import { useHiddenDms } from "./useHiddenDms";
 import { resurfaceHiddenDms } from "../../features/relay/dm-resurfacing";
 import { useSidebarPreferences } from "./useSidebarPreferences";
@@ -166,6 +170,7 @@ import {
   placeContributedSidebarCards,
   mergeSidebarOrder,
   recentAt,
+  SIDEBAR_AGENTS_SECTION,
 } from "./sidebar-sections";
 import { activityTranscript } from "./working-agents";
 import { SidebarCard } from "../../features/channel-navigation/SidebarCard";
@@ -555,10 +560,27 @@ export function ChannelInventory({
   );
   const lifecycleFocus = useRef<string | undefined>(undefined);
   const lifecycleTrigger = useRef<HTMLElement | undefined>(undefined);
+  const agentLibrary = useSyncExternalStore(
+    queries.agentChoices.subscribe,
+    queries.agentChoices.snapshot,
+    queries.agentChoices.snapshot,
+  );
+  const agentsSnapshot = useAgentsSnapshot(agents);
+  const agentTeams = useMemo(
+    () => (agents && agentsSnapshot ? visibleTeams(agents) : []),
+    [agents, agentsSnapshot],
+  );
+  const agentDms = useMemo(
+    () =>
+      viewer ? { viewer, library: agentLibrary, teams: agentTeams } : undefined,
+    [viewer, agentLibrary, agentTeams],
+  );
   const { channels, profiles: dmProfiles } = useChannelLabels(
     list.channels,
     queries.profiles,
     queries.names,
+    undefined,
+    agentDms,
   );
   const unreadDmPreviews = useMemo(
     () => unreadPreviews(channels, dmProfiles, queries.media),
@@ -2693,6 +2715,24 @@ export function ChannelInventory({
                             )
                           ) : section.key === "starred" ? (
                             newMenu({ starred: true }, section.title)
+                          ) : section.key === SIDEBAR_AGENTS_SECTION ? (
+                            <AgentsNewMenu
+                              teams={agentTeams}
+                              openTeam={(id) => {
+                                const team = agentTeams.find(
+                                  (candidate) => candidate.id === id,
+                                );
+                                if (!team) return;
+                                void openTeamDm(
+                                  queries.directMessages,
+                                  team,
+                                  new AbortController().signal,
+                                )
+                                  .then(select)
+                                  .catch(() => {});
+                              }}
+                              newMessage={() => newChat()}
+                            />
                           ) : section.key === "solo" ? (
                             <IconButton
                               size="compact"

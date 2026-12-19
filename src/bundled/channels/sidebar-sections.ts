@@ -6,6 +6,11 @@ import {
 } from "../../features/relay/sidebar-preferences";
 import { defaultSidebarSort } from "../../features/relay/sidebar-sort";
 
+/** DMs of only the viewer and agents. Derived from the roster, it sits
+ * directly above Messages, sorts by Recent like it, and is never saved in
+ * the synced section order. */
+export const SIDEBAR_AGENTS_SECTION = "agents";
+
 export type SidebarRowKind = "channel" | "dm" | "solo" | "forum";
 
 const anyRow: readonly SidebarRowKind[] = ["solo", "channel", "forum", "dm"];
@@ -13,6 +18,7 @@ const anyRow: readonly SidebarRowKind[] = ["solo", "channel", "forum", "dm"];
 // home).
 const homeRows: Partial<Record<string, readonly SidebarRowKind[]>> = {
   solo: ["solo", "channel", "forum", "dm"],
+  agents: ["dm"],
 };
 
 export function sidebarDropRowKinds(key: string): readonly SidebarRowKind[] {
@@ -28,9 +34,12 @@ export function sidebarRowKind(channel: ChannelSummary): SidebarRowKind {
     : "channel";
 }
 
-/** Every conversation, DMs included, lives in Messages (the `solo` home). */
-export function sidebarHome(_channel: ChannelSummary) {
-  return "solo";
+/** Every conversation lives in Messages (the `solo` home), except a DM of
+ * only the viewer and agents, which lives in Agents. */
+export function sidebarHome(channel: ChannelSummary) {
+  return channel.channelType === "dm" && channel.agentDm
+    ? SIDEBAR_AGENTS_SECTION
+    : "solo";
 }
 
 export function contributedSidebarSectionKey(key: string) {
@@ -229,6 +238,7 @@ const titles: Record<string, string> = {
   pages: "Plugins",
   starred: "Favorites",
   solo: "Messages",
+  agents: "Agents",
   channels: "Team",
   dms: "Direct messages",
 };
@@ -275,8 +285,14 @@ export function sidebarSections<T extends ChannelSummary>(
     if (rows) rows.push(channel);
     else rowsBySection.set(key, [channel]);
   }
-  return workspaceSectionOrder(preferences).flatMap((key) => {
+  const order = workspaceSectionOrder(preferences).flatMap((key) =>
+    key === "solo" ? [SIDEBAR_AGENTS_SECTION, key] : [key],
+  );
+  return order.flatMap((key) => {
     if (key === SIDEBAR_PAGES_SECTION && !pages) return [];
+    // Agents shows only when it holds a DM.
+    if (key === SIDEBAR_AGENTS_SECTION && !rowsBySection.get(key)?.length)
+      return [];
     // Channels and DMs list in Messages now; their old homes stay out.
     if (key === "channels" || key === "dms") return [];
     const group = groups.get(key.slice(6));

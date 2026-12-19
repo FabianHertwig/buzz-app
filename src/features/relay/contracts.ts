@@ -79,6 +79,9 @@ export type ChannelSummary = Readonly<{
   createdAt?: number;
   /** Other DM members from the authorized roster; empty for a self-DM. */
   participants?: readonly string[];
+  /** A DM of only the viewer and agents, as the sidebar's labels found it.
+   * Presentation only. */
+  agentDm?: true | undefined;
 }>;
 export type Profile = Readonly<{
   /** Relay-signed name assertion; display only, never account access. */
