@@ -202,9 +202,14 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
     expanded,
   );
   const needs = useNeedsYou(session, channel.id);
-  // An expanded agent DM has no feed: its chats carry its unread.
-  const ordinary =
-    (backlog && !(agentDm && expanded)) || (solo && needs.waiting);
+  // An expanded agent DM has no feed: its chats carry its unread. Collapsed,
+  // its row stands for them, from the same grouping the chat rows read.
+  const agentUnread =
+    agentDm &&
+    (agentChats.otherUnread || agentChats.chats.some((chat) => chat.unread));
+  const ordinary = agentDm
+    ? !expanded && (backlog || agentUnread)
+    : backlog || (solo && needs.waiting);
   return (
     <ChannelSidebarItemCore
       {...props}

@@ -2745,7 +2745,12 @@ export function ChannelInventory({
                                   new AbortController().signal,
                                 )
                                   .then(select)
-                                  .catch(() => {});
+                                  .catch(() =>
+                                    notify(
+                                      `Couldn’t open ${team.name}.`,
+                                      "error",
+                                    ),
+                                  );
                               }}
                               // A DM, not New chat's labelled channel, so it
                               // lands in Agents.

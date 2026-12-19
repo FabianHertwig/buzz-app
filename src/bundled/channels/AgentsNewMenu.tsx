@@ -21,6 +21,8 @@ export function AgentsNewMenu({
   newMessage: () => void;
 }) {
   const label = "New agent chat";
+  // With teams it opens a menu whose last item is New agent chat.
+  const menuLabel = "Start an agent chat";
   if (!teams.length)
     return (
       <IconButton
@@ -38,20 +40,20 @@ export function AgentsNewMenu({
           <IconButton
             {...props}
             size="compact"
-            aria-label={label}
-            title={label}
+            aria-label={menuLabel}
+            title={menuLabel}
             icon={<PlusIcon strokeWidth={2.5} size={15} />}
           />
         )}
       />
-      <MenuPopup side="bottom" align="end" aria-label={label}>
+      <MenuPopup side="bottom" align="end" aria-label={menuLabel}>
         {teams.map((team) => (
           <MenuItem key={team.id} onClick={() => openTeam(team.id)}>
             {team.name}
           </MenuItem>
         ))}
         <MenuSeparator />
-        <MenuItem onClick={newMessage}>New agent chat</MenuItem>
+        <MenuItem onClick={newMessage}>{label}</MenuItem>
       </MenuPopup>
     </MenuRoot>
   );
