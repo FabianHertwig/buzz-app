@@ -1207,47 +1207,54 @@ export function ChannelInventory({
     [queries, openActivityMessage],
   );
   // An Agents row opens its new chat view; an agent's also opens its
-  // profile in a side tab. A row with no DM yet opens a new message to its
-  // members, whose first send makes the DM.
+  // profile in a side tab. A row with no DM yet opens (creates) the DM
+  // first, as the team menu does.
   const agentRowIds = useMemo(
     () => new Map(rosterRows.map((row) => [row.id, row])),
     [rosterRows],
   );
   const selectRow = useCallback(
     (id: string) => {
-      const roster = agentRowIds.get(id)?.agentRoster;
+      const row = agentRowIds.get(id);
+      const roster = row?.agentRoster;
+      const profileOf = (channelId: string, face: string | undefined) => {
+        if (face && activityAgent)
+          activityAgent.current = {
+            channelId,
+            agent: face,
+            trigger:
+              activeChannelRows(sidebar.list.current).find(
+                (item) => item.dataset.channelId === id,
+              ) ?? null,
+            profile: true,
+          };
+      };
       if (roster) {
-        if (!viewer || relay.snapshot().session !== queries) return;
-        void navigator.open(
-          newMessageTarget(
-            {
-              viewer,
-              communityOrigin: scope.slice(0, -(viewer.length + 1)),
-            },
-            roster,
-            undefined,
-            true,
-          ),
-        );
+        void queries.directMessages
+          .open(roster, new AbortController().signal, true)
+          .then((channelId) => {
+            profileOf(channelId, roster.length === 1 ? roster[0] : undefined);
+            select(channelId);
+          })
+          .catch((reason: unknown) =>
+            notify(
+              reason instanceof Error
+                ? reason.message
+                : `Couldn’t open ${row?.name ?? "this chat"}.`,
+              "error",
+            ),
+          );
         return;
       }
       const channel = agentDmIds.has(id)
         ? channels.find((row) => row.id === id)
         : undefined;
-      const face =
+      profileOf(
+        id,
         channel?.participants?.length === 1
           ? channel.participants[0]
-          : undefined;
-      if (face && activityAgent)
-        activityAgent.current = {
-          channelId: id,
-          agent: face,
-          trigger:
-            activeChannelRows(sidebar.list.current).find(
-              (row) => row.dataset.channelId === id,
-            ) ?? null,
-          profile: true,
-        };
+          : undefined,
+      );
       select(id);
     },
     [
@@ -1257,11 +1264,8 @@ export function ChannelInventory({
       activityAgent,
       sidebar.list,
       select,
-      viewer,
-      relay,
       queries,
-      navigator,
-      scope,
+      notify,
     ],
   );
   const openAgentActivity = useCallback(

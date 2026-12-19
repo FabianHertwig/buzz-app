@@ -86,7 +86,9 @@ export function agentRosterRows(
   const seen = new Set<string>();
   return rows.flatMap(({ id, name, members }) => {
     const set = key(members);
+    // A DM holds at most eight others: a bigger team could never open one.
     if (!set || existing.has(set) || seen.has(set)) return [];
+    if (set.split(",").length > 8) return [];
     seen.add(set);
     const participants = set.split(",");
     return [

@@ -182,13 +182,8 @@ export function NewMessage({
   intent,
   workspace,
   starred,
-  agentChat,
 }: {
   session: RelaySession;
-  /** An Agents row with no DM yet: the new chat view. To is fixed by
-   * `intent`, so it and the introduction are hidden, and the composer sits
-   * centered until the send opens the chat. */
-  agentChat?: boolean | undefined;
   scope: string;
   /** The person this visit was opened from, such as by their profile's Message. */
   intent?: MessageIntent | undefined;
@@ -693,21 +688,19 @@ export function NewMessage({
       aria-label="New message"
       data-attachment-drop-zone
     >
-      {!agentChat && (
-        <RecipientPicker
-          session={session}
-          scope={scope}
-          selected={recipients}
-          labels={named}
-          disabled={locked}
-          onChange={change}
-          initiallyOpen={!addressing}
-          onComplete={focusComposer}
-          onTyped={setTyped}
-        />
-      )}
+      <RecipientPicker
+        session={session}
+        scope={scope}
+        selected={recipients}
+        labels={named}
+        disabled={locked}
+        onChange={change}
+        initiallyOpen={!addressing}
+        onComplete={focusComposer}
+        onTyped={setTyped}
+      />
       <div className={styles.blank} data-new-message-body="">
-        {agentChat && !existing ? null : existing ? (
+        {existing ? (
           <ExistingDiscussion
             key={existing.id}
             session={session}
@@ -826,8 +819,6 @@ export function NewMessage({
           }}
         />
       </DraftMentionRoster.Provider>
-      {/* The space below matches the space above: the composer centered. */}
-      {agentChat && <div className={styles.blank} />}
     </section>
   );
 }

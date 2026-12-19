@@ -29,25 +29,15 @@ function recipients(to: JsonValue | undefined) {
 /** A new direct message, addressed to one person when opened from them, or
  * to several when continuing a draft. A choice of nobody starts a new one.
  * Nothing exists on the relay until its first send. */
-export function newMessage(params: JsonValue | undefined):
-  | {
-      intent?: MessageIntent;
-      workspace?: string;
-      starred?: true;
-      agentChat?: true;
-    }
-  | undefined {
+export function newMessage(
+  params: JsonValue | undefined,
+): { intent?: MessageIntent; workspace?: string; starred?: true } | undefined {
   if (params === "new-message") return {};
   if (!params || typeof params !== "object" || Array.isArray(params)) return;
-  const { kind, to, at, workspace, starred, agentChat, ...rest } = params as {
+  const { kind, to, at, workspace, starred, ...rest } = params as {
     readonly [key: string]: JsonValue;
   };
-  if (
-    kind !== "new-message" ||
-    Object.keys(rest).length ||
-    (agentChat !== undefined && agentChat !== true)
-  )
-    return;
+  if (kind !== "new-message" || Object.keys(rest).length) return;
   const chosenAt = typeof at === "number" && Number.isSafeInteger(at) && at > 0;
   // A workspace's or Favorites' New DM is a new message there; earlier
   // builds' routes named only the place.
@@ -64,10 +54,7 @@ export function newMessage(params: JsonValue | undefined):
   }
   const people = to === undefined ? [] : recipients(to);
   if (workspace === undefined && starred === undefined && people && chosenAt)
-    return {
-      intent: { to: people, at },
-      ...(agentChat && people.length ? { agentChat } : {}),
-    };
+    return { intent: { to: people, at } };
 }
 
 const intentOrder = "buzz-message-intent.v1";
@@ -98,8 +85,6 @@ export function newMessageTarget(
   scope: NavigationScope,
   to: string | readonly string[],
   at = nextMessageIntent(),
-  /** An Agents row with no DM yet: the new chat view, its To fixed. */
-  agentChat?: true,
 ): OpenTarget {
   // One person stays a key, as links address them.
   const people = typeof to === "string" ? [to] : to;
@@ -116,7 +101,6 @@ export function newMessageTarget(
             kind: "new-message",
             to: people.length === 1 ? (people[0] as string) : [...people],
             at,
-            ...(agentChat ? { agentChat } : {}),
           }
         : { kind: "new-message", at },
     },

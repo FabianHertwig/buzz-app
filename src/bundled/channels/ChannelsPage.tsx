@@ -4104,7 +4104,6 @@ function ChannelWorkspace({
               intent={messageDraft?.intent}
               workspace={messageDraft?.workspace}
               starred={messageDraft?.starred}
-              agentChat={messageDraft?.agentChat}
               host={{ relay, panels, navigation: navigator }}
               session={queries}
               scope={scope}
@@ -4116,21 +4115,7 @@ function ChannelWorkspace({
                 handoff?.clearPreparingDm();
                 if (behindSettings()) return;
                 setSent({ channelId, id });
-                if (!messageDraft?.agentChat) return select(channelId);
-                // An Agents row's first send starts its first chat.
-                rememberChatStart(scope, channelId, id);
-                writeView(scope, "selected-channel", channelId);
-                if (navigator && viewer)
-                  void navigator.open({
-                    version: 1,
-                    kind: "conversation",
-                    scope: {
-                      viewer,
-                      communityOrigin: scope.slice(0, -(viewer.length + 1)),
-                    },
-                    channelId,
-                    inline: id,
-                  });
+                select(channelId);
               }}
             />
           ) : draft?.linked && !linkedSource ? (
