@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { RelayEvent } from "./events";
 import type { LiveCallbacks, LiveProvenance } from "./live";
 import { readJournal, type ReadJournal } from "./read-state-storage";
@@ -956,6 +956,10 @@ it.each([
   "a message read at the bottom is marked read on the relay (%s, %s)",
   async (phase, kind) => {
     vi.useFakeTimers();
+    // The reconnect read waits a random 0-10 s: keep it past the dwell, so a
+    // replayed message is not on the row yet when the reader catches up.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    onTestFinished(() => random.mockRestore());
     const peer = keypair();
     const now = Math.floor(Date.now() / 1000);
     const first = message(peer, CHANNEL, "first", now - 100);
