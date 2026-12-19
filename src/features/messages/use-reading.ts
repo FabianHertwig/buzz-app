@@ -44,7 +44,7 @@ type Reading = {
   /** The newest row catch-up may read through, when it is not the bottom
    * row (a channel's newest top-level post). Defaults to the bottom row. */
   catchUpMessageId?: string | undefined;
-  /** The thread this list shows: its bottom catches up that thread, and its
+  /** The thread this list shows: catching up here reads that thread, and its
    * DM reads stop before unread messages it does not show. */
   rootId?: string | undefined;
   scroller: RefObject<HTMLElement | null>;
@@ -308,35 +308,39 @@ export function useReading({
       ].find((row) => row.dataset.messageId === id);
       return !!row && shown(row, element.getBoundingClientRect());
     };
-    function bottomId() {
+    // The latest message, once the reader has caught up: the list's end shows
+    // its end, or it is too tall to fit and fills most of the view.
+    function caughtUpId() {
       const latest = latestId();
-      if (
-        !latest ||
-        element.scrollHeight - element.clientHeight - element.scrollTop > 1
-      )
-        return;
+      if (!latest) return;
       const viewport = element.getBoundingClientRect();
       // A folded preview that shows the latest message stands in for its row
       // here only: what it folds is not observed as individually read.
-      const row = [
-        ...element.querySelectorAll<HTMLElement>(
-          "[data-message-id], [data-preview-message-id]",
-        ),
-      ].find(
-        (row) =>
-          (row.dataset.messageId ?? row.dataset.previewMessageId) === latest,
+      const id = CSS.escape(latest);
+      const row = element.querySelector<HTMLElement>(
+        `[data-message-id="${id}"], [data-preview-message-id="${id}"]`,
       );
-      const bounds = row?.getBoundingClientRect();
-      return bounds &&
-        !covered(bounds, covering.current()) &&
-        bounds.height > 0 &&
-        bounds.width > 0 &&
-        bounds.bottom > Math.max(viewport.top, 0) &&
-        bounds.bottom <= Math.min(shownBottom(viewport), window.innerHeight) &&
-        bounds.left >= Math.max(viewport.left, 0) &&
-        bounds.right <= Math.min(viewport.right, window.innerWidth)
-        ? latest
-        : undefined;
+      if (!row) return;
+      const bounds = row.getBoundingClientRect();
+      if (
+        covered(bounds, covering.current()) ||
+        bounds.height <= 0 ||
+        bounds.width <= 0 ||
+        bounds.left < Math.max(viewport.left, 0) ||
+        bounds.right > Math.min(viewport.right, window.innerWidth)
+      )
+        return;
+      const top = Math.max(viewport.top, 0);
+      const bottom = Math.min(shownBottom(viewport), window.innerHeight);
+      const atEnd =
+        element.scrollHeight - element.clientHeight - element.scrollTop <= 1 &&
+        bounds.bottom > top &&
+        bounds.bottom <= bottom;
+      const fills =
+        bounds.height > bottom - top &&
+        Math.min(bounds.bottom, bottom) - Math.max(bounds.top, top) >
+          element.clientHeight / 2;
+      return atEnd || fills ? latest : undefined;
     }
     // A discrete action (focus, pointer, key, visibility, settling) starts
     // dwell at once. Scroll, list mutations and resizes arrive many times per
@@ -388,8 +392,8 @@ export function useReading({
         return;
       }
       const ids = visibleIds();
-      const bottom = bottomId();
-      if (!ids.length && !bottom) {
+      const latest = caughtUpId();
+      if (!ids.length && !latest) {
         // A completed measurement that shows no row, unlike a handoff's.
         const empty = lease ?? (showing ? acquire() : undefined);
         try {
@@ -418,7 +422,7 @@ export function useReading({
         const visible = new Set(visibleIds());
         // A row appearing only at the end of the interval has not had a dwell.
         const remained = ids.filter((id) => visible.has(id));
-        const caughtUp = bottom && bottom === bottomId() && !restoring?.();
+        const caughtUp = latest && latest === caughtUpId() && !restoring?.();
         if (
           (remained.length || caughtUp) &&
           session.unread.sync().capability === "frontier-sync" &&
