@@ -10,14 +10,14 @@ export function SidebarFrame({
   launchPending,
   children,
   header,
-  footer,
+  action,
   panelId,
   cards = false,
 }: {
   label: string;
   header?: ReactNode;
-  /** Sits in the rail's footer, below the list, and follows it in tab order. */
-  footer?: ReactNode;
+  /** One control that floats over the top of the list, which scrolls under it. */
+  action?: ReactNode;
   panelId?: string | undefined;
   busy?: boolean | undefined;
   launchPending?: "required" | "settling" | undefined;
@@ -31,9 +31,14 @@ export function SidebarFrame({
     "data-buzz-launch-pending": launchPending,
   };
   const content = (
-    <div className={styles.sidebar} data-sidebar-frame="">
+    <div
+      className={styles.sidebar}
+      data-sidebar-frame=""
+      data-sidebar-action={action ? "" : undefined}
+    >
       <SidebarNavigation>
         {header && <div className={styles.sidebarFilter}>{header}</div>}
+        {action && <div className={styles.sidebarAction}>{action}</div>}
         <div
           className={styles.sidebarBody}
           id={panelId}
@@ -44,7 +49,6 @@ export function SidebarFrame({
           {children}
         </div>
       </SidebarNavigation>
-      {footer && <div className={styles.sidebarFooter}>{footer}</div>}
     </div>
   );
   return cards ? (

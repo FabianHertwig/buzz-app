@@ -5,7 +5,7 @@
   width: 100%;
   min-width: 0;
   margin-bottom: var(--space-half);
-  border-radius: var(--radius-row);
+  border-radius: var(--radius-navigation-row);
   background: transparent;
   transition:
     color var(--duration-state) var(--easing-state),

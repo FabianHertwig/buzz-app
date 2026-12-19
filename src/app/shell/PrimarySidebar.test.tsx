@@ -324,7 +324,7 @@ it("shows only chats and the Plugins card under a plugin restriction and restore
   f.roster((rows) => rows.filter((row) => row.channelType !== "solo"));
   expect(screen.queryByRole("button", { name: /^Planning/ })).toBeNull();
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "New options" }));
+  await user.click(screen.getByRole("button", { name: "Create" }));
   await user.click(await screen.findByRole("menuitem", { name: "New chat" }));
   expect(f.open).toHaveBeenLastCalledWith(soloDraftTarget(scope));
   act(() => publish([]));
@@ -341,10 +341,8 @@ it("keeps Solo creation to chats and the New menu above the sections", async () 
   expect(
     within(solo).getByRole("button", { name: "New Solo chat" }),
   ).not.toHaveAttribute("aria-haspopup");
-  expect(
-    within(solo).queryByRole("button", { name: "New options" }),
-  ).toBeNull();
-  await user.click(screen.getByRole("button", { name: "New options" }));
+  expect(within(solo).queryByRole("button", { name: "Create" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Create" }));
   expect(
     (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
   ).toEqual(["New chat", "New channel", "New DM", "New workspace"]);
@@ -517,11 +515,11 @@ it.each([
   ["New workspace", "New workspace", "Cancel"],
   ["New channel", "Create a channel", "Close channel creation"],
 ])(
-  "opens %s and returns focus to New options on cancel",
+  "opens %s and returns focus to Create on cancel",
   async (item, title, close) => {
     const user = userEvent.setup();
     fixture(true, true);
-    const trigger = screen.getByRole("button", { name: "New options" });
+    const trigger = screen.getByRole("button", { name: "Create" });
     await user.click(trigger);
     await user.click(await screen.findByRole("menuitem", { name: item }));
     const dialog = await screen.findByRole("dialog", { name: title });
@@ -538,7 +536,7 @@ it.each([
 it("keeps unavailable creation actions disabled", async () => {
   const user = userEvent.setup();
   fixture(true);
-  await user.click(screen.getByRole("button", { name: "New options" }));
+  await user.click(screen.getByRole("button", { name: "Create" }));
   expect(
     await screen.findByRole("menuitem", { name: "New workspace" }),
   ).toHaveAttribute("aria-disabled", "true");
@@ -549,13 +547,13 @@ it("keeps unavailable creation actions disabled", async () => {
   expect(screen.queryByRole("menuitem", { name: "New section" })).toBeNull();
 });
 
-it("creates a workspace from New options without opening a chat in it", async () => {
+it("creates a workspace from Create without opening a chat in it", async () => {
   const f = fixture(true, true);
   const user = userEvent.setup();
   const create = vi
     .spyOn(f.session.sidebarPreferences, "createSection")
     .mockResolvedValue(undefined);
-  await user.click(screen.getByRole("button", { name: "New options" }));
+  await user.click(screen.getByRole("button", { name: "Create" }));
   await user.click(
     await screen.findByRole("menuitem", { name: "New workspace" }),
   );
@@ -579,7 +577,7 @@ it.each([
     const f = fixture(true, true);
     const user = userEvent.setup();
     f.connection({ status: "connecting", cached: true });
-    await user.click(screen.getByRole("button", { name: "New options" }));
+    await user.click(screen.getByRole("button", { name: "Create" }));
     await user.click(await screen.findByRole("menuitem", { name: item }));
     const input = within(
       await screen.findByRole("dialog", { name: title }),
@@ -606,7 +604,7 @@ it("header channel creation expands the saved destination without changing other
     .spyOn(f.session.channelCreation, "create")
     .mockResolvedValue("new-channel");
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "New options" }));
+  await user.click(screen.getByRole("button", { name: "Create" }));
   await user.click(
     await screen.findByRole("menuitem", { name: "New channel" }),
   );
@@ -703,7 +701,7 @@ it("does not reveal or open a channel when its creation completes in a replaced 
     .spyOn(f.session.channelCreation, "create")
     .mockReturnValue(pending);
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "New options" }));
+  await user.click(screen.getByRole("button", { name: "Create" }));
   await user.click(
     await screen.findByRole("menuitem", { name: "New channel" }),
   );
@@ -763,7 +761,7 @@ it.each(["empty", "chats", "projects", "both"])(
     expect(
       await screen.findByLabelText("Solo", { selector: "summary" }),
     ).toBeVisible();
-    const trigger = screen.getByRole("button", { name: "New options" });
+    const trigger = screen.getByRole("button", { name: "Create" });
     await user.click(trigger);
     await user.click(await screen.findByRole("menuitem", { name: "New chat" }));
     expect(f.open).toHaveBeenLastCalledWith(soloDraftTarget(scope));
@@ -780,7 +778,7 @@ it.each(["empty", "chats", "projects", "both"])(
 it("keeps new Solo chats available when project creation is unavailable", async () => {
   const user = userEvent.setup();
   const f = fixture(true);
-  await user.click(screen.getByRole("button", { name: "New options" }));
+  await user.click(screen.getByRole("button", { name: "Create" }));
   expect(
     await screen.findByRole("menuitem", { name: "New workspace" }),
   ).toHaveAttribute("aria-disabled", "true");
@@ -1633,7 +1631,7 @@ it("renders each framed workspace once with creation controls and restores the o
       ),
     ).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Chats" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "New options" }));
+    await user.click(screen.getByRole("button", { name: "Create" }));
     expect(
       await screen.findByRole("menuitem", { name: "New chat" }),
     ).toBeVisible();
@@ -1685,7 +1683,7 @@ it("renders each framed workspace once with creation controls and restores the o
         '[data-solo-channel-id="chat"], [data-solo-destination-id="chat"]',
       ),
     ).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "New options" }));
+    await user.click(screen.getByRole("button", { name: "Create" }));
     await screen.findByRole("menuitem", { name: "New workspace" });
     expect(screen.getByRole("menuitem", { name: "New chat" })).toBeVisible();
     await user.keyboard("{Escape}");
@@ -1957,7 +1955,7 @@ it.each([
   { mode: "composing", composeWorkspaces: true as const },
   { mode: "independent", composeWorkspaces: undefined },
 ])(
-  "selects the created workspace through its $mode source from New options and retains selection failures for retry",
+  "selects the created workspace through its $mode source from Create and retains selection failures for retry",
   async ({ composeWorkspaces }) => {
     const h = createSoloRegionFixture(viewer);
     let saved: SidebarPreferences = {
@@ -2014,7 +2012,7 @@ it.each([
     );
     const user = userEvent.setup();
     try {
-      await user.click(screen.getByRole("button", { name: "New options" }));
+      await user.click(screen.getByRole("button", { name: "Create" }));
       await user.click(
         await screen.findByRole("menuitem", { name: "New workspace" }),
       );
@@ -2104,7 +2102,7 @@ it("creates the workspace without opening a chat when an independent openWorkspa
   );
   const user = userEvent.setup();
   try {
-    await user.click(screen.getByRole("button", { name: "New options" }));
+    await user.click(screen.getByRole("button", { name: "Create" }));
     await user.click(
       await screen.findByRole("menuitem", { name: "New workspace" }),
     );

@@ -114,9 +114,7 @@ test.describe("Berd-style Solo project organization", () => {
     const editor = page.locator('[data-new-chat-prompt] [role="textbox"]');
     await editor.fill("Keep this unsent idea");
     const original = await editor.elementHandle();
-    await page
-      .getByRole("button", { name: "New options", exact: true })
-      .click();
+    await page.getByRole("button", { name: "Create", exact: true }).click();
     await page.getByRole("menuitem", { name: "New chat", exact: true }).click();
     await expect(editor).toBeFocused();
     expect(

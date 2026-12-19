@@ -236,7 +236,11 @@
   margin-inline-start: calc(-1 * var(--space-1h));
 }
 .unreadEdge[data-edge="above"] {
-  top: calc(var(--space-3) + var(--unread-edge-top-offset, 0px));
+  top: calc(
+    var(--space-3) +
+    var(--unread-edge-top-offset, 0px) +
+    var(--sidebar-top-clearance, 0px)
+  );
 }
 .unreadEdge[data-edge="below"] {
   bottom: var(--space-3);
@@ -633,7 +637,13 @@ details:not([open]) > summary .sectionChevron {
     inset: 0 0 0 auto;
     width: min(26.25rem, 100%);
     z-index: 2;
+    /* Floating over the conversation, the dock is its own card: fill,
+       radius, clip and elevation on this one element; the panels inside
+       stay square (the pane's joined Panel), with no docked hairline. */
+    overflow: clip;
+    border-inline-start: 0;
     border-radius: var(--radius-container);
+    background: var(--surface-panel);
     box-shadow: var(--elevation-dock);
   }
 }
@@ -657,7 +667,13 @@ details:not([open]) > summary .sectionChevron {
     inset: 0 0 0 auto;
     width: min(26.25rem, 100%);
     z-index: 2;
+    /* Floating over the conversation, the dock is its own card: fill,
+       radius, clip and elevation on this one element; the panels inside
+       stay square (the pane's joined Panel), with no docked hairline. */
+    overflow: clip;
+    border-inline-start: 0;
     border-radius: var(--radius-container);
+    background: var(--surface-panel);
     box-shadow: var(--elevation-dock);
   }
 }

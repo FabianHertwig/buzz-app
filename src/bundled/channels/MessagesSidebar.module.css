@@ -13,15 +13,15 @@
   flex: 1 1 10rem;
   min-width: 0;
 }
-/* The app-wide New menu floats over the sidebar's bottom-left corner;
-   SidebarFrame pads the list so its last rows can scroll clear of it. */
+/* The app-wide Create capsule floats over the top of the rail as its own
+   object: the floating surface's fill, edge and shadow, with a ghost button
+   inside for hover and press, like the unread cue. */
 .sidebarCreation {
   @apply interaction-floating;
-  position: relative;
-  isolation: isolate;
   display: flex;
+  isolation: isolate;
 }
-/* Paint the menu surface inside the button's existing footprint. */
+/* Paint the surface inside the button's own footprint. */
 .sidebarCreation::before {
   @apply floating-surface;
   --floating-radius: var(--radius-pill);
@@ -30,6 +30,16 @@
   inset: 0;
   z-index: -1;
   pointer-events: none;
+}
+/* The shell portals the button into its own container inside this slot, so
+   both the container and the button stretch to span the rail. */
+.sidebarCreation > * {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+.sidebarCreation [class~="buzz-button"] {
+  flex: 1;
 }
 /* Without a community, its status sits in a card under the Plugins card. */
 .statusCard {

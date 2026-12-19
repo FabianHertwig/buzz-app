@@ -138,6 +138,7 @@ import {
 } from "../../shared/design-system/icons";
 import { ChannelReadMenuItem } from "./ChannelReadMenuItem";
 import { ChannelCopyLinkMenuItem } from "./ChannelCopyLinkMenuItem";
+import { PaneMenuItems } from "../../features/layout/PaneMenuItems";
 import {
   ChannelSidebarItem,
   useContributedSidebarRow,
@@ -1891,6 +1892,10 @@ export function ChannelInventory({
     surface?: ChannelMenuSurface,
   ) => {
     const actions: ReactNode[] = [];
+    if (!surface)
+      actions.push(
+        <PaneMenuItems key="panes" scope={scope} channelId={channel.id} />,
+      );
     if (
       !surface &&
       (channel.channelType === "stream" || channel.channelType === "forum")

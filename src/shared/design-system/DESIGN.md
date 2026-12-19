@@ -217,9 +217,10 @@ tracking and weight together. The checks enforce four rules:
 1. No arbitrary text sizes.
 2. No uppercase or letter-spacing utilities.
 3. No line-height override on a type role.
-4. Weights are 400 (reading, labels) and 500 (actions, structure) only. The one
-   exception is `--type-weight-unread` (700), reserved for unread navigation
-   labels so they stand out at a glance.
+4. Weights are 400 (reading, labels) and 500 (actions, structure) only.
+   `--type-weight-unread` (500) is reserved for unread navigation labels: read
+   rows rest at 400 in the read grey, and unread rows take 500 with
+   full-strength ink, so colour and weight mark unread together.
 
 ## Contrast
 

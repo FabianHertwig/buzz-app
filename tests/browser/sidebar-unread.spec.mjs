@@ -843,7 +843,7 @@ test.describe("DM preview wiring", () => {
     // The cue sits on the sidebar centerline, above the footer's New button.
     const resize = page.getByRole("separator", { name: "Resize sidebar" });
     const action = sidebar(page).getByRole("button", {
-      name: "New options",
+      name: "Create",
       exact: true,
     });
     await expect(action).toBeVisible();

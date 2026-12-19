@@ -512,6 +512,13 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "proposed",
       },
       {
+        token: "--affordance-drop-preview",
+        variable: "--affordance-drop-preview",
+        pointsAt: "affordance-selected",
+        use: "Where a dragged pane or row will land in the pane row.",
+        status: "proposed",
+      },
+      {
         token: "--affordance-reaction-self-own",
         variable: "--affordance-reaction-self-own",
         pointsAt: "affordance-reaction-self",
@@ -1163,7 +1170,7 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "surface-sidebar-selected",
         variable: "--surface-sidebar-selected",
         pointsAt: "accent 9",
-        use: "Persistent sidebar selection, independent of vibe.",
+        use: "Persistent sidebar selection, independent of vibe. On the cards rail it is the inverse pill (surface-inverse).",
         status: "core",
       },
       {
@@ -1286,14 +1293,15 @@ export const ROLE_GROUPS: RoleGroup[] = [
         token: "--text-navigation",
         variable: "--text-navigation",
         pointsAt: "neutral-navigation-text light / neutral-10 dark",
-        use: "Default sidenav labels: neutral-700 and Regular, as specified by Cynthia.",
+        use: "Read sidenav labels: Figma's #666666 grey in light. Rows that can be unread rest at Regular; destinations that never carry unread stay Medium.",
         status: "proposed",
       },
       {
         token: "--text-navigation-unread",
         variable: "--text-navigation-unread",
-        pointsAt: "neutral-navigation-unread light / neutral-12 dark",
-        use: "Unread sidenav labels and notification numerals: neutral-800; labels pair it with --type-weight-unread (bold).",
+        pointsAt:
+          "neutral-navigation-unread (standard text) light / neutral-12 dark",
+        use: "Unread sidenav labels and notification numerals at full-strength ink; labels pair it with --type-weight-unread (medium).",
         status: "proposed",
       },
       {
@@ -2131,11 +2139,10 @@ export const TYPE_RAMPS = [
     id: "weight",
     name: "Weight",
     description:
-      "400 for reading, 500 for labels and structure. 700 only for unread navigation labels.",
+      "400 for reading, 500 for labels and structure. Unread navigation labels take 500 beside full-strength ink.",
     steps: [
       { step: 400, job: "reading", value: "400" },
-      { step: 500, job: "structure", value: "500" },
-      { step: 700, job: "unread navigation", value: "700" },
+      { step: 500, job: "structure and unread navigation", value: "500" },
     ],
   },
 ];
@@ -2250,6 +2257,14 @@ export const RADII = [
     variable: "--radius-row",
     value: "4px",
     use: "Dense navigator rows, compact selected regions and compact floating surfaces.",
+  },
+  {
+    token: "radius-navigation-row",
+    variable: "--radius-navigation-row",
+    value: "16px",
+    use: "Navigation rows as pills (sidebar and Settings navigation), their hover and selected fills, and counts inside them. Figma radius/row.",
+    status: "proposed",
+    owner: "Navigation",
   },
   {
     token: "radius-block",

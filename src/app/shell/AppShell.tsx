@@ -44,6 +44,12 @@ import { FindInPage } from "./FindInPage";
 import { BestieNavigationProvider } from "./BestieNavigation";
 import type { NavigationOpenOptions } from "../../features/navigation/controller";
 import { PanelFrame } from "../../features/panels/PanelFrame";
+import type { Navigation } from "../../features/navigation/controller";
+import type { PagesReader } from "../../features/pages/service";
+import { conversationTarget } from "../../features/channel-navigation/routes";
+import { PaneRow } from "../../features/layout/PaneRow";
+import { createLayoutStore } from "../../features/layout/store";
+import { isPaneTarget } from "../../features/layout/model";
 import { useRelayConnection } from "../../features/relay/react";
 import { macTitleBarDragHandlers } from "./title-bar";
 import { hasIntegratedWindowControls, WindowControls } from "./WindowControls";
@@ -92,6 +98,7 @@ function AppShellContent({
   pluginRecommendations = 0,
   searchServices,
   navigationControls,
+  panes,
   onCommunitySelect,
   onOpenTarget,
   launchers,
@@ -139,6 +146,8 @@ function AppShellContent({
   pluginRecommendations?: number;
   searchServices?: SearchServices;
   navigationControls?: ReactNode;
+  /** Panes side by side in the workspace; without it, one page shows. */
+  panes?: Readonly<{ pages: PagesReader; navigation: Navigation }>;
   onCommunitySelect?: (id: string | null) => void;
   /** Community menu destinations, opened through the host's navigation. */
   onOpenTarget?: (target: OpenTarget) => void;
@@ -210,6 +219,24 @@ function AppShellContent({
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const openSwitcher = useCallback(() => setSwitcherOpen(true), []);
   const connection = useRelayConnection(communities.relay);
+  const [layoutStore] = useState(() => createLayoutStore(connection.scope));
+  useEffect(
+    () => layoutStore.rescope(connection.scope),
+    [layoutStore, connection.scope],
+  );
+  const scope = connection.scope;
+  const conversation = useCallback(
+    (channelId: string) => {
+      if (!scope) return undefined;
+      try {
+        const target = conversationTarget(scope, channelId);
+        return isPaneTarget(target) ? target : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    [scope],
+  );
   const owner = navigationOwner(pages, selected);
   const hasNavigation =
     sidebarAvailable ?? legacySidebarAvailable(pages, selected);
@@ -305,7 +332,29 @@ function AppShellContent({
     pluginPins,
     allPlugins,
   ]);
-  return (
+  const pageFrame = (
+    <PanelFrame scope={connection.scope} companion={companion}>
+      <div
+        id={`shell-page-${owner}`}
+        className={
+          fillsWorkspace
+            ? "buzz-tabs-panel h-full min-h-0"
+            : "buzz-tabs-panel h-full min-h-0 overflow-y-auto px-2 pt-10 pb-8 sm:px-4 sm:pt-14 sm:pb-10"
+        }
+      >
+        <div
+          className={
+            fillsWorkspace ? "h-full min-h-0" : "mx-auto w-full max-w-4xl"
+          }
+        >
+          <OpenCommunitySwitcher value={openSwitcher}>
+            {children}
+          </OpenCommunitySwitcher>
+        </div>
+      </div>
+    </PanelFrame>
+  );
+  const shell = (row: ReactNode) => (
     <div
       data-shell-tone={tone}
       className="shell-background flex h-dvh min-h-0 flex-col overflow-hidden text-ink"
@@ -455,28 +504,7 @@ function AppShellContent({
                 tabIndex={-1}
                 className="min-h-0 min-w-0 flex-1"
               >
-                <PanelFrame scope={connection.scope} companion={companion}>
-                  <div
-                    id={`shell-page-${owner}`}
-                    className={
-                      fillsWorkspace
-                        ? "buzz-tabs-panel h-full min-h-0"
-                        : "buzz-tabs-panel h-full min-h-0 overflow-y-auto px-2 pt-10 pb-8 sm:px-4 sm:pt-14 sm:pb-10"
-                    }
-                  >
-                    <div
-                      className={
-                        fillsWorkspace
-                          ? "h-full min-h-0"
-                          : "mx-auto w-full max-w-4xl"
-                      }
-                    >
-                      <OpenCommunitySwitcher value={openSwitcher}>
-                        {children}
-                      </OpenCommunitySwitcher>
-                    </div>
-                  </div>
-                </PanelFrame>
+                {panes ? row : pageFrame}
               </main>
             </div>
           </div>
@@ -497,5 +525,18 @@ function AppShellContent({
         </>
       )}
     </div>
+  );
+  if (!panes) return shell(null);
+  return (
+    <PaneRow
+      store={layoutStore}
+      pages={panes.pages}
+      navigation={panes.navigation}
+      relay={communities.relay}
+      conversation={conversation}
+      main={pageFrame}
+    >
+      {shell}
+    </PaneRow>
   );
 }

@@ -28,6 +28,7 @@ mod agent_control;
 mod agent_state;
 mod app_agents;
 mod build_identity;
+mod conversation_window;
 mod decisions;
 mod deep_links;
 mod dock;
@@ -102,6 +103,8 @@ mod repositories_folder;
 mod subject_lift;
 mod web_inspector;
 mod webhook_gateway;
+#[cfg(target_os = "macos")]
+mod window_backdrop;
 mod window_controls;
 mod window_state;
 mod workspace_folder;
@@ -1217,6 +1220,20 @@ pub fn run() {
         .manage(federated_identity::access::Registrations::default())
         .manage(federated_identity::socket::Sockets::default())
         .setup(move |app| {
+            // Main is built here, not from config, so it can open pop-out
+            // pane windows (`conversation_window`).
+            if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") {
+                let handle = app.handle().clone();
+                let main = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?
+                    .on_new_window(move |url, features| {
+                        conversation_window::open(&handle, url, features)
+                    })
+                    .build()?;
+                #[cfg(target_os = "macos")]
+                window_backdrop::blur(&main);
+                #[cfg(not(target_os = "macos"))]
+                let _ = main;
+            }
             if let Some(message) = left {
                 sign_out::warn(message);
             }

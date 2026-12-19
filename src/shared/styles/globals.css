@@ -370,48 +370,12 @@
      The workspace's bottom padding still lifts the conversation and composer. */
   .shell-workspace [data-sidebar-cards] {
     --sidebar-scroll-overhang: var(--space-panel-gap);
-    --sidebar-bottom-overhang: var(--space-panel-gap);
     margin-block-start: calc(-1 * var(--sidebar-scroll-overhang));
   }
   /* Sidebar cards on the sheet repaint `--surface-panel`, so their own fills,
      title actions and nested controls take the card's fill too. */
   .shell-workspace :where([data-sidebar-cards] [data-sidebar-card]) {
     --surface-panel: var(--surface-sheet-card);
-  }
-  /* A docked side panel is a second pane on the same sheet, not a card: no gap,
-     corners or contour, just a hairline between it and the conversation.
-     Narrow windows keep the dock's floating overlay (Panels.module.css). */
-  @media (min-width: 62.5625rem) {
-    .shell-workspace
-      [data-panel-cards]:has(
-        > [data-panel-dock]:not([hidden], [data-closing])
-      ) {
-      column-gap: 0;
-    }
-    .shell-workspace [data-panel-cards] > [data-panel-dock] {
-      border-inline-start: 1px solid var(--border-standard);
-    }
-    .shell-workspace [data-panel-cards] > [data-panel-dock] .panel {
-      border-color: transparent;
-      border-radius: 0;
-      box-shadow: none;
-    }
-    /* The conversation and its dock read as one card on the sheet: the
-       conversation gives up its end corners and the dock's outer panel
-       takes them, so the window never shows in a notch between them. */
-    .shell-workspace
-      [data-panel-cards]:has(> [data-panel-dock]:not([hidden], [data-closing]))
-      > .panel {
-      border-start-end-radius: 0;
-      border-end-end-radius: 0;
-    }
-    .shell-workspace
-      [data-panel-cards]
-      > [data-panel-dock]
-      .panel:not(.panel .panel) {
-      border-start-end-radius: var(--radius-container);
-      border-end-end-radius: var(--radius-container);
-    }
   }
   /* The conversation sits on the sheet with no line beneath its header. */
   .shell-workspace .panel-header {
@@ -559,11 +523,6 @@
     .shell-workspace
       .shell-navigation[data-expanded="true"]:has([data-sidebar-cards]) {
       inset-block-end: calc(-1 * var(--space-panel-gap));
-    }
-    .shell-workspace
-      .shell-navigation[data-expanded="true"]
-      [data-sidebar-cards] {
-      --sidebar-bottom-overhang: 0px;
     }
     .shell-navigation .shell-sidebar,
     .shell-navigation .shell-sidebar-default {

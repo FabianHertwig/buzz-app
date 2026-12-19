@@ -803,12 +803,13 @@
   );
   /* Received bubbles on a raised sheet; light needs no separate step. */
   --bubble-received-raised: var(--bubble-received);
-  --neutral-navigation-text: #404040; /* Tailwind neutral-700. */
+  --neutral-navigation-text: #666666; /* Figma's read row grey. */
   /* Designer-requested light status text: the brightest green and red, 35% of
      the way from step 11 to step 12, that keep AA on every light surface. */
   --green-text: #1e6a49;
   --red-text: #a9252c;
-  --neutral-navigation-unread: #262626; /* Tailwind neutral-800. */
+  /* Unread rows take full-strength ink, as in the Figma. */
+  --neutral-navigation-unread: var(--neutral-standard-text);
   --neutral-navigation-quiet: #f7f7f7; /* Designer-requested gentle sidenav states. */
   --neutral-1: #ffffff; /* bg-panel, bg-float, bg-chrome-selected */
   /* The first real compact control established this stop. Project Orbit's
@@ -936,6 +937,8 @@
 
   /* --- Corner. Containers stop at 12px; pills/circles are separate shapes. */
   --corner-row: 0.25rem;
+  /* Navigation rows are pills: Figma radius/row, 16px on a 28px row. */
+  --corner-navigation-row: 1rem;
   /* Inline blocks bigger than a row and smaller than a card. */
   --corner-block: 0.5rem;
   --corner-control: 1.25rem;
@@ -1182,10 +1185,10 @@
      tints the native blur, and sidebar cards are their own fill partly
      see-through. Mixed from the solid steps they replace, at the lowest
      strength where card text passes over a black or white desktop. */
-  --material-window: color-mix(in srgb, var(--bg-app) 60%, transparent);
+  --material-window: color-mix(in srgb, var(--bg-app) 40%, transparent);
   --material-sheet-card: color-mix(
     in srgb,
-    var(--sheet-card-fill) 70%,
+    var(--sheet-card-fill) 50%,
     transparent
   );
   --surface-composer: var(--neutral-2);
@@ -1322,6 +1325,7 @@
   --affordance-subtle: var(--neutral-2);
   /* Quiet counts sit on cards that can turn see-through (startup.css). */
   --affordance-count: var(--affordance-subtle);
+  --affordance-drop-preview: var(--affordance-selected);
   --affordance-subtle-hover: var(--neutral-quiet-hover);
   /* Controls on the composer, whose surface is already the quiet step. */
   --affordance-composer-control: var(--neutral-3);
@@ -1435,10 +1439,10 @@
   /* The workspace sheet is the window itself, so cards and the conversation
      read as wells on it. */
   --surface-sheet: var(--bg-app);
-  --material-window: color-mix(in srgb, var(--bg-app) 70%, transparent);
+  --material-window: color-mix(in srgb, var(--bg-app) 50%, transparent);
   --material-sheet-card: color-mix(
     in srgb,
-    var(--surface-panel) 60%,
+    var(--surface-panel) 50%,
     transparent
   );
   --surface-composer: var(--neutral-3);
@@ -1705,6 +1709,7 @@
   --radius-card: 2rem;
   --radius-container: var(--corner-container);
   --radius-row: var(--corner-row);
+  --radius-navigation-row: var(--corner-navigation-row);
   --radius-block: var(--corner-block);
   /* Independent icon controls use an even contour on all four corners. */
   --radius-icon-button: 1.125rem;

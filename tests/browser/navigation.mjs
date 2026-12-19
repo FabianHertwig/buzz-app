@@ -35,7 +35,7 @@ export async function openPage(page, name, { connected = true } = {}) {
   await selectPage(page, name, { connected });
 }
 
-// The sidebar's floating New button hosts the New options menu.
+// The Create capsule at the top of the rail hosts the New menu.
 export async function newChat(page) {
   // The community switcher appears after local startup has replaced the launch view.
   await expect(
@@ -55,7 +55,7 @@ export async function newChat(page) {
     if (await show.isVisible()) await show.click();
   }
   const options = page.getByRole("button", {
-    name: "New options",
+    name: "Create",
     exact: true,
   });
   await options.focus();

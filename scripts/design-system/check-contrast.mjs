@@ -566,7 +566,14 @@ const TRANSLUCENT_CARD_TEXT = [
   "--text-strong",
   "--text-row",
   "--text-navigation",
+  "--text-navigation-unread",
   "--text-metadata",
+];
+/** Row inks that sit on the rail's hover fill (the tint's quiet fill). */
+const RAIL_HOVER_TEXT = [
+  "--text-navigation",
+  "--text-navigation-unread",
+  "--text-sidebar-hover",
 ];
 /** A `color-mix(in srgb, A n%, B)` of colours and `transparent`, as RGBA. */
 function resolveRgba(map, name, depth = 0) {
@@ -578,6 +585,16 @@ function resolveRgba(map, name, depth = 0) {
   if (single) return resolveRgba(map, single[1], depth + 1);
   if (/^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/.test(value))
     return [...channels(value), 1];
+  const rgb = /^rgba?\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)(%?)\s*\)$/.exec(
+    value,
+  );
+  if (rgb)
+    return [
+      Number(rgb[1]),
+      Number(rgb[2]),
+      Number(rgb[3]),
+      Number(rgb[4]) / (rgb[5] ? 100 : 1),
+    ];
   const mix =
     /^color-mix\(\s*in srgb,\s*(var\(--[\w-]+\)|transparent)\s+([\d.]+)%\s*,\s*(var\(--[\w-]+\)|transparent)\s*\)$/.exec(
       value.replace(/\s+/g, " "),
@@ -616,35 +633,60 @@ for (const [mode, map] of Object.entries(declarationsByMode())) {
     );
     continue;
   }
-  for (const backdrop of TRANSLUCENT_BACKDROPS) {
-    const surface = over(card, over(window, backdrop));
-    for (const textRole of TRANSLUCENT_CARD_TEXT) {
-      const text = resolve(map, textRole);
-      if (!text) {
-        skipped.push(`${mode}: ${textRole} on the see-through card`);
-        continue;
-      }
-      const lc = Math.abs(apcaContrast(text, surface));
-      const target = targetFor(textRole);
-      const wcag = wcagRatio(text, surface);
-      if (lc >= target && wcag >= 4.5) continue;
-      const surfaceRole = `--material-sheet-card over a ${backdrop} desktop`;
-      if (EXCEPTIONS.has(textRole)) continue;
-      if (EXCEPTIONS.has(`${textRole} on ${surfaceRole}`)) {
-        claimedExceptions.add(`${textRole} on ${surfaceRole}`);
-        continue;
-      }
-      failures.push({
-        mode,
-        textRole,
-        text,
-        surfaceRole,
-        surface,
-        lc,
-        target,
-        wcag,
-      });
+  const hover = resolveRgba(map, "--affordance-backdrop-hover");
+  const opaqueCard = resolveRgba(map, "--surface-sheet-card");
+  if (!hover || !opaqueCard) {
+    boundaryFailures.push(
+      `${mode}: unresolved rail fill --affordance-backdrop-hover or --surface-sheet-card`,
+    );
+    continue;
+  }
+  // The rail card: see-through over either desktop extreme, and opaque when
+  // transparency is reduced. Rows rest on it and hover on the tint's fill.
+  const railSurfaces = [
+    ...TRANSLUCENT_BACKDROPS.map((backdrop) => [
+      `--material-sheet-card over a ${backdrop} desktop`,
+      over(card, over(window, backdrop)),
+    ]),
+    ["--surface-sheet-card", over(opaqueCard, "#808080")],
+  ];
+  const checks = railSurfaces.flatMap(([surfaceRole, surface]) => [
+    ...TRANSLUCENT_CARD_TEXT.map((textRole) => [
+      textRole,
+      surfaceRole,
+      surface,
+    ]),
+    ...RAIL_HOVER_TEXT.map((textRole) => [
+      textRole,
+      `--affordance-backdrop-hover on ${surfaceRole}`,
+      over(hover, surface),
+    ]),
+  ]);
+  for (const [textRole, surfaceRole, surface] of checks) {
+    const text = resolve(map, textRole);
+    if (!text) {
+      skipped.push(`${mode}: ${textRole} on ${surfaceRole}`);
+      continue;
     }
+    const lc = Math.abs(apcaContrast(text, surface));
+    const target = targetFor(textRole);
+    const wcag = wcagRatio(text, surface);
+    if (lc >= target && wcag >= 4.5) continue;
+    if (EXCEPTIONS.has(textRole)) continue;
+    if (EXCEPTIONS.has(`${textRole} on ${surfaceRole}`)) {
+      claimedExceptions.add(`${textRole} on ${surfaceRole}`);
+      continue;
+    }
+    failures.push({
+      mode,
+      textRole,
+      text,
+      surfaceRole,
+      surface,
+      lc,
+      target,
+      wcag,
+    });
   }
 }
 const approvedAwayFloor = Math.min(...acceptedAwayMeasurements.values());

@@ -17,6 +17,7 @@ import {
   type OpenTarget,
 } from "../features/navigation/targets";
 import type { PageNavigation } from "../features/navigation/service";
+import { openInFocusedPane } from "../features/navigation/service";
 import type {
   OpenAttempt,
   OpenFailure,
@@ -711,6 +712,8 @@ export function useAppNavigation(
               }
             : { scope: null }),
         };
+        // An extra pane in focus shows the page there instead.
+        if (openInFocusedPane(destination)) return;
       }
       void navigation.open(
         destination,

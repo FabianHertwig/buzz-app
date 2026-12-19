@@ -84,6 +84,8 @@ export function PageNavigation({
     const item = (
       <NavigationItem
         key={page.key}
+        data-pane-plugin={page.pluginId}
+        data-pane-page={page.id}
         onClick={select}
         selected={selected === page.key}
         label={label}

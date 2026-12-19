@@ -157,29 +157,24 @@ function ScopedSidebar({
   );
   const inventory =
     !!session && (connection.status === "ready" || !!connection.cached);
-  const footer = props.creationAction && (
-    <div className={styles.sidebarCreation} data-sidebar-floating-action="">
-      {props.creationAction}
-    </div>
+  const action = props.creationAction && (
+    <div className={styles.sidebarCreation}>{props.creationAction}</div>
   );
-  const header = (
-    <>
-      {restriction && props.sidebarScope && (
-        <div className={styles.sidebarControls}>
-          <div className={styles.sidebarScope}>
-            <RestrictionBanner
-              entry={restriction}
-              registry={props.sidebarScope}
-            />
-          </div>
-        </div>
-      )}
-    </>
+  const header = restriction && props.sidebarScope && (
+    <div className={styles.sidebarControls}>
+      <div className={styles.sidebarScope}>
+        <RestrictionBanner entry={restriction} registry={props.sidebarScope} />
+      </div>
+    </div>
   );
   // Without a community the pages keep their Plugins card, as in one.
   const [pagesOpen, setPagesOpen] = useState(true);
   return (
-    <SidebarBoundary key={`${scope}:${connection.generation}`} header={header}>
+    <SidebarBoundary
+      key={`${scope}:${connection.generation}`}
+      header={header}
+      action={action}
+    >
       {session && inventory ? (
         <ChannelInventory
           pages={props.children}
@@ -269,7 +264,7 @@ function ScopedSidebar({
                         cards
                         label="Sidebar"
                         header={header}
-                        footer={footer}
+                        action={action}
                         {...frame}
                         launchPending={
                           committedSlots?.generation === slotGeneration
@@ -340,7 +335,7 @@ function ScopedSidebar({
           cards
           label="Sidebar"
           header={header}
-          footer={footer}
+          action={action}
           launchPending={
             connection.status === "connecting" ? "required" : undefined
           }

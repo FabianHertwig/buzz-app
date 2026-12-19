@@ -16,7 +16,7 @@ import { NewWorkspace } from "../../features/solo/NewWorkspace";
 import { soloDraftInput } from "../../features/solo/SoloDraft";
 import { resumeSoloDraftTarget } from "../../features/channel-navigation/routes";
 import { soloNavigationFor } from "../../features/channel-navigation/solo-navigation";
-import { IconButton } from "../../shared/design-system/ui/IconButton";
+import { Button } from "../../shared/design-system/ui/Button";
 import {
   MenuRoot,
   MenuTrigger,
@@ -144,15 +144,16 @@ function ReadyNewMenu({
   const controls = (
     <MenuTrigger
       render={
-        <IconButton
+        <Button
           ref={caret}
           disabled={!available}
-          aria-label="New options"
-          title="New options"
-          shape="round"
-          size="md"
-          icon={<PlusIcon strokeWidth={2.5} size={18} />}
-        />
+          variant="ghost"
+          size="sm"
+          shape="capsule"
+        >
+          <PlusIcon strokeWidth={2.5} size={16} aria-hidden="true" />
+          Create
+        </Button>
       }
     />
   );

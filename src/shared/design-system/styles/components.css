@@ -1304,8 +1304,9 @@
   /* A layout marked `data-panel-cards` draws each of its regions as its own
      Panel, so a panel around it steps back to bare layout: no fill, edge,
      shadow or clip, and the window's tint and backdrop show between the
-     cards. Hidden layouts, such as a retained page, don't count. */
-  .panel:has([data-panel-cards]:not([hidden], [hidden] *)) {
+     cards. Hidden layouts, such as a retained page, don't count. A joined
+     panel is itself the one card, so it keeps its surface. */
+  .panel:not([data-joined]):has([data-panel-cards]:not([hidden], [hidden] *)) {
     border-color: transparent;
     background: transparent;
     box-shadow: none;
@@ -1327,6 +1328,15 @@
 
   /* A joined surface keeps one outer edge; nested panels retain opaque
      fills for responsive overlays while their layout owns the separators. */
+  /* Inside one joined card a split's regions meet with no gap; the dock's
+     hairline is the divider. */
+  .panel[data-joined]
+  [data-panel-cards]:has(> [data-panel-dock]:not([hidden], [data-closing])) {
+    column-gap: 0;
+  }
+  .panel[data-joined] [data-panel-cards] > [data-panel-dock] {
+    border-inline-start: 1px solid var(--border-standard);
+  }
   .panel[data-joined] .panel {
     border: 0;
     border-radius: 0;
@@ -2435,7 +2445,7 @@
      styling made the generic ghost hover compete with navigation's own states. */
   .navigation-card {
     display: block;
-    border-radius: var(--radius-row);
+    border-radius: var(--radius-navigation-row);
     color: var(--text-standard);
     --interaction-row-hover: transparent;
     --interaction-selected: transparent;
@@ -2715,7 +2725,7 @@
     gap: var(--space-row-gap);
     overflow: hidden;
     border: 0;
-    border-radius: var(--radius-row);
+    border-radius: var(--radius-navigation-row);
     padding: var(--space-1) var(--space-control-inset);
     background: transparent;
     color: var(--navigation-item-text, var(--text-standard));
@@ -2942,6 +2952,10 @@
     color: var(--text-subtle);
     font-variant-numeric: tabular-nums;
   }
+  /* Counts in navigation share the row's pill corner. */
+  :is(.navigation-item, .buzz-sidebar-navigation) .buzz-count-badge {
+    border-radius: var(--radius-navigation-row);
+  }
   .buzz-tabs[data-variant="dock"] .buzz-count-badge {
     background: var(--surface-dock-count);
     color: var(--text-dock-count);
@@ -2988,7 +3002,7 @@
     height: calc(var(--space-6) + var(--space-1));
     padding: var(--space-half) calc(var(--space-1) + var(--space-half))
       var(--space-half) var(--space-2);
-    border-radius: var(--radius-row);
+    border-radius: var(--radius-navigation-row);
   }
   .buzz-sidebar-navigation .navigation-item[data-multiline] {
     height: auto;

@@ -6,7 +6,7 @@
   position: relative;
   isolation: isolate;
   min-width: 0;
-  border-radius: var(--radius-row);
+  border-radius: var(--radius-navigation-row);
 }
 .menu > :first-child {
   --interaction-row-hover: transparent;

@@ -48,7 +48,7 @@
 }
 
 .project[data-drop-target] {
-  border-radius: var(--radius-row);
+  border-radius: var(--radius-navigation-row);
   background: var(--affordance-panel-hover);
 }
 /* A composed workspace header's primary target spans its blank space. A header
@@ -164,7 +164,7 @@
 .organizedRow {
   position: relative;
   isolation: isolate;
-  border-radius: var(--radius-row);
+  border-radius: var(--radius-navigation-row);
 }
 .organizedRow::before {
   content: "";

@@ -7,7 +7,7 @@
 }
 
 .row[data-moving] {
-  border-radius: var(--radius-row);
+  border-radius: var(--radius-navigation-row);
   background: var(--surface-panel);
 }
 

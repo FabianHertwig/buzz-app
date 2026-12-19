@@ -767,10 +767,8 @@ appTest.describe("independent workspace controls", () => {
         solo.getByRole("button", { name: "Ordinary chat", exact: true }),
       ).toBeVisible();
 
-      // Create a workspace via New options -> New workspace and verify openWorkspace routing.
-      await page
-        .getByRole("button", { name: "New options", exact: true })
-        .click();
+      // Create a workspace via Create -> New workspace and verify openWorkspace routing.
+      await page.getByRole("button", { name: "Create", exact: true }).click();
       await page
         .getByRole("menuitem", { name: "New workspace", exact: true })
         .click();

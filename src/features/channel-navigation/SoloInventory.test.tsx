@@ -745,7 +745,7 @@ it.each([false, true])(
     expect(screen.getAllByRole("button", { name: "New chat" })).toHaveLength(2);
     await user.click(
       screen.getByRole("button", {
-        name: combined ? "New options" : "New chat or workspace",
+        name: combined ? "Create" : "New chat or workspace",
       }),
     );
     await user.click(await screen.findByRole("menuitem", { name: "New chat" }));

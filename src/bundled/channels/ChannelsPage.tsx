@@ -1,4 +1,8 @@
 import { viewerMember } from "../../features/relay/membership";
+import {
+  usePaneFocused,
+  usePaneNavigator,
+} from "../../features/layout/PaneContent";
 import { splitPartition } from "../../features/relay/partition";
 import { useChannelHistoryFocus } from "./useChannelHistoryFocus";
 import type { Conversation } from "../../features/conversation/service";
@@ -235,14 +239,14 @@ export function ChannelsPage({
   panels,
   companion,
   navigation,
-  navigator,
+  navigator: pluginNavigator,
   agents,
   communities,
-  archive,
-  read,
+  archive: archiveSlot,
+  read: readSlot,
   membership,
   seen,
-  focus,
+  focus: focusSlot,
   claimsMessageLinks,
   claimsThreadOpens,
 }: {
@@ -272,6 +276,13 @@ export function ChannelsPage({
   /** Whether a page may claim a thread the viewer opens here. */
   claimsThreadOpens?: (() => boolean) | undefined;
 }) {
+  // A pane opens what it shows in itself; the plugin's navigation follows
+  // the focused pane, which is the main view outside a pane row.
+  const navigator = usePaneNavigator() ?? pluginNavigator;
+  const paneFocused = usePaneFocused();
+  const archive = paneFocused ? archiveSlot : undefined;
+  const read = paneFocused ? readSlot : undefined;
+  const focus = paneFocused ? focusSlot : undefined;
   const session = useRelayConnection(relay);
   const openSwitcher = useContext(OpenCommunitySwitcher);
   const sessionNavigation = navigation?.forSession(relay, session);

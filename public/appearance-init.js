@@ -86,9 +86,9 @@
     "--buzz-text-scale",
     String(scale),
   );
-  // The Mac app's window is a native blur (tauri.macos.conf.json); the shell
-  // tints it instead of painting solid (startup.css). Reduce transparency keeps
-  // the solid shell, as the native material turns solid too.
+  // The Mac app's window blurs what's behind it (window_backdrop.rs); the
+  // shell tints it instead of painting solid (startup.css). Reduce
+  // transparency keeps the solid shell.
   try {
     if (
       window.__TAURI_INTERNALS__ &&

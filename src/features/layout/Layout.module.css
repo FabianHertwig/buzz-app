@@ -1,0 +1,200 @@
+@reference "../../shared/styles/globals.css";
+
+/* The pane row: cards side by side at the normal card gap. Pane widths are
+   flex weights; a divider drag writes only the two neighbours' weights. */
+.row {
+  position: relative;
+  display: flex;
+  /* Sized panes leave the rest of the row to the see-through window, and
+     the group sits centred in it. */
+  justify-content: center;
+  gap: var(--space-1);
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.pane {
+  position: relative;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-radius: var(--radius-container);
+  outline: none;
+}
+/* A conversation prefers the reading measure plus the pane's inline
+   padding, so Appearance → Message width drives it. An open side region
+   (a thread or the companion) widens the same card by its default width. */
+.pane[data-pane-fit="reading"] {
+  --pane-fit: calc(
+    var(--buzz-message-width, var(--message-measure-narrow)) +
+    2 *
+    var(--space-5)
+  );
+}
+.pane[data-pane-fit="reading"]:has(
+  [data-panel-dock]:not([hidden], [data-closing], [hidden] *)
+) {
+  /* Panels .dock and Channels .board[data-companion] default. */
+  --pane-fit: calc(
+    var(--buzz-message-width, var(--message-measure-narrow)) +
+    2 *
+    var(--space-5) +
+    26.25rem
+  );
+}
+/* Fitted and dragged panes sit at their width and only shrink to fit;
+   filling panes split what's left by share. */
+.pane[data-pane-fit="reading"],
+.pane[data-pane-pinned] {
+  flex: 0 1 var(--pane-width, var(--pane-fit));
+  min-width: min(20rem, 100%);
+}
+.pane[hidden] {
+  display: none;
+}
+/* Only keyboard focus moves draw the hairline; pointer focus shows in the
+   title alone. Swap this rule to change how focus shows. */
+.pane[data-pane-keyboard][data-pane-focused] {
+  box-shadow: inset 0 0 0 1px var(--border-focus);
+}
+/* The body holds the pane's card: one joined Panel (PaneRow), which alone
+   paints and clips the card's shape. Everything inside it is flat and square. */
+.body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.body > * {
+  flex: 1;
+  min-height: 0;
+}
+
+/* The slim strip above each pane while two or more show. */
+.bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-1) 0 var(--space-3);
+  min-height: var(--space-8);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.title {
+  @apply text-label-sm;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color var(--duration-fast) var(--easing-state);
+}
+.pane[data-pane-focused] > .bar .title {
+  color: var(--text-strong);
+}
+.row[data-pane-dragging] .bar {
+  cursor: grabbing;
+}
+
+/* The group's outer grips: grow a sized pane from the centre. */
+.edge {
+  flex-shrink: 0;
+}
+
+/* Where a drop lands: a filled card over a pane it replaces, or a gap the
+   neighbours slide aside for when it opens beside. */
+.preview,
+.slot {
+  border-radius: var(--radius-container);
+  background: var(--affordance-drop-preview);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--duration-fast) var(--easing-state);
+}
+.preview {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 5;
+  transition:
+    opacity var(--duration-fast) var(--easing-state),
+    transform var(--duration-fast) var(--easing-enter),
+    width var(--duration-fast) var(--easing-enter),
+    height var(--duration-fast) var(--easing-enter);
+}
+.slot {
+  flex: 0 0 0;
+  margin-inline: calc(-1 * var(--space-1) / 2);
+  transition:
+    opacity var(--duration-fast) var(--easing-state),
+    flex-grow var(--duration-settle) var(--easing-settle),
+    margin var(--duration-settle) var(--easing-settle);
+}
+.preview[data-shown],
+.slot[data-shown] {
+  opacity: 1;
+}
+.slot[data-shown] {
+  flex-grow: 1;
+  margin-inline: 0;
+}
+/* Slide off: keep the fill only (set data-pane-no-slide on the row). */
+.row[data-pane-no-slide] > .slot {
+  display: none;
+}
+
+/* A popped-out pane fills its window. */
+.window {
+  display: flex;
+  height: 100vh;
+  padding: var(--space-1);
+}
+.window > .pane {
+  flex: 1;
+}
+
+/* The row being dragged follows the pointer as a small floating card. */
+.ghost {
+  @apply text-label-sm;
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 16rem;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--surface-popover);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-strong);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.ghost svg,
+.ghost img {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+.ghostHint {
+  display: none;
+  color: var(--text-secondary);
+}
+.ghost[data-window] .ghostHint {
+  display: inline;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .title,
+  .preview,
+  .slot {
+    transition: none;
+  }
+}

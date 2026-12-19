@@ -73,7 +73,13 @@
     inset: 0 0 0 auto;
     width: min(26.25rem, 100%);
     z-index: 2;
+    /* Floating over the conversation, the dock is its own card: fill,
+       radius, clip and elevation on this one element; the panels inside
+       stay square (the pane's joined Panel), with no docked hairline. */
+    overflow: clip;
+    border-inline-start: 0;
     border-radius: var(--radius-container);
+    background: var(--surface-panel);
     box-shadow: var(--elevation-dock);
   }
 }

@@ -6,6 +6,7 @@ import {
   type OpenAttempt,
   type OpenResult,
   type NavigationFocus,
+  type NavigationOpenOptions,
 } from "./controller";
 import { createBrowserHistory } from "./browser-history";
 import { createMemoryHistory, type NavigationEntry } from "./history";
@@ -88,10 +89,51 @@ export function provideNavigation(
   ctx: Context,
   host = typeof window === "undefined" ? undefined : window,
 ) {
-  const controller = createNavigationController(
-    host ? createBrowserHistory(host) : createMemoryHistory(),
+  const navigationHost = createNavigationHost(
+    createNavigationController(
+      host ? createBrowserHistory(host) : createMemoryHistory(),
+    ),
+    host,
   );
-  ctx.provide("navigation", controller.navigation);
+  // Opens from anywhere go to the focused pane when one claims them; the
+  // app shell keeps the unrouted controller for its own history.
+  ctx.provide("navigation", routeToFocusedPane(navigationHost.navigation));
+  ctx.effect(() => () => navigationHost.dispose());
+  return navigationHost;
+}
+
+/** Opens a pane other than the main view claims, while it is focused. */
+export type PaneRoute = (
+  target: OpenTarget,
+  options?: NavigationOpenOptions,
+) => Promise<OpenResult> | undefined;
+let paneRoute: PaneRoute | undefined;
+/** The layout's focused pane routes opens to itself; undefined restores the
+ * main view. Returns a release that only clears its own route. */
+export function claimPaneRoute(route: PaneRoute) {
+  paneRoute = route;
+  return () => {
+    if (paneRoute === route) paneRoute = undefined;
+  };
+}
+/** Open `target` in the focused pane when one other than the main view
+ * claims opens; false leaves it to the caller. */
+export function openInFocusedPane(target: OpenTarget) {
+  return paneRoute?.(target) !== undefined;
+}
+function routeToFocusedPane(navigation: Navigation): Navigation {
+  return Object.freeze({
+    ...navigation,
+    open: (target: OpenTarget, options?: NavigationOpenOptions) =>
+      paneRoute?.(target, options) ?? navigation.open(target, options),
+  });
+}
+
+/** One navigation host: the main view's, or an extra pane's own. */
+export function createNavigationHost(
+  controller: ReturnType<typeof createNavigationController>,
+  host: Window | undefined,
+) {
   // Input marks the opening then current. An opening a click or key starts
   // begins after it, so only later input interrupts that one. Resolving an
   // opening's target keeps its ID, and so the mark.
@@ -102,21 +144,19 @@ export function provideNavigation(
   const inputs = ["pointerdown", "keydown"] as const;
   for (const type of inputs)
     host?.document.addEventListener(type, interact, true);
-  ctx.effect(() => () => {
-    for (const type of inputs)
-      host?.document.removeEventListener(type, interact, true);
-  });
   const positions = new Map<string, JsonValue>();
   type ReloadRegistration = {
     invoke(): boolean;
   };
   const reloadHandlers: ReloadRegistration[] = [];
   let reloading = false;
-  ctx.effect(() => () => {
+  function dispose() {
+    for (const type of inputs)
+      host?.document.removeEventListener(type, interact, true);
     controller.dispose();
     positions.clear();
     reloadHandlers.length = 0;
-  });
+  }
   const position = (id: string) => positions.get(id);
   function savePosition(id: string, value: JsonValue) {
     positions.delete(id);
@@ -128,6 +168,7 @@ export function provideNavigation(
   }
   return {
     ...controller,
+    dispose,
     position,
     savePosition,
     /** Host-only: let the currently visible page handle an explicit Reload. */

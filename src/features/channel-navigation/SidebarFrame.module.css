@@ -17,7 +17,9 @@
   /* Room for the floating unread cue (an xs control, space-3 off the bottom),
      so the last heading or row scrolls clear of it. */
   --sidebar-unread-clearance: calc(var(--space-6) + var(--space-3));
-  --channel-row-radius: var(--radius-control);
+  /* Room the floating action takes at the list's top, so the first card or
+     row rests below it and scrolls under it. */
+  --sidebar-top-clearance: 0px;
   --sidenav-emoji-size: 0.8125rem;
   padding-inline: var(--sidebar-padding-inline) var(--sidebar-padding-end);
 }
@@ -31,6 +33,26 @@
 .sidebarFilter:empty {
   display: none;
 }
+/* The action floats over the top of the list instead of sitting in the
+   sidebar's flow: this anchor takes no room, and the list keeps the action's
+   height plus a gap clear at rest. */
+.sidebar[data-sidebar-action] {
+  --sidebar-top-clearance: calc(
+    var(--size-control-sm) +
+    var(--sidebar-card-gap, var(--space-2))
+  );
+}
+.sidebarAction {
+  position: relative;
+  z-index: 5;
+  flex: 0 0 auto;
+  height: 0;
+}
+.sidebarAction > * {
+  position: absolute;
+  inset-inline: 0;
+  top: var(--sidebar-action-top, var(--sidebar-padding));
+}
 .sidebarBody {
   display: flex;
   flex-direction: column;
@@ -38,18 +60,13 @@
   min-height: 0;
 }
 @media (hover: hover) and (pointer: fine) {
-  .sidebar
-    [data-icon-variant="ghost"]:hover:not(
-      [data-disabled],
-      [data-sidebar-floating-action] *
-    ) {
+  .sidebar [data-icon-variant="ghost"]:hover:not([data-disabled]) {
     background: var(--affordance-panel-hover);
   }
 }
 .sidebar
   [data-icon-variant="ghost"]:is(:active, [aria-expanded="true"]):not(
-    [data-disabled],
-    [data-sidebar-floating-action] *
+    [data-disabled]
   ) {
   background: var(--affordance-panel-hover);
 }
@@ -72,7 +89,7 @@
   /* Paint positioned rows with the scrolled contents; otherwise WebKit gives
      each row a proxy layer that lags behind fast scrolls. */
   isolation: isolate;
-  padding-block: var(--sidebar-padding)
+  padding-block: calc(var(--sidebar-padding) + var(--sidebar-top-clearance))
     calc(var(--sidebar-padding) + var(--sidebar-hold-end));
   scrollbar-gutter: stable;
   scrollbar-width: thin;
@@ -114,6 +131,17 @@
       var(--channel-row-fill-start)
     )
     var(--sidebar-row-inset);
+}
+/* Rows that can be unread (channels, DMs, Solo chats) rest at regular weight
+   in the read grey; unread brings medium weight and full ink. Destinations
+   that never carry unread, and Solo workspaces, keep medium. */
+.channelList
+  :is(
+    [data-channel-sidebar-row],
+    [data-solo-menu-id]:not([data-solo-menu-id*="project-"])
+  )
+  [data-variant="row"] {
+  font-weight: var(--type-weight-normal);
 }
 /* Text-only rows keep their label clear of the pill's rounded
    edge. */
@@ -183,7 +211,8 @@
   inset: 0;
   z-index: 4;
   overflow: hidden;
-  padding-block: var(--sidebar-page-inset);
+  padding-block: calc(var(--sidebar-page-inset) + var(--sidebar-top-clearance))
+    var(--sidebar-page-inset);
 }
 /* Keep the underlying scroll position and give the visible page its own fade.
    Driven by a data attribute toggled on mount instead of :has(.channelListPage)
@@ -238,37 +267,28 @@
   ) {
   --text-standard: var(--text-row-selected);
 }
-/* The rail's footer holds the New button below the list, so the list ends
-   above it and nothing scrolls under it. In cards mode it also clears the
-   sheet's bottom gap the cards reach into. */
-.sidebarFooter {
-  --sidebar-footer-end: calc(
-    var(--space-2) +
-    var(--sidebar-bottom-overhang, 0px)
-  );
-  flex: none;
-  display: flex;
-  padding-block-start: var(--space-2);
-  padding-block-end: var(--sidebar-footer-end);
-}
 /* Cards: the sidebar has no surface of its own. Its sections are Panels (see
    `.panel` in components.css) on the window's tint, and the controls around
    them use the tint's quiet fills, as the header's do. */
 .cards {
-  block-size: calc(
-    100% +
-    var(--sidebar-scroll-overhang, 0px) +
-    var(--sidebar-bottom-overhang, 0px)
-  );
+  block-size: calc(100% + var(--sidebar-scroll-overhang, 0px));
   min-height: 0;
   --affordance-panel-hover: var(--affordance-backdrop-hover);
+  /* On the tint, row states must read on see-through cards: hover takes the
+     tint's quiet fill and selection is the inverse pill, in both themes. Its
+     counts, typing and thinking chips drop their fill and take its ink. */
+  --affordance-sidebar-hover: var(--affordance-backdrop-hover);
+  --surface-sidebar-selected: var(--surface-inverse);
+  --text-sidebar-selected: var(--text-inverse);
+  --surface-row-selected-detail: transparent;
+  --text-row-selected-detail: var(--text-inverse);
   /* Every card, Favorites included, sits this gap from the next. */
   --sidebar-card-gap: var(--space-2);
 }
 /* Cards line up with the conversation: their tops meet, and they sit a panel
    gap from the window's edge and from the conversation. */
-/* Nothing above the first card adds space, so its top always meets the
-   conversation's. */
+/* The header adds no space of its own: whatever tops the rail (the floating
+   action, or else the first card) meets the conversation's top. */
 .cards .sidebar .sidebarFilter {
   padding-block-start: 0;
 }
@@ -279,8 +299,13 @@
 .cards .sidebar .sidebarFilter:not(:empty) {
   padding-block-start: var(--sidebar-scroll-overhang);
 }
-.cards .sidebar .sidebarFilter:not(:empty) + .sidebarBody {
+.cards .sidebar .sidebarFilter:not(:empty) ~ :is(.sidebarAction, .sidebarBody) {
   --sidebar-scroll-overhang: 0px;
+}
+/* The floating action's top meets the conversation's top; the list still
+   scrolls under it to the sheet's edge. */
+.cards .sidebar .sidebarAction {
+  --sidebar-action-top: var(--sidebar-scroll-overhang, 0px);
 }
 /* The list owns the space between cards, so a card spaces correctly however
    it is wrapped. Slots are display: contents; a box that groups several cards
@@ -314,7 +339,10 @@
 }
 
 .cards .sidebar .channelList:not(.channelListPage) {
-  padding-block-start: var(--sidebar-scroll-overhang);
+  padding-block-start: calc(
+    var(--sidebar-scroll-overhang) +
+    var(--sidebar-top-clearance)
+  );
 }
 
 .cards .sidebar .channelListPage {

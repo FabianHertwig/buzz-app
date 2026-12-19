@@ -1031,6 +1031,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
           )}
           workspaceRef={setWorkspaceElement}
           sidebar={sidebar}
+          panes={{ pages: services.pages, navigation: services.navigation }}
           navigationControls={
             <NavigationControls navigation={services.navigation} />
           }
