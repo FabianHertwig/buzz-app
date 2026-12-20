@@ -13,8 +13,9 @@ naming channels. Others, such as suggesting a name for an agent, can follow.
 This proposal is about the capability. How people start and name conversations is
 changing, so the screens are left to later work that can build on it.
 
-You would always be told about it and could turn it off. Without it, everything
-works as it does today.
+It would work without setup if you already have a harness connected. Buzz tells
+you the first time it names something, and you can turn it off. Without it,
+everything works as it does today.
 
 ## The problem
 
@@ -69,22 +70,40 @@ it, and how the change of name appears, are design questions for later.
 Buzz decides whether to use the answer, under the same permissions you have.
 When a job needs judgment, tools or a conversation, it belongs to an agent.
 
-## Choosing who answers
+## Which AI it uses
 
-A new section in Settings lists your communities. Each has a menu with **Off**
-and the harnesses connected on this computer that can do this. What it starts on
-is [question 1](#1-does-buzz-ask-first-or-tell-you-the-first-time).
+Buzz already knows which harnesses are installed and signed in, because agents
+need them. This uses the same ones, so there is nothing new to connect.
 
-- **Your choice is the only one used.** If that harness can't answer, the
-  request fails. Buzz never tries another one, because your text would go
-  somewhere you didn't pick. Decisions follows the same rule.
-- **You choose the harness and it chooses the model.** Each uses a small, fast
-  model, or its default if your account doesn't have one.
+One setting, beside the harnesses in **Settings → Agent setup**, covers all your
+communities: **Automatic** (the starting value), each harness that is ready on
+this computer, or **Off**.
+
+- **Automatic picks a harness your agents already use,** starting with the one
+  used most recently. If you have no agents, it takes the first one that is
+  ready. It picks once and keeps that choice, and the setting shows which it is.
+- **You can choose the harness, but not the model.** Each harness uses its own
+  small, fast model, or its default if your account doesn't have one. A model
+  menu would be a lot of setting for a few words. It can be added if people ask.
+- **It never switches on its own.** If the harness is signed out or fails, the
+  temporary name stays. Buzz doesn't send your text to a different one. Decisions
+  follows the same rule.
 - **It uses your own account,** through the harness's sign-in on this computer.
-- **The setting says what is sent, and to whom.**
 
-With nothing connected, or in a browser that can't run a harness, there is
-nothing to turn on. Names work as they do today.
+With no harness ready, or in a browser that can't run one, names work as they do
+today.
+
+## Telling people
+
+The first time Buzz names a channel for you, a small note by the name says which
+AI did it, such as "Buzz named this with Claude Code". It has **Undo**, which
+brings back the temporary name, and a link to the setting. It shows once, and
+only to you.
+
+By then the first message has already been sent to that AI, and Undo can't take
+that back. In a channel with only people, the message was written for them. So
+the setting says plainly what is sent: only the creator's own first message,
+never other people's messages or the member list.
 
 ## Rules for every request
 
@@ -114,8 +133,13 @@ A host service, beside [decisions](../src/features/decisions/service.ts) and
 [speech](../src/features/speech/service.ts), with providers registered by
 plugins. It meets the [core test](plugin-api-design.md#core-plugin-or-both): it
 is a building block several plugins would otherwise rebuild, and it chooses
-between them. The harness plugins are the first providers. The features that use
-it stay in their own plugins.
+between them. The features that use it stay in their own plugins.
+
+The harness plugins are the first providers. Each already registers an agent type
+whose `provider.snapshot()` reports whether it is ready on this device, in
+[`types.ts`](../src/features/agents/types.ts). The new service should read that
+and not track readiness again. The new part each harness adds is one function
+that writes text without an agent.
 
 ### Smallest API
 
@@ -129,7 +153,7 @@ type TextRequest = Readonly<{
   input: string;
   /** The host rejects a longer answer. At most 2,000. */
   maxCharacters: number;
-  /** The community's relay URL. It picks the provider. */
+  /** The community's relay URL, so a gateway there is respected. */
   community: string;
   /** 1 to 60 seconds. Defaults to 20. */
   timeoutMs?: number;
@@ -152,7 +176,7 @@ interface TextGeneration {
 ```
 
 `TextFailure` is the Decisions list plus `busy`. A provider has an ID, a label,
-a status and one `generate` function. The host owns the choice, limits, deadline
+a status taken from its harness, and one `generate` function. The host owns the choice, limits, deadline
 and cancelling, as it does for Decisions. There is no streaming, conversation,
 output schema or model picker, because naming needs none of them.
 
@@ -160,7 +184,7 @@ output schema or model picker, because naming needs none of them.
 
 | Option | For | Against |
 | --- | --- | --- |
-| **A. New sibling service** (recommended) | Clear consent, and providers do one job | A third service with similar routing code |
+| **A. New sibling service** (recommended) | Its own setting, and providers do one job | A third service with a similar shape |
 | B. Add a "write text" question to Decisions | One service and one setting | Its providers return checked judgments with probabilities, not prose. Someone who allowed judgments would also be allowing writing |
 | C. Open up the model call that safety reviews use | Already on main for Claude Code, Codex, goose and Pi | Built for a stricter job, as below |
 
@@ -171,9 +195,6 @@ Codex and goose run it only in a worker supplied by a protection plugin, and
 Claude Code runs it only with a saved API key, not an ordinary sign-in. Those
 limits are right for safety reviews and would exclude many people here. Reuse
 its code where it fits, and don't loosen it.
-
-A could share its per-community routing with Decisions. That should be a
-follow-up refactor and not hold up this proposal.
 
 ### Harness support
 
@@ -192,8 +213,8 @@ follow-up refactor and not hold up this proposal.
 
 ## Rollout
 
-1. **The capability, hooked up to channel naming:** the service, its setting, one
-   provider, and naming for conversations that start with a temporary name. Today
+1. **The capability, hooked up to channel naming:** the service, its setting, the
+   first-time note, one provider, and naming for conversations that start with a temporary name. Today
    those are Solo chats, including ones where no agent has answered.
 2. **The experience:** starting any channel without a name, designed along with the
    other changes to how conversations start.
@@ -214,36 +235,15 @@ unread conversations, where a summary might help.
 
 Each has a recommendation. None is settled.
 
-### 1. Does Buzz ask first, or tell you the first time?
-
-A setting that is off and only in Settings would rarely be found. Turning it on
-without a word would surprise people. Two ways to handle it:
-
-- **Ask once.** The first time Buzz could name something, it asks, naming the AI
-  it would use and what it would send. Nothing is sent before you say yes. If you
-  say no, it doesn't ask again.
-- **Tell once.** It is on when you have a harness connected. The first time it
-  names something, a small note says which AI did it, with Undo and a way to turn
-  it off.
-
-Telling is smoother, and you already use that AI. But your first message in a
-channel with only people was written for them, not for an AI, and Undo can't take
-back what was sent.
-
-**Recommendation:** ask once, with your connected harness already picked. One
-answer covers every channel you create in that community. Either way, send only
-text the creator wrote, never other people's messages or the member list. That
-text can still quote or name someone, so the wording should say what is sent.
-
-### 2. Is it fine to spend the person's own plan or credits?
+### 1. Is it fine to spend the person's own plan or credits?
 
 A name is a tiny request, but it isn't free. The Usage plugin reads the
 harness's saved sessions, so it would miss requests that save none.
 
-**Recommendation:** yes. Say so in the setting and in the first-time message, and
-count these requests in Usage separately from agents.
+**Recommendation:** yes. Say so in the setting, and count these requests in Usage
+separately from agents.
 
-### 3. Can it change something other people see?
+### 2. Can it change something other people see?
 
 Everyone in a channel sees its name.
 
@@ -251,18 +251,18 @@ Everyone in a channel sees its name.
 has its automatic name. Anything else shows you a suggestion first. Names
 for threads would stay on your device until the relay supports them.
 
-### 4. Whose settings apply, and what if a community routes its AI?
+### 3. Whose settings apply, and what if a community routes its AI?
 
 Some organizations send agents' requests through an
 [agent gateway](configuration.md#agent-gateway). A request with no agent has no
 place in that contract today.
 
-**Recommendation:** the channel's creator uses their own setting for
-that community, on that device. Where a gateway covers the community, offer a
-harness only if its requests can follow the same route. Otherwise show it as
-unavailable, with the reason. Don't quietly go around the gateway.
+**Recommendation:** the channel's creator uses their own setting on that device.
+Where a gateway covers the community, name channels only if the request can follow
+the same route. Otherwise keep the temporary name, and have the setting say why.
+Don't quietly go around the gateway.
 
-### 5. Which plugins can use it?
+### 4. Which plugins can use it?
 
 Any plugin that can ask could spend your money.
 
@@ -270,7 +270,7 @@ Any plugin that can ask could spend your money.
 others, show which plugin asked and let people turn each one off. Plugins run
 with full trust, so this is about clarity and cost, not a security boundary.
 
-### 6. What is it called in Settings?
+### 5. What is it called in Settings?
 
 "App-level AI" describes how it is built, not what it does.
 
@@ -280,5 +280,5 @@ text, such as names, using AI you've connected."
 ## What approval means
 
 Approving this agrees to a separate service (option A), the rules above, and the
-answers to questions 1 to 5. Limits, names and screen designs can still change in
+answers to questions 1 to 4. Limits, names and screen designs can still change in
 the pull requests that build it.
