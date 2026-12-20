@@ -761,6 +761,20 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     composes: [],
   },
   {
+    slug: "reorder",
+    name: "Reorder",
+    purpose:
+      "Put one list, tab row or grid in your own order. To move things between lists, use a DropLine drag instead.",
+    behavior:
+      "Motion Reorder. The picked-up item lifts and follows the pointer while its neighbors slide aside and stop without a bounce. Arrow keys move an item from its handle; without one, Space picks it up first. Keyboard moves are announced.",
+    variants: ["list with handles", "tab row", "grid"],
+    status: "proposed",
+    collection: "components",
+    source: "shared/design-system/ui/Reorder.tsx",
+    baseUi: [],
+    composes: ["icon-button"],
+  },
+  {
     slug: "scroll-row",
     name: "ScrollRow",
     purpose:
