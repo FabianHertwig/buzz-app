@@ -81,9 +81,14 @@ this computer, or **Off**.
 
 - **Automatic picks a harness your agents already use,** starting with the one
   used most recently. If you have no agents, it takes the first one that is
-  ready. It picks once and keeps that choice, and the setting shows which it is.
-- **You can choose the harness, but not the model.** Each harness uses its own
-  small, fast model, or its default if your account doesn't have one. A model
+  ready. It picks once and keeps that choice, and the setting shows the harness
+  and model.
+- **Automatic uses only small, low-cost models.** It never uses the model your
+  agents run on just because that is the harness's default. It skips a harness
+  with no known small model, and if none has one, names work as they do today.
+- **You can choose the harness, but not the model.** Each harness names its
+  own small model. If you pick a harness that has none, such as one set up with
+  only a large model, the setting says which model it would use first. A model
   menu would be a lot of setting for a few words. It can be added if people ask.
 - **It never switches on its own.** If the harness is signed out or fails, the
   temporary name stays. Buzz doesn't send your text to a different one. Decisions
