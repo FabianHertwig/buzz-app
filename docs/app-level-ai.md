@@ -13,8 +13,8 @@ naming channels. Others, such as suggesting a name for an agent, can follow.
 This proposal is about the capability. How people start and name conversations is
 changing, so the screens are left to later work that can build on it.
 
-It would be off until you turn it on. Without it, everything works as it does
-today.
+You would always be told about it and could turn it off. Without it, everything
+works as it does today.
 
 ## The problem
 
@@ -36,16 +36,24 @@ picks from a list, or gives a score. It can't write.
 
 ## First use: naming a channel
 
+It is an assist for whoever creates the channel, so they don't have to think of a
+name. Their own app does the naming, with their own AI, from their own message.
+Nobody else's app or messages are involved, however many people are in the
+channel.
+
 What the capability has to do, whatever the screens end up looking like:
 
-1. A channel starts with a temporary name taken from its first message, as Solo
-   chats do now.
-2. Buzz asks for a better name in the background, such as "Spring launch plan",
-   and uses it when it arrives.
-3. A name someone typed always stays. Buzz tries only once.
-4. If the request fails, the temporary name stays and nobody sees an error.
+1. The creator sends their first message. The channel gets a temporary name taken
+   from it, as Solo chats do now.
+2. The creator's app immediately asks for a better name in the background, such as
+   "Spring launch plan", and uses it when it arrives. It doesn't wait for a reply,
+   and no agent has to be tagged or present.
+3. If someone else posts first, the app still waits for the creator's own first
+   message.
+4. A name someone typed always stays. Buzz tries only once.
+5. If the request fails, the temporary name stays and nobody sees an error.
 
-No agent needs to be in the channel. How a person starts a channel without naming
+How a person starts a channel without naming
 it, and how the change of name appears, are design questions for later.
 
 ## This is not an agent
@@ -63,9 +71,9 @@ When a job needs judgment, tools or a conversation, it belongs to an agent.
 
 ## Choosing who answers
 
-A new section in Settings lists your communities. Each has a menu with **Off**,
-which is the starting value, and the harnesses connected on this computer that
-can do this.
+A new section in Settings lists your communities. Each has a menu with **Off**
+and the harnesses connected on this computer that can do this. What it starts on
+is [question 1](#1-does-buzz-ask-first-or-tell-you-the-first-time).
 
 - **Your choice is the only one used.** If that harness can't answer, the
   request fails. Buzz never tries another one, because your text would go
@@ -73,7 +81,7 @@ can do this.
 - **You choose the harness and it chooses the model.** Each uses a small, fast
   model, or its default if your account doesn't have one.
 - **It uses your own account,** through the harness's sign-in on this computer.
-- **The setting says what is sent, and to whom,** before you turn it on.
+- **The setting says what is sent, and to whom.**
 
 With nothing connected, or in a browser that can't run a harness, there is
 nothing to turn on. Names work as they do today.
@@ -206,29 +214,41 @@ unread conversations, where a summary might help.
 
 Each has a recommendation. None is settled.
 
-### 1. Is it off until you turn it on?
+### 1. Does Buzz ask first, or tell you the first time?
 
-Naming a channel that has only people in it sends message text to an AI provider
-that nobody else there chose.
+A setting that is off and only in Settings would rarely be found. Turning it on
+without a word would surprise people. Two ways to handle it:
 
-**Recommendation:** yes, off in every community until you turn it on there. Send
-only text you wrote yourself, never other people's messages or the member list.
-Your own message can still quote or name someone, so the setting should say so.
+- **Ask once.** The first time Buzz could name something, it asks, naming the AI
+  it would use and what it would send. Nothing is sent before you say yes. If you
+  say no, it doesn't ask again.
+- **Tell once.** It is on when you have a harness connected. The first time it
+  names something, a small note says which AI did it, with Undo and a way to turn
+  it off.
+
+Telling is smoother, and you already use that AI. But your first message in a
+channel with only people was written for them, not for an AI, and Undo can't take
+back what was sent.
+
+**Recommendation:** ask once, with your connected harness already picked. One
+answer covers every channel you create in that community. Either way, send only
+text the creator wrote, never other people's messages or the member list. That
+text can still quote or name someone, so the wording should say what is sent.
 
 ### 2. Is it fine to spend the person's own plan or credits?
 
 A name is a tiny request, but it isn't free. The Usage plugin reads the
 harness's saved sessions, so it would miss requests that save none.
 
-**Recommendation:** yes, because you turned it on. Say so in the setting, and
+**Recommendation:** yes. Say so in the setting and in the first-time message, and
 count these requests in Usage separately from agents.
 
 ### 3. Can it change something other people see?
 
 Everyone in a channel sees its name.
 
-**Recommendation:** yes, for a channel you just started, once, and only while it
-still has its automatic name. Anything else shows you a suggestion first. Names
+**Recommendation:** yes, for a channel you created, once, and only while it still
+has its automatic name. Anything else shows you a suggestion first. Names
 for threads would stay on your device until the relay supports them.
 
 ### 4. Whose settings apply, and what if a community routes its AI?
@@ -237,7 +257,7 @@ Some organizations send agents' requests through an
 [agent gateway](configuration.md#agent-gateway). A request with no agent has no
 place in that contract today.
 
-**Recommendation:** the person who starts the channel uses their own setting for
+**Recommendation:** the channel's creator uses their own setting for
 that community, on that device. Where a gateway covers the community, offer a
 harness only if its requests can follow the same route. Otherwise show it as
 unavailable, with the reason. Don't quietly go around the gateway.
