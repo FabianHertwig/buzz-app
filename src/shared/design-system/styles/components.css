@@ -48,8 +48,8 @@
       transition: none;
     }
   }
-  /* DropLine: one landing line for drags that move things between lists,
-     sections or panes. Reordering one list uses Reorder instead. */
+  /* DropLine: a landing line for drags where things can't slide aside, such as
+     a tab moving to another pane. Everything else uses Reorder. */
   .buzz-drop-line {
     position: absolute;
     z-index: 1;
