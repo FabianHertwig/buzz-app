@@ -764,7 +764,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     slug: "reorder",
     name: "Reorder",
     purpose:
-      "Put one list, tab row or grid in your own order. To move things between lists, use a DropLine drag instead.",
+      "Put a list, tab row or grid in your own order. Use a DropLine only when things can't slide aside, such as a tab moving to another pane.",
     behavior:
       "Motion Reorder. The picked-up item lifts and follows the pointer while its neighbors slide aside and stop without a bounce. Arrow keys move an item from its handle; without one, Space picks it up first. Keyboard moves are announced.",
     variants: ["list with handles", "tab row", "grid"],

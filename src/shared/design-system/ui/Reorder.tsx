@@ -41,8 +41,9 @@ function useInside<T>(value: T | null, parent: string): T {
 /**
  * One set of things people put in their own order: a list ("y"), a row of
  * tabs ("x") or a wrapping grid ("xy"). The picked-up item follows the pointer
- * and its neighbors slide out of the way. To move things between lists, use
- * dnd-kit with a `DropLine` instead.
+ * and its neighbors slide out of the way. Items stay in their own list. When
+ * things can't slide aside, such as a tab moving to another pane, show a
+ * `DropLine` instead.
  *
  * `values` is the order and must be unique. `onReorder` gets the new order
  * each time an item passes another, during the drag. When the list scrolls,
