@@ -8,7 +8,48 @@
 }
 
 @layer components {
-  /* DropLine: one landing line for every list, card and tab drag. */
+  /* Reorder: the picked-up item lifts off its list; everything else only
+     moves. */
+  .buzz-reorder-item {
+    position: relative;
+    isolation: isolate;
+  }
+  .buzz-reorder-item::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0;
+    border-radius: inherit;
+    opacity: 0;
+    background: var(--surface-popover);
+    box-shadow: var(--shadow-popover);
+    transition: opacity var(--duration-state) var(--ease-enter);
+    pointer-events: none;
+  }
+  .buzz-reorder-item[data-dragging]::before {
+    opacity: 1;
+  }
+  .buzz-reorder-item:focus-visible {
+    outline: none;
+  }
+  html[data-keyboard-navigation] .buzz-reorder-item:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+  }
+  .buzz-button[data-reorder-handle] {
+    cursor: grab;
+    touch-action: none;
+  }
+  .buzz-reorder-item[data-dragging] .buzz-button[data-reorder-handle] {
+    cursor: grabbing;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .buzz-reorder-item::before {
+      transition: none;
+    }
+  }
+  /* DropLine: one landing line for drags that move things between lists,
+     sections or panes. Reordering one list uses Reorder instead. */
   .buzz-drop-line {
     position: absolute;
     z-index: 1;

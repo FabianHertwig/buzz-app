@@ -118,6 +118,7 @@ import { Panel } from "../../../../src/shared/design-system/ui/Panel";
 import { FullPageSurface } from "../../../../src/shared/design-system/ui/FullPageSurface";
 import { PreviewCard } from "../../../../src/shared/design-system/ui/PreviewCard";
 import { ScrollRow } from "../../../../src/shared/design-system/ui/ScrollRow";
+import { ReorderSpecimens } from "./ReorderSpecimens";
 import { ContentCard } from "../../../../src/shared/design-system/ui/ContentCard";
 import type { ChipAddress } from "../../../../src/shared/design-system/chips/address";
 import { chipFaces } from "../../../../src/shared/design-system/chips/faceResolver";
@@ -2698,6 +2699,7 @@ export const COMPONENT_SPECIMENS: Record<string, () => ReactNode> = {
       </span>
     </ContentCard>
   ),
+  reorder: ReorderSpecimens,
   "scroll-row": () => (
     <ScrollRow className="gap-2" style={{ width: "20rem" }}>
       {["One", "Two", "Three"].map((title) => (

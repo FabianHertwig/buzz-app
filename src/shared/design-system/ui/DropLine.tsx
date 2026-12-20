@@ -1,7 +1,8 @@
 /**
  * Where a dragged item will land: a straight bar with round ends, drawn on the
  * edge of the item it lands beside. Place it inside that item; the item must be
- * positioned so the line can sit on its edge.
+ * positioned so the line can sit on its edge. It's for drags that move things
+ * between lists or sections; to order one list, use `Reorder`.
  */
 export function DropLine({
   edge,
