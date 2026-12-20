@@ -7,8 +7,11 @@ before anyone writes code.
 ## Summary
 
 Let Buzz itself ask the AI you already connected, such as Claude Code or Codex,
-to write something short. Buzz could name a new channel or suggest a name for an
-agent without one of your agents doing it.
+to write something short, without one of your agents doing it. The first use is
+naming channels. Others, such as suggesting a name for an agent, can follow.
+
+This proposal is about the capability. How people start and name conversations is
+changing, so the screens are left to later work that can build on it.
 
 It would be off until you turn it on. Without it, everything works as it does
 today.
@@ -31,25 +34,19 @@ All of these need an agent to be working in the chat.
 The other AI service in the app, Decisions, can't help. It answers yes or no,
 picks from a list, or gives a score. It can't write.
 
-## What it would feel like
+## First use: naming a channel
 
-**Naming a channel**
+What the capability has to do, whatever the screens end up looking like:
 
-1. You start a channel without naming it and send your first message.
-2. The channel appears at once, named from that message, as Solo chats are now.
-3. A moment later the name becomes a better one, such as "Spring launch plan".
-4. If you rename it at any point, your name stays. Buzz tries only once.
+1. A channel starts with a temporary name taken from its first message, as Solo
+   chats do now.
+2. Buzz asks for a better name in the background, such as "Spring launch plan",
+   and uses it when it arrives.
+3. A name someone typed always stays. Buzz tries only once.
+4. If the request fails, the temporary name stays and nobody sees an error.
 
-If the request fails, step 3 doesn't happen and you see no error.
-
-**Naming an agent**
-
-1. You describe what the agent is for.
-2. You press **Suggest** beside Name, and a name appears in the field.
-3. You keep it, edit it or press again. Nothing is saved until you save the agent.
-
-Both need some design work first. The New channel dialog asks for a name today,
-and the New agent dialog has no place to describe the agent.
+No agent needs to be in the channel. How a person starts a channel without naming
+it, and how the change of name appears, are design questions for later.
 
 ## This is not an agent
 
@@ -79,7 +76,7 @@ can do this.
 - **The setting says what is sent, and to whom,** before you turn it on.
 
 With nothing connected, or in a browser that can't run a harness, there is
-nothing to turn on. Names work as they do today, and **Suggest** isn't shown.
+nothing to turn on. Names work as they do today.
 
 ## Rules for every request
 
@@ -89,8 +86,8 @@ nothing to turn on. Names work as they do today, and **Suggest** isn't shown.
   create a channel.
 - **It is small.** Proposed starting limits: 8 KiB in, 2,000 characters out, and
   two requests at a time on a device.
-- **It ends.** 20 seconds by default and 60 at most. Closing the dialog or
-  leaving the community cancels it. Buzz doesn't retry.
+- **It ends.** 20 seconds by default and 60 at most. Leaving the
+  community cancels it. Buzz doesn't retry.
 - **The text is something to read, not to obey.** A message that says "ignore
   your instructions" could at worst produce a bad name. Buzz strips formatting
   and links, and shortens the result.
@@ -149,7 +146,7 @@ interface TextGeneration {
 `TextFailure` is the Decisions list plus `busy`. A provider has an ID, a label,
 a status and one `generate` function. The host owns the choice, limits, deadline
 and cancelling, as it does for Decisions. There is no streaming, conversation,
-output schema or model picker, because neither first use needs one.
+output schema or model picker, because naming needs none of them.
 
 ### Alternatives considered
 
@@ -187,16 +184,17 @@ follow-up refactor and not hold up this proposal.
 
 ## Rollout
 
-1. **Agent names,** with the service, its setting and one provider in the same
-   release, so no unused setting ships. This is the safest start: it runs only
-   when you press **Suggest**, sends only what you typed, and changes nothing
-   until you save.
-2. **Channel names,** once a channel can be started without one.
+1. **The capability, hooked up to channel naming:** the service, its setting, one
+   provider, and naming for conversations that start with a temporary name. Today
+   those are Solo chats, including ones where no agent has answered.
+2. **The experience:** starting any channel without a name, designed along with the
+   other changes to how conversations start.
 3. **A second provider,** to prove the API isn't shaped around one harness.
-4. **Other uses, each with its own review.** Summaries need particular care:
-   they cost more and send other people's messages.
+4. **Other uses, each with its own review,** such as agent names. Summaries need
+   particular care: they cost more and send other people's messages.
 
-Existing Solo chat naming stays as it is. It could move onto this service later.
+Where an agent's harness already names a Solo chat, that stays as it is. It could
+move onto this service later.
 
 Two open proposals could use this one day.
 [#5342](https://github.com/block/buzz-app/pull/5342) lets plugins suggest text as
