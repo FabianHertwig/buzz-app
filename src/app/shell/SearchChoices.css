@@ -312,7 +312,10 @@
     flex: 1;
     min-width: 0;
     min-height: 0;
-    grid-template-columns: minmax(0, 64fr) minmax(0, 40fr);
+    /* Rows stay narrow enough for the eye to go from a name to its time. The
+       preview takes the rest, so rows keep their place as it comes and goes. */
+    --search-rows-max: 48rem;
+    grid-template-columns: minmax(0, var(--search-rows-max)) minmax(20rem, 1fr);
     column-gap: var(--space-3);
     grid-template-rows: auto minmax(0, 1fr);
     overflow: clip;
@@ -322,6 +325,9 @@
   }
   .search-peek-workspace:not([data-side]) {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .search-peek-workspace :is(.search-palette-results, .search-palette-status) {
+    max-width: var(--search-rows-max);
   }
   .search-peek-body {
     display: flex;
