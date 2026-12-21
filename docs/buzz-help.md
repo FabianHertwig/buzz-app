@@ -464,7 +464,7 @@ if that desktop app is up and running.
   Open **Chat settings and draft location** to read the full path.
 - **Activity** collects your mentions, DMs, chat replies and reactions.
   Each conversation shows its latest message and who sent its other unread
-  messages.
+  messages. Back and Forward step through the items you opened in Activity.
   **Mute** on a conversation silences everything but mentions.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply

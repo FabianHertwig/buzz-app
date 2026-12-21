@@ -64,7 +64,21 @@ function inboxRoute(params: JsonValue | undefined): InboxRoute | undefined {
   ) as InboxRoute;
 }
 
-export const isInboxRoute = (params: JsonValue) => !!inboxRoute(params);
+// Distinguish successive selections without putting conversation data in the URL.
+// The visit itself owns the selection, so an external link cannot restore it.
+export const isInboxRoute = (params: JsonValue) =>
+  !!inboxRoute(params) ||
+  (!!params &&
+    typeof params === "object" &&
+    !Array.isArray(params) &&
+    Object.keys(params).length === 1 &&
+    "visit" in params &&
+    typeof params.visit === "string");
+
+export const inboxItemTarget = (): OpenTarget => ({
+  ...inboxTarget,
+  route: { version: 1, params: { visit: crypto.randomUUID() } },
+});
 
 /** The route a visit carries, if any; a plain Activity open has none. */
 export function routeOf(target: OpenTarget | undefined) {

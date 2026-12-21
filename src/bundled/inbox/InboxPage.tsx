@@ -28,7 +28,7 @@ import {
   useRosterSource,
 } from "./ActivityLoadStatus";
 import { reactionRows } from "./reaction-rows";
-import { routeOf } from "./route";
+import { inboxItemTarget, routeOf } from "./route";
 import {
   hasUnread,
   InboxRowButton,
@@ -182,6 +182,9 @@ type Selection = {
   rootId?: string;
   reaction?: string;
 };
+type ItemVisit = { tab: PageTabTarget; selection: Selection };
+const itemVisits = new WeakMap<RelaySession, Map<string, ItemVisit>>();
+
 // The row a tab opened and the list's offset, kept as long as the session's
 // tabs so returning to Activity still selects the conversation it restores,
 // at the place it left. A relaunch starts at the top.
@@ -421,6 +424,25 @@ function InboxList({
   // The tab a row opened, kept even after its row regroups.
   // Selection lasts as long as that tab.
   const [opened, setOpened] = useState(() => selections.get(session)?.opened);
+  // The first selection fills the Activity visit. Only moving to another
+  // item pushes a visit, so Back never stops on an empty Activity page.
+  function remember(tab: PageTabTarget, selection: Selection) {
+    if (!navigation) return;
+    const visits = itemVisits.get(session) ?? new Map<string, ItemVisit>();
+    itemVisits.set(session, visits);
+    if (showing && selectedTarget && opened) {
+      // Activity may have been reopened with its last preview still in place.
+      visits.set(navigation.entryId, {
+        tab: opened,
+        selection: selectedTarget,
+      });
+      void navigator.open(inboxItemTarget());
+    }
+    const { entry, retainedVisits } = navigator.snapshot();
+    for (const id of visits.keys())
+      if (!retainedVisits?.includes(id)) visits.delete(id);
+    visits.set(entry.id, { tab, selection });
+  }
   const openRow = (
     item: InboxItem,
     channel?: { channelType?: string },
@@ -441,6 +463,7 @@ function InboxList({
           }
         : target;
     const shown = openTab(tab);
+    if (shown && selectedId !== item.id) remember(tab, targetOf(item));
     setOpened(shown ? tab : undefined);
     return shown;
   };
@@ -576,6 +599,14 @@ function InboxList({
       target: selectedTarget,
     });
   }, [session, opened, selectedTarget]);
+  // Restore the preview directly, without repeating the row's read or thread offer.
+  useEffect(() => {
+    if (!navigation?.traversal) return;
+    const visit = itemVisits.get(session)?.get(navigation.entryId);
+    if (!visit || !openTab(visit.tab)) return;
+    setOpened(visit.tab);
+    setSelectedTarget(visit.selection);
+  }, [navigation, session, openTab]);
   const fallbackControl = useRef<HTMLButtonElement | null>(null);
   const focusToolbar = useCallback(
     () => fallbackControl.current?.focus({ preventScroll: true }),
@@ -705,6 +736,7 @@ function InboxList({
         retiredFocus.current = true;
       // A closed tab ends its visit, so reopening the row reads it again.
       if (selectedRetired || !showing) {
+        if (navigation) itemVisits.get(session)?.delete(navigation.entryId);
         intentRevision.current++;
         failedMutation.current = undefined;
         setError(undefined);
@@ -716,6 +748,8 @@ function InboxList({
     selected,
     selectedReaction,
     selectedRetired,
+    navigation,
+    session,
     showing,
     opened,
     closeTab,
@@ -1430,11 +1464,14 @@ function InboxList({
                               const shown = openTab(target);
                               setOpened(shown ? target : undefined);
                               cancelRetry();
-                              setSelectedTarget({
+                              const selection = {
                                 channelId: item.channelId,
                                 messageId: item.message.id,
                                 reaction: item.id,
-                              });
+                              };
+                              if (shown && selectedId !== item.id)
+                                remember(target, selection);
+                              setSelectedTarget(selection);
                               if (!shown)
                                 void navigator.open({
                                   version: 1,

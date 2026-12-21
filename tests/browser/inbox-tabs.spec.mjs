@@ -121,6 +121,26 @@ test("Inbox rows open their conversation in one side tab beside the list", async
   await expect(dm.getByRole("textbox", { name: /^Message / })).toBeVisible();
   await expectList();
 
+  // A second click on the DM keeps the same visit. Traverse the real shell
+  // history across the page boundary and back to the same three previews.
+  await rows
+    .filter({ hasText: "Inbox DM fixture reply" })
+    .getByRole("button", { name: /^Open / })
+    .click();
+  const step = async (direction, title) => {
+    await page.getByRole("button", { name: direction, exact: true }).click();
+    await expect(side.getByRole("tab")).toHaveText([title]);
+  };
+  await step("Go back", "Thread root 0");
+  await expect(other).toHaveAttribute("data-selected");
+  await step("Go back", "Thread root 1");
+  await expect(reply).toHaveText("Thread root 1 draft");
+  await page.getByRole("button", { name: "Go back", exact: true }).click();
+  await expect(inbox).toHaveCount(0);
+  await step("Go forward", "Thread root 1");
+  await step("Go forward", "Thread root 0");
+  await step("Go forward", "Alice Fixture");
+
   // Reopening the first thread restores its retained draft in a fresh tab.
   await rows
     .filter({ hasText: "Unread reply 1" })
