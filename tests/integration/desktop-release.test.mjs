@@ -88,6 +88,7 @@ test("Secure Enclave entitlements extend the plain ones, and the provisioning pr
     [...plist.matchAll(/<key>([^<]+)<\/key>/g)].map((m) => m[1]);
   assert.deepEqual(keys(plain), [
     "com.apple.security.device.audio-input",
+    "com.apple.security.device.camera",
     "com.apple.security.cs.disable-library-validation",
   ]);
   assert.deepEqual(keys(restricted), [

@@ -1,6 +1,7 @@
 import { test as appTest } from "./fixture.mjs";
 import { expect } from "./playwright-test.mjs";
 import {
+  clickSidebarHeadingAction,
   openPage,
   openSettings,
   closeSettings,
@@ -316,3 +317,88 @@ appTest(
     await openNestedAndCheck(headerActions, "Text file", "beta:text", "left");
   },
 );
+
+appTest.describe("channel menu in a plugin page", () => {
+  appTest.use({
+    enabledPlugins: ["fixture.sidebar-rows", "fixture.page-placement"],
+  });
+
+  appTest(
+    "opens the Team menu even with its section collapsed",
+    async ({ page, app }) => {
+      await page.goto(app.origin);
+      await openPage(page, "Listed destination");
+      const trigger = page.getByRole("button", { name: "Saved channel" });
+      const section = page.locator('[data-sidebar-section="channels"]');
+      const beta = section.locator('[data-channel-id="beta"]');
+      const menu = page.getByRole("menu", {
+        name: "Actions for Beta",
+        exact: true,
+      });
+      const items = menu.getByRole("menuitem");
+      await beta.click({ button: "right" });
+      await expect(
+        menu.getByRole("menuitem", { name: "Export" }),
+      ).toBeVisible();
+      const expected = await items.allTextContents();
+      await page.keyboard.press("Escape");
+      await expect(menu).toHaveCount(0);
+      await section.locator("summary").first().click();
+      await expect(beta).toBeHidden();
+      const before = app.report.sidebarPublications?.length ?? 0;
+      await trigger.click({ button: "right" });
+      await expect(menu).toBeVisible();
+      await expect(items).toHaveText(expected);
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
+      await expect(
+        page.getByRole("heading", { name: "Listed destination" }),
+      ).toBeVisible();
+      await expect(beta).toBeHidden();
+      expect(app.report.sidebarPublications?.length ?? 0).toBe(before);
+      await trigger.press("Shift+F10");
+      await expect(items).toHaveText(expected);
+      await expect(
+        menu.getByRole("menuitem", { name: "Mark as unread", exact: true }),
+      ).toBeVisible();
+      await menu.getByRole("menuitem", { name: "Mute", exact: true }).click();
+      await expect(menu).toHaveCount(0);
+      await expect
+        .poll(() => app.report.sidebarPublications?.at(-1))
+        .toMatchObject({
+          coordinate: "channel-mutes",
+          blob: { channels: { beta: { muted: true } } },
+        });
+      await expect(trigger).toBeFocused();
+      await section.locator("summary").first().click();
+      await expect(beta).toBeVisible();
+      await clickSidebarHeadingAction(
+        page.getByRole("button", { name: "More actions for Team" }),
+      );
+      await page.getByRole("menuitem", { name: "Filter", exact: true }).click();
+      await page
+        .getByRole("menuitemradio", { name: "Unreads", exact: true })
+        .click();
+      await closeMenus(page);
+      await expect(beta).toBeHidden();
+      await trigger.press("ContextMenu");
+      await expect(
+        menu.getByRole("menuitem", { name: "Unmute", exact: true }),
+      ).toBeVisible();
+      await page.mouse.click(1200, 640);
+      await expect(menu).toHaveCount(0);
+      await expect(beta).toBeHidden();
+      await page.setViewportSize({ width: 390, height: 780 });
+      await page.evaluate(() =>
+        document.documentElement.setAttribute("data-color-mode", "dark"),
+      );
+      await settleShellToggle(page);
+      await trigger.click({ button: "right" });
+      await expect(
+        menu.getByRole("menuitem", { name: "Unmute", exact: true }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
+    },
+  );
+});

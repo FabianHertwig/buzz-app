@@ -158,6 +158,7 @@ import {
 import { PRODUCT_FEEDBACK_KIND } from "./product-feedback";
 import { attemptEnded } from "./withdraw";
 import type { MediaSize, ReadTransport } from "./transport";
+import { createTimingSamples } from "./timing-samples";
 import type {
   LiveGlobal,
   LiveProvenance,
@@ -179,6 +180,7 @@ import {
 import { isTransientFailure, ReadError, readErrorKind } from "./errors";
 import {
   PublishRejected,
+  PublishNotSent,
   browserOutboxStorage,
   createOutbox,
   PublishDeferred,
@@ -369,6 +371,17 @@ export function createRelaySession(
   let closed = false;
   // Thread views share the store's clock; thread() shadows `options`.
   const storeNow = options.now;
+  const activityMode = options.activityMode ?? activityV1Mode();
+  // Shadow timing reads clocks only when this session reports it.
+  const sampleTiming =
+    !!transport && activityMode !== "off" && !!options.shadowReports;
+  const foldTiming = createTimingSamples(sampleTiming, (listener) =>
+    notify(listener),
+  );
+  const publishTiming = createTimingSamples(sampleTiming, (listener) =>
+    notify(listener),
+  );
+  const sessionStartedAt = foldTiming.start();
   const storeCachedOnly = !!options.cachedOnly;
   const lifetime = new AbortController();
   let uploadLifetime = new AbortController();
@@ -392,10 +405,15 @@ export function createRelaySession(
     AbortController,
     readonly ReadFilter[] | undefined
   >();
+  /** Only the initial query uses session backoff. Target and overlay reads
+   * keep their finite retries even after a background start. */
+  const recovering = (settings: ReadOptions | undefined) =>
+    settings?.priority === "background";
   function finiteRead<T>(
     filters: readonly ReadFilter[] | undefined,
     settings: ReadOptions | undefined,
     work: (signal: AbortSignal) => Promise<T>,
+    once = false,
   ): Promise<T> {
     const controller = new AbortController();
     const signal = AbortSignal.any([
@@ -405,6 +423,7 @@ export function createRelaySession(
     ]);
     // Offline and cached-membership reads cannot recover by retrying.
     if (
+      once ||
       !transport ||
       options.cachedOnly ||
       filters?.some((filter) =>
@@ -1645,6 +1664,8 @@ export function createRelaySession(
   };
   const identityNames =
     options.identityNames?.bind(nameSource) ?? bindNames(nameSource);
+  /** Whether each channel whose metadata has settled is a flat chat (DM or Solo). */
+  const flatChannels = new Map<string, boolean>();
   const activity = createAgentActivity(
     !!transport?.agentActivity && !!transport.subscribe,
     (generation) => traffic?.observe?.(generation),
@@ -1655,6 +1676,7 @@ export function createRelaySession(
       ? { source: options.localAgents, scope: transportPartition(transport) }
       : undefined,
     lanes,
+    (channel) => flatChannels.get(channel) === true,
   );
   /** Whether each channel whose metadata the list has shown this session is
    * a DM. */
@@ -1798,25 +1820,32 @@ export function createRelaySession(
   );
   canAccess = channels.canAccess;
   accessVersion = channels.accessVersion;
-  // Kept for the session: a channel's type never changes, though leaving it
-  // or losing access drops it from the list. Only a type the metadata names
-  // settles it: a read that omits the channel leaves it unknown.
-  const readDms = () => {
-    let added = false;
+  // Kept for the session: a channel's type settles once metadata arrives,
+  // though leaving it or losing access drops it from the list. Solo chats can
+  // convert to streams, so flatChannels tracks the latest settled kind.
+  const readChannelTypes = () => {
+    let dmAdded = false;
+    const flatChanged: string[] = [];
     for (const item of channels.queries.list().channels) {
-      if (item.metadataPending || !item.channelType || channelDms.has(item.id))
-        continue;
-      channelDms.set(item.id, item.channelType === "dm");
-      added = true;
+      if (item.metadataPending || !item.channelType) continue;
+      if (!channelDms.has(item.id)) {
+        channelDms.set(item.id, item.channelType === "dm");
+        dmAdded = true;
+      }
+      const flat = item.channelType === "dm" || item.channelType === "solo";
+      if (flatChannels.get(item.id) !== flat) {
+        flatChannels.set(item.id, flat);
+        flatChanged.push(item.id);
+      }
     }
-    if (added) for (const listener of [...dmListeners]) listener();
+    if (dmAdded) for (const listener of [...dmListeners]) listener();
+    if (flatChanged.length) activity.channelsChanged(flatChanged);
   };
-  readDms();
+  readChannelTypes();
   // A type or metadata change is a list change; preview-only traffic is not.
-  if (quietAgents)
-    stopActivityQuiet.push(
-      channels.queries.subscribeList(readDms, { traffic: false }),
-    );
+  stopActivityQuiet.push(
+    channels.queries.subscribeList(readChannelTypes, { traffic: false }),
+  );
   retainedChannelEvent = channels.retainedEvent;
   retainedChannelRevision = channels.retainedRevision;
   retainedChannelEvents = channels.retainedEvents;
@@ -2172,6 +2201,7 @@ export function createRelaySession(
     broadcastName: transport?.readState
       ? `buzz-read-state:${readScope}`
       : undefined,
+    publishTiming,
   });
   // Synced follow choices share the read-state journal and publisher lock;
   // the device-local store is only the one-time legacy import.
@@ -2205,6 +2235,7 @@ export function createRelaySession(
       : {}),
     notify,
     follows: threadFollows,
+    foldTiming,
   });
   threadRoot = unread.threadRoot;
   retainedQuiet = unread.agentQuiet;
@@ -2236,7 +2267,6 @@ export function createRelaySession(
   // The relay's read state, when this build enables it (`activityV1Mode`) and
   // the relay serves `/buzz/v1`. Marks stay held until the NIP-RS carryover
   // settles. Otherwise unchanged.
-  const activityMode = options.activityMode ?? activityV1Mode();
   const relayActivity =
     transport?.activityApi && activityMode !== "off"
       ? createActivityStore({
@@ -2267,8 +2297,11 @@ export function createRelaySession(
   const inboxFeed = createInboxFeed({
     reactionReader: {
       read: (filters, settings) =>
-        finiteRead(filters, settings, (signal) =>
-          relayRead(filters, { ...settings, signal }),
+        finiteRead(
+          filters,
+          settings,
+          (signal) => relayRead(filters, { ...settings, signal }),
+          recovering(settings) && !!filters[0]?.["#p"],
         ),
     },
     relayAuthor: transport?.relayAuthor,
@@ -2300,12 +2333,21 @@ export function createRelaySession(
     },
     retainedEvent: unread.event,
     retainedEditIds: unread.retainedEditIds,
-    addressedRead: (filter, signal, prepare) =>
-      finiteRead([filter], { signal }, (signal) =>
-        readVerified([filter], { signal }, true, prepare),
-      ),
+    addressedRead: (filter, signal, prepare, priority) => {
+      const settings: ReadOptions = { signal, ...(priority && { priority }) };
+      return finiteRead(
+        [filter],
+        settings,
+        (signal) =>
+          readVerified([filter], { ...settings, signal }, true, prepare),
+        recovering(settings),
+      );
+    },
     channels: channels.queries,
     viewer: transport?.viewer ?? "",
+    // Startup failures stay on Retry for the first reconnect refresh, which
+    // reads both feeds; timed recovery would read them again beside it.
+    recoverable: () => refreshedGeneration === liveGeneration,
     notify,
   });
   let traffic: LiveSubscription | undefined;
@@ -2977,6 +3019,7 @@ export function createRelaySession(
           host: transport.reminders,
           query: (filters, signal) => transport.query(filters, signal),
           publish: (event, signal) => writer.publish(event, signal),
+          isNotSent: (error) => error instanceof PublishNotSent,
           signal: lifetime.signal,
         })
       : undefined;
@@ -3788,6 +3831,21 @@ export function createRelaySession(
     () => liveRecoveryStatus(live.snapshot()),
     live.retry,
   );
+  // Establishment refreshes both demanded feeds on connection.
+  const activityRecovery = options.cachedOnly
+    ? []
+    : [
+        recoverable(
+          inboxFeed.subscribe,
+          () => loadState(inboxFeed.snapshot()),
+          inboxFeed.recover,
+        ),
+        recoverable(
+          inboxFeed.reactions.subscribe,
+          () => loadState(inboxFeed.reactions.snapshot()),
+          inboxFeed.reactions.recover,
+        ),
+      ];
   let threadRecovery = () => {};
   const recovery = transport
     ? createRecovery([
@@ -3854,6 +3912,7 @@ export function createRelaySession(
             for (const thread of threads) thread.reauthorize();
           },
         ),
+        ...activityRecovery,
         // Visibility owns its quiet retries and exhausts without `transient`,
         // so this source only reports `busy`; its retry is not reached.
         recoverable(
@@ -3870,7 +3929,7 @@ export function createRelaySession(
     const connected = live.snapshot().status === "connected";
     // The live layer owns its own reconnect recovery; retry the rest.
     if (connected && !liveWasConnected) {
-      recovery?.retryNow(liveRecovery);
+      recovery?.retryNow(liveRecovery, ...activityRecovery);
       addressRecoveryConnection++;
       if (addressRecoveryAfterReconnect) scheduleAddressRecovery();
     }
@@ -5467,6 +5526,63 @@ export function createRelaySession(
       subscribeMuted: (listener) =>
         sidebarPreferences.queries.subscribe(listener),
     });
+  const isBadgeReady = () => {
+    const list = channels.queries.list();
+    if (
+      list.status !== "ready" ||
+      list.coverage === "partial" ||
+      list.rosterAsOf === undefined
+    )
+      return false;
+    if (list.channels.some((channel) => channel.metadataPending)) return false;
+    const pref = sidebarPreferences.queries.snapshot();
+    return (
+      (pref.status === "ready" && !pref.cached) || pref.status === "unsupported"
+    );
+  };
+  /** Session-clock ms until each source synced and the badge's member list
+   * and preferences loaded; set once. */
+  let relayReadyMs: number | undefined;
+  let nipRsReadyMs: number | undefined;
+  const latchReady = () => {
+    const pending =
+      nipRsReadyMs === undefined ||
+      (relayActivity !== undefined && relayReadyMs === undefined);
+    if (!pending || !isBadgeReady()) return false;
+    const now = foldTiming.since(sessionStartedAt);
+    const rs = reads.snapshot();
+    const before = [relayReadyMs, nipRsReadyMs];
+    if (rs.capability === "unsupported" || rs.completeness !== "unknown")
+      nipRsReadyMs ??= now;
+    if (relayActivity?.healthSnapshot().firstReadyKind) relayReadyMs ??= now;
+    return before[0] !== relayReadyMs || before[1] !== nipRsReadyMs;
+  };
+  const shadowTiming = () => {
+    latchReady();
+    return {
+      ...(relayReadyMs !== undefined ? { relayReadyMs } : {}),
+      ...(nipRsReadyMs !== undefined ? { nipRsReadyMs } : {}),
+      nipRsCalcSamples: foldTiming.samples(),
+      nipRsPublishSamples: publishTiming.samples(),
+    };
+  };
+  /** Readiness tells at once; samples arrive later, coalesced. */
+  const subscribeShadowTiming = (listener: () => void) => {
+    const ready = () => {
+      if (latchReady()) listener();
+    };
+    const stops = [
+      foldTiming.subscribe(listener),
+      publishTiming.subscribe(listener),
+      reads.subscribe(ready),
+      ...(relayActivity ? [relayActivity.subscribe(ready)] : []),
+      channels.queries.subscribeList(ready, { traffic: false }),
+      sidebarPreferences.queries.subscribe(ready),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  };
   const shadowComparer =
     relayActivity && activityMode !== "off"
       ? createShadowComparer({
@@ -5509,22 +5625,7 @@ export function createRelaySession(
             channels.queries.subscribeList(listener, { traffic: false }),
           subscribePreferences: (listener) =>
             sidebarPreferences.queries.subscribe(listener),
-          badgeReady: () => {
-            const list = channels.queries.list();
-            if (
-              list.status !== "ready" ||
-              list.coverage === "partial" ||
-              list.rosterAsOf === undefined
-            )
-              return false;
-            if (list.channels.some((channel) => channel.metadataPending))
-              return false;
-            const pref = sidebarPreferences.queries.snapshot();
-            return (
-              (pref.status === "ready" && !pref.cached) ||
-              pref.status === "unsupported"
-            );
-          },
+          badgeReady: isBadgeReady,
           ...(options.badgeGates && transport?.viewer && transport.scope
             ? (() => {
                 const gates = options.badgeGates;
@@ -5560,11 +5661,15 @@ export function createRelaySession(
           relayActivity && shadowComparer
             ? {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: relayActivity.relayStatus,
                   carryover: relayActivity.isCarried ? "done" : "held",
                   summary: shadowComparer.snapshot(),
                   health: relayActivity.healthSnapshot(),
+                  timing: shadowTiming(),
                   recentMismatches: shadowComparer.recentMismatches(),
                 }),
                 subscribe: (listener) => {
@@ -5587,20 +5692,26 @@ export function createRelaySession(
                     listener();
                   });
                   const stopComparer = shadowComparer.subscribe(listener);
+                  const stopTiming = subscribeShadowTiming(listener);
                   return () => {
                     stopStore();
                     stopComparer();
+                    stopTiming();
                   };
                 },
               }
             : {
                 snapshot: () => ({
+                  ...(transport.scope
+                    ? { communityOrigin: transport.scope }
+                    : {}),
                   mode: activityMode,
                   relay: "unsupported",
                   carryover: "held",
                   summary: emptyShadowSummary(),
+                  timing: shadowTiming(),
                 }),
-                subscribe: () => () => {},
+                subscribe: subscribeShadowTiming,
               },
         )
       : undefined;
@@ -5608,6 +5719,8 @@ export function createRelaySession(
     "abort",
     () => {
       stopShadowReport?.();
+      foldTiming.dispose();
+      publishTiming.dispose();
       shadowComparer?.dispose();
       relayBinding?.dispose();
     },

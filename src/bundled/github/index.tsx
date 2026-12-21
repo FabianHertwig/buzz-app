@@ -303,8 +303,12 @@ export const apply: PluginModule["apply"] = (ctx) => {
     },
   });
   addPullStateTool(ctx.agents, states);
-  // Other plugins can see the states the app holds, without reading GitHub.
-  ctx.provide("githubPulls", gitHubPulls(states));
+  // Other plugins can see the states the app holds, and keep the pull
+  // requests they show read, until this plugin stops.
+  ctx.provide(
+    "githubPulls",
+    gitHubPulls(states, (end) => ctx.effect(() => end)),
+  );
   // Agents can watch pull requests where the app runs them.
   ctx.inject(["agents", "host", "navigation"], (scope) =>
     watchPulls(scope, states, gh, presentPull(scope.navigation)),

@@ -1600,15 +1600,23 @@ it("Inbox rows carry their preview message's signed mentions and edit state", ()
     mentionReferences: [h.alice.pubkey],
   });
   expect(preview()?.edited).toBeUndefined();
-  // An edited body no longer binds its original recipients, as in a message.
+  const activity = () =>
+    h.session.unread.activity("room").mentions?.[0]?.previewMentions;
+  expect(activity()).toMatchObject({
+    mentions: [h.viewer.pubkey],
+    mentionReferences: [h.alice.pubkey],
+  });
+  // An edited body no longer binds its original recipients, as in a message,
+  // even when its text is unchanged.
   h.emit([
     signed(h.alice, {
       kind: 40003,
-      content: "@viewer edited",
+      content: "@viewer look",
       tags: [["e", mention.id]],
     }),
   ]);
   expect(preview()?.edited).toBe(true);
+  expect(activity()?.edited).toBe(true);
 });
 
 it("Inbox previews apply each channel's own edits and deletions across several channels", () => {

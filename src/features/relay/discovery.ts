@@ -3,6 +3,7 @@ import type { ConfirmedRoster } from "./channel-roster-persistence";
 import {
   channelJoinRole,
   channelTtl,
+  channelTtlDeadline,
   channelVisibility,
 } from "./channel-details-protocol";
 import { huddleParent } from "../huddle/lifecycle";
@@ -1421,6 +1422,8 @@ export class DiscoveryState {
       ? this.chains.get(id)?.authority
       : undefined;
     const ttlSeconds = event && channelTtl(event);
+    const ttlDeadline =
+      ttlSeconds !== undefined && event ? channelTtlDeadline(event) : undefined;
     // Legacy generated rooms lack creation proof. This is presentation only;
     // their parent still needs independent signed lifecycle evidence.
     const legacyHuddle =
@@ -1458,6 +1461,7 @@ export class DiscoveryState {
         : {}),
       ...(event && hasTag(event, "archived", "true") ? { archived: true } : {}),
       ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+      ...(ttlDeadline !== undefined ? { ttlDeadline } : {}),
       ...(identity?.labels.length ? { labels: identity.labels } : {}),
       ...(identity?.creator ? { creator: identity.creator } : {}),
       ...(authority ? { membershipAuthority: authority } : {}),

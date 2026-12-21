@@ -1,5 +1,7 @@
 import {
   ATTENTION_SCHEMA,
+  ATTENTION_SCHEMA_V2,
+  isCalendarTimer,
   nextOccurrence,
   OBJECT_LIMIT,
   validateObject,
@@ -15,21 +17,12 @@ export const CONTENT_BYTES = 65_535;
 
 const encoder = new TextEncoder();
 
-/** v1 plus calendar timers (a timer's `schedule`). Read, not yet written. */
-export const ATTENTION_SCHEMA_V2 = "agent-attention/v2";
+export { ATTENTION_SCHEMA_V2 };
 
-export const calendar = (value: unknown) =>
-  !!value &&
-  typeof value === "object" &&
-  (value as { type?: unknown }).type === "timer" &&
-  (value as { schedule?: unknown }).schedule !== undefined;
-
-/** Why `value` has no `agent-attention/v1` form, or undefined: v1 defines
- * interval timers only. Calendar timers are `agent-attention/v2`, which this
- * build reads but does not write yet, so builds without a v2 reader never
- * meet one. */
-export const unstorable = (value: unknown) =>
-  calendar(value)
+/** Why a v1 record's `value` is not v1, or undefined: v1 defines interval
+ * timers only. */
+const notV1 = (value: unknown) =>
+  isCalendarTimer(value)
     ? `Calendar timers are not part of ${ATTENTION_SCHEMA}`
     : undefined;
 
@@ -38,7 +31,7 @@ export const unstorable = (value: unknown) =>
  * past that has no date, so the record is skipped (and stays removable)
  * rather than throwing where the whole set applies. */
 const unschedulable = (value: unknown) => {
-  if (!calendar(value)) return undefined;
+  if (!isCalendarTimer(value)) return undefined;
   try {
     nextOccurrence(value as TimerWatch, (value as TimerWatch).armed_at);
     return undefined;
@@ -85,7 +78,7 @@ export const recordProblem = (
     return (
       validateObject(slug, fields.value) ??
       (fields.schema === ATTENTION_SCHEMA
-        ? unstorable(fields.value)
+        ? notV1(fields.value)
         : (zoneProblem(fields.value) ?? unschedulable(fields.value)))
     );
   });

@@ -42,17 +42,36 @@ export function modelNames(model: string): string[] {
   }
   return [...names];
 }
-/** The name the price data lists each model ID under, or null when none. */
-const listed = new Map<string, string | null>();
-function listedName(model: string, price: typeof calcPrice) {
-  let name = listed.get(model);
-  if (name === undefined) {
+type ListedModel = Readonly<{
+  name: string;
+  pricesOutput: boolean;
+  pricesRead: boolean;
+  pricesWrite: boolean;
+}>;
+/** The listed entry the price data holds for each model ID, or null when none. */
+const listed = new Map<string, ListedModel | null>();
+function listedModel(model: string, price: typeof calcPrice) {
+  let entry = listed.get(model);
+  if (entry === undefined) {
     const probe = { input_tokens: 1, output_tokens: 1 };
-    name =
-      modelNames(model).find((candidate) => price(probe, candidate)) ?? null;
-    listed.set(model, name);
+    entry = null;
+    for (const candidate of modelNames(model)) {
+      const hit = price(probe, candidate);
+      if (hit) {
+        entry = {
+          name: candidate,
+          pricesOutput: hit.model_price.output_mtok !== undefined,
+          pricesRead: hit.model_price.cache_read_mtok !== undefined,
+          pricesWrite:
+            hit.model_price.cache_write_mtok !== undefined ||
+            hit.model_price.cache_write_1h_mtok !== undefined,
+        };
+        break;
+      }
+    }
+    listed.set(model, entry);
   }
-  return name;
+  return entry;
 }
 
 /** The estimated USD of the known counts, `partial` when one it prices is
@@ -62,14 +81,28 @@ export function estimateCost(
   model: string,
   tokens: TokenCounts,
 ): { usd?: number; partial: boolean } | undefined {
-  const { input, output, cacheRead, cacheWrite, cacheWrite1h } = tokens;
-  const priced = [input, output, cacheRead, cacheWrite];
-  const name = calc && listedName(model, calc);
-  if (!calc || !name) return undefined;
+  const { input, prompt, output, cacheRead, cacheWrite, cacheWrite1h } = tokens;
+  const hit = calc && listedModel(model, calc);
+  if (!calc || !hit) return undefined;
+  const { name, pricesOutput, pricesRead, pricesWrite } = hit;
+  // A prompt total prices every prompt token only when every cached bucket
+  // this model prices separately is known.
+  const usePrompt =
+    input === undefined &&
+    prompt !== undefined &&
+    (cacheRead !== undefined || !pricesRead) &&
+    (cacheWrite !== undefined || !pricesWrite);
+  const priced = usePrompt
+    ? [prompt, ...(pricesOutput ? [output] : [])]
+    : [input, output, cacheRead, cacheWrite];
+  if (priced.every((count) => count === undefined)) return { partial: true };
+  const cached = (cacheRead ?? 0) + (cacheWrite ?? 0);
   const price = calc(
     {
       // The price data counts cached prompt tokens in the input.
-      input_tokens: (input ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0),
+      input_tokens: usePrompt
+        ? Math.max(prompt, cached)
+        : (input ?? 0) + cached,
       output_tokens: output ?? 0,
       cache_read_tokens: cacheRead ?? 0,
       cache_write_tokens: cacheWrite ?? 0,
@@ -78,7 +111,6 @@ export function estimateCost(
     name,
   );
   if (!price) return undefined;
-  if (priced.every((count) => count === undefined)) return { partial: true };
   return {
     usd: price.total_price,
     partial: priced.some((count) => count === undefined),

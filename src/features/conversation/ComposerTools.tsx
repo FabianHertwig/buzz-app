@@ -66,6 +66,14 @@ export const ComposerTools = memo(function ComposerTools({
     </>
   );
 });
+/** Just the fields the contract gives a tool's mention: a tool inserts a
+ * mention that notifies, never one named without notifying. Anything else
+ * passes through for the composer to reject. */
+const notifying = <T,>(recipient: T): T => {
+  if (!recipient || typeof recipient !== "object") return recipient;
+  const { pubkey, name, agent } = recipient as Record<string, unknown>;
+  return { pubkey, name, ...(agent ? { agent } : {}) } as T;
+};
 // Props are stable across keystrokes when the host passes stable commands.
 const OwnedTool = memo(function OwnedTool({
   tool,
@@ -127,9 +135,15 @@ const OwnedTool = memo(function OwnedTool({
       insertText: (text) =>
         active() ? current.current.insertText(text) : false,
       insertMention: (recipient) =>
-        active() ? current.current.insertMention(recipient) : false,
+        active() ? current.current.insertMention(notifying(recipient)) : false,
       insertMentions: (recipients) =>
-        active() ? current.current.insertMentions(recipients) : false,
+        active()
+          ? current.current.insertMentions(
+              Array.isArray(recipients)
+                ? recipients.map(notifying)
+                : recipients,
+            )
+          : false,
       replaceRecipients: (recipients) =>
         active() ? current.current.replaceRecipients(recipients) : false,
       replaceRecipientsIfEmpty: (recipients) =>

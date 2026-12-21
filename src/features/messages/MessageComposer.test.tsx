@@ -163,6 +163,7 @@ import { entityHref } from "../repos/routes";
 import type { Entity, RepositoryHome } from "../repos/destinations";
 import { HELPFUL_HINT_REST_MS } from "../../shared/design-system/ui/hoverIntent";
 import { MENTION_END_KEYS } from "./mention-draft";
+import { QUIET_LIMIT } from "./quiet-mentions";
 
 // Pass-through spies: the real renderers run; tests count chip redraws.
 vi.mock("./MessageMarkdown", async (importOriginal) => {
@@ -2162,6 +2163,8 @@ async function mountUploadComposer(
     publish?: (event: RelayEvent, signal?: AbortSignal) => Promise<void>;
     emojiRead?: () => Promise<RelayEvent[]>;
     profiles?: readonly RelayEvent[];
+    /** Answers the directory's profile search; otherwise it finds `profiles`. */
+    search?: (text: string) => Promise<RelayEvent[]>;
     editable?: boolean;
     media?: (url: string) => string | undefined;
     extensions?: MessageComposerProps["extensions"];
@@ -2227,6 +2230,8 @@ async function mountUploadComposer(
             .filter((event) =>
               filters.some((filter) => filter.ids?.includes(event.id)),
             );
+        const searched = filters.find((filter) => filter.search)?.search;
+        if (searched && options.search) return options.search(searched);
         if (filters.some((filter) => filter.kinds?.includes(0)))
           return [...(options.profiles ?? [])];
         if (
@@ -9187,7 +9192,7 @@ it("shows tools who the draft mentions, keeping the list while only prose change
   expect(h.commands().recipients).toEqual([]);
 });
 
-it("serializes tool commands in one React batch and rejects malformed recipients", () => {
+it("serializes tool commands in one React batch, notifies even a name a plugin tool asks to keep quiet, and rejects malformed recipients", () => {
   const h = mount();
   h.fill("Hi ");
   act(() => {
@@ -9195,7 +9200,10 @@ it("serializes tool commands in one React batch and rejects malformed recipients
     expect(insertText("there ")).toBe(true);
     expect(insertMention(first)).toBe(true);
     expect(insertText("and ")).toBe(true);
-    expect(insertMention(second)).toBe(true);
+    // Quiet names aren't in the tool contract; a plugin tool can't make one.
+    expect(insertMention({ ...second, quiet: true } as typeof second)).toBe(
+      true,
+    );
     expect(insertMention({ pubkey: "wrong", name: "Honey" })).toBe(false);
     expect(insertMention({ ...first, name: "  " })).toBe(false);
     expect(insertMention(null as unknown as typeof first)).toBe(false);
@@ -12370,6 +12378,358 @@ const pasteText = (input: ComposerInputElement, text: string, html = "") =>
     });
   });
 
+/** The bundled mentions plugin's own completions, `@name` and `@.name`. */
+async function bundledMentionCompletions() {
+  const { apply } = await import("../../bundled/mentions");
+  const completions: Contribution<ComposerCompletion>[] = [];
+  apply({
+    conversation: {
+      registerCompletion: (completion: ComposerCompletion & { id: string }) => {
+        const entry = {
+          ...completion,
+          key: `buzz.mentions/${completion.id}`,
+          pluginId: "buzz.mentions",
+          revision: "1",
+        };
+        bundledContribution(entry);
+        completions.push(entry);
+      },
+      registerTool: () => {},
+    },
+  } as never);
+  return { snapshot: () => completions, subscribe: () => () => {} };
+}
+
+async function mountQuietMentions(
+  people: Record<string, ReturnType<typeof keypair>>,
+  options: Parameters<typeof mountUploadComposer>[0] = {},
+) {
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const h = await mountUploadComposer({
+    members: Object.values(people).map((person) => person.pubkey),
+    profiles: Object.entries(people).map(([name, key]) =>
+      signed(key, { kind: 0, content: JSON.stringify({ name }), tags: [] }),
+    ),
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: await bundledMentionCompletions(),
+    },
+    ...options,
+  });
+  await act(() =>
+    h.owner.session.profiles.ensure(
+      Object.values(people).map((person) => person.pubkey),
+    ),
+  );
+  return h;
+}
+
+it("sends a name picked after @. as a mention tag without a p tag, beside a notified mention, pastes it back quiet from either clipboard flavor or a quiet profile link, and holds a typed one on Space while the directory searches", async () => {
+  const honey = keypair(),
+    bea = keypair(),
+    zed = keypair(),
+    zoe = keypair();
+  // The directory finds Zoe, who isn't a member, once the test lets it answer.
+  const search = deferred<void>();
+  const zoeProfile = signed(zoe, {
+    kind: 0,
+    content: JSON.stringify({ name: "Zoe" }),
+    tags: [],
+  });
+  const h = await mountQuietMentions(
+    { Honey: honey, Bea: bea },
+    {
+      search: async (text) => {
+        if (!/^zo/i.test(text)) return [];
+        await search.promise;
+        return [zoeProfile];
+      },
+    },
+  );
+  const user = userEvent.setup();
+  await user.type(h.input(), "Ask @.Be");
+  await user.click(
+    await screen.findByRole("option", { name: /Bea.*won't be notified/ }),
+  );
+  expect(
+    within(h.input()).getByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  // The caret back at the end of her chip opens no picker over it.
+  act(() => h.input().setSelectionRange(8, 8));
+  await act(async () => {});
+  expect(screen.queryByRole("option", { name: /Bea/ })).toBeNull();
+  act(() =>
+    h.input().setSelectionRange(h.input().value.length, h.input().value.length),
+  );
+  // The saved draft keeps her out of `recipient`, which older builds read.
+  await waitFor(() =>
+    expect(readView(h.scope, "draft:channel", null)).toMatchObject({
+      recipients: [],
+      quiet: [{ pubkey: bea.pubkey, name: "Bea" }],
+    }),
+  );
+  expect(
+    JSON.stringify(readView(h.scope, "draft:channel", null)),
+  ).not.toContain(`"recipient":{"pubkey":"${bea.pubkey}"`);
+  // Cut and pasted back, she is still named quietly, not notified.
+  const copied = new Map<string, string>();
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  act(() => {
+    fireEvent.cut(h.input(), {
+      clipboardData: {
+        setData: (type: string, value: string) => copied.set(type, value),
+      },
+    });
+  });
+  expect(h.input()).toHaveValue("");
+  pasteText(h.input(), copied.get("text/plain") ?? "", copied.get("text/html"));
+  expect(
+    within(h.input()).getByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  // The plain flavor alone reads `@.Bea`, which resolves as a typed one does.
+  expect(copied.get("text/plain")).toBe("Ask @.Bea ");
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  await user.keyboard("{Backspace}");
+  pasteText(h.input(), copied.get("text/plain") ?? "");
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  await user.keyboard("about @Ho");
+  await user.click(await screen.findByRole("option", { name: /^Honey/ }));
+  // A quiet chip's X removes that chip alone, never her notified mention.
+  await user.keyboard("@.Ho");
+  await user.click(
+    await screen.findByRole("option", { name: /Honey.*won't be notified/ }),
+  );
+  // Her chips in order: the notified one, then the quiet one. The message
+  // notifies her, so both read as it will: notified.
+  const honeys = () =>
+    within(h.input()).queryAllByRole("img", { name: /^Person Honey/ });
+  expect(honeys().map((chip) => chip.getAttribute("aria-label"))).toEqual([
+    "Person Honey",
+    "Person Honey",
+  ]);
+  const removes = within(h.input()).getAllByRole("button", {
+    name: "Remove mention Honey",
+  });
+  expect(removes).toHaveLength(2);
+  await user.click(removes[1] as HTMLElement);
+  expect(honeys()).toHaveLength(1);
+  // Undo brings the quiet chip back; redo removes it again.
+  act(() => h.input().undo(false));
+  expect(honeys()).toHaveLength(2);
+  act(() => h.input().undo(true));
+  expect(honeys()).toHaveLength(1);
+  // Copy message writes a quiet name as `[@.Name](…)`: its key names them
+  // without notifying them, outside this conversation too.
+  pasteText(h.input(), `and [@.Zed](${profileTarget(zed.pubkey)}) `);
+  expect(
+    within(h.input()).getByRole("img", {
+      name: "Person Zed, won't be notified",
+    }),
+  ).toBeVisible();
+  await user.keyboard("today");
+  // Space after `@.Zoe` while the directory is still searching holds her as
+  // a pending chip, as `@Zoe` would, and the search settles it quietly.
+  await user.keyboard(" with @.Zoe ");
+  // Dashed while it resolves, as the quiet chip it becomes.
+  expect(
+    within(h.input()).getByRole("img", { name: "Resolving mention Zoe" }),
+  ).toHaveAttribute("data-muted");
+  await act(async () => search.resolve());
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Zoe, won't be notified",
+    }),
+  ).toBeVisible();
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  const event = h.publish.mock.calls[0]?.[0] as RelayEvent;
+  expect(event.content).toBe("Ask @Bea about @Honey and @Zed today with @Zoe");
+  expect(event.tags.filter(([name]) => name === "p")).toEqual([
+    ["p", honey.pubkey],
+  ]);
+  expect(event.tags.filter(([name]) => name === "mention")).toEqual([
+    ["mention", bea.pubkey],
+    ["mention", zed.pubkey],
+    ["mention", zoe.pubkey],
+  ]);
+});
+
+it("refuses a paste that would name more than 32 people without notifying them, and keeps the draft, while 32 notified people leave room for a pasted @.name", async () => {
+  const members = Array.from({ length: 32 }, () => keypair());
+  const bea = keypair();
+  const h = await mountQuietMentions({
+    ...Object.fromEntries(
+      members.map((member, index) => [`Member${index}`, member]),
+    ),
+    Bea: bea,
+  });
+  const people = Array.from({ length: 33 }, (_, index) => ({
+    key: keypair().pubkey,
+    name: `@Person${index}`,
+  }));
+  const paste = (some: typeof people) =>
+    pasteText(
+      h.input(),
+      some.map(({ name }) => name).join(" "),
+      // The composer's own copy, as it puts quiet names on the clipboard.
+      `<div data-buzz-copy><p>${some
+        .map(
+          ({ key, name }) =>
+            `<a data-buzz-quiet href="${profileTarget(key)}">${name}</a>`,
+        )
+        .join(" ")}</p></div>`,
+    );
+  // As Markdown text too: promotion would name only 32 and leave the first a
+  // link that a later send could notify, so the paste is refused whole.
+  pasteText(
+    h.input(),
+    people
+      .map(
+        ({ key, name }) =>
+          `[${name.replace("@", "@.")}](${profileTarget(key)})`,
+      )
+      .join(" "),
+  );
+  expect(await screen.findByText(QUIET_LIMIT)).toBeVisible();
+  expect(h.input()).toHaveValue("");
+  paste(people);
+  expect(h.input()).toHaveValue("");
+  expect(screen.getByText(QUIET_LIMIT)).toBeVisible();
+  paste(people.slice(0, 32));
+  expect(
+    within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+  ).toHaveLength(32);
+  // Pasting over all 32 replaces them, so one new name fits, as Markdown
+  // text and as the composer's own copy.
+  const extra = people[32];
+  const replaceAll = (name: string, paste: () => void) => {
+    act(() => h.input().setSelectionRange(0, h.input().value.length));
+    paste();
+    expect(
+      within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+    ).toEqual([
+      within(h.input()).getByRole("img", {
+        name: `Person ${name}, won't be notified`,
+      }),
+    ]);
+  };
+  replaceAll("Person32", () =>
+    pasteText(h.input(), `[@.Person32](${profileTarget(extra?.key ?? "")})`),
+  );
+  paste(people.slice(0, 31));
+  expect(
+    within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+  ).toHaveLength(32);
+  replaceAll("Person31", () => paste(people.slice(31, 32)));
+  // The quiet cap is its own: a draft already tagging 32 people can still
+  // name Bea with a pasted `@.Bea`.
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  await userEvent.setup().keyboard("{Backspace}");
+  pasteText(
+    h.input(),
+    `${members
+      .map(
+        (member, index) => `[@Member${index}](${profileTarget(member.pubkey)})`,
+      )
+      .join(" ")} and @.Bea`,
+  );
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  const event = h.publish.mock.calls[0]?.[0] as RelayEvent;
+  expect(event.tags.filter(([name]) => name === "p")).toHaveLength(32);
+  expect(event.tags.filter(([name]) => name === "mention")).toEqual([
+    ["mention", bea.pubkey],
+  ]);
+});
+
+it("pastes more than 32 quiet links inside a code block as literal text, since code names no one", async () => {
+  const h = await mountQuietMentions({});
+  await userEvent.setup().type(h.input(), "```");
+  expect(h.input().querySelector("pre")).not.toBeNull();
+  const links = Array.from(
+    { length: 33 },
+    (_, index) => `[@.Person${index}](${profileTarget(keypair().pubkey)})`,
+  ).join(" ");
+  pasteText(h.input(), links);
+  expect(h.input().querySelector("pre code")).toHaveTextContent(links);
+  expect(screen.queryByText(QUIET_LIMIT)).toBeNull();
+});
+
+it("doesn't offer or settle a one-to-one DM's other member after @., since every message there notifies them, but holds someone outside the DM on Space", async () => {
+  const honey = keypair(),
+    zoe = keypair();
+  // The directory finds Zoe, who isn't in the DM, once the test lets it answer.
+  const search = deferred<void>();
+  const zoeProfile = signed(zoe, {
+    kind: 0,
+    content: JSON.stringify({ name: "Zoe" }),
+    tags: [],
+  });
+  const h = await mountQuietMentions(
+    { Honey: honey },
+    {
+      sourcePrivacy: "dm",
+      search: async (text) => {
+        if (!/^zo/i.test(text)) return [];
+        await search.promise;
+        return [zoeProfile];
+      },
+    },
+  );
+  const user = userEvent.setup();
+  await user.type(h.input(), "@Ho");
+  expect(await screen.findByRole("option", { name: /^Honey/ })).toBeVisible();
+  await user.clear(h.input());
+  await user.type(h.input(), "@.Ho");
+  await waitFor(() =>
+    expect(screen.queryByRole("option", { name: /Honey/ })).toBeNull(),
+  );
+  // A pasted `@.Honey` stays text too, rather than a chip the send refuses.
+  await user.clear(h.input());
+  pasteText(h.input(), "@.Honey");
+  // A send that waits on it says why, as the send-time check would.
+  fireEvent.click(h.send());
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "@Honey already gets every message in this DM, so you can't name them without notifying them. Send again to send it as text.",
+  );
+  await waitFor(() =>
+    expect(within(h.input()).queryByRole("img", { name: /Honey/ })).toBeNull(),
+  );
+  expect(h.input()).toHaveValue("@.Honey");
+  // Zoe, outside the DM, is held on Space while the directory searches and
+  // settles quietly, as the `@.` chooser would name her.
+  await user.keyboard(" meet @.Zoe ");
+  await act(async () => search.resolve());
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Zoe, won't be notified",
+    }),
+  ).toBeVisible();
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  const event = h.publish.mock.calls[0]?.[0] as RelayEvent;
+  expect(event.content).toBe("@.Honey meet @Zoe");
+  expect(event.tags.filter(([name]) => name === "mention")).toEqual([
+    ["mention", zoe.pubkey],
+  ]);
+  expect(event.tags).not.toContainEqual(["p", zoe.pubkey]);
+});
+
 it("notifies a pasted identity link for a member under their current name, not an unknown key", () => {
   const h = mount();
   h.setProfiles(new Map([[first.pubkey, { name: "Honey Bee" }]]));
@@ -12795,20 +13155,29 @@ for (const channelType of ["stream"] as const)
     expect(h.messages.send.mock.calls[0]?.at(-1)).toEqual([first.pubkey]);
   });
 
-it("keeps pasted identity links display-only during edits", () => {
+it("keeps pasted identity links and names without notifying display-only during edits", () => {
   const h = mount({}, undefined, first.pubkey);
   h.setRows([editableMessage()]);
   fireEvent.keyDown(h.input(), { key: "ArrowUp" });
   const link = `[@Honey](${profileTarget(second.pubkey)})`;
   pasteText(h.input(), ` ${link} `);
-  expect(h.input()).toHaveValue(`Original message ${link} `);
+  // A copied name-without-notifying keeps its identity as the same link.
+  pasteText(
+    h.input(),
+    "@.Honey",
+    `<div data-buzz-copy><p><a data-buzz-quiet href="${profileTarget(second.pubkey)}">@.Honey</a></p></div>`,
+  );
+  expect(h.input()).toHaveValue(`Original message ${link} ${link}`);
+  // So does Copy message's plain link for one, under the edit's own label.
+  pasteText(h.input(), ` [@.Honey](${profileTarget(second.pubkey)})`);
+  expect(h.input()).toHaveValue(`Original message ${link} ${link} ${link}`);
   expect(
     screen.queryByRole("region", { name: "Explicit mentions" }),
   ).not.toBeInTheDocument();
   h.submit();
   expect(h.messages.edit).toHaveBeenCalledExactlyOnceWith(
     "c".repeat(64),
-    `Original message ${link} `,
+    `Original message ${link} ${link} ${link}`,
     "c".repeat(64),
   );
 });
@@ -16327,10 +16696,12 @@ it("locks the composer until the sent draft's cleanup succeeds, keeping the reme
   expect(h.messages.send).toHaveBeenCalledOnce();
 });
 
-it("batch insertion deduplicates exact keys and sends individual recipients", async () => {
+it("batch insertion deduplicates exact keys and sends individual recipients, notifying even a name a plugin tool asks to keep quiet", async () => {
   const h = mount();
+  // Quiet names aren't in the tool contract; a plugin tool can't make one.
+  const quiet = { ...second, quiet: true } as typeof second;
   act(() =>
-    expect(h.commands().insertMentions([first, second, first])).toBe(true),
+    expect(h.commands().insertMentions([first, quiet, first])).toBe(true),
   );
   expect(h.input()).toHaveValue("@Honey @Honey ");
   h.submit();
@@ -17940,6 +18311,17 @@ it("after a Solo send the pill keeps whoever received it, and a mention-addresse
   h.fill("again");
   h.submit();
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(2));
+  expect(h.messages.send.mock.calls.at(-1)?.[2]).toEqual([second.pubkey]);
+  // Naming her quietly as well doesn't count as picking her in the toolbar:
+  // her typed mention notifies her, as it would in any other conversation.
+  act(() => {
+    h.commands().insertMention(bea);
+    h.commands().insertText("ask ");
+    // The `@.` completion's pick; the commands type leaves `quiet` out.
+    h.commands().insertMention({ ...bea, quiet: true } as typeof bea);
+  });
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(3));
   expect(h.messages.send.mock.calls.at(-1)?.[2]).toEqual([second.pubkey]);
 });
 

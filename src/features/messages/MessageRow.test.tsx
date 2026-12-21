@@ -38,6 +38,8 @@ import {
   SPRING_LOAD_GRACE_MS,
 } from "./spring-loaded-drag";
 import { serializeSelection } from "./selection-copy";
+import { buzzCopyDocument } from "./composer-clipboard";
+import { projectComposerDocument } from "./composer-document";
 import { useShowingDraft } from "./draft-places";
 import { markThreadRoot } from "./missing-thread-roots";
 import { clearView, writeView } from "../../shared/view-state";
@@ -2572,7 +2574,11 @@ it.each([9, 40002])(
     ]);
     if (!resent) throw new Error("missing resent message");
     expect(resent.mentions).toEqual([]);
-    expect(messageCopyText(resent, profiles, [])).toBe(content);
+    // The resend notifies neither, so copying it again names them as `@.`,
+    // and a paste of that copy keeps them unnotified too.
+    expect(messageCopyText(resent, profiles, [])).toBe(
+      content.replaceAll("[@Morgan]", "[@.Morgan]"),
+    );
     const open = vi.fn((_target: string, _origin?: unknown) => true);
     try {
       renderDom(
@@ -6260,6 +6266,118 @@ it("shows a message for agents as one line from its author to whom it addresses"
     expect(line.parentElement?.querySelector("time:not(.sr-only)")).toBeNull();
   } finally {
     cleanup();
+  }
+});
+
+it("copies a name the message didn't notify, by Copy message or a selection, so a paste keeps it unnotified, after an edit too", async () => {
+  const mic = "b".repeat(64);
+  const written: Record<string, Blob>[] = [];
+  vi.stubGlobal(
+    "ClipboardItem",
+    class {
+      constructor(readonly items: Record<string, Blob>) {
+        written.push(items);
+      }
+    },
+  );
+  vi.stubGlobal("navigator", {
+    ...navigator,
+    clipboard: { write: async () => {} },
+  });
+  try {
+    renderDom(
+      <ToastProvider>
+        <MessageRow
+          row={{
+            ...row,
+            content: "Ask @Mic about it",
+            mentions: [],
+            mentionReferences: [mic],
+          }}
+          profile={{ name: "Morgarita" }}
+          participantProfiles={new Map([[mic, { name: "Mic" }]])}
+          media={() => undefined}
+          onOpenLink={() => false}
+          day={false}
+          retry={undefined}
+        />
+      </ToastProvider>,
+    );
+    fireEvent.contextMenu(screen.getByText(/about it/), {
+      clientX: 20,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Copy message" }),
+    );
+    await waitFor(() => expect(written).toHaveLength(1));
+    const html = await written[0]?.["text/html"]?.text();
+    const pasted = buzzCopyDocument(html ?? "");
+    expect(pasted && projectComposerDocument(pasted).draft).toMatchObject({
+      text: "Ask @Mic about it",
+      recipients: [],
+      quiet: [{ pubkey: mic }],
+    });
+    // Plain text keeps no marker, so its link reads `@.Mic`, as typed.
+    expect(await written[0]?.["text/plain"]?.text()).toBe(
+      `Ask [@.Mic](${profileTarget(mic)}) about it`,
+    );
+    // A selection's flavors read the same way.
+    const selection = document.getSelection();
+    if (!selection) throw new Error("jsdom selection missing");
+    const range = document.createRange();
+    range.selectNodeContents(screen.getByText(/about it/));
+    selection.removeAllRanges();
+    selection.addRange(range);
+    expect(serializeSelection(selection, "text")).toBe("Ask @.Mic about it");
+    expect(serializeSelection(selection, "markdown")).toBe(
+      `Ask [@.Mic](${profileTarget(mic)}) about it`,
+    );
+    // An edit saves a quiet name as an explicit profile link. The message
+    // still doesn't notify Mic, so Copy message labels that link the same way.
+    cleanup();
+    renderDom(
+      <ToastProvider>
+        <MessageRow
+          row={{
+            ...row,
+            content: `Ask [@Mic](${profileTarget(mic)}) about it`,
+            edited: true,
+            mentions: [],
+          }}
+          profile={{ name: "Morgarita" }}
+          participantProfiles={new Map([[mic, { name: "Mic" }]])}
+          media={() => undefined}
+          onOpenLink={() => false}
+          day={false}
+          retry={undefined}
+        />
+      </ToastProvider>,
+    );
+    fireEvent.contextMenu(screen.getByText(/about it/), {
+      clientX: 20,
+      clientY: 20,
+      button: 2,
+    });
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Copy message" }),
+    );
+    await waitFor(() => expect(written).toHaveLength(2));
+    expect(await written[1]?.["text/plain"]?.text()).toBe(
+      `Ask [@.Mic](${profileTarget(mic)}) about it`,
+    );
+    const edited = buzzCopyDocument(
+      (await written[1]?.["text/html"]?.text()) ?? "",
+    );
+    expect(edited && projectComposerDocument(edited).draft).toMatchObject({
+      text: "Ask @Mic about it",
+      recipients: [],
+      quiet: [{ pubkey: mic }],
+    });
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
   }
 });
 

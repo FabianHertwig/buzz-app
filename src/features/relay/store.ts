@@ -844,6 +844,7 @@ export function createChannelStore(
         old.updatedAt === channel.updatedAt &&
         old.archived === channel.archived &&
         old.ttlSeconds === channel.ttlSeconds &&
+        old.ttlDeadline === channel.ttlDeadline &&
         old.readOnly === channel.readOnly &&
         old.cached === channel.cached &&
         old.pending === channel.pending &&

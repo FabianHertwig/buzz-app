@@ -12,7 +12,7 @@ type Start = (id: string, options?: HostProcessOptions) => Promise<HostProcess>;
 /** Starts with `start`, making room whenever `room` gives the option. A
  * start the host refused at the limit before anyone waited on it is tried
  * again with room once someone does, unless that wait has already ended. */
-export function withRoom(start: Start, room: () => MakeRoom): Start {
+export function startWithJoinedRoom(start: Start, room: () => MakeRoom): Start {
   return async (id, options) => {
     const wanted = room();
     if (wanted) return start(id, { ...options, makeRoom: wanted });

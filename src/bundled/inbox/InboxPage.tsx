@@ -22,6 +22,11 @@ import type { Navigation } from "../../features/navigation/controller";
 import type { NavigationScope } from "../../features/navigation/targets";
 import type { PageNavigation } from "../../features/navigation/service";
 import type { ThreadClaims } from "../../features/pages/message-link";
+import {
+  ActivityLoadStatus,
+  activityFailure,
+  useRosterSource,
+} from "./ActivityLoadStatus";
 import { reactionRows } from "./reaction-rows";
 import { routeOf } from "./route";
 import {
@@ -61,7 +66,6 @@ import {
   EnvelopeIcon,
   EnvelopeOpenIcon,
 } from "../../shared/design-system/icons";
-import { LoadStatusIndicator } from "../../shared/LoadStatusIndicator";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import {
   ContextMenuRoot,
@@ -583,7 +587,9 @@ function InboxList({
   const listRef = useRef<HTMLUListElement | null>(null);
   const retryFocus = useRef(false);
   const retiredFocus = useRef(false);
+  const retryElement = useRef<HTMLButtonElement | null>(null);
   const retryButton = useCallback((button: HTMLButtonElement | null) => {
+    retryElement.current = button;
     if (!button) return;
     // Capture ownership before removal, not after focus has fallen to body.
     return () => {
@@ -1170,28 +1176,33 @@ function InboxList({
     refresh(true);
   }
   const canRead = sync.capability === "frontier-sync";
+  const roster = useRosterSource(session, list.error);
+  // A roster read recovery owns is retrying, not loading: Refresh stays.
   const loading =
-    reactionFeed.status === "loading" ||
+    (reactionFeed.status === "loading" && !reactionFeed.transient) ||
     list.status === "idle" ||
-    list.status === "loading" ||
+    (list.status === "loading" && !roster.transient) ||
     inbox.status === "loading" ||
-    feed.status === "loading";
-  const failure =
-    reactionFeed.error ??
-    error ??
-    list.error ??
-    inbox.error ??
-    feed.error ??
-    sync.error;
+    (feed.status === "loading" && !feed.transient);
+  const { failure, retrying } = activityFailure([
+    reactionFeed,
+    { error },
+    roster,
+    inbox,
+    feed,
+    sync,
+  ]);
   useLayoutEffect(() => {
     if (!retryFocus.current) return;
     retryFocus.current = false;
     // Refresh leaves while its read runs: move focus in the commit that
     // removes it, before the page falls back to its tab.
-    if (failure || document.activeElement !== document.body) return;
-    focusToolbar();
+    if (document.activeElement !== document.body) return;
+    // A failure that replaced Refresh takes its focus on Retry.
+    if (failure) retryElement.current?.focus({ preventScroll: true });
+    else focusToolbar();
   });
-  const stale = inbox.freshness === "stale";
+  const stale = inbox.freshness === "stale" || retrying;
   const filtered =
     activity !== "all" || senderFilter !== "everyone" || unreadOnly;
   // Nothing unread anywhere: say so, rather than suggest a filter hid it.
@@ -1217,42 +1228,25 @@ function InboxList({
         }
         status={
           <div className={styles.refreshSlot}>
-            {failure ? (
-              <LoadStatusIndicator
-                key="failure"
-                className={styles.refreshIndicator}
-                state="error"
-                label="Retry activity"
-                reason={failure}
-                pending={pending}
-                buttonRef={retryButton}
-                onRetry={retry}
-              />
-            ) : loading ? (
-              <span
-                className={`${styles.refreshStatus} text-caption text-subtle`}
-                role="status"
-              >
-                Checking recent activity…
-              </span>
-            ) : (
-              (stale || inbox.status === "idle" || feed.status === "idle") && (
-                <LoadStatusIndicator
-                  key="refresh"
-                  className={styles.refreshIndicator}
-                  state={stale ? "reconnecting" : "idle"}
-                  label="Refresh"
-                  reason={
-                    stale
-                      ? "Reconnecting. Activity refreshes when the connection is back."
-                      : "Check recent activity"
-                  }
-                  pending={pending}
-                  buttonRef={retryButton}
-                  onRetry={() => refresh()}
-                />
-              )
-            )}
+            <ActivityLoadStatus
+              className={styles.refreshIndicator}
+              failure={failure}
+              loading={loading}
+              loadingStatus={
+                <span
+                  className={`${styles.refreshStatus} text-caption text-subtle`}
+                  role="status"
+                >
+                  Checking recent activity…
+                </span>
+              }
+              stale={stale}
+              idle={inbox.status === "idle" || feed.status === "idle"}
+              pending={pending}
+              buttonRef={retryButton}
+              onRetry={retry}
+              onRefresh={() => refresh()}
+            />
           </div>
         }
       />
@@ -1304,7 +1298,8 @@ function InboxList({
             {!rows.length &&
               (inbox.status === "ready" || feed.status === "ready") &&
               !loading &&
-              !failure && (
+              !failure &&
+              !retrying && (
                 <div className={styles.empty} role="status">
                   <EmptyState
                     icon={caughtUp ? <CheckIcon /> : <BellIcon />}

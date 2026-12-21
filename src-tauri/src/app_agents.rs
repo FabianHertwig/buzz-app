@@ -2519,7 +2519,9 @@ mod tests {
         let agents = host.agents().unwrap();
         let (envs, stores) = crate::agent_env::tests::envs();
         let rows = vec![crate::agent_env::tests::set("FOO", "bar")];
-        envs.set(&home.pubkey, rows, || Ok(true)).await.unwrap();
+        envs.set(&home.pubkey, rows, || Ok(Some("buzz.goose".into())))
+            .await
+            .unwrap();
         let saved = || {
             stores.lock().unwrap()[&home.pubkey]
                 .text

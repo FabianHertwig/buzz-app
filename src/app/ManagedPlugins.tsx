@@ -32,7 +32,11 @@ import type {
   PluginInfo,
   ReviewedUrlUpdate,
 } from "../plugins/types";
-import { PluginAccessReview } from "./PluginAccessReview";
+import {
+  PluginAccessReview,
+  pluginAccessIncreases,
+  useAgentEnvReview,
+} from "./PluginAccessReview";
 import type { UrlPluginSource } from "../features/navigation/targets";
 import { importLocation, importRollbackWarning } from "./PluginImport";
 import importStyles from "./PluginImport.module.css";
@@ -41,6 +45,21 @@ import styles from "./Settings.module.css";
 type Authorize = (
   repository: string,
 ) => Promise<{ repository: string; token: string } | null>;
+
+export const matchesInstalledPin = (
+  entry: ManagedEntry,
+  installed: PluginInfo | undefined,
+) => {
+  if (installed?.source !== "external") return false;
+  if ("url" in entry) return installed.revision === entry.sha256;
+  const source = installed.updateSource;
+  return (
+    !!source &&
+    "repository" in source &&
+    source.path === entry.path &&
+    source.commit?.toLowerCase() === entry.commit.toLowerCase()
+  );
+};
 
 /** An agent's request for a local folder, which the review reads again. */
 type FolderEntry = Readonly<{
@@ -378,12 +397,22 @@ export function ManagedPlugins({
               : undefined;
             const name = row?.title ?? entry.id;
             const description = row?.subtitle ?? location(entry);
+            const accessReview =
+              entry.state === "outdated" &&
+              matchesInstalledPin(
+                entry,
+                catalog.plugins.find(
+                  (plugin) => plugin.manifest.id === entry.id,
+                ),
+              );
             const status =
               entry.state === "other"
                 ? "Installed from a different source. Remove it to review the recommended version."
-                : entry.state === "outdated"
-                  ? "Update recommended."
-                  : "";
+                : accessReview
+                  ? "Access review required."
+                  : entry.state === "outdated"
+                    ? "Update recommended."
+                    : "";
             const subtitle = [status, description].filter(Boolean).join(" ");
             return onBrowse ? (
               <PluginListingRow
@@ -711,6 +740,10 @@ export function ManagedPluginReview({
     }
   }
 
+  const { deviceEnv, onRetryDeviceEnv, awaitingDeviceEnv } = useAgentEnvReview(
+    ready,
+    [[candidate?.manifest, existing?.manifest]],
+  );
   const busy = installing || managing || !ready;
   const placement = productDialog ? "inline" : undefined;
   const name = candidate?.manifest.name ?? entry?.id ?? "plugin";
@@ -718,6 +751,8 @@ export function ManagedPluginReview({
     <PluginAccessReview
       manifest={candidate.manifest}
       previousManifest={existing?.manifest}
+      deviceEnv={deviceEnv}
+      onRetryDeviceEnv={onRetryDeviceEnv}
     />
   );
   if ((refusal || opened) && !installing)
@@ -839,7 +874,9 @@ export function ManagedPluginReview({
           {ready && (
             <Button
               variant="prominent"
-              disabled={busy || existing?.source === "bundled"}
+              disabled={
+                busy || existing?.source === "bundled" || awaitingDeviceEnv
+              }
               loading={installing}
               onClick={() => void install()}
             >
@@ -908,13 +945,18 @@ export function ManagedPluginReview({
             </p>
           ) : (
             <>
-              {sameRevision && !reinstall && (
-                <p className="mb-4 mt-0">
-                  This plugin’s code already matches this revision. Updating
-                  records {source}’s recommended source and keeps the plugin as
-                  it is.
-                </p>
-              )}
+              {sameRevision &&
+                !reinstall &&
+                !pluginAccessIncreases(
+                  candidate.manifest,
+                  existing?.manifest,
+                ) && (
+                  <p className="mb-4 mt-0">
+                    This plugin’s code already matches this revision. Updating
+                    records {source}’s recommended source and keeps the plugin
+                    as it is.
+                  </p>
+                )}
               {access}
               {rollbackWarning && (
                 <p className="mb-0 mt-4">{rollbackWarning}</p>

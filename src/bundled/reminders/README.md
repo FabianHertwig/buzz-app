@@ -6,7 +6,7 @@ Keeps messages you want to come back to, with a label and an optional reminder.
 
 1. Hover a message and choose the bookmark to save it. Choose it again to remove it.
 2. To be reminded, open the message's menu, point to **Remind me** and pick a time like **In 1 hour** or **Tomorrow at 9am**. The reminder is set right away. **Add a note or custom time…** lets you add a note and pick any time. **Save and mark unread** keeps the message unread too.
-3. Open **Saved** from the sidebar's **Plugins** card. Filter by **To-do**, **Follow up**, **Keep** or **Completed**, and **Snooze**, **Mark done** or **Dismiss** each item.
+3. Open **Saved** from the sidebar's **Plugins** card. Filter by **To-do**, **Follow up**, **Keep** or **Completed**, and **Snooze**, **Mark done** or **Dismiss** each item. Under **Completed**, **Delete** an item from its **⋯** menu, or **Delete all** of them from the list's heading; either gives you 15 seconds to **Undo**.
 
 ---
 
@@ -21,6 +21,9 @@ Keeps messages you want to come back to, with a label and an optional reminder.
   label or time you chose. Saves from direct messages, Solo chats and system
   channels are never sent; they stay unlabeled until you file them.
 - Saved items are stored self-encrypted on your relay.
+- A delete sends nothing until its 15 seconds to **Undo** are up. Then the
+  item's deletion goes to your relay, and your other devices stop showing it.
+  Agents can save items but not delete them.
 - An item without a label shows **No label** and appears only under **All**.
   Choose the chip on its row to give it one.
 - A reminder in a channel you aren't in still alerts when it's due. Its banner

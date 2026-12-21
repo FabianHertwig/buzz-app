@@ -3865,6 +3865,46 @@ it("routes a managed plugin's updates through the managed review instead of the 
   );
 });
 
+it("shows access-review copy in plugin details when an outdated managed entry matches the installed pin", () => {
+  const fixture = reviewPluginFixture({
+    communities: {
+      ...host.communities,
+      relay: { subscribe: () => () => {}, snapshot: () => connecting },
+    } as never,
+  });
+  const external = fixture.snapshot.configuration.catalog.plugins[1];
+  Object.assign(external as object, {
+    updateSource: {
+      repository: "https://example.com/plugins",
+      reference: "v1",
+      path: "dist",
+      commit: pinned,
+    },
+  });
+  Object.assign(fixture.manager, {
+    imports: { discard: async () => {} },
+    installImport: async () => true,
+  });
+  Object.assign(fixture.snapshot.configuration, {
+    managed: managedPolicy("outdated"),
+  });
+  act(fixture.publish);
+  fireEvent.click(
+    screen.getByRole("button", { name: "View Zebra external details" }),
+  );
+  const details = screen.getByRole("complementary", {
+    name: "Zebra external details",
+  });
+  expect(
+    within(details).getByText(
+      /This version’s access needs review before it takes effect\./,
+    ),
+  ).toBeVisible();
+  expect(
+    within(details).queryByText(/recommends a different version/),
+  ).toBeNull();
+});
+
 function installRequestFixture(imports: object | undefined) {
   const { cards } = registry([]);
   const snapshot = {

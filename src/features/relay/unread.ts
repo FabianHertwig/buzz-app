@@ -16,6 +16,7 @@ import {
 } from "./inbox";
 import type { ChannelMessage, ChannelQueries } from "./contracts";
 import type { EventData, RelayEvent } from "./events";
+import type { PreviewMentions } from "../messages/PreviewText";
 import {
   effectiveFrontier,
   overrideActive,
@@ -44,6 +45,7 @@ import {
   type ThreadFollowStorage,
 } from "./thread-follows";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import type { TimingSamples } from "./timing-samples";
 import {
   agentSender,
   relayedAgentPending,
@@ -190,6 +192,8 @@ export type ThreadActivityItem = Readonly<{
   workflowOwnerId?: string | undefined;
   createdAt: number;
   preview: string;
+  /** What the preview's chips bind by; absent binds no one. */
+  previewMentions?: PreviewMentions | undefined;
   unreadCount: number;
   /** An unread reply is in a conversation of the viewer's own, rather than
    * counting only as a mention or broadcast. */
@@ -207,6 +211,8 @@ export type MentionActivityItem = Readonly<{
   workflowOwnerId?: string | undefined;
   createdAt: number;
   preview: string;
+  /** What the preview's chips bind by; absent binds no one. */
+  previewMentions?: PreviewMentions | undefined;
 }>;
 export type ThreadActivitySnapshot = Readonly<{
   channelId: string;
@@ -435,9 +441,9 @@ const previewText = (message: ChannelMessage) => {
     ? `${noun[0]?.toUpperCase()}${noun.slice(1)}`
     : `${count} ${noun}s`;
 };
-/** Only what an Inbox preview binds, so other changes to the message keep the
+/** Only what a preview binds, so other changes to the message keep the
  * snapshot equal. */
-const rowPreviewMentions = (row: ChannelMessage) => ({
+const rowPreviewMentions = (row: ChannelMessage): PreviewMentions => ({
   content: row.content,
   // A patch shows as raw text, so it binds no one.
   mentions: row.diff ? [] : row.mentions,
@@ -448,6 +454,19 @@ const rowPreviewMentions = (row: ChannelMessage) => ({
   ...(row.attachmentSeams ? { attachmentSeams: row.attachmentSeams } : {}),
   ...(row.sentFromThread ? { sentFromThread: row.sentFromThread } : {}),
 });
+const sameList = (a?: readonly unknown[], b?: readonly unknown[]) =>
+  a === b ||
+  (a?.length === b?.length && !!a?.every((item, index) => item === b?.[index]));
+const samePreviewMentions = (a?: PreviewMentions, b?: PreviewMentions) =>
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.content === b.content &&
+    a.edited === b.edited &&
+    a.sentFromThread === b.sentFromThread &&
+    sameList(a.mentions, b.mentions) &&
+    sameList(a.mentionReferences, b.mentionReferences) &&
+    sameList(a.attachmentSeams, b.attachmentSeams));
 
 /** Folded Inbox preview and verified thread root for one retained message. */
 export type InboxMessageProjection = Readonly<{
@@ -589,6 +608,7 @@ export function createUnread({
   notify = (listener) => listener(),
   follows = memoryThreadFollows(),
   incrementalInbox = true,
+  foldTiming,
 }: {
   reads: ReturnType<typeof createReadState>;
   channels: ChannelQueries;
@@ -604,6 +624,8 @@ export function createUnread({
   follows?: ThreadFollowStorage;
   /** Off, every Inbox projection rebuilds all channels. */
   incrementalInbox?: boolean;
+  /** Durations of uncached channel folds, for shadow diagnostics. */
+  foldTiming?: TimingSamples | undefined;
 }) {
   let closed = false,
     epoch = 0;
@@ -990,6 +1012,7 @@ export function createUnread({
   function folded(channelId: string) {
     let rows = foldedRows.get(channelId);
     if (!rows) {
+      const startedAt = foldTiming?.start();
       indexEvidence();
       const own = foldRows.get(channelId) ?? [];
       // The overlays of its rows, and those of the overlays (a deleted edit).
@@ -1015,6 +1038,7 @@ export function createUnread({
           agentOwner: profiles?.owner && agentOwner,
         },
       );
+      foldTiming?.add(foldTiming.since(startedAt));
       foldedRows.set(channelId, rows);
     }
     return rows;
@@ -2123,8 +2147,14 @@ export function createUnread({
       );
       const row = rowsById.get(event.id);
       return row
-        ? previewText(row)
-        : previewBody(event.content, messageAudience(event));
+        ? {
+            preview: previewText(row),
+            previewMentions: rowPreviewMentions(row),
+          }
+        : {
+            preview: previewBody(event.content, messageAudience(event)),
+            previewMentions: noMentions,
+          };
     };
     for (const evidence of byChannel.get(channelId) ?? []) {
       const { event, rootId } = evidence;
@@ -2143,7 +2173,7 @@ export function createUnread({
               authorId: relayedAuthor(event) ?? event.pubkey,
               workflowOwnerId: workflowOwner(event, workflowAuthority),
               createdAt: event.created_at,
-              preview: previewOf(event),
+              ...previewOf(event),
             }),
           );
         continue;
@@ -2155,7 +2185,7 @@ export function createUnread({
       )
         continue;
       const current = grouped.get(rootId);
-      const preview = previewOf(event);
+      const shown = previewOf(event);
       const participating = conversation(evidence)
         ? true
         : current?.participating;
@@ -2171,7 +2201,7 @@ export function createUnread({
               authorId: relayedAuthor(event) ?? event.pubkey,
               workflowOwnerId: workflowOwner(event, workflowAuthority),
               createdAt: event.created_at,
-              preview,
+              ...shown,
             })
           : current?.mention;
       // A marked root counts toward its thread, as its replies do.
@@ -2196,7 +2226,7 @@ export function createUnread({
             authorId: relayedAuthor(event) ?? event.pubkey,
             workflowOwnerId: workflowOwner(event, workflowAuthority),
             createdAt: event.created_at,
-            preview,
+            ...shown,
             unreadCount: 1,
             ...marks,
           }),
@@ -2220,7 +2250,10 @@ export function createUnread({
             ? workflowOwner(event, workflowAuthority)
             : current.workflowOwnerId,
           createdAt: latest ? event.created_at : current.createdAt,
-          preview: latest ? preview : current.preview,
+          preview: latest ? shown.preview : current.preview,
+          previewMentions: latest
+            ? shown.previewMentions
+            : current.previewMentions,
           unreadCount: current.unreadCount + 1,
           ...marks,
         }),
@@ -2266,12 +2299,17 @@ export function createUnread({
             item.workflowOwnerId === other.workflowOwnerId &&
             item.createdAt === other.createdAt &&
             item.preview === other.preview &&
+            samePreviewMentions(item.previewMentions, other.previewMentions) &&
             item.unreadCount === other.unreadCount &&
             item.participating === other.participating &&
             item.marked === other.marked &&
             item.mention?.messageId === other.mention?.messageId &&
             item.mention?.authorId === other.mention?.authorId &&
-            item.mention?.preview === other.mention?.preview
+            item.mention?.preview === other.mention?.preview &&
+            samePreviewMentions(
+              item.mention?.previewMentions,
+              other.mention?.previewMentions,
+            )
           );
         }))) &&
     (a.mentions?.length ?? 0) === (b.mentions?.length ?? 0) &&
@@ -2282,7 +2320,8 @@ export function createUnread({
         mention.authorId === other.authorId &&
         mention.workflowOwnerId === other.workflowOwnerId &&
         mention.createdAt === other.createdAt &&
-        mention.preview === other.preview
+        mention.preview === other.preview &&
+        samePreviewMentions(mention.previewMentions, other.previewMentions)
       );
     });
   function activity(channelId: string) {
