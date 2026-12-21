@@ -1,6 +1,7 @@
 import {
   useEffect,
   useEffectEvent,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -26,10 +27,15 @@ import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
 import {
   MenuGroupLabel,
+  MenuIcon,
   MenuItem,
+  MenuNote,
   MenuPopup,
   MenuRoot,
   MenuSection,
+  MenuSubmenu,
+  MenuSubmenuPopup,
+  MenuSubmenuTrigger,
   MenuTrailing,
   MenuTrigger,
 } from "../../shared/design-system/ui/Menu";
@@ -313,6 +319,8 @@ export function ScheduleSend({
   rootId,
   disabled,
   onSchedule,
+  submenu,
+  onPickerChange,
 }: {
   scheduled: ScheduledSends;
   channelId: string;
@@ -320,9 +328,23 @@ export function ScheduleSend({
   /** Scheduling the current draft is not possible right now. */
   disabled: boolean;
   onSchedule(at: number): void;
+  /** Draws a row of an enclosing menu that opens the presets beside it,
+   * instead of a toolbar button. The date and time picker then opens from
+   * `anchor`, the control that opened the menu. */
+  submenu?: Readonly<{ anchor: Element | null }> | undefined;
+  /** The date and time picker opened or closed. */
+  onPickerChange?: ((open: boolean) => void) | undefined;
 }) {
   const state = useScheduled(scheduled);
-  const [custom, setCustom] = useState(false);
+  const [custom, setCustomState] = useState(false);
+  const setCustom = (open: boolean) => {
+    setCustomState(open);
+    onPickerChange?.(open);
+  };
+  const pickerChange = useRef(onPickerChange);
+  pickerChange.current = onPickerChange;
+  // A picker that goes away with this control is closed.
+  useEffect(() => () => pickerChange.current?.(false), []);
   const [trigger, setTrigger] = useState<HTMLElement | null>(null);
   const { limits } = scheduled;
   const [, tick] = useState(0);
@@ -392,6 +414,71 @@ export function ScheduleSend({
       ? `You have the most scheduled messages this community allows (${limits.maxPending}).`
       : undefined;
   const cannotSchedule = disabled || !!blocked;
+  const choices = (
+    <>
+      {presets.map((preset) => (
+        <MenuItem
+          key={preset.label}
+          disabled={cannotSchedule}
+          // From now, even if the menu stayed open a while.
+          onClick={() =>
+            onSchedule(
+              schedulePresets(new Date(), limits.maxAhead).find(
+                (fresh) => fresh.label === preset.label,
+              )?.at ?? preset.at,
+            )
+          }
+        >
+          {preset.label}
+          <MenuTrailing>{preset.hint}</MenuTrailing>
+        </MenuItem>
+      ))}
+    </>
+  );
+  const pick = (
+    <MenuItem
+      disabled={cannotSchedule}
+      // The menu hands focus back to its button first, then the picker
+      // opens beside it.
+      onClick={() => requestAnimationFrame(() => setCustom(true))}
+    >
+      Pick date & time…
+    </MenuItem>
+  );
+  const picker = (
+    <SchedulePopover
+      anchor={submenu ? submenu.anchor : trigger}
+      open={custom}
+      onOpenChange={setCustom}
+      title="Schedule send"
+      confirmLabel="Schedule"
+      maxAhead={limits.maxAhead}
+      confirm={(scheduledAt) => {
+        setCustom(false);
+        onSchedule(scheduledAt);
+      }}
+    />
+  );
+  if (submenu)
+    return (
+      <>
+        <MenuSubmenu onOpenChange={(open) => open && setOpenedAt(new Date())}>
+          {/* A blocked community still opens it, to say why. */}
+          <MenuSubmenuTrigger disabled={disabled && !blocked}>
+            <MenuIcon>
+              <ClockUpIcon size={16} />
+            </MenuIcon>
+            Schedule send
+          </MenuSubmenuTrigger>
+          <MenuSubmenuPopup aria-label="Schedule send">
+            {blocked && <MenuNote>{blocked}</MenuNote>}
+            <MenuSection>{choices}</MenuSection>
+            <MenuSection>{pick}</MenuSection>
+          </MenuSubmenuPopup>
+        </MenuSubmenu>
+        {picker}
+      </>
+    );
   return (
     <>
       <span className={styles.divider} aria-hidden="true" />
@@ -412,48 +499,12 @@ export function ScheduleSend({
         <MenuPopup align="start">
           <MenuSection>
             <MenuGroupLabel>Schedule send</MenuGroupLabel>
-            {presets.map((preset) => (
-              <MenuItem
-                key={preset.label}
-                disabled={cannotSchedule}
-                // From now, even if the menu stayed open a while.
-                onClick={() =>
-                  onSchedule(
-                    schedulePresets(new Date(), limits.maxAhead).find(
-                      (fresh) => fresh.label === preset.label,
-                    )?.at ?? preset.at,
-                  )
-                }
-              >
-                {preset.label}
-                <MenuTrailing>{preset.hint}</MenuTrailing>
-              </MenuItem>
-            ))}
+            {choices}
           </MenuSection>
-          <MenuSection>
-            <MenuItem
-              disabled={cannotSchedule}
-              // The menu hands focus back to its button first, then the
-              // picker opens beside it.
-              onClick={() => requestAnimationFrame(() => setCustom(true))}
-            >
-              Pick date & time…
-            </MenuItem>
-          </MenuSection>
+          <MenuSection>{pick}</MenuSection>
         </MenuPopup>
       </MenuRoot>
-      <SchedulePopover
-        anchor={trigger}
-        open={custom}
-        onOpenChange={setCustom}
-        title="Schedule send"
-        confirmLabel="Schedule"
-        maxAhead={limits.maxAhead}
-        confirm={(scheduledAt) => {
-          setCustom(false);
-          onSchedule(scheduledAt);
-        }}
-      />
+      {picker}
     </>
   );
 }

@@ -121,6 +121,9 @@ type PopupProps = Omit<ComponentProps<typeof BaseMenu.Popup>, "className"> &
     size?: "compact" | "default" | "wide";
     /** Show context actions immediately when opened without a context trigger. */
     contextActions?: boolean;
+    /** Keeps the closed popup's items mounted, hidden, so state they hold
+     * (a store subscription, a pending picker) outlives each opening. */
+    keepMounted?: boolean;
   };
 
 type SubmenuSide = "left" | "right" | "inline-start" | "inline-end";
@@ -150,6 +153,7 @@ function PositionedPopup({
   sideOffset = 4,
   sticky,
   finalFocus,
+  keepMounted,
   ref,
   ...props
 }: PopupProps & { propagateSide?: boolean }) {
@@ -157,7 +161,7 @@ function PositionedPopup({
   const contextMenu = useContext(ContextMenuPresence) !== null;
   const inheritedSide = useContext(SubmenuSideContext);
   return (
-    <BaseMenu.Portal>
+    <BaseMenu.Portal keepMounted={keepMounted}>
       <BaseMenu.Positioner
         className="buzz-menu-positioner"
         align={align}
@@ -355,8 +359,20 @@ export function MenuIcon({ children }: { children: ReactNode }) {
   );
 }
 
-export function MenuTrailing({ children }: { children: ReactNode }) {
-  return <span className="buzz-menu-trailing">{children}</span>;
+/** What ends a row: a shortcut, an icon, or with `value`, the row's current
+ * choice, which shortens with an ellipsis before the label gives way. */
+export function MenuTrailing({
+  children,
+  value,
+}: {
+  children: ReactNode;
+  value?: boolean;
+}) {
+  return (
+    <span className="buzz-menu-trailing" data-value={value || undefined}>
+      {children}
+    </span>
+  );
 }
 
 /** Supporting context and status text, outside the menu's keyboard item list. */

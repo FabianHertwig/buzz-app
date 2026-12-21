@@ -1,0 +1,111 @@
+import { test, expect } from "./fixture.mjs";
+
+// Browser-only: whether the toolbar fits depends on real layout.
+test.use({ productionBroker: true, scheduledSends: true });
+
+test("a narrow composer keeps one row, folding tools into More tools one at a time from the right", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await page.getByRole("button", { name: "Alpha", exact: true }).click();
+  const form = page.getByRole("form", { name: /Send a message to/ }).first();
+  const toolbar = (name) => form.getByRole("button", { name, exact: true });
+  const more = toolbar("More tools");
+  await expect(toolbar("Attach files")).toBeVisible();
+  await expect(more).toHaveCount(0);
+
+  await page.getByRole("textbox", { name: /^Message/ }).click();
+  await page.keyboard.type("Ship notes");
+  // The composer's own width decides, not the window's.
+  // A resize folds before the next frame paints, so read after one.
+  const width = (px) =>
+    form.evaluate((el, px) => {
+      el.style.width = `${px}px`;
+      return new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+    }, px);
+  // Every visible control shares one row, with Send last.
+  const oneRow = async () => {
+    const boxes = await form
+      .locator("[data-composer-toolbar] button:visible")
+      .evaluateAll((buttons) =>
+        buttons.map((button) => {
+          const box = button.getBoundingClientRect();
+          return { mid: box.top + box.height / 2, right: box.right };
+        }),
+      );
+    const mids = new Set(boxes.map((box) => Math.round(box.mid)));
+    expect(mids.size).toBe(1);
+    const send = await toolbar("Send message").boundingBox();
+    expect(Math.max(...boxes.map((box) => box.right))).toBe(
+      (send?.x ?? 0) + (send?.width ?? 0),
+    );
+  };
+  // The toolbar's buttons in order, left to right, past the recipients.
+  const row = () =>
+    form
+      .locator("[data-composer-toolbar] button:visible")
+      .evaluateAll((buttons) =>
+        buttons.map((button) => button.getAttribute("aria-label")),
+      );
+  const wide = await row();
+  // Narrowing a pixel at a time, controls leave from the right end, the
+  // first two together, and never come back while it narrows.
+  const left = [];
+  for (let px = 700; px >= 208; px -= 4) {
+    await width(px);
+    await oneRow();
+    const now = await row();
+    for (const name of wide.toReversed())
+      if (!now.includes(name) && !left.includes(name)) left.push(name);
+    for (const name of left) expect(now).not.toContain(name);
+  }
+  const leaving = wide.filter(
+    (name) => name !== "Send message" && left.includes(name),
+  );
+  expect(left.slice(0, leaving.length)).toEqual(leaving.toReversed());
+  await expect(page.getByRole("textbox", { name: /^Message/ })).toHaveText(
+    "Ship notes",
+  );
+
+  // Schedule opens from the menu.
+  await width(210);
+  await more.click();
+  const menu = page.getByRole("menu");
+  await expect(
+    menu.getByRole("menuitem", { name: "Attach files" }),
+  ).toBeVisible();
+  await menu.getByRole("menuitem", { name: "Schedule send" }).hover();
+  await expect(page.getByRole("menuitem", { name: /^Tomorrow/ })).toBeVisible();
+  // Off the menu, so a menu that opens there again isn't hovered.
+  await page.mouse.move(0, 0);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menuitem", { name: /^Tomorrow/ })).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+
+  // Formatting from the menu by keyboard, and back to the folded row.
+  await expect(toolbar("Toggle formatting")).toHaveCount(0);
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect(menu.getByRole("menuitem").first()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(
+    menu.getByRole("menuitem", { name: "Formatting" }),
+  ).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(toolbar("Close formatting")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(more).toBeFocused();
+
+  // An open menu holds the fold until it closes.
+  await more.click();
+  await width(900);
+  await expect(menu).toBeVisible();
+  await expect(more).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(toolbar("Attach files")).toBeVisible();
+  await expect(more).toHaveCount(0);
+});

@@ -52,6 +52,10 @@
   background: var(--affordance-selected);
   box-shadow: inset 0 0 0 1.5px var(--surface-panel);
 }
+/* The ring parts a count from the face it overlaps; alone, it overlaps none. */
+.root[data-size="small"][data-alone] .count {
+  box-shadow: none;
+}
 
 .root[data-size="mini"] {
   padding-inline-end: var(--space-1h);

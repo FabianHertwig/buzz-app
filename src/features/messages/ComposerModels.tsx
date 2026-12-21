@@ -44,33 +44,72 @@ import { routeOf, useLatestRoutedTurn } from "../agents/model-routes";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Button } from "../../shared/design-system/ui/Button";
 import {
+  MenuIcon,
+  MenuItem,
   MenuRoot,
+  MenuTrailing,
   MenuTrigger,
   MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
 } from "../../shared/design-system/ui/Menu";
+import { useComposerMenu } from "../conversation/composer-menu";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import { ShimmerText } from "../../shared/design-system/ui/ShimmerText";
 import styles from "./ComposerModels.module.css";
+
+const NO_PUBKEYS: readonly string[] = [];
 
 /** The draft's picks, each with the agent type it was made under. */
 export type DraftPicks = Readonly<
   Record<string, RunPick & Readonly<{ type?: string }>>
 >;
 
-type ComposerModelsProps = Parameters<typeof ComposerModelsFor>[0];
-
-/** The picker below. An agent on Automatic (Recommended) runs on the
- * recommendation, so it offers only its session controls, and a pick saved
- * for it before it switched is left out of what is sent. */
-export function ComposerModels(props: ComposerModelsProps) {
+/** Model and effort for the next run of each mentioned agent of the viewer's
+ * that offers a choice. Session controls act immediately on this conversation. */
+export function useComposerModels({
+  pubkeys,
+  profiles,
+  media,
+  value: given,
+  resettable = false,
+  explicitOnly = false,
+  onChange,
+  onResolved,
+  startsThread,
+  place,
+  enabled = true,
+}: {
+  pubkeys: readonly string[];
+  profiles: ProfileQueries;
+  media: Parameters<typeof avatarMedia>[1];
+  value: DraftPicks;
+  /** Solo chat picks are defaults for the chat until explicitly reset. */
+  resettable?: boolean;
+  /** A new Solo chat keeps provider defaults unchanged unless picked. */
+  explicitOnly?: boolean;
+  onChange(value: DraftPicks, resetPubkeys?: readonly string[]): void;
+  /** null waits for choices; undefined invalidates the picker's snapshot. */
+  onResolved(value: MentionPicks | null | undefined, error?: string): void;
+  /** The message starts a thread of its own, as a channel's top-level one
+   * does, so a thread-scoped agent has no session to act on. */
+  startsThread: boolean;
+  place: SessionPlace;
+  /** False where the composer shows no model control: nothing is read and
+   * nothing is resolved, as if it weren't there. */
+  enabled?: boolean;
+}) {
   const agents = useContext(AgentsContext);
   // Read again as agents change, such as one switching to or from Automatic.
-  const snapshot = useAgentsSnapshot(agents);
-  const automatic = Object.keys(props.value)
+  const agentSnapshot = useAgentsSnapshot(agents);
+  // An agent on Automatic (Recommended) runs on the recommendation, so it
+  // offers only its session controls, and a pick saved for it before it
+  // switched is left out of what is sent.
+  const automatic = Object.keys(given)
     .filter((pubkey) => {
-      const agent = snapshot?.agents.find((item) => item.pubkey === pubkey);
+      const agent = agentSnapshot?.agents.find(
+        (item) => item.pubkey === pubkey,
+      );
       const type =
         agent && agents?.types().find((item) => item.key === agent.type);
       return !!type && onAutomatic(agent.config, type.id);
@@ -80,56 +119,15 @@ export function ComposerModels(props: ComposerModelsProps) {
     () =>
       automatic
         ? Object.fromEntries(
-            Object.entries(props.value).filter(
+            Object.entries(given).filter(
               ([pubkey]) => !automatic.split(":").includes(pubkey),
             ),
           )
-        : props.value,
-    [props.value, automatic],
+        : given,
+    [given, automatic],
   );
-  return <ComposerModelsFor {...props} value={value} />;
-}
-
-/** Model and effort for the next run of each mentioned agent of the viewer's
- * that offers a choice. Session controls act immediately on this conversation. */
-function ComposerModelsFor({
-  pubkeys,
-  profiles,
-  media,
-  value,
-  disabled,
-  resettable = false,
-  explicitOnly = false,
-  onChange,
-  focusAfterPickerRemoval,
-  onResolved,
-  onRetryInventory,
-  startsThread,
-  place,
-}: {
-  pubkeys: readonly string[];
-  profiles: ProfileQueries;
-  media: Parameters<typeof avatarMedia>[1];
-  value: DraftPicks;
-  disabled: boolean;
-  /** Solo chat picks are defaults for the chat until explicitly reset. */
-  resettable?: boolean;
-  /** A new Solo chat keeps provider defaults unchanged unless picked. */
-  explicitOnly?: boolean;
-  onChange(value: DraftPicks, resetPubkeys?: readonly string[]): void;
-  focusAfterPickerRemoval(): void;
-  /** null waits for choices; undefined invalidates the picker's snapshot. */
-  onResolved(value: MentionPicks | null | undefined, error?: string): void;
-  onRetryInventory?(): void;
-  /** The message starts a thread of its own, as a channel's top-level one
-   * does, so a thread-scoped agent has no session to act on. */
-  startsThread: boolean;
-  place: SessionPlace;
-}) {
-  const [open, setOpen] = useState(false);
   const [retry, setRetry] = useState(0);
-  const unavailableDescriptionId = useId();
-  const mentioned = useMentionModels(pubkeys, retry);
+  const mentioned = useMentionModels(enabled ? pubkeys : NO_PUBKEYS, retry);
   const choices = useMemo<readonly MentionModelChoice[]>(
     () =>
       mentioned.flatMap((choice) => {
@@ -153,7 +151,8 @@ function ComposerModelsFor({
       }),
     [mentioned, startsThread, resettable, explicitOnly, value],
   );
-  const profileKey = pubkeys.join(":");
+  // Off, the control reads no profiles.
+  const profileKey = enabled ? pubkeys.join(":") : "";
   const selection = useMemo(
     () => selectProfiles(profiles, profileKey.split(":")),
     [profiles, profileKey],
@@ -170,8 +169,6 @@ function ComposerModelsFor({
     selection.snapshot,
     selection.snapshot,
   );
-  const agents = useContext(AgentsContext);
-  const agentSnapshot = useAgentsSnapshot(agents);
   const unavailableType =
     resettable &&
     pubkeys.some((pubkey) => {
@@ -201,6 +198,7 @@ function ComposerModelsFor({
   // the new type's choices load or once they fail to, as none showed it.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `mentioned` follows the agents' snapshot, so a retype reruns this.
   useLayoutEffect(() => {
+    if (!enabled) return;
     const kept = Object.fromEntries(
       Object.entries(value).filter(([pubkey, { type }]) => {
         const now = agents?.find(pubkey)?.type;
@@ -208,13 +206,11 @@ function ComposerModelsFor({
       }),
     );
     if (Object.keys(kept).length !== Object.keys(value).length) onChange(kept);
-  }, [agents, mentioned, value, onChange]);
-  const thumb = useRef<HTMLInputElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const restoreComposerFocusAfterReset = useRef(false);
+  }, [agents, mentioned, value, onChange, enabled]);
   // Publish the displayed defaults separately from the user's draft picks.
   // A settings refresh or model-only pick must still follow the new default.
   useLayoutEffect(() => {
+    if (!enabled) return;
     const waitingForSavedChoices =
       resettable &&
       (unresolvedInventory ||
@@ -279,16 +275,13 @@ function ComposerModelsFor({
     explicitOnly,
     unresolvedInventory,
     inventoryFailed,
+    enabled,
   ]);
   const canReset =
     resettable &&
     pubkeys.some((pubkey) => value[pubkey]?.model || value[pubkey]?.effort);
-  useLayoutEffect(() => {
-    if (!restoreComposerFocusAfterReset.current || open) return;
-    restoreComposerFocusAfterReset.current = false;
-    if (!trigger.current?.isConnected) focusAfterPickerRemoval();
-  }, [open, focusAfterPickerRemoval]);
-  if (!choices.length && !inventoryFailed && !canReset) return null;
+  const shown =
+    enabled && (choices.length > 0 || !!inventoryFailed || canReset);
   const picked = choices.flatMap((choice) => {
     if (choice.loading) return [];
     const { model, effort } = value[choice.pubkey] ?? {};
@@ -340,7 +333,100 @@ function ComposerModelsFor({
           ? "Model and effort for this chat"
           : "Model and effort for the next run";
   const target = resettable ? "this chat" : "next run";
+  const menuLabel =
+    choices.length > 0 && choices.every((choice) => choice.automatic)
+      ? "Session controls"
+      : "Model";
+  // The row ends with what runs: the picks, or else one agent's own model.
+  const only = choices.length === 1 ? choices[0] : undefined;
+  const current = picked.length
+    ? picked.join(", ")
+    : only && !only.loading && !only.failed
+      ? runModel(only, undefined).label
+      : undefined;
   const unavailableDescriptionText = unavailableDescription.join(" ");
+  return {
+    shown,
+    choices,
+    value,
+    pubkeys,
+    resettable,
+    explicitOnly,
+    onChange,
+    inventoryFailed: !!inventoryFailed,
+    canReset,
+    portraits,
+    media,
+    place,
+    picked,
+    label,
+    target,
+    menuLabel,
+    current,
+    unavailableDescriptionText,
+    pick,
+    retry: () => setRetry((attempt) => attempt + 1),
+  };
+}
+
+/** What `useComposerModels` resolved, for `ComposerModelsControl` to draw. */
+export type ComposerModelsState = ReturnType<typeof useComposerModels>;
+
+/** The model and effort control: a toolbar button, or in a folded composer's
+ * menu a row that opens the same controls from the menu's button, holding the
+ * fold while they're open. It draws what the composer's `useComposerModels`
+ * resolved, so the answer lasts while the control moves or hides. */
+export function ComposerModelsControl({
+  models,
+  disabled,
+  focusAfterPickerRemoval,
+  onRetryInventory,
+}: {
+  models: ComposerModelsState;
+  disabled: boolean;
+  focusAfterPickerRemoval(): void;
+  onRetryInventory?(): void;
+}) {
+  const {
+    choices,
+    value,
+    pubkeys,
+    resettable,
+    explicitOnly,
+    onChange,
+    inventoryFailed,
+    canReset,
+    portraits,
+    media,
+    place,
+    picked,
+    label,
+    target,
+    menuLabel,
+    current,
+    unavailableDescriptionText,
+    pick,
+    retry,
+  } = models;
+  const [open, setOpen] = useState(false);
+  // Turned off while open, it closes for good, releasing the fold.
+  if (open && disabled) setOpen(false);
+  const menu = useComposerMenu();
+  useEffect(() => {
+    if (menu && open) return menu.hold();
+  }, [menu, open]);
+  const unavailableDescriptionId = useId();
+  const thumb = useRef<HTMLInputElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const restoreComposerFocusAfterReset = useRef(false);
+  useLayoutEffect(() => {
+    if (!restoreComposerFocusAfterReset.current || open) return;
+    restoreComposerFocusAfterReset.current = false;
+    // From the menu, the row stays while the control is shown.
+    if (!(menu ? models.shown : trigger.current?.isConnected))
+      focusAfterPickerRemoval();
+  }, [open, focusAfterPickerRemoval, menu, models.shown]);
+  if (!models.shown) return null;
   return (
     <Popover.Root open={open && !disabled} onOpenChange={setOpen}>
       {unavailableDescriptionText && (
@@ -348,28 +434,53 @@ function ComposerModelsFor({
           {unavailableDescriptionText}
         </span>
       )}
-      <Popover.Trigger
-        disabled={disabled}
-        render={
-          <IconButton
-            ref={trigger}
-            size="toolbar"
-            type="button"
-            disabled={disabled}
-            data-selected={picked.length ? "" : undefined}
-            aria-label={label}
-            aria-describedby={
-              unavailableDescriptionText ? unavailableDescriptionId : undefined
-            }
-            title={
-              picked.length
-                ? `${label}. ${target}: ${picked.join(", ")}`
-                : label
-            }
-            icon={<GaugeIcon size={18} aria-hidden="true" />}
-          />
-        }
-      />
+      {menu ? (
+        <MenuItem
+          label={menuLabel}
+          disabled={disabled}
+          aria-describedby={
+            unavailableDescriptionText ? unavailableDescriptionId : undefined
+          }
+          // The menu hands focus back to its button first, then this opens.
+          onClick={() => requestAnimationFrame(() => setOpen(true))}
+        >
+          <MenuIcon>
+            <GaugeIcon size={16} />
+          </MenuIcon>
+          {menuLabel}
+          {current && (
+            <MenuTrailing value>
+              {/* Several agents' picks read as a count; the picker lists them. */}
+              {picked.length > 1 ? `${picked.length} agents` : current}
+            </MenuTrailing>
+          )}
+        </MenuItem>
+      ) : (
+        <Popover.Trigger
+          disabled={disabled}
+          render={
+            <IconButton
+              ref={trigger}
+              size="toolbar"
+              type="button"
+              disabled={disabled}
+              data-selected={picked.length ? "" : undefined}
+              aria-label={label}
+              aria-describedby={
+                unavailableDescriptionText
+                  ? unavailableDescriptionId
+                  : undefined
+              }
+              title={
+                picked.length
+                  ? `${label}. ${target}: ${picked.join(", ")}`
+                  : label
+              }
+              icon={<GaugeIcon size={18} aria-hidden="true" />}
+            />
+          }
+        />
+      )}
       <Popover.Portal>
         {/* The controls are the whole popup: it has no surface of its own. */}
         <Popover.Positioner
@@ -377,13 +488,17 @@ function ComposerModelsFor({
           side="top"
           align="end"
           sideOffset={8}
-          anchor={() => trigger.current?.closest("form") ?? trigger.current}
+          anchor={() => {
+            const origin = menu?.anchor() ?? trigger.current;
+            return origin?.closest("form") ?? origin;
+          }}
           collisionPadding={8}
         >
           <Popover.Popup
             className={styles.popup}
             aria-label={label}
             initialFocus={thumb}
+            {...(menu && { finalFocus: () => menu.anchor() ?? true })}
           >
             <div
               className="sr-only"
@@ -460,7 +575,7 @@ function ComposerModelsFor({
                 value={value[choice.pubkey] ?? {}}
                 disabled={disabled}
                 chatScoped={resettable}
-                retry={() => setRetry((attempt) => attempt + 1)}
+                retry={retry}
                 pick={(next) => pick(choice.pubkey, next)}
                 {...(index === 0 ? { thumb } : {})}
               />
@@ -469,6 +584,26 @@ function ComposerModelsFor({
         </Popover.Positioner>
       </Popover.Portal>
     </Popover.Root>
+  );
+}
+
+/** The control with its own resolution, for a host that draws it in one
+ * place. */
+export function ComposerModels({
+  disabled,
+  focusAfterPickerRemoval,
+  onRetryInventory,
+  ...input
+}: Parameters<typeof useComposerModels>[0] &
+  Omit<Parameters<typeof ComposerModelsControl>[0], "models">) {
+  const models = useComposerModels(input);
+  return (
+    <ComposerModelsControl
+      models={models}
+      disabled={disabled}
+      focusAfterPickerRemoval={focusAfterPickerRemoval}
+      {...(onRetryInventory && { onRetryInventory })}
+    />
   );
 }
 

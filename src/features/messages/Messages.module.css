@@ -1197,16 +1197,14 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .composerInput:not(:has([data-placeholder])) > .channelPlaceholder {
   display: none;
 }
+/* One row at every width: short of room, tools fold into the toolbar's menu
+ * (see useToolbarFold) rather than wrap, shrink or overlap. */
 .composerActions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: var(--space-2);
   padding-top: var(--space-1);
-}
-.composerActions:has(.composerSendGroup[data-thread-broadcast]) {
-  /* Keep the leading tools together when Send needs its own toolbar line. */
-  --composer-tools-basis: auto;
 }
 .composerToolRow {
   display: contents;
@@ -1214,12 +1212,34 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .composerSendGroup {
   display: contents;
 }
-.composerSendGroup[data-thread-broadcast] {
+/* A control's part of the toolbar, which the fold reads and moves into the
+ * menu as one (see useToolbarFold); it adds no box of its own. */
+.foldSlot {
+  display: contents;
+}
+.foldSlot > * {
+  flex-shrink: 0;
+}
+/* "Also send to channel" on a line of its own, its box in line with the
+ * draft's text, so it never takes room from the tools or Send. */
+.composerBroadcast {
   display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  max-width: 100%;
-  margin-inline-start: auto;
+  padding-top: var(--space-1);
+  padding-inline: var(--space-2);
+}
+.composerBroadcast[hidden] {
+  display: none;
+}
+/* Lays the toolbar on one line for the length of one read of its natural
+ * width (see useToolbarFold); never painted. */
+.composerActions[data-measuring] {
+  flex-wrap: nowrap;
+  width: max-content;
+}
+.composerActions[data-measuring]
+  :is(.composerLeadingTools, .composerToolRow, .composerSendGroup) {
+  flex-wrap: nowrap;
+  max-width: none;
 }
 .composer[data-chat-presentation] .composerActions {
   flex-direction: column;
@@ -1232,6 +1252,17 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   align-items: center;
   min-width: 0;
   gap: var(--space-2);
+}
+/* The safety net: when all that can fold has and the row still doesn't fit
+ * (tools that can't fold fill it), it wraps, with Send at the end of the
+ * last line. */
+.composerActions[data-wraps]:not([data-measuring]),
+.composerActions[data-wraps]:not([data-measuring]) .composerToolRow {
+  flex-wrap: wrap;
+}
+.composerActions[data-wraps]:not([data-measuring])
+  :where(.composerSendGroup > :first-child) {
+  margin-inline-start: auto;
 }
 .backgroundUpload {
   display: flex;
@@ -1656,7 +1687,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .composerLeadingTools {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   max-width: 100%;
   gap: var(--space-half);
   border-radius: var(--radius-control);
@@ -1671,7 +1702,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 }
 .mentionRecipients {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   max-width: 100%;
 }

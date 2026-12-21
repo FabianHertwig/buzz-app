@@ -12,6 +12,7 @@ import {
   useState,
   type ReactNode,
   type ComponentProps,
+  type Ref,
 } from "react";
 import {
   CodeBlockIcon,
@@ -62,29 +63,46 @@ const ToolGroup = forwardRef<HTMLDivElement, ComponentProps<typeof motion.div>>(
   },
 );
 
+/** What a folded toolbar's menu needs to offer formatting in its place. */
+export type FoldedFormatting = Readonly<{
+  disabled: boolean;
+  /** Opens the formatting options; `keyboard` moves focus to their close
+   * button, as the toggle does. */
+  open(keyboard: boolean): void;
+  /** The control focus returns to when formatting closes from the keyboard:
+   * the one that opened the menu. */
+  returnFocus: Ref<HTMLButtonElement>;
+}>;
+
 /** Toolbar controls share the editor commands and active state. */
 export function ComposerFormattingTools({
   children,
   disabled,
-  singleRow,
   activeFormats,
   toggleFormat,
   editLink,
   trailing,
+  folded = false,
   persistent = false,
   formatting = true,
   markdownMode = "chat",
 }: {
-  children: ReactNode;
+  /** The row's tools. A function places the formatting toggle among them. */
+  children: ReactNode | ((toggle: ReactNode) => ReactNode);
   /** False drops the formatting toggle and list, as when Markdown stays as typed. */
   formatting?: boolean;
   /** Document surfaces expose the formatting list without a toggle. */
   persistent?: boolean;
   markdownMode?: ComposerMarkdownMode;
-  /** Conversation controls that follow the tools on the same row. */
-  trailing?: ReactNode;
+  /** Conversation controls that follow the tools on the same row. A function
+   * gets formatting to offer from a menu while `folded`. */
+  trailing?:
+    | ReactNode
+    | ((formatting: FoldedFormatting | undefined) => ReactNode);
+  /** Formatting has folded into the toolbar's menu: the toggle leaves the
+   * row, and the menu `trailing` draws opens formatting instead. */
+  folded?: boolean;
   disabled: boolean;
-  singleRow?: boolean;
   activeFormats: readonly ComposerFormat[];
   toggleFormat(format: ComposerFormat): void;
   editLink(): void;
@@ -122,6 +140,26 @@ export function ComposerFormattingTools({
     setKeyboardToggle(keyboard);
     setOpen(next);
   };
+  const foldedFormatting: FoldedFormatting | undefined =
+    folded && formatting && !persistent
+      ? {
+          disabled,
+          open: (keyboard) => change(true, keyboard),
+          returnFocus: closedToggle,
+        }
+      : undefined;
+  const trailingNode =
+    typeof trailing === "function" ? trailing(foldedFormatting) : trailing;
+  const showToggle = formatting && !foldedFormatting;
+  const place = (toggle: ReactNode) =>
+    typeof children === "function" ? (
+      children(toggle)
+    ) : (
+      <>
+        {children}
+        {toggle}
+      </>
+    );
   const transition = instant ? { duration: 0 } : reveal;
   const faded = { opacity: 0, scale: instant ? 1 : 0.95 };
   const formatToggle = (
@@ -143,13 +181,15 @@ export function ComposerFormattingTools({
     <div
       className={styles.tools}
       data-formatting-open={open || undefined}
-      data-single-row={singleRow || undefined}
+      // Open formatting holds a fold until it closes.
+      data-fold-hold={open || undefined}
     >
       {!mountedMotion ? (
         <div className={styles.ingress}>
-          {children}
-          {formatting && <div className={styles.fixed}>{formatToggle}</div>}
-          {trailing}
+          {place(
+            showToggle && <div className={styles.fixed}>{formatToggle}</div>,
+          )}
+          {trailingNode}
         </div>
       ) : (
         <AnimatePresence mode="popLayout" initial={false}>
@@ -250,19 +290,20 @@ export function ComposerFormattingTools({
               exit={{ opacity: 0, x: instant ? 0 : -12 }}
               transition={transition}
             >
-              {children}
-              {formatting && (
-                <motion.div
-                  className={styles.fixed}
-                  initial={instant ? false : { x: -8, opacity: 0 }}
-                  animate={{ x: 0, opacity: 1 }}
-                  exit={{ x: instant ? 0 : -8, opacity: 0 }}
-                  transition={transition}
-                >
-                  {formatToggle}
-                </motion.div>
+              {place(
+                showToggle && (
+                  <motion.div
+                    className={styles.fixed}
+                    initial={instant ? false : { x: -8, opacity: 0 }}
+                    animate={{ x: 0, opacity: 1 }}
+                    exit={{ x: instant ? 0 : -8, opacity: 0 }}
+                    transition={transition}
+                  >
+                    {formatToggle}
+                  </motion.div>
+                ),
               )}
-              {trailing}
+              {trailingNode}
             </ToolGroup>
           )}
         </AnimatePresence>

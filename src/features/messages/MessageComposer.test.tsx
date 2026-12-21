@@ -7161,6 +7161,41 @@ it("sends and restores model and effort per Solo chat and agent", async () => {
   });
 });
 
+it("sends a saved Solo model and effort while formatting hides the model control", async () => {
+  const { mountChat, write, openPicker, modelButton, send } =
+    soloModelPreferenceHarness();
+  const h = mountChat();
+  await write(h, "a");
+  await openPicker(h);
+  await h.user.click(modelButton());
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "Deep" }),
+  );
+  await send(h);
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  h.unmount();
+
+  // Reopened, the saved pick resolves while formatting hides the control.
+  const reopened = mountChat();
+  await write(reopened, "b");
+  // By keyboard, formatting opens without its exit animation, so what it
+  // hides leaves at once.
+  screen.getByRole("button", { name: "Toggle formatting" }).focus();
+  await reopened.user.keyboard("{Enter}");
+  await waitFor(() =>
+    expect(
+      reopened.container.querySelector('[aria-label^="Model and effort"]'),
+    ).toBeNull(),
+  );
+  await reopened.user.click(
+    screen.getByRole("button", { name: "Send message" }),
+  );
+  await waitFor(() => expect(reopened.messages.send).toHaveBeenCalledOnce());
+  expect(reopened.messages.send.mock.calls[0]?.at(-1)).toEqual({
+    [first.pubkey]: { model: "deep" },
+  });
+});
+
 it("retains an explicitly selected default Solo model and effort after provider defaults change", async () => {
   const efforts = [
     { id: "low", label: "Low" },
@@ -9091,6 +9126,72 @@ it("restores live profile avatars with one removal control per exact recipient",
   expect(
     screen.queryByRole("region", { name: "Explicit mentions" }),
   ).not.toBeInTheDocument();
+});
+
+it("shows up to three tagged faces, then two and a count that lists and removes everyone", async () => {
+  const h = mount();
+  const [one, two, three, four] = ["c", "d", "e", "f"].map((letter, index) => ({
+    pubkey: letter.repeat(64),
+    name: `Person ${index + 1}`,
+  })) as [
+    MentionRecipient,
+    MentionRecipient,
+    MentionRecipient,
+    MentionRecipient,
+  ];
+  act(() => {
+    for (const person of [one, two, three]) h.commands().insertMention(person);
+  });
+  const region = () =>
+    screen.getByRole("region", { name: "Explicit mentions" });
+  // Three fit as faces, with no count.
+  expect(within(region()).getAllByRole("button")).toHaveLength(3);
+  act(() => h.commands().insertMention(four));
+  // Four: two faces and "+2", so the count never hides just one.
+  const faces = region().querySelectorAll('[data-mention-recipient=""]');
+  expect(faces).toHaveLength(2);
+  const more = within(region()).getByRole("button", {
+    name: "2 more people tagged",
+  });
+  expect(more).toHaveTextContent("+2");
+  await h.user.click(more);
+  const list = await screen.findByRole("menu");
+  expect(within(list).getAllByRole("menuitem")).toHaveLength(4);
+  act(() =>
+    h.commands().insertMention({ pubkey: "9".repeat(64), name: "Person 5" }),
+  );
+  expect(
+    within(region()).getByRole("button", { name: "3 more people tagged" }),
+  ).toBeInTheDocument();
+  // Removing keeps the list open while people are still left out.
+  act(() =>
+    within(list)
+      .getByRole("menuitem", { name: "Remove mention Person 5" })
+      .click(),
+  );
+  expect(screen.getByRole("menu")).toBe(list);
+  expect(within(list).getAllByRole("menuitem")).toHaveLength(4);
+  // Focus moves to a neighbouring row, not back to the draft.
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      within(list).getByRole("menuitem", { name: "Remove mention Person 4" }),
+    ),
+  );
+  expect(screen.getByRole("menu")).toBe(list);
+  act(() =>
+    within(list)
+      .getByRole("menuitem", { name: "Remove mention Person 4" })
+      .click(),
+  );
+  await waitFor(() =>
+    expect(within(region()).queryByRole("button", { name: /more/ })).toBeNull(),
+  );
+  // Three left: everyone shows as a face again and the list closes itself.
+  expect(within(region()).getAllByRole("button")).toHaveLength(3);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(h.input().querySelectorAll(".inline-chip")).toHaveLength(3);
+  // The list closed itself, so focus returns to the draft.
+  await waitFor(() => expect(h.input()).toHaveFocus());
 });
 
 // Explicit notification intent must remain visible even where Markdown previews are suppressed.

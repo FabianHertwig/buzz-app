@@ -96,8 +96,9 @@ test.describe("Share thread replies in the channel", () => {
         mode,
       );
       await expect(choice).not.toBeChecked();
-      await send.focus();
-      await page.keyboard.press("Shift+Tab");
+      // The choice sits between the reply and the toolbar, where Send ends.
+      await reply.focus();
+      await page.keyboard.press("Tab");
       await expect(choice).toBeFocused();
       await page.keyboard.press("Space");
       await expect(choice).toBeChecked();
@@ -112,8 +113,7 @@ test.describe("Share thread replies in the channel", () => {
       const start = posts().length;
       await choice.focus();
       await page.keyboard.press("Space");
-      await page.keyboard.press("Tab");
-      await expect(send).toBeFocused();
+      await send.focus();
       await page.keyboard.press("Enter");
       await expect.poll(() => posts().length).toBe(start + 1);
       const shared = posts()[start];
