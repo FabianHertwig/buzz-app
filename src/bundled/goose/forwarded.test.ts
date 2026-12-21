@@ -130,6 +130,28 @@ afterEach(() => {
 });
 
 describe("a forwarded goose turn", () => {
+  it("starts its goose with a signal that aborts once the turn is interrupted", async () => {
+    let starting: AbortSignal | undefined;
+    const { controller, run } = setup(
+      {},
+      {
+        start: (_env, _onProcess, signal) => {
+          starting = signal;
+          // Still waiting for room until the turn ends.
+          return new Promise<never>((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason)),
+          );
+        },
+      },
+    );
+    const done = run();
+    await vi.waitFor(() => expect(starting).toBeDefined());
+    expect(starting?.aborted).toBe(false);
+    controller.abort();
+    expect(starting?.aborted).toBe(true);
+    await done;
+  });
+
   it("runs one prompt in a new session of its own goose on the generation, then retires both in order", async () => {
     const started = vi.fn();
     const { fake, native, order, retirements, run } = setup({}, { started });
@@ -397,10 +419,35 @@ describe("a forwarded goose turn", () => {
   });
 
   it("stops its prompt on interrupt, then retires", async () => {
-    const { fake, controller, native, run } = setup({ hold: true });
+    let signal: AbortSignal | undefined;
+    const { fake, controller, native, run } = setup(
+      { hold: true },
+      {
+        tools: async (
+          _conversation,
+          message,
+          workSignal,
+          _context,
+          _pinned,
+          reason,
+        ) => {
+          expect(reason).toBe("The ACP turn completed normally");
+          signal = workSignal;
+          return { jsonrpc: "2.0", id: message.id, result: {} };
+        },
+      },
+    );
     const turn = run();
     while (!fake.geese[0]?.turns.length) await flush();
+    await fake.geese[0]?.mcp("session-1", "tools/call", {
+      name: "fixture_signal",
+    });
+    expect(signal?.aborted).toBe(false);
     controller.abort();
+    expect(signal?.aborted).toBe(true);
+    expect(signal?.reason.message).toBe("The turn has ended");
+    fake.geese[0]?.turns[0]?.finish();
+    expect(signal?.reason.message).toBe("The turn has ended");
     await expect(turn).resolves.toEqual({ ok: true, stopped: true });
     const [goose] = fake.geese;
     expect(goose?.cancelled).toContain("session-1");
@@ -411,10 +458,36 @@ describe("a forwarded goose turn", () => {
 
   it("fails with the route change when the generation is revoked mid-prompt, whatever the prompt then says", async () => {
     const native = generation();
-    const { fake, controller, run } = setup({ hold: true }, {}, native);
+    let signal: AbortSignal | undefined;
+    const { fake, controller, run } = setup(
+      { hold: true },
+      {
+        tools: async (
+          _conversation,
+          message,
+          workSignal,
+          _context,
+          _pinned,
+          reason,
+        ) => {
+          expect(reason).toBe("The ACP turn completed normally");
+          signal = workSignal;
+          return { jsonrpc: "2.0", id: message.id, result: {} };
+        },
+      },
+      native,
+    );
     const turn = run();
     while (!fake.geese[0]?.turns.length) await flush();
+    await fake.geese[0]?.mcp("session-1", "tools/call", {
+      name: "fixture_signal",
+    });
+    expect(signal?.aborted).toBe(false);
     native.revoke();
+    await Promise.resolve();
+    expect(signal?.aborted).toBe(true);
+    expect(signal?.reason.message).toBe("The turn has ended");
+    fake.geese[0]?.turns[0]?.finish();
     await flush();
     // The interrupt its route change causes counts as no cancel.
     controller.abort();

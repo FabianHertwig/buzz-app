@@ -8420,6 +8420,58 @@ it("shows only messages once text sits beside an operator, each still previewed"
   }
 });
 
+it("copies a nested reply's thread link from its preview's message menu", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const root = "a".repeat(64),
+    parent = "b".repeat(64);
+  const reply = message(viewer, "bugs", "nested reply", 1700000001, [
+    ["e", root, "", "root"],
+    ["e", parent, "", "reply"],
+  ]);
+  const { owner, reads } = operatorSession(
+    viewer,
+    relay,
+    [
+      metadata(relay, "bugs", "buzz-bugs"),
+      roster(relay, "bugs", [viewer.pubkey]),
+    ],
+    [reply],
+    "https://relay.example",
+  );
+  const write = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: write } });
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query="nested"
+        {...operatorProps}
+      />,
+    );
+    const preview = await screen.findByRole("complementary", {
+      name: "Preview",
+    });
+    // The search, then the hit's neighbours on each side.
+    await waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(3));
+    fireEvent.click(
+      await within(preview).findByRole("button", {
+        name: "More message actions",
+      }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy link" }));
+    await waitFor(() =>
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        `https://relay.example/open/message?channel=bugs&id=${reply.id}&thread=${root}`,
+      ),
+    );
+  } finally {
+    cleanup();
+    vi.unstubAllGlobals();
+    owner.dispose();
+  }
+});
+
 it("never widens a search when a name or channel operator is unresolved", async () => {
   vi.useFakeTimers();
   const relay = keypair(),
@@ -11420,6 +11472,78 @@ it.each([
 
 it.each([
   {
+    match: "a word of the name starts with the text",
+    query: "launch",
+    groups: ["Channels", "Messages"],
+  },
+  {
+    match: "the name starts with the text",
+    query: "acme-mobile-la",
+    groups: ["Channels", "Messages"],
+  },
+  {
+    match: "the text is only inside a word of the name",
+    query: "obile",
+    groups: ["Messages", "Channels"],
+  },
+])(
+  "ranks a channel against a full page of message hits when $match",
+  async ({ query, groups }) => {
+    const relay = keypair(),
+      viewer = keypair();
+    const discovery = [
+      metadata(relay, "launch", "acme-mobile-launch"),
+      roster(relay, "launch", [viewer.pubkey]),
+      metadata(relay, "notes", "notes"),
+      roster(relay, "notes", [viewer.pubkey]),
+    ];
+    // A full first page of hits, so Messages answer the text strongly.
+    const hits = Array.from({ length: 20 }, (_, i) =>
+      message(viewer, "notes", `${query} note ${i}`, 1700000100 - i),
+    );
+    const owner = createRelaySession({
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      async query(filters) {
+        if (
+          filters.some(
+            (filter) =>
+              filter.search !== undefined && !filter.kinds?.includes(0),
+          )
+        )
+          return hits;
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+    });
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query={query}
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      await screen.findByRole("group", { name: "Channels" });
+      await screen.findByRole("option", { name: /note 0/ });
+      expect(
+        within(screen.getByRole("listbox"))
+          .getAllByRole("group")
+          .map((group) => group.getAttribute("aria-label")),
+      ).toEqual(groups);
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it.each([
+  {
     name: "keeps an exactly named chat ahead of an exact agent's many chats",
     named: "chat" as const,
     groups: ["Agents", "Chats"],
@@ -12466,6 +12590,68 @@ it("labels a row by its verified name over a cached profile name without a namin
   }
 });
 
+it("finds a verified person by display name when full names label them", async () => {
+  const previous = namePreference();
+  setNamePreference("full-name");
+  const relay = keypair(),
+    viewer = keypair(),
+    rowan = keypair();
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    verifiedProfiles: { pubkey: relay.pubkey, multipleIssuers: false },
+    async query(filters) {
+      const filter = filters.find((item) => item.kinds?.includes(30382));
+      if (!filter?.["#d"]?.includes(rowan.pubkey)) return [];
+      return [
+        eventDto(
+          signed(relay, {
+            kind: 30382,
+            created_at: 1_000_000,
+            content: "",
+            tags: [
+              ["d", rowan.pubkey],
+              ["p", rowan.pubkey],
+              ["active", "true"],
+              ["display_name", "Scout"],
+              ["username", "rvale"],
+              ["full_name", "Rowan Vale"],
+              ["issuer_label", "Example"],
+              ["verified_at", "1000000"],
+            ],
+          }),
+        ),
+      ];
+    },
+  });
+  // Found by the verified head alone: no profile names them.
+  const t = peopleSession(owner.session, [
+    { pubkey: rowan.pubkey, name: rowan.pubkey.slice(0, 10) },
+  ]);
+  try {
+    render(
+      <SearchResults
+        session={t.session}
+        query="sco"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={vi.fn()}
+      />,
+    );
+    const people = await screen.findByRole("group", { name: "People" });
+    await waitFor(() =>
+      expect(within(people).getByRole("option")).toHaveTextContent(
+        /Rowan Vale@rvale/,
+      ),
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+    setNamePreference(previous);
+  }
+});
+
 /** A session over joined `discovery` whose searches answer `hits`, recording
  * every message read. */
 function operatorSession(
@@ -12473,10 +12659,12 @@ function operatorSession(
   relay: ReturnType<typeof keypair>,
   discovery: ReturnType<typeof metadata>[],
   hits: ReturnType<typeof message>[] = [],
+  scope?: string,
 ) {
   const reads: Filter[][] = [];
   const owner = createRelaySession({
-    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    ...scriptedTransport(viewer.pubkey, relay.pubkey, scope ? { scope } : {})
+      .transport,
     async query(filters) {
       if (
         filters.some(
@@ -13268,19 +13456,37 @@ it("shows a message hit's resolved mention as a chip and keeps its highlight", a
     );
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
     await act(async () =>
-      wire
-        .next()
-        .respond([
-          message(viewer, "crew", "ugh @tomb now getting errors", 1700000001, [
-            ["p", tomb.pubkey],
-          ]),
+      wire.next().respond([
+        message(viewer, "crew", "ugh @tomb now getting errors", 1700000001, [
+          ["p", tomb.pubkey],
         ]),
+        message(viewer, "crew", "@tomb is getting quiet", 1700000002, [
+          ["mention", tomb.pubkey],
+        ]),
+        // A thread reply's channel copy keeps every name as a reference,
+        // including the people the reply notified.
+        message(viewer, "crew", "@tomb is getting copied", 1700000003, [
+          ["buzz:sent-from-thread", "d".repeat(64)],
+          ["mention", tomb.pubkey],
+        ]),
+      ]),
     );
     const row = screen.getByRole("option", { name: /now getting errors/ });
     await act(async () => vi.advanceTimersByTimeAsync(0));
     const chip = row.querySelector("[data-mention-kind]");
     expect(chip).toHaveTextContent("tomb");
     expect(row.querySelector("mark.search-match")).toHaveTextContent("getting");
+    // As the message draws them: a name it didn't notify says so.
+    const notNotified = (name: RegExp) =>
+      within(screen.getByRole("option", { name })).queryByTitle(
+        /wasn't notified/,
+      );
+    expect(notNotified(/now getting errors/)).toBeNull();
+    expect(notNotified(/getting quiet/)).toHaveTextContent("tomb");
+    expect(
+      screen.getByRole("option", { name: /getting copied/ }),
+    ).toHaveTextContent("tomb");
+    expect(notNotified(/getting copied/)).toBeNull();
   } finally {
     cleanup();
     owner.dispose();
@@ -13502,6 +13708,18 @@ it.each([
       viewer: viewer.pubkey,
       communityOrigin: "wss://relay.test",
     };
+    const doc = {
+      id: "doc",
+      label: "Release",
+      target: {
+        version: 1 as const,
+        kind: "page" as const,
+        pluginId: "example.docs",
+        pageId: "doc",
+        scope,
+      },
+    };
+    let changed = () => {};
     let answer = (_: SearchSupplementResult) => {};
     const entry = {
       key: "example.docs/docs",
@@ -13511,9 +13729,17 @@ it.each([
       title: "Docs",
       search: () =>
         new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
+      subscribe: (listener: () => void) => {
+        changed = listener;
+        return () => {};
+      },
     };
     const open = vi.fn();
     const openConversation = vi.fn();
+    const enter = () =>
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+        key: "Enter",
+      });
     const groupNames = () =>
       within(screen.getByRole("listbox"))
         .getAllByRole("group")
@@ -13541,28 +13767,10 @@ it.each([
       expect(groupNames().slice(0, 2)).toEqual(["Chats", "Channels"]);
       // Enter with the chat showing, before the plugin answers: it waits
       // only where the plugin could still take Enter.
-      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
-        key: "Enter",
-      });
+      enter();
       expect(openConversation).toHaveBeenCalledTimes(opens === "chat" ? 1 : 0);
       expect(open).not.toHaveBeenCalled();
-      await act(async () =>
-        answer({
-          items: [
-            {
-              id: "doc",
-              label: "Release",
-              target: {
-                version: 1,
-                kind: "page",
-                pluginId: "example.docs",
-                pageId: "doc",
-                scope,
-              },
-            },
-          ],
-        }),
-      );
+      await act(async () => answer({ items: [doc] }));
       await screen.findByRole("group", { name: "Docs" });
       // Only the plugin moves, and only past a lone exact chat; the host
       // groups keep their order.
@@ -13570,6 +13778,22 @@ it.each([
       if (opens === "plugin") {
         await waitFor(() => expect(open).toHaveBeenCalledOnce());
         expect(openConversation).not.toHaveBeenCalled();
+        const moved = {
+          ...doc,
+          target: { ...doc.target, route: { version: 1, params: "new" } },
+        };
+        for (const items of [[moved], []]) {
+          await act(async () => changed());
+          const docs = screen.getByRole("group", { name: "Docs" });
+          expect(docs).toHaveTextContent("Searching…");
+          expect(
+            within(docs).getByRole("option", { selected: true }),
+          ).toBeVisible();
+          enter();
+          await act(async () => answer({ items }));
+          expect(open).toHaveBeenCalledOnce();
+          expect(openConversation).not.toHaveBeenCalled();
+        }
       } else {
         expect(openConversation).toHaveBeenCalledOnce();
         expect(open).not.toHaveBeenCalled();
@@ -14021,19 +14245,23 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
   try {
     const { rerender } = render(results(true));
     await screen.findByRole("group", { name: "Docs" });
-    await act(async () => {
+    act(() => {
+      // The change notice retires the answer before React renders it busy.
       changed();
+      enter();
     });
     await waitFor(() => expect(calls).toBe(2));
-    // The row stays put, marked busy, while the plugin answers again. Enter
-    // on it waits for that answer.
+    // The row stays put while the Enter press waits for the refreshed answer.
     expect(screen.getByRole("group", { name: "Docs" })).toHaveTextContent(
       "Searching…",
     );
-    enter();
     expect(open).not.toHaveBeenCalled();
     await act(async () => answer({ items: [row] }));
     await waitFor(() => expect(open).toHaveBeenCalledOnce());
+    expect(open).toHaveBeenCalledWith(entry, {
+      ...row.target,
+      scope: { ...scope, communityOrigin: "https://relay.test" },
+    });
     expect(screen.getByRole("group", { name: "Docs" })).not.toHaveTextContent(
       "Searching…",
     );
@@ -14054,8 +14282,22 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
     await waitFor(() => expect(calls).toBe(4));
     await act(async () => answer({ items: [row] }));
     await screen.findByRole("group", { name: "Docs" });
-    // Its page unregistered: the only match is gone, and search says so.
+    // Reusing the row ID for a different route cannot redirect a held Enter.
+    const retargeted = {
+      ...row,
+      target: { ...row.target, route: { version: 1, params: "different" } },
+    };
+    await act(async () => changed());
+    await waitFor(() => expect(calls).toBe(5));
+    enter();
+    await act(async () => answer({ items: [retargeted] }));
+    expect(open).toHaveBeenCalledOnce();
+    // If the selected page unregisters while the answer is pending, it cannot open.
+    await act(async () => changed());
+    await waitFor(() => expect(calls).toBe(6));
+    enter();
     rerender(results(false));
+    await act(async () => answer({ items: [retargeted] }));
     await waitFor(() =>
       expect(screen.queryByRole("group", { name: "Docs" })).toBeNull(),
     );
@@ -14064,6 +14306,126 @@ it("opens a plugin row chosen while its data refreshes only once the next answer
         /No /,
       ),
     );
+    expect(open).toHaveBeenCalledOnce();
+    rerender(results(true));
+    const other = { ...row, id: "other", label: "Zebra release notes" };
+    const items = [row, other];
+    const press = (key: string) =>
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+        key,
+      });
+    for (const key of ["Escape", "ArrowDown"]) {
+      const nextCall = calls + 1;
+      await act(async () => changed());
+      await waitFor(() => expect(calls).toBe(nextCall));
+      await act(async () => answer({ items }));
+      fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
+      expect(
+        screen.getByRole("button", { name: /^Docs/, pressed: true }),
+      ).toBeVisible();
+      await act(async () => changed());
+      await waitFor(() => expect(calls).toBe(nextCall + 1));
+      enter();
+      press(key);
+      if (key === "Escape") {
+        expect(
+          screen.getByRole("button", { name: /^Top results/, pressed: true }),
+        ).toBeVisible();
+      } else {
+        expect(
+          screen.getByRole("option", {
+            name: "Zebra release notes",
+            selected: true,
+          }),
+        ).toBeVisible();
+      }
+      await act(async () => answer({ items }));
+      expect(open).toHaveBeenCalledOnce();
+    }
+    const firstRow = () =>
+      screen.getByRole("option", { name: "Zebra release", selected: true });
+    const secondRow = screen.getByRole("option", {
+      name: "Zebra release notes",
+    });
+    press("ArrowUp");
+    expect(firstRow()).toBeVisible();
+    fireEvent.pointerMove(secondRow, { clientX: 1, clientY: 1 });
+    fireEvent.pointerMove(secondRow, { clientX: 2, clientY: 1 });
+    expect(secondRow).toHaveAttribute("aria-selected", "true");
+    await act(async () => changed());
+    enter();
+    fireEvent.pointerOut(secondRow, { relatedTarget: document.body });
+    expect(firstRow()).toBeVisible();
+    await act(async () => answer({ items }));
+    expect(open).toHaveBeenCalledOnce();
+
+    await act(async () => changed());
+    enter();
+    // jsdom's empty row bounds place it outside the scrollport on scroll.
+    const scroller = firstRow().closest(".search-palette-scroll");
+    assert(scroller);
+    fireEvent.scroll(scroller);
+    expect(screen.queryByRole("option", { selected: true })).toBeNull();
+    await act(async () => answer({ items }));
+    expect(open).toHaveBeenCalledOnce();
+
+    vi.useFakeTimers();
+    press("ArrowDown");
+    expect(firstRow()).toBeVisible();
+    const beforeRefresh = calls;
+    await act(async () => {
+      changed();
+      enter();
+    });
+    expect(calls).toBe(beforeRefresh + 1);
+    await act(async () => vi.advanceTimersByTimeAsync(750));
+    await act(async () => changed());
+    expect(calls).toBe(beforeRefresh + 2);
+    await act(async () => vi.advanceTimersByTimeAsync(SUPPLEMENT_WAIT - 750));
+    expect(screen.getByRole("group", { name: "Docs" })).toHaveTextContent(
+      "Searching…",
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(200));
+    await act(async () => {
+      answer({ items });
+      // Run the reply callback while React still shows the previous answer.
+      await Promise.resolve();
+      expect(screen.getByRole("group", { name: "Docs" })).toHaveTextContent(
+        "Searching…",
+      );
+      expect(firstRow()).toBeVisible();
+      enter();
+    });
+    expect(screen.getByRole("group", { name: "Docs" })).not.toHaveTextContent(
+      "Searching…",
+    );
+    expect(open).toHaveBeenCalledOnce();
+    enter();
+    expect(open).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      changed();
+      enter();
+    });
+    await act(async () => answer({ items }));
+    expect(open).toHaveBeenCalledTimes(3);
+
+    // An answer retired before React shows it cannot renew an Enter already held.
+    await act(async () => changed());
+    enter();
+    await act(async () => vi.advanceTimersByTimeAsync(750));
+    await act(async () => {
+      answer({ items: [] });
+      await Promise.resolve();
+      changed();
+    });
+    expect(firstRow()).toBeVisible();
+    await act(async () => vi.advanceTimersByTimeAsync(450));
+    const updated = { ...row, detail: "Updated release" };
+    await act(async () => answer({ items: [updated, other] }));
+    expect(screen.getByRole("group", { name: "Docs" })).toHaveTextContent(
+      "Updated release",
+    );
+    expect(open).toHaveBeenCalledTimes(3);
   } finally {
     cleanup();
     owner.dispose();

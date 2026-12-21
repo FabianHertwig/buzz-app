@@ -24,6 +24,10 @@ import type {
 import type { DefaultAgentControl } from "../features/solo/default-agent";
 import type { AgentPlugins } from "../plugins/requests";
 import type { SettingState } from "../shared/device-settings";
+import type {
+  AgentMessageReceipt,
+  QueueAgentMessage,
+} from "../features/agents/message-delivery";
 
 export type BuzzEvent = Readonly<{
   id: string;
@@ -112,6 +116,9 @@ export interface BuzzClient {
   /** Cancellation for this call, or its owning turn or connection when the
    * host only supplies a lifetime signal. Keep it across waits. */
   readonly signal?: AbortSignal;
+  /** When present, normal completion aborts `signal` with a plain Error whose
+   * message is this value. Other reasons cancel. Ended clients remain unusable. */
+  readonly normalCompletionReason?: string;
   protect?(action: ProtectionAction): Promise<void>;
   /** Waits while the agent's community reloads in place; a call built from a
    * client builder is built again after it. */
@@ -221,6 +228,9 @@ export interface BuzzClient {
     query: string,
     limit: number,
   ): Promise<readonly BuzzEvent[] | undefined>;
+  /** Added tools on supporting desktop hosts can save a message as the
+   * authenticated caller. The receipt commits locally before relay delivery. */
+  queueMessage?(input: QueueAgentMessage): Promise<AgentMessageReceipt>;
   /** Signs `event` as the agent and posts it. */
   publish(event: Template, options?: PublishOptions): Promise<BuzzEvent>;
   /** Adds a synchronous, repeatable veto before handing the event to the
@@ -308,4 +318,8 @@ export type Context = Readonly<{
   sourceRoot?: string;
   topLevel?: boolean;
   wholeChannel?: boolean;
+  /** Set only for a hosted agent's call, from what its provider reports:
+   * `call` names the call across retries and restarts, and `turn` the turn
+   * that made it. `channel` and `root` are then that turn's conversation. */
+  hosted?: Readonly<{ call: string; turn: string }>;
 }>;

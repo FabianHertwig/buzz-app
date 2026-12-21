@@ -42,6 +42,7 @@ const plugin = (slug: string, name: string): PluginInfo => ({
 const marketplace = plugin("market", "Example Market");
 const notes = plugin("notes", "Notes");
 const boards = plugin("boards", "Boards");
+const signed = { ...plugin("signed", "Signed"), hasSignature: true };
 const clock = plugin("clock", "Clock");
 const command = { id: "sample", program: "sample-tool", args: [] };
 const shared = plugin("shared", "Shared lists");
@@ -63,14 +64,16 @@ const offer = ({ manifest }: PluginInfo) => ({
   sha256: target,
   installedSha256: old,
 });
-const initial = [marketplace, notes, boards, clock, shared, weather];
+const initial = [marketplace, notes, boards, clock, shared, weather, signed];
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("Missing test fixture value");
   return value;
 }
 
-function setup() {
+function setup(
+  candidateManifest?: (installed: PluginInfo) => PluginInfo["manifest"],
+) {
   const state: ReturnType<PluginManager["snapshot"]> = {
     configuration: {
       status: "ready",
@@ -105,8 +108,9 @@ function setup() {
           {
             path: ".",
             revision: sha256,
-            manifest:
-              installed === shared
+            manifest: candidateManifest
+              ? candidateManifest(installed)
+              : installed === shared
                 ? { ...installed.manifest, host: { commands: [command] } }
                 : installed.manifest,
           },
@@ -204,6 +208,7 @@ it("declines oversized, duplicate, or malformed batches before opening a review"
   f.render();
   const { installer } = await f.openCaller();
   const request = required(installer.requestUpdateBatch);
+  const withResults = required(installer.requestUpdateBatchWithResults);
   const oversized = Array.from({ length: 33 }, (_, index) => {
     const id = `example.plugin-${index}`;
     return { ...offer(notes), id, url: `${source}/${id}.json` };
@@ -214,6 +219,9 @@ it("declines oversized, duplicate, or malformed batches before opening a review"
     [offer(notes), { ...offer(weather), sha256: "invalid-digest" }],
   ]) {
     await expect(request(offers)).resolves.toBe("unavailable");
+    await expect(withResults(offers)).resolves.toEqual({
+      outcome: "unavailable",
+    });
   }
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(f.url).not.toHaveBeenCalled();
@@ -224,17 +232,18 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
   const f = setup();
   const user = userEvent.setup();
   const { installer } = await f.openCaller();
-  expect(
-    (await f.openCaller(false)).installer.requestUpdateBatch,
-  ).toBeUndefined();
+  const { installer: unissued } = await f.openCaller(false);
+  expect(unissued.requestUpdateBatch).toBeUndefined();
+  expect(unissued.requestUpdateBatchWithResults).toBeUndefined();
   f.render();
-  const request = required(installer.requestUpdateBatch);
+  const request = required(installer.requestUpdateBatchWithResults);
   let result!: ReturnType<typeof request>;
   await act(async () => {
     result = request([
       offer(notes),
       offer(boards),
       offer(marketplace),
+      offer(signed),
       { ...offer(clock), sha256: old.toUpperCase() },
       {
         ...offer(shared),
@@ -250,7 +259,7 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
   expect(
     dialog.getByRole("button", { name: "Update 0 plugins" }),
   ).toBeDisabled();
-  for (const name of ["Weather", "Example Market", "Clock"]) {
+  for (const name of ["Weather", "Example Market", "Clock", "Signed"]) {
     expect(dialog.getByRole("checkbox", { name })).toHaveAttribute(
       "aria-disabled",
       "true",
@@ -261,6 +270,7 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
   expect(dialog.getByText(/package is already installed/)).toBeVisible();
   const previewed = f.url.mock.calls.map(([, , review]) => review.id);
   expect(previewed).not.toContain(marketplace.manifest.id);
+  expect(previewed).not.toContain(signed.manifest.id);
   expect(previewed).not.toContain(clock.manifest.id);
   expect(
     dialog.getByText(/Save unfinished forms and stop active plugin workers/),
@@ -300,17 +310,25 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
     sha256: target,
   });
   await user.click(results.getByRole("button", { name: "Done" }));
-  await expect(result).resolves.toBe("completed");
+  await expect(result).resolves.toEqual({
+    outcome: "completed",
+    updatedIds: [shared.manifest.id],
+  });
   await f.root.fiber.dispose();
 });
 
-it.each(["unchanged", "different source", "unavailable"] as const)(
+it.each([
+  "unchanged",
+  "different source",
+  "target package",
+  "unavailable",
+] as const)(
   "reports a failed install using the native readback when it is %s",
   async (readback) => {
     const f = setup();
     const { installer } = await f.openCaller();
     f.render();
-    const request = required(installer.requestUpdateBatch);
+    const request = required(installer.requestUpdateBatchWithResults);
     let outcome!: ReturnType<typeof request>;
     await act(async () => {
       outcome = request([offer(notes)]);
@@ -320,7 +338,8 @@ it.each(["unchanged", "different source", "unavailable"] as const)(
       throw new Error("Missing fixture catalog");
     if (readback === "unavailable") {
       f.readCurrentConfiguration.mockResolvedValueOnce(undefined);
-    } else if (readback === "different source") {
+    } else if (readback !== "unchanged") {
+      const atTarget = readback === "target package";
       f.readCurrentConfiguration.mockResolvedValueOnce({
         ...configuration,
         catalog: {
@@ -329,10 +348,10 @@ it.each(["unchanged", "different source", "unavailable"] as const)(
             p === notes
               ? {
                   ...p,
-                  updateSource: {
-                    url: `${source}/replacement.json`,
-                    sha256: old,
-                  },
+                  revision: atTarget ? target : old,
+                  updateSource: atTarget
+                    ? { url: offer(notes).url, sha256: target }
+                    : { url: `${source}/replacement.json`, sha256: old },
                 }
               : p,
           ),
@@ -360,7 +379,10 @@ it.each(["unchanged", "different source", "unavailable"] as const)(
       ),
     ).toBeVisible();
     await user.click(results.getByRole("button", { name: "Done" }));
-    await expect(outcome).resolves.toBe("completed");
+    await expect(outcome).resolves.toEqual({
+      outcome: "completed",
+      updatedIds: [],
+    });
     await f.root.fiber.dispose();
   },
 );
@@ -386,7 +408,7 @@ it.each(["review", "updating"] as const)(
     });
     try {
       const { installer } = await f.openCaller();
-      const outcome = required(installer.requestUpdateBatch)([
+      const outcome = required(installer.requestUpdateBatchWithResults)([
         offer(notes),
         offer(boards),
       ]);
@@ -394,8 +416,10 @@ it.each(["review", "updating"] as const)(
         await review;
         f.requests.urlUpdates.confirm([notes.manifest.id, boards.manifest.id]);
       }
-      await expect(outcome).resolves.toBe(
-        stage === "review" ? "unavailable" : "completed",
+      await expect(outcome).resolves.toEqual(
+        stage === "review"
+          ? { outcome: "unavailable" }
+          : { outcome: "completed", updatedIds: [notes.manifest.id] },
       );
       expect(f.requests.urlUpdates.snapshot()).toBeUndefined();
       expect(f.installImport).toHaveBeenCalledTimes(stage === "review" ? 0 : 1);
@@ -423,7 +447,7 @@ it("releases a cancelled request only after its native preview settles, without 
   });
   f.render();
   const { installer } = await f.openCaller();
-  const request = required(installer.requestUpdateBatch);
+  const request = required(installer.requestUpdateBatchWithResults);
   let outcome!: ReturnType<typeof request>;
   act(() => {
     outcome = request([offer(notes), offer(boards)]);
@@ -434,7 +458,9 @@ it("releases a cancelled request only after its native preview settles, without 
   try {
     expect(dialog.getByRole("status")).toHaveTextContent("1 of 2");
     await userEvent.click(dialog.getByRole("button", { name: "Cancel" }));
-    await expect(request([offer(notes)])).resolves.toBe("unavailable");
+    await expect(request([offer(notes)])).resolves.toEqual({
+      outcome: "unavailable",
+    });
     expect(f.requests.tryHoldReview()).toBeUndefined();
   } finally {
     await act(async () => {
@@ -442,7 +468,7 @@ it("releases a cancelled request only after its native preview settles, without 
       await outcome;
     });
   }
-  await expect(outcome).resolves.toBe("cancelled");
+  await expect(outcome).resolves.toEqual({ outcome: "cancelled" });
   expect(f.url).toHaveBeenCalledTimes(1);
   expect(f.discard).toHaveBeenCalledTimes(1);
   expect(f.installImport).not.toHaveBeenCalled();
@@ -458,7 +484,10 @@ it.each(["requester", "host"] as const)(
     const f = setup();
     const { installer, dispose } = await f.openCaller();
     const ui = f.render();
-    const request = required(installer.requestUpdateBatch);
+    const request =
+      ending === "host"
+        ? required(installer.requestUpdateBatchWithResults)
+        : required(installer.requestUpdateBatch);
     let outcome!: ReturnType<typeof request>;
     await act(async () => {
       outcome = request([offer(notes), offer(boards)]);
@@ -501,8 +530,68 @@ it.each(["requester", "host"] as const)(
       expect(results.getAllByText("Updated.")).toHaveLength(2);
       await user.click(results.getByRole("button", { name: "Done" }));
     }
-    await expect(outcome).resolves.toBe("completed");
+    await expect(outcome).resolves.toEqual(
+      ending === "host"
+        ? { outcome: "completed", updatedIds: [notes.manifest.id] }
+        : "completed",
+    );
     expect(f.installImport).toHaveBeenCalledTimes(ending === "host" ? 1 : 2);
     await f.root.fiber.dispose();
   },
 );
+
+it("waits for saved device-wide variable names before enabling batch updates that add agentEnv", async () => {
+  const f = setup((installed) =>
+    installed === shared
+      ? {
+          ...installed.manifest,
+          host: {
+            processes: [
+              { id: "agent", program: "example-agent", agentEnv: true },
+            ],
+          },
+        }
+      : installed.manifest,
+  );
+  const { installer } = await f.openCaller();
+  type TauriGlobal = typeof globalThis & {
+    isTauri?: boolean;
+    __TAURI_INTERNALS__?: {
+      invoke: (command: string, args?: unknown) => Promise<unknown>;
+    };
+  };
+  let resolveEnv!: (value: unknown) => void;
+  const host = globalThis as TauriGlobal;
+  host.isTauri = true;
+  host.__TAURI_INTERNALS__ = {
+    invoke: (command: string) =>
+      command === "agent_env_status"
+        ? new Promise((resolve) => {
+            resolveEnv = resolve;
+          })
+        : Promise.resolve(null),
+  };
+  try {
+    f.render();
+    const request = required(installer.requestUpdateBatch);
+    await act(async () => {
+      void request([offer(shared)]);
+    });
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Select plugin updates" }),
+    );
+    const user = userEvent.setup();
+    await user.click(dialog.getByRole("checkbox", { name: "Shared lists" }));
+    const confirm = dialog.getByRole("button", { name: "Update 1 plugin" });
+    expect(confirm).toBeDisabled();
+    await act(async () => {
+      resolveEnv({ names: ["BATCH_KEY"] });
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+  } finally {
+    delete host.isTauri;
+    delete host.__TAURI_INTERNALS__;
+    await f.root.fiber.dispose();
+  }
+});

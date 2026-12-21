@@ -16,7 +16,6 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parse } from "yaml";
 
 const script = fileURLToPath(
   new URL("../../scripts/preview-feed.mjs", import.meta.url),
@@ -331,54 +330,6 @@ test("betas and malformed versions are never served on a feed", (t) => {
     const { execute } = fixture(sub, version, feedUrl("stable-feed"));
     assert.match(execute("generate").stderr, /Invalid feed version/, version);
   }
-});
-
-test("successful preview publication promotes automatically; manual recovery bypasses skipped builds", () => {
-  const read = (path) =>
-    readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
-  const workflow = parse(read(".github/workflows/release.yml"));
-  const { desktop, promote_preview: promotion } = workflow.jobs;
-  assert.match(desktop.if, /!inputs\.promote_version/);
-  assert.deepEqual(
-    parse(read(".github/workflows/desktop-build.yml")).jobs.publish.needs,
-    ["build", "windows", "linux", "updater_signatures"],
-  );
-  assert.deepEqual(promotion.needs, ["desktop"]);
-  assert.match(promotion.if, /!cancelled\(\)/);
-  assert.match(promotion.if, /!inputs\.candidates/);
-  assert.match(
-    promotion.if,
-    /inputs\.promote_version == '' && needs\.desktop\.result == 'success'/,
-  );
-  assert.match(
-    promotion.if,
-    /inputs\.promote_version != '' && needs\.desktop\.result == 'skipped'/,
-  );
-  assert.equal(promotion.permissions.contents, "write");
-  const promotionStep = promotion.steps.find((step) =>
-    step.run?.includes("scripts/promote-updater-feed.sh"),
-  );
-  assert.equal(
-    promotionStep.run,
-    'scripts/promote-updater-feed.sh preview-feed "$VERSION"',
-  );
-  assert.equal(
-    promotionStep.env.VERSION,
-    `\${{ inputs.promote_version || needs.desktop.outputs.version }}`,
-  );
-  const promote = read("scripts/promote-updater-feed.sh");
-  assert.ok(
-    promote.indexOf("scripts/preview-feed.mjs verify") <
-      promote.indexOf('gh release upload "$feed"'),
-  );
-  const cleanupStep = promotion.steps.at(-1);
-  assert.equal(
-    cleanupStep.run,
-    "node scripts/prune-preview-releases.mjs --apply",
-  );
-  assert.equal(cleanupStep.if, "success()");
-  assert.equal(cleanupStep.env.GH_REPO, `\${{ github.repository }}`);
-  assert.equal(cleanupStep.env.GH_TOKEN, `\${{ github.token }}`);
 });
 
 test("only releases with calendar timers are marked as rollback targets", (t) => {

@@ -5,6 +5,7 @@ import type {
 } from "./session-admission";
 import type { MentionRefusal } from "./owner-attestation";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import type { TurnFolderErrorCode } from "./turn-folder-fallback";
 
 export const REPLY_CORRELATION_MS = 120_000;
 
@@ -19,6 +20,7 @@ export type LocalWorkState =
 export type WorkOutcome = Readonly<{
   ok: boolean;
   error?: string;
+  errorCode?: TurnFolderErrorCode;
   stopped?: true;
 }>;
 /** Where a step's tool comes from, when its harness can tell: the Buzz
@@ -99,6 +101,8 @@ export type LocalWork = Readonly<{
   /** This attempt published a confirmed reply for people, not agent-only coordination. */
   hasUserVisibleReply?: true;
   error?: string;
+  /** Path-free startup evidence for an opted-in turn. */
+  errorCode?: TurnFolderErrorCode;
   /** The whole error, up to `DETAIL_LIMIT`, when `error` had to be cut. Kept
    * on this device for the owner; never published. */
   detail?: string;
@@ -460,6 +464,7 @@ export function createLocalAgentActivity() {
         state: LocalWorkState,
         error?: string,
         step?: WorkStep,
+        errorCode?: TurnFolderErrorCode,
       ) => {
         const current = entries.get(id);
         if (!current || settled(current.state)) return;
@@ -481,6 +486,7 @@ export function createLocalAgentActivity() {
             ...(stoppable && !settled(state) ? { stoppable } : {}),
             state,
             ...(error ? { error: error.slice(0, ERROR_LIMIT) } : {}),
+            ...(errorCode ? { errorCode } : {}),
             ...(error && error.length > ERROR_LIMIT
               ? { detail: error.slice(0, DETAIL_LIMIT) }
               : {}),
@@ -770,6 +776,8 @@ export function createLocalAgentActivity() {
             result.ok
               ? undefined
               : result.error || "Could not finish this request",
+            undefined,
+            result.errorCode,
           );
         },
         /** Moves the work to where its turn was placed: the thread on `root`,
@@ -868,6 +876,13 @@ export function breathing(row: Pick<LocalWork, "state" | "step"> | undefined) {
   return row?.state === "waiting" || (row?.state === "working" && !row.step);
 }
 
+// Keep sameRequestState in sync with the fields that can change the winner.
+export function activityRank(row: LocalWork) {
+  if (row.state === "working") return row.step ? 4 : 3;
+  if (row.state === "waiting") return 2;
+  return row.state === "error" ? 1 : 0;
+}
+
 export function localActivity(
   snapshot: { local?: readonly LocalWork[] } | undefined,
   channelId: string,
@@ -879,17 +894,9 @@ export function localActivity(
       (!threadRootId || localWorkMatchesThread(row, threadRootId)),
   );
   const agents = new Map<string, LocalWork>();
-  const rank = {
-    superseded: 0,
-    stopped: 0,
-    done: 0,
-    error: 1,
-    waiting: 2,
-    working: 3,
-  };
   for (const row of rows) {
     const previous = agents.get(row.agent);
-    if (!previous || rank[row.state] > rank[previous.state])
+    if (!previous || activityRank(row) > activityRank(previous))
       agents.set(row.agent, row);
   }
   return agents;

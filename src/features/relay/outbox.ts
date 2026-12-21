@@ -21,6 +21,11 @@ import {
   LIVE_CANVAS_BYTES,
 } from "../channel-templates/canvas-limits.ts";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import {
+  addressesFallbackAgent,
+  missingFolderFallback,
+  type MissingFolderFallback,
+} from "../agents/turn-folder-fallback";
 
 export type Delivery = "sending" | "accepted" | "unknown" | "failed" | "seen";
 /** Durable, caller-owned recovery state committed with the operation. */
@@ -49,9 +54,10 @@ export type OutgoingEvent = Readonly<{
   /** Sent with a caller hold. Once restored, only a retry that passes a new
    * hold can publish it. */
   held?: true;
-  /** Sent with `sendWaiting`: its checks before publication wait for the
-   * relay, on every attempt. */
+  /** The send's checks before publication wait for the relay on each attempt. */
   waits?: true;
+  /** Local turn authorization, saved with the send for retry. */
+  missingFolderFallback?: MissingFolderFallback;
   delivery: Delivery;
   error?: string | undefined;
   /** The relay refused the last attempt, rather than it failing on this
@@ -73,9 +79,13 @@ export type RecoveryJournal = {
   flush(): Promise<void>;
 };
 export interface Outbox {
+  readonly turnFolderFallback?: true | undefined;
   /** Outstanding operations only. Confirmed events live in the session's retained data. */
   snapshot(): readonly OutgoingEvent[];
   subscribe(listener: () => void): () => void;
+  /** Whether an operation exists only in memory: a save is still pending, or
+   * the latest save, or loading storage, failed while operations remain. */
+  unsaved?(): boolean;
   /** Capture fresh send intent synchronously; returned work runs once after
    * receipt/verified echo, never history hydration. It cannot affect delivery. */
   observeSend(listener: SendObserver): () => void;
@@ -117,6 +127,22 @@ export interface Outbox {
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ): string;
+  /** `sendHeld` with a receipt for this event's initial local journal write.
+   * `persisted` resolves when the write commits and rejects if the save
+   * fails. It does not wait for signing, the hold, a delivery slot, or the
+   * relay. Publication and retry follow `sendHeld`. Older hosts omit this. */
+  sendHeldWithReceipt?(
+    input: OutboxInput,
+    hold: (id: string) => Promise<void>,
+    recovery?: OutboxRecovery,
+    active?: () => boolean,
+  ): Readonly<{ id: string; persisted: Promise<void> }>;
+  /** Local admission and per-attempt hold as in `sendHeldWithReceipt`.
+   * Within the event's validity window, the hold and publication checks
+   * follow `sendWaiting`: no delivery slot or publish deadline until ready,
+   * and dismissal can end the wait. A rejected hold fails the attempt.
+   * After reload, retry still requires a new hold. */
+  sendHeldWaitingWithReceipt?: NonNullable<Outbox["sendHeldWithReceipt"]>;
   /** `send`, but while the relay cannot answer the checks that precede
    * publication, such as the read that confirms the people a message
    * addresses are still members, the event stays `sending` and the checks
@@ -135,6 +161,7 @@ export interface Outbox {
     input: OutboxInput,
     recovery?: OutboxRecovery,
     active?: () => boolean,
+    options?: Readonly<{ missingFolderFallback: MissingFolderFallback }>,
   ): string;
   /** `send` that removes these failed or unconfirmed entries in the same
    * journal write, resolving once that write is durable. They do not count
@@ -364,6 +391,7 @@ export function createOutbox(
     notifyListener = (listener: () => void) => listener(),
     preparePublish,
     holdPublish,
+    folderFallback,
     needsReceipt = () => false,
     onReceipt = (_event: EventData, _message: string | undefined) => {},
     clock = new MessageClock(),
@@ -386,7 +414,7 @@ export function createOutbox(
     notifyListener?: (listener: () => void) => void;
     /** Read-only pre-dispatch work under the attempt deadline. The returned
      * synchronous check runs with no await between it and publisher entry.
-     * `waits` is true for a `sendWaiting` event, which repeats this work and
+     * `waits` is true for a waiting send, which repeats this work and
      * the check whenever either throws `PublishDeferred`. */
     preparePublish?: (
       event: RelayEvent,
@@ -401,6 +429,13 @@ export function createOutbox(
       event: RelayEvent,
       waits: boolean,
     ) => Promise<void> | undefined;
+    folderFallback?: Readonly<{
+      available(): boolean;
+      admit(
+        event: EventData,
+        target: MissingFolderFallback,
+      ): () => Promise<void>;
+    }>;
   } = {},
 ) {
   const awaitsReceipt = needsReceipt;
@@ -430,6 +465,9 @@ export function createOutbox(
         size =
           2 * byteSize(unsigned(item.event)) +
           (item.recovery ? byteSize(item.recovery) + 16 : 0) +
+          (item.missingFolderFallback
+            ? byteSize(item.missingFolderFallback) + 32
+            : 0) +
           LIFECYCLE_BYTES;
         sizes.set(item, size);
       }
@@ -461,7 +499,7 @@ export function createOutbox(
     controller?: AbortController;
     /** Waiting on `holdPublish`, or for a slot after it, without using one. */
     held?: true;
-    /** A `sendWaiting` attempt that has not reached the publisher. It has no
+    /** A waiting send that has not reached the publisher. It has no
      * deadline, and a dismissal ends it. */
     waiting?: true;
   };
@@ -544,6 +582,10 @@ export function createOutbox(
   let storageError: string | undefined;
   let hydrated = false;
   let durable = Promise.resolve();
+  // Each save writes every visible record, so a later success also saves the
+  // operations an earlier failure left only in memory.
+  let savesPending = 0;
+  let saveFailed = false;
   const ownership = new Map<string, Promise<void>>();
   function locked<T>(id: string, run: () => Promise<T>): Promise<T> {
     if (storage.lock) return storage.lock(id, run);
@@ -658,6 +700,7 @@ export function createOutbox(
     retired?: ReadonlySet<string>,
   ) => {
     const queued = profiling.start("outbox.queue", id);
+    savesPending++;
     const work = durable
       .catch(() => {})
       .then(() => ready)
@@ -694,7 +737,9 @@ export function createOutbox(
             else if (retired?.size)
               await storage.save(records, { retired: [...retired] });
             else await storage.save(records);
+            saveFailed = false;
           } catch (error) {
+            saveFailed = true;
             if (retired?.size) await forgetRemoved(retired).catch(() => {});
             throw error;
           }
@@ -733,6 +778,10 @@ export function createOutbox(
           }
         });
       });
+    const settled = () => {
+      savesPending--;
+    };
+    void work.then(settled, settled);
     durable = work;
     return work;
   };
@@ -785,6 +834,13 @@ export function createOutbox(
       ...(item.guarded ? { guarded: true } : {}),
       ...(item.held ? { held: true as const } : {}),
       ...(item.waits ? { waits: true as const } : {}),
+      ...(item.missingFolderFallback !== undefined
+        ? {
+            missingFolderFallback: missingFolderFallback(
+              item.missingFolderFallback,
+            ),
+          }
+        : {}),
       delivery:
         item.delivery === "seen" && signed
           ? "seen"
@@ -964,6 +1020,16 @@ export function createOutbox(
       const initial = find(id);
       if (!initial || closed || signal.aborted) return;
       checkAdmission(id);
+      if (initial.missingFolderFallback) {
+        if (!folderFallback?.available())
+          throw new Error("The agent's local folder fallback is unavailable");
+        await Promise.race([
+          folderFallback.admit(initial.event, initial.missingFolderFallback)(),
+          aborted,
+        ]);
+        signal.throwIfAborted();
+        checkAdmission(id);
+      }
       if (record?.waits && !waits && attempt.previousDelivery === "failed")
         throw new PublishRejected(OLD_EVENT_NOT_FOUND);
       /** Runs a step up to publisher entry. A waiting send repeats it, after
@@ -1011,8 +1077,7 @@ export function createOutbox(
       if (closed || signal.aborted || !find(id)) return;
       const callerHold = sendHolds.get(id);
       if (callerHold) {
-        // Spends this attempt's deadline, and ends before `holdPublish` can
-        // hand a starting chat's message to local agents.
+        // Finish the caller's hold before a starting chat can hear the send.
         attempt.held = true;
         pumpDeliveries();
         await Promise.race([callerHold(id), aborted]);
@@ -1209,11 +1274,13 @@ export function createOutbox(
       hold,
       waits,
       retiring = [],
+      fallback,
     }: {
       replacing?: string;
       hold?: (id: string) => Promise<void>;
       waits?: true;
       retiring?: readonly string[];
+      fallback?: MissingFolderFallback;
     } = {},
   ) {
     const retired = new Set(retiring);
@@ -1351,6 +1418,13 @@ export function createOutbox(
       ) as unknown as string[][],
       id,
     });
+    if (fallback) {
+      if (!addressesFallbackAgent(event, fallback))
+        throw new Error(
+          "The message does not address the folder fallback target",
+        );
+      folderFallback?.admit(event, fallback);
+    }
     const operation = Object.freeze({
       event,
       delivery: "sending" as const,
@@ -1358,6 +1432,7 @@ export function createOutbox(
       ...(active ? { guarded: true } : {}),
       ...(hold ? { held: true as const } : {}),
       ...(waits ? { waits } : {}),
+      ...(fallback ? { missingFolderFallback: fallback } : {}),
     });
     admit([...kept, operation], event.kind);
     if (active) admissionGates.set(event.id, active);
@@ -1381,6 +1456,12 @@ export function createOutbox(
         retired,
       );
     });
+    // Count the send from now: its save starts only once storage is ready.
+    savesPending++;
+    const counted = () => {
+      savesPending--;
+    };
+    void intent.then(counted, counted);
     void intent.catch(() => {
       if (deferred) deliveryWork.delete(event.id);
     });
@@ -1431,9 +1512,27 @@ export function createOutbox(
       await run();
     });
   }
+  const sendHeldWithReceipt = (
+    input: OutboxInput,
+    hold: (id: string) => Promise<void>,
+    recovery?: OutboxRecovery,
+    active?: () => boolean,
+  ) => enqueue(input, recovery, active, { hold });
+  const sendHeldWaitingWithReceipt: typeof sendHeldWithReceipt = (
+    input,
+    hold,
+    recovery,
+    active,
+  ) => enqueue(input, recovery, active, { hold, waits: true });
+  const unsaved = () =>
+    savesPending > 0 || ((saveFailed || !!storageError) && snapshot.length > 0);
   const outbox: Outbox = Object.freeze({
+    get turnFolderFallback() {
+      return folderFallback?.available() ? (true as const) : undefined;
+    },
     snapshot: () => finalSnapshot ?? snapshot,
     subscribe: (listener: () => void) => subscribe(listeners, listener),
+    unsaved,
     observeSend: (listener: SendObserver) => {
       sendListeners.add(listener);
       return () => {
@@ -1666,17 +1765,23 @@ export function createOutbox(
       recovery?: OutboxRecovery,
       active?: () => boolean,
     ) => enqueue(input, recovery, active).id,
-    sendHeld: (
-      input: OutboxInput,
-      hold: (id: string) => Promise<void>,
-      recovery?: OutboxRecovery,
-      active?: () => boolean,
-    ) => enqueue(input, recovery, active, { hold }).id,
+    sendHeld: (...args: Parameters<typeof sendHeldWithReceipt>) =>
+      sendHeldWithReceipt(...args).id,
+    sendHeldWithReceipt,
+    sendHeldWaitingWithReceipt,
     sendWaiting: (
       input: OutboxInput,
       recovery?: OutboxRecovery,
       active?: () => boolean,
-    ) => enqueue(input, recovery, active, { waits: true }).id,
+      options?: Readonly<{ missingFolderFallback: MissingFolderFallback }>,
+    ) => {
+      if (options === undefined)
+        return enqueue(input, recovery, active, { waits: true }).id;
+      if (!folderFallback?.available())
+        throw new Error("The agent's local folder fallback is unavailable");
+      const fallback = missingFolderFallback(options?.missingFolderFallback);
+      return enqueue(input, recovery, active, { waits: true, fallback }).id;
+    },
     async replace(input: OutboxInput, retired: readonly string[]) {
       const next = enqueue(input, undefined, undefined, { retiring: retired });
       await next.persisted;

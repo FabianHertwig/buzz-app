@@ -159,6 +159,7 @@ export function createThreadView({
   admitTarget,
   seed,
   resume,
+  localHistory,
   local,
   canAccess,
   canRefresh = canAccess,
@@ -187,6 +188,8 @@ export function createThreadView({
   seed: RelayEvent | undefined;
   /** Ignored by exact views and by a view of a reply. */
   resume?: ThreadResume | undefined;
+  /** When present, the view displays only already admitted local history. */
+  localHistory?: readonly RelayEvent[] | undefined;
   local: LocalEvents | undefined;
   canAccess(): boolean;
   /** Cached membership can display saved rows but cannot authorize a network retry. */
@@ -493,6 +496,7 @@ export function createThreadView({
               ...row,
               delivery: item.delivery,
               deliveryError: item.error,
+              deliveryNoticeOnError: item.held && item.waits,
             })
           : row;
       }),
@@ -639,7 +643,31 @@ export function createThreadView({
     )
       void run(false, false, undefined, true);
   }
-  if (
+  if (localHistory && canAccess()) {
+    const events = visible(localHistory);
+    const selected = events.find(
+      (event) =>
+        event.id === messageId &&
+        isThreadContent(event) &&
+        inChannel(event, channelId),
+    );
+    const selectedRoot = selected
+      ? (threadReference(selected)?.rootId ?? selected.id)
+      : undefined;
+    // The opening can name a saved root before an exact reply is available.
+    // A locally known reply from another thread cannot select that root.
+    const wantedRoot = openedRoot ?? selectedRoot;
+    if (!selectedRoot || selectedRoot === wantedRoot) {
+      rootId = wantedRoot;
+      if (!subthreadId && resume?.root.id === wantedRoot) shown = resume;
+      if (exact && selected) targetStatus = "ready";
+      if (retain(related(events)))
+        publish({
+          status:
+            rootId && (shown || remoteIds.has(rootId)) ? "ready" : "loading",
+        });
+    }
+  } else if (
     !subthreadId &&
     seed &&
     canAccess() &&
@@ -654,6 +682,7 @@ export function createThreadView({
     publish();
   }
   if (
+    !localHistory &&
     resume &&
     !exact &&
     canAccess() &&
@@ -847,7 +876,8 @@ export function createThreadView({
     id: string,
     signal: AbortSignal,
   ): Promise<ThreadRetarget> {
-    if (disposed || signal.aborted || !canAccess()) return "cancelled";
+    if (disposed || localHistory || signal.aborted || !canAccess())
+      return "cancelled";
     if (!/^[0-9a-f]{64}$/.test(id)) return "unavailable";
     // A route hint is never evidence that two messages belong to one thread.
     if (!rootId || !snapshot.root) return "different";
@@ -936,7 +966,7 @@ export function createThreadView({
     /** For a missing parent, not a person: see `advance`. */
     sought = false,
   ) {
-    if (disposed) return;
+    if (disposed || localHistory) return;
     // A read someone asked for takes the place of one for a missing parent.
     if (controller && controller === seek) controller.abort();
     else if (controller) {

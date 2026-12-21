@@ -16,6 +16,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Contribution } from "../../plugins/contributions";
 import type { LinkRenderer } from "./contracts";
 import { MessageLink, resolveLink } from "./MessageLink";
+import {
+  bundledContribution,
+  issuedContribution,
+} from "../../plugins/provenance";
 import { createRelaySession } from "../relay/session";
 import { matchesEvent } from "../relay/projection";
 import { keypair, signed } from "../relay/testing";
@@ -24,7 +28,13 @@ import { soloChatLinkMessage } from "../solo/share";
 import { MessageMarkdown } from "../messages/MessageMarkdown";
 import { useReferenceDirectory } from "../messages/ReferenceText";
 import { ConversationPresentation } from "./ConversationPresentation";
-import { LinkThreadTabContext } from "./LinkLabelContext";
+import {
+  LinkAccessibleNameContext,
+  LinkDescriptionContext,
+  LinkThreadTabContext,
+} from "./LinkLabelContext";
+import type { RelaySession } from "../relay/session";
+import { useContext, useEffect, useState } from "react";
 
 afterEach(() => {
   cleanup();
@@ -96,6 +106,24 @@ it("skips throwing and unmatched renderers and resolves by order, then key", () 
     },
   };
   expect(resolveLink(url, [web, shaky])).toBe(shaky);
+});
+it("lets only the named plugin, or a host renderer after it, draw a plugin link", () => {
+  const plugin = "buzz://plugin?id=com.example.catalog&page=detail";
+  const host = { ...entry, key: "buzz.links/links", pluginId: "buzz.links" };
+  bundledContribution(host);
+  const owner = {
+    ...entry,
+    key: "com.example.catalog/a",
+    pluginId: "com.example.catalog",
+  };
+  issuedContribution(owner);
+  const other = { ...entry, key: "a/spoof", pluginId: "a", order: -100 };
+  // An entry whose owner the runtime didn't issue only claims the id.
+  const claimed = { ...owner, key: "com.example.catalog/b", order: -100 };
+  expect(resolveLink(plugin, [host, other, claimed])).toBe(host);
+  expect(resolveLink(plugin, [host, other, claimed, owner])).toBe(owner);
+  expect(resolveLink(plugin, [other])).toBeUndefined();
+  expect(resolveLink(url, [host, other])).toBe(other);
 });
 
 function mount(target = url, interactive = true) {
@@ -191,6 +219,109 @@ it("reports a clipboard failure and allows an explicit retry", async () => {
   expect(await screen.findByText("Link copied")).toBeInTheDocument();
   expect(write).toHaveBeenCalledTimes(2);
   expect(onOpenLink).not.toHaveBeenCalled();
+});
+
+it("keeps one anchor while its renderer names it, and opens its menu on the first right-click", async () => {
+  const user = userEvent.setup();
+  let setStatus: (status: string) => void = () => {};
+  const Reporting = () => {
+    const describe = useContext(LinkDescriptionContext);
+    const rename = useContext(LinkAccessibleNameContext);
+    const [status, set] = useState("Checking");
+    setStatus = set;
+    useEffect(() => {
+      describe?.(status);
+      return () => describe?.(undefined);
+    }, [describe, status]);
+    useEffect(() => {
+      rename?.("Pull request 7");
+      return () => rename?.(undefined);
+    }, [rename]);
+    return <span>project#7</span>;
+  };
+  const renderers = [{ ...entry, component: Reporting }];
+  const registry = { snapshot: () => renderers, subscribe: () => () => {} };
+  const session = {
+    unread: undefined,
+    channels: { list: () => ({ channels: [] }), subscribeList: () => () => {} },
+  } as unknown as RelaySession;
+  render(
+    <ToastProvider>
+      <MessageLink
+        url={url}
+        registry={registry}
+        onOpenLink={() => true}
+        session={session}
+      />
+    </ToastProvider>,
+  );
+  const anchor = screen.getByRole("link", { name: "Pull request 7" });
+  expect(anchor).toHaveAttribute("aria-description", "Checking");
+  anchor.focus();
+  act(() => setStatus("Open"));
+  expect(anchor).toHaveAttribute("aria-description", "Open");
+  // No hover first: the first right-click opens the menu on the same anchor.
+  fireEvent.contextMenu(anchor);
+  await screen.findByRole("menu");
+  expect(
+    screen.getByRole("link", { name: "Pull request 7", hidden: true }),
+  ).toBe(anchor);
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+  );
+  expect(anchor).toHaveFocus();
+  expect(anchor).toHaveAttribute("aria-description", "Open");
+});
+
+it("opens the context menu with a long press", async () => {
+  vi.useFakeTimers();
+  try {
+    const { anchor } = mount();
+    fireEvent.touchStart(anchor, { touches: [{ clientX: 10, clientY: 10 }] });
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getByRole("link", { hidden: true })).toBe(anchor);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the menu mounted through dismissal after Shift+F10 so panel items open", async () => {
+  const user = userEvent.setup();
+  const onOpenLink = vi.fn(() => true);
+  const panel = {
+    key: "test.panel",
+    linkMenu: { label: "Open in side panel" },
+  };
+  const panels = {
+    resolve: () => panel,
+    subscribe: () => () => {},
+  };
+  const emptyRenderers: [] = [];
+  const registry = {
+    snapshot: () => emptyRenderers,
+    subscribe: () => () => {},
+  };
+  render(
+    <ToastProvider>
+      <MessageLink
+        url={url}
+        registry={registry}
+        panels={panels as never}
+        canOpenLink={() => true}
+        onOpenLink={onOpenLink}
+      />
+    </ToastProvider>,
+  );
+  const anchor = screen.getByRole("link");
+  anchor.focus();
+  fireEvent.keyDown(anchor, { key: "F10", shiftKey: true });
+  const item = await screen.findByRole("menuitem", {
+    name: "Open in side panel",
+  });
+  await user.click(item);
+  await waitFor(() => expect(onOpenLink).toHaveBeenCalledWith(url));
 });
 
 const messageId = "a".repeat(64);
@@ -291,25 +422,36 @@ it("preserves ordinary pane interception and modified or middle-click fallback",
   expect(onOpenLink).not.toHaveBeenCalled();
 });
 
-function desktopOpener() {
+function desktopOpener(platform = "MacIntel") {
   const invoke = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("isTauri", true);
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
   return invoke;
 }
 
 it.each([
-  "https://github.com/block/buzz-app/pull/1?view=all#discussion_r1",
-  "http://example.com/path?query=yes#section",
-])(
-  "opens desktop Command-click in the browser with the exact URL: %s",
-  (target) => {
-    const invoke = desktopOpener();
+  [
+    "MacIntel",
+    { metaKey: true },
+    "https://github.com/block/buzz-app/pull/1?view=all#discussion_r1",
+  ],
+  ["MacIntel", { metaKey: true }, "http://example.com/path?query=yes#section"],
+  [
+    "Linux x86_64",
+    { ctrlKey: true },
+    "https://github.com/block/buzz-app/pull/1?view=all#discussion_r1",
+  ],
+  ["Win32", { ctrlKey: true }, "http://example.com/path?query=yes#section"],
+] as const)(
+  "opens desktop primary-modified click (%s) in the browser with the exact URL: %s",
+  (platform, modifier, target) => {
+    const invoke = desktopOpener(platform);
     const { anchor, onOpenLink } = mount(target);
     const event = new MouseEvent("click", {
       bubbles: true,
       cancelable: true,
-      metaKey: true,
+      ...modifier,
     });
     fireEvent(anchor, event);
     expect(event.defaultPrevented).toBe(true);
@@ -323,6 +465,29 @@ it.each([
     expect(onOpenLink).not.toHaveBeenCalled();
   },
 );
+
+it("does not invoke the desktop browser opener for the wrong platform modifier", () => {
+  const invoke = desktopOpener("MacIntel");
+  const { anchor, onOpenLink } = mount();
+  const ctrlOnMac = new MouseEvent("click", {
+    bubbles: true,
+    cancelable: true,
+    ctrlKey: true,
+  });
+  let prevented: boolean | undefined;
+  document.addEventListener(
+    "click",
+    (click) => {
+      prevented = click.defaultPrevented;
+      click.preventDefault();
+    },
+    { once: true },
+  );
+  fireEvent(anchor, ctrlOnMac);
+  expect(prevented).toBe(false);
+  expect(invoke).not.toHaveBeenCalled();
+  expect(onOpenLink).not.toHaveBeenCalled();
+});
 
 it("keeps ordinary desktop clicks in the pane", () => {
   const invoke = desktopOpener();

@@ -66,7 +66,7 @@ import {
 import type { TranscriptTurn } from "../../features/agents/activity-transcript";
 import {
   ownerReads,
-  readyOwnerReads,
+  readyAgentReads,
   type AgentReads,
   workflowMarked,
 } from "../../features/agents/reads";
@@ -974,7 +974,7 @@ export class GooseRuntime {
       // A workflow's mention waits out a reconnect; the check below decides.
       const ready = workflowMarked(trigger.event, agent.owner);
       const reads = ready
-        ? await readyOwnerReads(
+        ? await readyAgentReads(
             this.relay(agent.key),
             agent,
             signal,
@@ -1018,7 +1018,7 @@ export class GooseRuntime {
     // community, or one still listing its channels, does not know yet: it
     // waits, as a workflow's mention does, rather than answer a Solo chat or
     // a DM as a thread. A community that knows it answers at once.
-    await readyOwnerReads(
+    await readyAgentReads(
       this.relay(agent.key),
       agent,
       signal,
@@ -1034,6 +1034,7 @@ export class GooseRuntime {
       agent.owner,
       channel,
       signal,
+      agent.pubkey,
     );
     // Where the host placed it; this harness has no rules of its own.
     const turn = turnOf(trigger, delivery, channel, solo);
@@ -1699,10 +1700,12 @@ export class GooseRuntime {
               ? AbortSignal.any([signal, turn.signal])
               : signal,
           ),
-        start: async (env, onProcess) => {
+        start: async (env, onProcess, signal) => {
           const goose = await GooseProcess.start(desktop.spawn, {
             cwd: await workspace(),
             env,
+            // The turn waits on it, so it may make room.
+            makeRoom: { signal },
             // Its Buzz tools' server counts in the pool sessions share.
             serve: entry.sessions.pooled((handler, options) =>
               this.serve(handler, options),
@@ -2079,6 +2082,8 @@ export class GooseRuntime {
       message,
       workSignal,
       contextTokens,
+      _pinned,
+      normalCompletionReason,
     ) => {
       const handle = entry.handle;
       // A call in a conversation answers only while its turn runs unstopped.
@@ -2100,8 +2105,12 @@ export class GooseRuntime {
       const client = () =>
         handle &&
         appClient(handle, {
+          attentionSession: conversation,
+          workspaceContext: conversation === COMMUNITY_SESSION ? {} : context,
           signal,
           callSignal: signal,
+          ...(workSignal &&
+            normalCompletionReason && { normalCompletionReason }),
           // Operation-backed tools need a native call. A forwarded turn's
           // session runs outside `sessions`, so it gets neither.
           ...(turn && { check: turn, nativeCall: turn }),

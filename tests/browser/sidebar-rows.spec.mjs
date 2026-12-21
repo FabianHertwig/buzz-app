@@ -1,6 +1,7 @@
 import { test as appTest } from "./fixture.mjs";
 import { expect } from "./playwright-test.mjs";
 import {
+  clickSidebarHeadingAction,
   openPage,
   openSettings,
   closeSettings,
@@ -23,7 +24,7 @@ appTest.use({
 // Real menu hit targets and encrypted preference readback survive a full reload.
 appTest(
   "plugins decorate live rows and persist a custom section sort",
-  async ({ page, app }, testInfo) => {
+  async ({ page, app }) => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
     const section = page.locator('[data-sidebar-section="channels"]');
@@ -37,9 +38,6 @@ appTest(
         )
         .toEqual(ids);
     await expectOrder(["alpha", "beta", "gamma"]);
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-rows-before.png"),
-    });
     await openSettings(page);
     await selectSettingsSection(page, "Manage plugins");
     await setPluginEnabled(page, "Host row fixture", true);
@@ -55,9 +53,6 @@ appTest(
       options.getByRole("menuitemcheckbox", { name: "Beta first" }),
     ).toBeVisible();
     await animationsSettled(options, { subtree: true });
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-rows-sort-menu.png"),
-    });
     const saved = page.waitForResponse("**/sidebar-sort");
     await options.getByRole("menuitemradio", { name: "Reverse name" }).click();
     const response = await saved;
@@ -71,9 +66,6 @@ appTest(
     await expect(betaFirst).toHaveAttribute("aria-checked", "true");
     await expectOrder(["beta", "gamma", "alpha"]);
     await animationsSettled(options, { subtree: true });
-    await page.screenshot({
-      path: testInfo.outputPath("sidebar-rows-sort-menu-stacked.png"),
-    });
     await closeMenus(page);
     await page.reload();
     await expectOrder(["beta", "gamma", "alpha"]);
@@ -106,9 +98,6 @@ appTest(
       if ((await toggle.getAttribute("aria-label"))?.startsWith("Show"))
         await toggle.click();
       await expect(beta).toBeVisible();
-      await page.screenshot({
-        path: testInfo.outputPath(`sidebar-rows-after-${width}-${mode}.png`),
-      });
     }
     await openSettings(page);
     await selectSettingsSection(page, "Manage plugins");
@@ -126,7 +115,7 @@ appTest.describe("ordinary Solo rows", () => {
   // its menu hit target and keyboard focus, rather than a substitute component.
   appTest(
     "decorates the complete Solo entry without replacing its host interactions",
-    async ({ page, app }, info) => {
+    async ({ page, app }) => {
       await page.goto(app.origin);
       await openPage(page, "Messages");
       const row = page.locator('[data-solo-destination-id="beta"]');
@@ -180,9 +169,6 @@ appTest.describe("ordinary Solo rows", () => {
         await expect(row).toBeVisible();
         await row.click({ button: "right" });
         await expect(actions).toBeVisible();
-        await page.screenshot({
-          path: info.outputPath(`solo-plugin-row-${width}-${mode}.png`),
-        });
         await page.keyboard.press("Escape");
         await expect(row).toBeFocused();
       }
@@ -192,6 +178,227 @@ appTest.describe("ordinary Solo rows", () => {
       await closeSettings(page);
       await expect(decorated).toHaveCount(0);
       await expect(row).toBeAttached();
+    },
+  );
+});
+
+// Browser seam: Base UI nested submenu focus handoff across ArrowRight,
+// ArrowLeft and Enter in real Chromium and WebKit.
+appTest(
+  "nested row menu submenus preserve keyboard focus and cascade direction in row and header menus",
+  async ({ page, app }) => {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    const section = page.locator('[data-sidebar-section="channels"]');
+    await openSettings(page);
+    await selectSettingsSection(page, "Manage plugins");
+    await setPluginEnabled(page, "Host row fixture", true);
+    await closeSettings(page);
+    const decorated = section.locator('[data-plugin-row="decorated"]');
+    const beta = decorated.locator('[data-channel-id="beta"]');
+    await expect(beta).toBeVisible();
+    await beta.click();
+    await expect(beta).toHaveAttribute("aria-current", "page");
+
+    const openNestedAndCheck = async (
+      origin,
+      actionName,
+      expectedValue,
+      expectedSide,
+    ) => {
+      const exportPopup = page.getByRole("menu", {
+        name: "Export for Beta",
+        exact: true,
+      });
+      const formatsPopup = page.getByRole("menu", {
+        name: "Formats for Beta",
+        exact: true,
+      });
+      const exportTrigger = page.getByRole("menuitem", {
+        name: "Export",
+        exact: true,
+      });
+      const rootMenu = page.getByRole("menu").filter({ has: exportTrigger });
+      await expect(exportTrigger).toBeVisible();
+      await exportTrigger.focus();
+      await expect(exportTrigger).toBeFocused();
+      await page.keyboard.press("ArrowRight");
+      await expect(exportPopup).toBeVisible();
+      const formatsTrigger = exportPopup.getByRole("menuitem", {
+        name: "Formats",
+        exact: true,
+      });
+      await expect(formatsTrigger).toBeFocused();
+      await expect(
+        exportPopup.getByRole("menuitem", { name: "Summary", exact: true }),
+      ).toBeVisible();
+      await page.keyboard.press("ArrowRight");
+      await expect(formatsPopup).toBeVisible();
+      const textItem = formatsPopup.getByRole("menuitem", {
+        name: "Text file",
+        exact: true,
+      });
+      await expect(textItem).toBeFocused();
+      await expect(exportPopup).toHaveAttribute("data-side", expectedSide);
+      await expect(formatsPopup).toHaveAttribute("data-side", expectedSide);
+      await animationsSettled(exportPopup);
+      await animationsSettled(formatsPopup);
+      const [
+        rootBox,
+        exportTriggerBox,
+        exportBox,
+        formatsTriggerBox,
+        formatsBox,
+      ] = await Promise.all([
+        rootMenu.boundingBox(),
+        exportTrigger.boundingBox(),
+        exportPopup.boundingBox(),
+        formatsTrigger.boundingBox(),
+        formatsPopup.boundingBox(),
+      ]);
+      expect(rootBox).not.toBeNull();
+      expect(exportTriggerBox).not.toBeNull();
+      expect(exportBox).not.toBeNull();
+      expect(formatsTriggerBox).not.toBeNull();
+      expect(formatsBox).not.toBeNull();
+      if (expectedSide === "left") {
+        expect(exportBox.x + exportBox.width).toBeLessThanOrEqual(
+          exportTriggerBox.x,
+        );
+        expect(formatsBox.x + formatsBox.width).toBeLessThanOrEqual(
+          formatsTriggerBox.x,
+        );
+        expect(formatsBox.x + formatsBox.width).toBeLessThanOrEqual(rootBox.x);
+      } else {
+        expect(exportBox.x).toBeGreaterThanOrEqual(
+          exportTriggerBox.x + exportTriggerBox.width,
+        );
+        expect(formatsBox.x).toBeGreaterThanOrEqual(
+          formatsTriggerBox.x + formatsTriggerBox.width,
+        );
+        expect(formatsBox.x).toBeGreaterThanOrEqual(rootBox.x + rootBox.width);
+      }
+      await page.keyboard.press("ArrowLeft");
+      await expect(formatsPopup).toHaveCount(0);
+      await expect(formatsTrigger).toBeFocused();
+      await page.keyboard.press("ArrowLeft");
+      await expect(exportPopup).toHaveCount(0);
+      await expect(exportTrigger).toBeFocused();
+      await page.keyboard.press("ArrowRight");
+      await expect(exportPopup).toBeVisible();
+      await expect(formatsTrigger).toBeFocused();
+      await page.keyboard.press("ArrowRight");
+      await expect(formatsPopup).toBeVisible();
+      await expect(textItem).toBeFocused();
+      const target = formatsPopup.getByRole("menuitem", {
+        name: actionName,
+        exact: true,
+      });
+      await target.focus();
+      await expect(target).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("menu")).toHaveCount(0);
+      await expect(decorated).toHaveAttribute(
+        "data-plugin-row-exported",
+        expectedValue,
+      );
+      await expect(origin).toBeFocused();
+    };
+
+    await beta.focus();
+    await beta.press("Shift+F10");
+    await openNestedAndCheck(beta, "Calendar events", "beta:calendar", "right");
+
+    const headerActions = page.getByRole("button", {
+      name: "Channel actions",
+      exact: true,
+    });
+    await headerActions.click();
+    await openNestedAndCheck(headerActions, "Text file", "beta:text", "left");
+  },
+);
+
+appTest.describe("channel menu in a plugin page", () => {
+  appTest.use({
+    enabledPlugins: ["fixture.sidebar-rows", "fixture.page-placement"],
+  });
+
+  appTest(
+    "opens the Team menu even with its section collapsed",
+    async ({ page, app }) => {
+      await page.goto(app.origin);
+      await openPage(page, "Listed destination");
+      const trigger = page.getByRole("button", { name: "Saved channel" });
+      const section = page.locator('[data-sidebar-section="channels"]');
+      const beta = section.locator('[data-channel-id="beta"]');
+      const menu = page.getByRole("menu", {
+        name: "Actions for Beta",
+        exact: true,
+      });
+      const items = menu.getByRole("menuitem");
+      await beta.click({ button: "right" });
+      await expect(
+        menu.getByRole("menuitem", { name: "Export" }),
+      ).toBeVisible();
+      const expected = await items.allTextContents();
+      await page.keyboard.press("Escape");
+      await expect(menu).toHaveCount(0);
+      await section.locator("summary").first().click();
+      await expect(beta).toBeHidden();
+      const before = app.report.sidebarPublications?.length ?? 0;
+      await trigger.click({ button: "right" });
+      await expect(menu).toBeVisible();
+      await expect(items).toHaveText(expected);
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
+      await expect(
+        page.getByRole("heading", { name: "Listed destination" }),
+      ).toBeVisible();
+      await expect(beta).toBeHidden();
+      expect(app.report.sidebarPublications?.length ?? 0).toBe(before);
+      await trigger.press("Shift+F10");
+      await expect(items).toHaveText(expected);
+      await expect(
+        menu.getByRole("menuitem", { name: "Mark as unread", exact: true }),
+      ).toBeVisible();
+      await menu.getByRole("menuitem", { name: "Mute", exact: true }).click();
+      await expect(menu).toHaveCount(0);
+      await expect
+        .poll(() => app.report.sidebarPublications?.at(-1))
+        .toMatchObject({
+          coordinate: "channel-mutes",
+          blob: { channels: { beta: { muted: true } } },
+        });
+      await expect(trigger).toBeFocused();
+      await section.locator("summary").first().click();
+      await expect(beta).toBeVisible();
+      await clickSidebarHeadingAction(
+        page.getByRole("button", { name: "More actions for Team" }),
+      );
+      await page.getByRole("menuitem", { name: "Filter", exact: true }).click();
+      await page
+        .getByRole("menuitemradio", { name: "Unreads", exact: true })
+        .click();
+      await closeMenus(page);
+      await expect(beta).toBeHidden();
+      await trigger.press("ContextMenu");
+      await expect(
+        menu.getByRole("menuitem", { name: "Unmute", exact: true }),
+      ).toBeVisible();
+      await page.mouse.click(1200, 640);
+      await expect(menu).toHaveCount(0);
+      await expect(beta).toBeHidden();
+      await page.setViewportSize({ width: 390, height: 780 });
+      await page.evaluate(() =>
+        document.documentElement.setAttribute("data-color-mode", "dark"),
+      );
+      await settleShellToggle(page);
+      await trigger.click({ button: "right" });
+      await expect(
+        menu.getByRole("menuitem", { name: "Unmute", exact: true }),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
     },
   );
 });

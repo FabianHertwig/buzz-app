@@ -2,8 +2,8 @@ import {
   memo,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
-  useState,
   useSyncExternalStore,
 } from "react";
 import type { Contribution } from "../../plugins/contributions";
@@ -82,18 +82,22 @@ const OwnedAccessory = memo(function OwnedAccessory({
     current.current = props;
   });
   const canOpenThread = !!props.openThread;
-  const [commands, setCommands] =
-    useState<
-      Pick<ComposerAccessoryProps, "open" | "openThread" | "onFocusedRemoval">
-    >();
-  useLayoutEffect(() => {
-    let live = true;
-    const session = props.session;
+  // Made during render, so the accessory draws on its first render instead of
+  // after a second commit. A set works only between its commit and cleanup;
+  // a reveal after cleanup renders a fresh set, so retired ones stay retired.
+  const session = props.session;
+  const [generation, renew] = useReducer((count: number) => count + 1, 0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new generation replaces a retired set.
+  const { commands, lifetime } = useMemo(() => {
+    const lifetime = { live: false, retired: false };
     const active = () =>
-      live &&
+      lifetime.live &&
       registry.snapshot().includes(entry) &&
       current.current.session === session;
-    setCommands({
+    const commands: Pick<
+      ComposerAccessoryProps,
+      "open" | "openThread" | "onFocusedRemoval"
+    > = {
       open: (target) => active() && current.current.open(target),
       onFocusedRemoval: () => {
         if (active()) current.current.onFocusedRemoval?.();
@@ -101,11 +105,17 @@ const OwnedAccessory = memo(function OwnedAccessory({
       openThread: canOpenThread
         ? () => active() && (current.current.openThread?.() ?? false)
         : undefined,
-    });
-    return () => {
-      live = false;
     };
-  }, [entry, registry, props.session, canOpenThread]);
+    return { commands, lifetime };
+  }, [entry, registry, session, canOpenThread, generation]);
+  useLayoutEffect(() => {
+    if (lifetime.retired) return renew();
+    lifetime.live = true;
+    return () => {
+      lifetime.live = false;
+      lifetime.retired = true;
+    };
+  }, [lifetime]);
   // Availability is read during render, so it follows this render's host;
   // dispatch goes through the committed one. Both end when this mount retires.
   const retired = useRef(false);
@@ -124,9 +134,5 @@ const OwnedAccessory = memo(function OwnedAccessory({
     [registry, entry, hostCanOpen],
   );
   const Accessory = entry.component;
-  return commands ? (
-    <Accessory {...props} {...commands} canOpen={canOpen} />
-  ) : (
-    (props.renderMessageSummary?.() ?? null)
-  );
+  return <Accessory {...props} {...commands} canOpen={canOpen} />;
 });

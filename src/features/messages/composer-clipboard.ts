@@ -8,6 +8,7 @@ import { profileKey, profileTarget } from "../profiles/target";
 import { safeLinkUrl, scanMarkdown } from "../relay/message-content";
 import { foldName } from "../search/person-match";
 import { pastedHandles } from "./pasted-handles";
+import { unmentionableRanges } from "./pasted-mentions";
 import {
   composerSchema,
   projectComposerDocument,
@@ -25,14 +26,18 @@ import {
   spoilerDelimiter,
 } from "./selection-copy";
 
-/** The identity locator a whole source is: `[@Name](nostr:npub…)`. */
+/** The identity locator a whole source is: `[@Name](nostr:npub…)`, or
+ * `[@.Name](…)` for a name given without notifying them. */
 export function identityLink(
   source: string,
-): { pubkey: string; name: string } | undefined {
+): { pubkey: string; name: string; quiet?: true } | undefined {
   const link = markdownLink(source);
   const pubkey = link && profileKey(link.href);
-  const name = link?.label.replace(/^@/, "");
-  return pubkey && name ? { pubkey, name } : undefined;
+  const quiet = !!link?.label.startsWith("@.");
+  const name = link?.label.replace(quiet ? /^@\./ : /^@/, "");
+  return pubkey && name
+    ? { pubkey, name, ...(quiet ? { quiet: true as const } : {}) }
+    : undefined;
 }
 
 /** Read labels with Markdown semantics, including escapes and entities. */
@@ -109,6 +114,12 @@ const serializer = new DOMSerializer(
     list_item: () => ["li", 0],
     hard_break: () => ["br"],
     token: (node) => {
+      // A quiet name keeps its identity for this app's paste, which restores
+      // it as a quiet name rather than promoting the link to a recipient.
+      const quiet = node.attrs.reference;
+      const href = quiet && profileTarget(quiet.pubkey);
+      if (href)
+        return ["a", { href, "data-buzz-quiet": "" }, `@.${quiet.name}`];
       const link = tokenLink(node);
       return link
         ? ["a", { href: link.href }, link.label]
@@ -130,6 +141,9 @@ function humanised(node: EditorNode): EditorNode {
   if (node.type.name === "token") {
     if (node.attrs.semantic)
       return composerSchema.text(node.attrs.source, node.marks);
+    // A quiet name pastes back as one, as a typed `@.Name` does.
+    if (node.attrs.reference)
+      return composerSchema.text(`@.${node.attrs.reference.name}`, node.marks);
     const link = node.attrs.recipient ? undefined : tokenLink(node);
     const buzz = link && parseBuzzLink(link.href);
     return link &&
@@ -246,6 +260,7 @@ export function buzzCopyDocument(
   html: string,
   mode: ComposerMarkdownMode = "chat",
   renderImages = false,
+  quiet = true,
 ): EditorNode | undefined {
   if (!html.includes("data-buzz-copy")) return;
   const copy = new DOMParser()
@@ -253,7 +268,11 @@ export function buzzCopyDocument(
     .querySelector("[data-buzz-copy]");
   return (
     (copy &&
-      sourced(copyDocument(copy, undefined, mode), mode, renderImages)) ??
+      sourced(
+        copyDocument(copy, undefined, mode, quiet),
+        mode,
+        renderImages,
+      )) ??
     undefined
   );
 }
@@ -301,6 +320,7 @@ function sourced(
     )
       return parsed.firstChild;
   }
+  if (node.attrs.reference) return node;
   // The schema refuses empty text nodes; a leaf without text contributes none.
   if (node.isLeaf)
     return node.textContent
@@ -810,6 +830,245 @@ function externalClipboardBody(html: string, plain?: string) {
     }
   }
   return { body, hadProtectedMarkup };
+}
+
+type TableGrid = (HTMLTableCellElement | undefined)[][];
+
+/** Larger tables paste as their copied text. Each cell takes a full Markdown
+ * round trip, and a cut-off table would silently drop what was copied. */
+export const PASTED_TABLE_CELLS = 1000;
+
+/** A clipboard that is exactly one HTML table, as a GFM table whose first row
+ * is the header, converted best effort. The plain flavor is what the source
+ * showed, so a cell keeps its inline formatting and web links only when it
+ * shows its plain field and mentions the same handles, and pastes that field
+ * otherwise. CSS-hidden text, or formatting that splits or hides a handle,
+ * costs only its own cell. Header cells are bold. */
+export function externalTableMarkdown(
+  html: string,
+  plain?: string,
+  maxLength = Infinity,
+): string | undefined {
+  if (!plain) return;
+  const copied = copiedTable(html, plain, maxLength);
+  if (!copied) return;
+  const { table, rows, fields } = copied;
+  keepOnlyWebLinks(table);
+  // A cell is one line, and a link label would join the words across a break.
+  for (const br of table.querySelectorAll("br")) br.replaceWith(" ");
+  emboldenHeaders(rows);
+  const markdown = gfmTable(
+    rows.map((row, r) =>
+      row.map((cell, i) => pastedCell(cell, fields[r]?.[i])),
+    ),
+  );
+  // Cells are matched best effort, but never so that the paste mentions
+  // someone the copied text didn't.
+  return mentionsOnly(markdown, plain) ? markdown : undefined;
+}
+
+function mentionsOnly(markdown: string, plain: string): boolean {
+  const copied = new Set(mentionedNames(plain));
+  return mentionedNames(markdown).every((name) => copied.has(name));
+}
+
+/** Handles the composer can offer as mentions in this Markdown source. */
+function mentionedNames(text: string): string[] {
+  const blocked = unmentionableRanges(text);
+  if (!blocked) return [];
+  return pastedHandles(text)
+    .filter(({ start, end }) =>
+      blocked.every((range) => end <= range.start || start >= range.end),
+    )
+    .map(({ name }) => name);
+}
+
+function gfmTable(cells: string[][]): string {
+  const line = (row: string[]) => `| ${row.join(" | ")} |`;
+  const [header = [], ...records] = cells;
+  return [
+    line(header),
+    `|${" --- |".repeat(header.length)}`,
+    ...records.map(line),
+  ].join("\n");
+}
+
+/** A cell's formatted source when it shows `field` and mentions the same
+ * handles, or else `field` as text. Formatting can split a handle, as in
+ * `@Robin**son**`, or hide one, as in `**@Robin**`. */
+function pastedCell(cell: Element | undefined, field = ""): string {
+  const markdown = cell ? tableCellMarkdown(cell) : "";
+  const shown = ink(cell?.textContent);
+  const text = copiedText(shown, field);
+  return shown === ink(text) && handles(markdown) === handles(text)
+    ? markdown
+    : cellSource(text);
+}
+
+/** A web page's plain text can quote a cell literally, which reads as TSV, so
+ * the field is quoted again when only that matches what the cell shows. */
+function copiedText(shown: string, field: string): string {
+  const quoted = `"${field.replaceAll('"', '""')}"`;
+  return shown !== ink(field) && shown === ink(quoted) ? quoted : field;
+}
+
+function handles(text: string): string {
+  return pastedHandles(text)
+    .map(({ name }) => name)
+    .join("\n");
+}
+
+/** Text without whitespace, which cells and the plain flavor space differently. */
+function ink(text?: string | null): string {
+  return (text ?? "").replace(/\s+/g, "");
+}
+
+/** Text with each whitespace run read as one space, as a table cell shows it. */
+function words(text = ""): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function hasText(texts: string[]): boolean {
+  return texts.some((text) => text.trim());
+}
+
+/** The clipboard's only table, its rows and each cell's plain field, when it
+ * can fit and the flavors agree. */
+function copiedTable(html: string, plain: string, maxLength: number) {
+  if (!/<table\b/i.test(html)) return;
+  const { body } = externalClipboardBody(html, plain);
+  const [table, ...nested] = body.querySelectorAll<HTMLTableElement>("table");
+  const rows = table && !nested.length ? gfmRows(table) : undefined;
+  if (!table || !rows) return;
+  if (leastSourceLength(rows, plain) > maxLength) return;
+  const fields = plainFields(rows, plain);
+  return fields && { table, rows, fields };
+}
+
+/** Each cell's field of the plain flavor. Rows with text take its nonblank
+ * lines in order, since browsers may put a blank line between rows. A cell
+ * with a line break spreads its row over several lines, and one with a tab
+ * over extra fields; when the flavor still holds exactly the cells' text, each
+ * cell is its own field. Otherwise the flavors disagree, as when text sits
+ * outside the table, and nothing is converted. */
+function plainFields(rows: TableGrid, plain: string): string[][] | undefined {
+  const lines = tsvRows(plain).filter(hasText);
+  const filled = rows.map((row) =>
+    hasText(row.map((cell) => cell?.textContent ?? "")),
+  );
+  const width = rows[0]?.length ?? 0;
+  const grid = lines.every((fields) => fields.length <= width);
+  if (grid && lines.length === filled.filter(Boolean).length) {
+    let line = 0;
+    return filled.map((has) => (has ? (lines[line++] ?? []) : []));
+  }
+  const texts = rows.map((row) =>
+    row.map((cell) => (cell ? serializeNode(cell, "text") : "")),
+  );
+  // Without per-cell fields, the handles are checked across the whole table.
+  const cells = texts.flat().join("\n");
+  return ink(plain) === ink(cells) && handles(plain) === handles(cells)
+    ? texts
+    : undefined;
+}
+
+/** Every visible character and each cell's pipe and spaces reach the source,
+ * so a table longer than this can never fit and isn't worth serializing. */
+function leastSourceLength(rows: TableGrid, plain: string): number {
+  const width = rows[0]?.length ?? 0;
+  // TSV quotes are dropped, so they don't count.
+  return plain.replace(/[\s"]/g, "").length + rows.length * (3 * width + 1);
+}
+
+/** Rows padded to one width. Merged cells have no GFM form, and a lone row or
+ * column reads better as the plain paste. Sizes are checked before any cell is
+ * read. */
+function gfmRows(table: HTMLTableElement): TableGrid | undefined {
+  // Counted without `table.rows`, which can spread every row onto the stack.
+  const count = table.querySelectorAll("tr").length;
+  if (count < 2 || count * 2 > PASTED_TABLE_CELLS) return;
+  const { rows } = table;
+  let width = 0;
+  for (const row of rows) width = Math.max(width, row.cells.length);
+  if (width < 2 || count * width > PASTED_TABLE_CELLS) return;
+  const grid = Array.from(rows, (row) =>
+    Array.from({ length: width }, (_, i) => row.cells[i]),
+  );
+  return grid.some((cells) => cells.some(merged)) ? undefined : grid;
+}
+
+/** A rowspan of 0 also merges, down to the end of its row group. */
+function merged(cell: HTMLTableCellElement | undefined): boolean {
+  return !!cell && (cell.rowSpan !== 1 || cell.colSpan !== 1);
+}
+
+/** Spreadsheet TSV: a quoted field can hold tabs, line breaks and doubled
+ * quotes. Every field is followed by a tab, a line break or the end; text that
+ * doesn't parse gives no rows, rather than the rows before it. */
+function tsvRows(text: string): string[][] {
+  const field = /(?:"((?:[^"]|"")*)"|([^\t\r\n]*))(\t|\r?\n|$)/gy;
+  let row: string[] = [];
+  const rows = [row];
+  for (const [, quoted, bare = "", end] of text
+    .replace(/\r?\n$/, "")
+    .matchAll(field)) {
+    row.push(quoted === undefined ? bare : quoted.replace(/""/g, '"'));
+    if (!end) return rows;
+    if (end === "\t") continue;
+    row = [];
+    rows.push(row);
+  }
+  return [];
+}
+
+/** Bold the `th` cells, wherever the source put them, or else the first row
+ * that GFM makes the header. Bold already inside a header would nest. */
+function emboldenHeaders(rows: TableGrid) {
+  const marked = rows.flat().filter((cell) => cell?.tagName === "TH");
+  for (const cell of marked.length ? marked : (rows[0] ?? [])) {
+    if (!cell?.textContent?.trim()) continue;
+    for (const bold of cell.querySelectorAll("b, strong"))
+      bold.replaceWith(...bold.childNodes);
+    const strong = cell.ownerDocument.createElement("strong");
+    strong.append(...cell.childNodes);
+    cell.append(strong);
+  }
+}
+
+/** Strip every attribute but a safe web `href`, so markup the copy serializer
+ * reads as Buzz metadata (identity, spoilers, source tokens) is never trusted. */
+function keepOnlyWebLinks(table: Element) {
+  for (const element of table.querySelectorAll("*")) {
+    const href = linkTarget(element);
+    for (const attribute of [...element.attributes])
+      element.removeAttribute(attribute.name);
+    if (href) element.setAttribute("href", href);
+  }
+}
+
+/** A link's safe web target, when its label has something to see. */
+function linkTarget(element: Element): string | undefined {
+  if (!(element instanceof HTMLAnchorElement)) return;
+  if (!/[^\s\p{Cf}⠀]/u.test(element.textContent ?? "")) return;
+  return safeLinkUrl(element.getAttribute("href") ?? "");
+}
+
+/** Images became their alt text, so outside code `![label](` can only be a
+ * `!` before a link, which would read as image syntax. Code is literal. */
+function tableCellMarkdown(cell: Element): string {
+  return cellSource(serializeNode(cell, "markdown")).replace(
+    /(`+)[\s\S]*?(?<!`)\1(?!`)|!(?=\[[^\]]*\]\()/g,
+    (match) => (match === "!" ? "\\!" : match),
+  );
+}
+
+/** One GFM cell is one line, and an unescaped pipe would end it early. Each
+ * backslash run is matched once, since an unanchored run before `|` would
+ * rescan the rest of a long run at every position. */
+function cellSource(text: string): string {
+  return words(text).replace(/\\+\|?|\|/g, (run) =>
+    run.endsWith("|") && run.length % 2 ? `${run.slice(0, -1)}\\|` : run,
+  );
 }
 
 /** External HTML contributes web links, never Buzz identity metadata or styling. */

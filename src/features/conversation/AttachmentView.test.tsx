@@ -4,8 +4,13 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import type { Contribution, MatchOrder } from "../../plugins/contributions";
 import type { Attachment } from "../relay/contracts";
-import { AttachmentView } from "./AttachmentView";
-import type { AttachmentRenderer, ContributionReader } from "./contracts";
+import { AttachmentView, attachmentSlot } from "./AttachmentView";
+import type {
+  AttachmentRenderer,
+  AttachmentRendererProps,
+  CardSizes,
+  ContributionReader,
+} from "./contracts";
 
 afterEach(cleanup);
 
@@ -92,31 +97,66 @@ it("keeps the host card when nothing matches", () => {
   expect(screen.getByText("host card")).toBeInTheDocument();
 });
 
-it("tells only a renderer that sets rail, drawn in a rail, which slot it gets", () => {
-  const sized = (key: string, rail: boolean) =>
+it("gives every renderer drawn in a rail its slot, whether or not it sets the deprecated rail, and honours its sizes", () => {
+  const sized = (key: string, sizes?: () => CardSizes, rail = false) =>
     Object.freeze({
       ...renderer(key),
       ...(rail ? { rail: true as const } : {}),
-      component: ({ size }: { size?: "small" | undefined }) => (
+      ...(sizes ? { sizes } : {}),
+      component: ({ size }: AttachmentRendererProps) => (
         <span>
           {key} {size ?? "own size"}
         </span>
       ),
     });
-  const draw = (entry: Contribution<AttachmentRenderer>, rail: boolean) =>
+  const draw = (entry: Contribution<AttachmentRenderer>, rail = true) =>
     render(
       <AttachmentView
         rail={rail}
+        placement="composer"
         registry={reader([entry])}
         attachment={markdown}
         source="https://relay.test/media/notes.md"
         fallback={<span>host card</span>}
       />,
     );
-  draw(sized("a.slotted/file", true), true);
-  draw(sized("b.listed/file", true), false);
-  draw(sized("c.free/file", false), true);
+  const either = () =>
+    ({ small: true, large: { aspect: 1 }, prefer: "large" }) as const;
+  const largeOnly = () => ({ large: { aspect: 1 } });
+  draw(sized("a.slotted/file", undefined, true));
+  draw(sized("b.listed/file"), false);
+  draw(sized("c.free/file"));
+  // A row of its own, such as the composer's, has no large slot.
+  draw(sized("f.either/file", either));
+  draw(sized("g.large/file", largeOnly));
   expect(screen.getByText("a.slotted/file small")).toBeInTheDocument();
   expect(screen.getByText("b.listed/file own size")).toBeInTheDocument();
-  expect(screen.getByText("c.free/file own size")).toBeInTheDocument();
+  expect(screen.getByText("c.free/file small")).toBeInTheDocument();
+  expect(screen.getByText("f.either/file small")).toBeInTheDocument();
+  expect(screen.getByText("host card")).toBeInTheDocument();
+  expect(
+    [...document.querySelectorAll("[data-rail-slot]")].map(
+      (slot) => slot.textContent,
+    ),
+  ).toEqual([
+    "a.slotted/file small",
+    "c.free/file small",
+    "f.either/file small",
+  ]);
+});
+
+it("asks sizes again for a file that shares a URL under another type", () => {
+  const typed = Object.freeze({
+    ...renderer("h.typed/file"),
+    sizes: ({ mime }: { mime?: string | undefined }) =>
+      mime === "text/markdown"
+        ? { large: { aspect: 1 } }
+        : { small: true as const },
+  });
+  expect(
+    attachmentSlot([typed], { ...markdown, mime: "text/markdown" }),
+  ).toEqual({ large: 1 });
+  expect(attachmentSlot([typed], { ...markdown, mime: "text/plain" })).toBe(
+    "small",
+  );
 });

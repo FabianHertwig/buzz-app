@@ -20,6 +20,7 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     left.channelId === right.channelId &&
     left.delivery === right.delivery &&
     left.deliveryError === right.deliveryError &&
+    left.deliveryNoticeOnError === right.deliveryNoticeOnError &&
     left.authorId === right.authorId &&
     left.signerId === right.signerId &&
     left.workflowOwnerId === right.workflowOwnerId &&

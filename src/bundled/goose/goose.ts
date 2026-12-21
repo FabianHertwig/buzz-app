@@ -472,6 +472,7 @@ export const GooseProcess = {
       serve?: ServeMcp;
       protected?: boolean;
       signal?: AbortSignal;
+      makeRoom?: HostProcessOptions["makeRoom"];
       onProcess?: (goose: AcpProcess) => void;
       agent?: Readonly<{ pubkey: string; relay: string }>;
       /** Native-held secrets: a local agent's own launch asks for

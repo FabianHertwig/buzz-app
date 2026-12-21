@@ -14,8 +14,9 @@ import {
   relayRejection,
   UPLOAD_MAX_BYTES,
   UPLOAD_TIMEOUT_MS,
+  type UploadUsage,
 } from "./attachment-limits.ts";
-export { UPLOAD_MAX_BYTES, UPLOAD_TIMEOUT_MS };
+export { UPLOAD_MAX_BYTES, UPLOAD_TIMEOUT_MS, type UploadUsage };
 export type UploadedAttachment = Readonly<{
   name: string;
   url: string;
@@ -48,11 +49,14 @@ export type AttachmentUpload = (
   file: File,
   signal: AbortSignal,
   progress?: UploadProgress,
+  usage?: UploadUsage,
 ) => Promise<UploadedAttachment>;
 export const UPLOAD_FAILURES = {
   unavailable: "Uploads are unavailable on this connection.",
   size: "File exceeds the supported limit: images 50 MiB, GIFs 10 MiB, documents 100 MiB, videos 500 MiB. The relay may enforce a lower limit.",
   image: "Image conversion failed. This HEIC/HEIF photo could not be prepared.",
+  broken_ffmpeg:
+    "FFmpeg could not start. Reinstall FFmpeg and retry the upload.",
   ffmpeg:
     "Media conversion requires ffmpeg on this computer (version 8 or newer for HEIC images). Install or update it, then restart the app.",
   io: "Media preparation could not access upload storage. Retry, or restart Buzz if it keeps failing.",
@@ -237,11 +241,14 @@ export function brokerUpload(
   send: typeof fetch = fetch,
 ): AttachmentUpload {
   return hostUpload(
-    (file, signal) =>
+    (file, signal, _progress, usage) =>
       send(`${endpoint}/upload`, {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": file.type || "application/octet-stream" },
+        headers: {
+          "Content-Type": file.type || "application/octet-stream",
+          ...(usage ? { "X-Buzz-Upload-Usage": usage } : {}),
+        },
         body: file,
         signal,
       }),
@@ -257,11 +264,12 @@ export function hostUpload(
     file: File,
     signal: AbortSignal,
     progress?: UploadProgress,
+    usage?: UploadUsage,
   ) => Promise<Response>,
   origin: string,
   prepare?: (file: File, signal: AbortSignal) => Promise<File>,
 ): AttachmentUpload {
-  return async (file, signal, progress) => {
+  return async (file, signal, progress, usage) => {
     signal.throwIfAborted();
     if (!file.size || file.size > UPLOAD_MAX_BYTES)
       throw new UploadError("size");
@@ -271,7 +279,7 @@ export function hostUpload(
       signal,
       AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     ]);
-    const response = await send(file, bounded, progress);
+    const response = await send(file, bounded, progress, usage);
     bounded.throwIfAborted();
     const body = await readUploadResponse(response);
     bounded.throwIfAborted();
@@ -316,7 +324,10 @@ export async function readUploadResponse(response: Response): Promise<unknown> {
       /* A relay error body is `{ error }` or plain text. */
     }
     throw new UploadError(
-      typeof code === "string" && Object.hasOwn(UPLOAD_FAILURES, code)
+      typeof code === "string" &&
+        code !== "broken_ffmpeg" &&
+        code !== "ffmpeg" &&
+        Object.hasOwn(UPLOAD_FAILURES, code)
         ? (code as UploadCode)
         : // The relay's own content rejections (the broker maps these the same way).
           [400, 415, 422].includes(response.status)

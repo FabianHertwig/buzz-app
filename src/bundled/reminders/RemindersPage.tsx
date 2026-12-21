@@ -43,6 +43,7 @@ import {
   ChatCircleIcon,
   CheckIcon,
   DotsThreeIcon,
+  TrashIcon,
   XIcon,
 } from "../../shared/design-system/icons/index";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
@@ -53,6 +54,10 @@ import { InlineHeader } from "../../shared/design-system/ui/Header";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { Tabs } from "../../shared/design-system/ui/Tabs";
+import {
+  useToastDismiss,
+  useToastNotification,
+} from "../../shared/design-system/ui/Toast";
 import {
   MenuIcon,
   MenuNote,
@@ -74,6 +79,7 @@ import {
   DEFAULT_LABELS,
   PREVIEW_LIMIT,
   TIME_PRESETS,
+  closedRecordIds,
   dueDateLabel,
   dueLabel,
   isDisplayable,
@@ -94,6 +100,9 @@ import { avatarMedia } from "../../shared/avatar-source";
 import { channelText } from "../../features/channels/channel-icon";
 
 type Clock = { subscribe(listener: () => void): () => void; read(): number };
+
+const itemCount = (count: number) =>
+  `${count} ${count === 1 ? "item" : "items"}`;
 
 export function RemindersPage({
   relay,
@@ -348,6 +357,100 @@ function ReminderSections({
   const { channels } = useChannelRoster(session.channels);
   const profiles = useProfiles(session, authorIds);
   const name = useIdentityNames(session.names);
+  const notify = useToastNotification();
+  const dismissToast = useToastDismiss();
+  const selectedTab = () =>
+    toolbar.current?.querySelector<HTMLElement>(
+      '[role="tab"][aria-selected="true"]',
+    ) ?? undefined;
+  // A delete waits out Undo's window in `reminders`, so leaving the page
+  // doesn't cancel it. The window's end closes the toast: the toast's own
+  // countdown pauses on hover, so it can't be what sends the delete.
+  function remove(rowIds: readonly string[], title: string) {
+    const ids = closedRecordIds(reminders.snapshot().reminders, rowIds);
+    if (!ids.length) return;
+    let toast: string | undefined;
+    let ended = false;
+    // The store's window: 15 seconds.
+    const hold = reminders.scheduleRemoval(ids, {
+      onCommit: () => {
+        ended = true;
+        if (toast !== undefined) dismissToast(toast);
+      },
+    });
+    if (!ended)
+      toast = notify(title, "success", {
+        label: "Undo",
+        onClick: () => hold.undo(),
+        // Closing the toast sends the delete now.
+        onDismiss: () => hold.commitNow(),
+        timeout: Infinity,
+      });
+    watch(hold);
+  }
+  function watch(hold: ReturnType<Reminders["scheduleRemoval"]>) {
+    void hold.done.then(({ failed }) => {
+      if (failed.length) reportFailure(failed);
+    });
+  }
+  // Failed items are back in the list. Count rows, as Clear does: a message's
+  // records come back as one row.
+  function reportFailure(failed: readonly string[]) {
+    const items = reminders.snapshot().reminders;
+    const rows = new Set(
+      failed.map(
+        (id) => items.find((item) => item.id === id)?.target?.eventId ?? id,
+      ),
+    ).size;
+    notify(`Couldn't delete ${itemCount(rows)}`, "error", {
+      label: "Try again",
+      onClick: () => {
+        // Leave out any the user brought back meanwhile.
+        const again = failed.filter((id) =>
+          reminders
+            .snapshot()
+            .reminders.some(
+              (item) => item.id === id && item.status !== "pending",
+            ),
+        );
+        if (again.length)
+          watch(reminders.scheduleRemoval(again, { delayMs: 0 }));
+      },
+      timeout: Infinity,
+    });
+  }
+  // Delete takes its row away, menu trigger and all. Focus moves to the next
+  // row's More actions, else the previous row's, else the selected tab.
+  const deleteRow = (reminder: Reminder, trigger: HTMLElement | null) => {
+    const row = trigger?.closest("li");
+    const rows = row?.parentElement
+      ? Array.from(row.parentElement.children)
+      : [];
+    const at = row ? rows.indexOf(row) : -1;
+    const next = [
+      ...rows.slice(at + 1),
+      ...rows.slice(0, Math.max(at, 0)).reverse(),
+    ]
+      .filter((item) => !item.closest("[inert]"))
+      .map((item) =>
+        item.querySelector<HTMLElement>(
+          '[data-row-more]:not(:disabled):not([aria-disabled="true"])',
+        ),
+      )
+      .find((item) => item !== null);
+    remove([reminder.id], "Item deleted");
+    // Read when the menu closes: a row that left meanwhile can't take focus.
+    return () =>
+      next?.isConnected && !next.closest("[inert]") ? next : selectedTab();
+  };
+  const deleteAll = () => {
+    remove(
+      all.map((item) => item.id),
+      `Deleted ${itemCount(all.length)}`,
+    );
+    // The button leaves with the rows.
+    selectedTab()?.focus();
+  };
   const row = (reminder: Reminder) => {
     const target = reminder.target;
     const channel = target?.channelId
@@ -402,6 +505,11 @@ function ReminderSections({
         openConversation={
           open && target?.channelId ? () => open(reminder, true) : undefined
         }
+        onDelete={
+          reminder.status === "pending"
+            ? undefined
+            : (trigger) => deleteRow(reminder, trigger)
+        }
         run={run}
       />
     );
@@ -422,8 +530,9 @@ function ReminderSections({
               value: item.value,
               label: item.label,
               ...(item.dot ? { icon: <LabelDot label={item.dot} /> } : {}),
-              // Completed only grows, so it shows no count. The space keeps
-              // the count apart from the label when read aloud.
+              // Completed shows its count in its heading, beside the button
+              // that deletes everything it counts, so the tab leaves it out.
+              // The space keeps the count apart from the label when read aloud.
               ...(item.value !== "completed"
                 ? {
                     trailing: (
@@ -476,18 +585,26 @@ function ReminderSections({
                   aria-label={group.label}
                   className={styles.group}
                 >
-                  {filter !== "completed" && (
-                    <InlineHeader
-                      title={
-                        <span className={styles.groupHeading}>
-                          {group.label}
-                          <span className="text-caption text-subtle">
-                            {group.reminders.length}
-                          </span>
+                  <InlineHeader
+                    title={
+                      <span className={styles.groupHeading}>
+                        {group.label}
+                        <span className="text-caption text-subtle">
+                          {group.reminders.length}
                         </span>
-                      }
-                    />
-                  )}
+                      </span>
+                    }
+                    actions={
+                      // In the heading, not beside the tabs: there it would
+                      // crowd them, and appear under the pointer that chose
+                      // Completed.
+                      filter === "completed" && (
+                        <Button size="sm" variant="ghost" onClick={deleteAll}>
+                          Delete all
+                        </Button>
+                      )
+                    }
+                  />
                   <ul className={styles.list}>
                     <AnimatePresence initial={false} mode="popLayout" propagate>
                       {group.reminders.map(row)}
@@ -516,7 +633,7 @@ function emptyCopy(
 ) {
   if (filter === "completed")
     return {
-      title: "Nothing completed yet",
+      title: "No completed items",
       description: "Items you mark done or dismiss show here.",
     };
   const label = DEFAULT_LABELS.find((item) => item.id === filter);
@@ -562,6 +679,7 @@ function ReminderRow({
   avatar,
   open,
   openConversation,
+  onDelete,
   run,
 }: {
   ref?: Ref<HTMLLIElement>;
@@ -574,9 +692,17 @@ function ReminderRow({
   avatar: ReactElement;
   open: (() => void) | undefined;
   openConversation: (() => void) | undefined;
+  /** Deletes a done or dismissed item; returns where its menu then focuses. */
+  onDelete:
+    | ((trigger: HTMLElement | null) => () => HTMLElement | undefined)
+    | undefined;
   run(action: Promise<unknown>): void;
 }) {
   const id = useId();
+  const more = useRef<HTMLButtonElement>(null);
+  const deleted = useRef<(() => HTMLElement | undefined) | undefined>(
+    undefined,
+  );
   const [busy, setBusy] = useState(false);
   const present = useIsPresent();
   const update = (action: () => Promise<unknown>) => {
@@ -744,7 +870,6 @@ function ReminderRow({
       exit={{ opacity: 0 }}
       className={styles.row}
       data-status={reminder.status}
-      inert={!present || undefined}
       aria-hidden={!present || undefined}
     >
       {fullDue && (
@@ -862,6 +987,8 @@ function ReminderRow({
             <MenuTrigger
               render={
                 <IconButton
+                  ref={more}
+                  data-row-more=""
                   hint="familiar"
                   disabled={busy}
                   aria-label={`More actions: ${sender}`}
@@ -870,7 +997,14 @@ function ReminderRow({
                 />
               }
             />
-            <MenuPopup align="end">
+            <MenuPopup
+              align="end"
+              finalFocus={() => {
+                const target = deleted.current?.();
+                deleted.current = undefined;
+                return target ?? true;
+              }}
+            >
               <MenuNote>
                 {[sender, context].filter(Boolean).join(" · ")}
               </MenuNote>
@@ -909,6 +1043,20 @@ function ReminderRow({
                     <XIcon size={16} />
                   </MenuIcon>
                   Dismiss
+                </MenuItem>
+              )}
+              {onDelete && (
+                <MenuItem
+                  tone="danger"
+                  disabled={busy}
+                  onClick={() => {
+                    deleted.current = onDelete(more.current);
+                  }}
+                >
+                  <MenuIcon>
+                    <TrashIcon size={16} />
+                  </MenuIcon>
+                  Delete
                 </MenuItem>
               )}
             </MenuPopup>

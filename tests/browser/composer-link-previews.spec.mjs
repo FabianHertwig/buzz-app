@@ -39,7 +39,33 @@ test("a draft's link previews share one row and never push the input or Send out
   await expect(cards.last()).toBeInViewport({ ratio: 1 });
   expect(await inView(composer)).toBe(true);
   expect(await inView(send)).toBe(true);
-  await page.screenshot({ path: test.info().outputPath("row.png") });
+});
+
+test("a long draft with a link preview in a short window keeps the toolbar in view", async ({
+  page,
+  app,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 400 });
+  await open(page, app);
+  const composer = page.getByRole("textbox", {
+    name: "Message #Alpha",
+    exact: true,
+  });
+  await composer.click();
+  await composer.pressSequentially("https://pages.example/1 ");
+  await expect(
+    page.locator("[data-link-previews] [data-page-card]"),
+  ).toHaveCount(1);
+  await composer.evaluate((element, text) => {
+    element.focus();
+    document.execCommand("insertText", false, text);
+  }, "long text ".repeat(600));
+  await expect(composer).toContainText("long text long text");
+  const form = page.locator("form[data-message-composer]");
+  expect(await inView(form)).toBe(true);
+  expect(await inView(page.getByRole("button", { name: "Send message" }))).toBe(
+    true,
+  );
 });
 
 test("removing a draft labeled link's preview keeps its label", async ({

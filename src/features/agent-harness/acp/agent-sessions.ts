@@ -41,8 +41,9 @@ const signedOut = (result: Settled, generation?: Generation): Settled =>
 
 /** A conversation's session closes after this long without a message. */
 export const IDLE_MS = 15 * 60_000;
-/** The most MCP servers the pool's sessions hold at once, below the host's 64
- * for every plugin, so plugins not on this client keep room. */
+/** The most MCP servers the pool's sessions hold at once, below the host's
+ * default limit of 64 for every plugin, so plugins not on this client keep
+ * room. */
 export const POOL_LIMIT = 48;
 
 /** The most session ids a conversation keeps: each reopening starts one. */
@@ -1256,6 +1257,8 @@ export class AgentSessions<S = unknown> {
       },
       undefined,
       claim && { claim, fits: () => true },
+      undefined,
+      signal,
     );
     opening.catch(() => lease?.release());
     let live: Live | undefined;
@@ -1592,8 +1595,10 @@ export class AgentSessions<S = unknown> {
       fits(session: AcpSession): boolean;
     }>,
     untimed?: boolean,
+    /** A one-off turn's: once it aborts, the open starts no process. */
+    signal?: AbortSignal,
   ) {
-    const opening = this.start(key, title, use, named, pinned, untimed);
+    const opening = this.start(key, title, use, named, pinned, untimed, signal);
     this.opens.add(opening);
     const done = () => {
       this.opens.delete(opening);
@@ -1612,6 +1617,7 @@ export class AgentSessions<S = unknown> {
       fits(session: AcpSession): boolean;
     }>,
     untimed?: boolean,
+    signal?: AbortSignal,
   ): Promise<Live> {
     const { resolveDirectory } = this.options;
     const { pool } = this;
@@ -1620,6 +1626,9 @@ export class AgentSessions<S = unknown> {
     const fingerprint = claim ? "" : this.options.fingerprint();
     const conversation = this.once.has(key) ? undefined : key;
     const launch = await this.launchOf(claim, conversation);
+    // Given up while its launch was read: asking for a process now could
+    // stop another plugin's idle one for a turn that sends nothing.
+    signal?.throwIfAborted();
     if (claim) claim.prompt = digest(launch.systemPrompt);
     // Removed meanwhile: a process started now would outlive it.
     if (this.disposed) throw new Error(`${this.options.label} was stopped`);
@@ -1756,7 +1765,7 @@ export class AgentSessions<S = unknown> {
       ) {
         // Settings saved while it opened: it would work with the old ones.
         void this.close(live);
-        return this.open(key, title, use, named, pinned, untimed);
+        return this.open(key, title, use, named, pinned, untimed, signal);
       }
     }
     this.options.started?.(

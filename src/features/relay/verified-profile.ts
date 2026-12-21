@@ -25,6 +25,10 @@ export type VerifiedProfile = Readonly<{
   fullName?: string;
   issuerLabel: string;
   verifiedAt: number;
+  /** The head's signed time and id, which order two reads of the same
+   * person as the relay does (see `newer`). */
+  signedAt?: number;
+  headId?: string;
   /** Observed on a completed current subscription, or retained while unreconciled. */
   status: "checked" | "cached";
   multipleIssuers: boolean;
@@ -164,6 +168,8 @@ export function verifiedProfile(
     ...(fullName !== undefined ? { fullName } : {}),
     issuerLabel,
     verifiedAt,
+    signedAt: event.created_at,
+    headId: event.id,
     status: checked ? "checked" : "cached",
     multipleIssuers: authority.multipleIssuers,
   });
@@ -177,12 +183,14 @@ export type VerifiedProfileFilter = Readonly<{
   /** A resume: only heads changed since a cursor. Absence means unchanged. */
   since?: number;
 }>;
+/** A replacement sync from `since` misses no head the ended one would have
+ * sent. */
+export type VerifiedProfileResume = Readonly<{ since: number }>;
 export type VerifiedProfileSink = {
   event(event: RelayEvent): void;
   eose(): void;
-  /** `resume` comes only with `disconnected:` for a sync that reached EOSE:
-   * a replacement from `since` misses no head this sync would have sent. */
-  closed(reason: string, resume?: Readonly<{ since: number }>): void;
+  /** `resume` comes only with `disconnected:` for a sync that reached EOSE. */
+  closed(reason: string, resume?: VerifiedProfileResume): void;
 };
 
 export function verifiedProfileFilter(

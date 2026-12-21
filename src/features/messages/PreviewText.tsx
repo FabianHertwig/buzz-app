@@ -33,6 +33,7 @@ import type { AgentLibrary } from "../agents/library";
 import {
   checkedHandle,
   checkedNames,
+  namedWithoutNotifying,
   profileMentionNames,
 } from "./profile-mentions";
 import {
@@ -44,10 +45,16 @@ import {
 } from "./ReferenceText";
 
 /** A message as its previews bind it: its body as its conversation shows
- * it, attachments already projected out, and its signed identities. */
+ * it, attachments already projected out, its signed identities, and whether
+ * it is a thread reply's channel copy, which notified nobody it names. */
 export type PreviewMentions = Pick<
   ChannelMessage,
-  "content" | "mentions" | "mentionReferences" | "edited" | "attachmentSeams"
+  | "content"
+  | "mentions"
+  | "mentionReferences"
+  | "edited"
+  | "attachmentSeams"
+  | "sentFromThread"
 >;
 
 type Part = { text: string; target?: string | undefined };
@@ -425,6 +432,7 @@ export function PreviewText({
         viewer={session?.viewer}
         resolveName={resolveName}
         signed
+        reference={namedWithoutNotifying(mentions, profileKey(part.target))}
         media={session?.media}
       />
     );

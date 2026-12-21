@@ -86,6 +86,7 @@ function fixture({
   unloaded = false,
   departed = false,
   ownedBy,
+  temporary,
   archived = false,
   viewerNamed = false,
   others = [],
@@ -122,6 +123,8 @@ function fixture({
   /** The viewer's own profile has loaded too. */
   viewerNamed?: boolean;
   /** Someone other than the viewer or its agent created the chat. */
+  /** A temporary chat whose last message was just now. */
+  temporary?: number;
   ownedBy?: string;
   archived?: boolean;
   /** Other people in the chat besides the viewer and its agent. */
@@ -186,6 +189,11 @@ function fixture({
       ...preview,
     }),
     ...(archived && { archived }),
+    ...(temporary !== undefined && {
+      ttlSeconds: temporary,
+      lastActivityAt: Math.floor(Date.now() / 1000),
+      activityKnown: true as const,
+    }),
     ...(restored && { cached: true as const, readOnly: true as const }),
   };
   const neighbors = others.map((other, index) => ({
@@ -366,7 +374,7 @@ function fixture({
       },
       get: (channelId: string) =>
         removal?.preview?.id === channelId && !removal.reloading
-          ? removal.preview
+          ? { ...removal.preview }
           : owner.session.channels.get?.(channelId),
     },
     sidebarPreferences: {
@@ -541,6 +549,13 @@ function fixture({
     send,
     scope,
     session,
+    archivePreview() {
+      if (!removal?.preview) return;
+      removal = { ...removal, preview: { ...removal.preview, archived: true } };
+      // Joined roster stays identical; only asOf advances as on discovery commit.
+      list = { ...list, asOf: (list.asOf ?? 0) + 1 };
+      emitList();
+    },
     setArchived(archived: boolean) {
       const next = { ...channel };
       if (archived) next.archived = true;
@@ -1730,14 +1745,22 @@ it("offers the header's chat actions from the sidebar row, plus inline Rename", 
 it("runs the header's own chat actions and returns focus to Chat actions", async () => {
   const f = fixture();
   const assign = vi.fn(async () => {});
-  Object.assign(f.session.sidebarPreferences, { writable: true, assign });
+  Object.assign(f.session.sidebarPreferences, {
+    writable: true,
+    starWritable: true,
+    assign,
+  });
   f.mount();
   const user = userEvent.setup();
   const trigger = await screen.findByRole("button", { name: "Chat actions" });
   await user.click(trigger);
   (await screen.findByRole("menuitem", { name: "Move to" })).focus();
   await user.keyboard("{ArrowRight}");
-  await user.click(await screen.findByRole("menuitem", { name: "Work" }));
+  // The header files the chat with the sidebar's own Move to menu.
+  expect(
+    await screen.findByRole("menuitemradio", { name: "Favorites" }),
+  ).toBeVisible();
+  await user.click(await screen.findByRole("menuitemradio", { name: "Work" }));
   expect(assign).toHaveBeenCalledExactlyOnceWith(id, "work");
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   await user.click(trigger);
@@ -1773,6 +1796,7 @@ it("reports a failed header move beside the header and retries it", async () => 
   } as unknown as typeof current;
   const retryMove = vi.fn(async () => {});
   Object.assign(f.session.sidebarPreferences, {
+    starWritable: true,
     writable: true,
     snapshot: () => current,
     subscribe: (listener: () => void) => {
@@ -1795,7 +1819,7 @@ it("reports a failed header move beside the header and retries it", async () => 
   await user.click(await screen.findByRole("button", { name: "Chat actions" }));
   (await screen.findByRole("menuitem", { name: "Move to" })).focus();
   await user.keyboard("{ArrowRight}");
-  await user.click(await screen.findByRole("menuitem", { name: "Work" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Work" }));
   expect(await screen.findByText("Chat wasn’t moved")).toBeVisible();
   // Toasts own swipe gestures, so press their buttons without a pointer.
   fireEvent.click(screen.getByRole("button", { name: "Retry move" }));
@@ -1847,6 +1871,25 @@ it("names the owner in the header and marks the sidebar row Shared", async () =>
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(header).toHaveFocus();
+});
+
+it("keeps the owner in a temporary shared chat's header hint beside the time left", async () => {
+  const person = "e".repeat(64);
+  const f = fixture({
+    placed: false,
+    ownedBy: person,
+    people: [person],
+    temporary: 3 * 3600,
+  });
+  f.mountWithSidebar();
+  const user = userEvent.setup();
+  const header = await screen.findByRole("button", {
+    name: "Share access to Planning, Teammate’s chat. Archives in 2 hours",
+  });
+  await user.hover(header);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    "Teammate’s chat · Archives in 2 hours",
+  );
 });
 
 it("keeps Share access in the header when an agent started the chat for one person", async () => {
@@ -2778,4 +2821,20 @@ it("claims no lost membership of a Solo chat", async () => {
   act(() => f.remove("private"));
   await f.accessSettled();
   expect(screen.queryByText(noLongerMember)).toBeNull();
+});
+
+it("replaces Join with Archived when an open public preview is archived with the joined roster unchanged", async () => {
+  const f = fixture({ type: "stream" });
+  f.mountWithToasts();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  act(() => f.remove("public"));
+  const join = await screen.findByRole("region", { name: "Channel preview" });
+  expect(join).toHaveTextContent("Join channel to send messages");
+  expect(screen.getByRole("button", { name: /^Join$/ })).toBeVisible();
+
+  act(() => f.archivePreview());
+  expect(
+    await screen.findByRole("region", { name: "Archived channel" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: /^Join$/ })).toBeNull();
 });

@@ -134,9 +134,20 @@ test("local agent receipt, work and failure agree across sidebar, thread and exa
   const waiting = secondRow.getByRole("button", {
     name: /^(View agent activity|Show activity history|Collapse activity history):/,
   });
-  await expect(waiting).toHaveAccessibleName(
-    /Local tester, Received · waiting to start/,
+  await page.waitForFunction(
+    (id) =>
+      window.localAgentFixture
+        .services()
+        .relay.snapshot()
+        .session.agentActivity.snapshot("alpha")
+        .local.some((row) => row.messageId === id && row.state === "waiting"),
+    second.id,
   );
+  await expect(secondRow).toBeVisible();
+  await expect(
+    thread.getByRole("button", { name: /^View agent activity:/ }),
+  ).toHaveAccessibleName(/Local tester, Starting/);
+  await expect(waiting).toHaveCount(0);
   const sidebar = page.locator(
     '[data-channel-id="alpha"] [data-channel-working]',
   );
@@ -1180,9 +1191,9 @@ test.describe("A Solo chat turn's inline Stop", () => {
     }
   });
 
-  // Stopping removes the end-of-chat bubble, and its focus moves to the queued
-  // request's bubble. That bubble shows its Stop only when keyboard input
-  // stopped the first request.
+  // Stopping removes the end-of-chat bubble, promotes the queued follow-up to
+  // the single live bubble, and hands focus there. That bubble shows its Stop
+  // only when keyboard input stopped the first request.
   for (const input of ["pointer", "keyboard"]) {
     test(`hands focus to the queued request's bubble after a ${input} Stop`, async ({
       page,
@@ -1192,19 +1203,35 @@ test.describe("A Solo chat turn's inline Stop", () => {
       const { request, followUp, bubble, stop } = await startTurn(page, app, {
         queued: true,
       });
-      const next = page.locator(
-        `[data-channel-timeline] [data-message-id="${followUp.id}"]`,
-      );
+      const timeline = page.locator("[data-channel-timeline]");
+      const first = timeline.locator(`[data-message-id="${request.id}"]`);
+      const next = timeline.locator(`[data-message-id="${followUp.id}"]`);
+      const firstBubble = first.getByRole("button", {
+        name: /^View agent activity: Local tester\b/,
+      });
       const nextStop = next.getByRole("button", { name: /^Stop Local tester/ });
       const nextBubble = next.getByRole("button", {
         name: /^View agent activity: Local tester\b/,
       });
-      await expect(nextStop).toHaveCount(1);
+      const liveIndicators = timeline.locator(
+        '[data-state="working"], [data-state="waiting"]',
+      );
+      await expect
+        .poll(() =>
+          page.evaluate(() => window.localAgentFixture.pending().length),
+        )
+        .toBe(2);
+      // While the first request runs with a queued follow-up, neither message
+      // renders a duplicate row; the end-of-chat cue is the single live
+      // indicator across the timeline and keeps inline Stop.
+      await expect(firstBubble).toHaveCount(0);
+      await expect(nextBubble).toHaveCount(0);
+      await expect(liveIndicators).toHaveCount(1);
       // Its Stop sits about 3px below the bubble. Push the bubble a little
-      // further down, so the Stop is the button nearest the retiring
-      // end-of-chat bubble: the case where the handoff must skip it.
-      await nextBubble.evaluate((button) => {
-        button.style.translate = "0 8px";
+      // further down once it mounts, so the Stop is the button nearest the
+      // retiring end-of-chat bubble: the case where the handoff must skip it.
+      await page.addStyleTag({
+        content: `[data-message-id="${followUp.id}"] button[aria-label^="View agent activity:"] { translate: 0 8px; }`,
       });
       if (input === "pointer") {
         await bubble.hover({ position: { x: 8, y: 8 } });
@@ -1220,6 +1247,8 @@ test.describe("A Solo chat turn's inline Stop", () => {
       await expect
         .poll(() => page.evaluate(() => window.localAgentFixture.stopped()))
         .toEqual([request.id]);
+      await expect(nextStop).toHaveCount(1);
+      await expect(liveIndicators).toHaveCount(1);
       // The bubble takes focus, never its Stop: after a pointer Stop that
       // Stop is hidden, and Enter there would stop the queued request unseen.
       await expect(nextBubble).toBeFocused();
@@ -1227,6 +1256,13 @@ test.describe("A Solo chat turn's inline Stop", () => {
         "opacity",
         input === "pointer" ? "0" : "1",
       );
+      await page.evaluate(
+        (id) => window.localAgentFixture.finish(id, true),
+        followUp.id,
+      );
+      await expect(nextBubble).toHaveCount(0);
+      await expect(bubble).toHaveCount(0);
+      await expect(liveIndicators).toHaveCount(0);
     });
   }
 });
@@ -1435,6 +1471,23 @@ for (const requestIs of [
         })
         .toBe(true);
     };
+    // Each of `locators` comes after the one before it in reading order.
+    const inOrder = async (...locators) => {
+      for (let i = 1; i < locators.length; i++) {
+        await expect
+          .poll(async () =>
+            locators[i - 1].evaluate(
+              (node, after) =>
+                !!(
+                  node.compareDocumentPosition(after) &
+                  Node.DOCUMENT_POSITION_FOLLOWING
+                ),
+              await locators[i].elementHandle(),
+            ),
+          )
+          .toBe(true);
+      }
+    };
     const signed = (author, content, parent) => {
       const key = new Uint8Array(32);
       key[31] = author;
@@ -1501,12 +1554,13 @@ for (const requestIs of [
         [upper.id, lower.id],
       );
     // The work continues the message `reply`: no name of its own, as close as
-    // `pair`, one person's two messages in a row, and the group's avatar is
-    // the one on its last row, which opens the agent's profile. The group
-    // ends as `last` does, a message that ends its own group.
+    // `pair`, one person's two messages in a row, and the group's avatar stays
+    // on its first row (`reply`), never duplicated onto the activity row. The
+    // group ends as `last` does, a message that ends its own group.
     const joined = async (reply, last, pair) => {
       await expect(named).toHaveCount(0);
-      await expect(ends(reply)).toBeVisible();
+      await expect(profile(reply)).toBeVisible();
+      await expect(ends(reply)).toHaveCount(0);
       await expect(profile(reply)).toHaveCount(1);
       const [group, single, gap] = await Promise.all([
         places(reply),
@@ -1560,13 +1614,24 @@ for (const requestIs of [
           );
           if (!row) continue;
           const shown = (node) => !node.closest("[aria-hidden], .sr-only");
+          // Work below a message's branch summary is a row of its own, with
+          // its own name and avatar, and not part of the message's group.
+          const grouped = (node) => {
+            const work = node.closest("[data-message-activity]");
+            return !work || !!work.querySelector("[data-continues-message]");
+          };
           groups.add(
             [
-              row.querySelectorAll(
-                'button[aria-label="View Local tester profile"]',
-              ).length,
+              [
+                ...row.querySelectorAll(
+                  'button[aria-label="View Local tester profile"]',
+                ),
+              ].filter(grouped).length,
               [...row.querySelectorAll("strong")].filter(
-                (name) => shown(name) && name.textContent === "Local tester",
+                (name) =>
+                  shown(name) &&
+                  grouped(name) &&
+                  name.textContent === "Local tester",
               ).length,
             ].join(),
           );
@@ -1586,10 +1651,36 @@ for (const requestIs of [
     if (nested) {
       await expect(branch(request)).toBeVisible();
       await under(request.content, "Any update?");
+      // The closed branch's summary belongs to the request, so the work
+      // goes below it.
+      await inOrder(branch(request), cues);
       await openBranch(request);
     }
     await under("Checking that now");
     await joined(first, anyone);
+    // A reply to the agent's message gives it a closed branch, whose summary
+    // belongs to the message. The message is whole again, with its avatar,
+    // and the work goes below the summary as a row of its own, with its
+    // agent's name. Open, the branch has no summary and the work joins the
+    // message again.
+    if (requestIs === "a reply") {
+      app.relay.publish("primary", signed(2, "About that check", first));
+      await expect(branch(first)).toBeVisible();
+      await expect(named).toBeVisible();
+      await expect(
+        row(first).locator(":scope > [data-layout]").getByRole("button", {
+          name: "View Local tester profile",
+          exact: true,
+        }),
+      ).toBeVisible();
+      await inOrder(
+        row(first).getByText("Checking that now", { exact: true }),
+        branch(first),
+        cues,
+      );
+      await openBranch(first);
+      await joined(first, anyone);
+    }
     // Another person's messages do not move it from the agent's reply. The
     // one below the work starts with its sender's name, as below any other
     // sender's message.

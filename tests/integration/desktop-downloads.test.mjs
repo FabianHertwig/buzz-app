@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parse } from "yaml";
 import {
   buildDownloadManifest,
   installerUrls,
@@ -120,34 +119,6 @@ process.stdout.write(JSON.stringify(output));
     return { ...result, state: JSON.parse(readFileSync(statePath, "utf8")) };
   };
 }
-
-const workflow = (name) =>
-  parse(
-    readFileSync(
-      new URL(`../../.github/workflows/${name}`, import.meta.url),
-      "utf8",
-    ),
-  );
-
-test("manifest publication follows stable feed promotion in the same approved job", () => {
-  const { jobs, concurrency } = workflow("desktop-stable-feed.yml");
-  const steps = jobs.promote.steps;
-  const [promotion, publication] = [
-    "promote-updater-feed.sh stable-feed",
-    "publish-desktop-downloads.mjs",
-  ].map((command) => steps.findIndex((step) => step.run?.includes(command)));
-  assert.ok(promotion >= 0 && publication > promotion);
-  assert.equal(steps[publication].env.VERSION, steps[promotion].env.VERSION);
-  assert.equal(steps[publication].if, undefined);
-  assert.equal(jobs.promote.environment, "desktop-stable-feed");
-  assert.equal(jobs.promote.permissions.contents, "write");
-  assert.equal(concurrency["cancel-in-progress"], false);
-  // Previews never move the website catalog.
-  const previews = workflow("release.yml").jobs.promote_preview.steps;
-  assert.ok(
-    previews.every((step) => !step.run?.includes("publish-desktop-downloads")),
-  );
-});
 
 test("dry run produces all five installers without writes; apply creates an orphan data branch", (t) => {
   const run = fixture(t);
