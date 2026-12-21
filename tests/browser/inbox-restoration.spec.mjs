@@ -44,6 +44,15 @@ test("Activity restores its conversation after visiting Messages and another pag
   const reminders = page
     .getByRole("navigation", { name: "Pages", exact: true })
     .getByRole("button", { name: "Saved", exact: true });
+  // A return to the same item preserves the pane the reader collapsed.
+  const toggle = inbox.getByRole("button", { name: "Toggle tab pane" });
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await alpha.click();
+  await expect(inbox).toHaveCount(0);
+  await page.getByRole("button", { name: "Go back", exact: true }).click();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
   for (const destination of [alpha, reminders]) {
     await destination.click();
     await expect(inbox).toHaveCount(0);

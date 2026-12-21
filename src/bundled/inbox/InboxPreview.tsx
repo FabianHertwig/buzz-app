@@ -399,6 +399,7 @@ function InboxPreviewCard({
   };
   return (
     <Card
+      scope={scope}
       navigator={navigator}
       close={close}
       summary={summary}
@@ -529,6 +530,7 @@ function InboxPreviewCard({
 
 /** The card's frame: title and Unread only above, Open Activity below. */
 function Card({
+  scope,
   navigator,
   close,
   summary,
@@ -539,6 +541,7 @@ function Card({
   children,
 }: PagePreviewProps & {
   navigator: Navigation;
+  scope?: NavigationScope;
   summary?: string | undefined;
   unreadOnly?: boolean;
   onUnreadOnlyChange?: (value: boolean) => void;
@@ -584,7 +587,9 @@ function Card({
           trailing={<ArrowRightIcon size="1rem" aria-hidden="true" />}
           onClick={() => {
             close();
-            void navigator.open(inboxTarget);
+            void navigator.open(
+              scope ? { ...inboxTarget, scope } : inboxTarget,
+            );
           }}
         />
       </footer>

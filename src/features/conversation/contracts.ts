@@ -1073,7 +1073,11 @@ export type PageTabsProps = {
     open: (target: PageTabTarget, options?: PageTabOptions) => boolean,
     close: (target: PageTabTarget) => boolean,
     isOpen: (target: PageTabTarget) => boolean,
+    /** Show the page, dropping only its replaceable side preview. */
+    showPage: () => void,
   ): ReactNode;
+  /** Explicit tab closes, excluding passive replacement by another preview. */
+  onDismissTabs?(closed: (target: PageTabTarget) => boolean): void;
   /** `false` keeps showing a tab out of its channel visit, so the page decides
    * what is read; tabs visit as Channels tabs do by default. */
   visits?: boolean | undefined;

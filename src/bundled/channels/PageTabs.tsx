@@ -295,6 +295,7 @@ export function PageTabs({
   extensions,
   visits,
   navigation,
+  onDismissTabs,
   focus,
   seen,
   workspace,
@@ -329,7 +330,16 @@ export function PageTabs({
     };
   }, []);
   const fallbackFocus = useRef<HTMLDivElement>(null);
+  function dismissed(tabs: readonly ConversationTab[]) {
+    onDismissTabs?.((target) => {
+      const tab = tabOf(target);
+      return !!tab && tabs.includes(tab);
+    });
+  }
   const secondary = useConversationTabs({
+    onCloseConversation: (tab) => dismissed([tab]),
+    onCloseThread: (tab) => dismissed([tab]),
+    onCloseTabs: dismissed,
     state: tabState,
     relay: host.relay,
     session,
@@ -473,6 +483,14 @@ export function PageTabs({
           : `conversation:${channelId}`),
     );
   const isOpen = (target: PageTabTarget) => !!tabOf(target);
+  const showPage = () => {
+    tabState.selectMain(undefined);
+    const preview = previews.get(session)?.get(id);
+    if (preview)
+      tabState.setTabs((tabs) =>
+        tabs.filter((tab) => tab.id !== preview || tabPane(tab) === "main"),
+      );
+  };
   useLayoutEffect(() => {
     closing.current = (target) => {
       const tab = tabOf(target);
@@ -1205,7 +1223,7 @@ export function PageTabs({
                             )}
                           </WorkspaceRow>
                         ) : (
-                          children(open, close, isOpen)
+                          children(open, close, isOpen, showPage)
                         ),
                       },
                       ...secondary.mainItems,

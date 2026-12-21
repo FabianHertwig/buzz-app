@@ -654,7 +654,7 @@ it("previews recent conversations and opens a row directly", async () => {
   });
   fireEvent.click(screen.getByRole("button", { name: "Open Activity" }));
   expect(close).toHaveBeenCalledTimes(2);
-  expect(h.open).toHaveBeenLastCalledWith(inboxTarget);
+  expect(h.open).toHaveBeenLastCalledWith({ ...inboxTarget, scope: h.scope });
 });
 
 it("dates activity from another year with its year, on the card and the page", async () => {
@@ -1734,6 +1734,7 @@ function fixture(
   const open = vi.fn<Navigation["open"]>(async () => ({ status: "opened" }));
   const navigator = {
     open,
+    dismiss: vi.fn(),
     snapshot: () => ({
       entry: { id: "activity" },
       retainedVisits: ["entry", "activity"],

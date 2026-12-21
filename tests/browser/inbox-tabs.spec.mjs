@@ -162,16 +162,19 @@ test("Inbox rows open their conversation in one side tab beside the list", async
     .click();
   await expect(side).toHaveCount(0);
   await step("Go back", "Thread root 0");
+  await expect(reply).toBeFocused();
+  await side.getByRole("tab").focus();
+  await page.keyboard.press("Alt+Shift+ArrowLeft");
+  await expect(main.getByRole("tab")).toHaveText(["Activity", "Thread root 0"]);
   await page.getByRole("button", { name: "Go forward", exact: true }).click();
+  await expect(list).toBeVisible();
   await expect(side).toHaveCount(0);
+  // Forward leaves the moved tab alone. Closing that inactive tab also
+  // retires its history, so Back skips it.
+  await main.getByRole("button", { name: "Close Thread root 0 tab" }).click();
   await expectList();
+  await step("Go back", "Thread root 1");
 
-  // Reopening the first thread restores its retained draft in a fresh tab.
-  await rows
-    .filter({ hasText: "Unread reply 1" })
-    .getByRole("button", { name: /^Open / })
-    .click();
-  await expect(side.getByRole("tab")).toHaveText(["Thread root 1"]);
   await expect(reply).toHaveText("Thread root 1 draft");
 });
 
