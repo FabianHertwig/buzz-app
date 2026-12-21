@@ -305,6 +305,11 @@ it.each([
         src,
       );
       expect(screen.queryByText(emoji, { exact: false })).toBeNull();
+      // Hovering names the reaction, with or without artwork.
+      for (const view of [card, detail])
+        expect(
+          within(view).getByTitle(emoji.toLowerCase()),
+        ).toBeInTheDocument();
     } finally {
       cleanup();
       emojiDirectory.dispose();

@@ -538,7 +538,8 @@ function WorkflowIcon({ kind }: { kind: WorkflowCardIcon }) {
   return <Icon size={20} strokeWidth={2.5} aria-hidden="true" />;
 }
 
-/** A custom reaction trigger draws the community emoji, else the reaction icon. */
+/** A custom reaction trigger draws the community emoji, else the reaction icon.
+ * Either way, hovering names the reaction. */
 function WorkflowTriggerEmoji({
   shortcode,
   session,
@@ -555,7 +556,11 @@ function WorkflowTriggerEmoji({
     void session.emoji.ensure();
   }, [session.emoji]);
   const emoji = catalogEmoji(catalog.entries, shortcode);
-  const fallback = <WorkflowIcon kind="reaction" />;
+  const fallback = (
+    <span title={shortcode}>
+      <WorkflowIcon kind="reaction" />
+    </span>
+  );
   return emoji ? (
     <CustomEmoji emoji={emoji} media={session.media} fallback={fallback} />
   ) : (
