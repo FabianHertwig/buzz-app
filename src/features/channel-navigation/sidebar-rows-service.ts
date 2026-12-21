@@ -1,5 +1,7 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
 import { isValidElement, type ReactElement } from "react";
+import { pluginCallerActive } from "../../plugins/status";
+import type { RelaySession } from "../relay/session";
 import type { ChannelSummary } from "../relay/contracts";
 import type { UnreadSnapshot } from "../relay/unread";
 import {
@@ -52,6 +54,15 @@ export type SidebarRowMenuGroup = Readonly<{
  * failed item hides only itself. Grouping grants no control over another
  * item's action or label.
  */
+/** A card of channel rows, as a contribution's `hideSection` sees it. */
+export type SidebarRowSection = Readonly<{
+  /** "starred", "channels", "dms", "solo", or "group:<id>" for a workspace. */
+  key: string;
+  title: string;
+  /** The rows the card would list now, after its own filter and before any
+   * contribution's `render`. */
+  rows: readonly SidebarRow[];
+}>;
 export type SidebarRowMenuItem = SidebarSectionAction &
   Readonly<{ group?: readonly SidebarRowMenuGroup[] }>;
 export type SidebarRowContribution = Readonly<{
@@ -68,6 +79,12 @@ export type SidebarRowContribution = Readonly<{
   /** Items for a row's menu, after Mute, in the sidebar and the channel
    * header. Asked each time the menu renders. */
   menuItems?: (row: SidebarRow) => readonly SidebarRowMenuItem[];
+  /** Return true to leave a whole card of channel rows out of the sidebar,
+   * heading included. A card someone is using stays shown without being
+   * asked. Otherwise asked each time the sidebar draws the card, in
+   * contribution-key order until one answers true; a throw abstains. To have
+   * every card asked again, register again from a new scope. */
+  hideSection?: (section: SidebarRowSection) => boolean;
 }>;
 export type RegisteredSidebarRows = Contribution<SidebarRowContribution>;
 export type SidebarRows = Readonly<{
@@ -76,6 +93,16 @@ export type SidebarRows = Readonly<{
   readonly sortModifiers?: true;
   /** Present and true on hosts that honor a row menu item's `group`. */
   readonly menuGroups?: true;
+  /** Requests the sidebar's channel menu from a plugin view. Pass the
+   * originating control and, for a pointer, viewport coordinates. Returns
+   * false synchronously when unavailable. Only a user choice runs an action. */
+  openChannelMenu?(
+    target: Readonly<{ session: RelaySession; channelId: string }>,
+    trigger: HTMLElement,
+    point?: Readonly<{ clientX: number; clientY: number }>,
+  ): boolean;
+  /** Present and true on hosts that honor `hideSection`. */
+  readonly hideSections?: true;
   snapshot: () => readonly RegisteredSidebarRows[];
   subscribe: (listener: () => void) => () => void;
   settled?: () => boolean;
@@ -89,12 +116,32 @@ declare module "@deepseek-ai/cordis" {
   }
 }
 
+export type ChannelMenuRequest = {
+  channelId: string;
+  trigger: HTMLElement;
+  anchor: HTMLElement | { getBoundingClientRect(): DOMRect };
+  active(): boolean;
+  subscribe(listener: () => void): () => void;
+};
+
+type OpenMenu = (request: ChannelMenuRequest) => boolean;
+const menus = new WeakMap<RelaySession, OpenMenu>();
+
+/** Only the mounted inventory for this exact session can present its actions. */
+export function bindChannelMenu(session: RelaySession, open: OpenMenu) {
+  menus.set(session, open);
+  return () => {
+    if (menus.get(session) === open) menus.delete(session);
+  };
+}
+
 const idPattern = /^[a-z0-9][a-z0-9._-]*$/;
 
 export class SidebarRowsService extends Service implements SidebarRows {
   readonly version = 1 as const;
   readonly sortModifiers = true as const;
   readonly menuGroups = true as const;
+  readonly hideSections = true as const;
   private readonly contributions;
   private source: readonly RegisteredSidebarRows[] = [];
   private ordered: readonly RegisteredSidebarRows[] = [];
@@ -127,6 +174,36 @@ export class SidebarRowsService extends Service implements SidebarRows {
     };
   };
 
+  openChannelMenu(
+    ...[target, trigger, point]: Parameters<
+      NonNullable<SidebarRows["openChannelMenu"]>
+    >
+  ) {
+    const open = menus.get(target?.session);
+    if (
+      !open ||
+      !pluginCallerActive(this.ctx) ||
+      !(trigger instanceof HTMLElement) ||
+      !trigger.isConnected ||
+      trigger.ownerDocument !== document ||
+      trigger.closest("[inert]")
+    )
+      return false;
+    const { clientX, clientY } = point ?? {};
+    if (point && (!Number.isFinite(clientX) || !Number.isFinite(clientY)))
+      return false;
+    const ctx = this.ctx;
+    return open({
+      channelId: target.channelId,
+      trigger,
+      anchor: point
+        ? { getBoundingClientRect: () => new DOMRect(clientX, clientY) }
+        : trigger,
+      active: () => pluginCallerActive(ctx),
+      subscribe: (listener) => ctx.pluginStatus.subscribe(listener),
+    });
+  }
+
   register(value: SidebarRowContribution) {
     if (value?.version !== 1) {
       console.warn("Ignoring unsupported sidebar row contribution version");
@@ -138,6 +215,8 @@ export class SidebarRowsService extends Service implements SidebarRows {
       (value.render !== undefined && typeof value.render !== "function") ||
       (value.menuItems !== undefined &&
         typeof value.menuItems !== "function") ||
+      (value.hideSection !== undefined &&
+        typeof value.hideSection !== "function") ||
       (value.sortModes !== undefined &&
         (!Array.isArray(value.sortModes) ||
           new Set(value.sortModes.map((mode) => mode?.id)).size !==
@@ -216,6 +295,21 @@ export function pluginRowSectionKey(
 ) {
   if (channel.channelType !== "solo") return sectionKey;
   return sectionKey.startsWith("group:") ? sectionKey.slice(6) : "";
+}
+
+/** Whether any contribution hides the section. Only a true answer hides it; a
+ * throwing contribution leaves it shown. */
+export function sidebarSectionHidden(
+  entries: readonly RegisteredSidebarRows[],
+  section: SidebarRowSection,
+) {
+  return entries.some((entry) => {
+    try {
+      return entry.hideSection?.(section) === true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 function normalizeGroupPath(

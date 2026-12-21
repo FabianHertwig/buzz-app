@@ -281,6 +281,7 @@ async function channelsPage({
   let rerender: ((ui: ReactElement) => void) | undefined;
   return {
     session: owner.session,
+    navigator,
     held,
     /** A thread's channel link: its root in the channel, the thread closed. */
     rootInChannel: () =>
@@ -515,6 +516,26 @@ it("seeks nothing and holds nothing under Members", async () => {
   expect(renders("alpha").some((body) => body.holding)).toBe(false);
   expect(latest("alpha")?.inlineTarget).toBeUndefined();
   expect(h.held).toHaveLength(0);
+});
+
+it("Members steps aside while a join dialog covers its visit, and returns after it", async () => {
+  const h = await channelsPage();
+  const members = h.target("alpha", { panel: "members" });
+  void h.navigator.open(members);
+  h.go(h.visit(members, h.navigator.snapshot().entry.id));
+  const name = { name: "Manage members" };
+  expect(await screen.findByRole("dialog", name)).toBeVisible();
+  act(() => {
+    void h.navigator.open({
+      ...members,
+      join: { viewer: fixture.viewer.pubkey, visit: "v1" },
+    });
+  });
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("dialog", name)).not.toBeInTheDocument(),
+  );
+  act(() => h.navigator.back());
+  expect(await screen.findByRole("dialog", name)).toBeVisible();
 });
 
 it("closing Members reveals the root again in the list already shown", async () => {

@@ -749,6 +749,7 @@ export async function connectBrokerTransport(
     readState?: boolean;
     readStateCommunity?: string;
     activityApi?: boolean;
+    activityCarryState?: boolean;
     liveLag?: unknown;
     scheduledSends?: unknown;
   };
@@ -1218,6 +1219,9 @@ export async function connectBrokerTransport(
     ...(session.activityApi === true
       ? {
           activityApi: {
+            ...(session.activityCarryState === true
+              ? { carryState: true }
+              : {}),
             request: async (path: string, body: unknown, signal: AbortSignal) =>
               fetch(brokerActivityPath(endpoint, path), {
                 method: body === undefined ? "GET" : "POST",

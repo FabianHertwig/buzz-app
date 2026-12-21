@@ -236,7 +236,25 @@ export function ChannelNavigationProvider({
 }) {
   const connection = useRelayConnection(relay);
   const scope = connection.scope ?? "disconnected";
-  const mute = useOptimisticMute(connection.session.sidebarPreferences.setMute);
+  const saveMute = useCallback(
+    async (channelId: string, muted: boolean) => {
+      const { relayActivity, sidebarPreferences } = connection.session;
+      // While the relay's mutes decide, it gets the change even when the
+      // preferences already show it.
+      const relay = relayActivity?.muted() !== undefined;
+      await sidebarPreferences.setMute(channelId, muted);
+      if (!relay) return true;
+      const outcome = await relayActivity?.mute(channelId, muted);
+      // A later change replaced this one: neither saved nor failed.
+      if (outcome === "superseded") return false;
+      // "unknown" is saved here; the relay sync keeps retrying it.
+      if (outcome === "blocked" || outcome === "invalid")
+        throw new Error("The relay didn’t save this change.");
+      return true;
+    },
+    [connection.session],
+  );
+  const mute = useOptimisticMute(saveMute);
   const muteRecovery = useRef<
     | {
         focus(channelId: string): void;

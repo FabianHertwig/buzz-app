@@ -117,9 +117,11 @@ describe("GooseProcess", () => {
 
   it("gives each delegated run's Buzz tools a cancellation that ends with it", async () => {
     const signals: AbortSignal[] = [];
+    const completionReasons: (string | undefined)[] = [];
     const { open, process, goose } = await start(
-      async (_c, message, signal) => {
+      async (_c, message, signal, _context, _pinned, completionReason) => {
         if (signal) signals.push(signal);
+        completionReasons.push(completionReason);
         return { jsonrpc: "2.0", id: message.id, result: { content: [] } };
       },
     );
@@ -144,10 +146,13 @@ describe("GooseProcess", () => {
       arguments: {},
     });
     const [first, second] = signals;
+    expect(completionReasons).toEqual([undefined, undefined]);
     expect(first?.aborted).toBe(true);
+    expect(first?.reason.message).toBe("The turn has ended");
     expect(second?.aborted).toBe(false);
     session.interruptExternalRun();
     expect(second?.aborted).toBe(true);
+    expect(second?.reason.message).toBe("The turn has ended");
     await goose.kill();
   });
 
@@ -796,6 +801,8 @@ describe("GooseProcess", () => {
       expect.objectContaining({ aborted: true }),
       // It has made no model call yet.
       undefined,
+      undefined,
+      "The ACP turn completed normally",
     );
     // goose matches the reply to its request by the id it sent.
     expect(response).toEqual({

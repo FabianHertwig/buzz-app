@@ -40,6 +40,7 @@ const BUILD_OPTION_KEYS = [
   "diagnostics",
   "installOnlyRecommendations",
   "relayPolicy",
+  "publisherCatalog",
 ];
 const BUILD_OPTION_SET = new Set(BUILD_OPTION_KEYS);
 
@@ -103,6 +104,7 @@ export function normalizeBuildOptions(options = {}) {
       options.installOnlyRecommendations === undefined
         ? undefined
         : options.installOnlyRecommendations,
+    publisherCatalog: options.publisherCatalog ?? undefined,
     relayPolicy:
       options.relayPolicy === undefined ? undefined : options.relayPolicy,
   };
@@ -136,6 +138,7 @@ function createBuildConfig(normalized, outDir) {
     diagnostics,
     installOnlyRecommendations,
     relayPolicy,
+    publisherCatalog,
   } = normalized;
   let pairingSwapped = false;
   const config = {
@@ -196,6 +199,17 @@ function createBuildConfig(normalized, outDir) {
         : []),
     ],
     define: {
+      ...(publisherCatalog
+        ? {
+            "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_ENABLED": '"1"',
+            "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_NAME": JSON.stringify(
+              publisherCatalog.name,
+            ),
+            "import.meta.env.VITE_BUZZ_PLUGIN_CATALOG_LEGACY_ID":
+              JSON.stringify(publisherCatalog.legacyId),
+          }
+        : {}),
+
       "import.meta.env.VITE_BUZZ_INSTALL_ONLY_RECOMMENDATIONS": JSON.stringify(
         JSON.stringify(installOnlyRecommendations),
       ),
@@ -424,6 +438,7 @@ export async function buildApp(
     diagnostics,
     installOnlyRecommendations,
     relayPolicy,
+    publisherCatalog,
   },
   use,
 ) {
@@ -439,6 +454,7 @@ export async function buildApp(
     diagnostics,
     installOnlyRecommendations,
     relayPolicy,
+    publisherCatalog,
   };
   const bundlesDir = !profiling
     ? process.env.BUZZ_BROWSER_BUNDLES_DIR

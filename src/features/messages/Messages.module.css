@@ -206,7 +206,8 @@
   background: var(--border-standard);
 }
 /* A notice under its day reads as that day's caption, not a new section. */
-[data-membership-row] > .day {
+[data-membership-row] > .day,
+.day:has(+ [data-gutter-run][data-with-notice]) {
   margin-block-end: 0;
 }
 .feed[data-chat-presentation] ol > li:first-child .day {
@@ -984,7 +985,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
   margin: 0 auto var(--space-4);
   display: flex;
-  flex-shrink: 0;
+  min-height: 0;
   flex-direction: column;
   gap: var(--composer-gap);
   color: var(--text-standard);
@@ -1038,8 +1039,10 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   z-index: 2;
   box-sizing: border-box;
   min-width: 0;
+  min-height: 0;
   align-self: stretch;
-  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
   width: min(
     calc(100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4)),
     var(--buzz-message-width, 52rem)
@@ -1059,6 +1062,10 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
     );
     margin: 0 auto var(--space-3);
   }
+}
+/* Notices above the composer keep their height; the composer gives up its own. */
+.composerDock > :not(.composer) {
+  flex-shrink: 0;
 }
 /* Above a details sheet in its dock, so a reply can be written while
    reading. */
@@ -1112,16 +1119,31 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   flex-direction: column;
   gap: var(--space-2);
   min-width: 0;
-  padding-block-start: var(--space-1);
-  padding-inline-start: var(--space-1);
+  /* Scrolls only when even the shortest editor can't fit beside the toolbar.
+     The scrollport reaches the composer's inner edge, where the attachment
+     strip already scrolls, and keeps room for focus rings at every side. */
+  overflow-y: auto;
+  margin: calc(-1 * var(--space-1h)) calc(-1 * var(--space-1h))
+    calc(-1 * var(--space-1));
+  padding: calc(var(--space-1) + var(--space-1h)) var(--space-1h) var(--space-1)
+    calc(var(--space-1) + var(--space-1h));
 }
 .composerInput {
   @apply text-message;
   box-sizing: border-box;
   position: relative;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  /* The editor's own minimum, so the scroller's end padding follows it. */
+  min-height: 1.5rem;
   width: 100%;
   padding-inline: var(--space-1);
+}
+/* In a short panel only the editor gives up height, so the toolbar and any
+   previews or attachments above the text stay in view. */
+.composerContent > :not(.composerInput) {
+  flex-shrink: 0;
 }
 /* A channel draft can grow to half the window. Thread composers share their
    container with the replies, so in a short window they stop at a quarter of
@@ -2260,7 +2282,7 @@ button.mediaPreview {
   border-radius: var(--radius-control);
   background: var(--affordance-subtle);
 }
-.text[data-single-emoji] img {
+.text[data-single-emoji] :is(img, [data-copy-emoji]) {
   vertical-align: top;
 }
 .text[data-single-emoji] {
@@ -3652,8 +3674,9 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   overflow-wrap: anywhere;
 }
 
-/* Content hugs short messages while rich content can use the available width. */
-.messageBubble {
+/* Both surfaces hug short messages and let rich content use the available width. */
+.messageBubble,
+.raisedBubble {
   position: relative;
   /* Like the Markdown boxes inside it: no WebKit selection fill in the
      bubble's padding or beside short lines, only behind selected text. */
@@ -3671,12 +3694,21 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   font-size: var(--text-body-sm);
   max-width: 100%;
   min-width: 0;
-  margin-top: var(--space-1);
   padding: var(--space-3) var(--message-inline-padding);
   border-radius: var(--message-radius);
   background: var(--surface-message);
   color: var(--text-standard);
   overflow-wrap: anywhere;
+}
+.messageBubble {
+  margin-top: var(--space-1);
+}
+.raisedBubble {
+  /* Back translucent accents with an opaque host surface. */
+  --raised-fill: var(--surface-message-raised);
+  background: linear-gradient(var(--raised-fill), var(--raised-fill))
+    var(--surface-panel);
+  box-shadow: var(--shadow-popover);
 }
 /* Compact is a flat list without a bubble surface; see the flat list rules. */
 :where(html[data-message-density="compact"]) .messageBubble {
@@ -3854,26 +3886,42 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   right: auto;
   left: calc(100% + var(--message-avatar-offset));
 }
-.messageBubble > :is(.text, .plainText) {
+.messageBubble > :is(.text, .plainText),
+.previewBody > :is(.text, .plainText) {
   margin: 0;
 }
+/* The caller measures and clips the whole preview. No nested scrollers. */
+.previewBody .text pre code {
+  max-height: none;
+  overflow: visible;
+}
+.previewBody .text table {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: clip;
+}
+.previewBody .spoilerMask {
+  pointer-events: none;
+}
 /* Links take the bubble's paired link ink; mentions keep their own tint. */
-.messageBubble .text a {
+:is(.messageBubble, .raisedBubble) .text a {
   --link-text: var(--message-link);
   --link-hover: transparent;
   --link-focus: currentColor;
   color: var(--message-link);
   background: transparent;
 }
-.messageBubble .text [data-mention-kind] {
+:is(.messageBubble, .raisedBubble) .text [data-mention-kind] {
   font-weight: var(--type-weight-medium);
   padding-inline: var(--space-1h);
 }
 /* An avatar keeps the same inset before it as above and below it. */
-.messageBubble .text [data-mention-kind][data-mention-avatar] {
+:is(.messageBubble, .raisedBubble)
+  .text
+  [data-mention-kind][data-mention-avatar] {
   padding-inline-start: var(--space-half);
 }
-.messageBubble .text :is(pre, .codeBlock, table) {
+:is(.messageBubble, .raisedBubble) .text :is(pre, .codeBlock, table) {
   border-radius: var(--message-inner-radius);
   background: var(--surface-panel);
   color: var(--text-standard);
@@ -3884,6 +3932,8 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   --mention-fill: initial;
   --mention-hover: initial;
   --mention-text: initial;
+  --mention-reference-text: initial;
+  --mention-reference-border: initial;
   --message-icon-subtle: initial;
   --message-icon-success: initial;
   --message-icon-categorical-purple: initial;
@@ -3914,14 +3964,21 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 }
 
 .messageBubble[data-own] {
+  background: var(--surface-message-own);
+}
+.raisedBubble[data-own] {
+  --raised-fill: var(--surface-message-own);
+}
+:is(.messageBubble, .raisedBubble)[data-own] {
   --selection-fill: var(--surface-text-selection-own);
   --selection-text: var(--text-on-selection-own);
   color: var(--text-message-own);
-  background: var(--surface-message-own);
   --message-link: var(--text-message-link-own);
   --mention-fill: var(--affordance-mention-own);
   --mention-hover: var(--affordance-mention-own-hover);
   --mention-text: var(--text-mention-own);
+  --mention-reference-text: var(--text-metadata-own);
+  --mention-reference-border: var(--text-metadata-own);
   /* Only reactions on your bubble take its ink and overlay. Reactions outside
      it, under an emoji-only message, or under a table-only one, keep the panel's. */
   --reaction-surface: var(--affordance-reaction-own);
@@ -3937,7 +3994,7 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 /* Neutral content and unboxed renderers keep selection paired with their surface. */
 .messageBubble[data-emoji-only],
 .messageBubble[data-unboxed],
-.messageBubble .text :is(code, pre, .codeBlock, table),
+:is(.messageBubble, .raisedBubble) .text :is(code, pre, .codeBlock, table),
 .messageBubble .spoiler[data-revealed="true"] {
   --selection-fill: var(--surface-text-selection);
   --selection-text: var(--text-on-selection);
@@ -3949,10 +4006,10 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   --message-metadata: initial;
 }
 
-.messageBubble[data-own] .text :is(code, pre, .codeBlock) {
+:is(.messageBubble, .raisedBubble)[data-own] .text :is(code, pre, .codeBlock) {
   color: var(--text-standard);
 }
-.messageBubble[data-own] .spoilerMask {
+:is(.messageBubble, .raisedBubble)[data-own] .spoilerMask {
   color: inherit;
 }
 .messageBubble[data-own]
@@ -3970,6 +4027,8 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   --mention-fill: initial;
   --mention-hover: initial;
   --mention-text: initial;
+  --mention-reference-text: initial;
+  --mention-reference-border: initial;
   --message-icon-subtle: initial;
   --message-icon-success: initial;
   --message-icon-categorical-purple: initial;
@@ -4212,10 +4271,10 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   text-wrap-style: auto;
 }
 
-.messageBubble[data-own] .text :is(h1, h2, h3, h4, h5, h6) {
+:is(.messageBubble, .raisedBubble)[data-own] .text :is(h1, h2, h3, h4, h5, h6) {
   color: inherit;
 }
-.messageBubble[data-own] .text th {
+:is(.messageBubble, .raisedBubble)[data-own] .text th {
   color: var(--text-standard);
 }
 
@@ -4672,6 +4731,8 @@ html[data-keyboard-navigation]
   --mention-fill: initial;
   --mention-hover: initial;
   --mention-text: initial;
+  --mention-reference-text: initial;
+  --mention-reference-border: initial;
   --message-icon-subtle: initial;
   --message-icon-success: initial;
   --message-icon-categorical-purple: initial;
@@ -5505,16 +5566,16 @@ html[data-keyboard-navigation]
    A seam's overflowing mark must paint and hit-test above adjacent messages.
    Keep the item wrapper transparent to pointers so a divider-led gutter item
    below cannot intercept events over an earlier seam mark, and restore
-   hit-testing on the mark and its expanded tray unless Virtua suppresses list
+   hit-testing on the mark, notice and expanded tray unless Virtua suppresses list
    pointers while scrolling. */
-.feed ol > li:has([data-gutter-run]) {
+:is(.feed, .threadHistory) ol > li:has([data-gutter-run]) {
   z-index: 2;
   pointer-events: none;
 }
-.feed
+:is(.feed, .threadHistory)
   ol:not([style*="pointer-events: none"])
   [data-gutter-run]
-  > :is([data-gutter-side], [data-gutter-tray]) {
+  > :is([data-gutter-side], [data-gutter-tray], [data-gutter-notice]) {
   pointer-events: auto;
 }
 

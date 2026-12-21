@@ -37,9 +37,11 @@ import {
 } from "../profiles/target";
 import {
   currentActivity,
-  workingRequests,
+  remoteStopTurnsKey,
+  workingIndicators,
   type CurrentActivity,
 } from "../agents/current-activity";
+import { ownsIndicator } from "../agents/request-activity";
 import {
   localActivity,
   localWorkLabel,
@@ -76,13 +78,13 @@ import styles from "./TypingIndicator.module.css";
 import { avatarMedia } from "../../shared/avatar-source";
 
 const noRows: readonly never[] = [];
-/** Mounted history presents every request this agent is working on here. */
+/** A mounted indicator covers the other mentions in its session too. */
 const presentsAllWork = (
   presented: ReadonlySet<string>,
-  ...[snapshot, agent, ...scope]: Parameters<typeof workingRequests>
+  ...[snapshot, agent, ...scope]: Parameters<typeof workingIndicators>
 ) => {
   if (!presented.size) return false;
-  const work = workingRequests(snapshot, agent, ...scope);
+  const work = workingIndicators(snapshot, agent, ...scope);
   return (
     !!work.length &&
     work.every((ids) => ids.some((id) => presented.has(`${agent}\n${id}`)))
@@ -435,6 +437,39 @@ export const TypingIndicator = memo(function TypingIndicator({
   };
   useSyncExternalStore(subscribeActivity, getLocal, getLocal);
   const agents = audience === "humans" ? [] : activeAgents;
+  const remoteStopTurns = useSyncExternalStore(
+    subscribeActivity,
+    () => {
+      const agent = agents.length === 1 ? agents[0] : undefined;
+      return agent
+        ? remoteStopTurnsKey(
+            session.agentActivity?.snapshot(channelId),
+            agent,
+            channelId,
+            threadRootId,
+            presentedRequests,
+          )
+        : "";
+    },
+    () => "",
+  );
+  // Another request still needs the chooser, so the bubble never shows one
+  // request while Stop ends another. Count threads too: a channel's Stop
+  // controls reach its threads' work even where the bubble omits it.
+  const otherWork = useSyncExternalStore(
+    subscribeActivity,
+    () => {
+      const agent = agents.length === 1 ? agents[0] : undefined;
+      if (!agent) return false;
+      const current = session.agentActivity?.snapshot(channelId);
+      return (
+        workingIndicators(current, agent, channelId, threadRootId).filter(
+          (ids) => !ids.some((id) => presentedRequests.has(`${agent}\n${id}`)),
+        ).length > 1
+      );
+    },
+    () => false,
+  );
   // The cue in flow shows these agents working below the conversation's
   // messages, so a request they have since replied to leaves them to it.
   useEndCue(session, channelId, threadRootId, inFlow ? agents : noRows);
@@ -735,15 +770,16 @@ export const TypingIndicator = memo(function TypingIndicator({
   // One agent with one stoppable request needs no chooser: the bubble opens
   // its Activity and offers Stop itself, as message activity does.
   const singleRequests =
-    agents.length === 1 && firstAgent ? controls.get(firstAgent) : undefined;
-  // Another request still needs the chooser, so the bubble never shows one
-  // request while Stop ends another. Count threads too: a channel's Stop
-  // controls reach its threads' work even where the bubble omits it.
-  const otherWork =
-    !!firstAgent &&
-    workingRequests(activity, firstAgent, channelId, threadRootId).filter(
-      (ids) => !ids.some((id) => presentedRequests.has(`${firstAgent}\n${id}`)),
-    ).length > 1;
+    agents.length === 1 && firstAgent
+      ? controls
+          .get(firstAgent)
+          ?.filter(
+            ({ work }) =>
+              !work ||
+              !activity ||
+              ownsIndicator(activity, channelId, firstAgent, work.messageId),
+          )
+      : undefined;
   // The channel's own cue shows only top-level work; a Stop for a thread there
   // would end work the bubble does not show, so that keeps the chooser too.
   const shown = (request: NonNullable<typeof singleRequests>[number]) => {
@@ -765,6 +801,9 @@ export const TypingIndicator = memo(function TypingIndicator({
   const inline =
     firstAgent && single && singleOpen
       ? {
+          key: single.work
+            ? single.control.key
+            : `${single.control.key}:${remoteStopTurns}`,
           open: singleOpen,
           stopping: singleStopping,
           stop: stopButton(
@@ -969,6 +1008,7 @@ function AgentChooser({
   /** One stoppable request: the bubble opens this Activity and shows Stop. */
   inline?:
     | {
+        key: string;
         open: Parameters<NavigateActivity>;
         stop: ReactNode;
         stopping: boolean;
@@ -1112,6 +1152,7 @@ function AgentChooser({
         />
         {inline && (
           <span
+            key={inline.key}
             ref={restoreFocusOnRemoval}
             className={styles.inlineStop}
             data-stopping={inline.stopping || undefined}

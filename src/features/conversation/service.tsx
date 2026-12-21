@@ -23,6 +23,7 @@ import {
   MessageComposer,
   type MessageComposerProps,
 } from "../messages/MessageComposer";
+import { MessageBubble } from "../messages/MessageBubble";
 import { MessageRow, type MessageRowProps } from "../messages/MessageRow";
 import {
   PluginMessageBody,
@@ -201,7 +202,13 @@ export type Conversation = {
     };
     /** A message's body without its row: the plugin renderer that claims it,
      * or host Markdown with inline, link and code block renderers. */
-    MessageBody: (props: MessageBodyProps) => ReactNode;
+    MessageBody: ((props: MessageBodyProps) => ReactNode) & {
+      /** Older hosts ignore preview and may mount interactive plugin content. */
+      readonly supportsPreview?: true;
+    };
+    /** Noninteractive raised message surface. The caller owns placement,
+     * sizing, controls and any attachment display. Absent on older hosts. */
+    readonly MessageBubble?: typeof MessageBubble | undefined;
     /** The host's card for a preview rail's small slot: an optional tile, a
      * title, a caption, an optional status pill with `statusTone` and one
      * action. A link preview renderer can draw it to look like the host's own
@@ -517,8 +524,18 @@ export class ConversationService extends Service implements Conversation {
         <MessageComposer {...props} extensions={this} />
       ),
       Message,
-      MessageBody: (props: MessageBodyProps) => (
-        <PluginMessageBody {...props} extensions={this} />
+      MessageBubble,
+      MessageBody: Object.assign(
+        (props: MessageBodyProps) => (
+          <PluginMessageBody
+            {...props}
+            extensions={this}
+            navigation={
+              props.preview ? this.ctx.reflect.get("navigation") : undefined
+            }
+          />
+        ),
+        { supportsPreview: true as const },
       ),
       SmallCard,
       ReplyBranch,

@@ -1275,6 +1275,9 @@ describe("GooseRuntime", () => {
       inputSchema: { type: "object" },
       call: async (client) => {
         signal = client.signal;
+        expect(client.normalCompletionReason).toBe(
+          "The ACP turn completed normally",
+        );
         if (!signal) throw new Error("Cancellation required");
         signal.throwIfAborted();
         enter();
@@ -1307,6 +1310,7 @@ describe("GooseRuntime", () => {
       expect(signal?.aborted).toBe(false);
       await interruptible.mock.calls[0]?.[0]();
       expect(signal?.aborted).toBe(true);
+      expect(signal?.reason.message).toBe("The turn has ended");
       await f.deliver(message("2", "next"));
       await vi.waitFor(() => expect(process.turns).toHaveLength(2));
       expect(signal?.aborted).toBe(true);
@@ -1349,8 +1353,11 @@ describe("GooseRuntime", () => {
           call: async (client) => {
             if (!client.signal) throw new Error("Cancellation required");
             client.signal.throwIfAborted();
+            expect(client.normalCompletionReason).toBe(
+              "The ACP turn completed normally",
+            );
             signals.push(client.signal);
-            return "live";
+            return JSON.stringify({ status: "saved", persistence: "device" });
           },
         },
       ],
@@ -1363,7 +1370,7 @@ describe("GooseRuntime", () => {
       if (!process || !id) throw new Error("Missing turn");
       const capture = () =>
         process.mcp(id, "tools/call", { name: "fixture_signal" });
-      await capture();
+      expect(JSON.stringify(await capture())).toContain("saved");
       await f.deliver(message("2", "steer"));
       await vi.waitFor(() => expect(process.turns[0]?.steered).toHaveLength(1));
       expect(signals[0]?.aborted).toBe(false);
@@ -1378,6 +1385,11 @@ describe("GooseRuntime", () => {
       expect(signals[0]?.aborted).toBe(false);
       process.turns[0]?.finish();
       await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true));
+      expect(Object.getPrototypeOf(signals[0]?.reason)).toBe(Error.prototype);
+      expect(signals[0]?.reason.message).toBe(
+        "The ACP turn completed normally",
+      );
+      expect(await capture()).toMatchObject({ result: { isError: true } });
       await f.deliver(message("3", "new work"));
       await vi.waitFor(() => expect(process.turns).toHaveLength(2));
       await capture();
@@ -1390,6 +1402,9 @@ describe("GooseRuntime", () => {
         }),
       ).not.toMatchObject({ result: { isError: true } });
       expect(signals[1]?.aborted).toBe(true);
+      expect(signals[1]?.reason.message).toBe(
+        "The ACP turn completed normally",
+      );
       // The final tool result still reaches Goose before ACP cancel is sent.
       expect(process.cancelled).toHaveLength(0);
       process.update(id, {
@@ -1402,10 +1417,73 @@ describe("GooseRuntime", () => {
       await vi.waitFor(() => expect(process.turns).toHaveLength(3));
       await capture();
       expect(signals[2]?.aborted).toBe(false);
+      f.runtime.sync([]);
       const retired = f.runtime.retire(self);
       expect(signals[2]?.aborted).toBe(true);
+      expect(signals[2]?.reason.message).toBe("The Goose agent was retired");
       await retired;
     } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("keeps a saved receipt cancellable when Stop overtakes a final send", async () => {
+    let signal: AbortSignal | undefined;
+    const f = setup({
+      hold: true,
+      added: [
+        {
+          name: "fixture_save",
+          description: "Save locally",
+          inputSchema: { type: "object" },
+          call: async (client) => {
+            expect(client.normalCompletionReason).toBe(
+              "The ACP turn completed normally",
+            );
+            signal = client.signal;
+            return "saved";
+          },
+        },
+      ],
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.agent.publish.mockImplementationOnce(async (template) => {
+      await held;
+      return { ...message("9", template.content), ...template };
+    });
+    const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+    try {
+      await f.deliver(message("1", "save"), { interruptible });
+      await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
+      const process = f.goose();
+      const turn = process?.turns[0];
+      if (!process || !turn) throw new Error("Missing turn");
+      expect(
+        JSON.stringify(
+          await process.mcp(turn.sessionId, "tools/call", {
+            name: "fixture_save",
+          }),
+        ),
+      ).toContain("saved");
+      const final = process.mcp(turn.sessionId, "tools/call", {
+        name: "send",
+        arguments: { text: "Done", audience: "everyone", final: true },
+        _meta: { "agent-tool-call-request-id": "final-call" },
+      });
+      await vi.waitFor(() => expect(f.agent.publish).toHaveBeenCalledTimes(1));
+      await interruptible.mock.calls[0]?.[0]();
+      const reason = signal?.reason;
+      expect(reason?.message).toBe("The turn has ended");
+      release();
+      await final;
+      turn.finish();
+      await flush();
+      expect(signal?.reason).toBe(reason);
+    } finally {
+      release();
       f.runtime.dispose();
     }
   });
@@ -4694,7 +4772,23 @@ it("switching voice off closes its live seat and releases queued typed work", as
 });
 
 it("runs typed text queued during voice once goose lets go of the session", async () => {
-  const f = setup({ scope: "channel" });
+  let voiceToolSignal: AbortSignal | undefined;
+  const f = setup({
+    scope: "channel",
+    added: [
+      {
+        name: "fixture_voice_signal",
+        description: "Capture the delegated work lifetime",
+        inputSchema: { type: "object" },
+        call: async (client) => {
+          expect(client.normalCompletionReason).toBeUndefined();
+          client.signal?.throwIfAborted();
+          voiceToolSignal = client.signal;
+          return "captured";
+        },
+      },
+    ],
+  });
   vi.mocked(openVoice).mockImplementation(
     async (process, sessionId, _seat, _instructions, start) => {
       const result = (await start(() =>
@@ -4740,6 +4834,15 @@ it("runs typed text queued during voice once goose lets go of the session", asyn
       sessionUpdate: "session_info_update",
       _meta: { goose: { activeRunId: "delegated" } },
     });
+    await flush();
+    expect(
+      JSON.stringify(
+        await process.mcp(sessionId, "tools/call", {
+          name: "fixture_voice_signal",
+        }),
+      ),
+    ).toContain("captured");
+    expect(voiceToolSignal?.aborted).toBe(false);
     const workingUntil = vi.fn<Delivery["workingUntil"]>();
     await f.deliver(message("1", "typed while speaking"), { workingUntil });
     // goose answers the stop and ends the run, then saves the transcript
@@ -4749,6 +4852,8 @@ it("runs typed text queued during voice once goose lets go of the session", asyn
     });
     const closed = seat.close();
     await vi.waitFor(() => expect(process.cancelled).toContain(sessionId));
+    expect(voiceToolSignal?.aborted).toBe(true);
+    expect(voiceToolSignal?.reason.message).toBe("The turn has ended");
     process.update(sessionId, {
       sessionUpdate: "session_info_update",
       _meta: { goose: { activeRunId: null } },
@@ -5841,16 +5946,30 @@ describe("goose turns through the agent gateway", () => {
     return { forwarding, opens, calls, native };
   };
   /** The runner's frozen `gateway` for a turn at `route`. */
-  const dispatched = (route: typeof enabled = enabled) =>
+  const dispatched = (route: typeof enabled = enabled, trigger?: "watch") =>
     ({
       gateway: {
         route,
-        turn: { channel_id: null, message_id: "1".repeat(64), thread_id: null },
+        turn: {
+          channel_id: null,
+          message_id: "1".repeat(64),
+          thread_id: null,
+          ...(trigger ? { trigger } : {}),
+        },
         upstream: { base: "/goose" },
       },
     }) as unknown as Partial<Delivery>;
   const root = message("1", "Howzit");
   const key = `${channel}/${root.id}`;
+  /** A later message in `root`'s thread. */
+  const reply = (id: string, text = "@Gander and the tests") =>
+    message(id, text, {
+      tags: [
+        ["h", channel],
+        ["e", root.id, "", "reply"],
+        ["p", self],
+      ],
+    });
 
   it("answers a forwarded turn's Buzz tool calls while it runs, and not after", async () => {
     const write = vi.fn();
@@ -6449,6 +6568,37 @@ describe("goose turns through the agent gateway", () => {
     },
   );
 
+  it("starts no process for a standalone turn that ends during the provider lookup", async () => {
+    const g = gateway();
+    const ended = new AbortController();
+    const f = setup({
+      forwarding: g.forwarding,
+      defaultProvider: async () => {
+        ended.abort(new Error("The timer expired"));
+        throw new Error("Too many processes are running");
+      },
+    });
+    try {
+      await expect(
+        f.runtime.runOnce({
+          delivery: {
+            agent: f.agent,
+            channelId: channel,
+            config: DEFAULT_CONFIG,
+            ...dispatched(),
+          },
+          key: "Timer",
+          signal: ended.signal,
+          prompt: async () => "Check in",
+        } as unknown as Parameters<GooseRuntime["runOnce"]>[0]),
+      ).resolves.toEqual({ ok: false, error: "The timer expired" });
+      expect(f.fake.geese).toEqual([]);
+      expect(g.opens).toEqual([]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
   it("runs a protected agent's dispatched turn inside its containment, as it would without the gateway", async () => {
     const g = gateway();
     const f = setup({ forwarding: g.forwarding, provider: "databricks" });
@@ -6789,6 +6939,11 @@ describe("goose turns through the agent gateway", () => {
       await f.deliver(root, dispatched());
       await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
       expect(f.runtime.sessionState(agent, place)).toBe("active");
+      // A steer goose has taken stops with the turn, as quietly.
+      await f.deliver(reply("2"), dispatched());
+      await vi.waitFor(() =>
+        expect(f.fake.geese[0]?.turns[0]?.steered).toHaveLength(1),
+      );
       await f.runtime.session(agent, place, "interrupt");
       await vi.waitFor(() => expect(g.calls).toContain("close 1"));
       expect(f.fake.geese[0]?.killed).toBe(true);
@@ -6796,6 +6951,130 @@ describe("goose turns through the agent gateway", () => {
         expect(f.runtime.sessionState(agent, place)).toBe("idle"),
       );
       expect(f.published).toEqual([]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("steers a running forwarded turn with a message in its thread", async () => {
+    const g = gateway();
+    const f = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      hold: true,
+    });
+    try {
+      // A watch in the thread started the turn; a mention still steers it.
+      await f.deliver(root, dispatched(enabled, "watch"));
+      await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
+      // A steer runs on the turn's own model: its route is never asked.
+      const steerRoute = vi.fn(async () => ({ model: "goose-model-c" }));
+      await f.deliver(reply("2", "@Gander also check the tests"), {
+        ...dispatched(),
+        route: steerRoute,
+      });
+      const turn = f.fake.geese[0]?.turns[0];
+      await vi.waitFor(() => expect(turn?.steered).toHaveLength(1));
+      expect(turn?.steered[0]).toContain("also check the tests");
+      expect(steerRoute).not.toHaveBeenCalled();
+      // One generation and one goose: the message joined the turn.
+      expect(g.opens).toHaveLength(1);
+      expect(f.fake.geese).toHaveLength(1);
+      // A message on another model waits for a turn of its own, and later
+      // ones wait behind it rather than pass it.
+      await f.deliver(reply("3", "@Gander redo it"), {
+        ...dispatched(),
+        model: "goose-model-b",
+      } as Partial<Delivery>);
+      await f.deliver(reply("4", "@Gander and the docs"), dispatched());
+      await flush(30);
+      expect(turn?.steered).toHaveLength(1);
+      turn?.finish();
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      await vi.waitFor(() => expect(f.fake.geese[1]?.turns).toHaveLength(1));
+      expect(f.fake.geese[1]?.turns[0]?.text).toContain("redo it");
+      // While 4 still waits, a later message neither steers 3's turn nor
+      // runs before 4.
+      await f.deliver(reply("5", "@Gander then ship it"), dispatched());
+      await flush(30);
+      expect(f.fake.geese[1]?.turns[0]?.steered).toEqual([]);
+      f.fake.geese[1]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(f.fake.geese[2]?.turns).toHaveLength(1));
+      expect(f.fake.geese[2]?.turns[0]?.text).toContain("and the docs");
+      expect(f.fake.geese[2]?.turns[0]?.text).not.toContain("then ship it");
+      f.fake.geese[2]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(f.fake.geese[3]?.turns).toHaveLength(1));
+      expect(f.fake.geese[3]?.turns[0]?.text).toContain("then ship it");
+      f.fake.geese[3]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(g.calls).toContain("close 4"));
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("reports once the failure of a forwarded turn a steer joined", async () => {
+    const g = gateway();
+    const f = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      hold: true,
+    });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
+      g.opens[0]?.onEvent({
+        type: "admitted",
+        request: 1,
+        class: "inference",
+        child: false,
+      });
+      const workingUntil = vi.fn<Delivery["workingUntil"]>();
+      await f.deliver(reply("2"), { ...dispatched(), workingUntil });
+      const turn = f.fake.geese[0]?.turns[0];
+      await vi.waitFor(() => expect(turn?.steered).toHaveLength(1));
+      // The model fails after goose took the steer: the turn says so, once.
+      turn?.finish("refusal");
+      await vi.waitFor(() => expect(f.published).toHaveLength(1));
+      expect(f.published[0]?.content).toContain("goose refused the request");
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      await flush(30);
+      expect(f.published).toHaveLength(1);
+      // The steered message failed with the turn; nobody stopped it.
+      await expect(workingUntil.mock.calls[0]?.[0]).resolves.toEqual({
+        ok: false,
+      });
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("gives a follow-up goose refuses as a steer a forwarded turn of its own, routed once", async () => {
+    const g = gateway();
+    const f = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      hold: true,
+    });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
+      const turn = f.fake.geese[0]?.turns[0];
+      // Another run took its place: goose refuses the steer.
+      if (turn) turn.runId = "run-elsewhere";
+      const route = vi.fn(async () => ({ model: "goose-model-b" }));
+      await f.deliver(reply("2"), {
+        ...dispatched(),
+        route,
+      } as Partial<Delivery>);
+      await flush(30);
+      expect(turn?.steered).toEqual([]);
+      turn?.finish();
+      await vi.waitFor(() => expect(f.fake.geese[1]?.turns).toHaveLength(1));
+      expect(f.fake.geese[1]?.turns[0]?.text).toContain("and the tests");
+      expect(f.fake.geese[0]?.turns).toHaveLength(1);
+      expect(route).toHaveBeenCalledTimes(1);
+      f.fake.geese[1]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(g.calls).toContain("close 2"));
     } finally {
       f.runtime.dispose();
     }

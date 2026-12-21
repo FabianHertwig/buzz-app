@@ -410,6 +410,9 @@ export function createPluginManager(
         if (inUse === read) inUse = undefined;
       };
     },
+    /** Keeps a replaced plugin loaded while `drain(id)` is pending. */
+    drainReplaced: (drain: (id: string) => Promise<void> | undefined) =>
+      runtime.drainReplaced(drain),
     requests,
     reload: (id: string) => update(() => storage.reloadPlugin(id), 120_000),
     retryPlugin: (id: string) => {

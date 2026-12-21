@@ -6,17 +6,18 @@
 // finds the channel, decides which agents use it and keeps the device record
 // as their mirror.
 import {
+  ATTENTION_SCHEMA,
+  ATTENTION_SCHEMA_V2,
+  attentionSchema,
   OBJECT_LIMIT,
+  zoneProblem,
   type AttentionObject,
   type AttentionValue,
 } from "./attention";
 import {
-  ATTENTION_SCHEMA_V2,
-  calendar,
   CONTENT_BYTES,
   recordProblem,
   settleRecords,
-  unstorable,
 } from "./attention-records";
 import {
   ARTIFACT_KIND,
@@ -38,8 +39,7 @@ import type {
 } from "../relay/artifact-sync";
 
 export const ATTENTION_TYPE = "buzz.agent-attention";
-export const ATTENTION_SCHEMA = "agent-attention/v1";
-export { ATTENTION_SCHEMA_V2 };
+export { ATTENTION_SCHEMA, ATTENTION_SCHEMA_V2 };
 /** Heads of the type a writer lets the channel hold, valid or not: the
  * relay's sync limit counts every one. */
 export const HEAD_LIMIT = 2 * OBJECT_LIMIT;
@@ -110,21 +110,6 @@ export const emptySet = (channel: string): AttentionSet => ({
   heads: {},
   count: 0,
 });
-
-/** Throws when `value` can't be written as an `agent-attention/v1` record.
- * `existing` says whether the record it replaces is a calendar timer, which
- * this build can remove or change to an interval timer, but not save. */
-const assertStorable = (
-  slug: string,
-  value: AttentionValue,
-  existing = false,
-) => {
-  if (unstorable(value))
-    throw new AttentionError(
-      "invalid",
-      `${slug}: This build can't save calendar timers in a community yet.${existing ? " Remove it, or change it from a newer build." : ""}`,
-    );
-};
 
 /** The set that `events`, the channel's current heads, describe (Reading
  * attention, step 3): a record that fails its checks is skipped and reported, the others
@@ -297,19 +282,28 @@ export async function publishChanges(
   io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
   set: AttentionSet,
   changes: readonly AttentionEdit[],
+  removed?: (slug: string, revision: string) => Promise<void>,
 ): Promise<Replaced> {
   const replaced = new Map<
     string,
     { prior: string | undefined; head: string | undefined }
   >();
-  // Every change is checked first, so a refused one leaves none published.
-  for (const { slug, value } of changes)
-    if (value)
-      assertStorable(slug, value, calendar(set.attention[slug]?.value));
+  // Every change is checked first, so a refused one leaves none published:
+  // this build's reader would skip a calendar timer whose zone is not an
+  // IANA name.
+  for (const { slug, value } of changes) {
+    const problem = value && zoneProblem(value);
+    if (problem) throw new AttentionError("invalid", `${slug}: ${problem}`);
+  }
   let current = set;
   for (const change of changes) {
     const prior = current.heads[change.slug];
-    const head = await publishChange(io, current, change);
+    const head = await publishChange(
+      io,
+      current,
+      change,
+      removed && ((revision) => removed(change.slug, revision)),
+    );
     replaced.set(change.slug, { prior: prior?.id, head: head?.id });
     const { [change.slug]: _, ...heads } = current.heads;
     current = {
@@ -364,11 +358,10 @@ export function revision(input: {
   const { channel, d, slug, op, prev, value, tags = [] } = input;
   if ((op === "create") !== (prev === undefined))
     throw new Error("Only a create has no previous revision");
-  if (op !== "delete" && value) assertStorable(slug, value);
   const content =
     op === "delete"
       ? ""
-      : JSON.stringify({ schema: ATTENTION_SCHEMA, slug, value });
+      : JSON.stringify({ schema: attentionSchema(value), slug, value });
   if (encoder.encode(content).length > CONTENT_BYTES)
     throw new AttentionError("invalid", `${slug} is too large to store`);
   return {
@@ -463,6 +456,7 @@ export async function publishChange(
   io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
   set: AttentionSet,
   change: Readonly<{ slug: string; value: AttentionValue | null }>,
+  removed?: (revision: string) => Promise<void>,
 ): Promise<RelayHead | null> {
   const { slug, value } = change;
   // It can't check what a record it skipped holds, so only a removal may
@@ -517,7 +511,10 @@ export async function publishChange(
       }),
       head.id,
     );
-    if (sent.status === "accepted") return null;
+    if (sent.status === "accepted") {
+      await removed?.(sent.id);
+      return null;
+    }
     if (sent.refusal === "conflict") throw changed();
     throw new Error(`${slug} was not removed: ${sent.message}`);
   }

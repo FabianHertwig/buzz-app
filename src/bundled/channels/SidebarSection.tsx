@@ -68,6 +68,7 @@ function SectionMenuContents() {
 
 export function SidebarSection({
   sectionKey,
+  hold,
   title,
   icon,
   session,
@@ -174,6 +175,9 @@ export function SidebarSection({
         stop(focus: boolean): void;
       }
     | undefined;
+  /** Called while someone is working in the card: focus is in it, its menus
+   * or dialogs, or one of its dialogs is open. Returns the release. */
+  hold?: ((sectionKey: string) => () => void) | undefined;
   /** Single-pointer and keyboard reordering; an absent direction is disabled. */
   move?:
     | { up?: (() => void) | undefined; down?: (() => void) | undefined }
@@ -216,6 +220,49 @@ export function SidebarSection({
   useEffect(() => () => clearTimeout(pendingToggle.current), []);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState("");
+  // Focus moving between two parts of the card leaves and enters in turn, so
+  // leaving takes effect only if nothing re-entered by the next task.
+  const [focused, setFocused] = useState(false);
+  const leaving = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const settling = useRef<number>(undefined);
+  const stopLeaving = () => {
+    clearTimeout(leaving.current);
+    if (settling.current !== undefined) cancelAnimationFrame(settling.current);
+    settling.current = undefined;
+  };
+  const focusChange = (inside: boolean) => {
+    stopLeaving();
+    if (inside) setFocused(true);
+    else leaving.current = setTimeout(() => setFocused(false));
+  };
+  useEffect(
+    () => () => {
+      clearTimeout(leaving.current);
+      if (settling.current !== undefined)
+        cancelAnimationFrame(settling.current);
+    },
+    [],
+  );
+  // Removing the focused element moves focus to the body without a blur. A
+  // closing menu does that too, then returns focus a frame later, so let go
+  // only if the body still has focus after that.
+  useEffect(() => {
+    if (!focused || settling.current !== undefined) return;
+    const onBody = () =>
+      !document.activeElement || document.activeElement === document.body;
+    if (!onBody()) return;
+    settling.current = requestAnimationFrame(() => {
+      settling.current = undefined;
+      leaving.current = setTimeout(() => {
+        if (onBody()) setFocused(false);
+      });
+    });
+  });
+  const held =
+    !!hold && (focused || customFilterOpen || removeOpen || removing);
+  useEffect(() => {
+    if (held) return hold?.(sectionKey);
+  }, [held, hold, sectionKey]);
   const canRemove = !!onRemove && sectionKey.startsWith("group:");
   const remove = async () => {
     if (!onRemove || removing) return;
@@ -500,6 +547,7 @@ export function SidebarSection({
       dragging={dragging}
       menuOpen={menuOpen && !inSubnav}
       unpadded={unpadded}
+      onFocusChange={hold && focusChange}
     >
       <NavigationSectionHeading
         disclosure

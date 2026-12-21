@@ -75,6 +75,7 @@ function LiveBubble({
 }
 
 const viewport = vi.hoisted(() => ({
+  wrapItems: false,
   size: 0,
   start: 0,
   caches: [] as unknown[],
@@ -83,7 +84,7 @@ const viewport = vi.hoisted(() => ({
 // Control the independent virtualizer's public measurement/shift contract.
 // React itself owns the real timeline's refs, render and effect ordering.
 vi.mock("virtua", async () => {
-  const { forwardRef, useImperativeHandle } = await import("react");
+  const { Children, forwardRef, useImperativeHandle } = await import("react");
   return {
     Virtualizer: forwardRef(function Virtualizer(
       {
@@ -116,9 +117,13 @@ vi.mock("virtua", async () => {
         }),
         [],
       );
+      const items =
+        typeof children === "function" ? data.map(children) : children;
       return (
         <ol aria-label="Virtualized messages" data-shift={shift}>
-          {typeof children === "function" ? data.map(children) : children}
+          {viewport.wrapItems
+            ? Children.map(items, (item) => <li>{item}</li>)
+            : items}
         </ol>
       );
     }),
@@ -1947,6 +1952,55 @@ it("opens a relayed run around a linked message that joins it after the reveal",
   }
 });
 
+it("keeps a focused linked relay visible in gutter mode when verification arrives after focus", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  try {
+    const [first] = updates(1).map(({ audience: _audience, ...row }) => ({
+      ...row,
+      authorId: "owner",
+      content: "Notice\n\nRelayed activity-0",
+    }));
+    if (!first) throw new Error("Missing relay fixture");
+    const visit = {
+      messageId: first.id,
+      signal: new AbortController().signal,
+    };
+    // The link lands while verification is still pending and the row takes focus.
+    const view = render(
+      content(
+        [{ ...first, relayedFrom: { agent: "zerk", verified: false } }],
+        visit,
+      ),
+    );
+    const linkedButton = screen.getByRole("button", {
+      name: "Retain activity-0",
+    });
+    expect(linkedButton).toBeVisible();
+    linkedButton.focus();
+    expect(linkedButton).toHaveFocus();
+
+    // Verification arrives while focused: the gutter disclosure expands so the row stays visible.
+    view.rerender(
+      content(
+        [{ ...first, relayedFrom: { agent: "zerk", verified: true } }],
+        visit,
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "zerk: Notice Relayed activity-0" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(screen.getByRole("region", { name: "1 update" })).getByRole(
+        "button",
+        { name: "Retain activity-0" },
+      ),
+    ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
 it("keeps the day divider above a relayed run that starts a day, open or closed", () => {
   const { owner, updates, content } = activityFixture();
   const later = 100 + 2 * 86_400;
@@ -2014,7 +2068,7 @@ it("folds a run of relayed messages into one line that opens to each message", (
   }
 });
 
-it("keeps verified relayed titles in their own disclosure next to a gutter mark", () => {
+it("shares one gutter mark across contiguous titles and replyless verified relays while keeping reply-bearing relays inline", () => {
   const { owner, updates, content } = activityFixture();
   setThreadTitlePresentation("activity-folding", "alpha", "gutter");
   const rows = updates(4).map(({ audience: _audience, ...row }, index) => ({
@@ -2025,20 +2079,79 @@ it("keeps verified relayed titles in their own disclosure next to a gutter mark"
   }));
   try {
     render(content(rows, undefined, false, owner.session, true));
+    // Reply-bearing verified relay stays inline (never becomes a thread title mark).
     expect(
-      screen.getByRole("button", { name: /thread: Update 3/ }),
+      screen.getByRole("button", { name: "Retain activity-3" }),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: /thread: Update 0/ }));
-    expect(screen.getByRole("region", { name: "1 update" })).toBeVisible();
+    // No separate RelayedRunPreview duplicates the folded relays.
+    expect(
+      screen.queryByRole("button", { name: /^Show \d+ messages by zerk/ }),
+    ).toBeNull();
+    // Contiguous title (activity-0) + 2 replyless verified relays (activity-1, activity-2) share ONE mark.
+    const mark = screen.getByRole("button", { name: "3 updates" });
+    expect(mark).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Retain activity-1" }),
     ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: /^Show 2 messages by zerk/ }),
-    );
+    fireEvent.click(mark);
+    expect(screen.getByRole("region", { name: "3 updates" })).toBeVisible();
+    for (const id of ["activity-0", "activity-1", "activity-2"])
+      expect(
+        screen.getByRole("button", { name: `Retain ${id}` }),
+      ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("folds a single verified relay into a gutter mark without onOpenThread, while keeping agents activity and unverified claims out", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  const [first, second, third] = updates(3);
+  if (!first || !second || !third) throw new Error("Missing fixture rows");
+  const { audience: _firstAudience, ...firstBase } = first;
+  const { audience: _thirdAudience, ...thirdBase } = third;
+  const rows: ChannelMessage[] = [
+    {
+      ...firstBase,
+      authorId: "owner",
+      content: "Relayed update",
+      relayedFrom: { agent: "zerk", verified: true },
+    },
+    {
+      ...second,
+      audience: "agents",
+      authorId: "owner",
+      content: "Relayed for zerk\n\nInternal agent progress",
+      relayedFrom: {
+        agent: "zerk",
+        verified: true,
+        notice: "Relayed for zerk",
+      },
+    },
+    {
+      ...thirdBase,
+      authorId: "owner",
+      content: "Unverified claim",
+      relayedFrom: { agent: "zerk", verified: false },
+    },
+  ];
+  try {
+    // onOpenThread omitted (openThread = false) — single verified relay still gets a gutter mark.
+    render(content(rows, undefined, false, owner.session, false));
     expect(
-      screen.getByRole("button", { name: "Retain activity-1" }),
+      screen.getByRole("button", { name: "zerk: Relayed update" }),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Retain activity-0" }),
+    ).toBeNull();
+    // Direct audience === "agents" stays in ActivityGroupPreview.
+    expect(
+      screen.getByRole("button", {
+        name: /Show activity history: zerk: Internal agent progress/,
+      }),
+    ).toBeVisible();
+    // Unverified relay claim stays visible as an ordinary message.
     expect(
       screen.getByRole("button", { name: "Retain activity-2" }),
     ).toBeVisible();
@@ -2047,49 +2160,91 @@ it("keeps verified relayed titles in their own disclosure next to a gutter mark"
   }
 });
 
-it("restores the exact title's offset inside a measured gutter run", () => {
-  const { owner, updates, content } = activityFixture();
-  const frames: FrameRequestCallback[] = [];
-  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-    frames.push(callback);
-    return frames.length;
-  });
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
-    function (this: HTMLElement) {
-      return {
-        top: this.dataset.messageId === "activity-4" ? 240 : 0,
-        left: 0,
-        right: 800,
-        bottom: 0,
-        width: 800,
-        height: 0,
-        x: 0,
-        y: 0,
-        toJSON() {},
-      };
-    },
-  );
-  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
-  writeView("activity-folding", "scroll:alpha", {
-    bottom: false,
-    anchor: { id: "activity-4", y: 20 },
-  });
-  const rows = updates(6).map(({ audience: _audience, ...row }) => ({
-    ...row,
-    threadTitle: true as const,
-  }));
-  try {
-    render(content(rows, undefined, false, owner.session, true));
-    expect(screen.getByText("Update 4")).toBeVisible();
-    viewport.scrollToIndex.mockClear();
-    act(() => {
-      for (const callback of frames.splice(0)) callback(0);
+it.each(["title", "notice"])(
+  "restores the %s at its rendered offset inside a measured gutter run",
+  async (anchor) => {
+    viewport.wrapItems = anchor === "notice";
+    const { owner, updates, content } = activityFixture();
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.push(callback);
+      return frames.length;
     });
-    expect(viewport.scrollToIndex).toHaveBeenCalledWith(0, {
-      align: "start",
-      offset: 220,
+    let history: HTMLElement | undefined;
+    const offsets = new Map([
+      ["activity-4", 240],
+      ["activity-6", 260],
+      ["activity-8", 280],
+    ]);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+      function (this: HTMLElement) {
+        const offset =
+          offsets.get(this.dataset.messageId ?? "") ??
+          (this.tagName === "LI" ? 0 : undefined);
+        const top =
+          offset === undefined ? 0 : offset - (history?.scrollTop ?? 0);
+        return new DOMRect(0, top, 800, 0);
+      },
+    );
+    setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+    writeView("activity-folding", "scroll:alpha", {
+      bottom: false,
+      anchor: { id: anchor === "notice" ? "activity-1" : "activity-4", y: 20 },
     });
-  } finally {
-    owner.dispose();
-  }
-});
+    const rows = updates(9).map(({ audience: _audience, ...row }, index) =>
+      anchor === "notice" && [1, 4, 6, 8].includes(index)
+        ? {
+            ...row,
+            membership: {
+              type: "member_joined" as const,
+              actor: "author",
+              target: row.id,
+            },
+          }
+        : { ...row, threadTitle: true as const },
+    );
+    try {
+      const timeline = (count: number) =>
+        content(rows.slice(0, count), undefined, false, owner.session, true);
+      const { rerender } = render(timeline(6));
+      history = screen.getByRole("region", { name: "Channel message history" });
+      if (anchor === "notice") {
+        expect(
+          screen.getByRole("button", { name: "4 updates" }),
+        ).toHaveAttribute("aria-expanded", "false");
+        expect(screen.getByText(/activity-1.*activity-4/)).toBeVisible();
+      } else expect(screen.getByText("Update 4")).toBeVisible();
+      viewport.scrollToIndex.mockClear();
+      act(() => {
+        for (const callback of frames.splice(0)) callback(0);
+      });
+      expect(viewport.scrollToIndex).toHaveBeenCalledWith(0, {
+        align: "start",
+        offset: 220,
+      });
+      if (anchor === "notice") {
+        // Apply the initial scroll and park the reader on the visible summary.
+        Object.defineProperty(history, "scrollHeight", { value: 1200 });
+        history.scrollTop = 220;
+        fireEvent.pointerDown(history);
+        fireEvent.pointerUp(history);
+        // Each arrival replaces the summary. Keep the original 20px offset
+        // across both replacements and the virtualizer's later measurement.
+        rerender(timeline(7));
+        expect(history.scrollTop).toBe(240);
+        rerender(timeline(9));
+        expect(history.scrollTop).toBe(260);
+        await act(async () => {
+          offsets.set("activity-8", 320);
+          screen.getByRole("list", {
+            name: "Virtualized messages",
+          }).style.height = "1240px";
+        });
+        expect(history.scrollTop).toBe(300);
+      }
+    } finally {
+      viewport.wrapItems = false;
+      owner.dispose();
+    }
+  },
+);

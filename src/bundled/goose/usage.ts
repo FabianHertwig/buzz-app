@@ -110,12 +110,16 @@ export function sessionUsage(
         str(inference?.resolvedModel) ||
         "goose",
       tokens: {
-        // The uncached input is known only with both cache counts.
+        // The uncached input is known only with both cache counts; keep the
+        // prompt total when either is absent so models that do not price the
+        // missing count still price every prompt token.
         ...(prompt !== undefined &&
         cacheRead !== undefined &&
         cacheWrite !== undefined
           ? { input: Math.max(0, prompt - cacheRead - cacheWrite) }
-          : {}),
+          : prompt !== undefined
+            ? { prompt }
+            : {}),
         ...(output !== undefined ? { output } : {}),
         ...(cacheRead !== undefined ? { cacheRead } : {}),
         ...(cacheWrite !== undefined ? { cacheWrite } : {}),
@@ -147,6 +151,8 @@ type Read = Readonly<{
   /** Kept by a community none of whose agents owns it: when goose last
    * updated it, without its usage. */
   marker?: true | undefined;
+  /** Loaded from the usage cache rather than exported in this run. */
+  cached?: true | undefined;
 }>;
 /** One workspace's sessions as the app's earlier reads left them. */
 type Workspace = {
@@ -213,9 +219,20 @@ async function refresh(
   save: (sessionId: string, read: Read) => void,
 ) {
   const startedAt = Date.now();
+  const missingPrompt = (session: SessionUsage | undefined) =>
+    session?.observations.some(
+      ({ tokens }) =>
+        tokens.input === undefined &&
+        tokens.prompt === undefined &&
+        (tokens.cacheRead === undefined || tokens.cacheWrite === undefined),
+    ) ?? false;
   const kept = (row: GooseSessionRow) => {
     const read = state.reads.get(row.sessionId);
-    return read?.settled && read.at === row.at ? read : undefined;
+    return read?.settled &&
+      read.at === row.at &&
+      !(read.cached && missingPrompt(read.session))
+      ? read
+      : undefined;
   };
   const { rows, messages } = await history.workspace(
     workspaces,
@@ -229,16 +246,38 @@ async function refresh(
   for (const row of rows) {
     const messagesRead = messages.get(row.sessionId);
     if (!messagesRead) continue;
+    const previous = state.reads.get(row.sessionId);
+    const staleCached =
+      !!previous?.settled &&
+      previous.at === row.at &&
+      !!previous.cached &&
+      missingPrompt(previous.session);
     const session = sessionUsage(row.sessionId, messagesRead);
+    if (staleCached && !session?.observations.length) {
+      state.reads.set(row.sessionId, {
+        at: previous.at,
+        settled: previous.settled,
+        owner: previous.owner,
+        session: previous.session,
+      });
+      continue;
+    }
+    const next = session && (await withRevision(session));
     const read: Read = {
       at: row.at,
       settled: row.at < startedAt - SETTLE_MS,
       owner: ownerOf(messagesRead),
-      session: session && (await withRevision(session)),
+      session: next,
     };
     state.reads.set(row.sessionId, read);
-    if (read.settled) save(row.sessionId, read);
-    else before = Math.min(before, row.lastAt);
+    if (read.settled) {
+      if (
+        !staleCached ||
+        next?.revision !== previous.session?.revision ||
+        read.owner !== previous.owner
+      )
+        save(row.sessionId, read);
+    } else before = Math.min(before, row.lastAt);
   }
   return before;
 }
@@ -266,7 +305,7 @@ async function restore(state: Workspace, key: string, usage: UsageCache) {
       state.reads.delete(sessionId);
       forget(state);
     } else if (!known || (known.marker && !value.marker))
-      state.reads.set(sessionId, { at, settled: true, ...value });
+      state.reads.set(sessionId, { at, settled: true, cached: true, ...value });
   }
   return markers;
 }

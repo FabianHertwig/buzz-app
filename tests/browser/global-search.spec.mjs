@@ -929,3 +929,88 @@ test("search result keys follow a saved rebind alongside the arrows and update t
   await input.press("h");
   await expect(input).toHaveValue("alpha");
 });
+
+test("a message hit stays in full view as the lines above it settle", async ({
+  page,
+  app,
+  browserName,
+}) => {
+  const history = app.histories.get("primary/alpha");
+  let at = history.at(-1).created_at + 100;
+  const post = (content) =>
+    history.push(
+      app.signRelay({
+        kind: 9,
+        tags: [["h", "alpha"]],
+        content,
+        created_at: at++,
+      }),
+    );
+  post("The reviews all agree on the plan");
+  post("The second reviewer wants a smaller change first");
+  post(
+    `Lantern review needed. ${"The preview should open at this message and keep it in view. ".repeat(12)}`,
+  );
+  post("Picking this up now");
+  post("Review is on the branch");
+  await page.goto(app.origin);
+  await button(page, "Search Buzz").click();
+  const dialog = page.getByRole("dialog", { name: "Search Buzz" });
+  await entered(dialog);
+  await dialog.getByRole("combobox", { name: "Search Buzz" }).fill("lantern");
+  const hit = dialog.locator(".search-peek-line[data-hit]");
+  const context = dialog.locator(".search-peek-line[data-context]");
+  // Neighbour reads are older-page reads, which the fixture holds.
+  await expect
+    .poll(async () => {
+      for (const read of app.pending.splice(0)) read.release();
+      return context.count();
+    })
+    .toBe(4);
+  // The hit fits the preview with less than its context above, so the
+  // preview scrolls just far enough to show all of it.
+  const hidden = () =>
+    hit.evaluate((line) => {
+      const view = line.closest(".search-peek-preview");
+      const end =
+        view.getBoundingClientRect().bottom -
+        view.clientTop -
+        Number.parseFloat(getComputedStyle(view).paddingBottom);
+      return Math.round(line.getBoundingClientRect().bottom - end);
+    });
+  await expect.poll(hidden).toBeLessThanOrEqual(1);
+  // A line above grows after the hit is placed, as a late name or chip does.
+  await context.first().evaluate((line) => {
+    line.style.paddingBlock = "24px";
+  });
+  await expect.poll(hidden).toBeLessThanOrEqual(1);
+  // Rebinding a line briefly empties it. A layout in that moment clamps the
+  // scroll, and nothing has changed size by the next frame.
+  await hit.evaluate((line) => {
+    const view = line.closest(".search-peek-preview");
+    const lines = [...view.querySelectorAll(".search-peek-line")];
+    for (const each of lines) each.style.display = "none";
+    void view.scrollHeight;
+    for (const each of lines) each.style.display = "";
+  });
+  await expect.poll(hidden).toBeLessThanOrEqual(1);
+  // Someone reading on with the keyboard keeps where they scrolled to. Only
+  // Chromium lets the keyboard focus a scroller with nothing focusable in it.
+  if (browserName !== "chromium") return;
+  const preview = dialog.locator(".search-peek-preview");
+  await preview.focus();
+  await page.keyboard.press("End");
+  const atEnd = () =>
+    preview.evaluate(
+      (view) => view.scrollTop + view.clientHeight >= view.scrollHeight - 1,
+    );
+  await expect.poll(atEnd).toBe(true);
+  // A scroll's own event lands on the next frame; it must not pull back.
+  await preview.evaluate(
+    () =>
+      new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(done)),
+      ),
+  );
+  expect(await atEnd()).toBe(true);
+});

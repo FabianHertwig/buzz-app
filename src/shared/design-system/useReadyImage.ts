@@ -30,6 +30,9 @@ export function rememberLoadedImage(src: string) {
   remember(src, "loaded");
 }
 
+/** How the source last ended, while that is remembered. */
+export const imageOutcome = (src: string) => outcomes.get(src);
+
 // Counts retryFailedImages calls, so a request already in flight when one ran
 // gets the same extra attempt once it fails.
 let recoveries = 0;

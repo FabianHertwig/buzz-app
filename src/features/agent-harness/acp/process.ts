@@ -186,6 +186,9 @@ export class AcpProcess {
       env?: Readonly<Record<string, string | null>>;
       serve?: ServeMcp;
       signal?: AbortSignal;
+      /** Set for a start someone waits on now, such as a turn's: at the
+       * host's process limit it asks other plugins to stop an idle process. */
+      makeRoom?: HostProcessOptions["makeRoom"];
       /** The one agent the harness runs: its tools get its Buzz credential. */
       agent?: Readonly<{ pubkey: string; relay: string }>;
       /** Given the harness as soon as it has started, before `initialize`, so
@@ -205,6 +208,7 @@ export class AcpProcess {
       env: { ...hooks.env, ...launch.env, ...PROTECTED_ENV },
       agentCredential: !!launch.agent,
       ...(launch.secrets && { secrets: launch.secrets }),
+      ...(launch.makeRoom && { makeRoom: launch.makeRoom }),
       ...(launch.secrets?.includes("agent-env") &&
         launch.agent && { envAgent: launch.agent.pubkey }),
       onStdout: (data) => (acp ? acp.read(data) : early.push(data)),
@@ -849,16 +853,16 @@ export class AcpProcess {
     const request = { id, method, params };
     const signal =
       session?.signal ?? AbortSignal.abort(new Error("The turn has ended"));
+    const current = session?.current();
     const context = session?.contextTokens;
-    const response = (await (pinned === undefined
-      ? tools(session?.conversation, request, signal, context)
-      : tools(
-          session?.conversation,
-          request,
-          signal,
-          context,
-          pinned,
-        ))) as Wire;
+    const response = (await tools(
+      session?.conversation,
+      request,
+      signal,
+      context,
+      pinned,
+      session?.normalCompletionReason,
+    )) as Wire;
     const call = (params ?? {}) as {
       name?: unknown;
       arguments?: { final?: unknown };
@@ -873,7 +877,10 @@ export class AcpProcess {
     // turn answered or finished.
     const caller = call._meta?.["agent-session-id"];
     const fromParent =
-      session !== undefined && (caller === undefined || caller === session.id);
+      session !== undefined &&
+      !signal.aborted &&
+      current?.() &&
+      (caller === undefined || caller === session.id);
     if (worked && fromParent && ANSWERS.has(String(call.name)))
       session.answered();
     // goose names the ACP tool call behind an MCP call in its `_meta`.

@@ -369,6 +369,9 @@ describe("calendar time zones from an agent's tools", () => {
     await expect(
       write(stored, "watch/cal", scheduled("america/new_york")),
     ).rejects.toThrow(/IANA time zone name/);
+    await expect(
+      write(stored, "watch/cal", scheduled("us/eastern")),
+    ).rejects.toThrow(/IANA time zone name/);
     const named = await write(stored, "watch/cal", scheduled("Asia/Kolkata"));
     expect(named.attention["watch/cal"]?.value).toMatchObject({
       schedule: { time_zone: "Asia/Kolkata" },

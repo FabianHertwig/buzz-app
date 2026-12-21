@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { RelaySession } from "../../features/relay/session";
 
 type MuteIntent = Readonly<{
   channelId: string;
@@ -9,9 +8,10 @@ type MuteIntent = Readonly<{
   error?: string;
 }>;
 
-/** Presentation only: notifications continue to use confirmed session preferences. */
+/** Presentation only: notifications continue to use confirmed session mutes. */
 export function useOptimisticMute(
-  write: RelaySession["sidebarPreferences"]["setMute"],
+  /** Resolves `false` when a later change replaced this one. */
+  write: (channelId: string, muted: boolean) => Promise<unknown>,
 ) {
   const [intents, setIntents] = useState<ReadonlyMap<string, MuteIntent>>(
     new Map(),
@@ -30,7 +30,8 @@ export function useOptimisticMute(
     };
   }, [write]);
 
-  /** `onSaved` runs once this change is saved, and never when it fails. */
+  /** `onSaved` runs once this change is saved, and never when it fails or is
+   * replaced. */
   const change = useCallback(function change(
     channelId: string,
     name: string,
@@ -54,15 +55,16 @@ export function useOptimisticMute(
       });
     };
     void (async () => {
+      let saved: unknown;
       try {
         // The session owns saving; leaving Messages must not cancel the intent.
-        await active.write(channelId, muted);
+        saved = await active.write(channelId, muted);
       } catch (error) {
         finish(error instanceof Error ? error.message : String(error));
         return;
       }
       finish();
-      onSaved?.();
+      if (saved !== false) onSaved?.();
     })();
   }, []);
   const dismiss = useCallback((channelId: string) => {

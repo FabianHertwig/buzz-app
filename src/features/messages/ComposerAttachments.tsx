@@ -308,14 +308,18 @@ function AttachmentItem({
       ? `${Math.max(1, Math.round(bytes / 1024))} KB`
       : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   const uploadFailed = item.status === "error";
+  const refocus = useRef(false);
+  function focusAfterRetry(button: HTMLButtonElement) {
+    refocus.current = true;
+    (previewButton.current ?? button.closest("li"))?.focus();
+  }
   const encoderInstall =
-    uploadFailed && item.missingEncoder ? (
+    uploadFailed && item.encoderIssue ? (
       <FfmpegInstall
+        repair={item.encoderIssue === "broken_ffmpeg"}
         file={item.file}
         disabled={disabled || !retry}
-        focusAttachment={(button) => {
-          (previewButton.current ?? button.closest("li"))?.focus();
-        }}
+        focusAttachment={focusAfterRetry}
         retry={() => retry?.(item.id)}
       />
     ) : undefined;
@@ -336,7 +340,6 @@ function AttachmentItem({
     !uploadFailed && !failed && !!source && type.startsWith("audio/");
   // A retried audio draft becomes its player, which replaces the file tile
   // that held focus; hand focus on to the player's play control.
-  const refocus = useRef(false);
   useLayoutEffect(() => {
     if (!player || !refocus.current) return;
     refocus.current = false;
@@ -536,8 +539,7 @@ function AttachmentItem({
                 onClick={(event) => {
                   // Retry replaces this control. Hand off only focus that it owns.
                   if (document.activeElement === event.currentTarget) {
-                    refocus.current = true;
-                    previewButton.current?.focus();
+                    focusAfterRetry(event.currentTarget);
                   }
                   retry?.(item.id);
                 }}

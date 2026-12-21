@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -547,3 +548,51 @@ it.each([
     );
   },
 );
+
+it("waits for saved device-wide variable names before enabling an agent-requested plugin with agentEnv", async () => {
+  const agentEnvPlugin = installed({
+    manifest: {
+      ...manifest,
+      host: {
+        processes: [{ id: "agent", program: "example-agent", agentEnv: true }],
+      },
+    },
+  });
+  type TauriGlobal = typeof globalThis & {
+    isTauri?: boolean;
+    __TAURI_INTERNALS__?: {
+      invoke: (command: string, args?: unknown) => Promise<unknown>;
+    };
+  };
+  let resolveEnv!: (value: unknown) => void;
+  const host = globalThis as TauriGlobal;
+  host.isTauri = true;
+  host.__TAURI_INTERNALS__ = {
+    invoke: (command: string) =>
+      command === "agent_env_status"
+        ? new Promise((resolve) => {
+            resolveEnv = resolve;
+          })
+        : Promise.resolve(null),
+  };
+  try {
+    const { agent } = await harness([agentEnvPlugin]);
+    await enable(agent, "example.tasks");
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Review Tasks" }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Enable Tasks?" });
+    const confirm = within(dialog).getByRole("button", {
+      name: "Enable plugin",
+    });
+    expect(confirm).toBeDisabled();
+    await act(async () => {
+      resolveEnv({ names: ["ENABLE_KEY"] });
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    expect(dialog).toHaveTextContent(/\(device-wide: ENABLE_KEY\)/);
+  } finally {
+    delete host.isTauri;
+    delete host.__TAURI_INTERNALS__;
+  }
+});

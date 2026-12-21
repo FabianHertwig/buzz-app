@@ -74,11 +74,11 @@ it("matches the grouped invitation wording and keeps pronouns grammatical", () =
       wes,
     ).parts,
   ).toEqual([
-    { id: pinky, text: "Pinky" },
+    { id: pinky, eventId: "1", text: "Pinky" },
     { text: " added by " },
-    { id: wes, text: "you" },
+    { id: wes, eventId: "1", text: "you" },
     { text: ", along with " },
-    { id: brain, text: "Brain" },
+    { id: brain, eventId: "2", text: "Brain" },
   ]);
   expect(
     membershipDescription([row("1", removed(pinky, wes))], profiles, wes).text,

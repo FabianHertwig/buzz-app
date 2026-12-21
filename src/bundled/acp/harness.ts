@@ -17,6 +17,7 @@ import type {
 } from "../../features/agent-harness/acp/types";
 import { type Config, config, launch, UNCONFIRMED } from "./config";
 import { presetOf } from "./presets";
+import type { HostProcessOptions } from "../../features/host/service";
 
 /** How long Check waits for the harness to exit once it has answered. */
 const CHECK_STOP_MS = 5_000;
@@ -58,6 +59,7 @@ export async function start(
   options: Readonly<{
     serve?: ServeMcp;
     signal?: AbortSignal;
+    makeRoom?: HostProcessOptions["makeRoom"];
     onProcess?: (acp: AcpProcess) => void;
     /** Only inspects: it refuses every permission prompt. */
     readOnly?: boolean;
@@ -128,9 +130,11 @@ export class HarnessProcess {
     const slot = this.slot(g);
     if (slot.ready) return slot.ready;
     const starting = new AbortController();
+    // Only a session's start for a turn needs it, so it may make room.
     const ready = start(this.spawn, slot.launch, {
       serve: this.serve,
       signal: starting.signal,
+      makeRoom: { signal: starting.signal },
       onProcess: (acp) => {
         this.running.add(acp);
         void acp.exited.then(() => this.running.delete(acp));

@@ -267,6 +267,8 @@ export const apply: PluginModule["apply"] = (ctx) => {
   };
   // One spare session waits for whichever running agent needs it next.
   if (spawn) {
+    // Another plugin's process at the limit may stop an idle conversation's.
+    host.onProcessLimit?.(() => runtime.room());
     const unsubscribe = agents.subscribe(sync);
     const unsubscribeDefaults = providerDefaults.subscribe(sync);
     const unsubscribeAuth = setup.onCredentials(() => runtime.restart());

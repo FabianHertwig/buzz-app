@@ -5,7 +5,7 @@ import {
   loadAgentStorage,
   MOVED_KEY,
 } from "./state";
-import { storeMemo } from "./store";
+import { StaleWrite, storeMemo, WAKES_PREFIX } from "./store";
 import { memoryStorage } from "./test-fakes";
 import { SyncedTeams, teamSources } from "./team-config";
 import { TeamMoves } from "./team-migration";
@@ -125,6 +125,8 @@ it("keeps the moved state when a later start without agent storage saves", async
   error.mockRestore();
   await fallback.set("buzz.claude-code.sessions.v1", "one new session");
   await fallback.set("buzz.agent.v1:bb", "new agent");
+  const activity = `${WAKES_PREFIX}bb:activity:100`;
+  await fallback.set(activity, '[{"event":"removed","id":"build"}]');
   expect(local.getItem("buzz.agent.v1:bb")).toBe("new agent");
 
   // The next start keeps the full copy, and adds only the new key.
@@ -134,6 +136,7 @@ it("keeps the moved state when a later start without agent storage saves", async
   expect(next.get("buzz.agents.v1")).toBe("all records");
   expect(next.get("buzz.claude-code.sessions.v1")).toBe("all sessions");
   expect(next.get("buzz.agent.v1:bb")).toBe("new agent");
+  expect(next.get(activity)).toBe('[{"event":"removed","id":"build"}]');
   expect(native.saved.get("buzz.claude-code.sessions.v1")).toBe("all sessions");
   expect(local.length).toBe(0);
 });
@@ -356,6 +359,33 @@ it("puts back a key whose write failed, so it is not taken as saved and can be s
   await storage.set("a", "new");
   expect(native.saved.get("a")).toBe("new");
   expect(storage.get("a")).toBe("new");
+});
+
+it("drops a conditional write that no longer holds for what is saved, keeping a later write to the key", async () => {
+  const native = files({ a: "old" });
+  const read = vi.fn(async (key: string) => native.saved.get(key) ?? null);
+  const storage = fileStore(
+    new Map([["a", "old"]]),
+    native.set,
+    undefined,
+    read,
+  );
+  // Another program saves "theirs" before this program's write gets its turn.
+  const until = vi.fn((saved: string | null, value: string | null) =>
+    saved === "old" ? value : false,
+  );
+  const ahead = storage.set("b", "first");
+  native.saved.set("a", "theirs");
+  const stale = storage.set("a", "mine", until);
+  const later = storage.set("a", "later");
+  await expect(stale).rejects.toBeInstanceOf(StaleWrite);
+  expect(until).toHaveBeenCalledWith("theirs", "mine");
+  await ahead;
+  await later;
+  expect(native.saved.get("a")).toBe("later");
+  expect(storage.get("a")).toBe("later");
+  // Nothing was saved for it, so reading what is saved doesn't fail.
+  await expect(storage.read("a")).resolves.toBe("later");
 });
 
 it("rejects native execution when native state cannot be read", async () => {
