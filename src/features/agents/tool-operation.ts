@@ -67,7 +67,10 @@ export async function callAddedTool(
     operation,
   }: Readonly<{
     args: Record<string, unknown>;
-    operation?: Readonly<{ proof: AgentToolProof; check(): void }>;
+    operation?: Readonly<{
+      proof(client: BuzzClient): AgentToolProof;
+      check(): void;
+    }>;
   }>,
 ) {
   const {
@@ -97,9 +100,10 @@ export async function callAddedTool(
           }
         : {}),
     };
-    return await (operation
-      ? tool.call(scoped, context, args, operation.proof)
-      : tool.call(scoped, context, args));
+    if (!operation) return await tool.call(scoped, context, args);
+    // The provider's proof must hold the client the consumer receives.
+    Object.freeze(scoped);
+    return await tool.call(scoped, context, args, operation.proof(scoped));
   } finally {
     active = false;
   }
@@ -196,21 +200,29 @@ export async function callToolOperation(
       content: { title: registered.name, arguments: JSON.parse(input) },
     });
     check();
-    // Nor the owner's workspaces: only the agent's own tools file in them.
-    const { settings: _, workspaces: __, ...plugin } = client;
-    const authority = Object.freeze({
-      client: Object.freeze(plugin),
-      context,
-      signal: native.signal,
-      viewer: current.viewer,
-      community: current.community,
-      check,
-    });
-    const proof = Object.freeze({}) as AgentToolProof;
-    proofs.set(proof, { operation, args: input, authority, claimed: false });
     return await callAddedTool(client, context, tool, {
       args,
-      operation: { proof, check },
+      operation: {
+        check,
+        proof(scoped) {
+          const authority = Object.freeze({
+            client: scoped,
+            context,
+            signal: native.signal,
+            viewer: current.viewer,
+            community: current.community,
+            check,
+          });
+          const proof = Object.freeze({}) as AgentToolProof;
+          proofs.set(proof, {
+            operation,
+            args: input,
+            authority,
+            claimed: false,
+          });
+          return proof;
+        },
+      },
     });
   } finally {
     active = false;
