@@ -144,8 +144,7 @@ async function reviewGitRow(
   const source = installed?.updateSource;
   const name = installed?.manifest.name ?? offer.id;
   if (
-    !installed ||
-    installed.source !== "external" ||
+    installed?.source !== "external" ||
     installed.error !== null ||
     !source ||
     !("repository" in source) ||
