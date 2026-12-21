@@ -26540,6 +26540,29 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     expect(h.input()).toHaveValue("@Honey hi there");
   });
 
+  it("keeps a saved draft's plugin chips when its text is cleared back to the agents", async () => {
+    const before = mount({}, undefined, viewer);
+    before.setProfiles(honeyAgent);
+    before.setRows([own("1")]);
+    typeAfterTag(before, "hi there");
+    act(() => before.input().blur());
+    before.unmount();
+    writeView("scope", "draft:channel", {
+      ...readView<object>("scope", "draft:channel", {}),
+      chips: [heldPlan],
+    });
+    const h = mount({}, undefined, viewer);
+    h.setProfiles(honeyAgent);
+    h.setRows([own("1")]);
+    expect(screen.getByRole("button", { name: "Plan" })).toBeVisible();
+    act(() => h.input().focus());
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    act(() => h.input().blur());
+    expect(readView("scope", "draft:channel", null)).toMatchObject({
+      chips: [heldPlan],
+    });
+  });
+
   it("undoes a clear of a draft typed before the last message landed", async () => {
     const h = sentThenTyped();
     await h.user.keyboard("{Control>}a{/Control}{Backspace}");
@@ -26698,6 +26721,7 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
       setRememberAgentsPreference(true);
     }
   });
+});
 
 /** A composer that edits `row`, a sent message of the viewer's, with a
  * plugin that owns chips and keeps its `props.chips`; the edit's mock
