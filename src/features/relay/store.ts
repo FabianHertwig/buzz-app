@@ -344,6 +344,8 @@ const PUBLIC_CHANNEL_RESERVE_BYTES = 8 * 1024 * 1024;
 const PUBLIC_CHANNEL_DIRECTORY = 20_000;
 /** One creator's channels with one label: a small answer, within one `resolve`. */
 const LABELED_CHANNEL_PAGE = 100;
+/** The most channel ids one `resolve` call reads. */
+const RESOLVE_MAX = 128;
 /** The most groups the Groups page lists, read a page at a time. */
 const GROUP_LISTING_MAX = 1000;
 /** How long name search reuses the public channel metadata once read. Typing
@@ -4273,7 +4275,8 @@ export function createChannelStore(
           !discovery.get(id)?.parentChannelId),
     );
     if (!ids.length) return;
-    if (ids.length > 128) throw new Error("Too many search result channels");
+    if (ids.length > RESOLVE_MAX)
+      throw new Error("Too many search result channels");
     // The broker refuses a filter whose `limit` is over its budget. With
     // channels of their own authorities (or unknown ones, which allow several
     // lists each and a second read by authority) that comes quickly: read in
@@ -5406,7 +5409,13 @@ export function createChannelStore(
       return !!held && event.created_at > held.created_at;
     });
     if (newer.length) applyDiscovery(newer, { exact: true });
-    await resolve(ids, { ...read, viewerLookup: true }, true);
+    // `resolve` takes at most 128 ids a call; a listing can hold more.
+    for (let start = 0; start < ids.length; start += RESOLVE_MAX)
+      await resolve(
+        ids.slice(start, start + RESOLVE_MAX),
+        { ...read, viewerLookup: true },
+        true,
+      );
     stale();
     return ids
       .flatMap((id) => {

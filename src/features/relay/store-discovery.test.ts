@@ -2423,7 +2423,7 @@ it("reads one group by its exact id, and reads found rosters ten at a time", asy
   expect(await all).toHaveLength(12);
 });
 
-it("pages the community's groups past the first 100 with the relay's cursor", async () => {
+it("pages the community's groups past the first 100 with the relay's cursor, and resolves past 128", async () => {
   const h = setup({}, { groups: true });
   h.channels.ensureList();
   await h.rosters(0);
@@ -2437,7 +2437,7 @@ it("pages the community's groups past the first 100 with the relay's cursor", as
       ["t", "group"],
       ["created_at", String(1000 - n)],
     ]);
-  const groups = Array.from({ length: 101 }, (_, n) => group(n));
+  const groups = Array.from({ length: 130 }, (_, n) => group(n));
   const all = h.channels.findGroups?.();
   assert.exists(all);
   (await h.next(39000)).respond(groups.slice(0, 100));
@@ -2470,8 +2470,8 @@ it("pages the community's groups past the first 100 with the relay's cursor", as
     );
   }
   const found = await all;
-  expect(found).toHaveLength(101);
-  expect(found.some((channel) => channel.id === id(100))).toBe(true);
+  expect(found).toHaveLength(130);
+  expect(found.some((channel) => channel.id === id(129))).toBe(true);
 });
 
 it("keeps the channel list and its known groups when a group scan fails, but not a lost one", async () => {
