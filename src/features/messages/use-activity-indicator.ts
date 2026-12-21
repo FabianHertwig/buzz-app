@@ -12,8 +12,8 @@ import {
   useChannelTypingSubscription,
 } from "../relay/use-channel-typing";
 import { useChannelActivitySubscription } from "../agents/use-channel-agent-activity";
+import { ownsIndicator } from "../agents/request-activity";
 import { currentActivity, workingRequests } from "../agents/current-activity";
-import { localWorkMatchesThread } from "../agents/local-activity";
 import { useActivityTypingReplacement } from "../conversation/typing-presentation";
 import { effectiveMessageAuthor } from "./activity-groups";
 
@@ -170,18 +170,10 @@ function rootMatcher({ row, requestId }: SignalScope) {
 /** Whether an agent's work in the row's scope is for the row's request. */
 function requestOwner(activity: ChannelActivity, scope: SignalScope) {
   const { row, requestId } = scope;
-  if (!requestId) return () => true;
+  if (!requestId || !activity) return () => true;
   const requestIds = rowRequests(activity, row, requestId);
   return (agent: string) => {
-    // Known local requests take precedence over conversation-only typing.
-    // Yesterday's last activity row must not represent today's different turn.
-    const local = scopedLocalWork(activity, agent, row);
-    if (local.length)
-      return local.some(
-        (work) => requestIds.has(work.messageId) && running(work),
-      );
-    // Likewise a known remote turn binds to its triggers; only work with no
-    // known request falls back to the conversation's scope.
+    // Only work with no known request falls back to conversation scope.
     const turns = workingRequests(
       activity,
       agent,
@@ -189,25 +181,17 @@ function requestOwner(activity: ChannelActivity, scope: SignalScope) {
       row.threadRootId,
     ).filter((ids) => ids.length);
     return (
-      !turns.length || turns.some((ids) => ids.some((id) => requestIds.has(id)))
+      !turns.length ||
+      turns.some((ids) =>
+        ids.some(
+          (id) =>
+            requestIds.has(id) &&
+            ownsIndicator(activity, row.channelId, agent, id),
+        ),
+      )
     );
   };
 }
-
-function scopedLocalWork(
-  activity: ChannelActivity,
-  agent: string,
-  row: ChannelMessage,
-) {
-  return (activity?.local ?? []).filter(
-    (work) =>
-      work.agent === agent &&
-      work.channelId === row.channelId &&
-      (!row.threadRootId || localWorkMatchesThread(work, row.threadRootId)),
-  );
-}
-const running = (work: { state: string }) =>
-  work.state === "waiting" || work.state === "working";
 
 /** The requests a row answers. A proven cause (the local run that published
  * this row, or its honored signed claim) outranks a contradictory, possibly

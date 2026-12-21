@@ -4050,7 +4050,6 @@ it.each([1, 3, 4, 5])(
       <MessageAttachments
         row={{ ...row, attachments }}
         groups={[attachments]}
-        drawn={() => false}
         media={(url) => url}
         onOpenLink={() => false}
         onOpenMediaReview={() => {}}

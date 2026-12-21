@@ -985,7 +985,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
   margin: 0 auto var(--space-4);
   display: flex;
-  flex-shrink: 0;
+  min-height: 0;
   flex-direction: column;
   gap: var(--composer-gap);
   color: var(--text-standard);
@@ -1039,8 +1039,10 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   z-index: 2;
   box-sizing: border-box;
   min-width: 0;
+  min-height: 0;
   align-self: stretch;
-  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
   width: min(
     calc(100% - var(--timeline-aside-width, 0px) - 2 * var(--space-4)),
     var(--buzz-message-width, 52rem)
@@ -1060,6 +1062,10 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
     );
     margin: 0 auto var(--space-3);
   }
+}
+/* Notices above the composer keep their height; the composer gives up its own. */
+.composerDock > :not(.composer) {
+  flex-shrink: 0;
 }
 /* Above a details sheet in its dock, so a reply can be written while
    reading. */
@@ -1113,16 +1119,31 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   flex-direction: column;
   gap: var(--space-2);
   min-width: 0;
-  padding-block-start: var(--space-1);
-  padding-inline-start: var(--space-1);
+  /* Scrolls only when even the shortest editor can't fit beside the toolbar.
+     The scrollport reaches the composer's inner edge, where the attachment
+     strip already scrolls, and keeps room for focus rings at every side. */
+  overflow-y: auto;
+  margin: calc(-1 * var(--space-1h)) calc(-1 * var(--space-1h))
+    calc(-1 * var(--space-1));
+  padding: calc(var(--space-1) + var(--space-1h)) var(--space-1h) var(--space-1)
+    calc(var(--space-1) + var(--space-1h));
 }
 .composerInput {
   @apply text-message;
   box-sizing: border-box;
   position: relative;
+  display: flex;
+  flex-direction: column;
   min-width: 0;
+  /* The editor's own minimum, so the scroller's end padding follows it. */
+  min-height: 1.5rem;
   width: 100%;
   padding-inline: var(--space-1);
+}
+/* In a short panel only the editor gives up height, so the toolbar and any
+   previews or attachments above the text stay in view. */
+.composerContent > :not(.composerInput) {
+  flex-shrink: 0;
 }
 /* A channel draft can grow to half the window. Thread composers share their
    container with the replies, so in a short window they stop at a quarter of

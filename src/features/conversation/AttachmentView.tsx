@@ -61,15 +61,13 @@ type ViewProps = Omit<AttachmentRendererProps, keyof TargetOpener | "size"> & {
 };
 
 /** The card the renderer that claims the attachment draws, or `fallback`. In
- * a rail (`slotted`), the renderer is told `size`, its slot. */
+ * a rail, the renderer is told `size`, its slot. */
 export function AttachmentCard({
   registry,
   fallback,
-  slotted = false,
   size,
   ...props
 }: ViewProps & {
-  slotted?: boolean;
   size?: AttachmentRendererProps["size"];
 }) {
   const entries = useAttachmentRenderers(registry);
@@ -104,7 +102,7 @@ export function AttachmentView({
   // A block each in a row, so a copied selection puts each card on its own line.
   return (
     <RailSlot>
-      <AttachmentCard {...props} slotted size={slotSize(slot)} />
+      <AttachmentCard {...props} size={slotSize(slot)} />
     </RailSlot>
   );
 }

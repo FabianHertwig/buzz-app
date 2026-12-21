@@ -260,12 +260,12 @@ export type HostProcessOptions = Readonly<{
   /** At the host's process limit a start fails with {@link PROCESS_LIMIT}.
    * With `makeRoom` it first asks the plugins that registered
    * `onProcessLimit` to stop one of their idle processes, and tries again
-   * while one does: only for a process someone is waiting on now, such as
-   * one a mention needs, never for one started ahead of need or in the
-   * background. Its `signal` says when that work is cancelled: once aborted,
-   * the start stops waiting, even on a plugin's answer, asks for no more and
-   * fails with the signal's reason, as it does when its plugin unloads. A
-   * process already started is not killed. */
+   * while one does. Use this only when someone is waiting for the process.
+   * The host relies on the caller to distinguish this from a background start.
+   * If `signal` is already aborted, the start fails with its reason before
+   * the first attempt, even below the limit. Aborting while waiting for room
+   * ends the wait with the signal's reason, even mid-request. Unloading the
+   * plugin also ends the wait. Aborting the signal does not kill a running process. */
   makeRoom?: Readonly<{ signal: AbortSignal }>;
   onStdout?(data: string): void;
   onStderr?(data: string): void;

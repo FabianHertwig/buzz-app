@@ -89,6 +89,16 @@ import {
 } from "./composer-blocks";
 import { composerLinkLabel } from "./composer-link-label";
 import {
+  clearedToAgents,
+  continuesPaste,
+  deletesSelection,
+  keptAgentsPlugin,
+  keptAgentsSpacePlugin,
+  narrowedSelection,
+  removeKeptAgent,
+  type KeepsAgent,
+} from "./composer-kept-agents";
+import {
   applyComposerInlineInput,
   composerInlineDelimiters,
 } from "./composer-inline-input";
@@ -428,7 +438,13 @@ export type EditableInputProps = Omit<
   /** One policy for wire output, editing budgets and both clipboard flavors. */
   markdownMode?: ComposerMarkdownMode;
   preservePlainTextLineBreaks?: boolean;
-  onDraftChange(draft: MentionDraft): void;
+  /** `keptAgents` when a whole-draft clear left only the agents it started
+   * with, or a redo restored that clear (see keepsAgent). */
+  onDraftChange(draft: MentionDraft, keptAgents?: true): void;
+  /** Which tagged keys are agents. With it, selecting the whole draft leaves
+   * out the agents it starts with, so clearing it keeps them; without it,
+   * nothing is left out. */
+  keepsAgent?: KeepsAgent | undefined;
   onFormatsChange(active: readonly ComposerFormat[]): void;
   onScrollCaret?(bottom: number): void;
   /** The composer owns draft content and lifecycle eligibility for empty-input shortcuts. */
@@ -531,6 +547,7 @@ export function EditableInput({
   onAnnotationMenu,
   composerInputMode = "standard",
   onVimStateChange,
+  keepsAgent,
   ...events
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -571,6 +588,7 @@ export function EditableInput({
     onPastedMentions,
     composerInputMode,
     onVimStateChange,
+    keepsAgent,
     disabled,
     placeholder,
     autocorrect,
@@ -599,6 +617,7 @@ export function EditableInput({
     onPastedMentions,
     composerInputMode,
     onVimStateChange,
+    keepsAgent,
     disabled,
     placeholder,
     autocorrect,
@@ -636,6 +655,8 @@ export function EditableInput({
     { apply(): boolean; resolve(applied: boolean): void }[]
   >([]);
   const pointing = useRef(false);
+  /** Set while the drag auto-scroll replays a move, which scrolls on its own. */
+  const replaying = useRef(false);
   const nativeEditing = useRef(false);
   const plain = useRef<PlainLink[]>([]);
   const locked = useRef(false);
@@ -662,17 +683,74 @@ export function EditableInput({
       if (!(event.target as Element | null)?.closest?.(".inline-chip-remove"))
         root.setAttribute("data-pointer-selecting", "");
     };
+    // ProseMirror drives drag selection itself and prevents the browser's
+    // default, which also stops the browser scrolling a long draft while the
+    // pointer is past its top or bottom edge. Scroll it here, and replay the
+    // move at the edge so ProseMirror extends the selection into the new text.
+    let drag: MouseEvent | undefined;
+    let frame = 0;
+    let last: number | undefined;
+    const scroll = (now: number) => {
+      frame = 0;
+      const elapsed = now - (last ?? now - 1000 / 60);
+      last = undefined;
+      if (
+        !drag?.defaultPrevented ||
+        !root.hasAttribute("data-pointer-selecting")
+      )
+        return;
+      const { top, bottom, left, right } = root.getBoundingClientRect();
+      const y = drag.clientY;
+      const past = y < top ? y - top : y > bottom ? y - bottom : 0;
+      // Up to 800px a second, faster the further past the edge, so every line
+      // passes on screen at any refresh rate.
+      const speed = Math.min(Math.abs(past), 100) * 8;
+      const before = root.scrollTop;
+      root.scrollTop +=
+        Math.sign(past) * Math.max(1, Math.round((speed * elapsed) / 1000));
+      if (root.scrollTop === before) return;
+      last = now;
+      replaying.current = true;
+      root.dispatchEvent(
+        new MouseEvent("mousemove", {
+          bubbles: true,
+          buttons: drag.buttons,
+          clientX: Math.min(Math.max(drag.clientX, left + 1), right - 1),
+          clientY: Math.min(Math.max(y, top + 1), bottom - 1),
+        }),
+      );
+      replaying.current = false;
+      frame = requestAnimationFrame(scroll);
+    };
+    const move = (event: MouseEvent) => {
+      if (!event.isTrusted || !root.hasAttribute("data-pointer-selecting"))
+        return;
+      drag = event;
+      if (!frame) frame = requestAnimationFrame(scroll);
+    };
     const release = () => {
       pointing.current = false;
+      if (!root.hasAttribute("data-pointer-selecting")) return;
       root.removeAttribute("data-pointer-selecting");
+      // A drag over the whole draft leaves out its leading agents once it ends.
+      // At once, so an edit right after the release can't take them; a
+      // selection the editor adopts later narrows as it arrives.
+      const editor = view.current;
+      const narrowed =
+        editor && narrowedSelection(editor.state, current.current.keepsAgent);
+      if (editor && narrowed)
+        editor.dispatch(editor.state.tr.setSelection(narrowed));
     };
     root.addEventListener("pointerdown", select);
+    document.addEventListener("mousemove", move);
     document.addEventListener("pointerup", release);
     document.addEventListener("pointercancel", release);
     document.defaultView?.addEventListener("blur", release);
     return () => {
       release();
+      cancelAnimationFrame(frame);
       root.removeEventListener("pointerdown", select);
+      document.removeEventListener("mousemove", move);
       document.removeEventListener("pointerup", release);
       document.removeEventListener("pointercancel", release);
       document.defaultView?.removeEventListener("blur", release);
@@ -1192,8 +1270,14 @@ export function EditableInput({
         plugins: [
           vim.plugin,
           history(),
+          keptAgentsSpacePlugin(() => current.current.keepsAgent),
           normalize,
           annotations,
+          keptAgentsPlugin(
+            () => current.current.keepsAgent,
+            // A drag narrows once it ends, so its anchor stays put.
+            () => !!mount.current?.hasAttribute("data-pointer-selecting"),
+          ),
           ...(current.current.markdownMode === "document"
             ? [documentTaskControls]
             : []),
@@ -2573,10 +2657,12 @@ export function EditableInput({
         // in one step that reaches the caret, as a plain paste's step does.
         const to = Math.max(last, editor.state.selection.to);
         editor.dispatch(
-          editor.state.tr.replace(
-            from,
-            to,
-            tr.doc.slice(from, tr.mapping.map(to)),
+          continuesPaste(
+            editor.state.tr.replace(
+              from,
+              to,
+              tr.doc.slice(from, tr.mapping.map(to)),
+            ),
           ),
         );
       }
@@ -2856,6 +2942,7 @@ export function EditableInput({
         state: state(),
         editable,
         handleScrollToSelection(view) {
+          if (replaying.current) return true;
           const { onScrollCaret } = current.current;
           const { empty, head } = view.state.selection;
           if (onScrollCaret && empty && view.hasFocus()) {
@@ -2985,7 +3072,9 @@ export function EditableInput({
             scrollAfterTokens.current ||=
               tr.scrolledIntoView && hosts.current.size > 0;
             emitted.current = projection().draft;
-            current.current.onDraftChange(emitted.current);
+            if (clearedToAgents(applied.transactions, next))
+              current.current.onDraftChange(emitted.current, true);
+            else current.current.onDraftChange(emitted.current);
             tokenViews();
           }
           selected();
@@ -3249,9 +3338,19 @@ export function EditableInput({
           if (event.key === "Backspace" || event.key === "Delete") {
             const backspace = event.key === "Backspace";
             if (!editable()) return false;
+            const kept =
+              backspace &&
+              !event.altKey &&
+              !primary &&
+              !event.shiftKey &&
+              removeKeptAgent(editor.state, current.current.keepsAgent);
+            if (kept) {
+              editor.dispatch(closeHistory(kept).scrollIntoView());
+              return true;
+            }
             if (
               deleteSelection(editor.state, (tr) =>
-                editor.dispatch(closeHistory(tr)),
+                editor.dispatch(closeHistory(deletesSelection(tr))),
               )
             )
               return true;
@@ -3442,7 +3541,7 @@ export function EditableInput({
                 !composing.current &&
                 editable() &&
                 (deleteSelection(editor.state, (tr) =>
-                  editor.dispatch(closeHistory(tr)),
+                  editor.dispatch(closeHistory(deletesSelection(tr))),
                 ) ||
                   selectAdjacentTable(event.inputType.endsWith("Backward")))
               ) {
@@ -3479,7 +3578,11 @@ export function EditableInput({
             flushTokens();
             copySelection(event);
             if (editable())
-              editor.dispatch(closeHistory(editor.state.tr.deleteSelection()));
+              editor.dispatch(
+                closeHistory(
+                  deletesSelection(editor.state.tr.deleteSelection()),
+                ),
+              );
             return true;
           },
           paste(_view, event) {

@@ -156,6 +156,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -976,8 +977,11 @@ function ChannelWorkspace({
   // stays its visit's state throughout, so nothing behind it wakes; only its
   // dialog steps aside while a covering visit is on screen, and returns with
   // its own.
+  // Only a Members visit reads it, so a channel click that moves the entry
+  // ahead of its page visit does not render the workspace for it.
   const visitEntryId = navigation?.entryId;
   const visitCovered = () => {
+    if (!membersRequested) return false;
     const entry = navigator?.snapshot().entry;
     return !!entry && (entry.id !== visitEntryId || !!entry.target.join);
   };
@@ -3244,22 +3248,6 @@ function ChannelWorkspace({
     BOARD_MAIN_MIN_REM,
   );
   const docked = !!showingPanel && !fullscreenMedia;
-  // Session rebinding rebuilds its addressed tabs in layout effects. Keep the
-  // split snapped through that commit chain, not just its first (empty) render.
-  const [splitVisit, setSplitVisit] = useState<{
-    currentId: string | undefined;
-    queries: RelaySession;
-  }>();
-  const instantSplit =
-    splitVisit?.currentId !== currentId || splitVisit?.queries !== queries;
-  useLayoutEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      // Resolve the restored split before allowing subsequent user motion.
-      split.ref.current?.getBoundingClientRect();
-      setSplitVisit({ currentId, queries });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [currentId, queries, split.ref]);
 
   // A floating dock covers the conversation, even the strip beside a card:
   // keep focus, typing, reading and assistive technology out of it.
@@ -3956,13 +3944,12 @@ function ChannelWorkspace({
     [drawerContext, openPinnedMessages, pinsPanel],
   );
   const workspace = (
-    <div
+    <SplitBoard
+      channelId={currentId}
+      session={queries}
       data-channel-workspace={currentId ?? ""}
       data-reading-thread={readingThread ? "" : undefined}
       data-companion={companion ? "" : undefined}
-      // Entering a channel shows its own dock without animating the split, so
-      // its new timeline measures its final width and reuses saved geometry.
-      data-instant-split={instantSplit ? "" : undefined}
       ref={split.ref}
       style={split.style}
       className={`${styles.board} ${panelStyles.splitMotion}`}
@@ -4362,7 +4349,7 @@ function ChannelWorkspace({
           </>
         )}
       </PanelDock>
-    </div>
+    </SplitBoard>
   );
   return (
     // The review reads thread-tab links like the workspace.
@@ -4395,6 +4382,46 @@ function ChannelWorkspace({
       </LayerAddressContext>
       {soloMoveNotices}
     </LinkThreadTabContext>
+  );
+}
+
+/** The workspace board. Entering a channel shows its own dock without
+ * animating the split, so its new timeline measures its final width and
+ * reuses saved geometry. Session rebinding rebuilds its addressed tabs in
+ * layout effects, so the snap holds through that commit chain, not just its
+ * first (empty) render. Ending it renders the board alone, not the workspace. */
+function SplitBoard({
+  channelId,
+  session,
+  ref,
+  ...props
+}: Omit<ComponentProps<"div">, "ref"> & {
+  channelId: string | undefined;
+  session: RelaySession;
+  ref: RefObject<HTMLDivElement | null>;
+}) {
+  const [settled, setSettled] = useState<{
+    channelId: string | undefined;
+    session: RelaySession;
+  }>();
+  useLayoutEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      // Resolve the restored split before allowing subsequent user motion.
+      ref.current?.getBoundingClientRect();
+      setSettled({ channelId, session });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [channelId, session, ref]);
+  return (
+    <div
+      {...props}
+      ref={ref}
+      data-instant-split={
+        settled?.channelId !== channelId || settled?.session !== session
+          ? ""
+          : undefined
+      }
+    />
   );
 }
 
