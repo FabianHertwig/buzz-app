@@ -764,6 +764,14 @@ it("says another service manages a group's members and offers no member changes"
   expect(screen.queryByRole("button", { name: "Group options" })).toBeNull();
 });
 
+it("says a group's row is managed elsewhere instead of counting its people", async () => {
+  later.push(withMetadata(ops, [["membership_authority", keypair().pubkey]]));
+  setup(undefined, { membershipAuthority: true });
+  const row = await screen.findByRole("button", { name: /Ops/ });
+  await vi.waitFor(() => expect(row).toHaveTextContent("Managed elsewhere"));
+  expect(row).not.toHaveTextContent(/people|person/);
+});
+
 it("reads a group from the page's route", () => {
   const target = (params: unknown) =>
     ({

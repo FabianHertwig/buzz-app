@@ -31,6 +31,7 @@ import { useHeaderChannel } from "../../features/relay/listed-channel";
 import { useRelayConnection } from "../../features/relay/react";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
+import { PROFILE_CACHE_BASE } from "../../features/relay/budget";
 import { selectProfiles } from "../../features/relay/profile-selection";
 import { useIdentityNames } from "../../features/identity-names/react";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -266,8 +267,11 @@ function useGroupFaces(
     profiles.snapshot,
   );
   useEffect(() => {
-    if (ids.length)
-      void session.profiles.ensure(ids, "background").catch(() => {});
+    // `ensure` takes at most the directory budget's ids a call.
+    for (let start = 0; start < ids.length; start += PROFILE_CACHE_BASE)
+      void session.profiles
+        .ensure(ids.slice(start, start + PROFILE_CACHE_BASE), "background")
+        .catch(() => {});
   }, [session.profiles, ids]);
   const label = useIdentityNames(session.names);
   return (group: ChannelSummary) =>
@@ -315,7 +319,11 @@ function GroupList({
       <PreferenceRow
         key={group.id}
         title={group.name}
-        subtitle={people(group.members?.length ?? 0)}
+        subtitle={
+          group.membershipAuthority
+            ? "Managed elsewhere"
+            : group.members && people(group.members.length)
+        }
         trailing={
           <span className={styles.trailing}>
             {role && <Badge>{role}</Badge>}

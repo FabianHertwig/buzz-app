@@ -348,6 +348,9 @@ const LABELED_CHANNEL_PAGE = 100;
 const RESOLVE_MAX = 128;
 /** The most groups the Groups page lists, read a page at a time. */
 const GROUP_LISTING_MAX = 1000;
+/** Group roster reads in flight at once, well under the session reader's
+ * pending cap and the relay's per-minute API budget. */
+const GROUP_ROSTER_READS = 4;
 /** How long name search reuses the public channel metadata once read. Typing
  * reads it once; a channel created meanwhile shows up after this. */
 const PUBLIC_CHANNEL_PAGE_TTL = 30_000;
@@ -5369,26 +5372,46 @@ export function createChannelStore(
     const chunks: string[][] = [];
     for (let start = 0; start < ids.length; start += MEMBER_COUNT_CHUNK)
       chunks.push(ids.slice(start, start + MEMBER_COUNT_CHUNK));
-    const rosterEvents = (
-      await Promise.all(
-        chunks.map((chunk) =>
-          transport.read(
-            [
-              {
-                kinds: [39002],
-                ...consistency,
-                authors: [transport.relayAuthor],
-                "#t": ["group"],
-                "#d": chunk,
-                limit: chunk.length,
-              },
-            ],
-            { ...read, fresh: true },
-          ),
-        ),
-      )
-    ).flat();
+    // A chunk that fails leaves its groups without a count; the others keep
+    // theirs. Only when every chunk fails does the listing fail.
+    const failures: unknown[] = [];
+    const unread = new Set<string>();
+    const rosterEvents: RelayEvent[] = [];
+    let next = 0;
+    const reader = async () => {
+      while (next < chunks.length) {
+        const chunk = chunks[next++] as string[];
+        try {
+          rosterEvents.push(
+            ...(await transport.read(
+              [
+                {
+                  kinds: [39002],
+                  ...consistency,
+                  authors: [transport.relayAuthor],
+                  "#t": ["group"],
+                  "#d": chunk,
+                  limit: chunk.length,
+                },
+              ],
+              { ...read, fresh: true },
+            )),
+          );
+        } catch (error) {
+          stale();
+          failures.push(error);
+          for (const id of chunk) unread.add(id);
+        }
+      }
+    };
+    await Promise.all(
+      Array.from(
+        { length: Math.min(GROUP_ROSTER_READS, chunks.length) },
+        reader,
+      ),
+    );
     stale();
+    if (failures.length === chunks.length) throw failures[0];
     const found = new Set(ids);
     const rosters = new Map<string, RelayEvent>();
     for (const event of rosterEvents) {
@@ -5422,7 +5445,12 @@ export function createChannelStore(
         const channel = discovery.get(id);
         const roster = rosters.get(id);
         if (channel?.channelType !== "group") return [];
-        if (!roster) return [channel];
+        if (!roster) {
+          if (!unread.has(id)) return [channel];
+          // An unread roster is unknown, not empty.
+          const { members: _unknown, ...rest } = channel;
+          return [rest];
+        }
         // The fresh roster decides both who's in it and the viewer's role.
         const { viewerRole: _stale, ...rest } = channel;
         const viewerRole = rosterViewerRole(roster, transport.viewer);
