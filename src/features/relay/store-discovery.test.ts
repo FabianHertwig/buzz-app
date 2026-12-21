@@ -2423,6 +2423,57 @@ it("reads one group by its exact id, and reads found rosters ten at a time", asy
   expect(await all).toHaveLength(12);
 });
 
+it("pages the community's groups past the first 100 with the relay's cursor", async () => {
+  const h = setup({}, { groups: true });
+  h.channels.ensureList();
+  await h.rosters(0);
+  await h.settled();
+  const id = (n: number) =>
+    `43000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+  // Newest first, as the relay answers.
+  const group = (n: number) =>
+    metadata(relay, id(n), `group ${n}`, 1_700_000_200 - n, [
+      ["public"],
+      ["t", "group"],
+      ["created_at", String(1000 - n)],
+    ]);
+  const groups = Array.from({ length: 101 }, (_, n) => group(n));
+  const all = h.channels.findGroups?.();
+  assert.exists(all);
+  (await h.next(39000)).respond(groups.slice(0, 100));
+  const next = await h.next(39000);
+  const last = groups[99];
+  assert.exists(last);
+  expect(next.filters).toEqual([
+    {
+      kinds: [39000],
+      authors: [relay.pubkey],
+      "#t": ["group"],
+      limit: 100,
+      until: last.created_at,
+      before_id: last.id,
+    },
+  ]);
+  next.respond(groups.slice(100));
+  for (;;) {
+    const settled = await Promise.race([
+      all.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 20)),
+    ]);
+    if (settled) break;
+    const request = h.pending.shift();
+    const ids = request?.filters[0]?.["#d"] ?? [];
+    request?.respond(
+      request.filters[0]?.kinds?.includes(39002)
+        ? []
+        : groups.filter((event) => ids.includes(tag(event, "d") ?? "")),
+    );
+  }
+  const found = await all;
+  expect(found).toHaveLength(101);
+  expect(found.some((channel) => channel.id === id(100))).toBe(true);
+});
+
 it("keeps the channel list and its known groups when a group scan fails, but not a lost one", async () => {
   const h = setup({}, { channelIdentity: true, groups: true });
   const id = "42000000-0000-4000-8000-000000000001";

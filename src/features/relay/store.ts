@@ -344,6 +344,8 @@ const PUBLIC_CHANNEL_RESERVE_BYTES = 8 * 1024 * 1024;
 const PUBLIC_CHANNEL_DIRECTORY = 20_000;
 /** One creator's channels with one label: a small answer, within one `resolve`. */
 const LABELED_CHANNEL_PAGE = 100;
+/** The most groups the Groups page lists, read a page at a time. */
+const GROUP_LISTING_MAX = 1000;
 /** How long name search reuses the public channel metadata once read. Typing
  * reads it once; a channel created meanwhile shows up after this. */
 const PUBLIC_CHANNEL_PAGE_TTL = 30_000;
@@ -5279,8 +5281,9 @@ export function createChannelStore(
       else void restore().then(() => discover());
     });
   }
-  /** The community's groups, oldest first, up to one page, or the groups
-   * `ids` names. The relay leaves groups out of every read that does not ask
+  /** The community's groups, oldest first, up to `GROUP_LISTING_MAX` read a
+   * page at a time through the relay's `(until, before_id)` cursor, or the
+   * groups `ids` names. The relay leaves groups out of every read that does not ask
    * for them by type, so this is their only listing. Matches become readable
    * through `get`; they never enter `list()`. */
   async function findGroups(
@@ -5307,20 +5310,45 @@ export function createChannelStore(
       if (disposed || generation !== epoch)
         throw new DOMException("Stale group lookup", "AbortError");
     };
-    const metadata = await transport.read(
-      [
-        {
-          kinds: [39000],
-          ...consistency,
-          authors: [transport.relayAuthor],
-          "#t": ["group"],
-          ...(only ? { "#d": [...only] } : {}),
-          limit: only ? only.length : LABELED_CHANNEL_PAGE,
-        },
-      ],
-      { ...read, fresh: true },
-    );
-    stale();
+    const metadata: RelayEvent[] = [];
+    let cursor: { until: number; before_id: string } | undefined;
+    for (;;) {
+      const page = await transport.read(
+        [
+          {
+            kinds: [39000],
+            ...consistency,
+            authors: [transport.relayAuthor],
+            "#t": ["group"],
+            ...(only ? { "#d": [...only] } : {}),
+            limit: only ? only.length : LABELED_CHANNEL_PAGE,
+            ...cursor,
+          },
+        ],
+        { ...read, fresh: true },
+      );
+      stale();
+      metadata.push(...page);
+      // Pages as the channel directory does (readPublicDirectory).
+      if (
+        only ||
+        page.length < LABELED_CHANNEL_PAGE ||
+        metadata.length >= GROUP_LISTING_MAX
+      )
+        break;
+      // Relay query order is time descending, then ID ascending (also at ties).
+      const last = [...page]
+        .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id))
+        .at(-1);
+      if (
+        !last ||
+        (cursor &&
+          (last.created_at > cursor.until ||
+            (last.created_at === cursor.until && last.id <= cursor.before_id)))
+      )
+        throw new Error("Group listing did not advance");
+      cursor = { until: last.created_at, before_id: last.id };
+    }
     const wanted = new Set(only);
     const ids = [
       ...new Set(
