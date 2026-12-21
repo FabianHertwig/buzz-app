@@ -604,6 +604,12 @@ function GroupDetail({
   const description = useHeaderChannel(session.channels, id, (group) =>
     group?.channelType === "group" ? group.description : undefined,
   );
+  // NIP-MA: a membership authority signs this group's roster in place of the
+  // relay. This page reads only the relay's roster, so it shows no members
+  // and offers no member changes the authority would decide.
+  const managed = !!useHeaderChannel(session.channels, id, (group) =>
+    group?.channelType === "group" ? group.membershipAuthority : undefined,
+  );
   // A group read by link or after a restart is not in discovery yet.
   const [lookup, setLookup] = useState("");
   const [attempt, setAttempt] = useState(0);
@@ -755,7 +761,7 @@ function GroupDetail({
             "Owners and admins add and remove people. Anyone in the community can see who's in it."
           }
           actions={
-            known && ready && member ? (
+            known && ready && member && !managed ? (
               <MenuRoot>
                 <MenuTrigger
                   render={
@@ -813,6 +819,14 @@ function GroupDetail({
         >
           {null}
         </LoadingRegion>
+      ) : managed ? (
+        <SettingsGroup>
+          <PreferenceRow
+            icon={<InfoIcon size={16} aria-hidden="true" />}
+            title="Members are managed elsewhere"
+            subtitle="Another service decides who's in this group, so its members can't be shown or changed here."
+          />
+        </SettingsGroup>
       ) : (
         <>
           {ready && !member && elevated.length > 0 && (

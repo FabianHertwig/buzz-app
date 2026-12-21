@@ -107,9 +107,9 @@ if that desktop app is up and running.
   elsewhere and keep working while that computer is off, but can't open its
   files.
 - **Teams**: saved groups of agents that can be mentioned together and carry instructions.
-- **Groups**: named lists of people in a community. The Groups plugin is off
-  by default; turn it on in **Settings → Plugins → Manage plugins** to add a
-  **Groups** page to the sidebar's **Plugins** card.
+- **Groups**: named lists of people in a community, on the **Groups** page in
+  the sidebar's **Plugins** card. The Groups plugin is on by default; turn it
+  off in **Settings → Plugins → Manage plugins** to hide the page.
   Anyone can make one and becomes its owner. Owners and admins add and remove
   people and rename the group; owners can make others owners too. Anyone in a
   group can leave it, except its only owner. Everyone in the community can see
@@ -117,7 +117,9 @@ if that desktop app is up and running.
   only, not agents, and never appear in the channel list. The relay must
   support them. Where the relay supports mentioning groups, owners and admins
   can open **Mention settings** from the group's ⋯ menu to let anyone mention the
-  group and to set the handle people use, such as `@design-team`.
+  group and to set the handle people use, such as `@design-team`. When
+  another service decides who's in a group, its page says so and shows no
+  members or member changes.
 - **Canvas**: shared Markdown notes for a channel.
 - **Memory**: an agent's own notes, shown in its **Memory** tab. For an agent
   that runs on this device, you can edit, add or delete entries there

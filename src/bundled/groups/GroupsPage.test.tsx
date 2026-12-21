@@ -195,7 +195,11 @@ const writer = {
 
 function setup(
   route?: string,
-  { groups = true, mentionableGroups = false } = {},
+  {
+    groups = true,
+    mentionableGroups = false,
+    membershipAuthority = false,
+  } = {},
 ) {
   const reads: Record<string, unknown>[] = [];
   const owner = createRelaySession(
@@ -204,6 +208,7 @@ function setup(
       relayAuthor: relay.pubkey,
       ...(groups ? { groups: true as const } : {}),
       ...(mentionableGroups ? { mentionableGroups: true as const } : {}),
+      ...(membershipAuthority ? { membershipAuthority: true as const } : {}),
       media: () => undefined,
       async query(filters) {
         reads.push(...filters);
@@ -740,6 +745,23 @@ it("shows a member the group's people read-only", async () => {
     await screen.findByRole("menuitem", { name: "Leave group" }),
   ).toBeVisible();
   expect(screen.queryByRole("menuitem", { name: "Rename group" })).toBeNull();
+});
+
+it("says another service manages a group's members and offers no member changes", async () => {
+  // NIP-MA: the metadata names a key that signs the roster instead of the relay.
+  later.push(
+    withMetadata(release, [["membership_authority", keypair().pubkey]]),
+  );
+  setup(release, { membershipAuthority: true });
+  expect(
+    await screen.findByText("Members are managed elsewhere"),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("heading", { name: "Release captains" }),
+  ).toBeVisible();
+  expect(screen.queryByText("Taylor Brooks")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Add people/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Group options" })).toBeNull();
 });
 
 it("reads a group from the page's route", () => {

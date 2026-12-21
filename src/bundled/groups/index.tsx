@@ -3,7 +3,7 @@ import { GroupsPage, isGroupsRoute } from "./GroupsPage";
 
 export const inject = ["pages", "relay", "navigation"];
 
-/** Opt-in Groups page: lists of people in the active community, kept out of
+/** The Groups page, on by default: lists of people in the active community, kept out of
  * the channel list. Listed beside Agents and Workflows. */
 export const apply: PluginModule["apply"] = (ctx) => {
   const { relay, navigation: navigator } = ctx;

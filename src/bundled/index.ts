@@ -131,8 +131,8 @@ export const bundledPlugins: readonly BundledPlugin[] = [
   {
     manifest: { ...groupsManifest, apiVersion: 1 },
     load: () => import("./groups"),
-    // Opt-in while groups are new: turning it on adds the Groups page.
-    enabledByDefault: false,
+    // On by default: the Groups page shows where the relay supports groups.
+    enabledByDefault: true,
   },
   {
     manifest: { ...feedbackManifest, apiVersion: 1 },
