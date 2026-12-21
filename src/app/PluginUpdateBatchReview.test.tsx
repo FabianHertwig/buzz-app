@@ -19,8 +19,10 @@ import {
 import type { PluginManager } from "../plugins/manager";
 import { issuedOwner } from "../plugins/provenance";
 import type {
+  GitScope,
   ImportPreview,
   PluginInfo,
+  ReviewedGitUpdate,
   ReviewedUrlUpdate,
   StorageResult,
 } from "../plugins/types";
@@ -64,7 +66,38 @@ const offer = ({ manifest }: PluginInfo) => ({
   sha256: target,
   installedSha256: old,
 });
-const initial = [marketplace, notes, boards, clock, shared, weather, signed];
+const repository = "https://git.example.org/plugins.git";
+const gitPlugin = (slug: string, name: string): PluginInfo => ({
+  ...plugin(slug, name),
+  updateSource: {
+    repository,
+    reference: `releases/${slug}/one`,
+    path: ".",
+    commit: "1".repeat(40),
+  },
+  publisher: "f".repeat(64),
+});
+const tasks = gitPlugin("tasks", "Tasks");
+const lists = gitPlugin("lists", "Lists");
+const gitOffer = ({ manifest }: PluginInfo, path?: string) => ({
+  id: manifest.id,
+  repository,
+  reference: `releases/${manifest.id}/two`,
+  ...(path === undefined ? {} : { path }),
+  commit: "2".repeat(40),
+  installedRevision: old,
+});
+const initial = [
+  marketplace,
+  notes,
+  boards,
+  clock,
+  shared,
+  weather,
+  signed,
+  tasks,
+  lists,
+];
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("Missing test fixture value");
@@ -119,6 +152,35 @@ function setup(
       return pending;
     },
   );
+  const git = vi.fn(
+    async (
+      repository: string,
+      reference: string,
+      _authorization: undefined,
+      scope: GitScope,
+      review: ReviewedGitUpdate,
+    ) => {
+      if (pending) throw new Error("An earlier preview still owns the slot");
+      const installed = required(
+        initial.find(({ manifest }) => manifest.id === review.id),
+      );
+      pending = {
+        token: `preview-${crypto.randomUUID()}`,
+        source: `${repository}#${reference}`,
+        commit: required(scope.commit),
+        warnings: [],
+        candidates: [
+          {
+            path: required(scope.path),
+            revision: target,
+            publisher: installed.publisher ?? null,
+            manifest: installed.manifest,
+          },
+        ],
+      };
+      return pending;
+    },
+  );
   const discard = vi.fn(async (token: string) => {
     if (pending?.token === token) pending = undefined;
   });
@@ -134,10 +196,17 @@ function setup(
               ...p,
               manifest: candidate.manifest,
               revision: candidate.revision,
-              updateSource: {
-                url: preview.source,
-                sha256: candidate.revision,
-              },
+              updateSource: preview.commit
+                ? {
+                    repository,
+                    reference: required(preview.source.split("#")[1]),
+                    path: candidate.path,
+                    commit: preview.commit,
+                  }
+                : {
+                    url: preview.source,
+                    sha256: candidate.revision,
+                  },
             }
           : p,
       );
@@ -158,7 +227,7 @@ function setup(
   const manager = {
     snapshot: () => state,
     readCurrentConfiguration,
-    imports: { url, discard },
+    imports: { url, git, discard },
     installImport,
     subscribe: () => () => {},
   } as unknown as PluginManager;
@@ -188,6 +257,7 @@ function setup(
     readCurrentConfiguration,
     openCaller,
     url,
+    git,
     discard,
     installImport,
     render: () =>
@@ -594,4 +664,59 @@ it("waits for saved device-wide variable names before enabling batch updates tha
     delete host.__TAURI_INTERNALS__;
     await f.root.fiber.dispose();
   }
+});
+
+it("updates a Git install to the offered commit from its own repository and folder", async () => {
+  const f = setup();
+  const user = userEvent.setup();
+  const { installer } = await f.openCaller();
+  f.render();
+  expect(installer.updateBatchSources).toContain("git");
+  const request = required(installer.requestUpdateBatchWithResults);
+  let result!: ReturnType<typeof request>;
+  await act(async () => {
+    result = request([
+      gitOffer(tasks),
+      gitOffer(notes),
+      gitOffer(lists, "dist"),
+    ]);
+  });
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Select plugin updates" }),
+  );
+  // A download install can't take a Git offer.
+  expect(dialog.getByRole("checkbox", { name: "Notes" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  expect(dialog.getByText(/different folder/)).toBeVisible();
+  expect(f.git).toHaveBeenCalledTimes(1);
+  expect(f.git.mock.calls[0]?.[4]).toEqual({
+    id: tasks.manifest.id,
+    installed: tasks.updateSource,
+    installedRevision: old,
+  });
+  await user.click(dialog.getByRole("checkbox", { name: "Select all" }));
+  await user.click(dialog.getByRole("button", { name: "Update 1 plugin" }));
+  const results = within(
+    await screen.findByRole("dialog", { name: "Plugin update results" }),
+  );
+  expect(results.getByText("Updated.")).toBeVisible();
+  await user.click(results.getByRole("button", { name: "Done" }));
+  await expect(result).resolves.toEqual({
+    outcome: "completed",
+    updatedIds: [tasks.manifest.id],
+  });
+  expect(
+    f.state.configuration.status === "ready" &&
+      f.state.configuration.catalog.plugins.find(
+        (p) => p.manifest.id === tasks.manifest.id,
+      )?.updateSource,
+  ).toEqual({
+    repository,
+    reference: `releases/${tasks.manifest.id}/two`,
+    path: ".",
+    commit: "2".repeat(40),
+  });
+  await f.root.fiber.dispose();
 });

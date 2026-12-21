@@ -5,12 +5,30 @@ import type {
   ConfigurationState,
   ImportPreview,
   PluginInfo,
+  ReviewedGitUpdate,
   ReviewedUrlUpdate,
 } from "./types";
 
 export const MAX_URL_UPDATES = 32;
 export type UrlPluginUpdateOffer = UrlPluginInstallSource &
   Readonly<{ installedSha256: string }>;
+/**
+ * A release of an installed Git plugin at an exact commit, from the repository
+ * and folder it was installed from. The reference may differ from the saved one.
+ */
+export type GitPluginUpdateOffer = Readonly<{
+  id: string;
+  repository: string;
+  reference: string;
+  path?: string;
+  commit: string;
+  /** The installed revision this update replaces. */
+  installedRevision: string;
+}>;
+export type PluginUpdateOffer = UrlPluginUpdateOffer | GitPluginUpdateOffer;
+export const isGitUpdateOffer = (
+  offer: PluginUpdateOffer,
+): offer is GitPluginUpdateOffer => "repository" in offer;
 export type PluginUpdateBatchOutcome =
   | "completed"
   | "cancelled"
@@ -24,13 +42,11 @@ type Plugins = Pick<
   "snapshot" | "imports" | "installImport" | "readCurrentConfiguration"
 >;
 type Candidate = ImportPreview["candidates"][number];
-type ReadyRow = {
-  offer: UrlPluginUpdateOffer;
-  installed: PluginInfo;
-  baseline: ReviewedUrlUpdate;
-  candidate: Candidate;
-};
-type BlockedRow = { offer: UrlPluginUpdateOffer; name: string; reason: string };
+type ReadyRow = { installed: PluginInfo; candidate: Candidate } & (
+  | { offer: UrlPluginUpdateOffer; baseline: ReviewedUrlUpdate }
+  | { offer: GitPluginUpdateOffer; baseline: ReviewedGitUpdate }
+);
+type BlockedRow = { offer: PluginUpdateOffer; name: string; reason: string };
 type Result = { row: ReadyRow } & (
   | { status: "updated" }
   | { status: "not-updated" | "unconfirmed"; reason: string }
@@ -65,32 +81,116 @@ const installedById = (
 // restage the same bytes after confirmation and always release the owned token.
 async function withPreview<T>(
   imports: NonNullable<Plugins["imports"]>,
-  offer: UrlPluginUpdateOffer,
-  baseline: ReviewedUrlUpdate,
+  row: Pick<ReadyRow, "offer" | "baseline">,
   use: (candidate: Candidate, token: string) => T | Promise<T>,
 ) {
-  const preview = await imports.url(offer.url, offer.sha256, baseline);
+  const preview =
+    "url" in row.offer
+      ? await imports.url(
+          row.offer.url,
+          row.offer.sha256,
+          row.baseline as ReviewedUrlUpdate,
+        )
+      : await imports.git(
+          row.offer.repository,
+          row.offer.reference,
+          undefined,
+          {
+            commit: row.offer.commit,
+            path: (row.baseline as ReviewedGitUpdate).installed.path,
+          },
+          row.baseline as ReviewedGitUpdate,
+        );
   if (!preview) throw new Error("Couldn’t read this plugin update.");
   try {
     // A reviewed native preview has already checked the ID, path, digest
     // and publisher. Check the source and that there is one row to render.
-    const [candidate] = preview.candidates;
+    const candidates =
+      "url" in row.offer
+        ? preview.candidates
+        : preview.candidates.filter(
+            (item) =>
+              item.manifest.id === row.offer.id &&
+              item.path === (row.baseline as ReviewedGitUpdate).installed.path,
+          );
+    const [candidate] = candidates;
     if (
       !candidate ||
-      preview.candidates.length !== 1 ||
-      preview.source !== new URL(offer.url).href
+      candidates.length !== 1 ||
+      ("url" in row.offer
+        ? preview.source !== new URL(row.offer.url).href
+        : preview.commit?.toLowerCase() !== row.offer.commit)
     )
-      throw new Error("The download isn't the plugin update you selected.");
+      throw new Error(
+        "url" in row.offer
+          ? "The download isn't the plugin update you selected."
+          : "The repository isn't the plugin update you selected.",
+      );
     return await use(candidate, preview.token);
   } finally {
     await imports.discard(preview.token).catch(() => {});
   }
 }
 
+const samePath = (a: string | undefined, b: string | undefined) =>
+  (a || ".") === (b || ".");
+
+async function reviewGitRow(
+  plugins: Plugins,
+  imports: NonNullable<Plugins["imports"]>,
+  offer: GitPluginUpdateOffer,
+): Promise<ReadyRow | BlockedRow> {
+  const installed = installedById(plugins.snapshot().configuration, offer.id);
+  const source = installed?.updateSource;
+  const name = installed?.manifest.name ?? offer.id;
+  if (
+    !installed ||
+    installed.source !== "external" ||
+    installed.error !== null ||
+    !source ||
+    !("repository" in source) ||
+    installed.revision !== offer.installedRevision
+  )
+    return {
+      offer,
+      name,
+      reason:
+        "The installed plugin changed or wasn't installed from Git. Check for updates again.",
+    };
+  if (!samePath(source.path, offer.path))
+    return {
+      offer,
+      name,
+      reason: "This update is in a different folder. Update it on its own.",
+    };
+  if (
+    source.reference === offer.reference &&
+    source.commit?.toLowerCase() === offer.commit
+  )
+    return { offer, name, reason: "This release is already installed." };
+  const baseline: ReviewedGitUpdate = {
+    id: offer.id,
+    installed: { ...source },
+    installedRevision: installed.revision,
+  };
+  try {
+    const candidate = await withPreview(
+      imports,
+      { offer, baseline },
+      (candidate) => candidate,
+    );
+    if (candidate.revision === installed.revision)
+      return { offer, name, reason: "This release is already installed." };
+    return { offer, installed, baseline, candidate };
+  } catch (error) {
+    return { offer, name, reason: reasonOf(error) };
+  }
+}
+
 async function reviewRow(
   plugins: Plugins,
   imports: NonNullable<Plugins["imports"]>,
-  offer: UrlPluginUpdateOffer,
+  offer: PluginUpdateOffer,
   origin: BatchOrigin,
 ): Promise<ReadyRow | BlockedRow> {
   if (offer.id === origin.id)
@@ -99,6 +199,7 @@ async function reviewRow(
       name: origin.name,
       reason: "A plugin can't request its own update in a batch.",
     };
+  if (isGitUpdateOffer(offer)) return reviewGitRow(plugins, imports, offer);
   const installed = installedById(plugins.snapshot().configuration, offer.id);
   const pin = comparePackagePin(installed, offer.sha256);
   const name = installed?.manifest.name ?? offer.id;
@@ -121,8 +222,7 @@ async function reviewRow(
   try {
     const candidate = await withPreview(
       imports,
-      offer,
-      baseline,
+      { offer, baseline },
       (candidate) => candidate,
     );
     // Also validate the stored URL before the UI presents the old origin.
@@ -131,6 +231,42 @@ async function reviewRow(
   } catch (error) {
     return { offer, name, reason: reasonOf(error) };
   }
+}
+
+/** Whether `installed` is exactly the reviewed package, before or after the update. */
+function isInstalled(
+  installed: PluginInfo | undefined,
+  row: ReadyRow,
+  when: "before" | "after",
+  candidate?: Candidate,
+) {
+  if ("url" in row.offer) {
+    const baseline = row.baseline as ReviewedUrlUpdate;
+    const { url, sha256 } =
+      when === "before"
+        ? baseline.installed
+        : { url: new URL(row.offer.url).href, sha256: row.offer.sha256 };
+    const pin = comparePackagePin(installed, sha256);
+    return !!pin?.current && pin.installed.url === url;
+  }
+  const source = installed?.updateSource;
+  if (!installed || !source || !("repository" in source)) return false;
+  if (when === "before") {
+    const { installed: old, installedRevision } =
+      row.baseline as ReviewedGitUpdate;
+    return (
+      installed.revision === installedRevision &&
+      source.repository === old.repository &&
+      source.reference === old.reference &&
+      source.path === old.path &&
+      source.commit === old.commit
+    );
+  }
+  return (
+    installed.revision === candidate?.revision &&
+    source.reference === row.offer.reference &&
+    source.commit?.toLowerCase() === row.offer.commit
+  );
 }
 
 async function applyRow(
@@ -148,42 +284,35 @@ async function applyRow(
   };
   try {
     checkReview();
-    return await withPreview<Result>(
-      imports,
-      row.offer,
-      row.baseline,
-      async (candidate, token) => {
-        checkReview();
-        attempted = true;
-        if (!(await plugins.installImport(token, candidate.path))) {
-          const reason =
-            plugins.snapshot().error ??
-            "Check Manage plugins for the installed version.";
-          // A false result can also mean Buzz lost the native result. Only a
-          // fresh read of the exact old package can separate refusal from doubt.
-          const installed = installedById(
-            await plugins.readCurrentConfiguration(),
-            row.offer.id,
-          );
-          const old = row.baseline.installed;
-          const pin = comparePackagePin(installed, old.sha256);
-          const unchanged = pin?.current && pin.installed.url === old.url;
-          return {
-            row,
-            status: unchanged ? "not-updated" : "unconfirmed",
-            reason,
-          };
-        }
+    return await withPreview<Result>(imports, row, async (candidate, token) => {
+      checkReview();
+      attempted = true;
+      if (!(await plugins.installImport(token, candidate.path))) {
+        const reason =
+          plugins.snapshot().error ??
+          "Check Manage plugins for the installed version.";
+        // A false result can also mean Buzz lost the native result. Only a
+        // fresh read of the exact old package can separate refusal from doubt.
         const installed = installedById(
-          plugins.snapshot().configuration,
+          await plugins.readCurrentConfiguration(),
           row.offer.id,
         );
-        const pin = comparePackagePin(installed, row.offer.sha256);
-        if (!pin?.current || pin.installed.url !== new URL(row.offer.url).href)
-          throw new Error("Check Manage plugins for the installed version.");
-        return { row, status: "updated" };
-      },
-    );
+        return {
+          row,
+          status: isInstalled(installed, row, "before")
+            ? "not-updated"
+            : "unconfirmed",
+          reason,
+        };
+      }
+      const installed = installedById(
+        plugins.snapshot().configuration,
+        row.offer.id,
+      );
+      if (!isInstalled(installed, row, "after", candidate))
+        throw new Error("Check Manage plugins for the installed version.");
+      return { row, status: "updated" };
+    });
   } catch (error) {
     return {
       row,
@@ -231,7 +360,7 @@ export function createUrlUpdateBatchRequests(
     confirm: (ids: readonly string[]) => confirm?.(ids),
     request(
       plugins: Plugins,
-      offers: readonly UrlPluginUpdateOffer[],
+      offers: readonly PluginUpdateOffer[],
       origin: BatchOrigin,
       lifetime: (end: () => void) => () => void,
       container: HTMLElement | null = null,

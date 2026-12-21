@@ -135,6 +135,17 @@ export type ReviewedUrlUpdate = Readonly<{
   installed: Readonly<{ url: string; sha256: string }>;
   sha256: string;
 }>;
+/** Update-only precondition for a Git preview: the installation it replaces. */
+export type ReviewedGitUpdate = Readonly<{
+  id: string;
+  installed: Readonly<{
+    repository: string;
+    reference: string;
+    path: string;
+    commit?: string;
+  }>;
+  installedRevision: string;
+}>;
 export type PluginImports = {
   /** Without `path`, the owner picks the folder. */
   folder(path?: string): Promise<ImportPreview | null>;
@@ -156,6 +167,8 @@ export type PluginImports = {
     reference: string,
     authorization?: string,
     scope?: GitScope,
+    /** With a pinned `scope.commit`: refused unless it updates this installation. */
+    reviewedUpdate?: ReviewedGitUpdate,
   ): Promise<ImportPreview | null>;
   /** Downloads one plugin artifact; refused unless it hashes to `sha256`. */
   url(

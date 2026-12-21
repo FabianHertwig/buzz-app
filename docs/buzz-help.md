@@ -839,7 +839,8 @@ the bundled plugins you have on. Choose **Check for plugin updates** beside
 folder sources. If a check fails, retry before assuming every plugin is current.
 
 Choose **Update** to review a single release. **Select updates…** lets you review
-publisher packages together. **Select all** skips packages that request new
+publisher packages together. A catalog plugin can also open one review for
+several of its packages or Git plugins. **Select all** skips packages that request new
 access or change download origin. Select those individually to include them.
 Select a plugin row to open its details. The **…** menu there includes
 **Review access**, **Delete**, and **Reinstall** for matching publisher

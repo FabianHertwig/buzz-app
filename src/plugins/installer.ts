@@ -14,7 +14,8 @@ import {
   MAX_URL_UPDATES,
   type PluginUpdateBatchOutcome,
   type PluginUpdateBatchResult,
-  type UrlPluginUpdateOffer,
+  type GitPluginUpdateOffer,
+  type PluginUpdateOffer,
 } from "./url-update-batch";
 
 export type GitPluginInstallSource = Readonly<{
@@ -68,10 +69,15 @@ export type PluginInstaller = Readonly<{
   sources?: readonly ("git" | "url")[];
   /** Opens Settings → Plugins for the user to review; it never installs silently. */
   requestInstall(source: PluginInstallSource): Promise<PluginInstallOutcome>;
+  /**
+   * The offer kinds the update batch accepts. Missing on hosts whose batch
+   * accepts only URL offers; send Git offers only when it includes "git".
+   */
+  updateBatchSources?: readonly ("git" | "url")[] | undefined;
   /** Optional desktop capability. Buzz reviews and applies only what the person selects. */
   requestUpdateBatch?:
     | ((
-        offers: readonly UrlPluginUpdateOffer[],
+        offers: readonly PluginUpdateOffer[],
       ) => Promise<PluginUpdateBatchOutcome>)
     | undefined;
   /**
@@ -81,7 +87,7 @@ export type PluginInstaller = Readonly<{
    */
   requestUpdateBatchWithResults?:
     | ((
-        offers: readonly UrlPluginUpdateOffer[],
+        offers: readonly PluginUpdateOffer[],
       ) => Promise<PluginUpdateBatchResult>)
     | undefined;
   /**
@@ -299,6 +305,39 @@ export function parsePluginInstallSource(
     reference: normalizedReference,
     ...(normalizedPath === undefined ? {} : { path: normalizedPath }),
     ...(normalizedCommit === undefined ? {} : { commit: normalizedCommit }),
+  };
+}
+
+/** A Git update offer pins an exact commit and names the revision it replaces. */
+function gitUpdateOffer(input: object): GitPluginUpdateOffer | null {
+  const {
+    id,
+    installedRevision,
+    path,
+    commit: pin,
+    ...rest
+  } = input as Record<string, unknown>;
+  if (
+    typeof id !== "string" ||
+    !pluginId.test(id) ||
+    typeof installedRevision !== "string" ||
+    !sha256.test(installedRevision.toLowerCase()) ||
+    typeof pin !== "string"
+  )
+    return null;
+  const source = parsePluginInstallSource({
+    ...rest,
+    commit: pin,
+    ...(path === "" || path === undefined ? {} : { path }),
+  });
+  if (!source || "url" in source || !source.commit) return null;
+  return {
+    id,
+    repository: source.repository,
+    reference: source.reference,
+    ...(source.path === undefined ? {} : { path: source.path }),
+    commit: source.commit,
+    installedRevision: installedRevision.toLowerCase(),
   };
 }
 
@@ -727,7 +766,7 @@ export function createPluginInstallCore({
   return {
     supportsUpdateBatch: !!plugins.imports,
     async submitUpdateBatch(
-      input: readonly UrlPluginUpdateOffer[],
+      input: readonly PluginUpdateOffer[],
       caller: InstallCaller,
     ): Promise<PluginUpdateBatchResult> {
       if (
@@ -736,11 +775,18 @@ export function createPluginInstallCore({
         input.length > MAX_URL_UPDATES
       )
         return { outcome: "unavailable" };
-      const offers: UrlPluginUpdateOffer[] = [];
+      const offers: PluginUpdateOffer[] = [];
       const seen = new Set<string>();
       for (const offer of input) {
         if (!offer || typeof offer !== "object")
           return { outcome: "unavailable" };
+        if ("repository" in offer) {
+          const git = gitUpdateOffer(offer);
+          if (!git || seen.has(git.id)) return { outcome: "unavailable" };
+          seen.add(git.id);
+          offers.push(git);
+          continue;
+        }
         const { installedSha256: digest, ...source } = offer;
         const installedSha256 =
           typeof digest === "string" ? digest.toLowerCase() : "";
@@ -838,6 +884,8 @@ export function createPluginInstallCore({
 }
 export type PluginInstallCore = ReturnType<typeof createPluginInstallCore>;
 
+const batchSources = Object.freeze(["url", "git"] as const);
+
 /** The handle plugins read from `ctx.reflect`. */
 export function createPluginInstallerService(
   ctx: Context,
@@ -920,6 +968,10 @@ export function createPluginInstallerService(
           return () => void stop();
         },
       });
+    }
+
+    get updateBatchSources(): PluginInstaller["updateBatchSources"] {
+      return updateBatchFor(this.ctx) ? batchSources : undefined;
     }
 
     get requestUpdateBatch(): PluginInstaller["requestUpdateBatch"] {

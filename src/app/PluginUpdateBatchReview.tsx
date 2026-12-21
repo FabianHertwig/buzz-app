@@ -31,10 +31,21 @@ function Access({
   const [unchanged, showUnchanged] = useState(false);
   return (
     <>
-      <p className="mt-0 mb-4 text-body-sm break-all">
-        Download: <code>{row.offer.url}</code>. Buzz verified the package hash,
-        but the package has no publisher signature.
-      </p>
+      {"url" in row.offer ? (
+        <p className="mt-0 mb-4 text-body-sm break-all">
+          Download: <code>{row.offer.url}</code>. Buzz verified the package
+          hash, but the package has no publisher signature.
+        </p>
+      ) : (
+        <p className="mt-0 mb-4 text-body-sm break-all">
+          Repository: <code>{row.offer.repository}</code> at{" "}
+          <code>{row.offer.reference}</code>, commit{" "}
+          <code>{row.offer.commit.slice(0, 12)}</code>.{" "}
+          {row.candidate.publisher
+            ? `Signed by ${row.candidate.publisher}.`
+            : "The plugin has no publisher signature."}
+        </p>
+      )}
       <PluginAccessReview
         manifest={row.candidate.manifest}
         previousManifest={row.installed.manifest}
@@ -53,6 +64,23 @@ function Access({
       )}
     </>
   );
+}
+
+/** "old → new" when a download moves to another origin; Git updates keep their repository. */
+function downloadHost(row: ReadyRow) {
+  if (!("url" in row.offer) || !("url" in row.baseline.installed)) return;
+  const from = new URL(row.baseline.installed.url);
+  const to = new URL(row.offer.url);
+  return from.origin === to.origin ? undefined : `${from.host} → ${to.host}`;
+}
+
+function unsignedNotice(rows: Review["rows"]) {
+  const ready = rows.filter((row): row is ReadyRow => "candidate" in row);
+  const downloads = ready.filter((row) => "url" in row.offer).length;
+  if (downloads === 0) return "Only update plugins you trust.";
+  return downloads === ready.length
+    ? "These packages are unsigned. Only update plugins you trust."
+    : "Some packages are unsigned. Only update plugins you trust.";
 }
 
 export function PluginUpdateBatchReview({
@@ -103,9 +131,7 @@ export function PluginUpdateBatchReview({
       row.candidate.manifest,
       row.installed.manifest,
     );
-    const originChanged =
-      new URL(row.baseline.installed.url).origin !==
-      new URL(row.offer.url).origin;
+    const originChanged = downloadHost(row) !== undefined;
     return {
       row,
       routine: !newAccess && !originChanged,
@@ -195,7 +221,7 @@ export function PluginUpdateBatchReview({
       {view.stage === "review" && (
         <>
           <p className="mt-0 mb-4 text-body-sm text-muted">
-            These packages are unsigned. Only update plugins you trust.
+            {unsignedNotice(rows)}
           </p>
           {routine.length > 0 && (
             <Checkbox
@@ -236,7 +262,7 @@ export function PluginUpdateBatchReview({
                         {row.candidate.revision.slice(0, 12)}
                         {newAccess && " · New or changed declared access"}
                         {originChanged &&
-                          ` · Download origin: ${new URL(row.baseline.installed.url).host} → ${new URL(row.offer.url).host}`}
+                          ` · Download origin: ${downloadHost(row)}`}
                       </>
                     }
                     checked={selected.includes(id)}
@@ -289,7 +315,7 @@ export function PluginUpdateBatchReview({
             const { row } = item;
             const activation = state.activation[row.offer.id];
             const currentActivation =
-              activation?.revision === row.offer.sha256
+              activation?.revision === row.candidate.revision
                 ? activation
                 : undefined;
             const status =

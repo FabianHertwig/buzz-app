@@ -570,7 +570,8 @@ Equal recorded digests mean the catalogued revisions have the same package diges
 ### Request one review for several package updates
 
 An active plugin on a supported desktop host can ask Buzz to review up to 32
-updates for distinct, already-installed, pinned HTTPS packages. Look up
+updates for distinct, already-installed plugins: pinned HTTPS packages, and Git
+installs moving to an exact commit. Look up
 `ctx.reflect.get("pluginInstaller")`. Use `requestUpdateBatchWithResults` if
 present, or `requestUpdateBatch` on an older host. Call only one method. If
 neither is present, keep the individual update action; don't emulate the batch
@@ -585,7 +586,16 @@ digest alone doesn't mean a release is newer. A malformed or duplicate offer
 makes the whole request unavailable. Well-formed but ineligible offers (for
 example, the caller's own ID, an already-current package, or an installation
 that has since changed) show as disabled rows without blocking other offers.
-New installs and non-URL sources are still ineligible.
+New installs and folder sources are still ineligible.
+
+When `updateBatchSources` includes `"git"`, an offer can also be a
+`GitPluginUpdateOffer`: `id`, `repository`, `reference`, optional `path`,
+`commit` (a full commit ID), and `installedRevision` (the `sha256` that
+`getInstallationArtifactHash` returns for the installation). The repository and folder must match the installation; the
+reference and commit may move, for example to a new release branch. Buzz reads
+the commit, shows any access change, and rechecks the installed source and
+revision at the write. Older hosts lack `updateBatchSources`; a Git offer makes
+their whole request unavailable, so keep Git updates individual there.
 
 Call the method from an explicit user action. Buzz checks the package and shows
 the requester and any access changes in one host-owned review. The plugin cannot

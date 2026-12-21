@@ -153,7 +153,7 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
         previewFolder: (id) => invoke("plugin_update_preview", { id }),
         files: (source, files) =>
           invoke("plugin_import_folder", { upload: { source, files } }),
-        git: (repository, reference, authorization, scope) =>
+        git: (repository, reference, authorization, scope, reviewedUpdate) =>
           invoke("plugin_import_git", {
             repository,
             reference,
@@ -161,6 +161,7 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
             commit: scope?.commit,
             path: scope?.path,
             follow: scope?.follow,
+            ...(reviewedUpdate ? { reviewedUpdate } : {}),
           }),
         checkGit: (repository, reference, authorization, scope) =>
           invoke("plugin_import_git", {

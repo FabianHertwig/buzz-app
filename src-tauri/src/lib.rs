@@ -145,7 +145,7 @@ mod test_executable;
 use buzzodz_plugins::{
     imports::{
         check_saved_folder, prepare_folder, prepare_saved_folder, prepare_upload, Candidate,
-        FolderUpload, PreparedImport, Preview, ReviewedUrlUpdate,
+        FolderUpload, PreparedImport, Preview, ReviewedGitUpdate, ReviewedUrlUpdate,
     },
     Catalog, InstallationResult, Manager,
 };
@@ -464,9 +464,16 @@ async fn plugin_import_git(
     commit: Option<String>,
     path: Option<String>,
     follow: Option<bool>,
+    reviewed_update: Option<ReviewedGitUpdate>,
 ) -> Result<Option<Preview>, String> {
     let follow = follow == Some(true);
     required_commit(commit.as_deref(), follow)?;
+    if reviewed_update.is_some() && (check_only == Some(true) || commit.is_none() || follow) {
+        return Err("A reviewed Git update needs a pinned commit".into());
+    }
+    let review = reviewed_update
+        .map(|review| manager.0.clone().map(|m| (m, review)))
+        .transpose()?;
     if let Some(path) = &path {
         buzzodz_plugins::imports::repository_folder(path)?;
     }
@@ -536,6 +543,10 @@ async fn plugin_import_git(
                 retired,
                 &access,
             )
+            .and_then(|prepared| match review {
+                Some((manager, review)) => prepared.review_git_update(&manager, review),
+                None => Ok(prepared),
+            })
             .map(Some)
         })
         .await

@@ -674,6 +674,7 @@ import type {
   PluginUpdateBatchResult,
   UiContext,
   UiContextSnapshot,
+  GitPluginUpdateOffer,
   UrlPluginUpdateOffer,
 } from "@buzz/author";
 type OptionalArtifactHash = {} extends Pick<
@@ -696,6 +697,13 @@ const updateOffer: UrlPluginUpdateOffer = {
   sha256: "b".repeat(64),
   installedSha256: "a".repeat(64),
 };
+const gitUpdateOffer: GitPluginUpdateOffer = {
+  id: "example.git",
+  repository: "https://example.test/plugins.git",
+  reference: "releases/two",
+  commit: "c".repeat(40),
+  installedRevision: "a".repeat(64),
+};
 const availableHash: PluginInstallationArtifactHash = {
   status: "available",
   sha256: "a".repeat(64),
@@ -712,7 +720,11 @@ export function observePlugin(ctx: Context) {
     { id: updateOffer.id, url: updateOffer.url, sha256: updateOffer.sha256 },
   ]);
   const reviewWithResults: Promise<PluginUpdateBatchResult> | undefined =
-    installer?.requestUpdateBatchWithResults?.([updateOffer]);
+    installer?.requestUpdateBatchWithResults?.(
+      installer.updateBatchSources?.includes("git")
+        ? [updateOffer, gitUpdateOffer]
+        : [updateOffer],
+    );
   reviewWithResults?.then((result) => {
     if (result.outcome !== "completed") return;
     const confirmed: readonly string[] = result.updatedIds;
