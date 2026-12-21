@@ -635,6 +635,7 @@ export async function connectNativeTransport(
     command: "relay_project_git" | "relay_git_bundle",
     args: Record<string, unknown>,
     signal: AbortSignal,
+    onDispatch?: () => void,
   ) => {
     signal.throwIfAborted();
     const response = await admitSignedRequest(
@@ -649,6 +650,7 @@ export async function connectNativeTransport(
         signal.addEventListener("abort", cancel, { once: true });
         if (signal.aborted) cancel();
         try {
+          onDispatch?.();
           return nativeResponse(
             await invoke<{
               status: number;
@@ -760,16 +762,40 @@ export async function connectNativeTransport(
     async gitBundle(input, transfer, signal) {
       const repository = communityGitRepository(origin, input);
       if (!repository) throw new Error("Invalid Git repository");
-      const response = await nativeGit(
-        "relay_git_bundle",
-        { repository, transfer },
-        signal,
-      );
-      if (!response.ok) throw new Error("Git bundle transfer failed");
-      const result: unknown = await response.json();
-      if (result !== null && typeof result !== "string")
-        throw new Error("Invalid Git bundle response");
-      return result;
+      let pushMayHaveLanded = false;
+      try {
+        const response = await nativeGit(
+          "relay_git_bundle",
+          { repository, transfer },
+          signal,
+          () => {
+            pushMayHaveLanded = transfer.op === "push";
+          },
+        );
+        if (pushMayHaveLanded && response.status === 400) {
+          pushMayHaveLanded = false;
+          throw Object.assign(new Error("Invalid Git bundle"), {
+            code: "invalid_bundle",
+          });
+        }
+        if (!response.ok) throw new Error("Git bundle transfer failed");
+        const result: unknown = await response.json();
+        if (
+          result !== null &&
+          (pushMayHaveLanded || typeof result !== "string")
+        )
+          throw new Error("Invalid Git bundle response");
+        return result;
+      } catch (error) {
+        if (!pushMayHaveLanded) throw error;
+        // Git can lose the response after the remote has already advanced.
+        throw Object.assign(
+          new Error(
+            "Write result could not be confirmed. Fetch main before retrying.",
+          ),
+          { code: "push_unconfirmed" },
+        );
+      }
     },
     archiveAuthority: author,
     channelLifecycle: commandWriter(

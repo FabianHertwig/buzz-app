@@ -700,3 +700,54 @@ async fn main_bundle_round_trip_and_non_fast_forward() {
         sh(source.path(), &["rev-parse", "main"])
     );
 }
+
+#[test]
+fn page_teardown_cancels_git_operations() {
+    let id = "pending-git-transfer";
+    let mut cancelled = cancels().start(id).unwrap().unwrap();
+    super::super::cancel_reads();
+    assert_eq!(cancelled.try_recv(), Ok(()));
+}
+
+#[tokio::test]
+async fn retiring_a_session_during_git_push_reports_an_unconfirmed_write() {
+    use crate::federated_identity::testing::{community, reply};
+    let community = community(true).await;
+    let (source, _, _) = source();
+    sh(
+        source.path(),
+        &["bundle", "create", "input.bundle", "refs/heads/main"],
+    );
+    let bundle = STANDARD.encode(std::fs::read(source.path().join("input.bundle")).unwrap());
+    let url = community
+        .origin
+        .join(&format!("/git/{OWNER}/repo.git"))
+        .unwrap();
+    let server = community.serve(vec![reply("403 Forbidden", "{}")]);
+    let (_cancel, cancelled) = oneshot::channel();
+    let push = run_repository(
+        &community.host,
+        &community.fi,
+        url.as_str(),
+        Operation::Bundle(Transfer::Push { bundle }),
+        cancelled,
+    );
+    tokio::pin!(push);
+    // Retire the session after Git reaches the relay, before accepting the response.
+    let heads = tokio::select! {
+        biased;
+        heads = server.heads() => heads,
+        _ = &mut push => panic!("push finished before the relay answered"),
+    };
+    assert!(heads[0].contains("git-receive-pack"));
+    community.assert_carried(&heads[0]);
+    community.fi.close();
+    let error = push
+        .await
+        .err()
+        .expect("retired session accepted a write result");
+    assert!(
+        error.starts_with("Write result could not be confirmed"),
+        "{error}"
+    );
+}

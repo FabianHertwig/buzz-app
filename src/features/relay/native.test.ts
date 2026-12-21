@@ -2482,3 +2482,29 @@ it("transfers main through native Git without returning authorization", async ()
     ),
   ).rejects.toThrow("Invalid Git repository");
 });
+
+it("distinguishes invalid Git input from an unconfirmed push", async () => {
+  const community = "https://push.test";
+  const transport = await connectNativeTransport(community);
+  assert.exists(transport.gitBundle);
+  const repository = `${community}/git/${"a".repeat(64)}/docs.git`;
+  const push = (signal = new AbortController().signal) =>
+    transport.gitBundle?.(repository, { op: "push", bundle: "YWJj" }, signal);
+  await expect(push(AbortSignal.abort())).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  for (const status of [400, 502, 503, 499]) {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      status,
+      headers: {},
+      body: "{}",
+    });
+    await expect(push()).rejects.toMatchObject({
+      code: status === 400 ? "invalid_bundle" : "push_unconfirmed",
+    });
+  }
+  vi.mocked(invoke).mockRejectedValueOnce(
+    "Write result could not be confirmed",
+  );
+  await expect(push()).rejects.toMatchObject({ code: "push_unconfirmed" });
+});

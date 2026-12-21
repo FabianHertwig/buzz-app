@@ -36,7 +36,7 @@ const CANCELLED: u16 = 499;
 static READS: Semaphore = Semaphore::const_new(2);
 
 /// The upload registry's semantics: a cancel may overtake its read IPC.
-fn cancels() -> &'static Uploads {
+pub(super) fn cancels() -> &'static Uploads {
     static CANCELS: OnceLock<Uploads> = OnceLock::new();
     CANCELS.get_or_init(Uploads::default)
 }
@@ -140,7 +140,7 @@ pub(crate) async fn relay_git_bundle(
 ) -> Result<RelayResponse> {
     let url = super::git_repository(&community, &repository)?;
     if matches!(&transfer, Transfer::Push { bundle } if bundle.len() > READ_BYTES.div_ceil(3) * 4) {
-        return Err("Git bundle too large".into());
+        return Ok(failure(400));
     }
     let id = upload_id(Some(&id)).map_err(|_| "Invalid Git transfer")?;
     dispatch(
@@ -192,9 +192,10 @@ async fn run_repository(
         super::admit(host, Some(fi), assertion.as_ref()).await?;
         Ok(git_headers(header, assertion.as_ref()))
     };
+    let mutation = matches!(operation, Operation::Bundle(Transfer::Push { .. }));
     let response = serve(url, operation, cancelled, proof, lease).await;
     if let Some(authorization) = assertion.as_ref() {
-        fi.admit_response(host, authorization, false).await?;
+        fi.admit_response(host, authorization, mutation).await?;
     }
     response
 }
@@ -258,9 +259,7 @@ async fn serve(
             status = stopped(deadline, stop.clone()) => return Ok(failure(status)),
         };
         let header = auth.await?;
-        let directory = tempfile::Builder::new()
-            .prefix("buzz-project-read-")
-            .tempdir()
+        let directory = super::upload_spool::private_tempdir_in(&std::env::temp_dir())
             .map_err(|_| "Repository read failed")?;
         let git = Git::new(directory.path(), &header, url, deadline, stop);
         let result = match operation {

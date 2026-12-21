@@ -702,9 +702,10 @@ fn read_cancels() -> &'static Uploads {
     CANCELS.get_or_init(|| Uploads::with_limit(4096))
 }
 
-/// Reads belong to the page that started them.
+/// Relay reads and Git operations belong to the page that started them.
 pub(crate) fn cancel_reads() {
     read_cancels().cancel_all();
+    project_git::cancels().cancel_all();
 }
 
 /// Releases a registered read however it ends, including when its future is dropped.

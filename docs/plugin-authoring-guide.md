@@ -1110,8 +1110,12 @@ temporary bare repository and handles sign-in inside the native host.
 - `await session.gitBundle(repository, { op: "push", bundle }, signal)`
   creates or fast-forwards that branch and returns `null`. Use a self-contained
   version 2 bundle from `git bundle create - refs/heads/main`. Confirm the
-  destination and history with the user before publishing. After a timeout
-  or cancellation, fetch to check the remote tip before retrying.
+  destination and history with the user before publishing.
+
+On push, check the error's `code`. An `invalid_bundle` error means Buzz
+rejected the input before publication. For `push_unconfirmed`, fetch main
+and compare it with the intended commit before retrying. The remote may
+have advanced even if Git reported a failure, timed out or was cancelled.
 
 Bundles are limited to 4 MiB before base64 encoding. Transfer only committed
 history intended for every reader of the repository.
