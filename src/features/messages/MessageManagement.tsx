@@ -1,7 +1,7 @@
 import { viewerMember } from "../relay/membership";
 import {
-  ArrowsInIcon,
-  ArrowsOutIcon,
+  ArrowsDiagonalIcon,
+  ArrowsDiagonalMinimize2Icon,
   BellMinusIcon,
   BellPlusIcon,
   EnvelopeIcon,
@@ -782,7 +782,9 @@ function EditMessageItems({
     (row.threadTitle
       ? !row.messageData && isThreadTitleLine(row)
       : canClaimThreadTitle(row));
-  const TitleIcon = row.threadTitle ? ArrowsOutIcon : ArrowsInIcon;
+  const TitleIcon = row.threadTitle
+    ? ArrowsDiagonalIcon
+    : ArrowsDiagonalMinimize2Icon;
   const editable = writable && own && lastEditableMessage(session, [row]);
   const canEdit = editable && editor?.current;
   const authorization =
