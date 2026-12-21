@@ -1,4 +1,5 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import type { ActivityApiHost } from "./activity-api";
 import type { RelayEvent } from "./events";
 import type { LiveCallbacks, LiveProvenance } from "./live";
 import { readJournal, type ReadJournal } from "./read-state-storage";
@@ -46,6 +47,11 @@ function setup(
   flag = "1",
   peer = keypair(),
   viewer = keypair(),
+  relayHost: {
+    activityApi?: ActivityApiHost;
+    query?: () => Promise<RelayEvent[]>;
+  } = {},
+  preferredMutes?: string[],
 ) {
   vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", flag);
   const relayKey = keypair();
@@ -57,6 +63,7 @@ function setup(
   let established: LiveCallbacks["established"] = () => {};
   let state: LiveCallbacks["state"] = () => {};
   let journal: ReadJournal | undefined;
+  const published: RelayEvent[] = [];
   const owner = createRelaySession(
     {
       viewer: viewer.pubkey,
@@ -64,6 +71,23 @@ function setup(
       query: async () => [],
       media: () => undefined,
       activityApi: relay.host,
+      ...(preferredMutes
+        ? {
+            decodeSidebarPreferences: async () => ({
+              sections: [],
+              assignments: {},
+              starred: [],
+              muted: preferredMutes,
+            }),
+          }
+        : {}),
+      writer: {
+        sign: async (template) => signed(viewer, template),
+        publish: async (event) => {
+          published.push(event);
+        },
+      },
+      ...relayHost,
       readState: {
         decode: async (events: readonly RelayEvent[]) =>
           decodeReadState(events, viewer.secret),
@@ -81,6 +105,7 @@ function setup(
     {
       readStateFloor: () => 0,
       activityStorage: storage,
+      outboxStorage: { load: () => [], save() {} },
       ...(flag === "1" || flag === "on" ? { activityMode: "on" as const } : {}),
       readPublisherLock: async (_signal, work) => work(),
       readStateStorage: {
@@ -106,6 +131,7 @@ function setup(
     peer,
     viewer,
     relayKey,
+    published,
     receive,
     snapshot,
     establish: (...args: Parameters<LiveCallbacks["established"]>) =>
@@ -120,6 +146,45 @@ it("a cold start shows the saved relay row before any read", () => {
   // evidence at all.
   expect(rowUnread(h.snapshot(), false, false)).toBe(true);
   expect(h.session.relayActivity?.snapshot().totals?.channel).toBe(1);
+});
+
+it("the relay's mutes decide once read this session, and not before carryover or in shadow mode", async () => {
+  vi.useFakeTimers();
+  const listed = "a5f83450-f4a9-41a6-8190-73d99d534a8e";
+  const list = {
+    ...saved(false),
+    rows: [conversationRow(listed, { unread: false, muted: false })],
+  };
+  const muted = (h: ReturnType<typeof setup>) =>
+    h.session.relayActivity?.muted();
+  // Both muted in preferences; the relay unmuted `listed` elsewhere and does
+  // not list CHANNEL.
+  const h = setup(
+    memoryStorage(list, CARRIED_FLAGS),
+    "1",
+    keypair(),
+    keypair(),
+    {},
+    [listed, CHANNEL],
+  );
+  await h.session.sidebarPreferences.ensure();
+  // Saved rows can predate an unmute made elsewhere while the app was closed.
+  expect(muted(h)).toBeUndefined();
+  for (let read = 0; read < 8; read++)
+    h.relay.read({ rows: [], totals: null, marker: "100.6" });
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: false });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(muted(h)).toEqual([CHANNEL]);
+  // A mute counts before the relay answers.
+  h.relay.write({ outcomes: ["unknown"], rows: [] });
+  void h.session.relayActivity?.mute(listed, true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(muted(h)).toEqual([listed, CHANNEL]);
+  expect(muted(setup(memoryStorage(list)))).toBeUndefined();
+  expect(
+    muted(setup(memoryStorage(list, CARRIED_FLAGS), "shadow")),
+  ).toBeUndefined();
 });
 
 it("a saved read row stays read whatever local evidence says", () => {
@@ -632,6 +697,19 @@ it("a live message from someone else makes the saved read row unread", () => {
   ).toBe(true);
 });
 
+it("your own live message reads its row at once only when you sent it here", async () => {
+  const h = setup();
+  const live = (event: RelayEvent) =>
+    h.receive([event], { phase: "live", channelId: CHANNEL });
+  // The relay sent this one at the time you had scheduled, on any device.
+  live(message(h.viewer, CHANNEL, "scheduled", 20));
+  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
+  h.session.messages.send(CHANNEL, "back now");
+  await vi.waitFor(() => expect(h.published).toHaveLength(1));
+  for (const event of h.published) live(event);
+  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+});
+
 // The roster reloads after a clear, and a joined channel reads the list.
 it("clearing the cache reads the relay list from page one again", async () => {
   vi.useFakeTimers();
@@ -827,3 +905,164 @@ it("on a relay without /buzz/v1, each confirmed NIP-RS publish refreshes the sha
   expect(publishCount()).toBe(1);
   shadowReports.dispose();
 });
+
+/** A session over a relay that keeps a read position by arrival. */
+function arrivalSession(first: RelayEvent, peer: ReturnType<typeof keypair>) {
+  const arrived: RelayEvent[] = [first];
+  let manual = false;
+  let through = -1;
+  let marker = 0;
+  const marks: string[][] = [];
+  /** What the relay holds, whatever this device last read of it. */
+  const relayUnread = () => manual || through < arrived.length - 1;
+  const row = () =>
+    conversationRow(CHANNEL, {
+      unread: relayUnread(),
+      preview: (arrived.at(-1) as RelayEvent).id,
+    });
+  const h = setup(
+    memoryStorage(undefined, CARRIED_FLAGS),
+    "on",
+    peer,
+    keypair(),
+    {
+      query: async () => [
+        roster(h.relayKey, CHANNEL, [h.viewer.pubkey, peer.pubkey], 11),
+      ],
+      activityApi: {
+        async request(_path, body) {
+          const intents = (body as { intents?: { message_id: string }[] })
+            ?.intents;
+          if (!intents)
+            return Response.json({
+              rows: [row()],
+              totals: totals(),
+              next: null,
+              marker: `100.${++marker}`,
+            });
+          manual = false;
+          marks.push(intents.map((i) => i.message_id));
+          for (const i of intents)
+            through = Math.max(
+              through,
+              arrived.findIndex(({ id }) => id === i.message_id),
+            );
+          return Response.json({
+            outcomes: intents.map(() => ({ status: "applied" })),
+            rows: [row()],
+          });
+        },
+      },
+    },
+  );
+  return {
+    ...h,
+    arrived,
+    marks,
+    relayUnread,
+    markUnreadElsewhere() {
+      manual = true;
+    },
+    row: () =>
+      [...(h.session.relayActivity?.snapshot().rows.values() ?? [])][0],
+  };
+}
+
+/** A connected session with `first` read at the bottom, and `dwell`: shown
+ * `shown`, then caught up through `id`. The reconnect read waits a random
+ * 0-10 s: it is kept past the dwell, so a replayed message is not on the row
+ * yet when the reader catches up. */
+async function readAtBottom() {
+  vi.useFakeTimers();
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  onTestFinished(() => random.mockRestore());
+  const peer = keypair();
+  const now = Math.floor(Date.now() / 1000);
+  const first = message(peer, CHANNEL, "first", now - 100);
+  const h = arrivalSession(first, peer);
+  h.session.channels.ensureList();
+  await h.session.unread.ensure();
+  h.receive([first], { phase: "live", channelId: CHANNEL });
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: false });
+  await vi.advanceTimersByTimeAsync(20_000);
+  async function dwell(id: string, shown = [id]) {
+    const reading = h.session.unread.reading(CHANNEL);
+    reading.view(shown, () => true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(await reading.catchUp(id)).toBe(true);
+    await reading.observe(shown);
+    reading.dispose();
+  }
+  await dwell(first.id);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.row()?.unread).toBe(false);
+  return { ...h, peer, now, first, dwell };
+}
+
+it.each([
+  ["live", "post"],
+  ["replay", "post"],
+  ["live", "also sent to channel"],
+  ["replay", "also sent to channel"],
+] as const)(
+  "a message read at the bottom is marked read on the relay (%s, %s)",
+  async (phase, kind) => {
+    const h = await readAtBottom();
+    // The next message arrives while the reader sits at the bottom.
+    const next = message(
+      h.peer,
+      CHANNEL,
+      "next",
+      h.now - 10,
+      kind === "post"
+        ? []
+        : [
+            ["e", h.first.id, "", "reply"],
+            ["broadcast", "1"],
+          ],
+    );
+    h.arrived.push(next);
+    if (phase === "replay") {
+      h.state({ status: "retrying", routes: [] });
+      h.state({ status: "connected", routes: [] });
+    }
+    h.receive([next], { phase, channelId: CHANNEL });
+    if (phase === "replay")
+      h.establish(undefined, { route: "membership", continuous: true });
+    // Its row mounts, so the timeline dwells once. The channel's catch-up
+    // message is its newest top-level post.
+    const bottom = kind === "post" ? next.id : h.first.id;
+    await h.dwell(bottom, [h.first.id, next.id]);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(h.row()?.preview?.id).toBe(next.id);
+    expect(h.row()?.unread).toBe(false);
+    // Staying at the bottom after a fresh list read sends no more marks.
+    const sent = h.marks.length;
+    await h.dwell(bottom, [h.first.id, next.id]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.marks).toHaveLength(sent);
+    // Once that read is old, rereading writes once, not on every dwell, and
+    // only the catch-up message: the relay already has the rest.
+    for (let at = 0; at < 5; at++) await h.dwell(bottom, [h.first.id, next.id]);
+    expect(h.marks.slice(sent)).toEqual([[bottom]]);
+  },
+);
+
+it.each(["after a reconnect", "on the same connection"] as const)(
+  "rereading marks a channel marked unread on another device %s",
+  async (when) => {
+    const h = await readAtBottom();
+    if (when === "after a reconnect")
+      h.state({ status: "retrying", routes: [] });
+    h.markUnreadElsewhere();
+    if (when === "after a reconnect") {
+      h.state({ status: "connected", routes: [] });
+      h.establish(undefined, { route: "membership", continuous: true });
+    } else await vi.advanceTimersByTimeAsync(10_000);
+    // Before the next list read, the row still lists read.
+    await h.dwell(h.first.id);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.relayUnread()).toBe(false);
+  },
+);

@@ -1,3 +1,4 @@
+import { MAX_QUIET, QUIET_LIMIT, quietRefusal } from "./quiet-mentions";
 import { isPrivateForwardSource } from "./is-private-forward-source";
 import { snapshotAttachments } from "../relay/forwarded-message";
 import { copyAsForward } from "./forward-clipboard";
@@ -420,9 +421,15 @@ function ForwardMessageDialog({
     };
   }, [scope, noteChannel, noteKey]);
   // A channel destination completes from its members; people from the picks.
+  // Forwarding to one person opens a one-to-one DM with them.
+  const partner =
+    !channel && people.length === 1 ? people[0]?.pubkey : undefined;
   const roster = useMemo(
-    () => (channel ? undefined : { recipients: people }),
-    [channel, people],
+    () =>
+      channel
+        ? undefined
+        : { recipients: people, ...(partner ? { partner } : {}) },
+    [channel, people, partner],
   );
   // Completions and their chips only: the forward carries no note attachments.
   const noteExtensions = useMemo(
@@ -579,6 +586,43 @@ function ForwardMessageDialog({
         | Pick<PendingForward, "id" | "channelId" | "people" | "channel">
         | undefined = recovered;
       if (!sent) {
+        // Whoever gets every message in the DM it goes to can't be named
+        // without notifying them, as in the composer.
+        const dmMembers = channel
+          ? session.channels
+              .list()
+              .channels.find(
+                (item) => item.id === channel.id && item.channelType === "dm",
+              )?.members
+          : undefined;
+        const refused = quietRefusal(current.quiet ?? [], {
+          partner:
+            dmMembers?.length === 2
+              ? dmMembers.find((key) => key !== session.viewer)
+              : partner,
+        });
+        if (refused) throw new Error(refused);
+        // Anyone named outside the destination is a reference, not a mention.
+        const tagged = current.recipients.map((person) => person.pubkey);
+        const members = new Set(
+          channel
+            ? (session.channels
+                .list()
+                .channels.find((item) => item.id === channel.id)?.members ?? [])
+            : [session.viewer, ...people.map((person) => person.pubkey)],
+        );
+        const mentions = tagged.filter((key) => members.has(key));
+        // Names typed with `@.` are references too, unless also tagged.
+        const references = [
+          ...new Set([
+            ...tagged.filter((key) => !members.has(key)),
+            ...(current.quiet ?? [])
+              .map((person) => person.pubkey)
+              .filter((key) => !mentions.includes(key)),
+          ]),
+        ];
+        // Before a DM is opened, so a refused forward leaves nothing behind.
+        if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
         const validateRecipient = () => {
           if (
             channel &&
@@ -625,17 +669,6 @@ function ForwardMessageDialog({
         validateRecipient();
         if (!forwardRow)
           throw new Error("Couldn’t load this message. Try again.");
-        // Anyone named outside the destination is a reference, not a mention.
-        const tagged = current.recipients.map((person) => person.pubkey);
-        const members = new Set(
-          channel
-            ? (session.channels
-                .list()
-                .channels.find((item) => item.id === channel.id)?.members ?? [])
-            : [session.viewer, ...people.map((person) => person.pubkey)],
-        );
-        const mentions = tagged.filter((key) => members.has(key));
-        const references = tagged.filter((key) => !members.has(key));
         sent = saved ?? {
           id: session.messages.forward(
             channelId,
@@ -661,7 +694,9 @@ function ForwardMessageDialog({
                 note,
               }),
             },
-            tagged.length ? { mentions, references } : undefined,
+            tagged.length || references.length
+              ? { mentions, references }
+              : undefined,
           ),
           channelId,
           people,

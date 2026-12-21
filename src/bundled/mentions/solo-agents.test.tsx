@@ -5779,12 +5779,17 @@ it("the resolver keeps an outside agent's chip in a DM that adds agents, but not
     h.dispose();
   }
 });
-it("the resolver returns a Solo chat outsider to prose but still selects the viewer's agent", async () => {
+it("the resolver returns a Solo chat outsider to prose but still selects the viewer's agent, and names the outsider for `@.`", async () => {
   const h = spaceFixture("Member", {}, { solo: true });
-  const solo = (name: string) =>
+  const solo = (name: string, quiet?: boolean) =>
     resolveSpaceMention(
       h.session,
-      { channelId: "parent", selected: [], inviteAgents: true },
+      {
+        channelId: "parent",
+        selected: [],
+        inviteAgents: true,
+        ...(quiet ? { quiet } : {}),
+      },
       name,
       new AbortController().signal,
     );
@@ -5804,8 +5809,29 @@ it("the resolver returns a Solo chat outsider to prose but still selects the vie
       name: "Outside agent",
       agent: true,
     });
+    // `@.` adds no one, so it names the outsider the `@.` chooser offers.
+    expect(outcomeOf(await solo("jose", true))).toMatchObject({
+      pubkey: outsideJose,
+    });
   } finally {
     h.dispose();
+  }
+  // A team named Jose declines Space for `@jose`, but `@.` offers no teams.
+  const teams = spaceFixture("Jose", {}, { teams: ["Jose"] });
+  const typed = (quiet?: boolean) =>
+    resolveSpaceMention(
+      teams.session,
+      { channelId: "parent", selected: [], ...(quiet ? { quiet } : {}) },
+      "jose",
+      new AbortController().signal,
+    );
+  try {
+    expect(await typed()).toBeNull();
+    expect(outcomeOf(await typed(true))).toMatchObject({
+      pubkey: teams.member,
+    });
+  } finally {
+    teams.dispose();
   }
 });
 it("the resolver settles to prose when its chip is gone before the directory answers", async () => {

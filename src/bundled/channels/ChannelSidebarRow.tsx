@@ -52,6 +52,7 @@ export function ChannelSidebarRow({
   title,
   subtitle,
   tooltip,
+  tileDetail,
   badge,
   working = false,
   ordinary = false,
@@ -88,6 +89,8 @@ export function ChannelSidebarRow({
   subtitle?: ReactNode;
   /** The tile's tooltip when `title` isn't plain text; else the title or name. */
   tooltip?: string | undefined;
+  /** More of the tile's tooltip after its name, such as time left. */
+  tileDetail?: ReactNode;
   badge?: ReactNode;
   /** Agents are working here; the badge reserves its own trailing space. */
   working?: boolean;
@@ -445,7 +448,12 @@ export function ChannelSidebarRow({
       >
         {/* The activity popover owns the button, so the name hint sits around it. */}
         <Tooltip
-          content={tileAttention ? `${name} · ${tileAttention}` : name}
+          content={
+            <>
+              {tileAttention ? `${name} · ${tileAttention}` : name}
+              {tileDetail}
+            </>
+          }
           hint="dock"
         >
           <span className={styles.tileTarget}>

@@ -29,6 +29,8 @@ const SEEN_LIMIT = 4096;
 export type RelayActivityBinding = Readonly<{
   store: ActivityStore;
   source: CarryoverSource;
+  /** Whether this client sent the message with this id. */
+  sentHere(id: string): boolean;
   /** Confirmed mute preferences for the mute sync: continues reporting
    * confirmed changes even if a later preferences refresh fails (whereas
    * `source.muted` waits for `status === "ready"`). */
@@ -40,7 +42,11 @@ export type RelayActivityBinding = Readonly<{
 }>;
 
 /** Applies new live messages to the rows once each. */
-function liveObserver(store: ActivityStore, viewer: string) {
+function liveObserver(
+  store: ActivityStore,
+  viewer: string,
+  sentHere: (id: string) => boolean,
+) {
   const seen = new Set<string>();
   return (events: readonly RelayEvent[]) => {
     for (const event of events) {
@@ -49,7 +55,9 @@ function liveObserver(store: ActivityStore, viewer: string) {
       seen.add(message.id);
       if (seen.size > SEEN_LIMIT)
         seen.delete(seen.values().next().value as string);
-      store.observe(message);
+      store.observe(
+        message.own ? { ...message, sentHere: sentHere(message.id) } : message,
+      );
     }
   };
 }
@@ -71,6 +79,7 @@ function joinWatcher(source: CarryoverSource, joined: () => void) {
 export function bindRelayActivity({
   store,
   source,
+  sentHere,
   followerMuted,
   subscribeRoster,
   subscribeMuted,
@@ -135,7 +144,10 @@ export function bindRelayActivity({
   sync();
   return {
     /** New live events only, never replay or history. */
-    live: liveObserver(store, source.viewer),
+    live: liveObserver(store, source.viewer, sentHere),
+    /** `set_state` for a mute the preferences already show, with its outcome. */
+    mute: (channelId: string, muted: boolean) =>
+      mutes.request(channelId, muted ? "muted" : "default"),
     reconnect() {
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(sync, random() * RECONNECT_JITTER_MS);

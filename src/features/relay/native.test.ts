@@ -1147,6 +1147,40 @@ it("opens direct messages through a purpose-bound command and validates the resu
   ).rejects.toThrow("invalid direct message");
 });
 
+it("signs reminder deletions through their own command and checks the event it returns", async () => {
+  const transport = await connectNativeTransport(community);
+  const signDeletion = transport.reminders?.signDeletion;
+  assert.exists(signDeletion);
+  const d = "0123456789abcdef0123456789abcdef";
+  const intent = { d, createdAt: 1_700_000_000 };
+  const coordinate = ["a", `30300:${viewer.pubkey}:${d}`];
+  const k = ["k", "30300"];
+  const event = (tags: string[][], kind = 5, key = viewer) =>
+    signed(key, { kind, content: "", tags, created_at: intent.createdAt });
+  const good = event([coordinate, k]);
+  vi.mocked(invoke).mockResolvedValueOnce(good);
+  expect(
+    await signDeletion(intent, new AbortController().signal),
+  ).toMatchObject({ id: good.id, kind: 5 });
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_sign_reminder_deletion",
+    { intent },
+  ]);
+  // Another coordinate, author or kind, or a deletion the relay would refuse
+  // for lacking its `k`, never reaches the writer.
+  for (const bad of [
+    event([["a", `30300:${viewer.pubkey}:${"f".repeat(32)}`], k]),
+    event([coordinate, k], 5, relay),
+    event([coordinate, k], 30300),
+    event([coordinate]),
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(bad);
+    await expect(
+      signDeletion(intent, new AbortController().signal),
+    ).rejects.toThrow("Invalid reminder deletion");
+  }
+});
+
 it("hands the command's refusal words to every caller as an Error, so an addition can ask", async () => {
   const transport = await connectNativeTransport(community);
   assert.exists(transport.openDirectMessage);

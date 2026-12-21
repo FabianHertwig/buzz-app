@@ -100,6 +100,7 @@
     "allow-relay-sign-sidebar",
     "allow-relay-decode-reminders",
     "allow-relay-sign-reminder",
+    "allow-relay-sign-reminder-deletion",
     "allow-relay-agent-resolve",
     "allow-relay-git-authorization",
     "allow-relay-agent-log-proof",

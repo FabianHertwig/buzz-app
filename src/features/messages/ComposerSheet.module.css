@@ -461,6 +461,16 @@ html .sheet[data-contained-composer][data-quick] [data-thread-history-frame],
 html .sheet[data-contained-composer][data-quick] [data-thread-rows] {
   transition: none;
 }
+/* The history takes what the reply box leaves; a long thread never squeezes it,
+   also while a panel holds the sheet tall. */
+html .sheet[data-contained-composer][data-quick] [data-thread-history-frame],
+.sheet[data-contained-composer][data-quick][data-tall]
+  > .content
+  > .body
+  > .reader
+  [data-thread-history-frame] {
+  flex-basis: 0;
+}
 /* Only show dots for a slow read, in the center of the history. Cancel the
    delay when the history is ready, or fade the dots out if they appeared. */
 .quickLoader {

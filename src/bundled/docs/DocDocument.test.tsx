@@ -1169,3 +1169,37 @@ it("keeps only the mounted Page channel live and receives a tool save through it
   view.unmount();
   expect(f.liveChannels()).not.toContain(doc.channel);
 });
+
+it.each([true, false])(
+  "takes opening focus only when asked once the doc loads (autoFocus: %s)",
+  async (autoFocus) => {
+    const f = await workspaceFixture();
+    const doc = f.seed("Plan", "Body");
+    const read = gate();
+    const open = f.workspace.open;
+    vi.spyOn(f.workspace, "open").mockImplementation(async (...args) => {
+      await read.promise;
+      return open(...args);
+    });
+    render(
+      <>
+        <input aria-label="Message" />
+        <DocDocument
+          address={doc}
+          workspace={f.workspace}
+          autoFocus={autoFocus}
+          onOpen={vi.fn()}
+        />
+      </>,
+    );
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    composer.focus();
+    read.release();
+    const body = await screen.findByRole("textbox", { name: "Doc body" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Doc actions" })).toBeEnabled(),
+    );
+    if (autoFocus) await waitFor(() => expect(body).toHaveFocus());
+    else expect(composer).toHaveFocus();
+  },
+);

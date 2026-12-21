@@ -1889,6 +1889,28 @@ it("projects the signed metadata lifetime and replaces lifetime-only changes", a
       expect(channel?.ttlSeconds).toBe(expected);
       expect(channel === old).toBe(!replaced);
     }
+    // A deadline-only change, as when a channel is unarchived, replaces it too.
+    for (const [index, deadline] of [
+      "2026-12-20T10:00:00+00:00",
+      "2026-12-21T10:00:00.5+00:00",
+    ].entries()) {
+      const old = queries.list().channels[0];
+      queries.refreshList?.();
+      next().respond([
+        roster(relay, "work", [viewer.pubkey]),
+        metadata(relay, "work", "Work", 1_700_000_010 + index, [
+          ["ttl", "86400"],
+          ["ttl_deadline", deadline],
+          ["t", "stream"],
+        ]),
+      ]);
+      await flush();
+      const channel = queries.list().channels[0];
+      expect(channel?.ttlDeadline).toBe(
+        Math.floor(Date.parse(deadline) / 1000),
+      );
+      expect(channel).not.toBe(old);
+    }
   } finally {
     store.dispose();
   }

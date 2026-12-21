@@ -405,7 +405,11 @@ export function apply(ctx: Context) {
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
   const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
   const supportsMenuGroups: true | undefined = hostRows?.menuGroups;
-  void [supportsSortModifiers, supportsMenuGroups];
+  const opened: boolean | undefined = hostRows?.openChannelMenu?.(
+    { session: relaySession, channelId: "record" }, document.createElement("button"),
+    { clientX: 24, clientY: 36 },
+  );
+  void [supportsSortModifiers, supportsMenuGroups, opened];
   const exportGroup: readonly SidebarRowMenuGroup[] = [
     { id: "example.export", label: "Export" },
     { id: "formats", label: "Formats" },

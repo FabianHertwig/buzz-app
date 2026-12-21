@@ -133,6 +133,7 @@ Each line is the main call. Read the types for every field.
 | `conversationFocus` (optional, preview) | The conversation the owner has in view, including a chat or thread in a Channels side tab, and opening a chat beside it | `ctx.reflect.get("conversationFocus")?.snapshot()` gives `{ scope, channelId, threadId?, pane: "main" \| "side" }`, or `undefined` while no conversation is on screen; `subscribe(listener)` tells you when it changes. The side tab counts while the owner works in the side pane. A page's tab from `ctx.conversation.ui.Tabs`, such as a chat or thread opened in Activity, counts as a side tab while it is selected and visible, if the page passes its `navigation` to `Tabs`; `threadId` is the thread's root. `openInSide({ scope, channelId })` opens or selects that chat's side tab and returns `false` when Channels isn't showing a conversation in that community. Fall back to `navigation`'s entry when the service is missing. |
 | `notices` (optional) | A notice on any page, with up to three buttons | `await ctx.reflect.get("notices")?.show({ title, description?, actions? }, { signal? })` resolves with the picked action's `id`, or `undefined` if dismissed or aborted. Proceed only on an allow `id`. Pass a tool call's `client.signal` to ask the owner before it runs. |
 | `deviceSettings` (optional) | Buzz's own preferences on this device: appearance, clock, names, conversations | `const settings: DeviceSettings \| undefined = ctx.reflect.get("deviceSettings")`, with `DeviceSettings` from `@buzz/author`; `settings?.list()` gives each `{ key, description, schema, value, saved }`; `settings.get(key)`; `settings.set(key, value)` needs `host.deviceSettingWrites: true` in the manifest, takes exactly a schema value, and throws otherwise; reading and subscribing need no grant; `ctx.effect(() => settings.subscribe(listener))` calls `listener()` on any change, including from Settings and other windows, and the effect stops it with the plugin. These are the settings agents change with `settings_set`; change them only when the person asks. Omit `deviceSettingWrites` rather than set it to `false`: a host that doesn't know the key refuses the manifest. The grant tells the owner at install and gates `set`; it is a disclosure and review gate, not a sandbox, since plugins run in the app's JavaScript. It guards against other plugins only as far as they can't reach a granted plugin's scope. A plugin that provides an agent type can also change these settings through its agents' `settings_set`, without the grant. |
+| `githubPulls` (optional) | Pull request states the bundled GitHub plugin holds | Take it with `ctx.inject(["githubPulls"], …)` so you start without it and rebind when GitHub is turned off and on. `prState(url, { details? })` gives what `github_pr_state` would answer, from what the app already read, or `undefined`; `subscribe(listener)` calls back when any held state changes. Neither reads GitHub. `watch(url, listener)` keeps a pull request read while you show it, as a link in a message is, and returns the release; call it when the pull request leaves the screen. Every watch ends when GitHub is turned off. Check that `watch` exists first; older hosts lack it. |
 | `ui` (optional) | The host's own controls | `Button`, `Input`, `Field`, `Switch`, `Dialog`; on newer hosts `Menu` (check `ui.Menu`), and with `ui.Select` also `Avatar`, `Badge`, `CountBadge`, `Tabs`, `Tooltip`, `PreviewCard`, `Checkbox`, `RadioGroup`, `SettingsGroup`, `SettingsGroupExpand`, `PreferenceRow`, `EmptyState` and `LoadingRegion`; with `ui.Accordion` also `AlertDialog`, `Popover`, `SearchField`, `AvatarStack`, `IconButton`, `SplitButton`, `ValueChip`, `KeyboardShortcut`, `PanelHeader` (for a page, not a panel) and `SwitchPreferenceRow`; with `ui.MessageListRow` also Buzz's composite views: `MessageListRow` (a message in a list, as Activity draws it), `NavigationItem`, `IdentityRow`, `UserStatus` (a person's status by `pubkey`, read from the current community) and `RelativeTime`. For in-page navigation use `Tabs variant="navigation"`, or `NavigationItem` rows with `selected` on the current one. `Menu` takes `items` (`label`, `onSelect`, `tone: "destructive"`, `disabled`), a `label` or `aria-label`, `icon` and `align`. An icon-only `Menu` or `Popover` trigger shows its name as the host's tooltip. Pass `tooltip` (a string or element, such as the name and what it does) to show that instead, rather than wrapping the control in your own `Tooltip`: the host hides the trigger's tooltip while the popup is open and gives it to screen readers. `tooltip: false` shows none. Older hosts show the name. When `ui.menuItemKinds === true`, items may also set `description` or a `kind`; see [Menu items](#menu-items). `SplitButton` takes the same `items`. Props are in `PluginUi` in the author types; values of the wrong type fall back to the default. Fall back to plain elements when a control is missing. On hosts with `ui.toast`, `Button` also takes `size: "xs"`, `variant: "outline-subtle"` and `shape` (`capsule` or `control`), and `IconButton` takes `size: "xs"`; older hosts draw the defaults. `ui.toast({ message, tone?, action?: { label, onClick }, duration? })` shows a host toast, such as one with Undo, and returns a function that closes it, or `undefined` when nothing showed. |
 | `host` | Commands, HTTPS, processes, files | Needs `manifest.host`, below |
 
@@ -1119,7 +1120,7 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 - `await ctx.host.runCommand("status", input?)` runs a declared command with no shell and a 5 s deadline. It returns stdout, or `null` on failure. The command's environment has `BUZZ_PLUGIN_ID`, the calling plugin's manifest id. It names a well-behaved plugin, not proof: an unsandboxed plugin can call the host command with another plugin's id.
 - `await ctx.host.request({ url, method?, headers?, body? })` calls a declared HTTPS origin and returns `{ status, headers, body }`. Plain `fetch` to other origins is blocked, so use this.
 - `await ctx.host.writeClipboardText?.(text)` copies plain text the way Buzz does. It needs no grant; check it exists.
-- `ctx.host.spawn?.(id, { args?, onStdout? })` starts a declared process (desktop only). The host runs at most 64 processes across all plugins, and a start at that limit fails with "Too many processes are running". Pass `makeRoom: { signal }` only for a process someone is waiting on now, such as the one a mention's turn runs in: at the limit the start then asks plugins that registered `onProcessLimit` to stop an idle process and tries again. `signal` says when that wait ends (the turn is cancelled, the work is no longer wanted), and the start then stops asking. Never pass it for a process started ahead of need or in the background.
+- `ctx.host.spawn?.(id, { args?, onStdout? })` starts a declared process (desktop only). The host runs at most 64 processes across all plugins, and a start at that limit fails with "Too many processes are running". Pass `makeRoom: { signal }` only for a process someone is waiting on now, such as the one a mention's turn runs in: at the limit the start then asks plugins that registered `onProcessLimit` to stop an idle process and tries again. If `signal` is already aborted, the start fails before the first attempt, even below the limit. Aborting while waiting for room stops further requests and retries. The host relies on you to omit `makeRoom` for background starts and processes started ahead of need.
 - `ctx.host.onProcessLimit?.(stopIdle)` registers how your plugin stops one of its idle processes when another plugin's start hits the limit. Resolve `true` once one has stopped, or `false` when none is idle; never stop one that is working. The host asks the next plugin after 10 seconds. One start takes at most 3 answers that may have stopped a process (`true`, a throw or a timeout) and waits at most 30 seconds in all. It returns a function that removes it, and is removed when your plugin unloads. An older host lacks it, and starts there just fail at the limit.
 - Setting `"agentEnv": true` on an entry in `host.processes` lets `ctx.host.spawn` pass `secrets: ["agent-env"]` on unprotected launches for the device-wide agent environment variables and, with `envAgent: agent.pubkey`, the saved variables of an unprotected local agent of the plugin's own type. Buzz derives the per-agent **Environment variables** editor automatically from that manifest grant (no separate `AgentType` flag). Each agent's saved per-agent list is tagged with the plugin it was saved for (and legacy untagged lists stay bundled-only): switching between bundled harnesses continues to share the list, while switching to, from, or between external harness plugins keeps keys saved without sharing them until the person shares or clears the list in **Environment variables** (or switches back to restore it). `mcpSlots` and including saved agent variables in `envPresence`/`proxyEnvironment` (`spawn_environment`) remain bundled-only. As with other host grants, plugins run full-trust: Buzz passes values into the child environment rather than returning a JavaScript map, but a plugin granted `agentEnv` can read those values through the processes it spawns, and an unsandboxed plugin can call native host commands with another plugin's id. Older hosts refuse `agent-env` for non-bundled plugins and hide the per-agent editor for non-bundled types.
 - `files: true` enables `ctx.host.readFile`, `ctx.host.resolveDirectory`, and `ctx.host.probeDirectory` (which resolves an existing directory to a canonical path, returns `null` only for confirmed absence, and rejects on any other check failure).
@@ -1646,6 +1647,27 @@ fallback is deprecated.
 
 ## Sidebar row menu items
 
+To open the same menu from a channel in a page, such as a search result or a
+list of saved conversations, use the optional method on `sidebarRows`:
+
+```tsx
+const rows = ctx.reflect.get("sidebarRows");
+// Keep the session that supplied the row. In its context menu handler:
+if (rows?.openChannelMenu?.({ session, channelId }, event.currentTarget, {
+  clientX: event.clientX,
+  clientY: event.clientY,
+})) event.preventDefault();
+```
+
+Use a focusable trigger. For the Context Menu key or Shift+F10, omit the last
+argument to anchor to the trigger. Buzz resolves the channel and its section
+from the current session, even when the row is collapsed or filtered out.
+The host owns the menu and its actions. Opening it neither selects the channel
+nor performs an action. The method returns false for an unavailable menu,
+an inactive caller, a stale session or a channel outside the viewer's live
+Team channels and direct messages. Older hosts omit the method. In both cases
+keep the usual fallback.
+
 Use `sidebarRows.register({ version: 1, id, menuItems })` to add actions to
 the sidebar row and channel header `⋯` menus. Buzz calls `menuItems(row)` on
 each render. Return actions with `id`, `label`, `icon` and `onSelect`.
@@ -1668,6 +1690,38 @@ action flattens into its enclosing menu, and items with an invalid group path
 stay flat at the top level. Hosts with this feature set
 `sidebarRows.menuGroups === true`. Older hosts ignore `group` and show every
 action flat.
+
+## Hiding sidebar sections
+
+Check `sidebarRows.hideSections === true` before relying on `hideSection` in
+`sidebarRows.register({ version: 1, id, hideSection })`. Buzz calls
+`hideSection({ key, title, rows })` for each card of channel rows each time
+it draws the card. `key` is `starred` (Favorites), `channels` (Team), `dms`
+(Direct messages), `solo` (Solo chats outside a composing Solo region) or
+`group:<id>` for a workspace. `rows` are the `SidebarRow`s the card would
+list after its own filter, before any contribution's `render`, so a plugin
+that hides rows with `render` can hide a card once none of its rows remain.
+Rows carry the same live data a row's `render` gets, and Buzz asks again
+when a row's unread state, activity or preview changes.
+
+Return `true` to leave the whole card out, heading and its create actions
+included; the card keeps its saved place and comes back as soon as no
+contribution answers `true`. Buzz asks contributions in contribution-key
+order and stops at the first `true`, so a later one may not be asked. A
+thrown error or any answer other than `true` abstains. Buzz keeps a card shown, without asking, while someone is using
+it: while it holds the open conversation (which `selected` does not always
+mark, for example while a new message is being written), a draft, a rename,
+or a row being moved or acted on, while focus is in the card or one of its
+menus or dialogs, or while one of its dialogs is open. Cards hidden when a
+drag starts stay hidden, and no other card hides, until the drag ends. Cards
+that a Solo region composes are not asked. A hidden card is no drop target,
+and `rows` is empty for a new workspace and for a card whose own filter
+leaves nothing: hiding those too leaves people only **Move to** to fill them.
+
+Buzz does not watch other state the answer depends on. To have every card
+asked again, dispose the scope that registered the contribution and register
+it again from a new scope, under a new `id` if the old one may not be
+released yet. Older hosts omit the marker and show every card.
 
 ## Solo drafts
 

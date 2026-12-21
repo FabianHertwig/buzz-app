@@ -277,12 +277,18 @@ if that desktop app is up and running.
   can be added in place the same way, but people can't. An agent you add sees
   the DM's full history. A DM adds no people, and neither does a Solo chat:
   someone outside it is named but not notified, and the composer says so.
+  To name someone without notifying them, type **@.** and pick them, as in
+  `@.Ada`. The message shows their name but doesn't notify them, unless you
+  also mention them normally. In a one-to-one DM, the other person gets every
+  message anyway, so the picker doesn't offer them.
   A dashed outline means the person won't be notified, in the draft and in
   the sent message.
   Mentioning a team mentions each member. Pasted `@handles` become mention chips
   when they exactly match one member's name or verified username. Unknown or
   ambiguous handles, code, links and quotes stay literal. Sending waits for pending
   handles; if one cannot be resolved, that send keeps the draft for you to check.
+  Pasted `@.handles` work the same way but name the person without notifying
+  them, and a copied name that wasn't notified pastes back as `@.Name`.
   Copies from other apps that contain handles inside code, quotes or links may
   keep all handles literal. Use Paste as plain text to keep all pasted handles literal.
 - **Pasted tables.** A table of up to 1,000 cells copied on its own from a web
@@ -374,6 +380,9 @@ if that desktop app is up and running.
   emoji when you press Space or Enter. ⌘Z brings back what you typed.
   Emoticons in code and links stay as typed. Turn this off in
   **Settings → Appearance → Convert emoticons to emoji**.
+  In a new message, ⌘A (Ctrl+A) leaves out the agents tagged at its start, so
+  you can clear the text without tagging them again. Backspace then removes
+  them one at a time.
   Clicking the empty space around the message box or its toolbar puts you back
   in it so you can keep typing; ⌘L (Ctrl+L) does the same from anywhere.
 - **Schedule send.** Where the community supports it, the clock button beside
@@ -411,8 +420,11 @@ if that desktop app is up and running.
   A message with several images has **Download all images** in its **More
   message actions (⋯)** menu, which saves each one to Downloads.
 - **Chats** are **Ongoing** or **Temporary**, which archive after a while
-  without messages. The model picker beside Send changes the model for that
-  chat. Sharing a chat with a channel shares its whole history.
+  without messages. A temporary chat's header always shows a clock after its
+  name; hover it to see the time left, rounded down to whole days, hours or
+  minutes. A clock also appears beside it in the sidebar when it's within
+  three days of archiving. The model picker beside Send changes the model for
+  that chat. Sharing a chat with a channel shares its whole history.
   If Buzz chooses an automatic title while you’re renaming the chat in the
   same session, you can still save the name you typed.
 - **Link a PR to a chat.** With the GitHub plugin on, open a PR message's
@@ -452,7 +464,8 @@ if that desktop app is up and running.
   Open **Chat settings and draft location** to read the full path.
 - **Activity** collects your mentions, DMs, chat replies and reactions.
   Each conversation shows its latest message and who sent its other unread
-  messages.
+  messages. Right-click one to mark it read or unread, or to follow or
+  unfollow its thread.
   **Mute** on a conversation silences everything but mentions.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply
@@ -1004,6 +1017,14 @@ or isn't sure, the item shows **No label** and appears only under **All**, as
 does an item filed under a label this version doesn't offer; change its label
 from the chip on its row. Saved items are stored encrypted on your relay so only
 you can read them, and sync across your devices.
+
+Under **Completed**, **⋯ → Delete** on a row deletes that item, and **Delete
+all** in the list's heading deletes every one. Each shows **Undo** for 15
+seconds before anything is sent to your relay. Closing that notice sends the
+delete right away; quitting Buzz before then deletes nothing. Once sent, a
+delete is permanent, and your other devices stop showing the item. If one
+fails, its item comes back with **Try again**. Only done and dismissed items
+can be deleted.
 
 ## Smart routing
 

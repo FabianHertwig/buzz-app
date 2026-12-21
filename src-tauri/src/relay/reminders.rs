@@ -231,6 +231,47 @@ async fn sign_reminder(host: &IdentityHost, intent: ReminderIntent, now: u64) ->
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ReminderDeletionIntent {
+    d: String,
+    created_at: u64,
+}
+
+/// Sign NIP-ER's hard delete of one of the viewer's own reminders: a NIP-09
+/// kind 5 naming `30300:<viewer>:<d>`, with the `k` tag the relay requires for
+/// author-only kinds. It names no other coordinate, author or kind.
+#[tauri::command]
+pub(crate) async fn relay_sign_reminder_deletion(
+    host: tauri::State<'_, IdentityHost>,
+    intent: ReminderDeletionIntent,
+) -> Result<Value> {
+    sign_reminder_deletion(host.inner(), intent, now()?).await
+}
+
+async fn sign_reminder_deletion(
+    host: &IdentityHost,
+    intent: ReminderDeletionIntent,
+    now: u64,
+) -> Result<Value> {
+    // A deletion removes only versions dated at or before it, so it may lead a
+    // future-dated head the way a reminder write may.
+    if !hex(&intent.d, 32) || intent.created_at + 60 < now || intent.created_at > now + 3600 {
+        return Err("Invalid reminder deletion".into());
+    }
+    let viewer = host.viewer().await?;
+    host.sign(EventTemplate {
+        kind: 5,
+        created_at: intent.created_at,
+        content: String::new(),
+        tags: vec![
+            vec!["a".into(), format!("{KIND}:{viewer}:{}", intent.d)],
+            vec!["k".into(), KIND.to_string()],
+        ],
+    })
+    .await
+}
+
 /// Admit for publication only a record shaped exactly like `relay_sign_reminder` output.
 pub(super) async fn admit_reminder(host: &IdentityHost, event: &Value) -> Result<()> {
     let invalid = || "Invalid reminder".to_owned();
@@ -415,6 +456,59 @@ mod tests {
             .await
             .unwrap();
         assert!(skipped.is_none());
+    }
+
+    #[tokio::test]
+    async fn deletes_only_the_viewers_own_reminder_coordinate() {
+        let host = IdentityHost::fixture();
+        let now = 1_000_000;
+        let viewer = host.viewer().await.unwrap();
+        let d = "0123456789abcdef0123456789abcdef";
+        let deletion = |created_at| ReminderDeletionIntent {
+            d: d.into(),
+            created_at,
+        };
+        let signed = sign_reminder_deletion(&host, deletion(now + 5), now)
+            .await
+            .unwrap();
+        assert_eq!(signed["kind"], 5);
+        assert_eq!(signed["pubkey"], viewer);
+        assert_eq!(signed["content"], "");
+        assert_eq!(signed["created_at"], now + 5);
+        assert_eq!(
+            signed["tags"],
+            json!([["a", format!("30300:{viewer}:{d}")], ["k", "30300"]])
+        );
+        let event: Event = serde_json::from_value(signed).unwrap();
+        assert!(event.verify().is_ok());
+
+        // Stale or far-future clocks and coordinates that aren't a reminder id.
+        for bad in [
+            deletion(now - 61),
+            deletion(now + 3601),
+            ReminderDeletionIntent {
+                d: "not-hex".into(),
+                created_at: now,
+            },
+            ReminderDeletionIntent {
+                d: d.to_uppercase(),
+                created_at: now,
+            },
+            ReminderDeletionIntent {
+                d: format!("{d}00"),
+                created_at: now,
+            },
+        ] {
+            assert!(sign_reminder_deletion(&host, bad, now).await.is_err());
+        }
+        // Callers pass intent only: no other author, kind or tag can ride along.
+        for extra in [
+            json!({"d": d, "createdAt": now, "pubkey": "b".repeat(64)}),
+            json!({"d": d, "createdAt": now, "kind": 30300}),
+            json!({"d": d, "createdAt": now, "tags": []}),
+        ] {
+            assert!(serde_json::from_value::<ReminderDeletionIntent>(extra).is_err());
+        }
     }
 
     /// Encrypt and sign arbitrary content, as beta or mobile may have written it.

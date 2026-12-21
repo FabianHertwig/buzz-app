@@ -74,6 +74,7 @@ import {
   ACTIVITY_API_BASE,
   activityApiSupported,
   activityFailure,
+  carryStateSupported,
   intentBody,
 } from "./activity-api";
 import {
@@ -579,6 +580,7 @@ export async function connectNativeTransport(
   const writer = transport.writer;
   const readCommunity = readSnapshotCommunity(info.read_state_snapshot);
   const activityApi = activityApiSupported(info);
+  const activityCarryState = carryStateSupported(info);
   if (!writer) throw new Error("Native relay writer is unavailable");
   const commandWriter = (
     route:
@@ -638,6 +640,7 @@ export async function connectNativeTransport(
     ...(activityApi
       ? {
           activityApi: {
+            ...(activityCarryState ? { carryState: true } : {}),
             request: (path: string, body: unknown, signal: AbortSignal) => {
               const signed = body === undefined ? undefined : intentBody(body);
               if (body !== undefined && !signed)
@@ -1076,6 +1079,24 @@ export async function connectNativeTransport(
         signal.throwIfAborted();
         if (event.pubkey !== transport.viewer || event.kind !== 30300)
           throw new Error("Invalid reminder event");
+        return event;
+      },
+      async signDeletion(intent, signal) {
+        signal.throwIfAborted();
+        const event = eventDto(
+          await invoke<unknown>("relay_sign_reminder_deletion", { intent }),
+        );
+        signal.throwIfAborted();
+        const coordinate = `30300:${transport.viewer}:${intent.d}`;
+        const tagged = (name: string, value: string) =>
+          event.tags.some(([key, tag]) => key === name && tag === value);
+        if (
+          event.pubkey !== transport.viewer ||
+          event.kind !== 5 ||
+          !tagged("a", coordinate) ||
+          !tagged("k", "30300")
+        )
+          throw new Error("Invalid reminder deletion");
         return event;
       },
     },

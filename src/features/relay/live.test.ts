@@ -3210,6 +3210,76 @@ it("reports a global route continuous only when it resumed from a cursor and its
   }
 });
 
+it("asks the membership route for the viewer's reminder deletions, and stays continuous when one replays", async () => {
+  vi.useFakeTimers({ now: 1_700_000_000_000 });
+  const h = setup([], undefined, undefined);
+  const globals = () =>
+    h.callbacks.established.mock.calls.flatMap(([channels, global]) =>
+      channels === undefined ? [global] : [],
+    );
+  const deletion = (tags: string[][]) =>
+    signed(h.key, {
+      kind: 5,
+      content: "",
+      tags,
+      created_at: Math.floor(Date.now() / 1000),
+    });
+  // Resumes from the last connection's cursor and replays one event.
+  const replay = async (socket: number, event: ReturnType<typeof signed>) => {
+    h.callbacks.established.mockClear();
+    h.sockets[socket - 1]?.close();
+    await vi.advanceTimersByTimeAsync(500);
+    const next = h.sockets[socket];
+    assert.exists(next);
+    await next.auth();
+    await vi.advanceTimersByTimeAsync(750);
+    const membership = next.requests().find((r) => !isProfiles(r));
+    assert.exists(membership);
+    for (const request of next.requests())
+      if (request !== membership) await next.receive(["EOSE", request[1]]);
+    await next.receive(["EVENT", membership[1], event]);
+    await next.receive(["EOSE", membership[1]]);
+    return globals().find((global) => global.route === "membership");
+  };
+  try {
+    age();
+    await establish(h.first);
+    const membership = h.first.requests().find((r) => !isProfiles(r));
+    assert.exists(membership);
+    // NIP-ER's hard delete. The relay takes at most 10 filters per REQ.
+    expect(filtersOf(membership)).toContainEqual({
+      kinds: [5],
+      authors: [h.key.pubkey],
+      "#k": ["30300"],
+      since: expect.any(Number),
+      limit: 500,
+    });
+    expect(filtersOf(membership).length).toBeLessThanOrEqual(10);
+    // A reminder deletion changes no channel, so it owes no repair read.
+    await expect(
+      replay(
+        1,
+        deletion([
+          ["a", `30300:${h.key.pubkey}:${"0".repeat(32)}`],
+          ["k", "30300"],
+        ]),
+      ),
+    ).resolves.toEqual({ route: "membership", continuous: true });
+    // Any other deletion still does.
+    await expect(
+      replay(
+        2,
+        deletion([
+          ["e", "f".repeat(64)],
+          ["k", "9"],
+        ]),
+      ),
+    ).resolves.toEqual({ route: "membership", continuous: false });
+  } finally {
+    h.owner.dispose();
+  }
+});
+
 it("reports per channel which replays closed their gap: a cursor and fewer events than the limit", async () => {
   vi.useFakeTimers({ now: 1_700_000_000_000 });
   const h = setup([], undefined, 10);
