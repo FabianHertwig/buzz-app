@@ -37,6 +37,8 @@ import type { PageNavigation } from "../navigation/service";
 import type { JsonValue } from "../navigation/targets";
 import { createNavigationController } from "../navigation/controller";
 import { createMemoryHistory } from "../navigation/history";
+import { telemetryEmitter } from "../telemetry/emitter";
+import type { ThreadOpenEvent } from "../telemetry/thread-events";
 import type { ThreadSnapshot, ThreadView } from "../relay/threads";
 import type {
   ChannelList,
@@ -754,6 +756,68 @@ it("counts live arrivals on Jump to latest for strict threads while older pages 
     within(section).getByRole("button", { name: "3 new messages" }),
   ).toBeVisible();
 });
+const community = "https://relay.example.org";
+function observeOpens(h: ReturnType<typeof messagesHarness>) {
+  h.props.scope = `${community}:${viewer}`;
+  const events: ThreadOpenEvent[] = [];
+  onTestFinished(
+    telemetryEmitter.subscribe("thread", (event) => events.push(event), {
+      communities: [community],
+    }),
+  );
+  return events;
+}
+
+it("reports one positioned open to the original scoped listener even after input during loading", () => {
+  vi.useFakeTimers();
+  const h = messagesHarness();
+  const events = observeOpens(h);
+  const excluded = vi.fn();
+  onTestFinished(telemetryEmitter.subscribe("thread", excluded));
+  h.snapshot.status = "loading";
+  h.snapshot.root = undefined;
+  fireEvent.wheel(h.render(true));
+  act(() => vi.advanceTimersByTime(500));
+  expect(events).toEqual([]);
+  onTestFinished(
+    telemetryEmitter.subscribe("thread", excluded, {
+      communities: [community],
+    }),
+  );
+  h.snapshot.status = "ready";
+  h.snapshot.root = row;
+  h.render();
+  h.snapshot.replies = [{ ...row, id: "live" }];
+  h.render();
+  expect(events).toEqual([
+    {
+      type: "threadOpen",
+      version: 1,
+      community,
+      renderer: "full",
+      loadedReplies: 0,
+      openMode: "latest",
+      resumed: false,
+      mountToPositionedMs: 500,
+    },
+  ]);
+  expect(excluded).not.toHaveBeenCalled();
+});
+
+it("discards an open when the document hides and returns during a read", () => {
+  const h = messagesHarness();
+  const events = observeOpens(h);
+  h.snapshot.status = "loading";
+  h.render();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  document.dispatchEvent(new Event("visibilitychange"));
+  hidden.mockReturnValue(false);
+  document.dispatchEvent(new Event("visibilitychange"));
+  h.snapshot.status = "ready";
+  h.render();
+  expect(events).toEqual([]);
+});
+
 it("keeps initial thread loading until available content has been positioned", () => {
   vi.useFakeTimers();
   const h = messagesHarness();
@@ -1099,6 +1163,7 @@ function unreadReplies(h: ReturnType<typeof messagesHarness>) {
 }
 it("opens at the first unread reply behind a line that reading keeps, paging past the newest page to find it", () => {
   const h = messagesHarness(ordinaryNavigation());
+  const events = observeOpens(h);
   const { reply, unread, read: thread } = unreadReplies(h);
   const [read, first, later] = [
     reply("read", 2),
@@ -1147,6 +1212,7 @@ it("opens at the first unread reply behind a line that reading keeps, paging pas
   unread.clear();
   h.snapshot.replies = [read, first, later, reply("arrival", 5)];
   h.render();
+  expect(events).toMatchObject([{ openMode: "unread", loadedReplies: 3 }]);
   expect(screen.getAllByRole("separator", { name: "New messages" })).toEqual([
     line,
   ]);
@@ -1507,6 +1573,7 @@ it("keeps a shown line while a late navigation for the opening decides it again"
 it("shows a visible inactive preview and read resumed rows at once, without a line", () => {
   // A draft preview is laid out but reads nothing.
   const preview = messagesHarness();
+  const events = observeOpens(preview);
   const previewReplies = unreadReplies(preview);
   previewReplies.unread.add("unread");
   preview.props.active = false;
@@ -1521,11 +1588,14 @@ it("shows a visible inactive preview and read resumed rows at once, without a li
   cleanup();
 
   const h = messagesHarness(ordinaryNavigation());
+  h.props.scope = preview.props.scope;
   const { reply } = unreadReplies(h);
   h.snapshot.direction = "older";
   h.snapshot.replies = [reply("read", 2)];
   h.snapshot.resumed = true;
+  h.snapshot.status = "loading";
   h.render();
+  expect(events).toMatchObject([{ openMode: "latest", resumed: true }]);
   expect(h.element).not.toHaveAttribute("data-positioning");
   expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull();
   expect(h.element.scrollTop).toBe(4000 - 600);
@@ -2001,6 +2071,7 @@ it("keeps retained-range repair quiet and retry after the replies", () => {
 });
 it("positions after successful history loading, then follows live replies without another read", () => {
   const h = messagesHarness();
+  const events = observeOpens(h);
   h.snapshot.status = "loading";
   h.render();
   expect(h.element.scrollTop).toBe(0);
@@ -2021,6 +2092,7 @@ it("positions after successful history loading, then follows live replies withou
   expect(h.element.scrollTop).toBe(4200);
   expect(within(section).getByText("live arrival")).toBeVisible();
   expect(h.view.refresh).toHaveBeenCalledTimes(1); // Initial open only.
+  expect(events).toEqual([]); // The failed opening's retry has no mount timing.
   expect(h.view.loadMore).not.toHaveBeenCalled();
 });
 it("preserves reading above the bottom through live updates and refresh, then resumes following on return", () => {
@@ -3300,7 +3372,9 @@ it.each([
 
 it("a retained reader reveals its exact selected message, again for each new request", async () => {
   const h = messagesHarness();
+  const events = observeOpens(h);
   const reply = { ...row, id: "d".repeat(64), content: "the reply" };
+  layOutRows([reply.id]);
   h.snapshot.replies = [reply];
   h.snapshot.target = reply;
   h.snapshot.targetStatus = "ready";
@@ -3312,6 +3386,8 @@ it("a retained reader reveals its exact selected message, again for each new req
     revealRequest: 1,
   });
   h.render();
+  fireEvent.pointerDown(h.element);
+  expect(events).toEqual([]);
   expect(h.thread).toHaveBeenCalledWith("channel", reply.id, {
     exact: true,
     reading: true,
@@ -3323,6 +3399,7 @@ it("a retained reader reveals its exact selected message, again for each new req
         (context) => (context as HTMLElement).dataset.messageId === reply.id,
       );
   await waitFor(() => expect(revealedReply()).toBe(true));
+  await waitFor(() => expect(events).toMatchObject([{ openMode: "exact" }]));
   vi.mocked(HTMLElement.prototype.scrollIntoView).mockClear();
   // The same message again: the retained reader selects it and reveals anew.
   props.revealRequest = 2;
@@ -3340,6 +3417,7 @@ it("a retained reader reveals its exact selected message, again for each new req
   h.rerenderProps();
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(revealedReply()).toBe(false);
+  expect(events).toHaveLength(1);
 });
 
 it("an open relayed group stays open when paging adds an earlier member", async () => {
