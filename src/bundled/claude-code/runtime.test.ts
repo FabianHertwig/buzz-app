@@ -26,7 +26,10 @@ import {
   SESSION_ADMISSION_PREFIX,
   type AgentSessionRouter,
 } from "../../features/agents/session-admission";
-import { memoryStorage } from "../../features/agents/test-fakes";
+import {
+  memoryStorage,
+  repositoryAccess,
+} from "../../features/agents/test-fakes";
 import {
   PROMPTS_BUDGET,
   sessionPrompts,
@@ -546,7 +549,10 @@ it("hands a mention to its thread's session", async () => {
       ["p", self],
     ],
   });
-  const { deliver, published, claudes } = setup([root, mention]);
+  const { deliver, published, claudes, agent } = setup([root, mention], {
+    hold: true,
+  });
+  Object.assign(agent, repositoryAccess(root, channel));
   await deliver({ type: "mention", event: mention });
   await flush(10);
   const claude = claudes().find((process) => process.prompts.length);
@@ -570,6 +576,21 @@ it("hands a mention to its thread's session", async () => {
   expect(claude?.options.cwd).toBe("~/.buzz");
   // It runs the agent, so it asks for the agent environment variables.
   expect(claude?.options.secrets).toEqual(["agent-env"]);
+  const repo = await mcp(claude, 1, "tools/call", {
+    name: "repo",
+    arguments: {},
+  });
+  claude?.finish();
+  expect(repo).toMatchObject({
+    content: [
+      {
+        text: expect.stringContaining(
+          `'/Buzz Foundation/bin/buzz' git clone 'https://relay/git/${alice}/hive.git'`,
+        ),
+      },
+    ],
+  });
+  expect(JSON.stringify(repo)).not.toContain("Authorization:");
   expect(published).toEqual([]);
 });
 

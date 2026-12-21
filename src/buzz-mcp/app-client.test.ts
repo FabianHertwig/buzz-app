@@ -949,21 +949,3 @@ it.each([undefined, true, false])(
     );
   },
 );
-
-it("requests scoped Git only for harnesses with an agent credential", async () => {
-  const gitAuth = vi.fn();
-  const agent = { gitAuth } as unknown as AgentHandle;
-  const options = {
-    read: vi.fn(),
-    memories: async () => ({ entries: [], partial: false }),
-  };
-  await appClient(agent, options).gitAuth?.("owner", "repo");
-  await appClient(agent, { ...options, scopedGit: true }).gitAuth?.(
-    "owner",
-    "repo",
-  );
-  expect(gitAuth.mock.calls).toEqual([
-    ["owner", "repo", false],
-    ["owner", "repo", true],
-  ]);
-});

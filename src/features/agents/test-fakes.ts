@@ -1,3 +1,4 @@
+import type { ReadFilter, RelayEvent } from "../relay/events";
 import type { AgentChoicesSnapshot } from "./choices";
 import { fileStore } from "./state";
 import { localStore, type AgentStore } from "./store";
@@ -72,5 +73,37 @@ export function readyAgentChoices(
     definitions: [],
     complete: true,
     pending: false,
+  };
+}
+
+/** A channel owner's repository on a relay supporting both Git proof forms. */
+export function repositoryAccess(owner: RelayEvent, channel: string) {
+  const events = [
+    {
+      ...owner,
+      kind: 30617,
+      tags: [
+        ["d", "hive"],
+        ["buzz-channel", channel],
+      ],
+    },
+    {
+      ...owner,
+      kind: 39002,
+      tags: [
+        ["d", channel],
+        ["p", owner.pubkey, "", "owner"],
+      ],
+    },
+  ];
+  return {
+    query: async ([filter]: readonly ReadFilter[]) =>
+      events.filter((event) => filter?.kinds?.includes(event.kind)),
+    gitAuth: async (author: string, name: string, scoped?: boolean) => {
+      const url = `https://relay/git/${author}/${name}.git`;
+      return scoped
+        ? { url, launcher: "/Buzz Foundation/bin/buzz" }
+        : { url, header: "Authorization: Nostr abc" };
+    },
   };
 }

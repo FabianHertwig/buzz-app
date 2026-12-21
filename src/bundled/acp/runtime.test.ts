@@ -1,3 +1,4 @@
+import { repositoryAccess } from "../../features/agents/test-fakes";
 import { assignConversationFolder } from "../../features/agents/conversation-folders";
 import type { SectionChoices } from "../../features/agent-harness/sections/choices";
 // ACP agents' turns, end to end against a fake plain-ACP harness.
@@ -332,7 +333,8 @@ async function reported(
 describe("AcpRuntime", () => {
   it("runs an owner's mention in the confirmed harness, with Buzz tools over HTTP MCP", async () => {
     const config = await confirmed();
-    const { fake, deliver, sync } = setup();
+    const { fake, deliver, sync, agent } = setup({ hold: true });
+    Object.assign(agent, repositoryAccess(message("2", ""), channel));
     sync(config);
     await deliver(message("1", "@Opal hello"), config).run;
     await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
@@ -349,9 +351,22 @@ describe("AcpRuntime", () => {
     const listed = await harness?.mcp(sessionId, "tools/list");
     const result = listed?.result as { tools?: { name: string }[] } | undefined;
     expect(result?.tools?.map((tool) => tool.name)).toContain("send");
+    const repo = await harness?.mcp(sessionId, "tools/call", {
+      name: "repo",
+      arguments: {},
+    });
+    harness?.turns[0]?.finish();
+    const url = `https://relay/git/${alice}/hive.git`;
+    expect(repo?.result).toMatchObject({
+      content: [
+        {
+          text: expect.stringContaining(
+            `git -c http.${url}.extraHeader='Authorization: Nostr abc' clone ${url}`,
+          ),
+        },
+      ],
+    });
     // Buzz tools act with the relay session's authorities, as Goose's do.
-    // Plain ACP has no agent credential and must use the signed header.
-    expect(appClient.mock.calls.at(-1)?.[1].scopedGit).not.toBe(true);
     expect(appClient).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({
