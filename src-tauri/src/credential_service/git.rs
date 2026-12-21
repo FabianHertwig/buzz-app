@@ -537,7 +537,8 @@ mod tests {
                 let mut git = tokio::process::Command::new("git");
                 let forward = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = format!("http://{}", forward.local_addr().unwrap());
-                git.env("http_proxy", &address)
+                git.current_dir(fixture._dir.path())
+                    .env("http_proxy", &address)
                     .env_remove("no_proxy")
                     .env_remove("NO_PROXY")
                     .env("GIT_TRACE_CURL", "1")
@@ -545,9 +546,13 @@ mod tests {
                     .args([
                         "-c",
                         "protocol.version=2",
+                        "-c",
+                        &format!("remote.origin.proxy={address}"),
+                        "-c",
+                        &format!("remote.origin.url={}", proxy.local_url()),
                         "ls-remote",
                         "--",
-                        &proxy.local_url(),
+                        "origin",
                     ])
                     .env("GIT_CONFIG_NOSYSTEM", "1")
                     .env("GIT_CONFIG_GLOBAL", "/dev/null")
