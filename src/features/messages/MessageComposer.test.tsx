@@ -21112,7 +21112,7 @@ async function mountGifComposer() {
   const plugin = {
     manifest: { id: "buzz.emoji", name: "Emoji", apiVersion: 1 as const },
     enabled: true,
-    source: "external" as const,
+    source: "bundled" as const,
     revision: "one",
     previous: null,
     reloadable: true,

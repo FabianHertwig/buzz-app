@@ -71,6 +71,7 @@ export function MentionPicker({
   select,
   selectTeam,
   focusDraft,
+  compact,
 }: {
   session: ComposerSession;
   scope: string;
@@ -82,6 +83,8 @@ export function MentionPicker({
   selectTeam?: InsertTeam | undefined;
   /** Return typing to the draft when the agent menu closes. */
   focusDraft?: ComposerToolProps["focus"];
+  /** The toolbar is folded: one agent's pill drops its name. */
+  compact?: boolean | undefined;
 }) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -391,6 +394,8 @@ export function MentionPicker({
                 ref={trigger}
                 type="button"
                 style={{ maxWidth: "100%" }}
+                // Folded, the name moves to the tooltip.
+                title={compact ? audience.recipients[0]?.name : undefined}
                 aria-label={
                   audience.recipients.length
                     ? `Sending to ${audience.recipients
@@ -411,9 +416,11 @@ export function MentionPicker({
                     shape: "squircle",
                   }))}
                 />
-                <span className={styles.audienceName}>
-                  {audience.recipients[0]?.name ?? "Choose agent"}
-                </span>
+                {!(compact && audience.recipients.length) && (
+                  <span className={styles.audienceName}>
+                    {audience.recipients[0]?.name ?? "Choose agent"}
+                  </span>
+                )}
                 <CaretDownIcon size={12} aria-hidden="true" />
               </Button>
             ) : (

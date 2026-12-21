@@ -401,7 +401,7 @@ test.describe("background Cancel focus handoff", () => {
 // No custom middleware, so it uses the shared, pre-warmed source server: a cold
 // server of its own spent the whole navigation timeout on transforms.
 sourceTest(
-  "paperclip follows mentions and recipients, before the remaining tools",
+  "emoji and then the paperclip follow mentions and recipients",
   async ({ page }) => {
     await page.goto("/tests/fixtures/mentions.html?attachments");
     const mention = page.getByRole("button", {
@@ -434,17 +434,17 @@ sourceTest(
       page.getByRole("dialog", { name: "Mention a member or agent" }),
     ).toHaveCount(0);
     await mention.focus();
-    for (const next of [recipient, attach, emoji]) {
+    for (const next of [recipient, emoji, attach]) {
       await page.keyboard.press("Tab");
       await expect(next).toBeFocused();
     }
     const recipientBox = await recipient.boundingBox();
     const attachBox = await attach.boundingBox();
     const emojiBox = await emoji.boundingBox();
-    expect(attachBox.x).toBeGreaterThanOrEqual(
+    expect(emojiBox.x).toBeGreaterThanOrEqual(
       recipientBox.x + recipientBox.width,
     );
-    expect(emojiBox.x).toBeGreaterThanOrEqual(attachBox.x + attachBox.width);
+    expect(attachBox.x).toBeGreaterThanOrEqual(emojiBox.x + emojiBox.width);
     expect(
       Math.abs(
         attachBox.y +
@@ -458,8 +458,10 @@ sourceTest(
     await expect(mention).toHaveCount(0);
     await expect(attach).toBeEnabled();
     await recipient.focus();
-    await page.keyboard.press("Tab");
-    await expect(attach).toBeFocused();
+    for (const next of [emoji, attach]) {
+      await page.keyboard.press("Tab");
+      await expect(next).toBeFocused();
+    }
   },
 );
 

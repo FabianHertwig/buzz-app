@@ -69,7 +69,7 @@ export function FormattingRow({
  * The menu a folded composer toolbar puts what left it in, in the toolbar's
  * order, so its first row is the last control to leave: the tool row's
  * controls and the host's among them, then schedule; then the conversation's
- * settings (model, workspace).
+ * settings (model, workspace); then the tools placed beside Send.
  *
  * Its items stay mounted while it is closed, so a row's state (schedule's
  * reads, a plugin row's subscription) lasts across openings. Controls drawn
@@ -81,6 +81,7 @@ export function FormattingRow({
 export function ComposerToolMenu({
   tools,
   settings,
+  sendRows,
   returnFocus,
   hold,
   rowsRef,
@@ -89,6 +90,8 @@ export function ComposerToolMenu({
   tools?: ((anchor: Element | null) => ReactNode) | undefined;
   /** The conversation's own controls, drawn as rows, in a section. */
   settings?: ReactNode;
+  /** Plugin rows from the tools placed beside Send, after a divider. */
+  sendRows?: ReactNode;
   /** Set to the menu's button, for a mode opened from it to return focus to. */
   returnFocus?: Ref<HTMLButtonElement> | undefined;
   /** Keeps the toolbar's fold until the returned release is called. */
@@ -147,6 +150,7 @@ export function ComposerToolMenu({
         <ComposerMenuContext value={host}>
           <MenuSection>{tools?.(trigger)}</MenuSection>
           <MenuSection>{settings}</MenuSection>
+          <MenuSection>{sendRows}</MenuSection>
         </ComposerMenuContext>
       </MenuPopup>
     </MenuRoot>

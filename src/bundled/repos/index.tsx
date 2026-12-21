@@ -27,6 +27,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
   ctx.conversation.registerTool({
     id: "resources",
     title: "Issues and pull requests",
+    // After voice notes, before tools that keep the default order.
+    order: -10,
     component: ResourcePicker,
+    menuComponent: ({ Row, anchor, hold, ...props }) => (
+      <ResourcePicker {...props} menu={{ Row, anchor, hold }} />
+    ),
   });
 };
