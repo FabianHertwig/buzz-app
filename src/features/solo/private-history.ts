@@ -4,23 +4,34 @@ import { NEW_CHAT_LABEL } from "../relay/channel-labels";
 import { currentVisibility, FLAT_CHAT_LABEL } from "./labels";
 import type { ChannelSummary } from "../relay/contracts";
 
+export type Audience = readonly string[] | "public";
+
 export const unverifiedAudience =
   "Can’t verify who can read this message yet. Try sending again when the chat reconnects.";
 
 // What the chat last showed is a baseline for typing through a reconnect.
 // Only current metadata can authorize a send for fewer than everyone.
-export function draftBaseline(chat: ChannelSummary | undefined) {
-  if (!chat || chat.channelType === "dm" || unmarkedChannel(chat)) return;
+export function draftBaseline(
+  session: LabelSupport,
+  chat: ChannelSummary | undefined,
+) {
+  if (!chat || chat.channelType === "dm" || unmarkedChannel(session, chat))
+    return;
   if (chat.visibility === "private") return chat.readers ?? chat.members ?? [];
   // Empty means unknown, which needs confirmation before it is sent.
   return chat.visibility === "public" ? ("public" as const) : [];
 }
 
+type LabelSupport = {
+  channels: Pick<RelaySession["channels"], "channelIdentity">;
+};
+
 /** NIP-29 lets a relay leave a public channel unmarked, or send no metadata at
- * all. Relays with chat labels mark every channel, so an unmarked chat is
+ * all. Relays with chat labels mark every channel, so there an unmarked one is
  * still unknown. */
-function unmarkedChannel(chat: ChannelSummary) {
+function unmarkedChannel(session: LabelSupport, chat: ChannelSummary) {
   return (
+    session.channels.channelIdentity?.() !== true &&
     !chat.visibility &&
     !chat.private &&
     !chat.cached &&
@@ -35,21 +46,47 @@ function unmarkedChannel(chat: ChannelSummary) {
 /** Who can read the chat now, or undefined while that is unknown. Nothing is
  * wider than an `original` of everyone, so that needs no current metadata. */
 export function draftAudience(
+  session: LabelSupport,
   chat: ChannelSummary | undefined,
-  original?: readonly string[] | "public",
+  original?: Audience,
 ) {
   if (!chat || chat.channelType === "dm") return;
   const visibility = currentVisibility(chat);
-  if (visibility === "public" || unmarkedChannel(chat))
+  if (visibility === "public" || unmarkedChannel(session, chat))
     return "public" as const;
   if (visibility === "private") return chat.readers ?? chat.members;
   return original === "public" ? original : undefined;
 }
 
+/** Readers of both parts of a text. A missing snapshot on either part leaves
+ * the combined audience unknown. */
+export function commonReaders(
+  a: Audience | undefined,
+  b: Audience | undefined,
+) {
+  if (!a || !b) return a || b ? [] : undefined;
+  if (a === "public") return b;
+  if (b === "public") return a;
+  const readers = new Set(b);
+  return a.filter((key) => readers.has(key));
+}
+
+/** The audience of text edited while the chat showed `baseline`. Whoever could
+ * read only the earlier text, or only the edit, needs confirmation. A list
+ * survives a roster that is still loading. */
+export function editedAudience(
+  original: Audience | undefined,
+  baseline: Audience | undefined,
+) {
+  if (!original || !baseline) return original;
+  if (original !== "public" && !baseline.length) return original;
+  return commonReaders(original, baseline);
+}
+
 export function widerAudienceThan(
   session: Pick<RelaySession, "viewer" | "profiles">,
-  readers: readonly string[] | "public",
-  previous: readonly string[] | "public",
+  readers: Audience,
+  previous: Audience,
 ) {
   if (previous === "public" || readers === previous) return false;
   if (readers === "public") return true;

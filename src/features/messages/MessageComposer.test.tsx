@@ -1120,6 +1120,62 @@ it("holds a private draft for newly admitted readers and checks again on confirm
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
 });
 
+it("asks before a draft edited while a reader was out reaches them again", async () => {
+  const h = mount();
+  const chat = {
+    id: "channel",
+    name: "General",
+    channelType: "stream" as const,
+    visibility: "private" as const,
+    members: [first.pubkey, second.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+    },
+  });
+  h.fill("For both");
+  chat.members = [];
+  h.fill("For both, while the roster loads");
+  chat.members = [first.pubkey];
+  h.fill("Without them");
+  chat.members = [first.pubkey, second.pubkey];
+  h.submit();
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    "More people",
+  );
+  expect(h.messages.send).not.toHaveBeenCalled();
+});
+
+it.each([true, false])(
+  "sends to a chat with no metadata only where relays may leave it unmarked (labels: %s)",
+  async (labels) => {
+    const h = mount();
+    const chat = { id: "channel", name: "General", channelType: "stream" };
+    const list = { status: "ready" as const, channels: [chat] };
+    h.retarget({
+      session: {
+        ...h.session,
+        channels: {
+          ...h.session.channels,
+          list: () => list,
+          channelIdentity: () => labels,
+        } as unknown as typeof h.session.channels,
+      },
+    });
+    h.fill("Hello");
+    h.submit();
+    if (labels) {
+      expect(
+        await screen.findByText(/Can’t verify who can read/),
+      ).toBeVisible();
+      expect(h.messages.send).not.toHaveBeenCalled();
+    } else await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  },
+);
+
 it("does not send an edit the wider-audience confirmation didn't show", async () => {
   const h = mount();
   const chat = {

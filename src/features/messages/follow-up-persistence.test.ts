@@ -1340,6 +1340,54 @@ it("asks before text edited while its chat was private goes to everyone", async 
   expect(restored.send).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["when Edit opened", "private", "public", "public"],
+  ["while the edit was open", "public", "private", "public"],
+] as const)(
+  "asks before text edited while its chat was private %s goes to everyone",
+  async (_when, opened, during, saved) => {
+    fixture().enqueue({ ...message, privateReaders: "public" });
+    const restored = fixture();
+    restored.finish();
+    const show = (visibility: "private" | "public") => {
+      restored.access({ visibility });
+      restored.roster("ready", true);
+    };
+    show(opened);
+    const id = restored.queue.snapshot()[0]?.id ?? "missing";
+    const edit = restored.queue.edit(id);
+    show(during);
+    show(saved);
+    await edit.save("Private now");
+    restored.queue.sendNow(id);
+    await vi.waitFor(() =>
+      expect(restored.queue.snapshot()[0]?.error).toContain("Everyone"),
+    );
+    expect(restored.send).not.toHaveBeenCalled();
+  },
+);
+
+it("asks before text edited while a reader was out reaches them again", async () => {
+  const reader = "c".repeat(64);
+  fixture().enqueue({ ...message, privateReaders: [viewer, agent, reader] });
+  const restored = fixture();
+  restored.finish();
+  const id = restored.queue.snapshot()[0]?.id ?? "missing";
+  restored.access({ members: [viewer, agent] });
+  // Saving the same text shares nothing new with anyone.
+  await restored.queue.edit(id).save(message.text);
+  expect(restored.queue.snapshot()[0]?.message?.privateReaders).toContain(
+    reader,
+  );
+  await restored.queue.edit(id).save("Without them");
+  restored.access({ members: [viewer, agent, reader] });
+  restored.queue.sendNow(id);
+  await vi.waitFor(() =>
+    expect(restored.queue.snapshot()[0]?.error).toContain("More people"),
+  );
+  expect(restored.send).not.toHaveBeenCalled();
+});
+
 it("waits for every resumed agent in a chat before releasing its first saved message", async () => {
   const first = fixture();
   first.enqueue();

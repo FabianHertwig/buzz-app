@@ -7,6 +7,7 @@ import {
 } from "react";
 import { clearView, readView, writeView } from "../../shared/view-state";
 import type { RelaySession } from "../relay/session";
+import { commonReaders } from "../solo/private-history";
 import { followUpQueue } from "./follow-up-queue";
 import {
   composerSchema,
@@ -219,19 +220,6 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
     // Storage that cannot clear keeps the held text; the draft already has it.
   }
   return true;
-}
-
-// Both parts must have been written for a reader. A missing snapshot
-// on either part leaves the combined audience unknown.
-function commonReaders(
-  a: MentionDraft["privateReaders"],
-  b: MentionDraft["privateReaders"],
-) {
-  if (!a || !b) return a || b ? [] : undefined;
-  if (a === "public") return b;
-  if (b === "public") return a;
-  const readers = new Set(b);
-  return a.filter((key) => readers.has(key));
 }
 
 function append(saved: MentionDraft, held: MentionDraft): MentionDraft {

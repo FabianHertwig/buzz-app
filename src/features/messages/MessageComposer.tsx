@@ -161,6 +161,7 @@ import {
 import {
   draftAudience,
   draftBaseline,
+  editedAudience,
   widerAudienceThan,
   unverifiedAudience,
 } from "../solo/private-history";
@@ -1655,9 +1656,9 @@ function Composer({
   // Only an explicit public snapshot tells us it was written for everyone.
   function originalReaders() {
     const draft = valueRef.current;
+    const readers = draftBaseline(session, mentionChannel(session, channelId));
     if (draft.privateReaders && draft.privateReaders !== "public")
-      return draft.privateReaders;
-    const readers = draftBaseline(mentionChannel(session, channelId));
+      return editedAudience(draft.privateReaders, readers);
     if (!readers) return;
     if (draft.privateReaders === "public") return readers;
     return draft === draftAtRevision.current &&
@@ -2135,7 +2136,7 @@ function Composer({
   const missingAudience =
     value === draftAtRevision.current &&
     !value.privateReaders &&
-    !!draftBaseline(place) &&
+    !!draftBaseline(session, place) &&
     hasDraftContent(value, attachments.items.length);
   const syncDraftAudience = useEffectEvent(() => {
     if (
@@ -4235,7 +4236,8 @@ function Composer({
           return;
       }
       const readers =
-        original && draftAudience(mentionChannel(session, channelId), original);
+        original &&
+        draftAudience(session, mentionChannel(session, channelId), original);
       if (original) {
         if (!readers) {
           setError(unverifiedAudience);
@@ -4510,7 +4512,7 @@ function Composer({
           : readers;
       function checkAudience(sender: ComposerSession) {
         if (!approvedReaders || approvedReaders === "public") return;
-        const latest = draftAudience(mentionChannel(sender, channelId));
+        const latest = draftAudience(sender, mentionChannel(sender, channelId));
         if (!latest) throw new Error(unverifiedAudience);
         if (
           latest !== readers &&

@@ -45,7 +45,12 @@ export type ComposerSession = Pick<
     | "matchPublic"
     | "openDirectory"
   > &
-    Partial<Pick<RelaySession["channels"], "subscribeWindow" | "window">>;
+    Partial<
+      Pick<
+        RelaySession["channels"],
+        "subscribeWindow" | "window" | "channelIdentity"
+      >
+    >;
   profiles: RelaySession["profiles"];
   /** GIF search in this session's community; absent where the host has none. */
   gifs?: import("../relay/gifs").CommunityGifs | undefined;

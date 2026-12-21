@@ -1,6 +1,7 @@
 import {
   draftAudience,
   draftBaseline,
+  editedAudience,
   widerAudienceThan,
   unverifiedAudience,
 } from "../solo/private-history";
@@ -804,9 +805,9 @@ function createQueue(session: RelaySession) {
       // Earlier releases saved no audience, so what they queued needs a check.
       const original =
         entry.message &&
-        (entry.message.privateReaders ?? (draftBaseline(chat) && []));
+        (entry.message.privateReaders ?? (draftBaseline(session, chat) && []));
       if (original) {
-        const current = draftAudience(chat, original);
+        const current = draftAudience(session, chat, original);
         if (!current) throw new Error(unverifiedAudience);
         const allowed = requested.has(entry.id)
           ? (entry.warnedReaders ?? original)
@@ -1330,10 +1331,27 @@ function createQueue(session: RelaySession) {
         throw new Error("This queued message is no longer available to edit.");
       const originalText = entry.text;
       edits.add(id);
+      // Text can be written at any time while the edit is open, so it is for
+      // those who could read the chat throughout.
+      let audience = entry.message.privateReaders;
+      const narrow = () => {
+        const baseline = draftBaseline(
+          session,
+          session.channels
+            .list()
+            .channels.find((chat) => chat.id === entry.channelId),
+        );
+        audience = editedAudience(audience, baseline);
+      };
+      narrow();
+      const offReaders = session.channels.subscribeList?.(narrow, {
+        traffic: false,
+      });
       let closed = false;
       const cancel = () => {
         if (closed) return;
         closed = true;
+        offReaders?.();
         edits.delete(id);
         pump();
       };
@@ -1358,18 +1376,11 @@ function createQueue(session: RelaySession) {
               throw new Error(
                 "This message changed in another window. Your edit has been kept.",
               );
-            // Text edited since the chat went private was written for its
-            // readers now, as in a draft.
-            const readers =
-              saved.privateReaders === "public" &&
-              draftBaseline(
-                session.channels
-                  .list()
-                  .channels.find((chat) => chat.id === entry.channelId),
-              );
             const edited = {
               ...saved,
-              ...(readers ? { privateReaders: readers } : {}),
+              ...(audience && text !== originalText
+                ? { privateReaders: audience }
+                : {}),
               text,
             };
             storage.save(edited);
