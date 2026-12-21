@@ -11,7 +11,11 @@ import {
   pluginUpdateCheck,
   type PluginUpdateChecks,
 } from "../plugins/update-checks";
-import { MAX_URL_UPDATES } from "../plugins/url-update-batch";
+import { gitUpdateOffers } from "../plugins/git-update-offers";
+import {
+  MAX_URL_UPDATES,
+  type GitPluginUpdateOffer,
+} from "../plugins/url-update-batch";
 import { ArrowsClockwiseIcon } from "../shared/design-system/icons";
 import { Button } from "../shared/design-system/ui/Button";
 import { IconButton } from "../shared/design-system/ui/IconButton";
@@ -107,14 +111,23 @@ export function useInstalledPluginUpdates({
     items: InstalledPackage[],
     batch: boolean,
     opener: HTMLElement | null,
+    git: readonly GitPluginUpdateOffer[] = [],
   ) {
     const signal = session.current?.signal;
-    if (!requests || !signal || preparing || busy || !items.length) return;
+    if (
+      !requests ||
+      !signal ||
+      preparing ||
+      busy ||
+      (!items.length && !git.length)
+    )
+      return;
     trigger.current = opener;
     setPreparing(true);
     setResult(undefined);
     try {
-      const listings = await publisher.refresh();
+      // Git rows are rechecked by the review itself; only packages need the listing.
+      const listings = items.length ? await publisher.refresh() : [];
       if (signal.aborted) return;
       const state = plugins.snapshot();
       const config = state.configuration;
@@ -164,11 +177,20 @@ export function useInstalledPluginUpdates({
       }
       const { outcome } = await requests.urlUpdates.request(
         plugins,
-        items.map(({ artifact, installed }) => ({
-          ...artifact,
-          installedSha256: installed.sha256,
-        })),
-        { name: publisherCatalogName },
+        [
+          ...items.map(({ artifact, installed }) => ({
+            ...artifact,
+            installedSha256: installed.sha256,
+          })),
+          ...git,
+        ],
+        {
+          name: !git.length
+            ? publisherCatalogName
+            : items.length
+              ? `${publisherCatalogName} and Git repositories`
+              : "Git repositories",
+        },
         (close) => {
           signal.addEventListener("abort", close);
           return () => signal.removeEventListener("abort", close);
@@ -215,6 +237,12 @@ export function useInstalledPluginUpdates({
     return () => window.clearTimeout(timeout);
   }, [checked]);
   const offers = [...packages.updates.values()].slice(0, MAX_URL_UPDATES);
+  const allGitOffers = useMemo(
+    () => gitUpdateOffers(catalog?.plugins ?? [], updateSnapshot, managed),
+    [catalog, updateSnapshot, managed],
+  );
+  const gitOffers = allGitOffers.slice(0, MAX_URL_UPDATES - offers.length);
+  const total = packages.updates.size + allGitOffers.length;
   const showControls = active && requests && plugins.imports;
   const disabled = busy || checking || preparing;
   return {
@@ -236,11 +264,13 @@ export function useInstalledPluginUpdates({
         onClick={check}
       />
     ),
-    selectButton: showControls && offers.length > 0 && (
+    selectButton: showControls && offers.length + gitOffers.length > 0 && (
       <Button
         size="sm"
         disabled={disabled}
-        onClick={(event) => void open(offers, true, event.currentTarget)}
+        onClick={(event) =>
+          void open(offers, true, event.currentTarget, gitOffers)
+        }
       >
         Select updates…
       </Button>
@@ -250,9 +280,9 @@ export function useInstalledPluginUpdates({
         <div role="status" className="text-caption text-secondary empty:hidden">
           {message}
         </div>
-        {packages.updates.size > MAX_URL_UPDATES && (
+        {total > MAX_URL_UPDATES && (
           <p className="text-caption text-secondary">
-            Select updates reviews the first {MAX_URL_UPDATES} packages. You can
+            Select updates reviews the first {MAX_URL_UPDATES} plugins. You can
             update the others individually.
           </p>
         )}

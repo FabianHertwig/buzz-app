@@ -821,9 +821,11 @@ export function createPluginUpdates(
         };
         const acquisition = discover(source);
         const observe = acquisition.observers.get(id);
+        let commit: string | undefined;
         try {
           const preview = await acquisition.preview;
           if (!preview) throw new Error("No update source found. Try again.");
+          commit = preview.commit?.toLowerCase() || undefined;
           if (
             source.commit &&
             preview.commit?.toLowerCase() !== source.commit.toLowerCase()
@@ -855,6 +857,7 @@ export function createPluginUpdates(
             update.candidate ?? plugin,
             update.error ?? null,
             update.candidate,
+            commit,
           )
         ) {
           prune();

@@ -20,6 +20,8 @@ export type UpdateCheck = {
   release: PluginRelease | undefined;
   error: string | null;
   candidate?: ImportPreview["candidates"][number] | undefined;
+  /** The commit a Git check read, so an update can pin exactly what was checked. */
+  commit?: string | undefined;
 };
 type Snapshot = Readonly<Record<string, UpdateCheck>>;
 const identity = (plugin: PluginInfo) => JSON.stringify(plugin.updateSource);
@@ -177,6 +179,7 @@ export function createPluginUpdateChecks(imports: PluginImports | undefined) {
     publish(id, next);
     let release: PluginRelease | undefined;
     let candidate: ImportPreview["candidates"][number] | undefined;
+    let commit: string | undefined;
     let error: string | null = null;
     try {
       const result = await request.promise;
@@ -198,6 +201,8 @@ export function createPluginUpdateChecks(imports: PluginImports | undefined) {
           );
         }
         release = candidate;
+        if (result && "commit" in result && result.commit)
+          commit = result.commit.toLowerCase();
       }
     } catch (reason) {
       error = String(reason);
@@ -210,6 +215,7 @@ export function createPluginUpdateChecks(imports: PluginImports | undefined) {
           release,
           error,
           candidate,
+          commit,
           checkedAt: error ? undefined : Date.now(),
         }),
       });
@@ -231,6 +237,7 @@ export function createPluginUpdateChecks(imports: PluginImports | undefined) {
         release: PluginRelease | undefined,
         error: string | null = null,
         candidate?: ImportPreview["candidates"][number],
+        commit?: string,
       ) => {
         if (
           installations.get(plugin.manifest.id) !== installed ||
@@ -253,6 +260,7 @@ export function createPluginUpdateChecks(imports: PluginImports | undefined) {
           release,
           error,
           candidate,
+          ...(commit && !error && { commit }),
         });
         return true;
       };

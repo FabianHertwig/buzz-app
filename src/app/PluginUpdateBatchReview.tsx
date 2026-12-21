@@ -286,8 +286,8 @@ export function PluginUpdateBatchReview({
                         items={[
                           {
                             value: id,
-                            title: "Download and access details",
-                            triggerLabel: `Download and access details for ${row.installed.manifest.name}`,
+                            title: `${"url" in row.offer ? "Download" : "Source"} and access details`,
+                            triggerLabel: `${"url" in row.offer ? "Download" : "Source"} and access details for ${row.installed.manifest.name}`,
                             content: (
                               <Access
                                 row={row}

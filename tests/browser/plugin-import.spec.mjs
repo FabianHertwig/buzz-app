@@ -255,7 +255,12 @@ async function nativeImports(
               command === "plugin_import_url"
                 ? { url: args.url, sha256: args.sha256 }
                 : command === "plugin_import_git"
-                  ? { repository: args.repository, reference: args.reference }
+                  ? {
+                      repository: args.repository,
+                      reference: args.reference,
+                      // A reviewed batch update pins the commit it checked.
+                      ...(args.reviewedUpdate && { commit: args.commit }),
+                    }
                   : args?.upload
                     ? null
                     : {
@@ -3185,6 +3190,76 @@ publisherTest(
     ).toHaveLength(3);
   },
 );
+
+test("Installed updates every Git plugin with a newer commit in one review", async ({
+  page,
+  app,
+}) => {
+  const old = "a".repeat(64);
+  const samples = ["Tasks", "Lists"].map((name) => ({
+    manifest: {
+      id: `example.${name.toLowerCase()}`,
+      name,
+      apiVersion: 1,
+      updates: { defaultEnabled: true },
+    },
+    path: `plugins/${name.toLowerCase()}`,
+    revision: name === "Tasks" ? "b".repeat(64) : "c".repeat(64),
+  }));
+  await page.addInitScript(
+    ({ samples, old }) => {
+      window.installedPlugins = samples.map(({ manifest, path }) => ({
+        manifest,
+        source: "external",
+        enabled: true,
+        revision: old,
+        previous: null,
+        reloadable: true,
+        error: null,
+        updateSource: {
+          repository: "https://github.com/example/plugins",
+          reference: "main",
+          path,
+        },
+      }));
+    },
+    { samples, old },
+  );
+  await nativeImports(page, samples, { warnings: [] });
+  await openNativePlugins(page, app.origin);
+  const tab = page.getByRole("tab", { name: /^Installed\b/ });
+  await expect(tab).toHaveAccessibleName("Installed 2 updates available");
+  await tab.click();
+  await button(page, "Select updates…").click();
+  const batch = page.getByRole("dialog", { name: "Select plugin updates" });
+  await expect(batch).toContainText("Git repositories");
+  await button(batch, "Source and access details for Tasks").click();
+  await expect(batch).toContainText(
+    "Repository: https://github.com/example/plugins at main",
+  );
+  await batch
+    .getByRole("checkbox", { name: "Select all", exact: true })
+    .click();
+  await expect(
+    batch.getByRole("checkbox", { name: "Tasks", exact: true }),
+  ).toBeChecked();
+  await expect(
+    batch.getByRole("checkbox", { name: "Lists", exact: true }),
+  ).toBeChecked();
+  await button(batch, "Update 2 plugins").click();
+  const results = page.getByRole("dialog", { name: "Plugin update results" });
+  await expect(results).toContainText("Updated.");
+  await button(results, "Done").click();
+  await expect(tab).toHaveAccessibleName("Installed");
+  const installs = (await importCalls(page)).filter(
+    ({ command, args }) => command === "plugin_import_git" && !args?.checkOnly,
+  );
+  // The review reads each row once to show it and once more to apply it.
+  expect(
+    [...new Set(installs.map(({ args }) => args.reviewedUpdate?.id))].sort(),
+  ).toEqual(["example.lists", "example.tasks"]);
+  for (const { args } of installs) expect(args.commit).toBe("a".repeat(40));
+});
 
 publisherTest(
   "a separate recommendation shelf stays searchable and opens its demo in details",
