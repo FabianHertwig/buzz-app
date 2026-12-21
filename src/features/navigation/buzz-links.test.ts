@@ -58,6 +58,41 @@ it("supports channel links and binds them to the receiving community", () => {
     channelId: "general",
   });
 });
+it("opens a link in the community its relay= names", () => {
+  const relay = (value: string) => `&relay=${encodeURIComponent(value)}`;
+  const other = "https://other.example";
+  const there = {
+    ...buzzLinkTarget(example, scope),
+    scope: { ...scope, communityOrigin: other },
+  };
+  const href = example + relay("wss://other.example");
+  expect(buzzLinkKind(href)).toBe("message");
+  expect(buzzLinkTarget(href, scope)).toEqual(there);
+  expect(
+    deepLinkStep(href, {
+      viewer: scope.viewer,
+      selected: scope.communityOrigin,
+    }),
+  ).toEqual({ open: there });
+  // Readers of this community's messages must not look it up here.
+  expect(parseBuzzLink(href, scope.communityOrigin)?.format).not.toBe("legacy");
+  // Naming the receiving community changes nothing.
+  expect(
+    parseBuzzLink(
+      example + relay("wss://community.example"),
+      scope.communityOrigin,
+    ),
+  ).toEqual(parseBuzzLink(example, scope.communityOrigin));
+  // An ambiguous or malformed community never falls back to this one.
+  for (const invalid of [
+    relay("wss://other.example") + relay("wss://community.example"),
+    relay(""),
+    relay("other.example"),
+    relay("wss://user@other.example"),
+    relay("wss://other.example/path"),
+  ])
+    expect(buzzLinkTarget(example + invalid, scope)).toBeNull();
+});
 it("does not treat the retired buzz://open locator as a Buzz link, however well-formed", () => {
   // A JSON navigation target behind `buzz://open?target=` was this app's own
   // in-app locator. It is not a Buzz link form and is now an unknown host.
@@ -106,11 +141,11 @@ it("ignores query parameters outside the Buzz link grammar, as the original desk
   expect(parseBuzzLink(`${example}&viewer=${"b".repeat(64)}`)).toEqual(parsed);
   expect(
     parseBuzzLink(
-      `buzz://message?foo=bar&channel=${parsed.channelId}&relay=evil&id=${parsed.messageId}`,
+      `buzz://message?foo=bar&channel=${parsed.channelId}&evil=1&id=${parsed.messageId}`,
     ),
   ).toEqual(parsed);
-  // The channel forms carry everything in the path and ignore any query.
-  expect(parseBuzzLink("buzz://channel/general?relay=evil")).toEqual({
+  // The channel forms carry their target in the path and ignore unknown keys.
+  expect(parseBuzzLink("buzz://channel/general?evil=1")).toEqual({
     format: "legacy",
     channelId: "general",
   });

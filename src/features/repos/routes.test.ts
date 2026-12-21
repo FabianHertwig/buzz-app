@@ -63,7 +63,7 @@ describe("entity destinations", () => {
     );
   });
   it.each([
-    [`repo?owner=${owner}&d=repo`, "relay=https://elsewhere.example"],
+    [`repo?owner=${owner}&d=repo`, "viewer=elsewhere"],
     [
       `repo?owner=${owner}&d=repo&tab=commits&commit=${"a".repeat(40)}`,
       "foo=bar&foo=baz",

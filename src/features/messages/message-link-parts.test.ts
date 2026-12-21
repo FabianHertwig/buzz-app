@@ -37,13 +37,13 @@ it("keeps Buzz links with unknown query parameters as links rather than plain te
     ]);
   }
   expect(
-    messageLinkParts("See buzz://channel/general?relay=evil.").filter(
+    messageLinkParts("See buzz://channel/general?from=chat.").filter(
       (part) => part.url,
     ),
   ).toEqual([
     {
-      text: "buzz://channel/general?relay=evil",
-      url: "buzz://channel/general?relay=evil",
+      text: "buzz://channel/general?from=chat",
+      url: "buzz://channel/general?from=chat",
     },
   ]);
 });

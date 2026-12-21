@@ -12,13 +12,14 @@ import {
   parseOpenTarget,
   type PluginLinkSource,
   type NavigationScope,
+  type OpenTarget,
 } from "./targets";
 
 /** A published agent card's id: one path segment on the avatars CDN, such as
  * `tinker` or `av_…`. */
 export const AGENT_CARD_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
-type BuzzLink =
+type CommunityBuzzLink =
   | { format: "plugin-install"; source: PluginLinkSource }
   | {
       format: "settings";
@@ -42,6 +43,12 @@ type BuzzLink =
       messageId?: string;
       threadRootId?: string;
     };
+
+type BuzzLink =
+  | CommunityBuzzLink
+  /** Names, with `relay=`, a community other than the one reading it. A format
+   * of its own, so nothing looks its channel or message up in this one. */
+  | { format: "elsewhere"; communityOrigin: string; link: CommunityBuzzLink };
 
 const OPEN_PREFIX = "/open/";
 
@@ -296,7 +303,8 @@ export const agentCardTarget = (card: string, scope: NavigationScope) =>
     route: { version: 1, params: { card } },
   }) as const;
 
-/** Legacy links are relative to the receiving conversation's community, never an access grant.
+/** A navigation link belongs to the community its `relay=` names, else to the
+ * receiving conversation's. Neither is an access grant.
  * When `communityOrigin` is supplied, the relay's HTTPS `/open/` front for that
  * community is also parsed for navigation forms (`message`, `channel`, `repo`, `pr`, `issue`). */
 export function parseBuzzLink(
@@ -308,9 +316,22 @@ export function parseBuzzLink(
     const url = new URL(href);
     if (url.protocol !== "buzz:") {
       const canonical = openLinkToBuzzHref(href, communityOrigin);
-      return canonical ? parseBuzzLink(canonical) : null;
+      return canonical ? parseBuzzLink(canonical, communityOrigin) : null;
     }
     if (url.username || url.password || url.port || url.hash) return null;
+    const relays = OPEN_NAVIGATION_HOSTS.has(url.hostname)
+      ? url.searchParams.getAll("relay")
+      : [];
+    if (relays.length) {
+      const named = relays.length === 1 && normalizedOrigin(relays[0] ?? "");
+      if (!named) return null;
+      if (!communityOrigin || named !== normalizedOrigin(communityOrigin)) {
+        const link = parseBuzzLink(href, named);
+        return link && link.format !== "elsewhere"
+          ? { format: "elsewhere", communityOrigin: named, link }
+          : null;
+      }
+    }
     if (url.hostname === "plugin-install") {
       if (
         (url.pathname !== "" &&
@@ -451,7 +472,8 @@ export const settingsTarget = ({
   }) as const;
 
 export function buzzLinkKind(href: string, communityOrigin?: string) {
-  const link = parseBuzzLink(href, communityOrigin);
+  const parsed = parseBuzzLink(href, communityOrigin);
+  const link = parsed?.format === "elsewhere" ? parsed.link : parsed;
   if (!link) return null;
   if (link.format === "plugin-install") return "plugin";
   if (link.format === "plugin") return "page";
@@ -460,9 +482,18 @@ export function buzzLinkKind(href: string, communityOrigin?: string) {
   return link.threadRootId ? "thread" : link.messageId ? "message" : "channel";
 }
 
-export function buzzLinkTarget(href: string, scope: NavigationScope) {
+export function buzzLinkTarget(
+  href: string,
+  scope: NavigationScope,
+): OpenTarget | null {
   const link = parseBuzzLink(href, scope.communityOrigin);
   if (!link) return null;
+  // Navigation switches to a joined community and refuses any other.
+  if (link.format === "elsewhere")
+    return buzzLinkTarget(href, {
+      ...scope,
+      communityOrigin: link.communityOrigin,
+    });
   if (link.format === "plugin-install")
     return parseOpenTarget({
       version: 1,

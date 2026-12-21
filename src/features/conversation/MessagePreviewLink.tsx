@@ -42,7 +42,12 @@ export function MessagePreviewLink({
     internal && scope?.viewer && scope.viewer === session?.viewer
       ? buzzLinkTarget(url, scope)
       : null;
-  const id = target?.kind === "conversation" ? target.channelId : undefined;
+  // Only this community's channels are known here.
+  const id =
+    target?.kind === "conversation" &&
+    target.scope.communityOrigin === scope?.communityOrigin
+      ? target.channelId
+      : undefined;
   const channels = session?.channels;
   const readable = () => {
     if (!id) return true;
