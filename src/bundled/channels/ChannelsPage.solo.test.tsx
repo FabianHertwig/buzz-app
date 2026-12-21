@@ -168,6 +168,7 @@ function fixture({
     id,
     name: "Planning",
     channelType: type,
+    visibility: preview ? "public" : "private",
     ...(!preview && { private: true as const }),
     creator: ownedBy ?? (placed ? viewer.pubkey : agent),
     members: [viewer.pubkey, agent, ...people],
@@ -1317,6 +1318,7 @@ it.each([
       const text = withAgent ? "@Teammate @Scout hi" : "@Teammate hi";
       writeView(f.scope, `draft:${id}`, {
         text,
+        privateReaders: [f.scope.slice(-64), agent, person],
         recipients: [
           { pubkey: person, name: "Teammate", start: 0, end: 9 },
           ...(withAgent

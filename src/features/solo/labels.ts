@@ -43,11 +43,15 @@ export function currentVisibility(channel: ChannelSummary) {
 }
 
 /** Unknown members never qualify a private stream as just you and your agents. */
-export function onlyOwnAgents(channel: ChannelSummary, session: ChatSession) {
+export function onlyOwnAgents(
+  channel: ChannelSummary,
+  session: ChatSession,
+  visibility = currentVisibility(channel),
+) {
   const viewer = session.viewer;
   if (
     !viewer ||
-    currentVisibility(channel) !== "private" ||
+    visibility !== "private" ||
     !channel.members?.includes(viewer) ||
     !viewerMember(channel, viewer)
   )

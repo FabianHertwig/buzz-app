@@ -231,6 +231,8 @@ type Request = {
   projectAt?: (elsewhere: boolean) => string | undefined;
   canvas?: Project;
   solo?: boolean;
+  /** A Solo chat or the owner's New chat: its Canvas is handed over. */
+  ownChat?: boolean;
   /** The model and effort the owner picked for this turn. */
   model?: string;
   effort?: string;
@@ -2804,6 +2806,7 @@ export class CodexRuntime {
       );
     const channel = await reads.channel(channelId);
     const solo = await reads.soloChat(agent.owner, channelId, delivery.signal);
+    const ownChat = solo || !!reads.newChat?.(agent.owner, channelId);
     const huddle = isHuddleRoom(channel?.about);
     // Where the host placed it. A Huddle room is Codex's own reason to
     // answer at the top level.
@@ -2811,10 +2814,10 @@ export class CodexRuntime {
     if (!turn) return delivery.ignored?.();
     const { event } = turn;
     const topLevel = turn.topLevel || huddle;
-    // Only a Solo chat's Canvas is handed over.
+    // Only the owner's chats hand over a Canvas.
     const canvas = reads.canvas?.bind(reads);
     const [canvasRead, folders] = await Promise.all([
-      solo
+      ownChat
         ? readCanvas(canvas && (() => canvas(channelId, agent.owner)))
         : undefined,
       referencedFolders(event, agent.owner, reads.scope),
@@ -2829,8 +2832,15 @@ export class CodexRuntime {
       elsewhere = worksElsewhere(
         configuredSettings.scope === "community"
           ? undefined
-          : // A Solo chat is one conversation, with no thread root.
-            this.folder(reads.scope, agent.key, channelId),
+          : // At top level the chat is one conversation, with no thread root.
+            this.folder(
+              reads.scope,
+              agent.key,
+              channelId,
+              topLevel || configuredSettings.scope === "channel"
+                ? undefined
+                : rootOf(event),
+            ),
         agent.promptSections?.(channelId),
       ),
     ) => canvasRead && project(canvasRead.text, elsewhere);
@@ -3017,6 +3027,7 @@ export class CodexRuntime {
         : {}),
       ...(canvasProject ? { canvas: canvasProject } : {}),
       ...(solo ? { solo: true } : {}),
+      ...(ownChat ? { ownChat: true } : {}),
       ...(projectText ? { project: `${projectText}\n` } : {}),
       projectAt: (elsewhere: boolean) => {
         const text = projectOf(elsewhere);
@@ -3032,7 +3043,7 @@ export class CodexRuntime {
       ...(trigger.type === "mention" && trigger.resumed
         ? { resumed: true }
         : {}),
-      ...(solo && delivery.named ? { named: delivery.named } : {}),
+      ...(ownChat && delivery.named ? { named: delivery.named } : {}),
       ...(delivery.gateway ? { gateway: delivery.gateway } : {}),
       ...(wake && delivery.gatewayFallback
         ? { gatewayFallback: delivery.gatewayFallback }
@@ -3191,7 +3202,7 @@ export class CodexRuntime {
               const project = communityLane
                 ? entry.project.preview(
                     request.conversation.channelId,
-                    request.solo ? request.canvas : NO_PROJECT,
+                    request.ownChat ? request.canvas : NO_PROJECT,
                   ).section
                 : undefined;
               // Queue acknowledgement cannot identify which input produced
@@ -3218,7 +3229,7 @@ export class CodexRuntime {
               if (communityLane && !(active.adoptedVoice && active.finished))
                 entry.project.resolve(
                   request.conversation.channelId,
-                  request.solo ? request.canvas : NO_PROJECT,
+                  request.ownChat ? request.canvas : NO_PROJECT,
                 );
               // A wake steering in from elsewhere leaves unaddressed sends
               // answering the turn's destination; a message moves them.
@@ -5103,7 +5114,7 @@ export class CodexRuntime {
                 request.unaddressed
                   ? undefined
                   : request.conversation.channelId,
-                request.solo ? request.canvas : NO_PROJECT,
+                request.ownChat ? request.canvas : NO_PROJECT,
               ).section,
               request.project,
             ]
@@ -5149,7 +5160,7 @@ export class CodexRuntime {
         if (settings.scope === "community")
           entry.project.resolve(
             request.unaddressed ? undefined : request.conversation.channelId,
-            request.solo ? request.canvas : NO_PROJECT,
+            request.ownChat ? request.canvas : NO_PROJECT,
           );
         active.turnId = turn.turn.id;
         this.keepShown(threadId, request, [

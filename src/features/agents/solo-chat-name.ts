@@ -5,12 +5,12 @@ import { canonicalDetailsName } from "../relay/channel-details-protocol";
 import { profileMentionParts } from "../messages/profile-mentions";
 import { profileKey } from "../profiles/target";
 import type { DraftRecipient } from "../messages/mention-draft";
-import { ownSolo, SOLO_NAMED_LABEL } from "../solo/labels";
+import { ownNewChat, ownSolo, SOLO_NAMED_LABEL } from "../solo/labels";
 import { isStartingChatTitle } from "../solo/chat-title";
 import { splitPartition } from "../relay/partition";
 
 /**
- * Names the owner's Solo chat with an agent harness's own title, once. Only a
+ * Names the owner's Solo or New chat with an agent harness's own title, once. Only a
  * chat that still has its original first-message name is renamed. The first
  * tagged harness on that message names it, regardless of retry wording. A chat
  * renamed by anyone, including by this, is never touched again. The owner's
@@ -32,11 +32,12 @@ export async function nameSoloChat(
   if (snapshot?.status !== "ready" || snapshot.viewer !== owner)
     return skip("owner not connected");
   const { session } = snapshot;
-  const solo = () =>
-    ownSolo(
-      session.channels.list().channels.find((item) => item.id === channel),
-      owner,
-    );
+  const solo = () => {
+    const chat = session.channels
+      .list()
+      .channels.find((item) => item.id === channel);
+    return ownSolo(chat, owner) || (!!chat && ownNewChat(chat, owner));
+  };
   if (!channel || !solo()) return skip("not the owner's Solo chat");
   const name = [...canonicalDetailsName(title.replace(/\s+/g, " "))]
     .slice(0, 120)

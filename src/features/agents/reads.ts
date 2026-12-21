@@ -13,7 +13,7 @@ import type { EventData, ReadFilter, RelayEvent } from "../relay/events";
 import type { RelayData } from "../relay/service";
 import { type OwnerCanvas, ownerCanvas } from "../agent-harness/project";
 import type { ChannelLabel } from "../channels/channel-icon";
-import { soloChat } from "./solo-chat";
+import { newChat, soloChat } from "./solo-chat";
 import { communityDestination } from "../communities/destination";
 import { relayPartition } from "../relay/partition";
 
@@ -87,6 +87,8 @@ export type AgentReads = Readonly<{
     channelId: string,
     signal: AbortSignal,
   ): Promise<boolean>;
+  /** Whether `owner` made this New chat, whose Canvas their agents read. */
+  newChat?(owner: string, channelId: string): boolean;
 }>;
 
 /** Each listed channel by id, kept until the session replaces its stable list. */
@@ -182,6 +184,8 @@ export function ownerReads(
     searchFrom: () => session.searchFrom,
     soloChat: (owner: string, channelId: string, signal: AbortSignal) =>
       soloChat(() => relay, owner, channelId, signal, pubkey),
+    newChat: (owner: string, channelId: string) =>
+      newChat(relay, owner, channelId),
     canvas: (channelId: string, owner: string) =>
       ownerCanvas(
         session.canvas,

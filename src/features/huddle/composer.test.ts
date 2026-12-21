@@ -57,6 +57,7 @@ function harness(legacy = false, agents?: import("../agents/service").Agents) {
   const metadata = {
     id: room,
     name: "Huddle",
+    description: "",
     huddle: true as const,
     parentChannelId: legacy ? undefined : parent,
     members: [viewer],

@@ -46,6 +46,8 @@ const reply = (id: string, root: string, content: string, pubkey = alice) =>
 function setup(
   options: Readonly<{
     type?: "stream" | "dm" | "solo";
+    /** Made through New chat, by this person. */
+    newChatBy?: string;
     name?: string;
     thread?: readonly EventData[];
     core?: string | null;
@@ -76,6 +78,9 @@ function setup(
             ...(options.name === "" ? {} : { name: options.name ?? "general" }),
             channelType: options.type ?? "stream",
             members: [],
+            ...(options.newChatBy
+              ? { labels: ["buzz.chat"], creator: options.newChatBy }
+              : {}),
           },
         ],
       }),
@@ -717,6 +722,17 @@ describe("harnessKit.reply", () => {
     );
     expect(text).not.toContain("create a new worktree");
     expect(sections).toHaveBeenLastCalledWith(channel);
+  });
+
+  it("gives the owner's New chat its Canvas, but no one else's", async () => {
+    for (const newChatBy of [alice, "b".repeat(64)]) {
+      const { kit, delivery } = setup({ newChatBy, canvas: "Use tokens." });
+      const d = delivery({ type: "mention", event: message("1", "go") });
+      const conversation = await kit.conversation(d, "thread");
+      if (!conversation) throw new Error("not admitted");
+      const { text } = await kit.turnPrompt(d, conversation);
+      expect(text.includes("Use tokens.")).toBe(newChatBy === alice);
+    }
   });
 
   it("posts at a Solo chat's top level", async () => {

@@ -1658,9 +1658,9 @@ function Composer({
     if (draft.privateReaders && draft.privateReaders !== "public")
       return draft.privateReaders;
     const readers = draftBaseline(mentionChannel(session, channelId));
-    if (draft.privateReaders === "public") return readers ?? "public";
-    return readers &&
-      draft === draftAtRevision.current &&
+    if (!readers) return;
+    if (draft.privateReaders === "public") return readers;
+    return draft === draftAtRevision.current &&
       (hasDraftContent(draft) || hadFiles.current)
       ? []
       : readers;
@@ -4241,10 +4241,8 @@ function Composer({
           setError(unverifiedAudience);
           return;
         }
-        if (
-          (!consent && !original.length) ||
-          widerAudienceThan(session, readers, consent?.readers ?? original)
-        ) {
+        // An empty original is unknown: anyone but you and your agents is new.
+        if (widerAudienceThan(session, readers, consent?.readers ?? original)) {
           setWiderAudience({
             human,
             at,
@@ -4509,9 +4507,9 @@ function Composer({
       const approvedReaders =
         readers && readers !== "public"
           ? [...new Set([...readers, ...invited])]
-          : undefined;
+          : readers;
       function checkAudience(sender: ComposerSession) {
-        if (!approvedReaders) return;
+        if (!approvedReaders || approvedReaders === "public") return;
         const latest = draftAudience(mentionChannel(sender, channelId));
         if (!latest) throw new Error(unverifiedAudience);
         if (

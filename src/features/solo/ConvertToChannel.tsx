@@ -1,4 +1,8 @@
-import { privateHistory } from "./private-history";
+import {
+  HISTORY_WARNING,
+  privateHistory,
+  rememberPrivateHistory,
+} from "./private-history";
 import { prepareSoloMove } from "../channel-navigation/solo-navigation";
 import {
   useCallback,
@@ -293,8 +297,14 @@ export function ConvertToChannel({
         }
       }
     } catch (reason) {
-      if (!active.aborted)
-        setError(reason instanceof Error ? reason.message : String(reason));
+      if (active.aborted) return;
+      const detail = reason instanceof Error ? reason.message : String(reason);
+      if (/cannot be made open/i.test(detail)) {
+        rememberPrivateHistory(session.scope, id);
+        // The access choice locks now, so leave it on the one that works.
+        setAccess("private");
+        setError(HISTORY_WARNING);
+      } else setError(detail);
     } finally {
       if (exact) {
         delete exact.running;

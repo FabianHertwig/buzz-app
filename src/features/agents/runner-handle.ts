@@ -179,6 +179,9 @@ export type RunnerHandleHost = {
     agent: Agent,
     event: Pick<RelayEvent, "tags">,
   ): ChannelSummary | undefined;
+  /** Whether a confirmed channel is just the owner and their agents, so this
+   * device tells the owner when a run there ends. */
+  ownChat(agent: Agent, channel: ChannelSummary | undefined): boolean;
   /** The agent wrote this memory through its handle. */
   remembered(key: AgentKey, slug: string, body: string | null): void;
   /** What each of the agent's watches spent over the last week. */
@@ -490,7 +493,8 @@ export function createRunnerHandle(
           if (ownReply) {
             const channel = host.channel(agent, published);
             if (
-              channel?.channelType === "solo" &&
+              channel &&
+              host.ownChat(agent, channel) &&
               !channel.cached &&
               !channel.pending &&
               !channel.metadataPending

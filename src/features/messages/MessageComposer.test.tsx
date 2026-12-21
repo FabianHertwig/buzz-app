@@ -194,6 +194,7 @@ const soloList = {
     {
       id: "channel",
       channelType: "solo" as const,
+      visibility: "private" as const,
       members: [first.pubkey, second.pubkey],
     },
   ],
@@ -411,7 +412,13 @@ function mount(
   };
   const channelList = {
     status: "ready" as const,
-    channels: [{ id: "channel", members: [first.pubkey, second.pubkey] }],
+    channels: [
+      {
+        id: "channel",
+        description: "",
+        members: [first.pubkey, second.pubkey],
+      },
+    ],
   };
   const rawSession = {
     // Full-session fixture; the detached editor intentionally omits this capability.
@@ -955,6 +962,58 @@ it.each(["text", "file", "made public", "already public", "already view only"])(
   },
 );
 
+it("refuses a send while the chat’s access is unknown, and still asks once it turns out public", async () => {
+  const h = mount();
+  const chat: ChannelSummary = {
+    id: "channel",
+    name: "General",
+    metadataPending: true,
+  };
+  writeView("scope", "draft:channel", "Older draft");
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: {
+        ...h.session.channels,
+        list: () => ({ status: "ready" as const, channels: [chat] }),
+      },
+    },
+  });
+  h.remount();
+  h.fill("Older draft edited");
+  h.submit();
+  expect(await screen.findByText(/Can’t verify who can read/)).toBeVisible();
+  Object.assign(chat, {
+    channelType: "stream",
+    description: "",
+    metadataPending: undefined,
+    visibility: "public",
+  });
+  h.fill("Older draft edited again");
+  h.submit();
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    "Everyone in the community",
+  );
+  expect(h.messages.send).not.toHaveBeenCalled();
+});
+
+it("sends in a public channel whose relay leaves it unmarked", async () => {
+  const h = mount();
+  const chat = { id: "channel", name: "General", description: "" };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: {
+        ...h.session.channels,
+        list: () => ({ status: "ready" as const, channels: [chat] }),
+      },
+    },
+  });
+  h.fill("Hello");
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
 it("recognizes a draft written and reopened in a public chat", async () => {
   const h = mount();
   const list = {
@@ -1077,7 +1136,7 @@ it("carries a held edit not yet saved to the target confirmed in the same render
   expect(tool()).toHaveAttribute("data-held", "false");
 });
 
-it.each(["saved", "held"])(
+it.each(["saved", "held", "held after public", "held after unknown"])(
   "protects the narrower %s audience when a workspace releases text",
   async (part) => {
     const h = mount();
@@ -1097,9 +1156,14 @@ it.each(["saved", "held"])(
         channels: { ...h.session.channels, list: () => list },
       },
     });
+    const unknown = part === "held after unknown";
+    if (unknown) writeView("scope", "draft:channel", "Original");
+    if (part === "held after public")
+      Object.assign(chat, { visibility: "public" });
     h.holdReplies(false);
-    h.fill("Original");
-    chat.members = part === "held" ? narrow : wide;
+    if (!unknown) h.fill("Original");
+    Object.assign(chat, { visibility: "private" });
+    chat.members = part === "saved" || unknown ? wide : narrow;
     h.holdReplies(true);
     h.fill("While held");
     chat.members = wide;
@@ -1107,7 +1171,7 @@ it.each(["saved", "held"])(
     expect(h.input()).toHaveValue("Original\n\nWhile held");
     h.submit();
     expect(await screen.findByRole("alertdialog")).toHaveTextContent(
-      "More people",
+      unknown ? "original audience is unknown" : "More people",
     );
     expect(h.messages.send).not.toHaveBeenCalled();
   },
@@ -6197,6 +6261,7 @@ function soloModelPreferenceHarness(
     const channel = {
       id: channelId,
       channelType: "solo" as const,
+      visibility: "private" as const,
       members: [first.pubkey, second.pubkey],
     };
     const channels = [channel, { ...channel, id: "other-chat" }];
@@ -9959,7 +10024,12 @@ it("adds and notifies an own agent named twice once, even when only one span was
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: ["d".repeat(64)],
+      },
     ],
   };
   const add = vi.fn(async (_channel: string, pubkey: string) => {
@@ -9998,7 +10068,12 @@ it("decides an own agent the sender didn't pick in this draft with a switch, lik
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: ["d".repeat(64)],
+      },
     ],
   };
   Object.assign(h.session, {
@@ -10033,7 +10108,12 @@ it.each([false, true])(
     const list = {
       status: "ready",
       channels: [
-        { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+        {
+          id: "channel",
+          channelType: "stream",
+          description: "",
+          members: ["d".repeat(64)],
+        },
       ],
     };
     const operations: unknown[] = expired
@@ -13436,7 +13516,12 @@ it("keeps the draft and requires explicit Retry when an eager upload fails while
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: [second.pubkey] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: [second.pubkey],
+      },
     ],
   };
   Object.assign(h.session, {
@@ -13512,7 +13597,12 @@ it.each(["off", "on"])(
     const list = {
       status: "ready",
       channels: [
-        { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+        {
+          id: "channel",
+          channelType: "stream",
+          description: "",
+          members: ["d".repeat(64)],
+        },
       ],
     };
     const add = vi.fn(async (_channel: string, pubkey: string) => {
@@ -13564,7 +13654,12 @@ it("Enter sends an outside person as a reference and never adds them, even twice
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: ["d".repeat(64)],
+      },
     ],
   };
   Object.assign(h.session, {
@@ -13636,7 +13731,12 @@ it("adds the outside people switched on together so they share one addition", as
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: ["d".repeat(64)],
+      },
     ],
   };
   Object.assign(h.session, {
@@ -13669,7 +13769,12 @@ it("adds only the outside person switched on and references the other", async ()
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: ["d".repeat(64)],
+      },
     ],
   };
   Object.assign(h.session, {
@@ -13727,7 +13832,12 @@ it.each([
     const list = {
       status: "ready",
       channels: [
-        { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+        {
+          id: "channel",
+          channelType: "stream",
+          description: "",
+          members: ["d".repeat(64)],
+        },
       ],
     };
     Object.assign(h.session, {
@@ -13808,7 +13918,12 @@ it("brings several agents in, then adds them together", async () => {
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: ["d".repeat(64)],
+      },
     ],
   };
   Object.assign(h.session, {
@@ -13848,7 +13963,12 @@ it.each(["retry", "unmount", "retarget", "disabled", "suspended"])(
     const list = {
       status: "ready",
       channels: [
-        { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+        {
+          id: "channel",
+          channelType: "stream",
+          description: "",
+          members: ["d".repeat(64)],
+        },
       ],
     };
     const add = vi.fn(async () => {
@@ -21865,7 +21985,12 @@ it("decides a settled outside agent like a chosen one", async () => {
   const list = {
     status: "ready",
     channels: [
-      { id: "channel", channelType: "stream", members: ["d".repeat(64)] },
+      {
+        id: "channel",
+        channelType: "stream",
+        description: "",
+        members: ["d".repeat(64)],
+      },
     ],
   };
   Object.assign(h.session, {

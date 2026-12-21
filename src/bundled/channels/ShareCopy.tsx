@@ -84,6 +84,7 @@ export function ShareCopy({
     if (!valid || sending.current) return;
     sending.current = true;
     setBusy(true);
+    let created = false;
     let queued = false;
     const active = () => alive.current && current();
     try {
@@ -98,8 +99,12 @@ export function ShareCopy({
       const channelId = await session.channelCreation.create({
         name: `Shared note · ${crypto.randomUUID().slice(0, 6)}`,
         visibility: "private",
-        labels: [FLAT_CHAT_LABEL],
+        // A relay without channel labels refuses a labeled create.
+        ...(session.channels.channelIdentity?.() === false
+          ? {}
+          : { labels: [FLAT_CHAT_LABEL] }),
       });
+      created = true;
       if (!active()) throw new Error("Connection changed.");
       const results = await Promise.allSettled(
         keys.map((key) => session.memberAdditions.add(channelId, key)),
@@ -126,7 +131,7 @@ export function ShareCopy({
         setError(
           queued
             ? "Message queued. Check delivery in the new chat."
-            : `No message sent. ${reason instanceof Error ? reason.message : "Couldn’t share."} Check for an empty chat before trying again.`,
+            : `No message sent. ${reason instanceof Error ? reason.message : "Couldn’t share."}${created ? " Check for an empty chat before trying again." : ""}`,
         );
     } finally {
       if (alive.current) setBusy(false);

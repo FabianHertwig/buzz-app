@@ -1,5 +1,6 @@
 import {
   draftAudience,
+  draftBaseline,
   widerAudienceThan,
   unverifiedAudience,
 } from "../solo/private-history";
@@ -790,13 +791,15 @@ function createQueue(session: RelaySession) {
           return;
         }
       }
-      const original = entry.message?.privateReaders;
+      const chat = session.channels
+        .list()
+        .channels.find((chat) => chat.id === entry.channelId);
+      // Earlier releases saved no audience, so what they queued needs a check.
+      const original =
+        entry.message &&
+        (entry.message.privateReaders ?? (draftBaseline(chat) && []));
       if (original) {
-        const current = draftAudience(
-          session.channels
-            .list()
-            .channels.find((chat) => chat.id === entry.channelId),
-        );
+        const current = draftAudience(chat);
         if (!current) throw new Error(unverifiedAudience);
         const allowed = requested.has(entry.id)
           ? (entry.warnedReaders ?? original)

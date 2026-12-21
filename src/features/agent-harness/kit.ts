@@ -28,7 +28,7 @@ import type {
   ConversationWake,
   Delivery,
 } from "../agents/service";
-import { soloChat } from "../agents/solo-chat";
+import { newChat, soloChat } from "../agents/solo-chat";
 import type { EventData } from "../relay/events";
 import type { RelayData } from "../relay/service";
 import { threadReference } from "../relay/thread-reference";
@@ -348,15 +348,16 @@ export function harnessKit(sources: Sources): HarnessKit {
           ? (shown.threads?.[contextRoot] ?? 0)
           : shown.seen;
       const owner = agent.owner;
-      // Only a Solo chat's Canvas is handed over.
+      // Only the Canvas of a Solo chat or the owner's New chat is handed over.
       const canvas = ready?.canvas;
-      const reading = solo
-        ? readProject(
-            canvas ? () => canvas(channelId, owner) : undefined,
-            // The plugin that manages the chat may say where its work happens.
-            worksElsewhere(undefined, agent.promptSections?.(channelId)),
-          )
-        : Promise.resolve(undefined);
+      const reading =
+        solo || newChat(sources.relay(agent.key), owner, channelId)
+          ? readProject(
+              canvas ? () => canvas(channelId, owner) : undefined,
+              // The plugin that manages the chat may say where its work happens.
+              worksElsewhere(undefined, agent.promptSections?.(channelId)),
+            )
+          : Promise.resolve(undefined);
       const threadRead = (thread || (resumed && !dm)) && !topLevel;
       let earlier: readonly EventData[] = [];
       if (ready && (thread || dm || topLevel || resumed))

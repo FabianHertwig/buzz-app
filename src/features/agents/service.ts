@@ -294,7 +294,7 @@ import {
   type Unfinished,
 } from "./store";
 import { isHuddleRoom } from "../huddle/lifecycle";
-import { flatChannel, soloChat } from "./solo-chat";
+import { flatChannel, newChat, soloChat } from "./solo-chat";
 import {
   addWritten,
   agentSender,
@@ -1954,6 +1954,11 @@ export class AgentsService extends Service implements Agents {
         ),
       flatChannel: (agent, channel) =>
         flatChannel(this.relay(agent.key), agent, channel),
+      ownChat: (agent, channel) => {
+        if (channel?.channelType === "solo") return true;
+        const session = this.connectionOf(agent)?.session;
+        return !!session && personalChat(channel, session);
+      },
       remembered: (key, slug, body) => this.coreMemory.wrote(key, slug, body),
       woke: (key, object, events) => {
         const at = Math.floor(Date.now() / 1000);
@@ -5669,6 +5674,8 @@ export class AgentsService extends Service implements Agents {
         ? undefined
         : this.conversationFolder(agent.key, conversation);
     const canvas = reads?.canvas?.bind(reads);
+    const ownChat =
+      solo || newChat(this.relay(agent.key), agent.owner, place.channelId);
     return {
       member: agent.key,
       plugins: this.turnInstructions(agent),
@@ -5692,9 +5699,9 @@ export class AgentsService extends Service implements Agents {
           ? { ownFolder: carried.workspace }
           : {}),
       },
-      solo,
+      ownChat,
       elsewhere: worksElsewhere(folder, sections),
-      ...(solo && canvas
+      ...(ownChat && canvas
         ? { canvas: () => canvas(place.channelId, agent.owner) }
         : {}),
       // The copy its turns start from: the host's, read once when none is kept.

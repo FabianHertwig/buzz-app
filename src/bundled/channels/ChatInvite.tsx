@@ -1,3 +1,4 @@
+import { currentVisibility } from "../../features/solo/labels";
 import { rememberPrivateHistory } from "../../features/solo/private-history";
 import { useRef, useState, useSyncExternalStore } from "react";
 import type { ComposerToolProps } from "../../features/conversation/contracts";
@@ -33,8 +34,7 @@ export function ChatInvite({
     status !== "ready" ||
     session.scope !== scope ||
     !channel?.members ||
-    !channel.visibility ||
-    channel.metadataCached ||
+    !currentVisibility(channel) ||
     !canShareSoloChat(session, channel)
   )
     return null;

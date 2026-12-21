@@ -1,6 +1,7 @@
 import { readView, writeView } from "../../shared/view-state";
 import type { RelaySession } from "../relay/session";
-import { currentVisibility } from "./labels";
+import { NEW_CHAT_LABEL } from "../relay/channel-labels";
+import { currentVisibility, FLAT_CHAT_LABEL } from "./labels";
 import type { ChannelSummary } from "../relay/contracts";
 
 export const unverifiedAudience =
@@ -9,16 +10,33 @@ export const unverifiedAudience =
 // The last private roster is a baseline for typing through a reconnect.
 // Only current metadata can authorize the actual send.
 export function draftBaseline(chat: ChannelSummary | undefined) {
-  if (!chat || chat.channelType === "dm") return;
+  if (!chat || chat.channelType === "dm" || unmarkedChannel(chat)) return;
   if (chat.visibility === "private") return chat.readers ?? chat.members ?? [];
-  if (chat.visibility === "public")
-    return currentVisibility(chat) === "public" ? ("public" as const) : [];
+  // Empty means unknown, which needs confirmation before it is sent.
+  return currentVisibility(chat) === "public" ? ("public" as const) : [];
+}
+
+/** NIP-29 lets a relay leave a public channel unmarked. Relays with chat
+ * labels mark every channel, so an unmarked chat is still unknown. */
+function unmarkedChannel(chat: ChannelSummary) {
+  return (
+    !chat.visibility &&
+    !chat.cached &&
+    !chat.metadataCached &&
+    !chat.metadataPending &&
+    // Set once the relay's metadata has arrived.
+    chat.description !== undefined &&
+    chat.channelType !== "solo" &&
+    !chat.labels?.includes(NEW_CHAT_LABEL) &&
+    !chat.labels?.includes(FLAT_CHAT_LABEL)
+  );
 }
 
 export function draftAudience(chat: ChannelSummary | undefined) {
   if (!chat || chat.channelType === "dm") return;
   const visibility = currentVisibility(chat);
-  if (visibility === "public") return "public" as const;
+  if (visibility === "public" || unmarkedChannel(chat))
+    return "public" as const;
   if (visibility === "private") return chat.readers ?? chat.members;
 }
 
@@ -64,6 +82,8 @@ export function privateHistory(
         identities.some((agent) => agent.pubkey === key)
       )
         return false;
+      const owner = session.profiles.owner?.(key);
+      if (owner) return owner !== session.viewer;
       const profile = session.profiles.snapshot().get(key);
       return profile && !profile.isAgent && !profile.nameIsFallback;
     }) ?? false

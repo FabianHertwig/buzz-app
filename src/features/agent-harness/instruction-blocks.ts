@@ -34,11 +34,11 @@ export type InstructionSources = Readonly<{
   sections: SectionChoices;
   /** What its base instructions' variant sections are picked by here. */
   facts: Facts;
-  /** A Solo chat, whose turns carry its Canvas. */
-  solo: boolean;
+  /** A Solo chat or the owner's New chat, whose turns carry its Canvas. */
+  ownChat: boolean;
   /** The chat's work happens elsewhere (`worksElsewhere`). */
   elsewhere: boolean;
-  /** Reads the Solo chat's Canvas as its turns do; absent when there is no
+  /** Reads the chat's Canvas as its turns do; absent when there is no
    * Canvas to read. */
   canvas?: (() => Promise<OwnerCanvas | undefined>) | undefined;
   /** Reads its `core` memory as its turns do: the text, null for none, or
@@ -75,7 +75,7 @@ export type ChangedSection = Readonly<{ id: string; title: string }>;
 export type InstructionBlocks = Readonly<{
   /** The populated blocks, in the order the agent's prompt carries them. */
   blocks: readonly InstructionBlock[];
-  /** A Solo chat: its turns carry its Canvas when it has one. */
+  /** A Solo chat or the owner's New chat: its turns carry its Canvas when it has one. */
   solo: boolean;
   /** Whether its Canvas is known: false while it is read, and when it could
    * not be read in time. */
@@ -105,7 +105,7 @@ export function instructionBlocks(
   memory?: string | null,
 ): InstructionBlocks {
   const blocks: InstructionBlock[] = [];
-  if (sources.solo && canvas?.content.trim())
+  if (sources.ownChat && canvas?.content.trim())
     blocks.push({
       kind: "canvas",
       text: canvas.content.trim(),
@@ -166,8 +166,8 @@ export function instructionBlocks(
   );
   return {
     blocks,
-    solo: sources.solo,
-    canvasKnown: !sources.solo || canvas !== undefined,
+    solo: sources.ownChat,
+    canvasKnown: !sources.ownChat || canvas !== undefined,
     memory,
     base: {
       owner,
@@ -189,7 +189,7 @@ export const attachedCount = ({ blocks, base }: InstructionBlocks) =>
 export async function readInstructionCanvas(
   sources: InstructionSources,
 ): Promise<OwnerCanvas | null | undefined> {
-  if (!sources.solo || !sources.canvas) return null;
+  if (!sources.ownChat || !sources.canvas) return null;
   const read = await readCanvas(sources.canvas);
   return read && (read.text ?? null);
 }

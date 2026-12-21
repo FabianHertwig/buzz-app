@@ -35,6 +35,46 @@ function connection(
   return { snapshot: () => state } as unknown as RelayData;
 }
 
+it("names the owner's New chat, never someone else's", async () => {
+  for (const creator of [owner, first]) {
+    const save = vi.fn(async () => {});
+    const relay = connection(() => ({
+      status: "ready",
+      viewer: owner,
+      session: {
+        channels: {
+          list: () => ({
+            status: "ready",
+            channels: [
+              {
+                id: "chat",
+                channelType: "stream",
+                labels: ["buzz.chat"],
+                creator,
+              },
+            ],
+          }),
+        },
+        read: async () => [event],
+        profiles: { snapshot: () => new Map() },
+        agentChoices: { snapshot: () => ({ identities: [] }) },
+        channelDetails: {
+          available: true,
+          load: async () => ({
+            name: event.content,
+            canEdit: true,
+            channelId: "chat",
+            version: "v1",
+          }),
+          save,
+        },
+      },
+    }));
+    await nameSoloChat(relay, owner, first, event, "A useful title");
+    expect(save).toHaveBeenCalledTimes(creator === owner ? 1 : 0);
+  }
+});
+
 it("only the first tagged agent names an unchanged new Berd chat, once", async () => {
   let name = event.content;
   const save = vi.fn(async (_base, draft) => {

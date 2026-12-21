@@ -67,7 +67,7 @@ import {
   existingFolder,
   startingFolder,
 } from "../../features/agents/conversation-folders";
-import { soloChat } from "../../features/agents/solo-chat";
+import { newChat, soloChat } from "../../features/agents/solo-chat";
 import { sessionPrompts } from "../../features/agents/session-prompts";
 import { localStore, type AgentStore } from "../../features/agents/store";
 import type { Host } from "../../features/host/service";
@@ -609,7 +609,7 @@ export class AcpRuntime {
           key,
           from,
           unpaid,
-          solo,
+          solo || newChat(this.relay(agent.key), agent.owner, channel),
           resumed,
           pinned,
         );
@@ -828,7 +828,7 @@ export class AcpRuntime {
     key: string,
     from: Mark,
     owed: readonly string[] = [],
-    solo = topLevel,
+    ownChat = topLevel,
     resumed = false,
     pinned?: Snap,
   ) {
@@ -843,9 +843,9 @@ export class AcpRuntime {
     // The conversation it was admitted to, not the scope as it is now.
     const scope: Scope = key === channelId ? "channel" : "thread";
     const fresh = from.at === FRESH.at;
-    // Read alongside the conversation: only a Solo chat's Canvas is handed over.
+    // Read alongside the conversation: only the owner's chats hand over a Canvas.
     const owner = this.agents.get(self)?.handle?.owner;
-    const reading = solo
+    const reading = ownChat
       ? readProject(
           session && owner
             ? () =>

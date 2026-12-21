@@ -1,7 +1,7 @@
 import type { ChannelSummary } from "../../features/relay/contracts";
 import {
-  personalChat,
   onlyOwnAgents,
+  ownNewChat,
   type ChatSession,
 } from "../../features/solo/labels";
 import {
@@ -54,14 +54,17 @@ export function sidebarPlacement(
 ) {
   if (channel.channelType === "dm") return "dms";
   if (channel.visibility === "public") return "channels";
+  // Retained access is enough to keep a row where it was while it reconnects.
+  const personal =
+    !!session && onlyOwnAgents(channel, session, channel.visibility);
   if (channel.channelType === "solo") {
     if (!session) return "solo";
     if (channel.creator && channel.creator !== session.viewer)
       return "channels";
     if (!channel.members?.length && !channel.visibility) return "solo";
-    return onlyOwnAgents(channel, session) ? "solo" : "channels";
+    return personal ? "solo" : "channels";
   }
-  return session && personalChat(channel, session) ? "solo" : "channels";
+  return personal && ownNewChat(channel, session.viewer) ? "solo" : "channels";
 }
 
 export function contributedSidebarSectionKey(key: string) {

@@ -216,7 +216,11 @@ function ChannelGeneralAccessEditor({
     if (!known && signal && !signal.aborted) void load(signal);
   }, [known, load]);
   const shown = summary ?? base;
-  const restricted = !!privateHistory && shown?.visibility === "private";
+  // The relay can know of readers this device never saw.
+  const [refused, setRefused] = useState<string>();
+  const restricted =
+    (!!privateHistory || refused === channelId) &&
+    shown?.visibility === "private";
   const locked = loading || pending || !!attempt || !shown?.canEdit;
   const solo = soloLabels(shown?.labels);
   const place = policy?.subject ?? (solo ? "chat" : "channel");
@@ -293,6 +297,7 @@ function ChannelGeneralAccessEditor({
           reason instanceof Error ? reason.message : String(reason);
         if (privacyScope && /cannot be made open/i.test(detail)) {
           rememberPrivateHistory(privacyScope, channelId);
+          setRefused(channelId);
           setError(HISTORY_WARNING);
         } else setError(detail);
       }
@@ -399,7 +404,7 @@ function ChannelGeneralAccessEditor({
             />
           </div>
         </div>
-        {restricted && shown?.canEdit && (
+        {restricted && shown?.canEdit && error !== HISTORY_WARNING && (
           <p className="text-caption text-subtle">{HISTORY_WARNING}</p>
         )}
         {choice && base && (

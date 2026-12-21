@@ -1,4 +1,5 @@
 import type { RelayData } from "../relay/service";
+import { ownNewChat } from "../solo/labels";
 
 /** Whether a native agent's mention continues a Solo chat: one
  * channel-scoped conversation that posts at channel top level. The channel's
@@ -54,4 +55,21 @@ export function flatChannel(
     channels.list().channels.find(({ id }) => id === channelId)
   )?.channelType;
   return kind ? kind === "solo" : undefined;
+}
+
+/** Whether `owner` made this private-by-default New chat, so its Canvas holds
+ * their instructions for its agents. Unlike a Solo chat it can have threads:
+ * this never decides where a turn posts. */
+export function newChat(
+  relay: RelayData | undefined,
+  owner: string,
+  channelId: string,
+) {
+  const snapshot = relay?.snapshot();
+  if (snapshot?.status !== "ready") return false;
+  const { channels } = snapshot.session;
+  const channel =
+    channels.get?.(channelId) ??
+    channels.list().channels.find(({ id }) => id === channelId);
+  return !!channel && ownNewChat(channel, owner);
 }

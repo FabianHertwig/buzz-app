@@ -103,6 +103,31 @@ async function select(
   await user.click(await screen.findByRole("option", { name: option }));
   return control;
 }
+it("stops offering wider access once the relay refuses it for past readers", async () => {
+  const h = harness();
+  const user = userEvent.setup();
+  h.load.mockResolvedValue({ ...base, visibility: "private" });
+  h.save.mockRejectedValue(new Error("channel cannot be made open"));
+  render(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      privacyScope="scope"
+    />,
+  );
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  await select(user, "General access", "Public");
+  await user.click(
+    await screen.findByRole("button", { name: "Change access" }),
+  );
+  expect(await screen.findByText(/can’t be made public/)).toBeVisible();
+  await user.click(screen.getByRole("combobox", { name: "General access" }));
+  expect(await screen.findByRole("option", { name: "Public" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+});
+
 it("reviews fresh details before restoring privacy after a title update", async () => {
   const h = harness();
   const user = userEvent.setup();

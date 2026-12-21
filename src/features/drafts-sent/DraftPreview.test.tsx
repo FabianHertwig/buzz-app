@@ -161,6 +161,7 @@ function fixture(
             ["t", "stream"],
             ["t", SOLO_LABEL],
             ["P", viewer.pubkey],
+            ["private"],
           ]),
           roster(relayKey, "solo", [viewer.pubkey, agent.pubkey], 10),
           profile(agent, { name: "Honey", is_agent: true }),
@@ -1040,6 +1041,7 @@ it("retires a queued Solo send whose failed cleanup is retried after the queue p
     typedDraft(
       mentionDraft({
         text: "@Honey Follow up",
+        privateReaders: [h.session.viewer ?? "", h.agent.pubkey],
         recipients: [
           { pubkey: h.agent.pubkey, name: "Honey", start: 0, end: 6 },
         ],

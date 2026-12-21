@@ -506,7 +506,13 @@ it("follows access changes without overriding a workspace or Favorites", () => {
     "channels",
   );
   expect(home({ ...chat, labels: [] })).toBe("channels");
-  expect(home({ ...chat, metadataPending: true })).toBe("channels");
+  // It stays put while a reconnect checks its access again.
+  for (const stale of [
+    { cached: true },
+    { metadataCached: true },
+    { metadataPending: true },
+  ] as const)
+    expect(home({ ...chat, ...stale })).toBe("solo");
   const shared = { ...chat, visibility: "public" as const };
   expect(home(shared)).toBe("channels");
   for (const item of [chat, shared]) {

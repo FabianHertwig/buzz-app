@@ -395,7 +395,7 @@ export function useInstructionBlocks(
       if (entry.sources === "remote") continue;
       const read = entry.sources;
       readInto(memories, read.member, true, () => readInstructionMemory(read));
-      if (read.solo)
+      if (read.ownChat)
         readInto(
           canvases,
           placeKey(entry.pubkey, { channelId, ...(root && { root }) }),
