@@ -90,6 +90,51 @@ export function ianaTimeZone(timeZone: string) {
     resolved === timeZone || resolved.toLowerCase() !== timeZone.toLowerCase()
   );
 }
+/** The most common real zone for each offset IANA has no fixed-offset name
+ * for, one without daylight saving where there is one. -03:30, +10:30 and
+ * +12:45 have none, so a timer moved to St John's, Lord Howe or Chatham
+ * runs 30 minutes or an hour later for part of each year. */
+const PART_HOUR_ZONES: Readonly<Record<string, string>> = {
+  "-09:30": "Pacific/Marquesas",
+  "-03:30": "America/St_Johns",
+  "+03:30": "Asia/Tehran",
+  "+04:30": "Asia/Kabul",
+  "+05:30": "Asia/Kolkata",
+  "+05:45": "Asia/Kathmandu",
+  "+06:30": "Asia/Yangon",
+  "+08:45": "Australia/Eucla",
+  "+09:30": "Australia/Darwin",
+  "+10:30": "Australia/Lord_Howe",
+  "+12:45": "Pacific/Chatham",
+};
+/** `timeZone`, one Intl accepts, as the IANA name the relay requires
+ * (`ianaTimeZone`): a name in any case becomes the name Intl resolves it to,
+ * a whole-hour offset its `Etc/GMT` name (whose sign IANA flips), and any
+ * other offset the most common real zone with it, else the nearest whole
+ * hour. Throws for any other value, so nothing moves to a zone that runs at
+ * other times. */
+export function relayTimeZone(timeZone: string): string {
+  if (ianaTimeZone(timeZone)) return timeZone;
+  const resolved = format(timeZone).resolvedOptions().timeZone;
+  const offset = /^([+-])(\d\d):(\d\d)$/.exec(resolved);
+  if (!offset) {
+    if (ianaTimeZone(resolved)) return resolved;
+    throw new Error(`The time zone ${timeZone} has no IANA name`);
+  }
+  const known = PART_HOUR_ZONES[resolved];
+  if (known) return known;
+  const [, sign, hours, minutes] = offset;
+  const hour = Math.min(
+    14,
+    Math.max(
+      -12,
+      (sign === "-" ? -1 : 1) *
+        Math.round(Number(hours) + Number(minutes) / 60),
+    ),
+  );
+  if (hour === 0) return "UTC";
+  return `Etc/GMT${hour > 0 ? "-" : "+"}${Math.abs(hour)}`;
+}
 export const validTime = (time: string) => TIME.test(time);
 
 /** The first occurrence strictly after `after` (Unix seconds). */

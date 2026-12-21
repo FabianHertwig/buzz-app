@@ -1912,6 +1912,50 @@ const deviceHere = () => ({
   },
 });
 
+it("moves a local calendar timer in the IANA zone the community takes, running at the same times", async () => {
+  vi.useFakeTimers({ now: 1_000_000_000 });
+  const calendar = (time_zone: string) => ({
+    type: "timer",
+    interest_id: "default",
+    prompt: "tick",
+    enabled: true,
+    schedule: { time: "09:00", time_zone },
+    armed_at: 1_000_000,
+    max_occurrences: null,
+    expires_at: null,
+  });
+  const f = await relayAttentionSetup({
+    device: {
+      ...deviceHere(),
+      "watch/offset": {
+        slug: "watch/offset",
+        value: calendar("+05:30"),
+        modifiedAt: 1,
+      },
+      "watch/loose": {
+        slug: "watch/loose",
+        value: calendar("us/eastern"),
+        modifiedAt: 1,
+      },
+    },
+  });
+  await vi.advanceTimersByTimeAsync(5_000);
+  await expect(f.service.migrateAttention(bot)).resolves.toMatchObject({
+    migrated: true,
+  });
+  const zone = (slug: string) =>
+    (
+      f.service.find(bot)?.attention[slug]?.value as
+        | { schedule?: { time_zone?: string } }
+        | undefined
+    )?.schedule?.time_zone;
+  expect([zone("watch/offset"), zone("watch/loose")]).toEqual([
+    "Asia/Kolkata",
+    "America/New_York",
+  ]);
+  expect(f.roster()).toEqual([viewer, bot]);
+});
+
 it("moves a local agent's attention by itself once startup is over, once per connection", async () => {
   const f = await relayAttentionSetup({ device: deviceHere() });
   await settle();

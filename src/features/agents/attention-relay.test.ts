@@ -1,7 +1,7 @@
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
 import { describe, expect, it, vi } from "vitest";
 import type { RelayEvent } from "../relay/events";
-import { OBJECT_LIMIT, type AttentionValue } from "./attention";
+import { OBJECT_LIMIT, zoneProblem, type AttentionValue } from "./attention";
 import { AttentionError } from "./attention-objects";
 import {
   ATTENTION_TYPE,
@@ -19,6 +19,7 @@ import {
   publishChanges,
   readOnce,
   relayAttention,
+  relayZones,
   revision,
   type AttentionSet,
   type Revision,
@@ -618,6 +619,45 @@ describe("one writer revision", () => {
     ]);
     await expect(alias).rejects.toThrow(/IANA time zone name/);
     expect(r.sent).toHaveLength(0);
+  });
+
+  it("maps each calendar timer's local zone to an IANA name that runs at the same times", () => {
+    const at = (time_zone: string) => ({
+      slug: `watch/${time_zone}`,
+      value: {
+        ...timer,
+        interval_secs: undefined,
+        schedule: { time: "09:00", time_zone },
+      } as AttentionValue,
+      modifiedAt: 1,
+    });
+    const zones = {
+      "America/New_York": "America/New_York",
+      "america/new_york": "America/New_York",
+      "us/eastern": "America/New_York",
+      utc: "UTC",
+      "-08": "Etc/GMT+8",
+      "+0300": "Etc/GMT-3",
+      "+00:00": "UTC",
+      "+05:30": "Asia/Kolkata",
+      "+05:45": "Asia/Kathmandu",
+      "+07:20": "Etc/GMT-7",
+    };
+    const local = Object.fromEntries(
+      Object.keys(zones).map((zone) => [`watch/${zone}`, at(zone)]),
+    );
+    const mapped = relayZones(local);
+    for (const [zone, iana] of Object.entries(zones)) {
+      const value = mapped[`watch/${zone}`]?.value;
+      expect([
+        zone,
+        (value as { schedule: { time_zone: string } }).schedule.time_zone,
+      ]).toEqual([zone, iana]);
+      expect(zoneProblem(value)).toBeUndefined();
+    }
+    // Nothing to map: the same record.
+    const iana = { "watch/x": at("Australia/Hobart") };
+    expect(relayZones(iana)).toBe(iana);
   });
 
   it("writes a calendar timer as v2 and every other value as v1", async () => {

@@ -9,6 +9,7 @@ import {
   ATTENTION_SCHEMA,
   ATTENTION_SCHEMA_V2,
   attentionSchema,
+  isCalendarTimer,
   OBJECT_LIMIT,
   zoneProblem,
   type AttentionObject,
@@ -31,6 +32,7 @@ import {
 import { unconfirmedAgentEvent } from "./native";
 import { AttentionError, canonical } from "./attention-objects";
 import { setAttention, type AgentRecord, type SkippedObject } from "./store";
+import { relayTimeZone, type CalendarSchedule } from "./calendar";
 import type { ConfigChannel } from "./config-channels";
 import type { RelayEvent } from "../relay/events";
 import type { RelayWriter } from "../relay/transport";
@@ -694,6 +696,33 @@ export function stagingWrites(
       ...found.skipped,
     ]),
   ]);
+}
+
+/** `attention` with each calendar timer's zone as the IANA name the relay
+ * requires (NIP-AP): a local timer may hold any zone Intl accepts, such as
+ * an offset or a name in another case, and runs at the same times after. */
+export function relayZones(
+  attention: AgentRecord["attention"],
+): AgentRecord["attention"] {
+  let changed = false;
+  const mapped = Object.fromEntries(
+    Object.entries(attention).map(([slug, object]) => {
+      if (!isCalendarTimer(object.value)) return [slug, object];
+      const schedule = (object.value as { schedule: CalendarSchedule })
+        .schedule;
+      const time_zone = relayTimeZone(schedule.time_zone);
+      if (time_zone === schedule.time_zone) return [slug, object];
+      changed = true;
+      return [
+        slug,
+        {
+          ...object,
+          value: { ...object.value, schedule: { ...schedule, time_zone } },
+        },
+      ];
+    }),
+  );
+  return changed ? mapped : attention;
 }
 
 /** The writes for `slugs`, each to its value in `attention` or a removal,
