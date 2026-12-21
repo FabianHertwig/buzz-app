@@ -16,6 +16,7 @@ import type { ChannelList } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import { createProfileDirectory } from "../../features/relay/profile-directory";
+import { createEmojiDirectory } from "../../features/relay/emoji-directory";
 import { keypair, profile, signed } from "../../features/relay/testing";
 import type { RelayEvent } from "../../features/relay/events";
 import { createAgentLibrary } from "../../features/agents/library";
@@ -44,7 +45,9 @@ function mount(
   initialYaml = fixtureYaml,
   owner = fixtureViewer,
   save = true,
-  identity: Partial<Pick<RelaySession, "profiles" | "names" | "media">> = {},
+  identity: Partial<
+    Pick<RelaySession, "profiles" | "names" | "media" | "emoji">
+  > = {},
 ) {
   const fixture = createWorkflowFixture(identity.profiles);
   fixture.definitions.update({
@@ -255,6 +258,59 @@ it("loads a remote owner picture through the session's media path, never the raw
     profiles.dispose();
   }
 });
+
+it.each([
+  [":Stamp:", "media:emoji:https://relay.test/stamp.png"],
+  [":missing:", undefined],
+])(
+  "draws a custom reaction trigger %s as community emoji, never shortcode text",
+  async (emoji, src) => {
+    const emojiDirectory = createEmojiDirectory({
+      read: async () => [
+        signed(keypair(), {
+          kind: 30030,
+          created_at: 1,
+          content: "",
+          tags: [
+            ["d", "buzz:custom-emoji"],
+            ["emoji", "stamp", "https://relay.test/stamp.png"],
+          ],
+        }),
+      ],
+    });
+    try {
+      mount(
+        fixtureYaml.replace(
+          "on: message_posted",
+          `on: reaction_added\n  emoji: "${emoji}"`,
+        ),
+        fixtureViewer,
+        true,
+        {
+          emoji: emojiDirectory.queries,
+          media: (url, size) => `media:${size}:${url}`,
+        },
+      );
+      const card = await screen.findByRole("button", {
+        name: /^Open Message helper:/,
+      });
+      await waitFor(() =>
+        expect(card.querySelector("img[alt^=':']")?.getAttribute("src")).toBe(
+          src,
+        ),
+      );
+      fireEvent.click(card);
+      const detail = screen.getByRole("region", { name: "Workflow details" });
+      expect(detail.querySelector("img[alt^=':']")?.getAttribute("src")).toBe(
+        src,
+      );
+      expect(screen.queryByText(emoji, { exact: false })).toBeNull();
+    } finally {
+      cleanup();
+      emojiDirectory.dispose();
+    }
+  },
+);
 
 it.each(["{}", "malformed JSON"])(
   "uses an abbreviated public key for a nameless profile: %s",
