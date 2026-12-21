@@ -260,6 +260,7 @@ function fixture(visits?: boolean, previewHistory = false) {
     false;
   let close: (target: PageTabTarget) => boolean = () => false;
   let isOpen: (target: PageTabTarget) => boolean = () => false;
+  const returns = new Set<() => void>();
   const openers = new Set<typeof open>();
   // What a message link's Open link calls for a thread in another channel.
   let link: (channelId: string, rootId: string) => boolean = () => false;
@@ -289,6 +290,7 @@ function fixture(visits?: boolean, previewHistory = false) {
         close = closer;
         isOpen = opened;
         openers.add(next);
+        if (showPage) returns.add(showPage);
         return (
           <>
             <p>Chat list</p>
@@ -307,6 +309,7 @@ function fixture(visits?: boolean, previewHistory = false) {
     host,
     session,
     openers,
+    returns,
     history,
     archiveAlpha() {
       list = {
@@ -432,6 +435,41 @@ it.each(["Return to list", "Close alpha tab"])(
   },
 );
 
+it("keeps focus on the list when the remaining side tab becomes selected", () => {
+  const page = fixture(false, true);
+  page.open({ channelId: "beta" }, { keep: true });
+  page.open({ channelId: "alpha" });
+  const button = screen.getByRole("button", { name: "Return to list" });
+  button.focus();
+  fireEvent.click(button);
+  expect(side()).toEqual(["beta"]);
+  expect(button).toHaveFocus();
+  expect(page.returns.size).toBe(1);
+});
+
+it.each(["archive", "close", "return", "X"])(
+  "keeps a linked thread after removing its preview via %s",
+  (action) => {
+    setThreadPlacementPreference("side");
+    const page = fixture(false, true);
+    const target = { channelId: "alpha", threadId: "root" };
+    expect(page.open(target)).toBe(true);
+    const show = () =>
+      fireEvent.click(screen.getByRole("button", { name: "Return to list" }));
+    if (action === "archive") page.archiveAlpha();
+    else if (action === "close") page.close(target);
+    else if (action === "return") show();
+    else
+      fireEvent.click(
+        screen.getByRole("button", { name: /Close Root text tab/i }),
+      );
+    expect(page.isOpen(target)).toBe(false);
+    expect(page.link("alpha", "root")).toBe(true);
+    show();
+    expect(page.isOpen(target)).toBe(true);
+  },
+);
+
 it("keeps earlier targets until an explicit tab close", () => {
   const page = fixture(false, true);
   page.open({ channelId: "beta" });
@@ -482,6 +520,12 @@ it("opens a thread moved to the main pane where it is", () => {
   expect(tabs("Switchboard tabs")).toEqual(["Switchboard", "Root text"]);
   expect(page.open({ channelId: "alpha", threadId: "root" })).toBe(true);
   expect(tabs("Switchboard tabs")).toEqual(["Switchboard", "Root text"]);
+  const [showPage] = page.returns;
+  if (!showPage) throw new Error("Missing showPage callback");
+  act(showPage);
+  expect(screen.getByText("Chat list")).toBeVisible();
+  expect(tabs("Switchboard tabs")).toEqual(["Switchboard", "Root text"]);
+  expect(page.returns.size).toBe(1);
   // The next plain open does not replace it.
   expect(page.open({ channelId: "beta" })).toBe(true);
   expect(tabs("Switchboard tabs")).toEqual(["Switchboard", "Root text"]);

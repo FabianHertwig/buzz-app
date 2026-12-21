@@ -1080,7 +1080,8 @@ export type PageTabsProps = {
   ): ReactNode;
   /** Drop a replaceable side preview when its channel is archived. */
   dismissArchivedPreview?: boolean;
-  /** Explicit tab closes, excluding passive replacement by another preview. */
+  /** Check targets synchronously during an explicit tab close. Programmatic
+   * closes, preview replacement, page return and archive do not notify. */
   onDismissTabs?(closed: (target: PageTabTarget) => boolean): void;
   /** `false` keeps showing a tab out of its channel visit, so the page decides
    * what is read; tabs visit as Channels tabs do by default. */

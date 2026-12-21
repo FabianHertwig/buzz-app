@@ -331,7 +331,13 @@ export function PageTabs({
     };
   }, []);
   const fallbackFocus = useRef<HTMLDivElement>(null);
+  // A link can reopen the same tab ID without going through the page opener.
+  function forgetPreview(tab: ConversationTab) {
+    const page = previews.get(session);
+    if (page?.get(id) === tab.id) page.delete(id);
+  }
   function dismissed(tabs: readonly ConversationTab[]) {
+    tabs.forEach(forgetPreview);
     onDismissTabs?.((target) => {
       const tab = tabOf(target);
       return !!tab && tabs.includes(tab);
@@ -351,16 +357,19 @@ export function PageTabs({
         ),
     );
   useLayoutEffect(() => {
-    if (retired)
+    if (retired) {
+      forgetPreview(retired);
       tabState.setTabs((tabs) => tabs.filter((tab) => tab !== retired));
+    }
   });
+  const visibleTabs = retired
+    ? tabState.tabs.filter((tab) => tab !== retired)
+    : tabState.tabs;
   const secondary = useConversationTabs({
     onCloseConversation: (tab) => dismissed([tab]),
     onCloseThread: (tab) => dismissed([tab]),
     onCloseTabs: dismissed,
-    state: retired
-      ? { ...tabState, tabs: tabState.tabs.filter((tab) => tab !== retired) }
-      : tabState,
+    state: retired ? { ...tabState, tabs: visibleTabs } : tabState,
     relay: host.relay,
     session,
     panels: host.panels,
@@ -494,8 +503,8 @@ export function PageTabs({
   });
   // A thread opened at a reply keeps its tab once its root resolves.
   const tabOf = ({ channelId, threadId }: PageTabTarget) =>
-    (threadId && threadTab(tabState.tabs, channelId, threadId)) ||
-    tabState.tabs.find(
+    (threadId && threadTab(visibleTabs, channelId, threadId)) ||
+    visibleTabs.find(
       (item) =>
         item.id ===
         (threadId
@@ -503,20 +512,25 @@ export function PageTabs({
           : `conversation:${channelId}`),
     );
   const isOpen = (target: PageTabTarget) => !!tabOf(target);
-  const showPage = () => {
-    revealPage();
-    const preview = previews.get(session)?.get(id);
-    if (preview)
-      tabState.setTabs((tabs) =>
-        tabs.filter((tab) => tab.id !== preview || tabPane(tab) === "main"),
-      );
-  };
+  const showing = useRef<() => void>(() => {});
+  const showPage = useCallback(() => showing.current(), []);
   useLayoutEffect(() => {
+    showing.current = () => {
+      if (!mounted.current) return;
+      revealPage();
+      const preview = previews.get(session)?.get(id);
+      const tab = preview && visibleTabs.find((item) => item.id === preview);
+      if (tab && tabPane(tab) === "side") removeTab(tab);
+    };
+    function removeTab(tab: ConversationTab) {
+      forgetPreview(tab);
+      tabState.setTabs((tabs) => tabs.filter((item) => item.id !== tab.id));
+      setCloses(committedCloses.current + 1);
+    }
     closing.current = (target) => {
       const tab = tabOf(target);
       if (!mounted.current || !tab) return false;
-      tabState.setTabs((tabs) => tabs.filter((item) => item.id !== tab.id));
-      setCloses(committedCloses.current + 1);
+      removeTab(tab);
       return true;
     };
     opening.current = (
