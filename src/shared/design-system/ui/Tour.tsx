@@ -21,8 +21,10 @@ export type TourPage = {
   id: string;
   title: string;
   description?: ReactNode;
-  /** Decorative illustration, usually a Schematic scene. Hidden from assistive tech. */
-  visual: ReactNode;
+  /** Decorative illustration, usually a Schematic scene. Hidden from assistive
+   * tech. Without one, the page is its words and answers alone, as where
+   * there's no room for a picture. */
+  visual?: ReactNode;
 };
 
 type TourProps = {
@@ -160,44 +162,51 @@ export function Tour({
           if (event.key === "ArrowLeft") go(index - 1);
         }}
       >
-        <div ref={tour} data-buzz-ui="" className="buzz-tour">
+        <div
+          ref={tour}
+          data-buzz-ui=""
+          className="buzz-tour"
+          data-pictureless={page.visual == null ? "" : undefined}
+        >
           <span id={labelId} className="sr-only">
             {label}
           </span>
-          <div
-            className="buzz-tour-stage"
-            data-backdrop={backdrop ? "" : undefined}
-            aria-hidden="true"
-          >
-            {/* The backdrop sits outside the per-page key, so it plays on
+          {page.visual != null && (
+            <div
+              className="buzz-tour-stage"
+              data-backdrop={backdrop ? "" : undefined}
+              aria-hidden="true"
+            >
+              {/* The backdrop sits outside the per-page key, so it plays on
                 through page changes instead of restarting. */}
-            {backdrop && (
-              <video
-                className="buzz-tour-backdrop"
-                src={backdrop.src}
-                poster={backdrop.poster}
-                autoPlay={!reducedMotion}
-                loop
-                muted
-                playsInline
-                disablePictureInPicture
-                preload={reducedMotion ? "none" : "auto"}
-                tabIndex={-1}
-              />
-            )}
-            {/* A fresh scene per page restarts its loop, so the fade stays in
+              {backdrop && (
+                <video
+                  className="buzz-tour-backdrop"
+                  src={backdrop.src}
+                  poster={backdrop.poster}
+                  autoPlay={!reducedMotion}
+                  loop
+                  muted
+                  playsInline
+                  disablePictureInPicture
+                  preload={reducedMotion ? "none" : "auto"}
+                  tabIndex={-1}
+                />
+              )}
+              {/* A fresh scene per page restarts its loop, so the fade stays in
                 step with the motion instead of carrying over mid-loop. */}
-            <div key={page.id} className="buzz-tour-visual">
-              {page.visual}
+              <div key={page.id} className="buzz-tour-visual">
+                {page.visual}
+              </div>
             </div>
-          </div>
+          )}
           <span className="buzz-tour-close">
             {/* Over the backdrop video, Close takes the glass used over media
                 so it reads on any frame. */}
             <IconButton
               aria-label="Close"
               icon={<XIcon />}
-              variant={backdrop ? "media" : "ghost"}
+              variant={backdrop && page.visual != null ? "media" : "ghost"}
               size="xs"
               onClick={() => onDismiss("dismissed")}
             />
@@ -238,38 +247,47 @@ export function Tour({
               </Button>
             </div>
           )}
-          <div className="buzz-tour-footer">
-            {pages.length > 1 ? (
-              <span className="buzz-tour-dots" aria-hidden="true">
-                {pages.map((item, position) => (
-                  <span
-                    key={item.id}
-                    className="buzz-tour-dot"
-                    data-active={position === index ? "" : undefined}
-                  />
-                ))}
+          {/* A one-page choice has no steps to count or go back to. */}
+          {!(choice && pages.length === 1) && (
+            <div className="buzz-tour-footer">
+              {pages.length > 1 ? (
+                <span className="buzz-tour-dots" aria-hidden="true">
+                  {pages.map((item, position) => (
+                    <span
+                      key={item.id}
+                      className="buzz-tour-dot"
+                      data-active={position === index ? "" : undefined}
+                    />
+                  ))}
+                </span>
+              ) : (
+                <span />
+              )}
+              <span className="buzz-tour-actions">
+                {index > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => go(index - 1)}
+                  >
+                    Back
+                  </Button>
+                )}
+                {!choice && (
+                  <Button
+                    ref={forward}
+                    variant="prominent"
+                    size="sm"
+                    onClick={() =>
+                      last ? onDismiss("finished") : go(index + 1)
+                    }
+                  >
+                    {last ? finishLabel : "Next"}
+                  </Button>
+                )}
               </span>
-            ) : (
-              <span />
-            )}
-            <span className="buzz-tour-actions">
-              {index > 0 && (
-                <Button variant="ghost" size="sm" onClick={() => go(index - 1)}>
-                  Back
-                </Button>
-              )}
-              {!choice && (
-                <Button
-                  ref={forward}
-                  variant="prominent"
-                  size="sm"
-                  onClick={() => (last ? onDismiss("finished") : go(index + 1))}
-                >
-                  {last ? finishLabel : "Next"}
-                </Button>
-              )}
-            </span>
-          </div>
+            </div>
+          )}
         </div>
       </PopoverPopup>
     </PopoverRoot>

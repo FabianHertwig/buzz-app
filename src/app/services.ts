@@ -92,6 +92,7 @@ import { BrowserService } from "../features/browser/service";
 import { PagesService } from "../features/pages/service";
 import { SeenService } from "../features/seen/service";
 import { ToursService } from "../features/tours/service";
+import { clearKeepsAgentsTourKey } from "../features/messages/keep-agents-preference";
 import { SoloNavigationService } from "../features/channel-navigation/solo-navigation";
 import { SidebarRowsService } from "../features/channel-navigation/sidebar-rows-service";
 import { SidebarSectionsService } from "../features/channel-navigation/sidebar-sections-service";
@@ -238,7 +239,8 @@ export function createServices() {
       ? (viewer, marks) => invoke<string[]>("seen_merge", { viewer, marks })
       : undefined,
   );
-  new ToursService(ctx, seen, identity);
+  const tours = new ToursService(ctx, seen, identity);
+  tours.declare({ key: clearKeepsAgentsTourKey, kind: "whats-new" });
   ctx.provide("communityReader", {
     snapshot: communities.snapshot,
     subscribe: communities.subscribe,

@@ -49,6 +49,10 @@
     outline: 2px solid var(--border-focus);
     outline-offset: 2px;
   }
+  /* Without a picture, Close sits beside the title instead of over it. */
+  .buzz-tour[data-pictureless] .buzz-tour-copy {
+    padding-inline-end: var(--space-8);
+  }
   .buzz-tour-copy .buzz-popover-description {
     margin-block-start: var(--space-1);
   }

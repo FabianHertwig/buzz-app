@@ -6,6 +6,7 @@ import { emoticonSetting } from "../features/messages/emoticon-preference";
 import { detailsDisplaySetting } from "../features/messages/details-preference";
 import { followUpBehaviorSetting } from "../features/messages/follow-up-preference";
 import { rememberAgentsSetting } from "../features/messages/mention-preferences";
+import { keepAgentsSetting } from "../features/messages/keep-agents-preference";
 import { smoothWheelSetting } from "../features/messages/smooth-wheel-preference";
 import { threadPlacementSetting } from "../features/messages/thread-preferences";
 import { messageSortSetting } from "../features/search/message-sort-preference";
@@ -37,6 +38,7 @@ export const deviceSettings = (appearance: Appearance) =>
     emoticonSetting,
     smoothWheelSetting,
     rememberAgentsSetting,
+    keepAgentsSetting,
     unreadFirstSetting,
     messageSortSetting,
   ]);

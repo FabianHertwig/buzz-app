@@ -169,3 +169,21 @@ export function SchematicPointer({
     </span>
   );
 }
+
+/** A composer holding two agent tags, then text that the scene clears: solid at
+ * rest, a dashed outline once cleared, while the tags stay put. Send sits at
+ * the bottom right. */
+export function SchematicComposer() {
+  return (
+    <div className="buzz-schematic-composer">
+      <span className="buzz-schematic-composer-line">
+        <span className="buzz-schematic-tag" />
+        <span className="buzz-schematic-tag" />
+        <span className="buzz-schematic-cleared" />
+      </span>
+      <span className="buzz-schematic-composer-foot">
+        <span className="buzz-schematic-send" />
+      </span>
+    </div>
+  );
+}

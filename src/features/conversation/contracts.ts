@@ -651,6 +651,8 @@ export type ConversationExtensions = Readonly<{
   detailsPolicies?: ContributionReader<DetailsPolicy>;
   threadBroadcastPolicies?: ContributionReader<ThreadBroadcastPolicy>;
   composerDefaults?: ContributionReader<ComposerDefault>;
+  /** The host's tours, for introductions its composers open on their own. */
+  tours?: import("../tours/service").Tours | undefined;
 }>;
 /** Who a conversation's top-level composer starts addressed to, such as the
  * agent a channel is assigned to. While the composer holds nothing the viewer

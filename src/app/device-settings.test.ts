@@ -58,6 +58,7 @@ it("offers appearance, clock, names and the message and agent preferences, and n
     { key: "conversations.convert_emoticons", value: true, saved: true },
     { key: "conversations.smooth_mouse_wheel", value: true, saved: true },
     { key: "agents.remember_mentioned", value: true, saved: true },
+    { key: "conversations.clear_keeps_agents", value: true, saved: true },
     { key: "search.unread_first", value: true, saved: true },
     { key: "search.message_sort", value: "relevance", saved: true },
   ] as const;

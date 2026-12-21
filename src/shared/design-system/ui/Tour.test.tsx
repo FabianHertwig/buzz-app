@@ -89,3 +89,27 @@ test("arrow keys page while focus is inside the tour", async () => {
   await user.keyboard("{ArrowLeft}");
   expect(screen.getByText("First idea")).toBeInTheDocument();
 });
+
+test("a one-page choice offers only its two answers, with or without a picture", async () => {
+  const user = userEvent.setup();
+  const anchor = document.createElement("aside");
+  document.body.append(anchor);
+  const dismiss = vi.fn();
+  render(
+    <Tour
+      open
+      label="What’s new"
+      pages={[{ id: "only", title: "A change", description: "Why." }]}
+      anchor={anchor}
+      finishLabel="Keep it"
+      declineLabel="Use the old way"
+      onDismiss={dismiss}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Next" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Use the old way" }));
+  expect(dismiss).toHaveBeenCalledWith("declined");
+  await user.click(screen.getByRole("button", { name: "Keep it" }));
+  expect(dismiss).toHaveBeenLastCalledWith("finished");
+});

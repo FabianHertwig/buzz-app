@@ -343,6 +343,10 @@ export class ConversationService extends Service implements Conversation {
   readonly chatIcons;
   private readonly chatIconEntries;
   readonly ui: Conversation["ui"];
+  /** The host's tours, for introductions its composers open on their own. */
+  get tours() {
+    return this.ctx.reflect.get("tours");
+  }
   constructor(ctx: Context) {
     super(ctx, "conversation");
     const attachments = createContributions<AttachmentRenderer>(ctx);

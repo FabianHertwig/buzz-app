@@ -44,8 +44,15 @@ import { useMessageDeletion } from "./MessageManagement";
 import { animate, useReducedMotion } from "motion/react";
 import {
   ToastNotice,
+  useComposerToast,
   useToastNotification,
 } from "../../shared/design-system/ui/Toast";
+import toastLine from "./ComposerToastLine.module.css";
+import { ClearKeepsAgentsTour } from "./ClearKeepsAgentsTour";
+import {
+  setKeepAgentsPreference,
+  useKeepAgentsPreference,
+} from "./keep-agents-preference";
 import { writeClipboardText } from "../../shared/clipboard";
 import {
   AddressedAgentsContext,
@@ -1597,6 +1604,12 @@ function Composer({
   const bringing = useBringAgents(session, agents, channelId, () => {
     if (permitted.current) input.current?.focus();
   });
+  const notice = useComposerToast({ presented: active && !submission });
+  const keepAgents = useKeepAgentsPreference();
+  // A clear just kept agents and they're all the message holds: the card
+  // that explains it may ask for its turn.
+  const [clearAsks, setClearAsks] = useState(false);
+  const clearedTo = useRef<string | undefined>(undefined);
   const outside = useOutsideMentions({
     session,
     channelId,
@@ -3229,6 +3242,41 @@ function Composer({
       );
     if (focus) input.current?.focus();
     return true;
+  }
+  /** The card's answer. The old way clears agents with the text again, and
+   * takes the agents of the clear that asked off this message too, unless
+   * the person has typed since. Undo brings both back without touching what
+   * they typed. */
+  function answerClearTour(answer: "keep" | "old") {
+    setClearAsks(false);
+    if (answer === "keep") return;
+    setKeepAgentsPreference(false);
+    const now = valueRef.current;
+    const removed =
+      clearedTo.current === JSON.stringify(now) ? now.recipients : [];
+    if (removed.length) input.current?.replaceRecipients([]);
+    notice.show("Clearing a message removes your agents again.", "info", {
+      label: "Undo",
+      done: "Clearing a message keeps your agents again.",
+      onClick: () => {
+        setKeepAgentsPreference(true);
+        for (const { pubkey, name, explicit, agent } of removed) {
+          if (valueRef.current.recipients.some((tag) => tag.pubkey === pubkey))
+            continue;
+          const recipient: MentionRecipient = {
+            pubkey,
+            name,
+            ...(explicit && { explicit }),
+            ...(agent && { agent }),
+          };
+          keepProseCaret(
+            (at) => insert(`@${name} `, recipient, at, undefined, false),
+            false,
+          );
+        }
+      },
+      failed: () => "Couldn't switch back. Ask your agent to turn it on.",
+    });
   }
   function insertMentions(
     recipients: readonly MentionRecipient[],
@@ -5362,6 +5410,21 @@ function Composer({
               notify={notify}
             />
           )}
+        {/* Not tied to presentation, so a retained conversation keeps its
+            toasts while another is shown. */}
+        {!submission && notice.element ? (
+          <div className={toastLine.line} data-composer-toast-line="">
+            {notice.element}
+          </div>
+        ) : null}
+        {active && !editing.target && !submission && keepAgents && (
+          <ClearKeepsAgentsTour
+            tours={extensions?.tours}
+            asking={clearAsks}
+            anchorRef={form}
+            onAnswer={answerClearTour}
+          />
+        )}
         <form
           ref={form}
           className={styles.composer}
@@ -5774,7 +5837,7 @@ function Composer({
                 }
                 // An edit keeps its own text: a clear there keeps no agents.
                 keepsAgent={
-                  editing.target || replacing
+                  !keepAgents || editing.target || replacing
                     ? undefined
                     : (pubkey) =>
                         knownAgentPubkeys(
@@ -5790,6 +5853,8 @@ function Composer({
                   )
                     return;
                   setPasteTooLong(false);
+                  if (keptAgents) clearedTo.current = JSON.stringify(next);
+                  setClearAsks(!!keptAgents);
                   // A clear back to the agents Buzz tags here is this
                   // composer's own prefill again, as after a send: nothing is
                   // saved, and they come back when it is shown again.

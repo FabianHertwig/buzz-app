@@ -1,0 +1,10 @@
+/* A zero-height line on the composer's top edge, on the composer's measure,
+   where the composer's toasts tuck. It comes before the composer, so the
+   composer paints over it. */
+.line {
+  composes: composerMeasure from "./ComposerMeasure.module.css";
+  position: relative;
+  flex: none;
+  height: 0;
+  margin-inline: auto;
+}

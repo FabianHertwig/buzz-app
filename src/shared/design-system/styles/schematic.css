@@ -246,6 +246,51 @@
     animation-name: schematic-enter-3;
   }
 
+  /* A composer: agent tags, then text the scene clears. */
+  .buzz-schematic-composer {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-2);
+    border: 1px solid var(--border-standard);
+    border-radius: var(--radius-chip);
+    background: var(--surface-panel);
+  }
+  .buzz-schematic-composer-line {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1h);
+    block-size: var(--space-3);
+  }
+  .buzz-schematic-tag {
+    flex-shrink: 0;
+    inline-size: var(--space-8);
+    block-size: var(--space-3);
+    border-radius: var(--space-1);
+    background: var(--affordance-accent-prominent);
+  }
+  /* An outline reads taller than a fill of the same size, so the cleared
+     text is a pixel shorter than the tags to look level with them. */
+  .buzz-schematic-cleared {
+    flex: 1;
+    max-inline-size: 45%;
+    box-sizing: border-box;
+    block-size: calc(var(--space-3) - 1px);
+    border: 1px dashed var(--border-prominent);
+    border-radius: var(--space-1);
+    animation: schematic-clear var(--schematic-loop) var(--ease-state)
+      var(--schematic-delay) infinite both var(--schematic-state);
+  }
+  .buzz-schematic-composer-foot {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .buzz-schematic-send {
+    inline-size: var(--space-3);
+    block-size: var(--space-3);
+    border-radius: var(--radius-pill);
+    background: var(--border-standard);
+  }
+
   /* A still scene never loops. */
   .buzz-schematic-scene[data-still] .buzz-schematic-stage {
     animation: none;
@@ -259,6 +304,18 @@
     }
   }
 
+  @keyframes schematic-clear {
+    0%,
+    22% {
+      border-color: transparent;
+      background: var(--border-standard);
+    }
+    34%,
+    100% {
+      border-color: var(--border-prominent);
+      background: transparent;
+    }
+  }
   @keyframes schematic-stage {
     0% {
       opacity: 0;

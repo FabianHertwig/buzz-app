@@ -87,6 +87,12 @@ import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
 import { requestScheduledEdit } from "./ScheduleSend";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
+import type { Tours } from "../tours/service";
+import {
+  clearKeepsAgentsTourKey,
+  keepAgentsPreference,
+  setKeepAgentsPreference,
+} from "./keep-agents-preference";
 import type { Outbox, OutgoingEvent } from "../relay/outbox";
 import { createMessages } from "../relay/messages";
 import { ClaudeProcess } from "../../bundled/claude-code/claude";
@@ -301,6 +307,8 @@ function ComposerCommit() {
 // StrictMode's simulated effect remount aborts a send made in that commit.
 let composerStrictMode = true;
 
+/** Tours the default harness offers its composer, when a test sets them. */
+let harnessTours: Tours | undefined;
 function mount(
   options: Partial<MessageComposerProps> = {},
   control?: LocalAgents,
@@ -552,6 +560,7 @@ function mount(
             return () => completionListeners.delete(listener);
           },
         },
+        ...(harnessTours && { tours: harnessTours }),
       },
       ...options,
     } as Omit<MessageComposerProps, "session"> & { session: RelaySession };
@@ -23853,5 +23862,152 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     } finally {
       setRememberAgentsPreference(true);
     }
+  });
+});
+
+describe("the card about clearing keeping agents", () => {
+  /** Tours that give the card its turn only while `open` and it asks. */
+  function fakeTours() {
+    const listeners = new Set<() => void>();
+    const asking = new Set<string>();
+    const ended: string[] = [];
+    let open = true;
+    const changed = () => {
+      for (const listener of [...listeners]) listener();
+    };
+    const tours: Tours = {
+      declare: () => () => {},
+      request(key) {
+        asking.add(key);
+        changed();
+        return () => {
+          asking.delete(key);
+          changed();
+        };
+      },
+      current: () => (open ? [...asking][0] : undefined),
+      end(key) {
+        ended.push(key);
+        open = false;
+        changed();
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    return {
+      tours,
+      ended,
+      asking: () => asking.size > 0,
+      setOpen(next: boolean) {
+        open = next;
+        act(changed);
+      },
+    };
+  }
+  afterEach(() => {
+    harnessTours = undefined;
+  });
+  const mountWith = (tours: Tours) => {
+    harnessTours = tours;
+    const h = mount();
+    h.setProfiles(honeyAgent);
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("hello");
+    });
+    return h;
+  };
+  const clear = (h: ReturnType<typeof mount>) =>
+    h.user.keyboard("{Control>}a{/Control}{Backspace}");
+  const card = () => screen.queryByText("Your agents stay tagged");
+
+  it("shows once a clear keeps an agent, and Keep it leaves the new way on", async () => {
+    const t = fakeTours();
+    const h = mountWith(t.tours);
+    expect(card()).toBeNull();
+    await clear(h);
+    expect(h.input()).toHaveValue("@Honey ");
+    expect(card()).toBeInTheDocument();
+    // It stays while the person types on.
+    act(() => h.commands().insertText("again"));
+    expect(card()).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
+    expect(card()).toBeNull();
+    expect(t.ended).toEqual([clearKeepsAgentsTourKey]);
+    expect(keepAgentsPreference()).toBe(true);
+  });
+
+  it("waits for a later clear when it isn't its turn, without opening in between", async () => {
+    const t = fakeTours();
+    t.setOpen(false);
+    const h = mountWith(t.tours);
+    await clear(h);
+    expect(t.asking()).toBe(true);
+    act(() => h.commands().insertText("next"));
+    expect(t.asking()).toBe(false);
+    t.setOpen(true);
+    expect(card()).toBeNull();
+    await clear(h);
+    expect(card()).toBeInTheDocument();
+  });
+
+  it("Use the old way removes the agents a clear kept, and Undo brings them and the new way back", async () => {
+    const t = fakeTours();
+    const h = mountWith(t.tours);
+    await clear(h);
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    expect(card()).toBeNull();
+    expect(keepAgentsPreference()).toBe(false);
+    expect(h.input().value.trim()).toBe("");
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await screen.findByText("Clearing a message keeps your agents again.");
+    expect(keepAgentsPreference()).toBe(true);
+    expect(h.input()).toHaveValue("@Honey ");
+  });
+
+  it("Use the old way keeps agents the person has typed after, and Undo leaves newer text alone", async () => {
+    const t = fakeTours();
+    const h = mountWith(t.tours);
+    await clear(h);
+    act(() => h.commands().insertText("new words"));
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    expect(h.input()).toHaveValue("@Honey new words");
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await screen.findByText("Clearing a message keeps your agents again.");
+    expect(h.input()).toHaveValue("@Honey new words");
+  });
+
+  it("Undo after typing tags the agents again before the newer text", async () => {
+    const t = fakeTours();
+    const h = mountWith(t.tours);
+    await clear(h);
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    act(() => {
+      h.input().focus();
+      h.commands().insertText("typed since");
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await screen.findByText("Clearing a message keeps your agents again.");
+    expect(h.input().value.replace(/\s+/g, " ")).toBe("@Honey typed since");
+  });
+
+  it("with the setting off, a clear takes the agents too and the card never asks", async () => {
+    setKeepAgentsPreference(false);
+    const t = fakeTours();
+    const h = mountWith(t.tours);
+    await clear(h);
+    expect(h.input()).toHaveValue("");
+    expect(t.asking()).toBe(false);
+    expect(card()).toBeNull();
+  });
+
+  it("turning the setting on applies to an open composer at once", async () => {
+    setKeepAgentsPreference(false);
+    const h = mountWith(fakeTours().tours);
+    act(() => setKeepAgentsPreference(true));
+    await clear(h);
+    expect(h.input()).toHaveValue("@Honey ");
   });
 });

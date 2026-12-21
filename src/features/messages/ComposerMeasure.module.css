@@ -1,0 +1,23 @@
+/* Keep the composer and the strips above it on the same measure. */
+.composerMeasure {
+  --composer-measure-aside: 0px;
+  width: min(
+    calc(100% - var(--composer-measure-aside) - 2 * var(--space-4)),
+    var(--buzz-message-width, 52rem)
+  );
+}
+.composerMeasureBesideAside {
+  composes: composerMeasure;
+  --composer-measure-aside: var(--timeline-aside-width, 0px);
+}
+:where(html[data-message-density="compact"]) .composerMeasure {
+  width: calc(100% - var(--composer-measure-aside) - 2 * var(--space-4));
+}
+@media (max-width: 40.625rem) {
+  .composerMeasure {
+    width: min(
+      calc(100% - 2 * var(--space-3)),
+      var(--buzz-message-width, 52rem)
+    );
+  }
+}
