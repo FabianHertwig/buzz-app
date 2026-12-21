@@ -136,6 +136,9 @@ export function bindRelayActivity({
   return {
     /** New live events only, never replay or history. */
     live: liveObserver(store, source.viewer),
+    /** `set_state` for a mute the preferences already show, with its outcome. */
+    mute: (channelId: string, muted: boolean) =>
+      mutes.request(channelId, muted ? "muted" : "default"),
     reconnect() {
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(sync, random() * RECONNECT_JITTER_MS);

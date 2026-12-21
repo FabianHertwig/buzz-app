@@ -22,7 +22,7 @@ import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { DiscoveryState } from "../relay/discovery";
 import { keypair, metadata, roster, signed } from "../relay/testing";
 import { huddleDescription } from "../huddle/lifecycle";
-import { createRelaySession } from "../relay/session";
+import { createRelaySession, type RelaySession } from "../relay/session";
 import { createChannelLifecycle } from "../relay/channel-lifecycle";
 import { createIdentityArchives } from "../relay/identity-archives";
 import { ReadError } from "../relay/errors";
@@ -1079,6 +1079,47 @@ it("cancels visibility retries on sidebar unmount and session changes", async ()
     lifecycle.dispose();
     vi.useRealTimers();
   }
+});
+
+it("while the relay's mutes decide, the row menu follows the relay and Mute reaches it though preferences already show it", async () => {
+  // Muted in synced preferences, unmuted on the relay (from another device).
+  const write = vi.fn(async () => ["alpha"]);
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: ["alpha"],
+    }),
+    available: true,
+    writeMute: write,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const mute = vi.fn(async () => "applied" as const);
+  const relayMutes: readonly string[] = [];
+  const relayActivity = {
+    mode: "on",
+    carried: true,
+    snapshot: () => {
+      throw new Error("unused");
+    },
+    subscribe: () => () => {},
+    muted: () => relayMutes,
+    subscribeMuted: () => () => {},
+    mute,
+  } satisfies NonNullable<RelaySession["relayActivity"]>;
+  h.connection({ ...h.snapshot, session: { ...h.session, relayActivity } });
+  const user = userEvent.setup();
+  render(h.view("alpha"));
+  fireEvent.keyDown(await screen.findByRole("button", { name: "alpha" }), {
+    key: "ContextMenu",
+  });
+  await user.click(await screen.findByRole("menuitem", { name: "Mute" }));
+  await waitFor(() =>
+    expect(mute).toHaveBeenCalledExactlyOnceWith("alpha", true),
+  );
+  preferences.dispose();
 });
 
 it.each(["Retry", "Dismiss"] as const)(

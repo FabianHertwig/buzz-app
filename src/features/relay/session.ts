@@ -102,7 +102,7 @@ import {
   browserActivityStorage,
   type ActivityStorage,
 } from "./activity-storage";
-import { createActivityUnread } from "./activity-unread";
+import { createActivityUnread, indexRows } from "./activity-unread";
 import { bindRelayActivity } from "./activity-binding";
 import { nipRsSettled } from "./activity-carryover";
 import {
@@ -2295,6 +2295,49 @@ export function createRelaySession(
     : unread.capability;
   /** Set once sidebar preferences exist, below. */
   let relayBinding: ReturnType<typeof bindRelayActivity> | undefined;
+  let relayMuteInputs: readonly unknown[] = [];
+  let relayMuteIds: readonly string[] = [];
+  /** Muted conversations once the relay is carried and read this session
+   * (saved rows can predate a change made elsewhere): a mute not yet
+   * confirmed, else the relay's row, else, for a conversation the list does
+   * not hold, the confirmed preference. The same array until it changes. */
+  const relayMutes = (): readonly string[] | undefined => {
+    if (
+      activityMode !== "on" ||
+      !relayActivity?.isCarried ||
+      !relayActivity.isRefreshed
+    )
+      return;
+    const { status, rows } = relayActivity.snapshot();
+    if (status !== "ready" && status !== "stale") return;
+    const preferences = sidebarPreferences.queries.snapshot();
+    const preferred =
+      preferences.status === "unsupported"
+        ? []
+        : preferences.cached
+          ? undefined
+          : preferences.data?.muted;
+    if (!preferred) return;
+    const inputs = [rows, relayActivity.pendingMutesVersion, preferred];
+    if (inputs.every((input, index) => input === relayMuteInputs[index]))
+      return relayMuteIds;
+    relayMuteInputs = inputs;
+    const index = indexRows(rows);
+    const muted = new Set(index.muted);
+    for (const id of preferred) if (!index.conversation.has(id)) muted.add(id);
+    // A pending import is not a choice: the relay row decides it.
+    for (const [id, { state, origin }] of relayActivity.pendingMutes)
+      if (origin === "carry") continue;
+      else if (state === "muted") muted.add(id);
+      else muted.delete(id);
+    const ids = [...muted].sort();
+    if (
+      ids.length !== relayMuteIds.length ||
+      ids.some((id, index) => id !== relayMuteIds[index])
+    )
+      relayMuteIds = ids;
+    return relayMuteIds;
+  };
   const inboxFeed = createInboxFeed({
     reactionReader: {
       read: (filters, settings) =>
@@ -4208,6 +4251,35 @@ export function createRelaySession(
             },
             snapshot: relayActivity.snapshot,
             subscribe: relayActivity.subscribe,
+            /** Muted conversations while the relay decides (`on` mode,
+             * carried, read this session); undefined otherwise, when sidebar
+             * preferences decide. */
+            muted: relayMutes,
+            /** Notifies when `muted()` changes. */
+            subscribeMuted(listener: () => void) {
+              let last = relayMutes();
+              const changed = () => {
+                const next = relayMutes();
+                if (next === last) return;
+                last = next;
+                listener();
+              };
+              const stops = [
+                relayActivity.subscribe(changed),
+                sidebarPreferences.queries.subscribe(changed),
+              ];
+              return () => {
+                for (const stop of stops) stop();
+              };
+            },
+            /** Sends a mute the sidebar preferences already show, and
+             * answers the relay's outcome. */
+            mute(channelId: string, muted: boolean) {
+              return (
+                relayBinding?.mute(channelId, muted) ??
+                Promise.resolve("invalid" as const)
+              );
+            },
           }
         : undefined,
     /** Conversations plugins made quiet for agents, for this session's viewer

@@ -18,6 +18,7 @@ import {
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 import type { RelayEvent } from "../../features/relay/events";
 import type { RelaySession } from "../../features/relay/session";
+import { useRelayMutes } from "../../features/relay/useNeedsYou";
 import type { InboxItem } from "../../features/relay/inbox";
 import type { KeyBinding } from "../../features/shortcuts/bindings";
 import { targetKey } from "../../features/navigation/targets";
@@ -1809,11 +1810,12 @@ export function SearchResults({
     session.unread.inbox,
     session.unread.inbox,
   );
-  const muted = useSyncExternalStore(
+  const preferredMutes = useSyncExternalStore(
     session.sidebarPreferences.subscribe,
     () => confirmedMutes(session.sidebarPreferences.snapshot()),
     () => confirmedMutes(session.sidebarPreferences.snapshot()),
   );
+  const muted = useRelayMutes(session) ?? preferredMutes;
   const latestUnread = new Map<string, InboxItem>();
   for (const item of inbox.items) {
     const kept = latestUnread.get(item.channelId);

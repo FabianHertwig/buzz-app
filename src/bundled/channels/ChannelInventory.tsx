@@ -76,6 +76,7 @@ import type { RelayData } from "../../features/relay/service";
 import type { Agents } from "../../features/agents/service";
 import type { RelaySession } from "../../features/relay/session";
 import { useChannelRoster } from "../../features/relay/react";
+import { useRelayMutes } from "../../features/relay/useNeedsYou";
 import { useArchivedKeys } from "../../features/messages/use-mention-archives";
 import type { Navigation } from "../../features/navigation/controller";
 import type { OpenTarget } from "../../features/navigation/targets";
@@ -725,6 +726,7 @@ export function ChannelInventory({
     contributedRows?.settled ?? noPendingPlugins,
   );
   const preferences = useSidebarPreferences(queries.sidebarPreferences);
+  const mutedIds = useRelayMutes(queries) ?? preferences.data?.muted;
   const sectionSort = useCallback(
     (key: string): SidebarSortMode => {
       const saved =
@@ -1617,7 +1619,7 @@ export function ChannelInventory({
   const showsUnreadsFirst = useSidebarUnreadsFirst(scope);
   const waitingChannels = useWaitingChannels(
     queries.unread,
-    preferences.data?.muted,
+    mutedIds,
     current?.id,
   );
   const orderedSections = useMemo(
@@ -1656,7 +1658,7 @@ export function ChannelInventory({
         )
       : waitingChannels,
     queries.unread,
-    preferences.data?.muted,
+    mutedIds,
     sectionPreferences(preferences.data?.activeWindowSeconds),
     list.activityStatus === "ready",
   );
@@ -2171,7 +2173,7 @@ export function ChannelInventory({
       const intent = mute.intents.get(channel.id);
       const muted = intent?.pending
         ? intent.muted
-        : (preferences.data?.muted.includes(channel.id) ?? false);
+        : (mutedIds?.includes(channel.id) ?? false);
       entries.push({
         group: [{ id: "notifications", label: "Notifications" }],
         icon: <BellIcon size={14} />,

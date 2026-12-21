@@ -1,22 +1,29 @@
 /**
  * The one-time move from NIP-RS to the relay's read state, per
  * `docs/buzz-v1-activity.md` "Moving over from NIP-RS" in block/buzz: mutes
- * first (one `set_state` each), then one `carry_unread` for every channel and
- * listed thread `unread.planCarryover()` decides is unread, then one
- * `mark_unread` for each whole-thread manual mark once every carry settles.
- * Every other intent waits in the store until all have a known outcome.
+ * first (one `carry_state` each when the relay advertises
+ * `buzz-v1-carry-state`, or `set_state` on older relays), then one
+ * `carry_unread` for every channel and listed thread `unread.planCarryover()`
+ * decides is unread, then one `mark_unread` for each whole-thread manual mark
+ * once every carry settles. Every other intent waits in the store until all
+ * have a known outcome.
  *
  * All NIP-RS unread rules live in `unread.ts` (`planCarryover`); this module
  * owns only the `/buzz/v1` transition protocol and the mute sync.
  */
 
 import {
+  isActivityChannelUuid,
   isValidActivityChannelId,
   type ActivityTarget,
   type IntentOutcome,
   type ReadIntent,
 } from "./activity-api";
-import type { ActivityState, ActivityStore } from "./activity-store";
+import type {
+  ActivityState,
+  ActivityStore,
+  PendingMute,
+} from "./activity-store";
 import type { ReadSyncSnapshot } from "./read-state";
 import type {
   CarryoverChannel,
@@ -77,8 +84,18 @@ const markUnread = (target: ActivityTarget): ReadIntent => ({
   target,
 });
 
-type SetState = Extract<ReadIntent, { type: "set_state" }>;
+type MuteIntent = Extract<ReadIntent, { type: "carry_state" | "set_state" }>;
+type DueMute = Readonly<{
+  intent: MuteIntent;
+  entry: PendingMute;
+}>;
+/** A `MuteSync.request()` answer: the relay's first answer, or
+ * `"superseded"` when a later request for the conversation replaced it. */
+export type MuteOutcome = IntentOutcome | "superseded";
 
+/** The longest a click waits for the relay before it answers `"unknown"`:
+ * saved here, with retries left to `follow()`. */
+export const MUTE_CLICK_WAIT_MS = 10_000;
 const CARRY_BACKOFF_MS = 2_000;
 const CARRY_BACKOFF_MAX_MS = 5 * 60_000;
 
@@ -117,11 +134,13 @@ async function settle(
 type Flush = "settled" | "unready" | { retryAfterMs: number };
 
 /**
- * Sends sidebar mute changes with `set_state`, for the initial move and after
- * it alike. Only changes after the baseline (the preferences first seen) are
- * sent, so a mute set on another device is never undone by stale preferences;
- * the move adds a pending mute for every sidebar-muted channel the relay does
- * not already show muted.
+ * Sends sidebar mute changes: `carry_state` for protected one-time imports on
+ * relays advertising `buzz-v1-carry-state`, and `set_state` for legacy imports
+ * on older relays and all live changes after the baseline. Only changes after
+ * the baseline (the preferences first seen) are sent as live writes, so a mute
+ * set on another device is never undone by stale preferences; the move adds a
+ * pending mute for every sidebar-muted channel the relay does not already show
+ * muted.
  *
  * Every unconfirmed change is a `store.pendingMutes` entry, so it survives a
  * restart and is resent. A restored or seeded entry settles against a relay
@@ -137,9 +156,19 @@ export class MuteSync {
   private readonly check = new Map<string, number>();
   /** Channels in the request being awaited. */
   private readonly inflight = new Set<string>();
-  /** Intents reused per channel until settled or reversed, so an unresolved
-   * mute counts once in write health across retries. */
-  private readonly intents = new Map<string, SetState>();
+  /** Intents reused per channel until settled or reversed, so `"unknown"`
+   * retries count once in write health. */
+  private readonly intents = new Map<string, MuteIntent>();
+  /** Protected imports an advertising relay answered `invalid` (an older
+   * replica mid-rollout): left pending for the next session, so they never
+   * hold the move, read marks or the live mute retry timer. */
+  private readonly deferred = new Set<string>();
+  /** The latest `request()` per channel, answered by its first relay answer
+   * or, after `MUTE_CLICK_WAIT_MS`, `"unknown"`. */
+  private readonly callers = new Map<
+    string,
+    { state: PendingMute["state"]; answer: (outcome: MuteOutcome) => void }
+  >();
   private seeded = false;
   private running = false;
   private failures = 0;
@@ -165,6 +194,7 @@ export class MuteSync {
     const muted = this.muted();
     if (this.closed || !muted) return;
     const { store } = this;
+    const hadBaseline = this.baseline !== undefined;
     this.baseline ??= new Set(muted);
     const { baseline } = this;
     for (const id of new Set([
@@ -172,15 +202,36 @@ export class MuteSync {
       ...baseline,
       ...store.pendingMutes.keys(),
     ])) {
-      if (!isValidActivityChannelId(id)) continue;
+      if (!isActivityChannelUuid(id)) continue;
+      const wanted = muted.has(id) ? "muted" : "default";
+      const localChange = muted.has(id) !== baseline.has(id);
+      const pending = store.pendingMutes.get(id);
+      // Only a local change replaces an import; one unmuted elsewhere drops.
+      if (!localChange && pending?.origin === "carry") {
+        if (!muted.has(id)) this.settle(id, pending);
+        continue;
+      }
       const changed =
-        muted.has(id) !== baseline.has(id) ||
-        (store.pendingMutes.has(id) &&
-          (this.check.has(id) || this.inflight.has(id)));
-      if (changed)
-        store.setPendingMute(id, muted.has(id) ? "muted" : "default");
-      else store.clearPendingMute(id);
+        localChange ||
+        (pending !== undefined &&
+          (!store.isMutesMoved || this.check.has(id) || this.inflight.has(id)));
+      if (!changed) {
+        this.intents.delete(id);
+        store.clearPendingMute(id);
+        continue;
+      }
+      if (pending?.state === wanted && pending.origin === "live") continue;
+      store.setPendingMute(id, wanted);
+      this.intents.delete(id);
+      if (hadBaseline && (this.inflight.has(id) || this.check.has(id)))
+        this.check.set(id, Number.POSITIVE_INFINITY);
     }
+    // A change made elsewhere replaced the state a click is waiting for.
+    for (const [id, caller] of this.callers)
+      if (store.pendingMutes.get(id)?.state !== caller.state) {
+        this.callers.delete(id);
+        caller.answer("superseded");
+      }
   }
 
   /** The move: a pending mute for every sidebar-muted channel, settled
@@ -190,12 +241,65 @@ export class MuteSync {
     if (this.seeded || !muted) return;
     this.seeded = true;
     this.track();
+    const { store } = this;
+    if (store.resumeCarryImport()) {
+      for (const id of this.check.keys())
+        if (!store.pendingMutes.has(id)) this.check.delete(id);
+      for (const [id, entry] of store.pendingMutes)
+        if (entry.origin === "carry" && !this.check.has(id))
+          this.check.set(id, -1);
+      return;
+    }
+    const origin = store.supportsCarryState ? "carry" : "live";
     for (const id of muted) {
-      if (!isValidActivityChannelId(id) || this.store.pendingMutes.has(id))
-        continue;
-      this.store.setPendingMute(id, "muted");
+      if (!isActivityChannelUuid(id) || store.pendingMutes.has(id)) continue;
+      store.setPendingMute(id, "muted", origin);
       this.check.set(id, -1);
     }
+    if (origin === "carry") store.saveCarryImport();
+  }
+
+  /** Sends `state` for `id` even when the preferences already show it, as
+   * they must by now, and answers the relay's first answer, or `"unknown"`
+   * (saved here, with retries left to `follow()`) after
+   * `MUTE_CLICK_WAIT_MS`. */
+  request(id: string, state: PendingMute["state"]) {
+    if (this.closed) return Promise.resolve<MuteOutcome>("superseded");
+    if (!isActivityChannelUuid(id))
+      return Promise.resolve<MuteOutcome>("invalid");
+    this.callers.get(id)?.answer("superseded");
+    const outcome = new Promise<MuteOutcome>((resolve) => {
+      const caller = {
+        state,
+        answer(outcome: MuteOutcome) {
+          clearTimeout(timer);
+          resolve(outcome);
+        },
+      };
+      const timer = setTimeout(() => {
+        if (this.callers.get(id) !== caller) return;
+        this.callers.delete(id);
+        resolve("unknown");
+      }, MUTE_CLICK_WAIT_MS);
+      this.callers.set(id, caller);
+    });
+    this.store.setPendingMute(id, state);
+    // Never settled from a row (an import can show the same state): only a
+    // `set_state` answer records the click.
+    this.check.set(id, Number.POSITIVE_INFINITY);
+    this.follow();
+    return outcome;
+  }
+
+  private answer(
+    id: string,
+    state: PendingMute["state"],
+    outcome: MuteOutcome,
+  ) {
+    const caller = this.callers.get(id);
+    if (caller?.state !== state) return;
+    this.callers.delete(id);
+    caller.answer(outcome);
   }
 
   /** Sends pending mutes until none is left to send or one has no known
@@ -213,23 +317,40 @@ export class MuteSync {
         return "unready";
       const batch = this.due();
       if (!batch.length) return "settled";
-      for (const { target } of batch) this.inflight.add(target.channelId);
-      const result = await store.carry(batch).catch(() => ({
-        outcomes: [] as readonly IntentOutcome[],
-        retryAfterMs: 0,
-        sinceReadStarted: store.sinceReadStarted,
-      }));
+      for (const { intent } of batch)
+        this.inflight.add(intent.target.channelId);
+      const result = await store
+        .carry(batch.map(({ intent }) => intent))
+        .catch(() => ({
+          outcomes: [] as readonly IntentOutcome[],
+          retryAfterMs: 0,
+          sinceReadStarted: store.sinceReadStarted,
+        }));
+      if (this.closed) {
+        this.inflight.clear();
+        return "unready";
+      }
       this.inflight.clear();
-      if (this.closed) return "unready";
       let lost = false;
-      batch.forEach(({ target, state }, index) => {
+      batch.forEach(({ intent, entry }, index) => {
+        const id = intent.target.channelId;
         const outcome = result.outcomes[index];
-        if (outcome && outcome !== "unknown") {
-          this.settle(target.channelId, state);
-        } else {
-          lost = true;
-          this.check.set(target.channelId, result.sinceReadStarted);
+        // Only live writes answer a click; an import never does.
+        if (intent.type === "set_state")
+          this.answer(id, intent.state, outcome ?? "unknown");
+        if (store.pendingMutes.get(id) !== entry) {
+          if (!outcome || outcome === "unknown") lost = true;
+          return;
         }
+        const carryInvalid =
+          intent.type === "carry_state" && outcome === "invalid";
+        if (outcome && outcome !== "unknown" && !carryInvalid) {
+          this.settle(id, entry);
+          return;
+        }
+        this.check.set(id, result.sinceReadStarted);
+        if (carryInvalid) this.deferred.add(id);
+        else lost = true;
       });
       if (lost) return { retryAfterMs: result.retryAfterMs };
     }
@@ -240,35 +361,48 @@ export class MuteSync {
   private due() {
     const { store } = this;
     const { rows } = store.snapshot();
-    const batch: SetState[] = [];
-    for (const [id, state] of [...store.pendingMutes]) {
+    const batch: DueMute[] = [];
+    for (const [id, entry] of [...store.pendingMutes]) {
       const after = this.check.get(id);
       const row = conversationRow(rows, id);
       if (
         after !== undefined &&
         row &&
         store.sinceReadCompleted > after &&
-        row.muted === (state === "muted")
+        row.muted === (entry.state === "muted")
       ) {
-        this.settle(id, state);
+        if (entry.origin === "live") this.answer(id, entry.state, "applied");
+        this.settle(id, entry);
         continue;
       }
+      // Protected imports never downgrade to `set_state`: if this connection
+      // does not advertise `buzz-v1-carry-state`, or answered `invalid`, defer
+      // only this entry to a later session so other writes and marks proceed.
+      if (
+        entry.origin === "carry" &&
+        (!store.supportsCarryState || this.deferred.has(id))
+      )
+        continue;
+      const type: MuteIntent["type"] =
+        entry.origin === "carry" ? "carry_state" : "set_state";
       const previous = this.intents.get(id);
-      const intent: SetState =
-        previous?.state === state
+      const intent: MuteIntent =
+        previous?.type === type && previous.state === entry.state
           ? previous
-          : { type: "set_state", target: { channelId: id }, state };
+          : { type, target: { channelId: id }, state: entry.state };
       this.intents.set(id, intent);
-      batch.push(intent);
+      batch.push({ intent, entry });
     }
     return batch;
   }
 
-  private settle(id: string, state: SetState["state"]) {
+  private settle(id: string, entry: PendingMute) {
     this.check.delete(id);
     this.intents.delete(id);
-    this.store.clearPendingMute(id, state);
-    if (state === "muted") this.baseline?.add(id);
+    this.store.clearPendingMute(id, entry);
+    // An import is not a sidebar change, so it never moves the baseline.
+    if (entry.origin === "carry") return;
+    if (entry.state === "muted") this.baseline?.add(id);
     else this.baseline?.delete(id);
   }
 
@@ -301,6 +435,8 @@ export class MuteSync {
   dispose() {
     this.closed = true;
     clearTimeout(this.waiting);
+    for (const caller of this.callers.values()) caller.answer("superseded");
+    this.callers.clear();
   }
 }
 
@@ -459,7 +595,8 @@ async function move(
   return finishCarryover(store, pending, isClosed);
 }
 
-/** Runs the one-time NIP-RS carryover once ready: mutes first (`set_state`),
+/** Runs the one-time NIP-RS carryover once ready: mutes first (`carry_state`
+ * when `buzz-v1-carry-state` is advertised, or `set_state` on older relays),
  * then `carry_unread` for every NIP-RS-unread channel and listed thread, then
  * `mark_unread` for manual whole-thread marks once every carry settles,
  * retrying unknowns (honouring `Retry-After`) until every outcome is known,

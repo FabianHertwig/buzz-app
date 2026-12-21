@@ -1199,7 +1199,9 @@ function ChannelWorkspace({
     const intent = mute.intents.get(channel.id);
     const muted = intent?.pending
       ? intent.muted
-      : preferences.data.muted.includes(channel.id);
+      : (queries.relayActivity?.muted() ?? preferences.data.muted).includes(
+          channel.id,
+        );
     // Confirmed only once saved; a failed save shows the failure notice alone.
     mute.change(channel.id, channel.name, !muted, () =>
       notify(`${muted ? "Unmuted" : "Muted"} ${channel.name}`, "success"),

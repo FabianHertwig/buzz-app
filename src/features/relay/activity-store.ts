@@ -13,7 +13,7 @@ import {
   activityQuery,
   activityRowWire,
   intentWire,
-  isValidActivityChannelId,
+  isActivityChannelUuid,
   parseActivityPage,
   parseIntentResponse,
   type ActivityApiHost,
@@ -141,16 +141,24 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 export const scopeKeyOf = (target: ActivityTarget) =>
   `${target.channelId}/${target.rootId ?? ""}`;
 
+export type PendingMuteOrigin = "carry" | "live";
+export type PendingMute = Readonly<{
+  state: "muted" | "default";
+  origin: PendingMuteOrigin;
+}>;
+
 type SavedFlags = {
   carried: boolean;
   mutesMoved: boolean;
-  pendingMutes: Map<string, "muted" | "default">;
+  carryImport: boolean;
+  pendingMutes: Map<string, PendingMute>;
 };
 
 function loadFlags(storage?: ActivityFlagStorage): SavedFlags {
   const flags: SavedFlags = {
     carried: false,
     mutesMoved: false,
+    carryImport: false,
     pendingMutes: new Map(),
   };
   try {
@@ -158,14 +166,21 @@ function loadFlags(storage?: ActivityFlagStorage): SavedFlags {
     if (raw?.v !== 1) return flags;
     flags.carried = raw.carried === true;
     flags.mutesMoved = raw.mutesMoved === true;
+    flags.carryImport = raw.carryImport === true;
+    if (Array.isArray(raw.carriedMutes)) {
+      for (const id of raw.carriedMutes) {
+        if (typeof id === "string" && isActivityChannelUuid(id))
+          flags.pendingMutes.set(id, { state: "muted", origin: "carry" });
+      }
+    }
     const mutes = raw.pendingMutes;
     if (mutes && typeof mutes === "object" && !Array.isArray(mutes)) {
       for (const [id, state] of Object.entries(mutes)) {
         if (
-          isValidActivityChannelId(id) &&
+          isActivityChannelUuid(id) &&
           (state === "muted" || state === "default")
         )
-          flags.pendingMutes.set(id, state);
+          flags.pendingMutes.set(id, { state, origin: "live" });
       }
     }
   } catch {
@@ -235,10 +250,23 @@ function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
     case "mark_unread":
       // A muted row is never unread; the flag shows once it is unmuted.
       return { ...row, unread: !row.muted };
+    case "set_state":
+      return intent.state === "muted"
+        ? { ...row, muted: true, unread: false }
+        : { ...row, muted: false };
     default:
       return row;
   }
 }
+
+type AppliedState = {
+  intent: ReadIntent;
+  readSeq: number;
+  /** The list's marker when the write was sent. */
+  marker: string | null;
+  /** A read showed the row otherwise. */
+  rewound?: boolean;
+};
 
 /** The rows and totals in memory, and every local change to them. Totals
  * move with a row's unread between relay reads; the next read's totals
@@ -452,8 +480,18 @@ export class ActivityStore {
   private refreshed = false;
   private carried: boolean;
   private mutesMoved: boolean;
-  private readonly _pendingMutes: Map<string, "muted" | "default">;
-  private readonly clearedPendingMutes = new Set<string>();
+  private carryImport: boolean;
+  private readonly _pendingMutes: Map<string, PendingMute>;
+  private readonly clearedPendingMutes = new Map<string, PendingMuteOrigin>();
+  private pendingVersion = 0;
+  private emitQueued = false;
+  /** Applied `set_state`s per channel, with `readSeq` when they were
+   * answered: a read started by then can predate the write, so its rows
+   * get the state back, and the list keeps any marker it went back to. */
+  private readonly appliedStates = new Map<string, AppliedState>();
+  /** The marker the list holds while any applied state is rewound: the
+   * first one's, so the oldest. */
+  private rewoundMarker: { marker: string | null } | undefined;
   private flagsOwed = false;
   private flagsQueued = false;
   private nipRsSettled: boolean;
@@ -522,6 +560,7 @@ export class ActivityStore {
     const flags = loadFlags(storage.flags);
     this.carried = carried ?? flags.carried;
     this.mutesMoved = flags.mutesMoved;
+    this.carryImport = flags.carryImport;
     this._pendingMutes = flags.pendingMutes;
     this.nipRsSettled = nipRsSettled;
     let rawSaved: unknown;
@@ -597,30 +636,78 @@ export class ActivityStore {
     return this.mutesMoved;
   }
 
-  /** Persisted unsettled or reversed mute states that must survive restarts
-   * until confirmed on the relay. */
-  get pendingMutes(): ReadonlyMap<string, "muted" | "default"> {
+  /** Whether the relay advertised `buzz-v1-carry-state` in NIP-11. */
+  get supportsCarryState() {
+    return this.host.carryState === true;
+  }
+
+  /** Whether a `carry_state` import was already saved, here or by another
+   * window; if so, the carried mutes still pending in shared storage become the
+   * only import list, so a restart or stale window resumes just those. */
+  resumeCarryImport() {
+    const saved = loadFlags(this.storage.flags);
+    this.carryImport ||= saved.carryImport;
+    if (!this.carryImport) return false;
+    this.persistFlags();
+    for (const [id, entry] of saved.pendingMutes)
+      if (entry.origin === "carry" && !this._pendingMutes.has(id))
+        this._pendingMutes.set(id, entry);
+    return true;
+  }
+
+  /** Saves the `carry_state` import decision with its pending mutes before the
+   * first write. */
+  saveCarryImport() {
+    if (this.closed || this.carryImport) return;
+    this.carryImport = true;
+    this.persistFlags();
+  }
+
+  /** Persisted unsettled or reversed mute states (with carry/live origin) that
+   * must survive restarts until confirmed on the relay. */
+  get pendingMutes(): ReadonlyMap<string, PendingMute> {
     return this._pendingMutes;
   }
 
-  setPendingMute(channelId: string, state: "muted" | "default") {
-    if (this.closed || !isValidActivityChannelId(channelId)) return;
-    this.clearedPendingMutes.delete(channelId);
-    if (this._pendingMutes.get(channelId) === state) return;
-    this._pendingMutes.set(channelId, state);
-    this.persistFlagsSoon();
+  /** Changes whenever `pendingMutes` does; subscribers hear of it. */
+  get pendingMutesVersion() {
+    return this.pendingVersion;
   }
 
-  clearPendingMute(channelId: string, expectedState?: "muted" | "default") {
-    if (this.closed) return;
-    if (
-      expectedState !== undefined &&
-      this._pendingMutes.get(channelId) !== expectedState
-    )
-      return;
-    if (!this._pendingMutes.delete(channelId)) return;
-    this.clearedPendingMutes.add(channelId);
+  private pendingMutesChanged() {
+    this.pendingVersion++;
     this.persistFlagsSoon();
+    if (this.emitQueued) return;
+    this.emitQueued = true;
+    queueMicrotask(() => {
+      this.emitQueued = false;
+      this.emit();
+    });
+  }
+
+  setPendingMute(
+    channelId: string,
+    state: "muted" | "default",
+    origin: PendingMuteOrigin = "live",
+  ) {
+    if (this.closed || !isActivityChannelUuid(channelId)) return;
+    this.clearedPendingMutes.delete(channelId);
+    const effectiveOrigin: PendingMuteOrigin =
+      state === "muted" ? origin : "live";
+    const current = this._pendingMutes.get(channelId);
+    if (current?.state === state && current.origin === effectiveOrigin) return;
+    this._pendingMutes.set(channelId, { state, origin: effectiveOrigin });
+    this.pendingMutesChanged();
+  }
+
+  clearPendingMute(channelId: string, expected?: PendingMute) {
+    if (this.closed) return;
+    const existing = this._pendingMutes.get(channelId);
+    if (!existing || (expected !== undefined && existing !== expected)) return;
+    this._pendingMutes.delete(channelId);
+    if (this.clearedPendingMutes.get(channelId) !== "live")
+      this.clearedPendingMutes.set(channelId, existing.origin);
+    this.pendingMutesChanged();
   }
 
   get writesOpen() {
@@ -779,19 +866,47 @@ export class ActivityStore {
     this.flagsQueued = false;
     const storage = this.storage.flags;
     if (this.closed || !storage) return;
-    // Merge with what another window saved: flags only turn on, and its
-    // pending mutes stay unless this window settled them.
+    // Merge with what another window saved: flags only turn on, its pending
+    // mutes stay unless this window settled them, and a carried import never
+    // overwrites or clears another window's live mute.
     const saved = loadFlags(storage);
-    for (const id of this.clearedPendingMutes) saved.pendingMutes.delete(id);
-    for (const [id, state] of this._pendingMutes)
-      saved.pendingMutes.set(id, state);
+    for (const [id, clearedOrigin] of this.clearedPendingMutes) {
+      if (
+        clearedOrigin === "live" ||
+        saved.pendingMutes.get(id)?.origin !== "live"
+      )
+        saved.pendingMutes.delete(id);
+    }
+    for (const [id, entry] of this._pendingMutes) {
+      const shared = saved.pendingMutes.get(id);
+      if (entry.origin === "carry" && shared?.origin !== "carry") {
+        // Once the import is saved, shared storage alone lists unfinished
+        // imports, so drop one another window finished.
+        if (saved.carryImport && !shared) this._pendingMutes.delete(id);
+        if (shared || saved.carryImport) continue;
+      }
+      saved.pendingMutes.set(id, entry);
+    }
+    const pendingEntries = [...saved.pendingMutes];
+    const liveEntries = pendingEntries.filter(
+      ([, entry]) => entry.origin === "live",
+    );
+    const carriedIds = pendingEntries
+      .filter(([, entry]) => entry.origin === "carry")
+      .map(([id]) => id);
     const ok = storage.save({
       v: 1,
       carried: this.carried || saved.carried,
       mutesMoved: this.mutesMoved || saved.mutesMoved,
-      ...(saved.pendingMutes.size
-        ? { pendingMutes: Object.fromEntries(saved.pendingMutes) }
+      ...(this.carryImport || saved.carryImport ? { carryImport: true } : {}),
+      ...(liveEntries.length
+        ? {
+            pendingMutes: Object.fromEntries(
+              liveEntries.map(([id, entry]) => [id, entry.state]),
+            ),
+          }
         : {}),
+      ...(carriedIds.length ? { carriedMutes: carriedIds } : {}),
     });
     this.flagsOwed = !ok;
     if (ok) this.clearedPendingMutes.clear();
@@ -892,6 +1007,10 @@ export class ActivityStore {
       if (this.closed || epoch !== this.epoch) return;
       this.firstReadyKind ??= page ? "since" : "fill";
       this.list = list;
+      for (const [channelId, applied] of this.appliedStates)
+        if (readSeq > applied.readSeq) this.appliedStates.delete(channelId);
+        else this.restate(applied);
+      this.holdMarker();
       if (page) {
         // Removed keys keep their `readSeq` too, so a slower POST echo cannot
         // re-insert a row this read removed.
@@ -1239,11 +1358,11 @@ export class ActivityStore {
     await this.writing;
   };
 
-  /** `carry_unread`, `set_state`, and whole-thread `mark_unread` (sent by
-   * carryover after `carry_unread` settles) only: never held by the carryover
-   * gate, and returns each intent's outcome plus any `Retry-After` wait so
-   * callers stop immediately on rate-limit/error responses and back off
-   * cleanly. */
+  /** `carry_unread`, `carry_state`, `set_state`, and whole-thread
+   * `mark_unread` (sent by carryover after `carry_unread` settles) only: never
+   * held by the carryover gate, and returns each intent's outcome plus any
+   * `Retry-After` wait so callers stop immediately on rate-limit/error
+   * responses and back off cleanly. */
   carry = async (
     intents: readonly ReadIntent[],
     deferred?: { refresh?: () => void },
@@ -1257,6 +1376,7 @@ export class ActivityStore {
       };
     const early = (intent: ReadIntent) =>
       intent.type === "carry_unread" ||
+      intent.type === "carry_state" ||
       intent.type === "set_state" ||
       (intent.type === "mark_unread" &&
         Boolean(intent.target.rootId) &&
@@ -1286,13 +1406,27 @@ export class ActivityStore {
       for (let at = 0; at < intents.length; at += ACTIVITY_MAX_INTENTS) {
         if (gone()) return stop(0);
         const readSeqAtDispatch = this.readSeq;
+        const markerAtDispatch = this.list.marker;
         const write = await this.write(
           intents.slice(at, at + ACTIVITY_MAX_INTENTS),
         );
         if (gone()) return stop(write.retryAfterMs);
+        let stated = false;
+        write.outcomes.forEach((outcome, index) => {
+          const intent = intents[at + index];
+          if (outcome !== "applied" || intent?.type !== "set_state") return;
+          const applied: AppliedState = {
+            intent,
+            readSeq: this.readSeq,
+            marker: markerAtDispatch,
+          };
+          this.appliedStates.set(intent.target.channelId, applied);
+          stated = this.restate(applied) || stated;
+        });
+        this.holdMarker();
         const echoed = this.applyEchoedRows(write.rows, readSeqAtDispatch);
         this.list.trim();
-        if (echoed.length) this.persist();
+        if (echoed.length || stated) this.persist();
         this.emit();
         if (write.failed || write.retryAfterMs > 0)
           return stop(write.retryAfterMs);
@@ -1317,6 +1451,30 @@ export class ActivityStore {
     }
     return settled;
   };
+
+  /** Shows an applied `set_state` on its listed row. A read that showed the
+   * row otherwise may hold a newer change made elsewhere, so `holdMarker()`
+   * keeps the list at the marker from when the write was sent. */
+  private restate(applied: AppliedState) {
+    const { intent } = applied;
+    if (intent.type !== "set_state") return false;
+    const previous = this.list.intend(intent);
+    if (!previous) return false;
+    if (previous.muted !== (intent.state === "muted")) {
+      applied.rewound = true;
+      this.rewoundMarker ??= { marker: applied.marker };
+    }
+    return true;
+  }
+
+  /** Keeps the list at the rewound marker through every read that started
+   * before a rewound state's answer, so the next one brings the newer
+   * change again. */
+  private holdMarker() {
+    if (![...this.appliedStates.values()].some((applied) => applied.rewound))
+      this.rewoundMarker = undefined;
+    else if (this.rewoundMarker) this.list.marker = this.rewoundMarker.marker;
+  }
 
   /** Applies a live message to its rows (the contract's rule), until the
    * next `since` read corrects them. */
@@ -1345,6 +1503,8 @@ export class ActivityStore {
   clear() {
     this.epoch++;
     this.stopTimers();
+    this.appliedStates.clear();
+    this.rewoundMarker = undefined;
     this.refreshed = false;
     this.lastReadSuccessAt = 0;
     this.echoedAt.clear();
