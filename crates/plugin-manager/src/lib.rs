@@ -964,6 +964,7 @@ fn enabled_by_default(id: &str) -> bool {
             | "buzz.scheduled"
             | "buzz.repos"
             | "buzz.agents"
+            | "buzz.groups"
             | "buzz.claude-code"
             | "buzz.codex"
             | "buzz.goose"
