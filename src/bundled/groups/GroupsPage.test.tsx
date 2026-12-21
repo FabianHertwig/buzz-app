@@ -747,6 +747,39 @@ it("shows a member the group's people read-only", async () => {
   expect(screen.queryByRole("menuitem", { name: "Rename group" })).toBeNull();
 });
 
+it("reads every member's profile in a group past the directory's default budget", async () => {
+  const many = Array.from(
+    { length: 1_100 },
+    (_, n) => `ab${String(n).padStart(62, "0")}`,
+  );
+  later.push(
+    ...roster(
+      release,
+      taylor.pubkey,
+      [
+        [taylor.pubkey, "owner"],
+        [avery.pubkey, "member"],
+        ...many.map((key) => [key, "member"] as const),
+      ],
+      1_700_000_300,
+    ),
+  );
+  const { reads } = setup(release);
+  await vi.waitFor(
+    () => {
+      const asked = new Set(
+        reads
+          .filter((filter) =>
+            (filter.kinds as number[] | undefined)?.includes(0),
+          )
+          .flatMap((filter) => (filter.authors as string[] | undefined) ?? []),
+      );
+      expect(many.filter((key) => !asked.has(key))).toEqual([]);
+    },
+    { timeout: 5_000 },
+  );
+});
+
 it("says another service manages a group's members and offers no member changes", async () => {
   // NIP-MA: the metadata names a key that signs the roster instead of the relay.
   later.push(

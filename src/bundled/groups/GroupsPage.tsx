@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   administerMember,
   type MemberResult,
@@ -246,6 +252,19 @@ function useGroups(session: RelaySession) {
 }
 
 /** Each group's first few members, with their profile pictures. */
+/** Reads profiles in the background, each call within what the directory
+ * accepts at once. */
+function ensureProfiles(
+  profiles: RelaySession["profiles"],
+  ids: readonly string[],
+) {
+  const most = profiles.limit?.() ?? PROFILE_CACHE_BASE;
+  for (let start = 0; start < ids.length; start += most)
+    void profiles
+      .ensure(ids.slice(start, start + most), "background")
+      .catch(() => {});
+}
+
 function useGroupFaces(
   session: RelaySession,
   groups: readonly ChannelSummary[] | undefined,
@@ -267,11 +286,7 @@ function useGroupFaces(
     profiles.snapshot,
   );
   useEffect(() => {
-    // `ensure` takes at most the directory budget's ids a call.
-    for (let start = 0; start < ids.length; start += PROFILE_CACHE_BASE)
-      void session.profiles
-        .ensure(ids.slice(start, start + PROFILE_CACHE_BASE), "background")
-        .catch(() => {});
+    ensureProfiles(session.profiles, ids);
   }, [session.profiles, ids]);
   const label = useIdentityNames(session.names);
   return (group: ChannelSummary) =>
@@ -682,9 +697,15 @@ function GroupDetail({
     profiles.subscribe,
     profiles.snapshot,
   );
+  // Room for the whole roster while the group is open, as a conversation
+  // reserves its members'; a layout effect grows the limit before the read.
+  useLayoutEffect(
+    () =>
+      members.length ? session.profiles.reserve?.(members.length) : undefined,
+    [session.profiles, members.length],
+  );
   useEffect(() => {
-    if (members.length)
-      void session.profiles.ensure(members, "background").catch(() => {});
+    ensureProfiles(session.profiles, members);
   }, [session.profiles, members]);
   const label = useIdentityNames(session.names);
   const shownName = (pubkey: string) =>
