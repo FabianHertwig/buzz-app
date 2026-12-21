@@ -146,7 +146,7 @@ export function LineItemSpecimens() {
         },
         {
           label: "Everything at once",
-          note: "The place gives way first, then the title. The end never moves.",
+          note: "The title shortens, and the place stays readable. The end never moves.",
           node: <Items items={[crowded]} />,
         },
       ].map(({ label, note, node }) => (

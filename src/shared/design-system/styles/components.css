@@ -85,8 +85,10 @@
   .buzz-line-item-end {
     color: var(--text-subtle);
   }
+  /* A long title never squeezes the place out. */
   .buzz-line-item-context {
-    flex-shrink: 4;
+    flex: none;
+    max-width: 40%;
   }
   .buzz-line-item-detail[data-lines="all"] {
     white-space: pre-wrap;

@@ -27,7 +27,8 @@ export function LineItem({
   /** An `IconTile`, or an `Avatar` when the row is a person or agent. */
   leading: ReactNode;
   title: ReactNode;
-  /** Where it lives, such as a thread's channel. It gives way first. */
+  /** Where it lives, such as a thread's channel. A long title
+   * never squeezes it out. */
   context?: ReactNode;
   /** One `Badge` at most. With several to choose from, show what matters most. */
   label?: ReactNode;

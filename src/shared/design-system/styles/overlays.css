@@ -918,10 +918,22 @@ html[data-keyboard-navigation]
   .buzz-dialog[data-presentation="search"] {
     --dialog-padding: var(--space-3);
     --search-palette-radius: calc(var(--radius-panel) + var(--space-1));
+    /* Search is a place to browse, so it takes most of the window. */
+    --dialog-top: clamp(1rem, 6dvh, 4rem);
+    --dialog-available-height: calc(100dvh - 2 * var(--dialog-top));
+    width: min(80rem, calc(100% - 4rem));
     border-radius: var(--search-palette-radius);
     padding-top: 0;
     corner-shape: squircle;
     background: var(--surface-panel);
+  }
+  .buzz-dialog[data-presentation="search"][data-height="stable-tall"] {
+    height: min(60rem, var(--dialog-available-height));
+  }
+  @media (max-width: 30rem) {
+    .buzz-dialog[data-presentation="search"] {
+      width: calc(100% - 2rem);
+    }
   }
   .buzz-dialog[data-presentation="search"] > .buzz-dialog-body {
     /* Keep the focus perimeter inside the body scrollport. */

@@ -780,7 +780,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     purpose:
       "One row for anything people can open, such as a conversation, a thread or a search result.",
     behavior:
-      "The start says what kind of thing it is, the title names it with one label beside it, the detail says what happened, and the end always reads people, time, unread. Leave a part out to hide it. The place shortens first, then the title; the end never moves. The highlight is a fill, so nothing shifts.",
+      "The start says what kind of thing it is, the title names it with one label beside it, the detail says what happened, and the end always reads people, time, unread. Leave a part out to hide it. A long title shortens before the place beside it, and the end never moves. The highlight is a fill, so nothing shifts.",
     variants: ["with details", "one line", "unread", "highlighted"],
     status: "proposed",
     collection: "components",
