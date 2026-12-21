@@ -450,6 +450,9 @@ export type AgentSessions = Readonly<{
  * zero. `input` excludes the cache counts; together they are the prompt. */
 export type TokenCounts = Readonly<{
   input?: number;
+  /** Total prompt tokens, including cached, when uncached `input` could not
+   * be separated because a cache count was not recorded. */
+  prompt?: number;
   output?: number;
   cacheRead?: number;
   cacheWrite?: number;

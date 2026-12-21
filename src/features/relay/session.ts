@@ -405,10 +405,15 @@ export function createRelaySession(
     AbortController,
     readonly ReadFilter[] | undefined
   >();
+  /** Only the initial query uses session backoff. Target and overlay reads
+   * keep their finite retries even after a background start. */
+  const recovering = (settings: ReadOptions | undefined) =>
+    settings?.priority === "background";
   function finiteRead<T>(
     filters: readonly ReadFilter[] | undefined,
     settings: ReadOptions | undefined,
     work: (signal: AbortSignal) => Promise<T>,
+    once = false,
   ): Promise<T> {
     const controller = new AbortController();
     const signal = AbortSignal.any([
@@ -418,6 +423,7 @@ export function createRelaySession(
     ]);
     // Offline and cached-membership reads cannot recover by retrying.
     if (
+      once ||
       !transport ||
       options.cachedOnly ||
       filters?.some((filter) =>
@@ -1658,6 +1664,8 @@ export function createRelaySession(
   };
   const identityNames =
     options.identityNames?.bind(nameSource) ?? bindNames(nameSource);
+  /** Whether each channel whose metadata has settled is a flat chat (DM or Solo). */
+  const flatChannels = new Map<string, boolean>();
   const activity = createAgentActivity(
     !!transport?.agentActivity && !!transport.subscribe,
     (generation) => traffic?.observe?.(generation),
@@ -1668,6 +1676,7 @@ export function createRelaySession(
       ? { source: options.localAgents, scope: transportPartition(transport) }
       : undefined,
     lanes,
+    (channel) => flatChannels.get(channel) === true,
   );
   /** Whether each channel whose metadata the list has shown this session is
    * a DM. */
@@ -1811,25 +1820,32 @@ export function createRelaySession(
   );
   canAccess = channels.canAccess;
   accessVersion = channels.accessVersion;
-  // Kept for the session: a channel's type never changes, though leaving it
-  // or losing access drops it from the list. Only a type the metadata names
-  // settles it: a read that omits the channel leaves it unknown.
-  const readDms = () => {
-    let added = false;
+  // Kept for the session: a channel's type settles once metadata arrives,
+  // though leaving it or losing access drops it from the list. Solo chats can
+  // convert to streams, so flatChannels tracks the latest settled kind.
+  const readChannelTypes = () => {
+    let dmAdded = false;
+    const flatChanged: string[] = [];
     for (const item of channels.queries.list().channels) {
-      if (item.metadataPending || !item.channelType || channelDms.has(item.id))
-        continue;
-      channelDms.set(item.id, item.channelType === "dm");
-      added = true;
+      if (item.metadataPending || !item.channelType) continue;
+      if (!channelDms.has(item.id)) {
+        channelDms.set(item.id, item.channelType === "dm");
+        dmAdded = true;
+      }
+      const flat = item.channelType === "dm" || item.channelType === "solo";
+      if (flatChannels.get(item.id) !== flat) {
+        flatChannels.set(item.id, flat);
+        flatChanged.push(item.id);
+      }
     }
-    if (added) for (const listener of [...dmListeners]) listener();
+    if (dmAdded) for (const listener of [...dmListeners]) listener();
+    if (flatChanged.length) activity.channelsChanged(flatChanged);
   };
-  readDms();
+  readChannelTypes();
   // A type or metadata change is a list change; preview-only traffic is not.
-  if (quietAgents)
-    stopActivityQuiet.push(
-      channels.queries.subscribeList(readDms, { traffic: false }),
-    );
+  stopActivityQuiet.push(
+    channels.queries.subscribeList(readChannelTypes, { traffic: false }),
+  );
   retainedChannelEvent = channels.retainedEvent;
   retainedChannelRevision = channels.retainedRevision;
   retainedChannelEvents = channels.retainedEvents;
@@ -2281,8 +2297,11 @@ export function createRelaySession(
   const inboxFeed = createInboxFeed({
     reactionReader: {
       read: (filters, settings) =>
-        finiteRead(filters, settings, (signal) =>
-          relayRead(filters, { ...settings, signal }),
+        finiteRead(
+          filters,
+          settings,
+          (signal) => relayRead(filters, { ...settings, signal }),
+          recovering(settings) && !!filters[0]?.["#p"],
         ),
     },
     relayAuthor: transport?.relayAuthor,
@@ -2314,12 +2333,21 @@ export function createRelaySession(
     },
     retainedEvent: unread.event,
     retainedEditIds: unread.retainedEditIds,
-    addressedRead: (filter, signal, prepare) =>
-      finiteRead([filter], { signal }, (signal) =>
-        readVerified([filter], { signal }, true, prepare),
-      ),
+    addressedRead: (filter, signal, prepare, priority) => {
+      const settings: ReadOptions = { signal, ...(priority && { priority }) };
+      return finiteRead(
+        [filter],
+        settings,
+        (signal) =>
+          readVerified([filter], { ...settings, signal }, true, prepare),
+        recovering(settings),
+      );
+    },
     channels: channels.queries,
     viewer: transport?.viewer ?? "",
+    // Startup failures stay on Retry for the first reconnect refresh, which
+    // reads both feeds; timed recovery would read them again beside it.
+    recoverable: () => refreshedGeneration === liveGeneration,
     notify,
   });
   let traffic: LiveSubscription | undefined;
@@ -3803,6 +3831,21 @@ export function createRelaySession(
     () => liveRecoveryStatus(live.snapshot()),
     live.retry,
   );
+  // Establishment refreshes both demanded feeds on connection.
+  const activityRecovery = options.cachedOnly
+    ? []
+    : [
+        recoverable(
+          inboxFeed.subscribe,
+          () => loadState(inboxFeed.snapshot()),
+          inboxFeed.recover,
+        ),
+        recoverable(
+          inboxFeed.reactions.subscribe,
+          () => loadState(inboxFeed.reactions.snapshot()),
+          inboxFeed.reactions.recover,
+        ),
+      ];
   let threadRecovery = () => {};
   const recovery = transport
     ? createRecovery([
@@ -3869,6 +3912,7 @@ export function createRelaySession(
             for (const thread of threads) thread.reauthorize();
           },
         ),
+        ...activityRecovery,
         // Visibility owns its quiet retries and exhausts without `transient`,
         // so this source only reports `busy`; its retry is not reached.
         recoverable(
@@ -3885,7 +3929,7 @@ export function createRelaySession(
     const connected = live.snapshot().status === "connected";
     // The live layer owns its own reconnect recovery; retry the rest.
     if (connected && !liveWasConnected) {
-      recovery?.retryNow(liveRecovery);
+      recovery?.retryNow(liveRecovery, ...activityRecovery);
       addressRecoveryConnection++;
       if (addressRecoveryAfterReconnect) scheduleAddressRecovery();
     }

@@ -90,6 +90,7 @@ import {
   sidebarRow,
   sidebarRowMenuItems,
   sidebarRowMenuLayout,
+  sidebarSectionHidden,
   sidebarRowSortModifiers,
   sidebarRowSortModes,
   sortSidebarRows,
@@ -297,6 +298,25 @@ function cardFocusFallback(
     ) ??
     undefined
   );
+}
+
+/** The value while it is set, and for a frame and a task after it clears: a
+ * closing dialog returns focus to its trigger in that time. */
+function useUntilFocusReturns<T>(value: T | undefined): T | undefined {
+  const [kept, setKept] = useState(value);
+  if (value !== undefined && value !== kept) setKept(value);
+  useEffect(() => {
+    if (value !== undefined || kept === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const frame = requestAnimationFrame(() => {
+      timer = setTimeout(() => setKept(undefined));
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
+  }, [value, kept]);
+  return value ?? kept;
 }
 
 /** Release a row held in view once focus or a pointer goes anywhere but that
@@ -687,6 +707,8 @@ export function ChannelInventory({
     contributedRows?.snapshot ?? noSidebarRows,
     contributedRows?.snapshot ?? noSidebarRows,
   );
+  // A plugin that hides cards reads each row's data, as a plugin sort does.
+  const hidesSections = rowContributions.some((entry) => !!entry.hideSection);
   const rowSortModes = useMemo(
     () => sidebarRowSortModes(rowContributions),
     [rowContributions],
@@ -746,7 +768,7 @@ export function ChannelInventory({
   const activityChannel = useMemo<
     boolean | ((channel: ChannelSummary) => boolean)
   >(() => {
-    if (pluginSorted) return true;
+    if (pluginSorted || hidesSections) return true;
     const data = preferences.data;
     const stars = new Set(data?.starred);
     const groupIds = new Set(data?.sections.map((group) => group.id));
@@ -764,13 +786,15 @@ export function ChannelInventory({
       }
       return needsActivity(home);
     };
-  }, [pluginSorted, preferences.data, sectionSort]);
+  }, [pluginSorted, hidesSections, preferences.data, sectionSort]);
   const list = useChannelRoster(queries.channels, {
     activity: activityChannel,
-    preview: pluginSorted,
+    preview: pluginSorted || hidesSections,
     // Otherwise Recent order is the only reader of activity; most messages
     // land in a chat that already leads, so they leave the sidebar alone.
-    ...(pluginSorted || activeFiltered ? {} : { rank: recentAt }),
+    ...(pluginSorted || hidesSections || activeFiltered
+      ? {}
+      : { rank: recentAt }),
   });
   const rosterRecovers = useRecoveryOwns(queries, (live) =>
     rosterRecovering(live.roster),
@@ -1092,22 +1116,31 @@ export function ChannelInventory({
   // Cards default to Recent and the last 30 days, which both need activity;
   // the session reads it on its own only for saved choices. Only cards that
   // render count, and only once saved choices settle, so an all-A–Z sidebar
-  // never reads activity at startup.
+  // never reads activity at startup unless a plugin may hide cards.
   const preferencesSettled =
     !!preferences.data ||
     preferences.status === "error" ||
     preferences.status === "unsupported";
   const needsActivity =
     preferencesSettled &&
-    cards.some(
-      ({ key }) =>
-        sidebarSortNeedsActivity(sectionSort(key)) ||
-        sectionSortModifiers(key).length > 0 ||
-        preferences.data?.filters?.[preferenceGroup(key)] === "active",
-    );
+    (hidesSections ||
+      cards.some(
+        ({ key }) =>
+          sidebarSortNeedsActivity(sectionSort(key)) ||
+          sectionSortModifiers(key).length > 0 ||
+          preferences.data?.filters?.[preferenceGroup(key)] === "active",
+      ));
   useEffect(() => {
     if (needsActivity) return queries.channels.demandActivity?.();
   }, [needsActivity, queries.channels]);
+  // A temporary row's clock counts from its last activity, whatever the sort.
+  // It doesn't hold the first reveal: the clock appears once activity lands.
+  const temporaryRows = sidebarChannels.some(
+    (channel) => channel.ttlSeconds !== undefined,
+  );
+  useEffect(() => {
+    if (temporaryRows) return queries.channels.demandActivity?.();
+  }, [temporaryRows, queries.channels]);
   const startup = useSidebarStartup(
     queries,
     list,
@@ -1247,6 +1280,8 @@ export function ChannelInventory({
   };
   const [createChannelOpen, setCreateChannelOpen] = useState(false);
   const createChannelTrigger = useRef<HTMLButtonElement>(null);
+  // The card Create channel was opened from, kept while the dialog is open.
+  const [createChannelSection, setCreateChannelSection] = useState<string>();
   const removedRowFocus = useRef<
     { channelId: string; target: HTMLElement } | undefined
   >(undefined);
@@ -1620,7 +1655,7 @@ export function ChannelInventory({
   // Filtering keeps the open conversation, any that need you and the row being
   // acted on, so Mark read in an Unreads card keeps your place; the card's size
   // then cuts off what the filter leaves.
-  const shownSections = useSidebarFilters(
+  const filteredSections = useSidebarFilters(
     orderedSections
       .filter(({ key }) => !workspaceFrames.has(key))
       .map((section) =>
@@ -1642,6 +1677,111 @@ export function ChannelInventory({
     sectionPreferences(preferences.data?.activeWindowSeconds),
     list.activityStatus === "ready",
   );
+  // Someone working in a card keeps it: focus in it or its dialogs.
+  const [heldSections, setHeldSections] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const holdSection = useCallback((key: string) => {
+    setHeldSections((previous) => new Set([...previous, key]));
+    return () =>
+      setHeldSections((previous) => {
+        if (!previous.has(key)) return previous;
+        const next = new Set(previous);
+        next.delete(key);
+        return next;
+      });
+  }, []);
+  // A drag measures the cards as they stood when it started, so which cards
+  // are hidden stays as it was until the drag ends.
+  const hiddenNow = useRef<ReadonlySet<string>>(new Set());
+  const [dragHidden, setDragHidden] = useState<ReadonlySet<string>>();
+  const draggingChange = useCallback(
+    (dragging: boolean) =>
+      setDragHidden(dragging ? hiddenNow.current : undefined),
+    [],
+  );
+  // A row contribution can leave a whole card out. The card keeps its slot and
+  // its place, and draws nothing; with no rows listed, nothing navigates into
+  // it. A card with the open conversation, a draft, an open editor, a row
+  // being acted on or someone working in it stays.
+  // Rows of a hidden card are not mounted, so nothing else reads their
+  // unread state: read it here, so an answer that depends on it can change.
+  const sectionUnread = useSidebarRowUnread(
+    queries.unread,
+    hidesSections
+      ? JSON.stringify(
+          filteredSections.flatMap((section) =>
+            section.rows.map(({ id }) => id),
+          ),
+        )
+      : "[]",
+  );
+  // Cards and rows that dialogs drawn outside the card came from. Each stays
+  // until its dialog has handed focus back, when the card's own hold takes over.
+  const settingsCard = useUntilFocusReturns(
+    workspaceSettings && `group:${workspaceSettings.id}`,
+  );
+  const createChannelCard = useUntilFocusReturns(
+    createChannelOpen ? createChannelSection : undefined,
+  );
+  const newWorkspaceCard = useUntilFocusReturns(
+    creatingSection ? "channels" : undefined,
+  );
+  const chatToolRow = useUntilFocusReturns(chatTool?.channel.id);
+  const creatingForRow = useUntilFocusReturns(creatingFor?.channel.id);
+  const shownSections =
+    !hidesSections && !dragHidden
+      ? filteredSections
+      : filteredSections.map((section) => {
+          if (
+            section.key === SIDEBAR_PAGES_SECTION ||
+            composedChatSections.has(section.key) ||
+            (dragHidden
+              ? !dragHidden.has(section.key)
+              : section.key === renamingSection ||
+                section.key === namingWorkspace?.key ||
+                heldSections.has(section.key) ||
+                section.key === settingsCard ||
+                section.key === createChannelCard ||
+                section.key === newWorkspaceCard ||
+                sectionDrafts(section.key).length > 0 ||
+                section.allRows.some(
+                  ({ id }) =>
+                    id === current?.id ||
+                    id === moved?.channelId ||
+                    id === actingOn ||
+                    id === chatToolRow ||
+                    id === creatingForRow ||
+                    id === lifecycleDialog?.channel.id,
+                ) ||
+                !sidebarSectionHidden(rowContributions, {
+                  key: section.key,
+                  title: section.title,
+                  rows: section.rows.map((channel) =>
+                    sidebarRow(
+                      channel,
+                      pluginRowSectionKey(channel, section.key),
+                      sectionUnread.get(channel.id) ??
+                        queries.unread.snapshot({
+                          kind: "channel",
+                          channelId: channel.id,
+                        }),
+                      channel.id === shownSelected,
+                    ),
+                  ),
+                }))
+          )
+            return section;
+          return { ...section, rows: [], hidden: true as const };
+        });
+  const hiddenSectionKeys = new Set(
+    shownSections.flatMap((section) =>
+      "hidden" in section ? [section.key] : [],
+    ),
+  );
+  useLayoutEffect(() => {
+    hiddenNow.current = hiddenSectionKeys;
+  });
   const movedId = moved?.channelId;
   useReleaseOnLeave(movedId, () => setMoved(undefined));
   useReleaseOnLeave(actingOn, () => setActingOn(undefined));
@@ -1911,9 +2051,13 @@ export function ChannelInventory({
   };
   const sectionMove = (key: string) => {
     if (!cardIndex.has(key) && !orderWritable) return undefined;
-    const index = shownOrder.indexOf(key);
-    const previous = shownOrder[index - 1];
-    const next = shownOrder[index + 1];
+    // Steps land beside the next card the sidebar shows, not a hidden one.
+    const shown = shownOrder.filter(
+      (other) => other === key || !hiddenSectionKeys.has(other),
+    );
+    const index = shown.indexOf(key);
+    const previous = shown[index - 1];
+    const next = shown[index + 1];
     return {
       ...(previous ? { up: () => reorderSection(key, previous) } : {}),
       ...(next ? { down: () => reorderSection(key, next) } : {}),
@@ -2432,17 +2576,6 @@ export function ChannelInventory({
     },
     [sidebar.list],
   );
-  const rowMenuFinalFocus = useCallback(
-    (channelId: string) =>
-      pendingCreate.current
-        ? false
-        : recoveryFocus.current
-          ? (rowFocusTarget(recoveryFocus.current) ?? false)
-          : removedRowFocus.current?.channelId === channelId
-            ? removedRowFocus.current.target
-            : (rowFocusTarget(channelId) ?? false),
-    [rowFocusTarget],
-  );
   const sidebarFocusFallback = useCallback(
     () =>
       sidebar.list.current?.querySelector<HTMLElement>(
@@ -2456,6 +2589,21 @@ export function ChannelInventory({
         ?.querySelector<HTMLButtonElement>("button"),
     [sidebar.list],
   );
+  const rowMenuFinalFocus = useCallback(
+    (channelId: string) =>
+      pendingCreate.current
+        ? false
+        : recoveryFocus.current
+          ? (rowFocusTarget(recoveryFocus.current) ?? false)
+          : removedRowFocus.current?.channelId === channelId
+            ? // Hiding the row can hide its whole card too.
+              removedRowFocus.current.target.isConnected
+              ? removedRowFocus.current.target
+              : (sidebarFocusFallback() ?? false)
+            : (rowFocusTarget(channelId) ?? false),
+    [rowFocusTarget, sidebarFocusFallback],
+  );
+
   useLayoutEffect(() => {
     if (!rowFocus || !slotsMounted) return;
     (rowFocusTarget(rowFocus) ?? sidebarFocusFallback())?.focus({
@@ -2769,6 +2917,11 @@ export function ChannelInventory({
         } else if (action === "chat") newChat(placement);
         else if (action === "channel") {
           createChannelTrigger.current = trigger;
+          setCreateChannelSection(
+            trigger
+              ?.closest("[data-sidebar-section]")
+              ?.getAttribute("data-sidebar-section") ?? undefined,
+          );
           setInitialStarred(!!placement.starred);
           setInitialGroup(placement.project ?? "");
           setCreateChannelOpen(true);
@@ -2876,6 +3029,7 @@ export function ChannelInventory({
             );
         }}
         onReorder={reorderSection}
+        onDraggingChange={draggingChange}
         overlay={(id, group) => {
           if (group) {
             const section = sections.find(({ key }) => key === id);
@@ -2947,7 +3101,8 @@ export function ChannelInventory({
               element: (
                 <TeamSidebarSection
                   render={() =>
-                    section.key === SIDEBAR_PAGES_SECTION ? (
+                    "hidden" in section ? null : section.key ===
+                      SIDEBAR_PAGES_SECTION ? (
                       <DroppableSidebarSection
                         key={section.key}
                         groupIndex={topLevelGroupIds.indexOf(section.key)}
@@ -2980,6 +3135,7 @@ export function ChannelInventory({
                         title={section.title}
                         icon={section.icon}
                         session={queries}
+                        hold={holdSection}
                         open={
                           !sidebar.collapsed.includes(section.key) ||
                           renamingSection === section.key
@@ -3106,6 +3262,7 @@ export function ChannelInventory({
                                 available: queries.channelCreation.available,
                                 open: (trigger) => {
                                   createChannelTrigger.current = trigger;
+                                  setCreateChannelSection("channels");
                                   setInitialStarred(false);
                                   setInitialGroup("");
                                   setCreateChannelOpen(true);

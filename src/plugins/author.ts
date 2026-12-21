@@ -119,6 +119,7 @@ export type {
   SidebarRowContribution,
   SidebarRowMenuGroup,
   SidebarRowMenuItem,
+  SidebarRowSection,
   SidebarRows,
 } from "../features/channel-navigation/sidebar-rows-service";
 export type {

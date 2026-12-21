@@ -421,13 +421,22 @@ describe("calendar time zones", () => {
     expires_at: null,
   });
   it("reads what Stable stored locally, but stores only IANA names", () => {
-    for (const zone of ["+05:30", "-08", "america/new_york", "utc"]) {
+    for (const zone of [
+      "+05:30",
+      "-08",
+      "america/new_york",
+      "utc",
+      // A miscased link Intl resolves to another name.
+      "us/eastern",
+    ]) {
       expect(validateObject("watch/t", at(zone))).toBeUndefined();
       expect(zoneProblem(at(zone))).toMatch(/IANA time zone name/);
     }
     for (const zone of [
       "America/New_York",
       "Asia/Calcutta",
+      "Asia/Kolkata",
+      "America/Argentina/Buenos_Aires",
       "US/Eastern",
       "UTC",
       "GMT",

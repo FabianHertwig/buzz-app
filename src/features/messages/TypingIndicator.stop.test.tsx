@@ -132,13 +132,260 @@ it("keeps each agent's Stop in the chooser while several work, keeping keyboard 
   expect(screen.getByRole("button", { name: "Stop Agent" })).toBeVisible();
   f.update([], two);
   expect(screen.queryByRole("dialog")).toBeNull();
-  // A second request that cannot be stopped here also keeps the chooser.
-  const { stoppable: _stoppable, ...unstoppable } = localWork(agent, "second");
+  // A second request in a separate routed session that cannot be stopped keeps the chooser.
+  const { stoppable: _stoppable, ...unstoppable } = {
+    ...localWork(agent, "second"),
+    threadRootId: secondRoot,
+    physicalThreadRootId: root,
+  };
   f.update([], { local: [localWork(agent, "first"), unstoppable] });
   expect(
     screen.getByRole("button", { name: "Activity: Agent working" }),
   ).toHaveAttribute("aria-haspopup");
   expect(screen.queryByRole("button", { name: "Stop Agent" })).toBeNull();
+});
+
+it("keeps inline Stop on the active request while a follow-up queues in the same conversation", async () => {
+  const f = fixture();
+  const user = userEvent.setup();
+  const { interrupt, session } = stoppableSession(f);
+  const active = {
+    ...localWork(agent, "first"),
+    sourceRootId: null,
+    threadRootId: "first",
+  };
+  const queued = {
+    ...localWork(agent, "second"),
+    sourceRootId: null,
+    threadRootId: "second",
+    state: "waiting" as const,
+  };
+  f.update([], { local: [active, queued] });
+  render(
+    <TypingIndicator
+      session={session}
+      channelId="channel"
+      inFlow
+      openActivity={() => true}
+      canOpenActivity={() => true}
+    />,
+  );
+  const bubble = screen.getByRole("button", {
+    name: "Activity: Agent working",
+  });
+  expect(bubble).not.toHaveAttribute("aria-haspopup");
+  await user.click(screen.getByRole("button", { name: /^Stop Agent\b/ }));
+  expect(interrupt).toHaveBeenCalledExactlyOnceWith(agent, "channel", "first");
+  // If the indicator owner itself cannot be stopped, keep the chooser instead
+  // of binding inline Stop to another request.
+  const { stoppable: _stoppable, ...unstoppableOwner } = {
+    ...queued,
+    state: "working" as const,
+    step: { tool: "Read", target: "file.ts" },
+  };
+  f.update([], { local: [active, unstoppableOwner] });
+  expect(
+    screen.getByRole("button", { name: "Reading file.ts" }),
+  ).toHaveAttribute("aria-haspopup");
+  expect(screen.queryByRole("button", { name: /^Stop Agent\b/ })).toBeNull();
+  // Live thread work alongside a queued flat non-owner still keeps the chooser.
+  f.update([], {
+    local: [active, queued, { ...localWork(agent, "threaded"), thread: true }],
+  });
+  expect(
+    screen.getByRole("button", { name: "Activity: Agent working" }),
+  ).toHaveAttribute("aria-haspopup");
+  expect(screen.queryByRole("button", { name: /^Stop Agent\b/ })).toBeNull();
+});
+
+it("moves focus from inline Stop back to the bubble when a queued flat request promotes while the cue stays mounted", async () => {
+  const f = fixture();
+  const user = userEvent.setup();
+  const open = vi.fn(() => true);
+  const { interrupt, session } = stoppableSession(f);
+  const active = {
+    ...localWork(agent, "first"),
+    sourceRootId: null,
+    threadRootId: "first",
+  };
+  const queued = {
+    ...localWork(agent, "second"),
+    sourceRootId: null,
+    threadRootId: "second",
+    state: "waiting" as const,
+  };
+  f.update([], { local: [active, queued] });
+  render(
+    <TypingIndicator
+      session={session}
+      channelId="channel"
+      latestMessageId="plain-c"
+      inFlow
+      openActivity={open}
+      canOpenActivity={() => true}
+    />,
+  );
+  const stop = screen.getByRole("button", { name: /^Stop Agent\b/ });
+  act(() => stop.focus());
+  expect(stop).toHaveFocus();
+  // First request finishes while a later plain message keeps the end cue mounted.
+  // Keying the Stop slot by control key unmounts the old button so focus moves
+  // back to the bubble and Enter cannot cancel the newly promoted request.
+  f.update([], {
+    local: [
+      { ...active, state: "done" as const },
+      { ...queued, state: "working" as const },
+    ],
+  });
+  const bubble = screen.getByRole("button", {
+    name: "Activity: Agent working",
+  });
+  expect(bubble).toHaveFocus();
+  expect(
+    screen.getByRole("button", { name: /^Stop Agent\b/ }),
+  ).not.toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(interrupt).not.toHaveBeenCalled();
+  expect(open).toHaveBeenCalledOnce();
+});
+
+it("moves focus off inline Stop when a remote flat turn hands over to the next turn with identical labels", async () => {
+  const f = fixture();
+  const user = userEvent.setup();
+  const open = vi.fn(() => true);
+  const interrupt = vi.fn(async () => true);
+  const remote = {
+    subscribe: () => () => {},
+    snapshot: () => undefined,
+    interruptible: (_: string, __: unknown, channelLevel?: string) =>
+      channelLevel === "channel",
+    interrupt,
+  } as unknown as Agents;
+  const reqA = "1".repeat(64);
+  const reqB = "2".repeat(64);
+  const reqC = "3".repeat(64);
+  const remoteTurn = (
+    turnId: string,
+    messageId: string | undefined,
+    state: "working" | "ended",
+  ) => ({
+    turn: {
+      agent,
+      channelId: "channel",
+      turnId,
+      flat: true,
+      state,
+      timestamp: 100,
+      ...(messageId
+        ? {
+            triggeringEventIds: [messageId],
+            requests: [{ messageId, threadRootId: messageId }],
+          }
+        : {}),
+    },
+    records: [
+      ...(messageId
+        ? [["turn_started", { triggeringEventIds: [messageId] }] as const]
+        : []),
+      [
+        "acp_write",
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "session/prompt",
+          params: {
+            sessionId: turnId,
+            prompt: [
+              {
+                type: "text",
+                text: "<context>\nScope: channel\n</context>\n\nHi",
+              },
+            ],
+          },
+        },
+      ],
+      ...(state === "ended" ? [["turn_completed", {}] as const] : []),
+    ].map(([kind, payload], seq) => ({
+      id: `${turnId}${seq}`,
+      agent,
+      channelIds: ["channel"],
+      createdAt: 1,
+      receivedAt: 100 + seq,
+      kind: kind as string,
+      plaintext: JSON.stringify({
+        kind,
+        channelId: "channel",
+        turnId,
+        seq,
+        timestamp: "2026-10-29T12:00:00Z",
+        payload,
+      }),
+    })),
+  });
+  const noTyping: never[] = [];
+  const update = (...turns: ReturnType<typeof remoteTurn>[]) =>
+    f.update(noTyping, {
+      turns: turns.map((item) => item.turn),
+      records: turns.flatMap((item) => item.records),
+    });
+  update(remoteTurn("turn-a", reqA, "working"));
+  render(
+    <AgentsContext.Provider value={remote}>
+      <TypingIndicator
+        session={f.session}
+        channelId="channel"
+        latestMessageId="plain-c"
+        inFlow
+        openActivity={open}
+        canOpenActivity={() => true}
+      />
+    </AgentsContext.Provider>,
+  );
+  const bubble = () =>
+    screen.getByRole("button", { name: "Activity: Agent working" });
+  const stop = () => screen.getByRole("button", { name: /^Stop Agent\b/ });
+  act(() => stop().focus());
+  expect(stop()).toHaveFocus();
+  // B starts before A's completion reaches the viewer. Even while A still owns
+  // the indicator, the remote Stop now covers B too, so focus returns to the
+  // bubble and Enter cannot interrupt B during the overlap.
+  update(
+    remoteTurn("turn-a", reqA, "working"),
+    remoteTurn("turn-b", reqB, "working"),
+  );
+  expect(bubble()).toHaveFocus();
+  expect(stop()).not.toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(interrupt).not.toHaveBeenCalled();
+  expect(open).toHaveBeenCalledTimes(1);
+  // Focus Stop again during the overlap, then let A complete while B keeps
+  // the identical "working" label. Focus returns to the bubble again.
+  act(() => stop().focus());
+  expect(stop()).toHaveFocus();
+  update(
+    remoteTurn("turn-a", reqA, "ended"),
+    remoteTurn("turn-b", reqB, "working"),
+  );
+  expect(bubble()).toHaveFocus();
+  expect(stop()).not.toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(interrupt).not.toHaveBeenCalled();
+  expect(open).toHaveBeenCalledTimes(2);
+  // C's prompt arrives before C's turn_started: without triggers, otherWork
+  // moves Stop into the chooser. Once C's start arrives (reusing the same
+  // empty typing array, turn IDs and labels), inline Stop returns immediately.
+  update(
+    remoteTurn("turn-b", reqB, "working"),
+    remoteTurn("turn-c", undefined, "working"),
+  );
+  expect(bubble()).toHaveAttribute("aria-haspopup");
+  expect(screen.queryByRole("button", { name: /^Stop Agent\b/ })).toBeNull();
+  update(
+    remoteTurn("turn-b", reqB, "working"),
+    remoteTurn("turn-c", reqC, "working"),
+  );
+  expect(bubble()).not.toHaveAttribute("aria-haspopup");
+  expect(stop()).toBeVisible();
 });
 
 it("keeps the chooser in the channel when the agent also works in a thread", () => {

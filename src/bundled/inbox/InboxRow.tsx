@@ -64,7 +64,7 @@ export const incompletePreview = (
   ids: readonly (string | undefined)[],
 ) =>
   ids.some((id) => id !== undefined && feed.incomplete.includes(id))
-    ? feed.status === "error"
+    ? feed.status === "error" && !feed.transient
       ? "Preview unavailable. Retry activity."
       : "Preview updating…"
     : undefined;

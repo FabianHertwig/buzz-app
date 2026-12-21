@@ -721,6 +721,13 @@ function PersonalComposer(props: OwnedComposerProps) {
   );
 }
 
+/** Who a draft tags, in any order. */
+function taggedKey(recipients: readonly MentionRecipient[]) {
+  return [...new Set(recipients.map((person) => person.pubkey))]
+    .sort()
+    .join(",");
+}
+
 function routedKey(agents: readonly MentionRecipient[]) {
   return agents.map((agent) => agent.pubkey).join(",");
 }
@@ -1684,6 +1691,8 @@ function Composer({
   const saveDraft = (
     next: MentionDraft,
     source: "action" | "editor" | "prefill" = "action",
+    /** What to save when it isn't what shows. */
+    saved?: MentionDraft,
   ) => {
     const { chatCards, forward, gifs } = valueRef.current;
     if (chatCards || forward !== undefined || gifs)
@@ -1704,31 +1713,32 @@ function Composer({
     valueRef.current = next;
     updateDraft(next);
     if (source === "prefill" || editing.target || replacingRef.current) return;
+    const stored = saved ?? next;
 
     if (submission) {
       // Submission recovery checks the durable prompt before restoring a
       // rejected send. It must see newer edits made in another window.
-      unsavedDraft.current = !writeView(scope, draftKey, next);
+      unsavedDraft.current = !writeView(scope, draftKey, stored);
       setSubmissionUnsaved(unsavedDraft.current);
       submission.unsaved?.(
         unsavedDraft.current || unsavedPicks.current.size > 0,
       );
-      submission.onDraftChange?.(next);
+      submission.onDraftChange?.(stored);
       return;
     }
     cancelDraftSave();
     dirty.current = true;
     edited.current = true;
-    if (conflictDraft.current) conflictDraft.current.draft = next;
-    else if (conflict && !accepted) reportConflict(next);
+    if (conflictDraft.current) conflictDraft.current.draft = stored;
+    else if (conflict && !accepted) reportConflict(stored);
     if (conflict || conflictDraft.current || accepted) return;
     if (source === "editor")
       pendingDraftSave.current = {
         timer: setTimeout(flushDraft, 300),
-        draft: next,
-        save: () => persist(next),
+        draft: stored,
+        save: () => persist(stored),
       };
-    else persist(next);
+    else persist(stored);
   };
   function persist(
     next: MentionDraft,
@@ -3798,6 +3808,45 @@ function Composer({
     // while unfocused: a retained editor keeps its caret when focused later.
     input.current?.setSelectionRange(seed.text.length, seed.text.length);
   });
+  /** Whom Buzz tags here itself, from the inputs the seed effects read: no
+   * one alone with agents; the plugin or workspace default if there is one;
+   * otherwise the latest message's agents, with Remember mentioned agents on.
+   * `latest` is that message, read from the window. */
+  const autoTags = (latest: Pick<ChannelMessage, "mentions"> | undefined) => {
+    if (routing) return;
+    if (seedMention) return taggedKey([seedMention]);
+    if (!rememberAgentsPreference()) return;
+    return latest && taggedKey(seedMentions(session, latest).recipients);
+  };
+  // The message that seeds this composer. A typed draft stops reading its
+  // window, so this reads it now, not from render.
+  const latestSeed = () =>
+    threadSeed ?? (seedsFromWindow ? windowSeed() : undefined);
+  /** Makes the draft on screen this composer's own prefill, as after a send or
+   * a clear back to it: settled for the latest message like an edit, so only
+   * a newer one of the viewer's seeds over it. */
+  const adoptPrefill = (next: MentionDraft) => {
+    automaticTag.current = next.recipients.length
+      ? JSON.stringify(next)
+      : undefined;
+    seedClosed.current = false;
+    viewerEdited.current = undefined;
+    const latest = latestSeed();
+    if (latest) seedApplied.current = seedKey(latest);
+  };
+  /** Whether a clear left only agents Buzz tags here itself: nothing the
+   * viewer picked, and nothing else in the draft. */
+  const keptPrefill = (next: MentionDraft) => {
+    const { forward, chatCards, gifs } = valueRef.current;
+    return (
+      !forward &&
+      !chatCards?.length &&
+      !gifs?.length &&
+      !attachments.items.length &&
+      !next.recipients.some((person) => person.explicit) &&
+      taggedKey(next.recipients) === autoTags(latestSeed())
+    );
+  };
   // Alone in a Solo chat, a send addresses agents; with people it is a conversation.
   const needsRecipient = (requireMention || solo) && !withPeople;
   const recipientHint = routing
@@ -5047,17 +5096,7 @@ function Composer({
       // addresses no one is tagged for it again.
       autoTagged.current =
         pluginDefault && !followUp.recipients.length ? undefined : draftKey;
-      automaticTag.current = followUp.recipients.length
-        ? JSON.stringify(followUp)
-        : undefined;
-      // The typed draft that closed seeding is gone: the follow-up is this
-      // composer's own, settled for the message on screen like an edit, so a
-      // newer message of the viewer's seeds over it once it lands. The typed
-      // draft was not seeking, so the window is read here, not from render.
-      seedClosed.current = false;
-      viewerEdited.current = undefined;
-      const latest = threadSeed ?? (seedsFromWindow ? windowSeed() : undefined);
-      if (latest) seedApplied.current = seedKey(latest);
+      adoptPrefill(followUp);
       if (id) onSend?.(id);
       if (replaced) {
         // The edit never wrote the saved draft. The draft set aside for it
@@ -5790,7 +5829,17 @@ function Composer({
                 aria-describedby={
                   pasteTooLong ? `${inputId}-paste-error` : undefined
                 }
-                onDraftChange={(next) => {
+                // An edit keeps its own text: a clear there keeps no agents.
+                keepsAgent={
+                  editing.target || replacing
+                    ? undefined
+                    : (pubkey) =>
+                        knownAgentPubkeys(
+                          session.profiles.snapshot(),
+                          session.agentChoices.snapshot(),
+                        ).has(pubkey)
+                }
+                onDraftChange={(next, keptAgents) => {
                   // Remounting the editor can replay our own prefill as a change.
                   if (
                     automaticTag.current !== undefined &&
@@ -5798,6 +5847,20 @@ function Composer({
                   )
                     return;
                   setPasteTooLong(false);
+                  // A clear back to the agents Buzz tags here is this
+                  // composer's own prefill again, as after a send: nothing is
+                  // saved, and they come back when it is shown again.
+                  if (keptAgents && keptPrefill(next)) {
+                    saveDraft(next, "editor", mentionDraft(""));
+                    adoptPrefill(valueRef.current);
+                    // A default's prefill keeps following its answers.
+                    if (seedMention && pluginSeeds) {
+                      pluginTag.current = automaticTag.current;
+                      workspaceTag.current = !!workspaceDefaults;
+                    }
+                    completion.observe(true);
+                    return;
+                  }
                   const textChanged = next.text !== valueRef.current.text;
                   // The default tag's prefill shows without being saved.
                   if (seeding.current) {
