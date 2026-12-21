@@ -716,21 +716,15 @@ function InboxList({
     failedMutation.current = undefined;
     setError(undefined);
   }
-  // Dismissing a visit also dismisses any Join dialog over it. Wait until
-  // Activity owns the current entry again, even if the roster never changes.
-  const activeVisit = useSyncExternalStore(navigator.subscribe, () => {
-    const { entry } = navigator.snapshot();
-    return entry.id === navigation?.entryId && !entry.target.join;
-  });
   useEffect(() => {
-    if (!activeVisit) return;
-    dismissVisits(
-      session,
-      navigator,
-      scope,
-      ({ channelId }) => !!channelById.get(channelId)?.archived,
-    );
-  }, [activeVisit, channelById, navigator, scope, session]);
+    // An archive leaves a list visit. Dismissing the visit would also
+    // discard a Join draft reachable through Forward.
+    const visits = itemVisits.get(session);
+    if (!visits) return;
+    for (const [id, visit] of visits) {
+      if (channelById.get(visit.tab.channelId)?.archived) visits.delete(id);
+    }
+  }, [channelById, session]);
   function retired(channelId: string) {
     const channel = channelById.get(channelId);
     return (
