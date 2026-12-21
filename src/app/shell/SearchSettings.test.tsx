@@ -18,6 +18,7 @@ import type { AppServices } from "../services";
 import { SearchChoices, type SearchGroup } from "./SearchChoices";
 import { useSearchSettings } from "./SearchSettings";
 import { GearIcon } from "../../shared/design-system/icons";
+import { keepAgentsPreference } from "../../features/messages/keep-agents-preference";
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -736,4 +737,34 @@ it("keeps the name as the title of a notification row paused in a development bu
   expect(
     shown(screen.getByRole("row", { name: "Sound — Notifications" })),
   ).toEqual(["Sound", "Notifications · Paused in this development build"]);
+});
+
+it("finds the switch for keeping agents on clear, which has no row in Settings, and changes it in place", () => {
+  localStorage.clear();
+  function Palette() {
+    const inlineSettings = useSearchSettings({
+      query: "clearing",
+      navigation: { open: vi.fn() } as unknown as AppServices["navigation"],
+      close: vi.fn(),
+      openSection: vi.fn(),
+    });
+    return (
+      <SearchChoices
+        query="clearing"
+        onQueryChange={() => {}}
+        input={createRef()}
+        groups={[]}
+        inlineSettings={inlineSettings}
+      />
+    );
+  }
+  render(<Palette />);
+  const toggle = screen.getByRole("switch", {
+    name: "Keep agents when clearing a message",
+  });
+  expect(toggle).toBeChecked();
+  fireEvent.click(toggle);
+  expect(keepAgentsPreference()).toBe(false);
+  expect(toggle).not.toBeChecked();
+  localStorage.clear();
 });

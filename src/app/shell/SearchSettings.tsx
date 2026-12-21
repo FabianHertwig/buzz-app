@@ -10,6 +10,10 @@ import { SwitchPreferenceRow } from "../../shared/design-system/ui/SwitchPrefere
 import { Switch } from "../../shared/design-system/ui/Switch";
 import { Select } from "../../shared/design-system/ui/Select";
 import { Button } from "../../shared/design-system/ui/Button";
+import {
+  setKeepAgentsPreference,
+  useKeepAgentsPreference,
+} from "../../features/messages/keep-agents-preference";
 
 const entries = [
   {
@@ -31,6 +35,14 @@ const entries = [
     keywords: "direct messages conversation alerts",
   },
 ] as const;
+
+/** A switch found only here: Settings has no row for it, so its row in
+ * search changes it in place. */
+const keepAgents = {
+  label: "Keep agents when clearing a message",
+  section: "Conversations",
+  keywords: "clear select all delete agent tags mentions old way",
+} as const;
 
 const noSubscribe = () => () => {};
 const noSnapshot = () => null;
@@ -216,6 +228,20 @@ export function useSearchSettings({
       },
     ];
   });
+  const keepAgentsRank = Math.min(
+    matchRank(keepAgents.label, needle) ?? Infinity,
+    (wordRank(keepAgents.keywords + " settings", needle) ?? Infinity) + 1,
+  );
+  if (Number.isFinite(keepAgentsRank))
+    controls.push(
+      controlDestination(
+        "search-setting-keep-agents",
+        keepAgents.label,
+        keepAgents.section,
+        <KeepAgentsPreference />,
+        keepAgentsRank,
+      ),
+    );
   const settings = [...sections, ...controls].sort(
     (a, b) => (a.rank ?? 0) - (b.rank ?? 0),
   );
@@ -382,6 +408,20 @@ function ColorMode({ appearance }: { appearance: AppServices["appearance"] }) {
         </p>
       )}
     </>
+  );
+}
+
+function KeepAgentsPreference() {
+  const checked = useKeepAgentsPreference();
+  return (
+    <SwitchPreferenceRow
+      variant="search"
+      icon={<GearIcon size={21} />}
+      label={keepAgents.label}
+      description={keepAgents.section}
+      checked={checked}
+      onCheckedChange={setKeepAgentsPreference}
+    />
   );
 }
 
