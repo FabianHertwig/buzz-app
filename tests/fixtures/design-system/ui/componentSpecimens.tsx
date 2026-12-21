@@ -119,6 +119,11 @@ import { FullPageSurface } from "../../../../src/shared/design-system/ui/FullPag
 import { PreviewCard } from "../../../../src/shared/design-system/ui/PreviewCard";
 import { ScrollRow } from "../../../../src/shared/design-system/ui/ScrollRow";
 import { ReorderSpecimens } from "./ReorderSpecimens";
+import {
+  IconTileSpecimens,
+  LineItemSpecimens,
+  ViewTabsSpecimen,
+} from "./LineItemSpecimens";
 import { ContentCard } from "../../../../src/shared/design-system/ui/ContentCard";
 import type { ChipAddress } from "../../../../src/shared/design-system/chips/address";
 import { chipFaces } from "../../../../src/shared/design-system/chips/faceResolver";
@@ -2700,6 +2705,9 @@ export const COMPONENT_SPECIMENS: Record<string, () => ReactNode> = {
     </ContentCard>
   ),
   reorder: ReorderSpecimens,
+  "line-item": LineItemSpecimens,
+  "icon-tile": IconTileSpecimens,
+  "view-tabs": ViewTabsSpecimen,
   "scroll-row": () => (
     <ScrollRow className="gap-2" style={{ width: "20rem" }}>
       {["One", "Two", "Three"].map((title) => (

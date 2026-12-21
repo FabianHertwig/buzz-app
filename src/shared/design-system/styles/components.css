@@ -10,6 +10,175 @@
 @layer components {
   /* Reorder: the picked-up item lifts off its list; everything else only
      moves. */
+  /* A kind or a count in one quiet square; see IconTile. */
+  .buzz-icon-tile {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: var(--space-8);
+    height: var(--space-8);
+    border-radius: var(--radius-chip);
+    background: var(--affordance-subtle);
+    color: var(--text-subtle);
+    font-variant-numeric: tabular-nums;
+  }
+  .buzz-icon-tile[data-size="small"] {
+    @apply text-caption;
+    width: var(--space-6);
+    height: var(--space-6);
+    border-radius: calc(var(--radius-chip) - var(--space-1));
+  }
+
+  /* One row for anything that can be opened; see LineItem. The highlight is a
+     fill, so nothing shifts as it moves. */
+  .buzz-line-item {
+    @apply text-body-sm;
+    display: flex;
+    width: 100%;
+    min-width: 0;
+    align-items: center;
+    gap: var(--space-3);
+    border: 0;
+    border-radius: var(--line-item-radius, var(--radius-row));
+    padding: var(--space-2) var(--space-3);
+    background: transparent;
+    color: var(--text-standard);
+    text-align: start;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .buzz-line-item[data-single] {
+    padding-block: var(--space-half);
+  }
+  .buzz-line-item[data-highlighted] {
+    background: var(--affordance-selected);
+  }
+  .buzz-line-item[data-single] .buzz-icon-tile {
+    background: transparent;
+  }
+  .buzz-line-item[data-highlighted]:not([data-single]) .buzz-icon-tile {
+    background: var(--surface-panel);
+  }
+  .buzz-line-item-text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .buzz-line-item-line {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+  .buzz-line-item-title,
+  .buzz-line-item-context,
+  .buzz-line-item-detail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .buzz-line-item-context,
+  .buzz-line-item-detail,
+  .buzz-line-item-end {
+    color: var(--text-subtle);
+  }
+  .buzz-line-item-context {
+    flex-shrink: 4;
+  }
+  .buzz-line-item-detail[data-lines="all"] {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .buzz-line-item-label,
+  .buzz-line-item-people {
+    display: flex;
+    flex: none;
+  }
+  .buzz-line-item[data-unread] .buzz-line-item-title {
+    font-weight: var(--type-weight-medium);
+  }
+  .buzz-line-item-end {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: var(--space-3);
+    white-space: nowrap;
+  }
+  .buzz-line-item-time {
+    min-width: 2.25rem;
+    text-align: end;
+    font-variant-numeric: tabular-nums;
+  }
+  /* Holds its place, so times line up whether or not a row is unread. */
+  .buzz-line-item-dot {
+    flex: none;
+    width: var(--space-2);
+    height: var(--space-2);
+    margin-inline-start: calc(-1 * var(--space-1));
+    border-radius: var(--radius-pill);
+  }
+  .buzz-line-item[data-unread] .buzz-line-item-dot {
+    background: var(--affordance-accent-prominent);
+  }
+  html[data-keyboard-navigation] .buzz-line-item:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: -2px;
+  }
+
+  /* Quiet text tabs; see ViewTabs. */
+  .buzz-view-tabs {
+    display: flex;
+    flex: none;
+    gap: var(--space-half);
+    min-width: 0;
+    margin: 0;
+    border: 0;
+    padding: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .buzz-view-tabs-order {
+    display: flex;
+    flex: none;
+    gap: var(--space-half);
+  }
+  .buzz-view-tab {
+    @apply text-body-sm;
+    flex: none;
+    height: var(--size-control-sm);
+    border: 0;
+    border-radius: var(--radius-pill);
+    padding: 0 var(--space-3);
+    background: transparent;
+    color: var(--text-subtle);
+    cursor: pointer;
+  }
+  .buzz-view-tab > span {
+    display: block;
+    max-width: 14rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .buzz-view-tab:is([data-dragging], [aria-pressed="true"]) {
+    color: var(--text-standard);
+  }
+  .buzz-view-tab[aria-pressed="true"] {
+    background: var(--affordance-selected);
+  }
+  @media (hover: hover) {
+    .buzz-view-tab:hover {
+      color: var(--text-standard);
+    }
+  }
+  html[data-keyboard-navigation] .buzz-view-tab:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: -2px;
+  }
+
   .buzz-reorder-item {
     position: relative;
     isolation: isolate;

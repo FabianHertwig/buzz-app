@@ -160,7 +160,13 @@ export function ReorderItem({
   children: ReactNode;
 } & Pick<
   ComponentProps<"div">,
-  "className" | "role" | "aria-selected" | "aria-controls" | "onClick"
+  | "id"
+  | "className"
+  | "role"
+  | "aria-selected"
+  | "aria-pressed"
+  | "aria-controls"
+  | "onClick"
 >) {
   const { hold, instructionsId } = useInside(useContext(List), "ReorderList");
   const controls = useDragControls();

@@ -41,6 +41,8 @@ and token in both themes.
 | A preview of an object | `PreviewCard` |
 | A card under a message for a link | `SmallCard` in the preview rail; see [Preview rail](#preview-rail) |
 | A row of items that scrolls sideways | `ScrollRow`; it snaps, drags and keeps the next item peeking past the edge |
+| A row for something people can open, such as a conversation or a search result | `LineItem`: an `IconTile` at the start says what kind of thing it is, one `Badge` goes beside the name, and the end is only for people, time and unread |
+| Switching what one list shows | `ViewTabs`; `Tabs` when each tab has its own panel |
 | A list, tab row or grid people put in their own order | `ReorderList` with `ReorderItem`; add a `ReorderHandle` when items have their own controls or the list scrolls by touch |
 | A drag where things can't slide aside, such as a tab moving to another pane | The shared `DndContext` with a `DropLine` where the item will land |
 | An introduction that opens on its own, such as a tour | Ask the `tours` service for a turn; see [Introductions](#introductions) |

@@ -775,6 +775,48 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     composes: ["icon-button"],
   },
   {
+    slug: "line-item",
+    name: "LineItem",
+    purpose:
+      "One row for anything people can open, such as a conversation, a thread or a search result.",
+    behavior:
+      "The start says what kind of thing it is, the title names it with one label beside it, the detail says what happened, and the end always reads people, time, unread. Leave a part out to hide it. The place shortens first, then the title; the end never moves. The highlight is a fill, so nothing shifts.",
+    variants: ["with details", "one line", "unread", "highlighted"],
+    status: "proposed",
+    collection: "components",
+    source: "shared/design-system/ui/LineItem.tsx",
+    baseUi: [BASE_UI_PARTS.button],
+    composes: [],
+  },
+  {
+    slug: "icon-tile",
+    name: "IconTile",
+    purpose:
+      "Say what kind of thing something is with an icon, or how many with a number. Use Avatar for a person or agent.",
+    behavior:
+      "One neutral square, so icons and counts line up in a list. It never takes a color per kind.",
+    variants: ["icon", "count", "small"],
+    status: "proposed",
+    collection: "components",
+    source: "shared/design-system/ui/IconTile.tsx",
+    baseUi: [],
+    composes: [],
+  },
+  {
+    slug: "view-tabs",
+    name: "ViewTabs",
+    purpose:
+      "Switch what one list shows. Use Tabs when each tab has a panel of its own.",
+    behavior:
+      "Words until chosen, then a soft fill, with no dots, colors or counts. The row scrolls sideways and never wraps. The first tab stays put, and the rest can take the person's own order.",
+    variants: ["fixed", "reorderable"],
+    status: "proposed",
+    collection: "components",
+    source: "shared/design-system/ui/ViewTabs.tsx",
+    baseUi: [],
+    composes: ["reorder"],
+  },
+  {
     slug: "scroll-row",
     name: "ScrollRow",
     purpose:
