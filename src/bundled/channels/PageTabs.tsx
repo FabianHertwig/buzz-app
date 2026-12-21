@@ -345,18 +345,20 @@ export function PageTabs({
   }
   // A channel can be archived while the page is away. Omit its preview
   // before the first render can mount a reader and request the thread.
-  const previewId = dismissArchivedPreview && previews.get(session)?.get(id);
+  const previewId = previews.get(session)?.get(id);
+  const previewTab =
+    previewId && tabState.tabs.find((tab) => tab.id === previewId);
   const retired =
-    previewId &&
-    tabState.tabs.find(
-      (tab) =>
-        tab.id === previewId &&
-        tabPane(tab) === "side" &&
-        list.channels.some(
-          (channel) => channel.id === tab.channelId && channel.archived,
-        ),
-    );
+    dismissArchivedPreview &&
+    previewTab &&
+    tabPane(previewTab) === "side" &&
+    list.channels.some(
+      (channel) => channel.id === previewTab.channelId && channel.archived,
+    )
+      ? previewTab
+      : undefined;
   useLayoutEffect(() => {
+    if (previewTab && tabPane(previewTab) === "main") forgetPreview(previewTab);
     if (retired) {
       forgetPreview(retired);
       tabState.setTabs((tabs) => tabs.filter((tab) => tab !== retired));
@@ -496,7 +498,7 @@ export function PageTabs({
   // A page's own close leaves focus to the page, so the workspaces adopt the
   // selection it leaves without focusing it; an open in the same update, as
   // when Archive advances, focuses its tab as usual.
-  const [closes, setCloses] = useState(0);
+  const [closes, setCloses] = useState({ main: 0, side: 0 });
   const committedCloses = useRef(closes);
   useLayoutEffect(() => {
     committedCloses.current = closes;
@@ -520,12 +522,15 @@ export function PageTabs({
       revealPage();
       const preview = previews.get(session)?.get(id);
       const tab = preview && visibleTabs.find((item) => item.id === preview);
-      if (tab && tabPane(tab) === "side") removeTab(tab);
+      if (tab && tabPane(tab) === "side") removeTab(tab, true);
     };
-    function removeTab(tab: ConversationTab) {
+    function removeTab(tab: ConversationTab, returning = false) {
       forgetPreview(tab);
       tabState.setTabs((tabs) => tabs.filter((item) => item.id !== tab.id));
-      setCloses(committedCloses.current + 1);
+      // Returning may also select the page in main. Only the side pane
+      // should suppress its focus handoff in that case.
+      const { main, side } = committedCloses.current;
+      setCloses({ main: returning ? main : main + 1, side: side + 1 });
     }
     closing.current = (target) => {
       const tab = tabOf(target);
@@ -1063,7 +1068,7 @@ export function PageTabs({
                     drag={secondary.drag.main}
                     label={`${label} tabs`}
                     focusOnMount={false}
-                    adoptSelection={closes}
+                    adoptSelection={closes.main}
                     value={secondary.selectedMain}
                     select={(tab) =>
                       tabState.selectMain(
@@ -1294,7 +1299,7 @@ export function PageTabs({
                       select={secondary.selectPanelTab}
                       items={secondary.items}
                       focusOnMount={continuing.current}
-                      adoptSelection={closes}
+                      adoptSelection={retired ?? closes.side}
                     />
                   </Panel>
                 </div>

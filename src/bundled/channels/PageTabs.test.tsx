@@ -435,17 +435,21 @@ it.each(["Return to list", "Close alpha tab"])(
   },
 );
 
-it("keeps focus on the list when the remaining side tab becomes selected", () => {
-  const page = fixture(false, true);
-  page.open({ channelId: "beta" }, { keep: true });
-  page.open({ channelId: "alpha" });
-  const button = screen.getByRole("button", { name: "Return to list" });
-  button.focus();
-  fireEvent.click(button);
-  expect(side()).toEqual(["beta"]);
-  expect(button).toHaveFocus();
-  expect(page.returns.size).toBe(1);
-});
+it.each(["return", "archive"])(
+  "keeps focus on the list after %s selects the remaining side tab",
+  (action) => {
+    const page = fixture(false, true);
+    page.open({ channelId: "beta" }, { keep: true });
+    page.open({ channelId: "alpha" });
+    const button = screen.getByRole("button", { name: "Return to list" });
+    button.focus();
+    if (action === "archive") page.archiveAlpha();
+    else fireEvent.click(button);
+    expect(side()).toEqual(["beta"]);
+    expect(button).toHaveFocus();
+    expect(page.returns.size).toBe(1);
+  },
+);
 
 it.each(["archive", "close", "return", "X"])(
   "keeps a linked thread after removing its preview via %s",
@@ -507,6 +511,21 @@ it("gives each conversation tab its sidebar icon", () => {
   ).toEqual(["tabler-icon-hash beta", "tabler-icon-message-circle Alice"]);
 });
 
+it("keeps a thread moved to main and back beside a new preview", () => {
+  const page = fixture(false, true);
+  page.open({ channelId: "alpha", threadId: "root" });
+  for (const key of ["ArrowLeft", "ArrowRight"]) {
+    fireEvent.keyDown(screen.getByRole("tab", { name: /Root text/ }), {
+      key,
+      altKey: true,
+      shiftKey: true,
+    });
+  }
+  expect(side()).toEqual(["Root text"]);
+  page.open({ channelId: "beta" });
+  expect(side()).toEqual(["Root text", "beta"]);
+});
+
 it("opens a thread moved to the main pane where it is", () => {
   const page = fixture();
   expect(page.open({ channelId: "alpha", threadId: "root" })).toBe(true);
@@ -522,7 +541,9 @@ it("opens a thread moved to the main pane where it is", () => {
   expect(tabs("Switchboard tabs")).toEqual(["Switchboard", "Root text"]);
   const [showPage] = page.returns;
   if (!showPage) throw new Error("Missing showPage callback");
+  page.open({ channelId: "beta" });
   act(showPage);
+  expect(screen.getByRole("tab", { name: /Switchboard/ })).toHaveFocus();
   expect(screen.getByText("Chat list")).toBeVisible();
   expect(tabs("Switchboard tabs")).toEqual(["Switchboard", "Root text"]);
   expect(page.returns.size).toBe(1);
