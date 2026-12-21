@@ -1735,8 +1735,9 @@ function fixture(
   const navigator = {
     open,
     dismiss: vi.fn(),
+    subscribe: () => () => {},
     snapshot: () => ({
-      entry: { id: "activity" },
+      entry: { ...activityEntry.entry, id: "activity" },
       retainedVisits: ["entry", "activity"],
     }),
   } as unknown as Navigation;

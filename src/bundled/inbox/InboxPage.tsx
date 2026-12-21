@@ -716,15 +716,21 @@ function InboxList({
     failedMutation.current = undefined;
     setError(undefined);
   }
-  // An archive can arrive while another item or another page is active.
+  // Dismissing a visit also dismisses any Join dialog over it. Wait until
+  // Activity owns the current entry again, even if the roster never changes.
+  const activeVisit = useSyncExternalStore(navigator.subscribe, () => {
+    const { entry } = navigator.snapshot();
+    return entry.id === navigation?.entryId && !entry.target.join;
+  });
   useEffect(() => {
+    if (!activeVisit) return;
     dismissVisits(
       session,
       navigator,
       scope,
       ({ channelId }) => !!channelById.get(channelId)?.archived,
     );
-  }, [channelById, navigator, scope, session]);
+  }, [activeVisit, channelById, navigator, scope, session]);
   function retired(channelId: string) {
     const channel = channelById.get(channelId);
     return (
