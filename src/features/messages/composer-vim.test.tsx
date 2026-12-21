@@ -2,11 +2,18 @@
 import "@testing-library/jest-dom/vitest";
 import { createRef, useState, type RefObject } from "react";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { EditorState, TextSelection } from "prosemirror-state";
+import { EditorView } from "prosemirror-view";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditableInput } from "./EditableInput";
+import { composerSchema } from "./composer-document";
 import type { ComposerInputElement } from "./composer-dom";
 import { composerMarkdown } from "./composer-markdown";
-import type { ComposerInputMode, VimState } from "./composer-vim";
+import {
+  createComposerVimPlugin,
+  type ComposerInputMode,
+  type VimState,
+} from "./composer-vim";
 import { mentionDraft, type MentionDraft } from "./mention-draft";
 import {
   composerVimModePreference,
@@ -592,6 +599,67 @@ describe("composer Vim mode", () => {
     expect(ed.input).toHaveAttribute("data-vim-mode", "normal");
     ed.press("x");
     expect(ed.text()).toBe("ac");
+  });
+
+  it("skips the adjacent previous match when repeating t/T motions with ;", () => {
+    const ed = mountVimEditor("ab,cd,ef");
+    ed.setRange(0);
+    ed.press("Escape");
+
+    // t, lands on 'b'; ; skips the adjacent ',' and lands on 'd'; x deletes 'd'
+    ed.press("t");
+    ed.press(",");
+    ed.press(";");
+    ed.press("x");
+    expect(ed.text()).toBe("ab,c,ef");
+
+    // Backward T, from end lands on 'e'; ; skips adjacent ',' and lands on 'c'; x deletes 'c'
+    ed.press("$");
+    ed.press("T");
+    ed.press(",");
+    ed.press(";");
+    ed.press("x");
+    expect(ed.text()).toBe("ab,,ef");
+  });
+
+  it("preserves intervening markdown_table blocks when pressing J", () => {
+    const source = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+    const doc = composerSchema.node("doc", null, [
+      composerSchema.node("paragraph", null, [composerSchema.text("before")]),
+      composerSchema.node("markdown_table", { source }),
+      composerSchema.node("paragraph", null, [composerSchema.text("after")]),
+    ]);
+    const vim = createComposerVimPlugin({
+      isEnabled: () => true,
+      isEditable: () => true,
+      isPopupOpen: () => false,
+      cursorClass: "vim-cursor",
+      cursorEolClass: "vim-cursor-eol",
+    });
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const view = new EditorView(host, {
+      state: EditorState.create({
+        doc,
+        selection: TextSelection.create(doc, 1),
+        plugins: [vim.plugin],
+      }),
+      handleKeyDown: vim.handleKeyDown,
+    });
+    try {
+      // Switch to Normal mode, then press J in the first paragraph before the table
+      fireEvent.keyDown(view.dom, { key: "Escape" });
+      fireEvent.keyDown(view.dom, { key: "J" });
+
+      expect(view.state.doc.childCount).toBe(3);
+      expect(view.state.doc.child(0).textContent).toBe("before");
+      expect(view.state.doc.child(1).type.name).toBe("markdown_table");
+      expect(view.state.doc.child(1).attrs.source).toBe(source);
+      expect(view.state.doc.child(2).textContent).toBe("after");
+    } finally {
+      view.destroy();
+      host.remove();
+    }
   });
 
   it("persists the Vim mode preference in localStorage and defaults to off", () => {

@@ -613,6 +613,7 @@ function findCharOnLine(
   kind: FindKind,
   char: string,
   count: number,
+  repeat = false,
 ): MotionResult | null {
   const { line, col } = loc;
   const units = line.units;
@@ -624,7 +625,15 @@ function findCharOnLine(
   let remaining = count;
 
   if (forward) {
-    for (let i = col + 1; i < units.length; i++) {
+    const startCol =
+      repeat &&
+      till &&
+      col + 1 < units.length &&
+      !at(units, col + 1).isAtom &&
+      at(units, col + 1).char === char
+        ? col + 2
+        : col + 1;
+    for (let i = startCol; i < units.length; i++) {
       if (!at(units, i).isAtom && at(units, i).char === char) {
         remaining--;
         if (remaining === 0) {
@@ -642,7 +651,15 @@ function findCharOnLine(
     };
   }
 
-  for (let i = col - 1; i >= 0; i--) {
+  const startCol =
+    repeat &&
+    till &&
+    col - 1 >= 0 &&
+    !at(units, col - 1).isAtom &&
+    at(units, col - 1).char === char
+      ? col - 2
+      : col - 1;
+  for (let i = startCol; i >= 0; i--) {
     if (!at(units, i).isAtom && at(units, i).char === char) {
       remaining--;
       if (remaining === 0) {
@@ -1432,7 +1449,7 @@ function resolveMotion(
         T: "t",
       };
       const kind = key === ";" ? lastFind.kind : reverseKind[lastFind.kind];
-      return findCharOnLine(loc, kind, lastFind.char, count);
+      return findCharOnLine(loc, kind, lastFind.char, count, true);
     }
     default:
       return null;
@@ -2422,6 +2439,26 @@ export function createComposerVimPlugin(
       case "J": {
         if (loc.line.index >= lines.length - 1) return true;
         const nextLine = at(lines, loc.line.index + 1);
+        if (loc.line.blockPos !== nextLine.blockPos) {
+          let hasInterveningBlock = false;
+          view.state.doc.nodesBetween(
+            loc.line.to,
+            nextLine.from,
+            (node, pos) => {
+              if (pos >= loc.line.to && pos + node.nodeSize <= nextLine.from) {
+                hasInterveningBlock = true;
+                return false;
+              }
+              return !hasInterveningBlock;
+            },
+          );
+          if (hasInterveningBlock) {
+            if (pendingDisplay(pluginState)) {
+              dispatchPatch(view, view.state.tr, clearPending(), false);
+            }
+            return true;
+          }
+        }
         const nextFirstCol = firstNonBlankCol(nextLine);
         const nextTextStart = unitPos(nextLine, nextFirstCol);
         const needsSpace =
