@@ -31,14 +31,15 @@ async function suggesterPlugin(
     order?: number;
     /** Withdraw each suggestion when the observation changes (default). */
     withdraws?: boolean;
-    answer(text: string): string | undefined;
+    answer(text: string): string | Promise<string | undefined> | undefined;
+    onPublish?(result: ReturnType<InlineSuggestionProps["publish"]>): void;
   }>[]
 ) {
   const root = new Context();
   const seen: InlineSuggestionProps[] = [];
   const events: string[] = [];
   const contributions: InlineSuggester[] = suggesters.map(
-    ({ id, order, withdraws = true, answer }) => ({
+    ({ id, order, withdraws = true, answer, onPublish }) => ({
       id,
       title: id,
       ...(order === undefined ? {} : { order }),
@@ -47,14 +48,32 @@ async function suggesterPlugin(
         // biome-ignore lint/correctness/useExhaustiveDependencies: One answer per observation and publisher.
         useEffect(() => {
           seen.push(props);
-          const text = answer(observation.text);
-          if (!text) return;
-          const withdraw = publish({
-            text,
-            onAccept: () => events.push(`accept ${id}`),
-            onDismiss: () => events.push(`dismiss ${id}`),
+          const result = answer(observation.text);
+          if (!result) return;
+          const send = (text: string) => {
+            const withdraw = publish({
+              text,
+              onAccept: () => events.push(`accept ${id}`),
+              onDismiss: () => events.push(`dismiss ${id}`),
+            });
+            onPublish?.(withdraw);
+            return withdraw;
+          };
+          if (typeof result === "string") {
+            const withdraw = send(result);
+            return (withdraws && withdraw) || undefined;
+          }
+          let disposed = false;
+          let withdraw: ReturnType<InlineSuggestionProps["publish"]> = false;
+          void result.then((text) => {
+            if (!text) return;
+            withdraw = send(text);
+            if (disposed && withdraws && withdraw) withdraw();
           });
-          return (withdraws && withdraw) || undefined;
+          return () => {
+            disposed = true;
+            if (withdraws && withdraw) withdraw();
+          };
         }, [observation, publish]);
         return null;
       },
@@ -394,4 +413,66 @@ it("replaces the placeholder while a suggestion shows in an empty draft", async 
   act(() => h.input.blur());
   expect(suggested(h.input)).toBeNull();
   expect(h.input.querySelector("[data-placeholder]")).not.toBeNull();
+});
+
+it("refreshes observation identity on refocus after blur while keeping Escape dismissed", async () => {
+  const pending: Array<(text: string | undefined) => void> = [];
+  const published: Array<ReturnType<InlineSuggestionProps["publish"]>> = [];
+  const { service, seen } = await suggesterPlugin({
+    id: "deferred",
+    answer: (text) =>
+      text === "can"
+        ? new Promise<string | undefined>((resolve) => {
+            pending.push(resolve);
+          })
+        : undefined,
+    onPublish: (result) => published.push(result),
+  });
+  const h = mount(service);
+  h.type("can");
+  expect(pending).toHaveLength(1);
+  const beforeBlur = seen.at(-1);
+  if (!beforeBlur) throw new Error("No suggester observed the draft");
+
+  act(() => h.input.blur());
+  await act(async () => {
+    pending.shift()?.(" you");
+    await Promise.resolve();
+  });
+  expect(published).toEqual([false]);
+  expect(suggested(h.input)).toBeNull();
+
+  act(() => h.input.focus());
+  expect(pending).toHaveLength(1);
+  const afterRefocus = seen.at(-1);
+  if (!afterRefocus) throw new Error("No suggester observed refocus");
+  expect(afterRefocus.observation).not.toBe(beforeBlur.observation);
+  expect(afterRefocus.observation.revision).toBe(
+    beforeBlur.observation.revision,
+  );
+
+  let staleResult: ReturnType<InlineSuggestionProps["publish"]> = false;
+  act(() => {
+    staleResult = beforeBlur.publish({ text: " stale" });
+  });
+  expect(staleResult).toBe(false);
+  expect(suggested(h.input)).toBeNull();
+
+  await act(async () => {
+    pending.shift()?.(" you run the tests?");
+    await Promise.resolve();
+  });
+  expect(published.at(-1)).toEqual(expect.any(Function));
+  expect(suggested(h.input)).toBe(" you run the tests?");
+
+  expect(h.press("Escape")).toBe(true);
+  expect(suggested(h.input)).toBeNull();
+  act(() => h.input.blur());
+  act(() => h.input.focus());
+  expect(pending).toHaveLength(1);
+  await act(async () => {
+    pending.shift()?.(" you run the tests?");
+    await Promise.resolve();
+  });
+  expect(suggested(h.input)).toBeNull();
 });

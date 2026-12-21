@@ -4041,8 +4041,10 @@ export function EditableInput({
             composing.current ||
             editor.composing ||
             !editor.hasFocus()
-          )
+          ) {
+            suggestionObserved = undefined;
             return null;
+          }
           const { doc, selection } = editor.state;
           if (
             suggestionObserved?.state.doc !== doc ||
