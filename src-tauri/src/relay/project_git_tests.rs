@@ -417,7 +417,7 @@ async fn git_read_outlives_assertion_expiry_and_stops_on_session_retirement() {
         let proof_authorization = authorization.clone();
         serve(
             &url,
-            &read,
+            Operation::Read(&read),
             cancelled,
             async move {
                 Ok(git_headers(
@@ -468,7 +468,7 @@ async fn completed_git_result_survives_assertion_expiry_and_discovery_retirement
         let lease = (result_fi.clone(), result_authorization.clone());
         let response = serve(
             &url,
-            &read,
+            Operation::Read(&read),
             cancelled,
             async move {
                 Ok(git_headers(
@@ -526,7 +526,7 @@ async fn cancelled_reads_release_slots_after_killing_remote_helpers() {
         let task = tokio::spawn(async move {
             serve(
                 &url,
-                &base,
+                Operation::Read(&base),
                 cancelled,
                 async { Ok("Authorization: Nostr test".into()) },
                 None,
@@ -621,7 +621,7 @@ async fn cancelled_reads_remove_repositories_held_by_descendants() {
 
 /// Git's own requests carry exactly the issued assertion to a community that
 /// requires NIP-FI, and nothing to one that does not.
-async fn federated_read(required: bool) {
+async fn federated_read(required: bool, bundle: bool) {
     use crate::federated_identity::testing::{community, reply};
     let community = community(required).await;
     let server = community.serve(vec![reply("404 Not Found", "{}")]);
@@ -631,23 +631,72 @@ async fn federated_read(required: bool) {
         .unwrap();
     let read = read(json!({ "owner": OWNER, "dtag": "repo" })).unwrap();
     let (_cancel, cancelled) = oneshot::channel();
-    let _ = read_repository(
+    let result = run_repository(
         &community.host,
         &community.fi,
         url.as_str(),
-        &read,
+        if bundle {
+            Operation::Bundle(Transfer::Fetch)
+        } else {
+            Operation::Read(&read)
+        },
         cancelled,
     )
-    .await;
+    .await
+    .unwrap();
+    assert!(!result.body.contains("Bearer"));
     let heads = server.heads().await;
     assert!(heads[0].contains("/info/refs"), "{}", heads[0]);
     community.assert_carried(&heads[0]);
 }
 #[tokio::test]
 async fn git_read_attaches_for_required_discovery() {
-    federated_read(true).await;
+    federated_read(true, false).await;
+    federated_read(true, true).await;
 }
 #[tokio::test]
 async fn git_read_omits_for_ordinary_discovery() {
-    federated_read(false).await;
+    federated_read(false, false).await;
+    federated_read(false, true).await;
+}
+
+#[tokio::test]
+async fn main_bundle_round_trip_and_non_fast_forward() {
+    let (source, url, first) = source();
+    let remote = tempfile::tempdir().unwrap();
+    sh(remote.path(), &["init", "--bare", "-b", "main"]);
+    let target = url::Url::from_directory_path(remote.path())
+        .unwrap()
+        .to_string();
+    let transfer = async |url: &str, op: Transfer| {
+        let dir = tempfile::tempdir().unwrap();
+        transfer_main(&local_git(dir.path()), url, op).await
+    };
+    assert_eq!(
+        transfer(&target, Transfer::Fetch).await.unwrap(),
+        Value::Null
+    );
+    let malformed = Transfer::Push {
+        bundle: STANDARD.encode(b"not a bundle"),
+    };
+    assert_eq!(transfer(&target, malformed).await, Err(400));
+    let bundle = transfer(&url, Transfer::Fetch).await.unwrap();
+    let push = |bundle: &Value| Transfer::Push {
+        bundle: bundle.as_str().unwrap().into(),
+    };
+    transfer(&target, push(&bundle)).await.unwrap();
+    let tip = sh(source.path(), &["rev-parse", "HEAD"]);
+    assert_eq!(sh(remote.path(), &["rev-parse", "main"]), tip);
+    sh(source.path(), &["reset", "--hard", &first]);
+    let older = transfer(&url, Transfer::Fetch).await.unwrap();
+    assert!(transfer(&target, push(&older)).await.is_err());
+    assert_eq!(sh(remote.path(), &["rev-parse", "main"]), tip);
+    sh(source.path(), &["reset", "--hard", &tip]);
+    sh(source.path(), &["commit", "--allow-empty", "-m", "third"]);
+    let next = transfer(&url, Transfer::Fetch).await.unwrap();
+    transfer(&target, push(&next)).await.unwrap();
+    assert_eq!(
+        sh(remote.path(), &["rev-parse", "main"]),
+        sh(source.path(), &["rev-parse", "main"])
+    );
 }

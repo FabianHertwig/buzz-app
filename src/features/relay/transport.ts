@@ -156,6 +156,12 @@ export interface ReadTransport {
   readonly artifactIncremental?: ArtifactIncrementalReader;
   readonly artifactSummaries?: ArtifactSummaryReader;
   readonly projectGit?: RepoGit;
+  /** Desktop only. Full main bundle (base64), null on absent main or successful push. */
+  readonly gitBundle?: (
+    repository: string,
+    transfer: { op: "fetch" } | { op: "push"; bundle: string },
+    signal: AbortSignal,
+  ) => Promise<string | null>;
   readonly readAgentMemories?: MemoryReader;
   /** Session-scoped owner proof, not an arbitrary signing capability. */
   readonly authorizeAgentLog?: (

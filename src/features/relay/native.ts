@@ -631,6 +631,40 @@ export async function connectNativeTransport(
         validateMemberAdministrationTemplate(event, transport.viewer ?? "");
     },
   );
+  const nativeGit = async (
+    command: "relay_project_git" | "relay_git_bundle",
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ) => {
+    signal.throwIfAborted();
+    const response = await admitSignedRequest(
+      origin,
+      transport.viewer,
+      async () => {
+        // Admission stays held until native code has stopped and reaped Git.
+        const id = crypto.randomUUID();
+        const cancel = () => {
+          invoke("relay_project_git_cancel", { id }).catch(() => {});
+        };
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+        try {
+          return nativeResponse(
+            await invoke<{
+              status: number;
+              headers: Record<string, string>;
+              body: string;
+            }>(command, { community: origin, id, ...args }),
+          );
+        } finally {
+          signal.removeEventListener("abort", cancel);
+        }
+      },
+      signal,
+    );
+    signal.throwIfAborted();
+    return response;
+  };
   // Capabilities describe implemented host operations, not everything this key can sign.
   return {
     ...transport,
@@ -720,35 +754,23 @@ export async function connectNativeTransport(
       signal.throwIfAborted();
       return response;
     }),
-    projectGit: repoGitHost(async (read, signal) => {
-      const response = await admitSignedRequest(
-        origin,
-        transport.viewer,
-        async () => {
-          // Admission stays held until native code has stopped and reaped Git.
-          const id = crypto.randomUUID();
-          const cancel = () => {
-            invoke("relay_project_git_cancel", { id }).catch(() => {});
-          };
-          signal.addEventListener("abort", cancel, { once: true });
-          if (signal.aborted) cancel();
-          try {
-            return nativeResponse(
-              await invoke<{
-                status: number;
-                headers: Record<string, string>;
-                body: string;
-              }>("relay_project_git", { community: origin, id, read }),
-            );
-          } finally {
-            signal.removeEventListener("abort", cancel);
-          }
-        },
+    projectGit: repoGitHost((read, signal) =>
+      nativeGit("relay_project_git", { read }, signal),
+    ),
+    async gitBundle(input, transfer, signal) {
+      const repository = communityGitRepository(origin, input);
+      if (!repository) throw new Error("Invalid Git repository");
+      const response = await nativeGit(
+        "relay_git_bundle",
+        { repository, transfer },
         signal,
       );
-      signal.throwIfAborted();
-      return response;
-    }),
+      if (!response.ok) throw new Error("Git bundle transfer failed");
+      const result: unknown = await response.json();
+      if (result !== null && typeof result !== "string")
+        throw new Error("Invalid Git bundle response");
+      return result;
+    },
     archiveAuthority: author,
     channelLifecycle: commandWriter(
       "channel-lifecycle",

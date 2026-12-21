@@ -47,7 +47,7 @@ pub(crate) use upload_spool::Spools;
 mod media_stream;
 pub(crate) use media_stream::{media_stream_base, MediaStream};
 mod project_git;
-pub(crate) use project_git::{relay_project_git, relay_project_git_cancel};
+pub(crate) use project_git::{relay_git_bundle, relay_project_git, relay_project_git_cancel};
 mod validation;
 use validation::validate_event;
 type Result<T> = std::result::Result<T, String>;

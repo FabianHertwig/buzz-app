@@ -1,7 +1,8 @@
 //! Packaged repository reads with the development broker's `project-git` contract
 //! (`browser-host/project-git.mjs`). IdentityHost signs the NIP-98 header; system Git reads into
 //! an isolated bare repository that is removed after every outcome. No checkout, hooks,
-//! submodules, user Git configuration, arbitrary URL or write RPC.
+//! submodules, user Git configuration, or arbitrary URL. A separate desktop command exchanges full
+//! main-branch bundles, with only fast-forward pushes and no caller-provided Git arguments.
 use super::{hex_key, origin, upload_id, RelayResponse, Result, Uploads};
 use crate::federated_identity::{assertion::Authorization, FederatedIdentity};
 use crate::identity::{EventTemplate, IdentityHost};
@@ -113,24 +114,68 @@ pub(crate) async fn relay_project_git(
         read.owner,
         read.dtag
     );
-    let Some(cancelled) = cancels()
-        .start(id)
-        .map_err(|_| "Repository reads are busy")?
-    else {
-        return Ok(failure(CANCELLED));
-    };
-    let operation = read_repository(host.inner(), fi.inner(), &url, &read, cancelled).await;
-    cancels().finish(id);
-    operation
+    dispatch(host.inner(), fi.inner(), &url, Operation::Read(&read), id).await
 }
 
-/// One read of the repository at `url`, its Git requests carrying the
-/// community's assertion when it requires NIP-FI.
-async fn read_repository(
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum Transfer {
+    Fetch,
+    Push { bundle: String },
+}
+
+enum Operation<'a> {
+    Read(&'a GitRead),
+    Bundle(Transfer),
+}
+
+#[tauri::command]
+pub(crate) async fn relay_git_bundle(
+    host: tauri::State<'_, IdentityHost>,
+    fi: tauri::State<'_, FederatedIdentity>,
+    community: String,
+    repository: String,
+    id: String,
+    transfer: Transfer,
+) -> Result<RelayResponse> {
+    let url = super::git_repository(&community, &repository)?;
+    if matches!(&transfer, Transfer::Push { bundle } if bundle.len() > READ_BYTES.div_ceil(3) * 4) {
+        return Err("Git bundle too large".into());
+    }
+    let id = upload_id(Some(&id)).map_err(|_| "Invalid Git transfer")?;
+    dispatch(
+        host.inner(),
+        fi.inner(),
+        url.as_str(),
+        Operation::Bundle(transfer),
+        id,
+    )
+    .await
+}
+
+async fn dispatch(
     host: &IdentityHost,
     fi: &FederatedIdentity,
     url: &str,
-    read: &GitRead,
+    operation: Operation<'_>,
+    id: &str,
+) -> Result<RelayResponse> {
+    let Some(cancelled) = cancels()
+        .start(id)
+        .map_err(|_| "Repository operations are busy")?
+    else {
+        return Ok(failure(CANCELLED));
+    };
+    let result = run_repository(host, fi, url, operation, cancelled).await;
+    cancels().finish(id);
+    result
+}
+
+async fn run_repository(
+    host: &IdentityHost,
+    fi: &FederatedIdentity,
+    url: &str,
+    operation: Operation<'_>,
     cancelled: oneshot::Receiver<()>,
 ) -> Result<RelayResponse> {
     let assertion = super::evidence(
@@ -147,7 +192,7 @@ async fn read_repository(
         super::admit(host, Some(fi), assertion.as_ref()).await?;
         Ok(git_headers(header, assertion.as_ref()))
     };
-    let response = serve(url, read, cancelled, proof, lease).await;
+    let response = serve(url, operation, cancelled, proof, lease).await;
     if let Some(authorization) = assertion.as_ref() {
         fi.admit_response(host, authorization, false).await?;
     }
@@ -191,15 +236,15 @@ async fn sign(host: &IdentityHost, url: &str) -> Result<String> {
 }
 
 /// Cancellation and the deadline stop Git inside `Git::run`, which reaps its process tree,
-/// so the read slot and temporary repository are released only after Git is gone.
+/// so the Git slot and temporary repository are released only after Git is gone.
 async fn serve(
     url: &str,
-    read: &GitRead,
+    operation: Operation<'_>,
     mut cancelled: oneshot::Receiver<()>,
     auth: impl Future<Output = Result<String>>,
     lease: Option<(FederatedIdentity, Authorization)>,
 ) -> Result<RelayResponse> {
-    // The assertion admits this read. It is not a timeout for work already sent.
+    // The assertion admits this operation. It is not a timeout for work already sent.
     let deadline = Instant::now() + DEADLINE;
     let retirement = lease
         .as_ref()
@@ -218,7 +263,11 @@ async fn serve(
             .tempdir()
             .map_err(|_| "Repository read failed")?;
         let git = Git::new(directory.path(), &header, url, deadline, stop);
-        let response = match fetch_snapshot(&git, url, read).await {
+        let result = match operation {
+            Operation::Read(read) => fetch_snapshot(&git, url, read).await,
+            Operation::Bundle(transfer) => transfer_main(&git, url, transfer).await,
+        };
+        let response = match result {
             Ok(snapshot) => reply(200, &snapshot),
             Err(status) => failure(status),
         };
@@ -477,6 +526,69 @@ impl Git {
             if stored(&self.directory) > self.store_bytes {
                 return 502;
             }
+        }
+    }
+}
+
+/// The bundle stays in the fresh private directory. No checkout, local paths,
+/// refspecs, options or credentials cross the command boundary.
+async fn transfer_main(git: &Git, url: &str, transfer: Transfer) -> Read<Value> {
+    const MAIN: &str = "refs/heads/main";
+    const REFSPEC: &str = "refs/heads/main:refs/heads/main";
+    git.run(&["init", "--bare", "--initial-branch=main"])
+        .await?;
+    match transfer {
+        Transfer::Fetch => {
+            if git
+                .run(&["ls-remote", "--refs", "--", url, MAIN])
+                .await?
+                .is_empty()
+            {
+                return Ok(Value::Null);
+            }
+            git.run(&[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--update-head-ok",
+                "--",
+                url,
+                REFSPEC,
+            ])
+            .await?;
+            let bytes = git.run(&["bundle", "create", "-", MAIN]).await?;
+            Ok(Value::String(STANDARD.encode(bytes)))
+        }
+        Transfer::Push { bundle } => {
+            let bytes = STANDARD.decode(bundle).map_err(|_| 400u16)?;
+            if bytes.len() > READ_BYTES || !bytes.starts_with(b"# v2 git bundle\n") {
+                return Err(400);
+            }
+            tokio::fs::write(git.directory.join("input.bundle"), bytes)
+                .await
+                .map_err(|_| 502u16)?;
+            git.run(&[
+                "-c",
+                "protocol.file.allow=always",
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--update-head-ok",
+                "--",
+                "./input.bundle",
+                REFSPEC,
+            ])
+            .await?;
+            git.run(&[
+                "push",
+                "--no-verify",
+                "--recurse-submodules=no",
+                "--",
+                url,
+                REFSPEC,
+            ])
+            .await?;
+            Ok(Value::Null)
         }
     }
 }

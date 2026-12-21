@@ -1098,6 +1098,24 @@ its members, the host keeps the source on individual additions for the rest.
 Both calls report relay migration throttling with an error that starts with
 `rate-limited:`. Pause the import before issuing another write when you see it.
 
+## Transfer a small Git repository on desktop
+
+Check for `session.gitBundle` before offering sync. Pass a canonical HTTPS
+repository URL on this community and an abort signal. Buzz runs Git in a
+temporary bare repository and handles sign-in inside the native host.
+
+- `await session.gitBundle(repository, { op: "fetch" }, signal)` returns a
+  base64 Git bundle containing the full history of `refs/heads/main`, or
+  `null` if the branch is absent.
+- `await session.gitBundle(repository, { op: "push", bundle }, signal)`
+  creates or fast-forwards that branch and returns `null`. Use a self-contained
+  version 2 bundle from `git bundle create - refs/heads/main`. Confirm the
+  destination and history with the user before publishing. After a timeout
+  or cancellation, fetch to check the remote tip before retrying.
+
+Bundles are limited to 4 MiB before base64 encoding. Transfer only committed
+history intended for every reader of the repository.
+
 ## Host access (`manifest.host`)
 
 Declare in `manifest.json` the commands, processes, network origins and files your plugin uses, then add `"host"` to `inject`. The host's own APIs only do what's declared, so this is how they get wired up. It isn't a security boundary: plugin code runs in the app and can reach past it.
