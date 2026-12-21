@@ -13,7 +13,7 @@ export function useSoloRowActivation(
   pendingClick:
     | RefObject<ReturnType<typeof setTimeout> | undefined>
     | undefined,
-  onSelect: () => void,
+  onSelect: (input?: Event) => void,
   onRename: (() => boolean) | undefined,
 ) {
   const click = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -38,10 +38,11 @@ export function useSoloRowActivation(
       ) {
         // Touch and keyboard activation, and wide layouts, navigate immediately.
         const attempt = navigation.snapshot().attempt;
+        const input = event.nativeEvent;
         click.current = pending.current = setTimeout(() => {
-          if (navigation.snapshot().attempt.id === attempt.id) onSelect();
+          if (navigation.snapshot().attempt.id === attempt.id) onSelect(input);
         }, 500);
-      } else onSelect();
+      } else onSelect(event.nativeEvent);
     },
     onDoubleClick: onRename
       ? () => {

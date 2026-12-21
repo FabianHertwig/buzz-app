@@ -32,6 +32,7 @@ import { Button } from "../../src/shared/design-system/ui/Button";
 import type { SidebarCardBodyProps } from "../../src/features/channel-navigation/sidebar-sections-service";
 import type { PanelProps } from "../../src/features/panels/service";
 import type { NotificationInput } from "../../src/features/notifications/service";
+import type { UiTimingEvent } from "../../src/features/telemetry/ui-events";
 
 const fixtureBuilds = [
   { id: "main", label: "main", status: "Passing" },
@@ -144,6 +145,7 @@ function DrillInFixture({ target, context }: PanelProps) {
 
 declare global {
   interface Window {
+    fixtureUiTimings?: UiTimingEvent[];
     fixtureLinkSetup?: (status: "checking" | "ready" | "needs-setup") => void;
     stalePanelClose?: () => void;
     fixtureNavigation?: Navigation;
@@ -316,6 +318,24 @@ function messageLinkFixture(
 }
 
 export const fixturePlugins: readonly BundledPlugin[] = [
+  {
+    manifest: {
+      id: "fixture.telemetry",
+      name: "Telemetry fixture",
+      apiVersion: 1,
+    },
+    module: {
+      inject: ["telemetry"],
+      apply(ctx) {
+        const events: UiTimingEvent[] = [];
+        window.fixtureUiTimings = events;
+        ctx.telemetry?.subscribe("ui", (event) => events.push(event));
+        ctx.effect(() => () => {
+          delete window.fixtureUiTimings;
+        });
+      },
+    },
+  },
   {
     manifest: { id: "fixture.toolbar", name: "Toolbar fixture", apiVersion: 1 },
     enabledByDefault: false,

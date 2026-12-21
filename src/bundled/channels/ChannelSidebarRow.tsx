@@ -122,7 +122,7 @@ export function ChannelSidebarRow({
   /** Hide badges in place when plugin row actions need the trailing space. */
   swapBadgesOnAction?: boolean | undefined;
   actionMenuOpen?: boolean;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, input?: Event) => void;
   navigation?: Navigation | undefined;
   onRename?: ((id: string) => boolean) | undefined;
   pendingClick?: RefObject<ReturnType<typeof setTimeout> | undefined>;
@@ -311,7 +311,8 @@ export function ChannelSidebarRow({
     ]
       .filter(Boolean)
       .join(" ") || undefined;
-  const activate = () => onSelect(channel.id);
+  const activate = (input?: Event) =>
+    input ? onSelect(channel.id, input) : onSelect(channel.id);
   const soloActivation = useSoloRowActivation(
     navigation,
     pendingClick,
@@ -380,7 +381,9 @@ export function ChannelSidebarRow({
       onPointerDown={
         sidebarHome(channel) === "channels" ? keepPressedRowClick : undefined
       }
-      {...(onRename ? soloActivation : { onClick: activate })}
+      {...(onRename
+        ? soloActivation
+        : { onClick: (event) => activate(event.nativeEvent) })}
       {...springLoaded}
       selected={rowSelected}
       multiline={hasSubtitle && !tile}

@@ -1481,14 +1481,15 @@ it("opens an Activity mention at its message, with no thread root", async () => 
     subscribeInbox: () => () => {},
     subscribeActivity: () => () => {},
   };
-  // The sidebar reads back the attempt it started to hand off focus return.
-  let opened: unknown;
+  // The real snapshot always has both the current entry and its attempt.
+  let opened: unknown = { version: 1, kind: "home" };
   vi.mocked(h.navigator.open).mockImplementation(async (next) => {
     opened = next;
     return { status: "opened" };
   });
   Object.assign(h.navigator, {
     snapshot: () => ({
+      entry: { id: "entry", target: opened },
       attempt: {
         id: "visit",
         entry: { id: "entry", target: opened },

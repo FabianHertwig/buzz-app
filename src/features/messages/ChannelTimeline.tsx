@@ -64,6 +64,8 @@ import {
   type VirtualizerHandle,
   type VirtualizerProps,
 } from "virtua";
+import { channelTiming } from "../telemetry/ui";
+import { TelemetryVisibleRows } from "../telemetry/VisibleRows";
 import { MessageRow, type MessageLinkOrigin } from "./MessageRow";
 import { MessageLoading, timelineLoadingAt } from "./MessageLoading";
 import { MessageContextMenus } from "./MessageActionBar";
@@ -3850,6 +3852,9 @@ function Timeline({
                     ? renderMembership(row, day)
                     : renderMessage(row)}
                 </ActivityExpansion>
+                {!opening && channelTiming.isPending(queries, channelId) && (
+                  <TelemetryVisibleRows owner={queries} channel={channelId} />
+                )}
               </Fragment>
             );
           })}

@@ -138,6 +138,7 @@ import { useRecoveryOwns } from "../../features/relay/RecoveryNotice";
 import { ComposerRecoveryNotice } from "../../features/messages/ComposerRecoveryNotice";
 import { rosterRecovering } from "../../features/relay/live-recovery";
 import { clientMetrics } from "../../features/developer/client-metrics";
+import { channelTiming } from "../../features/telemetry/ui";
 import {
   BellIcon,
   BellSlashIcon,
@@ -1413,9 +1414,12 @@ export function ChannelInventory({
     )?.focus({ preventScroll: true });
   }, [channelSectionKey, lifecycleDialog, sidebar.list, slotsMounted]);
   const select = useCallback(
-    (id: string) => {
+    (id: string, input?: Event) => {
       const parts = splitPartition(scope);
       if (!viewer || !parts || relay.snapshot().session !== queries) return;
+      const current = navigator.snapshot().entry.target;
+      if (current.kind !== "conversation" || current.channelId !== id)
+        channelTiming.intent(queries, id, parts.communityOrigin, input);
       clientMetrics.channelIntent(id, window.event);
       writeView(scope, "selected-channel", id);
       void navigator.open({

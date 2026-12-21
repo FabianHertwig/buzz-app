@@ -129,7 +129,10 @@ it("draws a tile as its identity alone, named and selectable, with its unread on
     screen.queryByRole("button", { name: /^Remove / }),
   ).not.toBeInTheDocument();
   await userEvent.setup().click(tile);
-  expect(onSelect).toHaveBeenCalledWith("eng");
+  expect(onSelect).toHaveBeenCalledWith(
+    "eng",
+    expect.objectContaining({ type: "click" }),
+  );
 });
 
 it("opens the pressed Channels row when it moves away under a still pointer, never twice", async () => {
