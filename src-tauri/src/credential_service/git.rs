@@ -535,29 +535,37 @@ mod tests {
                     .unwrap();
                 let config = proxy.git_config();
                 let mut git = tokio::process::Command::new("git");
-                git.args([
-                    "-c",
-                    "http.proxy=",
-                    "-c",
-                    "protocol.version=2",
-                    "ls-remote",
-                    "--",
-                    &proxy.local_url(),
-                ])
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env_remove("GIT_CONFIG_PARAMETERS")
-                .env("GIT_CONFIG_COUNT", config.len().to_string())
-                .kill_on_drop(true);
+                let forward = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = format!("http://{}", forward.local_addr().unwrap());
+                git.env("http_proxy", &address)
+                    .env_remove("no_proxy")
+                    .env_remove("NO_PROXY")
+                    .env("GIT_TRACE_CURL", "1")
+                    .env("GIT_CURL_VERBOSE", "1")
+                    .args([
+                        "-c",
+                        "protocol.version=2",
+                        "ls-remote",
+                        "--",
+                        &proxy.local_url(),
+                    ])
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .env_remove("GIT_CONFIG_PARAMETERS")
+                    .env("GIT_CONFIG_COUNT", config.len().to_string())
+                    .kill_on_drop(true);
                 for (index, (key, value)) in config.into_iter().enumerate() {
                     git.env(format!("GIT_CONFIG_KEY_{index}"), key)
                         .env(format!("GIT_CONFIG_VALUE_{index}"), value);
                 }
-                let output = tokio::time::timeout(Duration::from_secs(10), git.output())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                proxy.protect_git_child(git.as_std_mut());
+                let output = tokio::select! {
+                    biased;
+                    _ = forward.accept() => panic!("Git contacted the forward proxy"),
+                    result = tokio::time::timeout(Duration::from_secs(10), git.output()) => result.unwrap().unwrap(),
+                };
+                assert!(!String::from_utf8_lossy(&output.stderr).contains("=> Send header"));
                 assert_eq!(
                     output.status.success(),
                     operation < 2,

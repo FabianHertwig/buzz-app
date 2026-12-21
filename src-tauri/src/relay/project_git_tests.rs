@@ -34,6 +34,7 @@ fn production_git(directory: &Path) -> Git {
     Git::new(
         directory,
         Vec::new(),
+        None,
         Instant::now() + DEADLINE,
         STOP.get_or_init(|| watch::channel(false).0).subscribe(),
     )
@@ -48,7 +49,7 @@ fn fixture_transport(url: String, assertion: Option<&Authorization>) -> ReadTran
     ReadTransport {
         url,
         config,
-        _proxy: None,
+        proxy: None,
     }
 }
 

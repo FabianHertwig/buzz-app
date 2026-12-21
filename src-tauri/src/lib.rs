@@ -505,7 +505,10 @@ async fn plugin_import_git(
                 Some(retired),
                 &access,
                 &proxy.local_url(),
-                proxy.git_config(),
+                Box::new(move |command| {
+                    proxy.protect_git_child(command);
+                    proxy.git_config()
+                }),
             )
         } else {
             buzzodz_plugins::imports::prepare_git_authorized(

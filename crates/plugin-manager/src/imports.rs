@@ -831,6 +831,9 @@ pub fn prepare_url(url: &str, sha256: &str, bytes: Vec<u8>) -> Result<PreparedIm
     Ok(prepared)
 }
 
+/// The host owns the carrier and applies its transport policy to every child.
+pub type ConfigureGitProxy = Box<dyn Fn(&mut Command) -> [(String, String); 2] + Send>;
+
 struct Git {
     scratch: tempfile::TempDir,
     deadline: Instant,
@@ -838,7 +841,7 @@ struct Git {
     /// Repository URL and its NIP-98 token. Git sends the header only to that URL prefix.
     authorization: Option<(String, String)>,
     federated_header: Option<String>,
-    proxy_config: Option<[(String, String); 2]>,
+    proxy_config: Option<ConfigureGitProxy>,
     retired: Option<Box<dyn Fn() -> bool + Send>>,
     /// Blobs may be absent and are fetched on demand by Git's own follow-up fetches, which
     /// inherit this command's configuration and environment.
@@ -939,8 +942,7 @@ impl Git {
         }
         if let Some(config) = &self.proxy_config {
             command.args(["-c", "protocol.http.allow=always"]);
-            settings.extend(config.iter().cloned());
-            settings.push(("http.proxy".into(), String::new()));
+            settings.extend(config(&mut command));
         }
         if !settings.is_empty() {
             command.env("GIT_CONFIG_COUNT", settings.len().to_string());
@@ -1538,7 +1540,7 @@ pub fn prepare_git_proxy(
     retired: Option<Box<dyn Fn() -> bool + Send>>,
     access: &AccessRules,
     local_url: &str,
-    config: [(String, String); 2],
+    config: ConfigureGitProxy,
 ) -> Result<PreparedImport> {
     let local = url::Url::parse(local_url).map_err(err)?;
     if local.scheme() != "http"
@@ -1598,7 +1600,7 @@ fn prepare_git_with(
     retired: Option<Box<dyn Fn() -> bool + Send>>,
     access: &AccessRules,
     branch_only: bool,
-    proxy: Option<(&str, [(String, String); 2])>,
+    proxy: Option<(&str, ConfigureGitProxy)>,
 ) -> Result<PreparedImport> {
     let url = repository_url(repository)?;
     let reference = reference.trim();

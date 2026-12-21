@@ -152,7 +152,7 @@ async fn read_repository(
         Ok(ReadTransport {
             url: proxy.local_url(),
             config: proxy.git_config().into(),
-            _proxy: Some(proxy),
+            proxy: Some(proxy),
         })
     };
     let response = serve(read, cancelled, transport, lease).await;
@@ -164,7 +164,7 @@ struct ReadTransport {
     url: String,
     config: Vec<(String, String)>,
     // Held until Git and its children finish, including on cancellation.
-    _proxy: Option<Proxy>,
+    proxy: Option<Proxy>,
 }
 
 #[tauri::command]
@@ -202,7 +202,13 @@ async fn serve(
             .prefix("buzz-project-read-")
             .tempdir()
             .map_err(|_| "Repository read failed")?;
-        let git = Git::new(directory.path(), transport.config, deadline, stop);
+        let git = Git::new(
+            directory.path(),
+            transport.config,
+            transport.proxy,
+            deadline,
+            stop,
+        );
         let response = match fetch_snapshot(&git, &transport.url, read).await {
             Ok(snapshot) => reply(200, &snapshot),
             Err(status) => failure(status),
@@ -264,6 +270,7 @@ fn stored(path: &Path) -> u64 {
 type Read<T> = std::result::Result<T, u16>;
 
 struct Git {
+    proxy: Option<Proxy>,
     program: Option<PathBuf>,
     directory: PathBuf,
     env: Vec<(OsString, OsString)>,
@@ -316,6 +323,7 @@ impl Git {
     fn new(
         directory: &Path,
         config: Vec<(String, String)>,
+        proxy: Option<Proxy>,
         deadline: Instant,
         stop: watch::Receiver<bool>,
     ) -> Self {
@@ -327,7 +335,6 @@ impl Git {
         let path = crate::host_command::effective_path();
         let mut settings: Vec<(String, String)> = vec![
             ("http.followRedirects", "false"),
-            ("http.proxy", ""),
             ("credential.helper", ""),
             ("core.hooksPath", "/dev/null"),
             ("protocol.allow", "never"),
@@ -363,6 +370,7 @@ impl Git {
             env.push((format!("GIT_CONFIG_VALUE_{index}").into(), value.into()));
         }
         Self {
+            proxy,
             program: git_program(&path),
             directory: directory.into(),
             env,
@@ -391,6 +399,9 @@ impl Git {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        if let Some(proxy) = &self.proxy {
+            proxy.protect_git_child(command.as_std_mut());
+        }
         #[cfg(unix)]
         command.as_std_mut().process_group(0);
         if self.retired() {
