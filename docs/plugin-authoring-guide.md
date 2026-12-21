@@ -958,6 +958,9 @@ the main pane stay open.
 
 When `showPage` is present, the host also supports two optional props.
 Set `dismissArchivedPreview` to drop the preview when its channel is archived.
+With this option, `open()` returns `false` for a new preview in an already
+archived channel and leaves the current preview in place. You can still open
+a readable archived thread with `{ keep: true }` or select its existing tab.
 Use `onDismissTabs` to receive a predicate matching explicitly closed targets.
 Call the predicate inside the callback. For example, a search page can remove
 closed results from history there. Preview replacement, archive dismissal,

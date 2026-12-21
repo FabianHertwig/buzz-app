@@ -417,6 +417,21 @@ it.each(["archive", "guest"])(
   },
 );
 
+it("rejects an already archived preview without replacing the current tab", () => {
+  const page = fixture(false, true);
+  const archived = { channelId: "archive", threadId: "root" };
+  expect(page.open({ channelId: "alpha" })).toBe(true);
+  const tab = screen.getByRole("tab", { name: /alpha/ });
+  tab.focus();
+  expect(page.open(archived)).toBe(false);
+  expect(tab).toHaveFocus();
+  expect(side()).toEqual(["alpha"]);
+  expect(screen.getByText("conversation in alpha unvisited")).toBeVisible();
+  expect(page.open(archived, { keep: true })).toBe(true);
+  expect(page.open(archived)).toBe(true);
+  expect(side()).toEqual(["alpha", "Root text"]);
+});
+
 it.each(["Return to list", "Close alpha tab"])(
   "keeps a tab reopened with keep after %s",
   (action) => {

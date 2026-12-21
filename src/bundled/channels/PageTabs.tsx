@@ -343,18 +343,20 @@ export function PageTabs({
       return !!tab && tabs.includes(tab);
     });
   }
+  const dismissForArchive = (channelId: string) =>
+    dismissArchivedPreview &&
+    list.channels.some(
+      (channel) => channel.id === channelId && channel.archived,
+    );
   // A channel can be archived while the page is away. Omit its preview
   // before the first render can mount a reader and request the thread.
   const previewId = previews.get(session)?.get(id);
   const previewTab =
     previewId && tabState.tabs.find((tab) => tab.id === previewId);
   const retired =
-    dismissArchivedPreview &&
     previewTab &&
     tabPane(previewTab) === "side" &&
-    list.channels.some(
-      (channel) => channel.id === previewTab.channelId && channel.archived,
-    )
+    dismissForArchive(previewTab.channelId)
       ? previewTab
       : undefined;
   useLayoutEffect(() => {
@@ -558,11 +560,14 @@ export function PageTabs({
           : secondary.canOpenConversation(channelId))
       )
         return false;
-      setCloses(committedCloses.current);
-      const known = new Set(tabState.tabs.map((tab) => tab.id));
       // An open thread keeps its tab in whichever pane it was moved to, and
       // under its verified root.
       const existing = threadId ? tabOf({ channelId, threadId }) : undefined;
+      // Reject a preview that would immediately retire, before replacing
+      // the current one. Kept threads remain readable after archive.
+      if (!keep && !existing && dismissForArchive(channelId)) return false;
+      setCloses(committedCloses.current);
+      const known = new Set(tabState.tabs.map((tab) => tab.id));
       // Each open at a message asks the reader to show it again; any other
       // open focuses the composer.
       if (threadId)

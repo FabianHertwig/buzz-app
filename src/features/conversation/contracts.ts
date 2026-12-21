@@ -1078,7 +1078,8 @@ export type PageTabsProps = {
      * onDismissTabs. Older hosts omit it and ignore both props. */
     showPage?: () => void,
   ): ReactNode;
-  /** Drop a replaceable side preview when its channel is archived. */
+  /** Drop a replaceable side preview when its channel is archived.
+   * Opening a new preview in an already archived channel returns false. */
   dismissArchivedPreview?: boolean;
   /** Check targets synchronously during an explicit tab close. Programmatic
    * closes, preview replacement, page return and archive do not notify. */
