@@ -39,6 +39,7 @@ import { searchedProfiles } from "../../features/relay/profile-search";
 import { foldProfiles } from "../../features/relay/profiles";
 import {
   ArrowsDownUpIcon,
+  ArchiveIcon,
   AtIcon,
   CalendarIcon,
   ChatCircleIcon,
@@ -48,6 +49,8 @@ import {
   HashIcon,
   InfoIcon,
   RobotIcon,
+  Filter2Icon,
+  SidebarRightIcon,
   SlidersHorizontalIcon,
   SparklesIcon,
   ThreadIcon,
@@ -63,9 +66,6 @@ import {
   recordRecentSearch,
 } from "../../features/search/recent-searches";
 import { type PreviewCache, SearchPreview } from "./SearchPreview";
-import { formatItemTimestamp } from "../../shared/datetime";
-import { relativeTimestamp } from "../../shared/relative-timestamp";
-import { Badge } from "../../shared/design-system/ui/Badge";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Calendar } from "../../shared/design-system/ui/Calendar";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
@@ -78,6 +78,7 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import type {
   SearchDestination,
+  SearchFace,
   SearchGroup,
   SearchInputProps,
   SearchViews,
@@ -98,7 +99,23 @@ import {
   type SupplementSource,
   useSearchSupplements,
 } from "./useSearchSupplements";
-import { useUnreadFirstPreference } from "../../features/search/unread-first-preference";
+import {
+  ROW_PARTS,
+  type SearchDisplay,
+  type SearchViewId,
+  SECTION_ROWS,
+  arrangeSearch,
+  saveSearch,
+  useSearchLayout,
+} from "../../features/search/layout";
+import { recentPlaces } from "../../features/search/recent-places";
+import { SearchCustomize, VIEW_LABELS } from "./SearchCustomize";
+import { useSent } from "../../features/drafts-sent/views";
+import {
+  preview as plainPreview,
+  sentEntries,
+} from "../../features/drafts-sent/model";
+import { needsYouChannels } from "../../features/relay/inbox";
 import { messageSortPreference } from "../../features/search/message-sort-preference";
 import {
   noSearchUsage,
@@ -223,6 +240,8 @@ const AUTHOR_ROWS = 12;
 const NO_SUPPLEMENTS: SupplementSource["entries"] = [];
 const NO_SCOPE: SupplementSource["scope"] = { viewer: "", communityOrigin: "" };
 const noMembers: readonly string[] = [];
+/** ⌘K opens often, so Recent reads fewer of your messages than Drafts & Sent. */
+const RECENT_READ = { messages: 50, updates: 100 };
 
 /** "Show more messages" extends the search and "Ask" hands it to an agent;
  * neither is a result. */
@@ -410,6 +429,14 @@ export function SearchResults({
   // The filter guide shows over the results until the query changes, so
   // choosing a filter, or typing, goes back to them for good.
   const [guideQuery, setGuideQuery] = useState<string>();
+  const [layout, setLayout] = useSearchLayout(usageScope);
+  const [customizing, setCustomizing] = useState(false);
+  /** The view or group chosen in the tabs, by its label. */
+  const [chosenGroup, setChosenGroup] = useState<string>();
+  /** Nothing typed, so search shows the person's own views. */
+  const browsing = !query.trim() && !scopedChannelId && !asking;
+  const display: SearchDisplay = layout[browsing ? "browse" : "search"];
+  const hiddenParts = ROW_PARTS.filter((part) => !display[part]);
   if (guideQuery !== undefined && guideQuery !== query)
     setGuideQuery(undefined);
   const guideOpen = guideQuery === query && !asking;
@@ -1378,7 +1405,7 @@ export function SearchResults({
               key: `author:${pubkey}`,
               label: self ? `${label} (you)` : label,
               ...(detail ? { detail } : {}),
-              icon: ChatCircleIcon,
+              icon: isAgent ? RobotIcon : UserIcon,
               avatar: {
                 src: avatarMedia(
                   profile.picture ?? agent?.avatar,
@@ -1853,40 +1880,21 @@ export function SearchResults({
     !channel.archived &&
     unreadDms.has(channel.id) &&
     !muted.includes(channel.id);
-  // An unread preview keeps a DM's archived mark.
-  const markArchived = (channel: ChannelSummary, preview: string) =>
-    archivedDm(channel) ? `Archived · ${preview}` : preview;
-  const unreadBadge = (channel: ChannelSummary | undefined) =>
+  const unreadMark = (channel: ChannelSummary | undefined) =>
     channel && unreadDm(channel)
-      ? { trailing: <Badge size="xs">Unread</Badge> }
+      ? { unread: true, people: facesOf(channel) }
       : {};
-  // A conversation with someone says when it was last active, or its newest
-  // message while unread; only a group conversation names who wrote it.
+  // A conversation with someone says what it is, or its newest message while
+  // unread; only a group conversation names who wrote it.
   const lastMessage = (channel: ChannelSummary) => {
     const latest = unreadDm(channel) ? latestUnread.get(channel.id) : undefined;
     if (latest?.preview.trim())
-      return markArchived(
-        channel,
-        (channel.members?.length ?? 0) > 2
-          ? `${authorName(latest, channel)}: ${latest.preview}`
-          : latest.preview,
-      );
-    if (archivedDm(channel)) return "Archived";
-    return channel.lastActivityAt
-      ? `Last message ${relativeTimestamp(channel.lastActivityAt)}`
-      : "Direct message";
+      return (channel.members?.length ?? 0) > 2
+        ? `${authorName(latest, channel)}: ${latest.preview}`
+        : latest.preview;
+    return "Direct message";
   };
-  // A DM shows who it is with, as its sidebar row does: the avatar of its one
-  // other member (squircle for an agent), or the people icon when it has more,
-  // agents included.
-  const dmFace = (
-    channel: ChannelSummary,
-  ): Pick<SearchDestination, "icon" | "avatar"> => {
-    const identity =
-      channel.channelType === "dm" && dmIdentity(channel.participants ?? []);
-    if (!identity) return { icon: channelIcon(channel) };
-    if (!("face" in identity)) return { icon: UsersIcon };
-    const pubkey = identity.face;
+  const faceOf = (pubkey: string): SearchFace => {
     const profile = profiles.get(pubkey);
     const agent =
       !!profile?.isAgent ||
@@ -1894,16 +1902,49 @@ export function SearchResults({
       messageableAgents.has(pubkey) ||
       sessionAgents.has(pubkey);
     return {
-      icon: ChatCircleIcon,
-      avatar: {
-        src: avatarMedia(
-          profile?.picture ??
-            messageableAgents.get(pubkey)?.avatar ??
-            sessionAgents.get(pubkey)?.avatar,
-          session.media,
-        ),
-        shape: agent ? "squircle" : "circle",
-      },
+      src: avatarMedia(
+        profile?.picture ??
+          messageableAgents.get(pubkey)?.avatar ??
+          sessionAgents.get(pubkey)?.avatar,
+        session.media,
+      ),
+      shape: agent ? "squircle" : "circle",
+      name: profile?.name,
+    };
+  };
+  /** Who wrote what's unread there, newest first. */
+  function facesOf(channel: ChannelSummary): SearchFace[] {
+    const authors = new Set(
+      inbox.items
+        .filter(
+          (item) =>
+            item.channelId === channel.id &&
+            (item.unreadCount > 0 || item.manual),
+        )
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .flatMap((item) => [item, ...(item.moreUnread?.senders ?? [])])
+        .map(({ authorId, workflowOwnerId }) => workflowOwnerId ?? authorId)
+        .filter((id) => id !== session.viewer),
+    );
+    return [...authors].map(faceOf);
+  }
+  // The start says what a conversation is: a person or an agent for a
+  // one-to-one DM, or how many others a group has, as in the sidebar. Its
+  // preview shows the face.
+  const dmFace = (
+    channel: ChannelSummary,
+  ): Pick<SearchDestination, "icon" | "avatar" | "size" | "people"> => {
+    const identity =
+      channel.channelType === "dm" && dmIdentity(channel.participants ?? []);
+    if (!identity)
+      return { icon: channel.archived ? ArchiveIcon : channelIcon(channel) };
+    if (!("face" in identity))
+      return { icon: UsersIcon, size: channel.participants?.length };
+    const avatar = faceOf(identity.face);
+    return {
+      icon: avatar.shape === "squircle" ? RobotIcon : UserIcon,
+      avatar,
+      people: [],
     };
   };
   const conversationDestination = (
@@ -1916,6 +1957,14 @@ export function SearchResults({
       key,
       label,
       ...(matches ? { matches } : {}),
+      // A DM whose person is archived stays findable, and says so.
+      ...(archivedDm(channel)
+        ? { tag: "Archived" }
+        : channel.archived && channel.viewerRole === "owner"
+          ? { tag: "Owner" }
+          : {}),
+      time: channel.lastActivityAt,
+      hidden: hiddenParts,
       detail: channel.archived
         ? channel.channelType === "solo"
           ? "Archived chat"
@@ -1950,7 +1999,7 @@ export function SearchResults({
         channel.channelType !== "dm" ||
           (archivesSettled && !archivedDm(channel)),
       ),
-      ...unreadBadge(channel),
+      ...unreadMark(channel),
     };
   };
   // Channel rows add how many members they have, when the roster is known.
@@ -2082,13 +2131,15 @@ export function SearchResults({
           : [person.fullName, person.username && `@${person.username}`, status]
               .filter(Boolean)
               .join(" · "),
-      icon: ChatCircleIcon,
+      icon: person.agent ? RobotIcon : UserIcon,
       avatar: {
         src: avatarMedia(person.picture, session.media),
         shape: person.agent ? "squircle" : "circle",
       },
+      hidden: hiddenParts,
+      ...(!newSession && dm ? { time: dm.lastActivityAt } : {}),
       score,
-      ...(!newSession && unreadBadge(dm)),
+      ...(!newSession && unreadMark(dm)),
       // A row that opens your DM previews that conversation.
       peek:
         dm && !newSession
@@ -2224,16 +2275,13 @@ export function SearchResults({
         (b.lastActivityAt ?? b.updatedAt ?? 0) -
           (a.lastActivityAt ?? a.updatedAt ?? 0),
     );
-  // Other unread conversations lead an empty search, so Enter opens the
-  // first, unless turned off: DMs, then mentions of you, then threads you're
-  // in, then the rest, each most recent first. Muted ones stay quiet, as in
-  // the app's unread indicator, except for a mention of you or a message
-  // marked unread, which keeps its own tier.
-  const unreadFirst = useUnreadFirstPreference().enabled;
-  const unreadIds = useUnreadChannelIds(
-    session.unread,
-    JSON.stringify(suggestions.map(({ id }) => id)),
-  );
+  // Unread is what needs you, by the rule the sidebar's cues read: a DM, a
+  // mention, a reply in a thread you follow, or one you marked unread. A busy
+  // channel's own backlog never counts, and a muted one only by a mention.
+  const needsYou = needsYouChannels(inbox);
+  const ids = JSON.stringify(suggestions.map(({ id }) => id));
+  const unreadIds = useUnreadChannelIds(session.unread, ids);
+  const markedIds = useUnreadChannelIds(session.unread, ids, false, true);
   const reasons = useUnreadReasons(
     session.unread,
     JSON.stringify(
@@ -2242,24 +2290,13 @@ export function SearchResults({
       ),
     ),
   );
-  const isUnread = ({ id }: ChannelSummary) =>
-    unreadFirst &&
-    id !== currentChannelId &&
-    unreadIds.has(id) &&
-    (!muted.includes(id) ||
-      !!reasons.get(id)?.mention ||
-      !!reasons.get(id)?.marked);
-  const tier = ({ id, channelType }: ChannelSummary) =>
-    channelType === "dm"
-      ? 0
-      : reasons.get(id)?.mention
-        ? 1
-        : reasons.get(id)?.thread
-          ? 2
-          : 3;
-  const unreadChannels = suggestions
-    .filter(isUnread)
-    .sort((a, b) => tier(a) - tier(b));
+  const unreadChannels = suggestions.filter(({ id }) => {
+    if (id === currentChannelId) return false;
+    const { mention, marked } = reasons.get(id) ?? {};
+    return muted.includes(id)
+      ? !!mention || !!marked
+      : needsYou.has(id) || markedIds.has(id) || !!marked;
+  });
   // A channel unread only through thread replies previews and opens the
   // newest one, as its sidebar activity does.
   const unreadThreads = useUnreadThreadOnly(
@@ -2300,12 +2337,9 @@ export function SearchResults({
       ...destination,
       detailIcon: ThreadIcon,
       detailIconLabel: "Thread reply",
-      detail: markArchived(
-        channel,
-        thread.preview.trim()
-          ? `${name}: ${thread.preview}`
-          : `${name} replied in a thread`,
-      ),
+      detail: thread.preview.trim()
+        ? `${name}: ${thread.preview}`
+        : `${name} replied in a thread`,
       run: choose(destination.key, () =>
         openConversation(channel.id, thread.rootId, thread.rootId),
       ),
@@ -2330,20 +2364,9 @@ export function SearchResults({
     // Only a group conversation names who wrote it.
     const shown =
       latest?.preview.trim() &&
-      markArchived(
-        channel,
-        (channel.members?.length ?? 0) > 2
-          ? `${authorName(latest, channel)}: ${latest.preview}`
-          : latest.preview,
-      );
-    const tag =
-      channel.channelType === "dm"
-        ? "DM"
-        : mention
-          ? "Mentioned"
-          : reason?.thread
-            ? "Thread"
-            : undefined;
+      ((channel.members?.length ?? 0) > 2
+        ? `${authorName(latest, channel)}: ${latest.preview}`
+        : latest.preview);
     return {
       ...row,
       ...(root && {
@@ -2364,13 +2387,85 @@ export function SearchResults({
           ? `${authorName(mention, channel)}: ${mention.preview}`
           : `${authorName(mention, channel)} mentioned you`,
       }),
-      ...(tag && { trailing: <Badge size="xs">{tag}</Badge> }),
+      ...(mention && { tag: "Mentioned you" }),
+      unread: true,
+      people: facesOf(channel),
     };
   });
-  const recent = suggestions
-    .filter((channel) => !isUnread(channel))
-    .slice(0, 4)
-    .map(suggestion);
+  // Recent is your own trail: where you wrote or went, not where others were
+  // busy. Before this device knows of any, it's what was last active.
+  const { sent } = useSent(
+    session,
+    browsing && !offline && open !== false ? session.viewer : undefined,
+    RECENT_READ,
+  );
+  const unreadRows = new Map(
+    unread.map((row, index) => [unreadChannels[index]?.id, row]),
+  );
+  const places = useMemo(
+    () =>
+      recentPlaces(
+        sentEntries(sent.events, session.viewer ?? ""),
+        new Map(
+          [...usage.visited].flatMap(([key, at]) =>
+            key.startsWith("channel:")
+              ? [[key.slice("channel:".length), at / 1000] as const]
+              : [],
+          ),
+        ),
+      ),
+    [sent, session.viewer, usage],
+  );
+  const mineText = (text: string | undefined) =>
+    text === undefined
+      ? undefined
+      : plainPreview(text, "Attachment").replace(/\s+/g, " ").slice(0, 240);
+  const byId = new Map(suggestions.map((channel) => [channel.id, channel]));
+  const visitedRows = places.flatMap((place): SearchDestination[] => {
+    const channel = byId.get(place.channelId);
+    if (!channel) return [];
+    const said = mineText(place.mine);
+    const { threadRootId: root, messageId } = place;
+    // Where you are now is not somewhere to go back to.
+    if (!root) {
+      if (channel.id === currentChannelId) return [];
+      const row = unreadRows.get(channel.id) ?? suggestion(channel);
+      return [
+        {
+          ...row,
+          ...(said ? { detail: `You: ${said}` } : {}),
+          detailIcon: undefined,
+          detailIconLabel: undefined,
+          time: place.at,
+          run: choose(row.key, () => openConversation(channel.id)),
+        },
+      ];
+    }
+    // A thread is named by what you said in it, which reads without a detail.
+    return [
+      {
+        ...conversationDestination(channel),
+        key: `thread:${root}`,
+        label: said ?? "Thread",
+        icon: ThreadIcon,
+        size: undefined,
+        avatar: undefined,
+        people: [],
+        unread: false,
+        context: names.get(channel.id) ?? channel.name,
+        detail: "",
+        time: place.at,
+        run: choose(`channel:${channel.id}`, () =>
+          openConversation(channel.id, messageId, root),
+        ),
+      },
+    ];
+  });
+  const recent = visitedRows.length
+    ? visitedRows
+    : suggestions
+        .filter(({ id }) => id !== currentChannelId)
+        .map((channel) => unreadRows.get(channel.id) ?? suggestion(channel));
   const nameOf = (pubkey: string, channelId?: string) =>
     resolveName(
       pubkey,
@@ -2483,13 +2578,16 @@ export function SearchResults({
         mentioned: message.mentioned,
         threadRootId: message.threadRootId,
       },
-      detail: `${names.get(message.channelId) ?? channel?.name ?? "Conversation"} · ${message.workflowOwnerId ? workflowLabel(name) : name} · ${formatItemTimestamp(message.createdAt)}`,
+      detail: `${names.get(message.channelId) ?? channel?.name ?? "Conversation"} · ${message.workflowOwnerId ? workflowLabel(name) : name}`,
+      time: message.createdAt,
+      // Where a message is stays: its text alone doesn't place it.
+      hidden: hiddenParts.filter((part) => part !== "message"),
       detailIcon: channel && channelIcon(channel),
       detailIconLabel: channel && channelIconLabel(channel),
       icon: ChatCircleIcon,
       avatar: {
         src: avatarMedia(profiles.get(displayId)?.picture, session.media),
-        shape: "circle" as const,
+        shape: faceOf(displayId).shape,
         name,
       },
       run: () => {
@@ -2606,7 +2704,7 @@ export function SearchResults({
   const filterGroup: SearchGroup | undefined = typedFilter && {
     label: "Filters",
     why: "Tab to add",
-    icon: SlidersHorizontalIcon,
+    icon: Filter2Icon,
     completes: { lead: typedFilter.lead },
     destinations: filters.map(filterRow),
   };
@@ -3061,6 +3159,107 @@ export function SearchResults({
   // no Ask until it does.
   const offerAsk =
     !!parsed.text && !pluginPending && (words >= 4 || settledEmpty);
+  const viewRows: Record<SearchViewId, () => SearchDestination[]> = {
+    recent: () => [
+      ...recent,
+      // Searches keep no time, so they follow every place.
+      ...recentSearches.map((text): SearchDestination => {
+        const restored = restoreChips(text);
+        return {
+          key: `recent:${text}`,
+          label: [...restored.chips.map((chip) => chip.text), restored.visible]
+            .filter(Boolean)
+            .join(" "),
+          icon: ClockIcon,
+          kind: "page",
+          action: "Search again",
+          run: () => setChipQuery(restored.chips, restored.visible),
+        };
+      }),
+    ],
+    unread: () => unread,
+    channels: () => rowsOfKind("channel"),
+    dms: () => rowsOfKind("dm"),
+    chats: () => rowsOfKind("solo"),
+    archived: () =>
+      channels
+        .filter((channel) => channel.archived)
+        .map(channelDestination)
+        .sort((a, b) => (b.time ?? 0) - (a.time ?? 0)),
+  };
+  function rowsOfKind(kind: "channel" | "dm" | "solo") {
+    return suggestions
+      .filter(({ channelType }) =>
+        kind === "channel"
+          ? channelType !== "dm" && channelType !== "solo"
+          : channelType === kind,
+      )
+      .map((channel) => unreadRows.get(channel.id) ?? suggestion(channel));
+  }
+  const viewEmpty: Record<SearchViewId, string> = {
+    recent:
+      list.status === "loading"
+        ? "Loading recent conversations…"
+        : "Places you write in or open show up here.",
+    unread: "You’re all caught up.",
+    channels: "No channels yet.",
+    dms: "No direct messages yet.",
+    chats: "No chats yet.",
+    archived: "Nothing archived.",
+  };
+  // Views show with nothing typed. Typed text needs them only to search one.
+  const viewGroups: SearchGroup[] =
+    scopedChannelId || hasOperator || asking
+      ? []
+      : layout.order.flatMap((id) => {
+          if (!browsing && VIEW_LABELS[id as SearchViewId] !== chosenGroup)
+            return [];
+          const rows = viewRows[id as SearchViewId]?.();
+          if (!rows) return [];
+          const own = layout.tuned[id];
+          const label = VIEW_LABELS[id as SearchViewId];
+          return [
+            {
+              label,
+              view: {
+                tab: layout.tabs.includes(id),
+                overview: layout.overview.includes(id),
+                rows: own?.rows ?? SECTION_ROWS,
+              },
+              // The same conversation can be in several views at once.
+              destinations: (own?.sort === "name"
+                ? [...rows].sort((a, b) => a.label.localeCompare(b.label))
+                : rows
+              ).map((row) => ({ ...row, key: `${id}/${row.key}` })),
+              empty: viewEmpty[id as SearchViewId],
+            },
+          ];
+        });
+  /** This search's words, with each filter as its chip reads. */
+  const searchName = [
+    ...chips.map(({ text }) => text),
+    (displayQuery ?? query).trim(),
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const savable =
+    !!usageScope &&
+    !!query.trim() &&
+    !scopedChannelId &&
+    !asking &&
+    !guideOpen &&
+    !pickerPrompt &&
+    !layout.saved.some((one) => one.query === query.trim());
+  const saveTab = () => {
+    setLayout(
+      saveSearch(layout, {
+        id: `saved-${Date.now()}`,
+        label: searchName,
+        query: query.trim(),
+      }),
+    );
+    input.current?.focus();
+  };
   const resultGroups: readonly SearchGroup[] =
     pickerPrompt || showAmbiguousPicker
       ? [
@@ -3135,78 +3334,7 @@ export function SearchResults({
                 },
               ]
             : !query.trim()
-              ? [
-                  ...(unread.length
-                    ? [{ label: "Unread", destinations: unread }]
-                    : []),
-                  // Conversations first, then searches: searches keep no
-                  // time to interleave by.
-                  ...(recent.length || recentSearches.length || !unread.length
-                    ? [
-                        {
-                          label: "Recents",
-                          destinations: [
-                            ...recent,
-                            ...recentSearches.map((text): SearchDestination => {
-                              const restored = restoreChips(text);
-                              return {
-                                key: `recent:${text}`,
-                                label: [
-                                  ...restored.chips.map((chip) => chip.text),
-                                  restored.visible,
-                                ]
-                                  .filter(Boolean)
-                                  .join(" "),
-                                icon: ClockIcon,
-                                kind: "page",
-                                action: "Search again",
-                                run: () =>
-                                  setChipQuery(
-                                    restored.chips,
-                                    restored.visible,
-                                  ),
-                              };
-                            }),
-                          ],
-                          empty:
-                            list.status === "loading"
-                              ? "Loading recent conversations…"
-                              : "No recent activity yet.",
-                        },
-                      ]
-                    : []),
-                  // Everything joined, by kind, from the list already held.
-                  ...(
-                    [
-                      ["Channels", "channel", HashIcon],
-                      ["Direct messages", "person", UsersIcon],
-                      ["Chats", "chat", ChatsCircleIcon],
-                    ] as const
-                  ).flatMap(([label, tone, icon]) => {
-                    const rows = suggestions
-                      .filter(
-                        ({ channelType }) =>
-                          (channelType === "dm"
-                            ? "person"
-                            : channelType === "solo"
-                              ? "chat"
-                              : "channel") === tone,
-                      )
-                      .map(channelDestination)
-                      .map((row) => ({ ...row, key: `browse:${row.key}` }));
-                    return rows.length
-                      ? [
-                          {
-                            label,
-                            tone,
-                            icon,
-                            browse: true,
-                            destinations: rows,
-                          },
-                        ]
-                      : [];
-                  }),
-                ]
+              ? viewGroups
               : [
                   ...rankedGroups.filter(
                     (group) => hits || group !== messageGroup,
@@ -3224,6 +3352,21 @@ export function SearchResults({
                   // Until messages arrive, their status line comes last, so
                   // nothing moves when it goes.
                   ...(hits ? [] : [messageGroup]),
+                  // Typing in a view searches that view.
+                  ...viewGroups
+                    .filter(
+                      ({ label }) =>
+                        !rankedGroups.some((group) => group.label === label),
+                    )
+                    .map(({ view: _view, ...group }) => ({
+                      ...group,
+                      held: true,
+                      rank: Infinity,
+                      destinations: group.destinations.filter(
+                        (row) => rankName(row.label) !== undefined,
+                      ),
+                      empty: `No matches in ${group.label}.`,
+                    })),
                 ];
   // Filters that lead take Enter. The rest follow the top result, ranked
   // with it so inline settings never push the row Tab adds out of view.
@@ -3284,6 +3427,16 @@ export function SearchResults({
         onBack={guideOpen ? () => setGuideQuery(undefined) : undefined}
         fieldAction={
           <>
+            {savable && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={saveTab}
+              >
+                Save as tab
+              </Button>
+            )}
             {sortable && (
               <MenuRoot>
                 <MenuTrigger
@@ -3335,8 +3488,41 @@ export function SearchResults({
                   setGuideQuery(guideOpen ? undefined : query);
                   input.current?.focus();
                 }}
-                icon={<SlidersHorizontalIcon size={16} aria-hidden="true" />}
+                icon={<Filter2Icon size={16} aria-hidden="true" />}
               />
+            )}
+            {!scopedChannelId && !asking && (
+              <>
+                <IconButton
+                  variant="ghost"
+                  size="sm"
+                  aria-label={display.preview ? "Hide preview" : "Show preview"}
+                  title={display.preview ? "Hide preview" : "Show preview"}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() =>
+                    setLayout({
+                      ...layout,
+                      [browsing ? "browse" : "search"]: {
+                        ...display,
+                        preview: !display.preview,
+                      },
+                    })
+                  }
+                  icon={<SidebarRightIcon size={16} aria-hidden="true" />}
+                />
+                <IconButton
+                  variant={customizing ? "subtle" : "ghost"}
+                  size="sm"
+                  aria-label="Customize"
+                  aria-pressed={customizing}
+                  title="Customize"
+                  onClick={() => {
+                    setGuideQuery(undefined);
+                    setCustomizing(!customizing);
+                  }}
+                  icon={<SlidersHorizontalIcon size={16} aria-hidden="true" />}
+                />
+              </>
             )}
           </>
         }
@@ -3357,9 +3543,7 @@ export function SearchResults({
           heldPick.current = undefined;
         }}
         open={open}
-        highlightEmpty={
-          guideOpen || (!scopedChannelId && !query.trim() && unread.length > 0)
-        }
+        highlightEmpty={guideOpen || browsing}
         // Enter before any row, or on search actions alone, waits for a
         // channel or person row, or for the lookups to settle, rather than
         // opening a message that lands first. A cold joined list has not yet
@@ -3416,11 +3600,64 @@ export function SearchResults({
           // previews.
           ranked: !guideOpen && previewed && !scopedChannelId && !hasOperator,
           hints,
+          browse: browsing
+            ? {
+                tabs: layout.order.flatMap((id) => {
+                  if (!layout.tabs.includes(id)) return [];
+                  const saved = layout.saved.find((one) => one.id === id);
+                  if (!saved)
+                    return [
+                      {
+                        id: VIEW_LABELS[id as SearchViewId],
+                        label: VIEW_LABELS[id as SearchViewId],
+                      },
+                    ];
+                  return [
+                    {
+                      id,
+                      label: saved.label,
+                      run: () => {
+                        const restored = restoreChips(saved.query);
+                        setChipQuery(restored.chips, restored.visible);
+                      },
+                    },
+                  ];
+                }),
+                onReorder: (ids) =>
+                  setLayout(
+                    arrangeSearch(
+                      layout,
+                      ids.map(
+                        (tab) =>
+                          layout.order.find(
+                            (id) => VIEW_LABELS[id as SearchViewId] === tab,
+                          ) ?? tab,
+                      ),
+                    ),
+                  ),
+                empty: layout.overview.length
+                  ? list.status === "loading"
+                    ? viewEmpty.recent
+                    : "Nothing to show yet."
+                  : "Overview is empty. Choose what goes here in Customize.",
+              }
+            : undefined,
+          side: customizing ? (
+            <SearchCustomize
+              layout={layout}
+              onChange={setLayout}
+              onDone={() => {
+                setCustomizing(false);
+                input.current?.focus();
+              }}
+            />
+          ) : undefined,
           busy:
             !guideOpen &&
             !!query.trim() &&
             (messagesPending || directoryPending),
           onMove: () => setMovedFor(searchKey),
+          onScope: setChosenGroup,
           unsearched: guideOpen
             ? undefined
             : {
@@ -3431,7 +3668,7 @@ export function SearchResults({
               },
           preview: guideOpen
             ? guidePreview
-            : previewed
+            : previewed && display.preview
               ? (row, tone, follow) =>
                   guidePreview(row) ?? (
                     <SearchPreview

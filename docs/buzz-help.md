@@ -174,10 +174,14 @@ if that desktop app is up and running.
   menu. Plugin cards and extra Solo sections keep their position on this device.
   Drag a card's bottom edge to choose how many rows it shows.
 - **Search**: the top bar (⌘K or ⌘T; Ctrl elsewhere). ⌘F searches the current
-  conversation. ⌘/ lists shortcuts. In results, **People** lists each person
-  once: choosing them opens your DM, or a new message to them. People you
-  already message come first, showing when the last message was, or an unread
-  one.
+  conversation. ⌘/ lists shortcuts. Before you type, **Overview** shows where
+  you last wrote or went, what needs you and archived conversations, and each
+  tab lists one of those, or your channels, DMs or chats, in full; typing in a
+  tab searches it. ↵ opens the first row. **Customize** (the sliders) chooses
+  and orders tabs and Overview sections, and what rows show while browsing and
+  in results. Drag a tab to move it. **Save as tab** keeps a search. In results,
+  **People** lists each person once: choosing them opens your DM, or a new
+  message to them. People you already message come first.
 - **History shortcuts.** On macOS, ⌘← and ⌘→ go back and forward when the
   message composer is empty. A mention Buzz filled in for you still counts as
   empty. Once you’ve typed, they move to the start or end of the line. ⌘[ and ⌘]

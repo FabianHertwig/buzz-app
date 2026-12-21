@@ -52,10 +52,6 @@ import {
   useEmoticonPreference,
 } from "../features/messages/emoticon-preference";
 import {
-  setUnreadFirstPreference,
-  useUnreadFirstPreference,
-} from "../features/search/unread-first-preference";
-import {
   setNewChannelsPrivatePreference,
   useNewChannelsPrivatePreference,
 } from "../features/channels/new-channel-privacy-preference";
@@ -136,7 +132,6 @@ export function AppearanceSettings({
   const smoothWheelError = smoothWheelPreference.useSaveError();
   const markdownAsTyped = useMarkdownAsTypedPreference();
   const emoticons = useEmoticonPreference();
-  const unreadFirst = useUnreadFirstPreference();
   const linksInBrowser = useOpenLinksInBrowser();
   const newChannelsPrivate = useNewChannelsPrivatePreference();
   const messageSort = useMessageSortPreference();
@@ -655,12 +650,6 @@ export function AppearanceSettings({
                 )
               }
             />
-            <SwitchPreferenceRow
-              label="Show unread first in search"
-              description="With nothing typed, search leads with unread channels and DMs and selects the newest."
-              checked={unreadFirst.enabled}
-              onCheckedChange={setUnreadFirstPreference}
-            />
             <PreferenceRow
               title="Sort messages by"
               subtitle="Where the relay supports sorting, new searches of one conversation start in this order. Sort messages in the search field changes only that search."
@@ -811,20 +800,6 @@ export function AppearanceSettings({
               onClick={() => setOpenLinksInBrowser(linksInBrowser.enabled)}
             >
               Retry saving link preference
-            </Button>
-          </ToastNotice>
-        )}
-        {active && unreadFirst.unsaved && (
-          <ToastNotice
-            title="Search preference wasn’t saved"
-            description="This choice is active, but could not be saved on this device. Try again."
-          >
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => setUnreadFirstPreference(unreadFirst.enabled)}
-            >
-              Retry saving search preference
             </Button>
           </ToastNotice>
         )}

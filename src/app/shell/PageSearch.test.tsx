@@ -32,7 +32,6 @@ import {
   roster,
   scriptedTransport,
 } from "../../features/relay/testing";
-import { setUnreadFirstPreference } from "../../features/search/unread-first-preference";
 import { SEARCH_DEBOUNCE_MS } from "../../shared/search-debounce";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { readView, writeView } from "../../shared/view-state";
@@ -1159,21 +1158,18 @@ it("finds and opens saved conversations while the community is unreachable or st
     fireEvent.click(screen.getByRole("button", { name: "Search Buzz" }));
     const dialog = screen.getByRole("dialog", { name: "Search Buzz" });
     const field = within(dialog).getByRole("combobox", { name: "Search Buzz" });
-    // Recents lists the saved conversations.
+    // Recent lists the saved conversations but the one already open.
     const recent = within(dialog).getByRole("group", {
-      name: "Recents",
+      name: "Recent",
     });
     expect(
       within(recent)
         .getAllByRole("option")
         .map((option) => option.textContent)
         .sort(),
-    ).toEqual(["AlphaConversation · 1 member", "BetaConversation · 1 member"]);
-    // A saved session has no message scope or open-channel view to offer.
+    ).toEqual(["Beta"]);
+    // A saved session has no message scope to offer.
     expect(within(dialog).queryByText(/^Search in Alpha/)).toBeNull();
-    expect(
-      within(dialog).queryByRole("button", { name: "Channels" }),
-    ).toBeNull();
     // The author picker offers only people already known, and says the
     // people search that needs the relay waits for the connection.
     for (const text of ["from:al", "in:@al", "in:beta from:al"]) {
@@ -1562,7 +1558,7 @@ function memorySearch() {
     /** The empty view's rows, once the joined channels have loaded. */
     async recentRows() {
       const recent = await screen.findByRole("group", {
-        name: "Recents",
+        name: "Recent",
       });
       await waitFor(() =>
         expect(within(recent).getAllByRole("option")).not.toHaveLength(0),
@@ -1667,7 +1663,6 @@ it("moves through results with the person's own keys, saved, alongside the arrow
       { key: "j", ctrl: true },
     ]);
     restored.dispose();
-    await userEvent.keyboard("{Control>}j{/Control}");
     expect(t.field()).toHaveAttribute("aria-activedescendant", rows[0]?.id);
     await userEvent.keyboard("{Control>}j{/Control}");
     expect(t.field()).toHaveAttribute("aria-activedescendant", rows[1]?.id);
@@ -1707,7 +1702,7 @@ it("lets an app shortcut that runs inside search keep a chord the field's Contro
     await t.open();
     const rows = await t.recentRows();
     // Control+N and Control+P step while no shortcut claims them.
-    await userEvent.keyboard("{Control>}n{/Control}{Control>}n{/Control}");
+    await userEvent.keyboard("{Control>}n{/Control}");
     expect(t.field()).toHaveAttribute("aria-activedescendant", rows[1]?.id);
     await userEvent.keyboard("{Control>}p{/Control}");
     expect(t.field()).toHaveAttribute("aria-activedescendant", rows[0]?.id);
@@ -1732,47 +1727,19 @@ it("lets an app shortcut that runs inside search keep a chord the field's Contro
   }
 });
 
-it("reopens an empty search fresh while unread leads, so it shows what is unread now", async () => {
+it("reopens an empty search fresh, on the first place in Recent", async () => {
   const t = memorySearch();
   try {
-    setUnreadFirstPreference(true);
     await t.open();
-    await t.recentRows();
+    const rows = await t.recentRows();
     await userEvent.keyboard("{ArrowDown}");
-    expect(t.field()).toHaveAttribute("aria-activedescendant");
+    expect(t.field()).toHaveAttribute("aria-activedescendant", rows[1]?.id);
     await userEvent.keyboard("{Enter}");
     await t.closed();
     await t.open();
-    await t.recentRows();
-    expect(t.field()).not.toHaveAttribute("aria-activedescendant");
+    const [first] = await t.recentRows();
+    expect(t.field()).toHaveAttribute("aria-activedescendant", first?.id);
   } finally {
-    setUnreadFirstPreference(true);
-    await t.dispose();
-  }
-});
-
-it("keeps an empty search's place only while unread does not lead it", async () => {
-  const t = memorySearch();
-  try {
-    setUnreadFirstPreference(false);
-    await t.open();
-    await t.recentRows();
-    await userEvent.keyboard("{ArrowDown}");
-    await userEvent.keyboard("{Enter}");
-    await t.closed();
-    // Off, an empty search reopens where it was left.
-    await t.open();
-    const kept = (await t.recentRows())[0];
-    expect(t.field()).toHaveAttribute("aria-activedescendant", kept?.id);
-    await userEvent.keyboard("{Enter}");
-    await t.closed();
-    // Turned back on, that place is not restored over what is unread now.
-    setUnreadFirstPreference(true);
-    await t.open();
-    await t.recentRows();
-    expect(t.field()).not.toHaveAttribute("aria-activedescendant");
-  } finally {
-    setUnreadFirstPreference(true);
     await t.dispose();
   }
 });

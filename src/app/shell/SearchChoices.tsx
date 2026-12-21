@@ -13,16 +13,19 @@ import {
 } from "react";
 import { Virtualizer } from "virtua";
 import {
-  ArrowRightIcon,
   type ChatCircleIcon,
   SparklesIcon,
   XIcon,
 } from "../../shared/design-system/icons/index";
 import type { PeekFollow, PeekTarget } from "./SearchPreview";
-import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
 import { Badge } from "../../shared/design-system/ui/Badge";
 import { Button } from "../../shared/design-system/ui/Button";
-import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
+import { IconTile } from "../../shared/design-system/ui/IconTile";
+import { LineItem } from "../../shared/design-system/ui/LineItem";
+import { ViewTabs } from "../../shared/design-system/ui/ViewTabs";
+import { RelativeTime } from "../../shared/relative-timestamp";
+import type { RowPart } from "../../features/search/layout";
 import { SearchField } from "../../shared/design-system/ui/SearchField";
 import { matches, type KeyBinding } from "../../features/shortcuts/bindings";
 import {
@@ -45,6 +48,15 @@ const watchNarrow = (change: () => void) => {
 };
 const isNarrow = () => !!globalThis.matchMedia?.(NARROW).matches;
 
+/** Someone shown at a row's end. */
+export type SearchFace = {
+  src?: string | undefined;
+  shape: "circle" | "squircle";
+  /** Whose initials stand in for a missing image; the row's label if not
+   * given. */
+  name?: string | undefined;
+};
+
 export type SearchDestination = {
   content?: ReactNode;
   rank?: number;
@@ -64,16 +76,24 @@ export type SearchDestination = {
   detailIconLabel?: string | undefined;
   /** Code points of `label` that match the typed text. */
   matches?: readonly number[];
+  /** What kind of thing it is, at the row's start. Faces go at the end. */
   icon: typeof ChatCircleIcon;
   image?: string | undefined;
-  avatar?:
-    | {
-        src?: string | undefined;
-        shape: "circle" | "squircle";
-        /** Whose initials stand in for a missing image; the label's if not given. */
-        name?: string | undefined;
-      }
-    | undefined;
+  /** How many people are in a group, in place of its icon. */
+  size?: number | undefined;
+  /** Who the row is, for its preview, and its end unless `people` says. */
+  avatar?: SearchFace | undefined;
+  /** Who is behind what's new, which may be nobody. */
+  people?: readonly SearchFace[] | undefined;
+  /** Where it lives, such as a thread's channel. */
+  context?: string | undefined;
+  /** The one label beside the name, such as "Owner". */
+  tag?: string | undefined;
+  /** When it last mattered, in Unix seconds. */
+  time?: number | undefined;
+  unread?: boolean | undefined;
+  /** Parts the person turned off. The preview still shows them. */
+  hidden?: readonly RowPart[] | undefined;
   /** What the preview beside the results reads for this row. */
   peek?: PeekTarget | undefined;
   /** The row's own kind, where its group mixes kinds. */
@@ -120,9 +140,12 @@ export type SearchGroup = {
   tone?: SearchTone | undefined;
   /** Rows show their whole detail, wrapped, rather than one line of it. */
   multiline?: boolean | undefined;
-  /** Peek lists it beside Top results and shows it whole when chosen, but
-   * not among them. */
-  browse?: boolean | undefined;
+  /** A list people browse before typing: whether it is a tab, whether
+   * Overview has a section of it, and how many rows that section shows. */
+  view?: { tab: boolean; overview: boolean; rows: number } | undefined;
+  /** Shown only while it is the group chosen, so typing in a view searches
+   * that view, even when nothing in it matches. */
+  held?: boolean | undefined;
   /** Its rows complete the word typed at the end of the field, as filter
    * names do. Tab chooses the highlighted row, or the first while nobody
    * has moved the highlight. Unless they `lead`, Enter that nobody moved
@@ -144,6 +167,19 @@ export type SearchTone =
  * groups they fall in. Ranked, the Top results view shows a few rows of each
  * group, and Tab shows one group whole. */
 export type SearchPeek = {
+  /** The groups are views to browse, in the person's order. Overview stacks
+   * some of them, and the tabs show each whole. */
+  browse?:
+    | {
+        /** Every tab, by group label or a saved search's id. */
+        tabs: readonly { id: string; label: string; run?: () => void }[];
+        onReorder: (ids: string[]) => void;
+        /** Shown when Overview has no sections. */
+        empty: ReactNode;
+      }
+    | undefined;
+  /** Takes the preview's place, such as Customize. */
+  side?: ReactNode;
   /** Every kind of result ranked together, with group filters above. */
   ranked: boolean;
   /** The panel beside the results, ranked or not; left out where the
@@ -169,6 +205,8 @@ export type SearchPeek = {
   /** Called once the person moves the highlight for this text: rows on
    * screen shouldn't move under them after that. */
   onMove?: (() => void) | undefined;
+  /** Hears which group is shown whole, if any. */
+  onScope?: ((label: string | undefined) => void) | undefined;
 };
 
 /** The person's keys for the previous and next result, which the field
@@ -249,6 +287,10 @@ export type SearchPlace = {
   key: string;
   anchor?: { key: string; offset: number } | undefined;
 };
+
+/** A view's name inside a sentence; "DMs" keeps its capitals. */
+const viewName = (name: string) =>
+  name === name.toUpperCase() || name === "DMs" ? name : name.toLowerCase();
 
 const rowKeysOf = (elements: readonly Element[]) =>
   elements.flatMap((row) =>
@@ -331,7 +373,10 @@ export function SearchChoices({
   // A hidden preview would still read; it mounts only where it shows.
   const narrow = useSyncExternalStore(watchNarrow, isNarrow);
   const preview = peek?.preview;
-  const previewing = !!preview;
+  const side = peek?.side;
+  const previewing = !!preview || !!side;
+  const browse = peek?.browse;
+  const workspace = previewing || !!peek?.ranked;
   const peekPanelPrefix = useId();
   const peekPanelId = (label: string | undefined) =>
     `${peekPanelPrefix}-group-${encodeURIComponent(label ?? "")}`;
@@ -395,7 +440,7 @@ export function SearchChoices({
   const frozen = useRef<{ query: string; labels: string[] }>(undefined);
   if (frozen.current && frozen.current.query !== query)
     frozen.current = undefined;
-  const order = peek?.ranked ? frozen.current?.labels : undefined;
+  const order = peek?.ranked && !browse ? frozen.current?.labels : undefined;
   if (order) {
     const place = (group: SearchGroup) => {
       const index = order.indexOf(group.label);
@@ -405,17 +450,23 @@ export function SearchChoices({
   }
   const resultRows = (group: SearchGroup) =>
     group.destinations.filter((row) => !isAction?.(row.key));
+  // A view stays a tab while it's empty, and says so when chosen.
   const ranked = peek?.ranked
-    ? merged.filter((group) => resultRows(group).length)
+    ? merged.filter((group) =>
+        group.label === peekScope && (group.view || group.held)
+          ? true
+          : group.view
+            ? group.view.tab
+            : !group.held && resultRows(group).length,
+      )
     : [];
   // A chosen group stays chosen while an edited query's results land, or
   // while its source hasn't searched the text as typed, shown by its own
   // status until it has rows. It's let go once its source has searched and
   // settled without it. Shown or not, the choice is never kept out of sight.
-  // With nothing typed, the first group is the view search opens on, so
-  // there is no Top results above it.
-  const home = needle ? undefined : ranked[0]?.label;
-  const chosen = ranked.find((group) => group.label === (peekScope ?? home));
+  const chosen = peekScope
+    ? ranked.find((group) => group.label === peekScope)
+    : undefined;
   const awaited =
     !!peekScope &&
     (!!peek?.busy || Object.hasOwn(peek?.unsearched ?? {}, peekScope));
@@ -447,10 +498,26 @@ export function SearchChoices({
   const groups: SearchGroup[] = !peek?.ranked
     ? merged
     : scoped
-      ? [scoped]
+      ? // The tab already names a view shown whole.
+        [scoped.view ? { ...scoped, hideLabel: true } : scoped]
       : merged
-          .filter((group) => !group.browse)
+          .filter((group) =>
+            browse
+              ? group.view?.overview && group.destinations.length
+              : !group.held,
+          )
           .map((group) => {
+            if (group.view) {
+              const { rows } = group.view;
+              // One row left over is shown, not hidden behind See more.
+              if (group.destinations.length <= rows + 1) return group;
+              truncated.set(group.label, rows);
+              return {
+                ...group,
+                destinations: group.destinations.slice(0, rows),
+                total: group.destinations.length,
+              };
+            }
             const place = ranked.indexOf(group);
             if (place < 0) return group;
             const rows = resultRows(group);
@@ -475,20 +542,28 @@ export function SearchChoices({
   const showScope = (label: string | undefined, focusInput = true) => {
     onCancelPendingChoice?.();
     setPeekScope(label);
-    const first = (
-      label ? ranked.find((group) => group.label === label) : ranked[0]
-    )?.destinations[0]?.key;
-    if (first) highlight.select(first);
+    // "See more" keeps the highlighted row, so the view reads as its section
+    // opening up.
+    const rows =
+      (label
+        ? merged.find((group) => group.label === label)
+        : browse
+          ? merged.find(
+              (group) => group.view?.overview && group.destinations.length,
+            )
+          : ranked[0]
+      )?.destinations ?? [];
+    const next = rows.some(({ key }) => key === selected)
+      ? selected
+      : rows[0]?.key;
+    if (next) highlight.select(next);
     if (resultsContent.current) resultsContent.current.scrollTop = 0;
     if (focusInput) input.current?.focus();
   };
-  /** Shows the group after or before the one shown, Top results (or an empty
-   * search's first group) first; false past either end. */
+  /** Shows the group after or before the one shown, Overview or Top results
+   * first; false past either end. */
   const stepScope = (forward: boolean) => {
-    const order = [
-      ...(home ? [] : [undefined]),
-      ...tabs.map(({ label }) => label),
-    ];
+    const order = [undefined, ...tabs.map(({ label }) => label)];
     const next = order.indexOf(scoped?.label) + (forward ? 1 : -1);
     if (next < 0 || next >= order.length) return false;
     showScope(order[next]);
@@ -548,12 +623,14 @@ export function SearchChoices({
       : highlight.moved
         ? undefined
         : suggested[0];
+  const onScope = peek?.onScope;
+  useLayoutEffect(() => onScope?.(peekScope), [onScope, peekScope]);
   const onMove = peek?.onMove;
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reports each text's first move once.
   useEffect(() => {
     if (highlight.moved) onMove?.();
   }, [highlight.moved, query]);
-  const moved = previewing && highlight.moved;
+  const moved = !!peek && highlight.moved;
   const steps = useContext(SearchStepsContext);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Freezes the order just shown, once per text.
   useLayoutEffect(() => {
@@ -740,8 +817,14 @@ export function SearchChoices({
       matches,
       icon,
       image,
+      size,
       avatar,
-      kind,
+      people = avatar ? [avatar] : [],
+      context,
+      tag,
+      time,
+      unread,
+      hidden = [],
     }: SearchDestination,
     multiline: boolean | undefined,
   ) =>
@@ -827,16 +910,13 @@ export function SearchChoices({
         }
       >
         <div role={hasControls ? "gridcell" : "presentation"}>
-          <NavigationItem
-            variant="search"
+          <LineItem
             key={key}
             {...(!hasControls ? highlight.rowProps(key) : {})}
             role={hasControls ? "button" : "option"}
             aria-selected={hasControls ? undefined : selected === key}
             {...(!hasControls && positions.get(key))}
             tabIndex={-1}
-            aria-current={false}
-            multiline={!!multiline}
             highlighted={selected === key}
             data-search-result={!hasControls ? "" : undefined}
             aria-keyshortcuts={
@@ -844,59 +924,65 @@ export function SearchChoices({
                 ? `Shift+${apple ? "Meta" : "Control"}+${shortcutNumbers.get(key)}`
                 : undefined
             }
-            icon={
-              <span
-                className="search-row-icon grid size-6 shrink-0 place-items-center"
-                data-tile={(!avatar && !image) || undefined}
-                data-tone={kind}
-              >
-                {avatar ? (
-                  <Avatar
-                    alt=""
-                    fallback={avatar.name ?? label}
-                    src={avatar.src}
-                    size="small"
-                    shape={avatar.shape}
-                  />
-                ) : (
-                  <PageIcon
-                    icon={icon}
-                    image={image}
-                    size={peek && !image ? 15 : 21}
-                  />
-                )}
-              </span>
+            leading={
+              <IconTile aria-hidden={size ? undefined : true}>
+                {size ?? <PageIcon icon={icon} image={image} size={16} />}
+              </IconTile>
+            }
+            title={
+              labelContent ?? <MatchedLabel label={label} positions={matches} />
+            }
+            context={
+              context && !hidden.includes("place") ? `in ${context}` : undefined
             }
             label={
-              <>
-                <span className="block truncate text-body-sm">
-                  {labelContent ?? (
-                    <MatchedLabel label={label} positions={matches} />
-                  )}
-                </span>
-                {detail && (
-                  <span
-                    className={`block text-body-sm text-subtle ${multiline ? "whitespace-pre-wrap" : "truncate"}`}
-                  >
-                    {/* Read in place of the icon. jsdom (dom-accessibility-api) trims
+              tag && !hidden.includes("labels") ? (
+                <Badge>{tag}</Badge>
+              ) : undefined
+            }
+            detailLines={multiline ? "all" : "one"}
+            detail={
+              detail &&
+              !hidden.includes("message") && (
+                <>
+                  {/* Read in place of the icon. jsdom (dom-accessibility-api) trims
                       each element's text, so the space sits outside the span;
                       browsers don't trim it. Shown, the space collapses at the
                       line's start. */}
-                    {detailIconLabel && (
-                      <>
-                        <span className="sr-only">{`${detailIconLabel},`}</span>{" "}
-                      </>
-                    )}
-                    {/* Text-sized and spaced as LinkLabel shows a channel mention's icon. */}
-                    {DetailIcon && (
-                      <DetailIcon className={channelIconClass(DetailIcon)} />
-                    )}
-                    {detail}
-                  </span>
-                )}
-              </>
+                  {detailIconLabel && (
+                    <>
+                      <span className="sr-only">{`${detailIconLabel},`}</span>{" "}
+                    </>
+                  )}
+                  {/* Text-sized and spaced as LinkLabel shows a channel mention's icon. */}
+                  {DetailIcon && (
+                    <DetailIcon className={channelIconClass(DetailIcon)} />
+                  )}
+                  {detail}
+                </>
+              )
+            }
+            people={
+              people.length && !hidden.includes("people") ? (
+                <AvatarStack
+                  items={people.map(({ src, shape, name = label }, index) => ({
+                    id: `${name}:${index}`,
+                    name,
+                    src,
+                    shape,
+                  }))}
+                  size="mini"
+                  max={2}
+                />
+              ) : undefined
+            }
+            time={
+              time && !hidden.includes("time") ? (
+                <RelativeTime time={time} format="short" />
+              ) : undefined
             }
             trailing={trailing}
+            unread={!!unread}
             onClick={() => highlight.choose(key)}
           />
         </div>
@@ -978,7 +1064,13 @@ export function SearchChoices({
           aria-haspopup={hasControls ? "grid" : "listbox"}
           {...highlight.fieldProps}
           label={label}
-          placeholder="Search"
+          placeholder={
+            scoped?.view || scoped?.held
+              ? `Search ${viewName(scoped.title ?? scoped.label)}`
+              : browse
+                ? "Search or browse"
+                : "Search"
+          }
           value={displayQuery ?? query}
           onValueChange={onDisplayQueryChange ?? onQueryChange}
           spellCheck={false}
@@ -1131,9 +1223,9 @@ export function SearchChoices({
                 event.preventDefault();
               return;
             }
-            // Escape from one group returns to Top results, or the first
-            // group, not out of search.
-            if (event.key === "Escape" && scoped && scoped.label !== home) {
+            // Escape from one group returns to Overview or Top results, not
+            // out of search.
+            if (event.key === "Escape" && scoped) {
               event.preventDefault();
               event.stopPropagation();
               showScope(undefined);
@@ -1144,86 +1236,85 @@ export function SearchChoices({
         />
         {peek?.hints}
       </div>
-      <div className={previewing ? "search-peek-workspace" : "contents"}>
+      <div
+        className={workspace ? "search-peek-workspace" : "contents"}
+        data-side={side ? "custom" : previewing ? "preview" : undefined}
+      >
         {peek?.ranked &&
+          !browse &&
           tabs.length === 0 &&
           (!!peek.busy || query.trim().length === 1) && (
-            <fieldset
+            // Holds the tabs' room until the first results land.
+            <div
               className="search-peek-rail"
               aria-hidden="true"
               style={{ visibility: "hidden" }}
             >
-              <Button
-                size="xs"
-                variant="outline-subtle"
-                tabIndex={-1}
-                aria-hidden="true"
-              >
-                <span className="search-peek-filter-dot" aria-hidden="true" />
-                Top results
-                {!!query.trim() && (
-                  <Badge size="xs" tone="success">
-                    Best match
-                  </Badge>
-                )}
-              </Button>
-            </fieldset>
+              <ViewTabs
+                first={{ id: "", label: "Top results", name: "Top results" }}
+                tabs={[]}
+                value=""
+                onValueChange={() => {}}
+              />
+            </div>
           )}
-        {peek?.ranked && tabs.length > 0 && (
-          // Escape from one group returns to Top results, from a filter
-          // as from the field, not out of search.
-          <fieldset
-            className="search-peek-rail"
-            aria-label="Result groups"
-            onKeyDown={(event) => {
-              if (event.key !== "Escape" || !scoped || scoped.label === home)
-                return;
-              event.preventDefault();
-              event.stopPropagation();
-              showScope(undefined);
-            }}
-          >
-            {(home ? tabs : [undefined, ...tabs]).map((group, index) => (
-              <Button
-                key={group?.label ?? ""}
-                id={`${peekPanelId(group?.label)}-filter`}
-                size="xs"
-                data-leading-dot=""
-                variant={
-                  scoped?.label === group?.label ? "subtle" : "outline-subtle"
-                }
-                aria-pressed={scoped?.label === group?.label}
-                aria-controls={peekPanelId(undefined)}
-                onClick={() => {
-                  if (scoped?.label !== group?.label)
-                    showScope(group?.label, false);
-                }}
-              >
-                <span
-                  className="search-peek-filter-dot"
-                  data-tone={group?.tone ?? "page"}
-                  aria-hidden="true"
-                />
-                {group?.label === "Direct messages"
-                  ? "DMs"
-                  : (group?.title ?? group?.label ?? "Top results")}
-                {/* A landing group has no count yet. Top results has none:
-                  it shows only the first rows of each group. */}
-                {group && group !== landing && (
-                  <span className="search-peek-count">{countOf(group)}</span>
-                )}
-                {index === 1 && group !== landing && !!query.trim() && (
-                  <Badge size="xs" tone="success">
-                    Best match
-                  </Badge>
-                )}
-              </Button>
-            ))}
-          </fieldset>
+        {peek?.ranked && (tabs.length > 0 || browse) && (
+          <div className="search-peek-rail">
+            <ViewTabs
+              aria-label={browse ? "Views" : "Result groups"}
+              // Escape from one group returns to the first tab, from a tab
+              // as from the field, not out of search.
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || !scoped) return;
+                event.preventDefault();
+                event.stopPropagation();
+                showScope(undefined);
+              }}
+              first={
+                browse
+                  ? { id: "", label: "Overview", name: "Overview" }
+                  : { id: "", label: "Top results", name: "Top results" }
+              }
+              tabs={(browse
+                ? [
+                    ...browse.tabs,
+                    // A view that isn't one of the tabs shows for the visit.
+                    ...(scoped &&
+                    !browse.tabs.some(({ id }) => id === scoped.label)
+                      ? [
+                          {
+                            id: scoped.label,
+                            label: scoped.title ?? scoped.label,
+                          },
+                        ]
+                      : []),
+                  ]
+                : tabs.map((group) => ({
+                    id: group.label,
+                    label: group.title ?? group.label,
+                  }))
+              ).map(({ id, label }) => ({ id, label, name: label }))}
+              value={scoped?.label ?? ""}
+              onValueChange={(id) => {
+                const run = browse?.tabs.find((tab) => tab.id === id)?.run;
+                if (run) {
+                  setPeekScope(undefined);
+                  run();
+                  input.current?.focus();
+                } else if ((scoped?.label ?? "") !== id)
+                  showScope(id || undefined, false);
+              }}
+              onReorder={browse?.onReorder}
+              tabProps={(id) => ({
+                id: `${peekPanelId(id || undefined)}-filter`,
+                "aria-controls": peekPanelId(undefined),
+              })}
+            />
+          </div>
         )}
         <div
-          className={previewing ? "search-peek-body" : "contents"}
-          {...(peek?.ranked && tabs.length > 0
+          className={workspace ? "search-peek-body" : "contents"}
+          {...(peek?.ranked && (tabs.length > 0 || browse)
             ? {
                 role: "region",
                 id: peekPanelId(undefined),
@@ -1289,7 +1380,8 @@ export function SearchChoices({
                       // The heading's cut and rerank mark are hidden from
                       // assistive technology, so the group describes them.
                       const summary = [
-                        shown !== undefined && `Top ${shown} of ${count}`,
+                        shown !== undefined &&
+                          `${browse ? "First" : "Top"} ${shown} of ${count}`,
                         reranked && "Reranked",
                       ]
                         .filter(Boolean)
@@ -1302,6 +1394,7 @@ export function SearchChoices({
                             {title}
                           </span>
                           {peek?.ranked &&
+                            !browse &&
                             ranked.some((group) => group.label === label) && (
                               <span
                                 className="search-peek-count"
@@ -1375,18 +1468,14 @@ export function SearchChoices({
                                   <Button
                                     variant="ghost"
                                     size="xs"
-                                    aria-label={`Show all ${title}`}
+                                    aria-label={`See more in ${title}`}
                                     tabIndex={-1}
                                     onMouseDown={(event) =>
                                       event.preventDefault()
                                     }
                                     onClick={() => showScope(label)}
                                   >
-                                    Show all
-                                    <ArrowRightIcon
-                                      size={14}
-                                      aria-hidden="true"
-                                    />
+                                    See more
                                   </Button>
                                 )}
                               </div>
@@ -1437,13 +1526,17 @@ export function SearchChoices({
                     },
                   )}
               </div>
+              {browse && !groups.length && (
+                <p className="search-palette-group-empty">{browse.empty}</p>
+              )}
               {children && (
                 <div className="search-palette-status">{children}</div>
               )}
             </div>
           </div>
         </div>
-        {preview && !narrow && (
+        {side && <aside className="search-peek-side">{side}</aside>}
+        {preview && !side && !narrow && (
           <aside className="search-peek-side" aria-label="Preview">
             {/* Not live: the highlighted row is already announced, and the
               preview changes with every keystroke. */}
@@ -1469,7 +1562,7 @@ export function SearchChoices({
         )}
       </div>
       {footer && <div className="search-palette-footer">{footer}</div>}
-      {previewing && (
+      {workspace && (
         <div
           className="search-peek-keys text-caption text-subtle"
           aria-hidden="true"
@@ -1485,7 +1578,7 @@ export function SearchChoices({
           ) : (
             ranked.length > 0 && (
               <span>
-                <kbd>Tab</kbd> Next group
+                <kbd>Tab</kbd> {browse ? "Next tab" : "Next group"}
               </span>
             )
           )}
@@ -1508,8 +1601,8 @@ export function SearchChoices({
             <kbd>esc</kbd>{" "}
             {onBack
               ? "Back"
-              : scoped && scoped.label !== home
-                ? `Back to ${home ?? "top"}`
+              : scoped
+                ? `Back to ${browse ? "Overview" : "top"}`
                 : "Close"}
           </span>
         </div>

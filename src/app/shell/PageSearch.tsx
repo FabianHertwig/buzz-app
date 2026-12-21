@@ -60,7 +60,6 @@ import { attachmentDraftCount } from "../../features/messages/attachment-draft";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { usageScope } from "../../features/search/usage";
 import type { PageTarget } from "./useSearchSupplements";
-import { unreadFirstPreference } from "../../features/search/unread-first-preference";
 import {
   type DeviceIndex,
   useDeviceIndex,
@@ -117,8 +116,7 @@ export function PageSearch({
   const [scopedChannelId, setScopedChannelId] = useState<string>();
   // Search reopens where it was left, so someone checking channels one by
   // one returns to the same list. Escape, or a while away, starts fresh, as
-  // does an empty All view while it leads with unread: it shows what is
-  // unread now.
+  // does an empty search: Overview shows what is recent and unread now.
   const place = useRef<SearchPlace>({ top: 0, key: "" });
   const escaped = useRef(false);
   const remembered = useRef<{
@@ -172,9 +170,7 @@ export function PageSearch({
         : trigger.current;
     const memory = remembered.current;
     const kept =
-      memory &&
-      Date.now() - memory.at < SEARCH_MEMORY &&
-      (memory.query.trim() || !unreadFirstPreference());
+      memory && Date.now() - memory.at < SEARCH_MEMORY && !!memory.query.trim();
     setQuery(kept ? memory.query : "");
     selectKept.current = !!kept && !!memory.query;
     place.current = kept ? { ...memory.place } : { top: 0, key: "" };
@@ -619,7 +615,7 @@ function CommunitySearch({
                 ]
               : [
                   {
-                    label: "Recents",
+                    label: "Recent",
                     destinations: [],
                     empty: !enabled
                       ? "Enable Messages to see conversations."

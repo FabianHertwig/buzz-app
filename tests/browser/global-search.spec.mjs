@@ -84,7 +84,7 @@ test("search arrows traverse the conversation action and recent activity, Enter 
   await expect(input).toBeFocused();
   const recents = dialog
     .locator(
-      '[role="group"][aria-label="Recents"], [role="rowgroup"][aria-label="Recents"]',
+      '[role="group"][aria-label="Recent"], [role="rowgroup"][aria-label="Recent"]',
     )
     .locator("[data-search-result]");
   const first = recents.first();
@@ -674,7 +674,7 @@ test("a resting pointer does not steal the typed selection when results move und
   // Measure where the row stays: after the entrance and recent activity load.
   const row = dialog
     .locator(
-      '[role="group"][aria-label="Recents"], [role="rowgroup"][aria-label="Recents"]',
+      '[role="group"][aria-label="Recent"], [role="rowgroup"][aria-label="Recent"]',
     )
     .locator("[data-search-result]")
     .filter({ hasText: /Beta/ });
@@ -902,7 +902,7 @@ test("search result keys follow a saved rebind alongside the arrows and update t
   await expect(hints.nth(1)).toHaveText(apple ? "⌃J" : "Ctrl+J");
   const recents = dialog
     .locator(
-      '[role="group"][aria-label="Recents"], [role="rowgroup"][aria-label="Recents"]',
+      '[role="group"][aria-label="Recent"], [role="rowgroup"][aria-label="Recent"]',
     )
     .locator("[data-search-result]");
   const first = recents.first();

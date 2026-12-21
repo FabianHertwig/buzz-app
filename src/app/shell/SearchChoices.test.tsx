@@ -481,92 +481,89 @@ it("keeps an action-only group in place when Peek's order freezes", () => {
   expect(order()).toEqual(["This conversation", "Recent activity"]);
 });
 
-it("opens an empty Peek on its first group, which Escape leaves search from", () => {
+it("stacks the first rows of each view on Overview, and shows one whole in its tab", () => {
   const row = (key: string) => ({ key, label: key, icon: ChatCircleIcon, run });
+  const rows = (name: string, count: number) =>
+    Array.from({ length: count }, (_, index) => row(`${name}-${index}`));
+  const view = { tab: true, overview: true, rows: 2 };
+  const onReorder = vi.fn();
+  const again = vi.fn();
   render(
     <SearchChoices
       query=""
       onQueryChange={() => {}}
       input={createRef<HTMLElement>()}
-      peek={{ ranked: true, preview: () => null }}
+      highlightEmpty
       conversationShortcut={{ key: "f", mod: true }}
+      peek={{
+        ranked: true,
+        browse: {
+          tabs: [
+            { id: "Recent", label: "Recent" },
+            { id: "Unread", label: "Unread" },
+            { id: "Archived", label: "Archived" },
+            { id: "saved-1", label: "roadmap", run: again },
+          ],
+          onReorder,
+          empty: "Nothing here.",
+        },
+      }}
       groups={[
-        { label: "Unread", destinations: [row("unread")] },
-        { label: "Recents", destinations: [row("recent")] },
+        { label: "Recent", view, destinations: rows("recent", 4) },
+        { label: "Unread", view, destinations: rows("unread", 3) },
+        {
+          label: "Archived",
+          view: { ...view, overview: false },
+          destinations: [],
+          empty: "Nothing archived.",
+        },
       ]}
     />,
   );
   const field = screen.getByRole("combobox");
-  const shown = () =>
-    screen.getByRole("button", { pressed: true }).textContent ?? "";
-  // No Top results above it: the first group is the view, shown whole.
+  const shown = () => screen.getByRole("button", { pressed: true }).textContent;
+  const options = () =>
+    screen.getAllByRole("option").map((option) => option.textContent);
+  const control = (key: string) =>
+    fireEvent.keyDown(field, { key, ctrlKey: true });
+  expect(shown()).toBe("Overview");
+  // A single row left over shows, rather than hiding behind See more.
+  expect(options()).toEqual([
+    "recent-0",
+    "recent-1",
+    "unread-0",
+    "unread-1",
+    "unread-2",
+  ]);
   expect(
-    screen
-      .getAllByRole("button", { pressed: false })
-      .map((chip) => chip.textContent),
-  ).toEqual([expect.stringMatching(/^Recents/)]);
-  expect(shown()).toMatch(/^Unread/);
-  expect(
-    screen.getAllByRole("option").map((option) => option.textContent),
-  ).toEqual([expect.stringMatching(/^unread/)]);
-  // Before the first group, Shift+Tab leaves the field.
-  expect(fireEvent.keyDown(field, { key: "Tab", shiftKey: true })).toBe(true);
-  expect(fireEvent.keyDown(field, { key: "Tab" })).toBe(false);
-  expect(shown()).toMatch(/^Recents/);
-  expect(screen.getByText("Back to Unread")).toBeInTheDocument();
-  // Escape from another group comes back to the first.
-  expect(fireEvent.keyDown(field, { key: "Escape" })).toBe(false);
-  expect(shown()).toMatch(/^Unread/);
-  // From the first, Escape is left to close search.
-  expect(screen.getByText("Close")).toBeInTheDocument();
-  expect(fireEvent.keyDown(field, { key: "Escape" })).toBe(true);
-  // The chord that searches the current conversation is hinted.
+    screen.queryByRole("button", { name: "See more in Unread" }),
+  ).toBeNull();
   expect(screen.getByText("This conversation")).toHaveTextContent(
     "Ctrl+F This conversation",
   );
-});
-
-it("steps an empty Peek's groups with Control+L and H from its first group, and rows within one with Control+J and K", () => {
-  const row = (key: string) => ({ key, label: key, icon: ChatCircleIcon, run });
-  render(
-    <SearchChoices
-      query=""
-      onQueryChange={() => {}}
-      input={createRef<HTMLElement>()}
-      peek={{ ranked: true, preview: () => null }}
-      groups={[
-        { label: "Unread", destinations: [row("unread-0"), row("unread-1")] },
-        { label: "Recents", destinations: [row("recent-0"), row("recent-1")] },
-      ]}
-    />,
+  // Opening a view keeps the highlighted row.
+  fireEvent.keyDown(field, { key: "ArrowDown" });
+  fireEvent.click(screen.getByRole("button", { name: "See more in Recent" }));
+  expect(shown()).toBe("Recent");
+  expect(options()).toHaveLength(4);
+  expect(screen.getByRole("option", { selected: true })).toHaveTextContent(
+    "recent-1",
   );
-  const field = screen.getByRole("combobox");
-  const shown = () =>
-    screen.getByRole("button", { pressed: true }).textContent ?? "";
-  const highlighted = () =>
-    screen.getByRole("option", { selected: true }).textContent;
-  const control = (key: string) =>
-    fireEvent.keyDown(field, { key, ctrlKey: true });
-  // The first group is the view: there is no Top results before it.
-  expect(shown()).toMatch(/^Unread/);
-  expect(control("h")).toBe(false);
-  expect(shown()).toMatch(/^Unread/);
-  expect(control("j")).toBe(false);
-  expect(highlighted()).toMatch(/^unread-0/);
-  expect(control("j")).toBe(false);
-  expect(highlighted()).toMatch(/^unread-1/);
+  // Tab, or Control's own keys, step through the views, empty ones too.
+  expect(fireEvent.keyDown(field, { key: "Tab" })).toBe(false);
+  expect(shown()).toBe("Unread");
   expect(control("l")).toBe(false);
-  expect(shown()).toMatch(/^Recents/);
-  expect(highlighted()).toMatch(/^recent-0/);
-  expect(control("n")).toBe(false);
-  expect(highlighted()).toMatch(/^recent-1/);
-  expect(control("k")).toBe(false);
-  expect(highlighted()).toMatch(/^recent-0/);
-  expect(control("f")).toBe(false);
-  expect(shown()).toMatch(/^Recents/);
-  expect(control("b")).toBe(false);
-  expect(shown()).toMatch(/^Unread/);
-  expect(highlighted()).toMatch(/^unread-0/);
+  expect(shown()).toBe("Archived");
+  expect(screen.getByText("Nothing archived.")).toBeVisible();
+  // Escape goes back to Overview, then is left to close search.
+  expect(fireEvent.keyDown(field, { key: "Escape" })).toBe(false);
+  expect(shown()).toBe("Overview");
+  expect(fireEvent.keyDown(field, { key: "Tab", shiftKey: true })).toBe(true);
+  expect(fireEvent.keyDown(field, { key: "Escape" })).toBe(true);
+  // A saved search runs again rather than showing a list of its own.
+  fireEvent.click(screen.getByRole("button", { name: "roadmap" }));
+  expect(again).toHaveBeenCalledOnce();
+  expect(shown()).toBe("Overview");
 });
 
 it("draws a long group Peek shows whole near the view, keeping the highlighted row drawn and placed", () => {
@@ -589,7 +586,7 @@ it("draws a long group Peek shows whole near the view, keeping the highlighted r
             { key: "recent", label: "recent", icon: ChatCircleIcon, run },
           ],
         },
-        { label: "Channels", browse: true, destinations: rows },
+        { label: "Channels", destinations: rows },
       ]}
     />,
   );
@@ -637,14 +634,16 @@ it("says how much of a group Top results shows and opens the rest from its heade
   expect(
     screen.getByRole("group", { name: "Channels" }),
   ).toHaveAccessibleDescription("Top 5 of 6");
-  // A group shown whole is not cut, so it has no Show all.
+  // A group shown whole is not cut, so it has no See more.
   const pages = within(screen.getByRole("group", { name: "Pages" }));
   expect(pages.getByRole("heading")).toHaveTextContent(/^Pages 2$/);
   expect(
     screen.getByRole("group", { name: "Pages" }),
   ).toHaveAccessibleDescription("");
-  expect(pages.queryByRole("button", { name: /^Show all/ })).toBeNull();
-  fireEvent.click(channels.getByRole("button", { name: "Show all Channels" }));
+  expect(pages.queryByRole("button", { name: /^See more in/ })).toBeNull();
+  fireEvent.click(
+    channels.getByRole("button", { name: "See more in Channels" }),
+  );
   expect(screen.getAllByRole("option")).toHaveLength(6);
   expect(field).toHaveFocus();
 });
@@ -717,7 +716,7 @@ it("keeps an attached row with the row above it where Top results cuts a group",
   expect(
     within(screen.getByRole("group", { name: "Agents" })).queryByRole(
       "button",
-      { name: "Show all Agents" },
+      { name: "See more in Agents" },
     ),
   ).toBeNull();
   expect(shown("Channels")).toEqual(
@@ -758,7 +757,7 @@ it("still shows an attached row when Top results cuts the row above it", () => {
     "channel-6",
   ]);
   // The rest are still a click away, in their own order.
-  fireEvent.click(group.getByRole("button", { name: "Show all Agents" }));
+  fireEvent.click(group.getByRole("button", { name: "See more in Agents" }));
   expect(
     within(screen.getByRole("group", { name: "Agents" }))
       .getAllByRole("option")

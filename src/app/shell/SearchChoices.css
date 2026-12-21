@@ -18,35 +18,8 @@
     max-width: 45%;
   }
 
-  /* Each filter keeps the hue of what it names: people, conversations and
-     agents as their results show them, dates orange. A chosen filter leads
-     with its dot; Ask keeps its icon in the same hue. */
-  .search-palette [data-operator="from"] {
-    --filter-fill: var(--surface-categorical-green);
-    --filter-fill-hover: var(--surface-categorical-green-hover);
-    --filter-ink: var(--text-categorical-green);
-    --filter-dot: var(--icon-categorical-green);
-  }
-  .search-palette [data-operator="in"] {
-    --filter-fill: var(--surface-categorical-blue);
-    --filter-fill-hover: var(--surface-categorical-blue-hover);
-    --filter-ink: var(--text-categorical-blue);
-    --filter-dot: var(--icon-categorical-blue);
-  }
-  .search-palette
-    :is(
-      [data-operator="during"],
-      [data-operator="before"],
-      [data-operator="after"],
-      [data-operator="on"]
-    ) {
-    --filter-dot: var(--icon-categorical-orange);
-  }
-  .search-palette [data-operator="ask"] {
-    --filter-dot: var(--icon-categorical-amber);
-  }
   .search-peek-filter-icon {
-    color: var(--filter-dot);
+    color: var(--text-subtle);
   }
 
   .search-palette-scope-row {
@@ -94,11 +67,6 @@
     min-height: calc(var(--space-6) + var(--space-1));
   }
 
-  .search-palette-group .navigation-item {
-    min-height: 2.75rem;
-    transition: none;
-  }
-
   .search-palette-group-empty,
   .search-palette-status,
   .search-palette-footer {
@@ -126,12 +94,6 @@
   @media (max-width: 480px) {
     .search-palette {
       --search-palette-outset: var(--space-2);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .search-palette-group .navigation-item {
-      transition: none;
     }
   }
 }
@@ -238,40 +200,21 @@
      their groups. Narrow palettes keep the single column. The results fill
      what the field, hints, footer and key line leave of the dialog. */
   .search-palette[data-search-peek] {
+    /* The rows' corners follow the dialog's, inset by the space around them. */
+    --line-item-radius: max(
+      0px,
+      calc(
+        var(
+          --search-palette-radius,
+          calc(var(--radius-panel) + var(--space-1))
+        ) -
+        var(--space-3)
+      )
+    );
     display: flex;
     flex: 1;
     flex-direction: column;
     min-height: 0;
-  }
-  /* Each kind of result keeps one hue, from the palette's soft fill and its
-     readable ink, so a group reads at a glance. Pages and messages stay
-     neutral. */
-  :is(
-    .search-palette[data-search-peek] [data-tone],
-    .search-peek-tile[data-tone]
-  ) {
-    --peek-fill: var(--affordance-subtle);
-    --peek-ink: var(--text-secondary);
-    &[data-tone="channel"] {
-      --peek-fill: var(--surface-categorical-blue);
-      --peek-ink: var(--icon-categorical-blue);
-    }
-    &[data-tone="person"] {
-      --peek-fill: var(--surface-categorical-green);
-      --peek-ink: var(--icon-categorical-green);
-    }
-    &[data-tone="chat"] {
-      --peek-fill: var(--surface-categorical-purple);
-      --peek-ink: var(--icon-categorical-purple);
-    }
-    &[data-tone="agent"] {
-      --peek-fill: var(--surface-categorical-amber);
-      --peek-ink: var(--icon-categorical-amber);
-    }
-    &[data-tone="plugin"] {
-      --peek-fill: var(--surface-categorical-orange);
-      --peek-ink: var(--icon-categorical-orange);
-    }
   }
   .search-peek-tile {
     display: inline-grid;
@@ -280,8 +223,8 @@
     width: var(--space-6);
     height: var(--space-6);
     border-radius: calc(var(--radius-chip) - var(--space-1));
-    background: var(--peek-fill, var(--affordance-subtle));
-    color: var(--peek-ink, var(--text-secondary));
+    background: var(--affordance-subtle);
+    color: var(--text-subtle);
   }
   .search-peek-tile[data-size="large"] {
     width: var(--size-control);
@@ -290,35 +233,20 @@
   }
   /* Rows with their own controls draw their icon in the preference row's
      slot; it takes the same tile, so the icon column reads as one set. */
-  .search-palette[data-search-peek]
-    .search-palette-group[data-tone]
-    .buzz-preference-row-icon {
+  .search-palette[data-search-peek] .buzz-preference-row-icon {
     justify-content: center;
-    border-radius: calc(var(--radius-chip) - var(--space-1));
-    background: var(--peek-fill);
-    color: var(--peek-ink);
+    border-radius: var(--radius-chip);
+    background: var(--affordance-subtle);
+    color: var(--text-subtle);
+  }
+  .search-palette[data-search-peek] .buzz-preference-row-icon > svg {
+    width: var(--space-4);
+    height: var(--space-4);
   }
   .search-palette[data-search-peek]
-    .search-palette-group[data-tone]
-    .buzz-preference-row-icon
-    > svg {
-    width: 0.9375rem;
-    height: 0.9375rem;
-  }
-  .search-palette[data-search-peek]
-    .search-palette-group[data-tone]
     .buzz-preference-row[data-disabled]
     .buzz-preference-row-icon {
     color: var(--text-unavailable);
-  }
-  .search-palette[data-search-peek]
-    :is(
-      .search-palette-group[data-tone] .search-row-icon,
-      .search-row-icon[data-tone]
-    )[data-tile] {
-    border-radius: calc(var(--radius-chip) - var(--space-1));
-    background: var(--peek-fill);
-    color: var(--peek-ink);
   }
 
   /* Group headings: name, count and why it ranks there, on one line,
@@ -391,6 +319,9 @@
     margin-inline: calc(-1 * var(--dialog-padding));
     border-block: 1px solid var(--border-standard);
     padding-inline: var(--dialog-padding);
+  }
+  .search-peek-workspace:not([data-side]) {
+    grid-template-columns: minmax(0, 1fr);
   }
   .search-peek-body {
     display: flex;
@@ -507,27 +438,12 @@
     flex: none;
     padding-bottom: var(--space-3);
   }
-  /* Group filters span the results and the preview below them. */
+  /* The tabs span the results and the preview below them. */
   .search-peek-rail {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
     grid-column: 1 / -1;
     grid-row: 1;
-    flex: none;
     min-width: 0;
-    margin: 0;
-    border: 0;
-    padding: var(--space-2) var(--space-3);
-    padding-top: calc(var(--dialog-padding) + var(--space-3));
-  }
-  .search-peek-filter-dot {
-    flex: none;
-    width: var(--space-2);
-    height: var(--space-2);
-    border-radius: var(--radius-pill);
-    background: var(--peek-ink);
+    padding-block: var(--space-3) var(--space-2);
   }
   .search-peek-hints {
     display: flex;
@@ -577,12 +493,12 @@
     width: var(--space-1h);
     height: var(--space-1h);
     border-radius: var(--radius-pill);
-    background: var(--filter-dot, var(--icon-subtle));
+    background: var(--icon-subtle);
   }
 
   /* A guide pill's dot, in its filter's hue. */
   .search-guide-dot {
-    fill: var(--filter-dot, var(--icon-subtle));
+    fill: var(--icon-subtle);
   }
   .search-guide-examples {
     display: flex;
@@ -625,6 +541,13 @@
       display: flex;
       flex-direction: column;
     }
+    /* Customize takes the results' place where both don't fit. */
+    .search-peek-workspace[data-side="custom"] > .search-peek-body {
+      display: none;
+    }
+    .search-peek-side {
+      grid-column: 1;
+    }
     .search-peek-keys {
       display: none;
     }
@@ -645,11 +568,70 @@
   }
   .search-palette[data-search-peek]
     .search-palette-group[data-tone="message"]
-    .navigation-item-label
-    > span:first-child {
+    .buzz-line-item-title {
     display: -webkit-box;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
     white-space: normal;
+  }
+}
+
+@layer components {
+  .search-customize {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .search-customize-head,
+  .search-customize-columns,
+  .search-customize-list > li {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .search-customize-head {
+    justify-content: space-between;
+    padding: var(--space-3) var(--space-4);
+  }
+  .search-customize-columns {
+    padding: var(--space-2) var(--space-4);
+    color: var(--text-subtle);
+  }
+  .search-customize-columns > :first-child,
+  .search-customize-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .search-customize-columns > :not(:first-child),
+  .search-customize-check {
+    display: grid;
+    flex: none;
+    width: var(--space-16);
+    place-items: center;
+  }
+  .search-customize-list {
+    margin: 0 0 var(--space-3);
+    padding: 0 var(--space-2);
+    list-style: none;
+  }
+  .search-customize-list > li {
+    min-height: var(--size-control);
+    border-radius: var(--radius-row);
+    padding-inline: var(--space-2);
+  }
+  /* A view's own settings stay quiet until its row is in use. */
+  @media (hover: hover) and (pointer: fine) {
+    .search-customize-list
+      > li:not(:hover, :focus-within, :has([data-popup-open]))
+      .search-customize-more {
+      opacity: 0;
+    }
+  }
+  .search-customize-foot {
+    padding: 0 var(--space-2) var(--space-3);
   }
 }

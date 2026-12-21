@@ -13,10 +13,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ToastProvider } from "../shared/design-system/ui/Toast";
 import { createAppearance } from "../shared/theme/service";
 import { AppearanceSettings } from "./AppearanceSettings";
-import {
-  setUnreadFirstPreference,
-  unreadFirstPreference,
-} from "../features/search/unread-first-preference";
 import { setMessageSortPreference } from "../features/search/message-sort-preference";
 
 import {
@@ -61,7 +57,6 @@ afterEach(() => {
   setThreadPlacementPreference("side");
   setFollowUpBehaviorPreference("immediate");
   setMessageAutocorrectPreference(false);
-  setUnreadFirstPreference(true);
   setOpenLinksInBrowser(false);
   smoothWheelPreference.set(true);
   setMessageSortPreference("relevance");
@@ -592,33 +587,6 @@ it("offers smooth mouse-wheel scrolling only on Mac WebKit, on until this device
   cleanup();
   render(page(true), { wrapper: ToastProvider });
   expect(screen.getByRole("switch", { name })).not.toBeChecked();
-});
-
-it("leads search with unread until this device turns it off", async () => {
-  const user = userEvent.setup();
-  const appearance = createAppearance();
-  preferenceAppearances.push(appearance);
-  const toggle = () =>
-    screen.getByRole("switch", { name: "Show unread first in search" });
-  render(<AppearanceSettings appearance={appearance} />, {
-    wrapper: ToastProvider,
-  });
-  expect(toggle()).toBeChecked();
-  await user.click(toggle());
-  expect(unreadFirstPreference()).toBe(false);
-  expect(localStorage.getItem("buzz-search-unread-first.v1")).toBe("off");
-  cleanup();
-  render(<AppearanceSettings appearance={appearance} />, {
-    wrapper: ToastProvider,
-  });
-  expect(toggle()).not.toBeChecked();
-  act(() => {
-    localStorage.setItem("buzz-search-unread-first.v1", "on");
-    window.dispatchEvent(
-      new StorageEvent("storage", { key: "buzz-search-unread-first.v1" }),
-    );
-  });
-  expect(toggle()).toBeChecked();
 });
 
 it("saves opening links in the browser and retries a failed save", async () => {
