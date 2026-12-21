@@ -2,6 +2,7 @@ const emptyPanels: never[] = [];
 import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { ReadError } from "../../features/relay/errors";
 import { cloneElement, StrictMode, type ReactElement } from "react";
 import {
   act,
@@ -243,6 +244,37 @@ it("does not override a scroll made before the list's rows arrive", async () => 
   act(() => h.emit([mention]));
   await waitFor(() => expect(rows()).toHaveLength(1));
   expect(scroller()?.scrollTop).toBe(40);
+});
+
+it("says a preview's name wasn't notified only when its message didn't notify them, not in a thread reply's channel copy", async () => {
+  const h = fixture({ withDm: true });
+  render(h.view);
+  await waitFor(() => expect(rows()).toHaveLength(3));
+  const rowWith = (text: string) =>
+    rows().find((row) => row.textContent?.includes(text));
+  const notNotified = (text: string) => {
+    const row = rowWith(text);
+    return row && within(row).queryByTitle("Alice wasn't notified");
+  };
+  // A thread reply's channel copy keeps every name as a reference, including
+  // the people the reply notified.
+  const copy = message(h.alice, "dm-room", "@Alice is getting copied", 30, [
+    ["buzz:sent-from-thread", "d".repeat(64)],
+    ["mention", h.alice.pubkey],
+  ]);
+  h.addEvent(copy);
+  act(() => h.emit([copy]));
+  await waitFor(() => expect(rowWith("is getting copied")).toBeDefined());
+  expect(rowWith("is getting copied")).toHaveTextContent("Alice");
+  expect(notNotified("is getting copied")).toBeNull();
+  const quiet = message(h.alice, "dm-room", "@Alice is named quietly", 31, [
+    ["mention", h.alice.pubkey],
+  ]);
+  h.addEvent(quiet);
+  act(() => h.emit([quiet]));
+  await waitFor(() =>
+    expect(notNotified("is named quietly")).toHaveTextContent("Alice"),
+  );
 });
 
 it("keeps a saved offset off a list the user refilters", async () => {
@@ -912,6 +944,285 @@ it.each([true, false])(
   },
 );
 
+it("keeps the card's rows while reconnecting and refreshes once the connection returns", async () => {
+  const h = fixture();
+  render(previewAt(h));
+  await waitFor(() => expect(previewRows()).toHaveLength(2));
+  act(() => h.live("connected"));
+  await waitFor(() =>
+    expect(h.owner.session.inboxFeed.snapshot().status).toBe("ready"),
+  );
+  const reconnecting = () =>
+    screen.queryByText(
+      "Reconnecting. Activity refreshes when the connection is back.",
+    );
+  act(() => h.live("retrying"));
+  expect(reconnecting()).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(previewRows()).toHaveLength(2);
+  // Refresh leaves once activity is fresh; its focus moves to the card.
+  screen.getByRole("button", { name: "Refresh" }).focus();
+  const reads = h.evidenceReads();
+  act(() => h.live("connected"));
+  await waitFor(() => expect(reconnecting()).not.toBeInTheDocument());
+  expect(h.evidenceReads()).toBeGreaterThan(reads);
+  expect(previewRows()).toHaveLength(2);
+  expect(screen.getByRole("switch", { name: "Unread only" })).toHaveFocus();
+});
+
+it.each(["page", "card"])(
+  "a failure that replaces a focused Refresh on the %s takes its focus on Retry",
+  async (host) => {
+    const h = fixture();
+    render(host === "page" ? h.view : previewAt(h));
+    act(() => h.live("connected"));
+    await waitFor(() =>
+      expect(h.owner.session.inboxFeed.snapshot().status).toBe("ready"),
+    );
+    act(() => h.live("retrying"));
+    screen.getByRole("button", { name: "Refresh" }).focus();
+    act(() => h.failSync("read state denied"));
+    expect(
+      screen.getByRole("button", { name: "Retry activity" }),
+    ).toHaveFocus();
+  },
+);
+
+it.each(["page", "card"])(
+  "keeps a focused Refresh on the %s while recovery retries the roster",
+  async (host) => {
+    let armed = false;
+    let rosterReads = 0;
+    let release!: () => void;
+    const h = fixture({
+      beforeQuery(filter) {
+        if (!armed || !filter.kinds?.includes(39002)) return;
+        rosterReads++;
+        if (rosterReads === 1) throw timeout();
+        // Recovery's retry is held open, then times out again.
+        if (rosterReads === 2)
+          return new Promise<void>((resolve) => {
+            release = resolve;
+          }).then(() => {
+            throw timeout();
+          });
+      },
+    });
+    const session = h.owner.session;
+    render(host === "page" ? h.view : previewAt(h));
+    act(() => h.live("connected"));
+    await waitFor(() =>
+      expect(session.inboxFeed.snapshot().status).toBe("ready"),
+    );
+    await waitFor(() =>
+      expect(session.inboxFeed.reactions.snapshot().status).toBe("ready"),
+    );
+    vi.useFakeTimers();
+    try {
+      armed = true;
+      act(() => session.channels.refreshList?.());
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      const refresh = screen.getByRole("button", { name: "Refresh" });
+      refresh.focus();
+      await act(() => vi.advanceTimersByTimeAsync(1_010));
+      expect(rosterReads).toBe(2);
+      expect(refresh).toHaveFocus();
+      release();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(screen.getByRole("button", { name: "Refresh" })).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("the card's Refresh reads activity without Retry's read-state sync", async () => {
+  const h = fixture();
+  render(previewAt(h));
+  await waitFor(() => expect(previewRows()).toHaveLength(2));
+  act(() => h.live("connected"));
+  await waitFor(() =>
+    expect(h.owner.session.inboxFeed.snapshot().status).toBe("ready"),
+  );
+  act(() => h.live("retrying"));
+  const reads = h.evidenceReads();
+  const snapshots = h.snapshotReads();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(h.evidenceReads()).toBeGreaterThan(reads));
+  await act(async () => {});
+  expect(h.snapshotReads() - snapshots).toBe(1);
+});
+
+const timeout = () => new ReadError("unavailable", "Relay read timed out");
+
+it.each([
+  ["feed", false],
+  ["feed", true],
+  ["reactions", false],
+  ["reactions", true],
+  ["target", true],
+] as const)(
+  "offers Retry after late %s timeout (background start: %s)",
+  async (path, background) => {
+    let first = 0,
+      targets = 0,
+      overlays = 0;
+    let armed = false;
+    const h = fixture({
+      beforeQuery(filter) {
+        if (!armed) return;
+        if (filter["#p"] && filter.kinds?.includes(path === "feed" ? 9 : 7)) {
+          first++;
+          if (background && first <= 4) throw timeout();
+        }
+        if (filter.ids && filter.kinds?.includes(40008)) {
+          targets++;
+          if (path === "target") throw timeout();
+        }
+        if (filter["#e"] && filter.kinds?.includes(40003)) {
+          overlays++;
+          throw timeout();
+        }
+      },
+    });
+    if (!h.root) throw new Error("Missing fixture root");
+    if (path !== "feed")
+      h.addEvent(
+        signed(h.alice, {
+          kind: 7,
+          content: "❤️",
+          created_at: 23,
+          tags: [
+            ["e", h.root.id],
+            ["p", h.viewer.pubkey],
+          ],
+        }),
+      );
+    render(previewAt(h));
+    // Session recovery owns reads that start after the first reconnect refresh.
+    act(() => h.live("connected"));
+    const feed = h.owner.session.inboxFeed;
+    await waitFor(() => expect(feed.snapshot().status).toBe("ready"));
+    await waitFor(() => expect(feed.reactions.snapshot().status).toBe("ready"));
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    try {
+      armed = true;
+      act(() => void (path === "feed" ? feed : feed.reactions).refresh());
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect([first, targets, overlays]).toEqual([
+        background ? 5 : 1,
+        path === "target" ? 4 : path === "reactions" ? 1 : 0,
+        path === "target" ? 0 : 4,
+      ]);
+      expect(
+        screen.getByRole("button", { name: "Retry activity" }),
+      ).toBeInTheDocument();
+    } finally {
+      random.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("loads each failed Activity feed once on first connection", async () => {
+  let offline = true;
+  const reads = [0, 0];
+  const h = fixture({
+    beforeQuery(filter) {
+      if (!filter["#p"]) return;
+      const index = filter.kinds?.includes(7)
+        ? 1
+        : filter.kinds?.includes(9)
+          ? 0
+          : -1;
+      if (index < 0) return;
+      reads[index] = (reads[index] ?? 0) + 1;
+      if (offline) throw timeout();
+    },
+  });
+  vi.useFakeTimers();
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  try {
+    const feed = h.owner.session.inboxFeed;
+    void feed.refresh();
+    void feed.reactions.refresh();
+    await vi.advanceTimersByTimeAsync(5250);
+    expect(reads).toEqual([4, 4]);
+    // Before the first reconnect refresh, a failure keeps Retry: that refresh
+    // reads both feeds, so timed recovery does not read them beside it.
+    expect(feed.snapshot().transient).toBeUndefined();
+    expect(feed.reactions.snapshot().transient).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(reads).toEqual([4, 4]);
+    offline = false;
+    h.live("connected");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toEqual([5, 5]);
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(reads).toEqual([5, 5]);
+  } finally {
+    random.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("retries a timed-out card read quietly while connected, but shows a real failure beside it", async () => {
+  let offline = false;
+  const h = fixture({
+    beforeQuery(filter) {
+      if (offline && filter["#p"] && filter.kinds?.includes(9)) throw timeout();
+    },
+  });
+  render(previewAt(h));
+  act(() => h.live("connected"));
+  await waitFor(() => expect(previewRows()).toHaveLength(2));
+  await waitFor(() =>
+    expect(h.owner.session.inboxFeed.snapshot().status).toBe("ready"),
+  );
+  vi.useFakeTimers();
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  try {
+    offline = true;
+    act(() => void h.owner.session.inboxFeed.refresh());
+    // The read's own quiet retries run out, then session recovery owns it.
+    await act(() => vi.advanceTimersByTimeAsync(5250));
+    expect(h.owner.session.inboxFeed.snapshot()).toMatchObject({
+      status: "error",
+      transient: true,
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Reconnecting. Activity refreshes when the connection is back.",
+      ),
+    ).toBeInTheDocument();
+    expect(previewRows()).toHaveLength(2);
+    const refresh = screen.getByRole("button", { name: "Refresh" });
+    refresh.focus();
+    offline = false;
+    const release = h.holdAddressed();
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(refresh).toHaveFocus();
+    // A failure retrying cannot fix outranks the one recovery retries.
+    act(() => h.failSync("read state offline"));
+    expect(screen.getByRole("alert")).toHaveTextContent("read state offline");
+    act(() => h.failSync());
+    release();
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(h.owner.session.inboxFeed.snapshot().status).toBe("ready");
+    expect(
+      screen.queryByText(
+        "Reconnecting. Activity refreshes when the connection is back.",
+      ),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  } finally {
+    random.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("retries the card's connection, activity and read-state failures", async () => {
   const h = fixture();
   const view = render(previewAt(h));
@@ -925,6 +1236,8 @@ it("retries the card's connection, activity and read-state failures", async () =
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "auxiliary history unavailable",
   );
+  // The rows stay beside the failure.
+  expect(previewRows()).toHaveLength(2);
   h.failAux(false);
   fireEvent.click(screen.getByRole("button", { name: "Retry activity" }));
   await waitFor(() => expect(h.retrySync).toHaveBeenCalledOnce());
@@ -978,6 +1291,7 @@ it("retries the card's connection, activity and read-state failures", async () =
 
 function fixture(
   options: {
+    beforeQuery?: (filter: ReadFilter) => void | Promise<void>;
     failRoster?: boolean;
     archivedChannel?: boolean;
     withDm?: boolean;
@@ -1024,6 +1338,7 @@ function fixture(
   let addressedGate: Promise<void> | undefined;
   let releaseAddressed = () => {};
   let failAux = false;
+  let snapshotReads = 0;
   let auxGate: Promise<void> | undefined;
   let releaseAux = () => {};
   const historyFailures = new Set<string>();
@@ -1075,6 +1390,7 @@ function fixture(
   let hold: Promise<void> | undefined;
   let saveStarted = false;
   let emit: (events: readonly RelayEvent[]) => void = () => {};
+  let liveState: (status: "connected" | "retrying") => void = () => {};
   const roots = [message(viewer, "room", "Our discussion", 20)];
   const mention = message(alice, "room", "Please review **this**", 21, [
     ["p", viewer.pubkey],
@@ -1200,6 +1516,9 @@ function fixture(
           }
         : {}),
       query: async (filters) => {
+        for (const filter of filters) await options.beforeQuery?.(filter);
+        if (filters.some((filter) => filter.kinds?.includes(30078)))
+          snapshotReads++;
         if (
           filters.some(
             (filter) =>
@@ -1278,6 +1597,10 @@ function fixture(
         if (options.memberAgents)
           callbacks.state({ status: "connected", routes: [] });
         emit = callbacks.receive;
+        liveState = (status) => {
+          callbacks.state({ status, routes: [] });
+          if (status === "connected") callbacks.established?.(undefined);
+        };
         return { update() {}, retry() {}, dispose() {} };
       },
       ...(options.readCapability === "unsupported"
@@ -1469,6 +1792,8 @@ function fixture(
     failAux(value = true) {
       failAux = value;
     },
+    live: (status: "connected" | "retrying") => liveState(status),
+    snapshotReads: () => snapshotReads,
     threadRequests,
     exactRequests,
     published,
@@ -4017,6 +4342,68 @@ it("a Solo chat row previewing unfinished workflow output that is not its eviden
     ),
   );
   expect(timeline()).not.toHaveTextContent("OLD BODY");
+});
+
+it("keeps an unfinished row's updating placeholder while recovery retries the feed", async () => {
+  let timedOut = false;
+  const h = fixture({
+    beforeQuery(filter) {
+      if (timedOut && filter["#p"] && filter.kinds?.includes(40002))
+        throw timeout();
+    },
+  });
+  const old = message(h.alice, "room", "OLD BODY", 39, [
+    ["p", h.viewer.pubkey],
+  ]);
+  const edit = signed(h.alice, {
+    kind: 40003,
+    content: "CURRENT BODY",
+    created_at: 40,
+    tags: [
+      ["h", "room"],
+      ["e", old.id],
+    ],
+  });
+  h.events.push(old, edit);
+  const release = h.holdAux();
+  render(h.view);
+  act(() => h.live("connected"));
+  try {
+    await waitFor(() =>
+      expect(h.owner.session.inboxFeed.snapshot().incomplete).toContain(old.id),
+    );
+    h.failAux();
+  } finally {
+    await act(async () => release());
+  }
+  const unfinished = () => {
+    const row = rows().find((item) => item.textContent?.includes("Preview "));
+    if (!row) throw Error("Missing unfinished row");
+    return within(row).getByRole("button", { name: /^Open / });
+  };
+  await waitFor(() =>
+    expect(unfinished()).toHaveAccessibleDescription(
+      "Preview unavailable. Retry activity.",
+    ),
+  );
+  // Retry's initial query times out: recovery owns it, so the row waits.
+  timedOut = true;
+  vi.useFakeTimers();
+  // The retry delays are randomized; pin them so 5,250 ms covers all four.
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Retry activity" }));
+    await act(() => vi.advanceTimersByTimeAsync(5_250));
+    expect(h.owner.session.inboxFeed.snapshot()).toMatchObject({
+      status: "error",
+      transient: true,
+    });
+    expect(unfinished()).toHaveAccessibleDescription("Preview updating…");
+    expect(screen.queryByText("OLD BODY")).not.toBeInTheDocument();
+  } finally {
+    random.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 it("shows only the exact unfinished row's placeholder through held edits and retry, never an unverified body", async () => {

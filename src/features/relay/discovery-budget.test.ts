@@ -103,15 +103,64 @@ it("keeps stale public resolution behind rejected private metadata and permits f
       metadata(relay, "a", "A longer private name", 2, [["private"]]),
     ),
   ).toBe(false);
-  expect(state.resume("a", first)).toBe(false);
+  expect(state.resumeAccepted("a", [first])).toBe(false);
   expect(state.accept(first)).toBe(false);
   expect(state.canAccess("a")).toBe(false);
   expect(state.get("a")).toBeUndefined();
   const current = metadata(relay, "a", "A", 3, [["public"]]);
-  expect(state.resume("a", current)).toBe(true);
+  // Taking the fresh public version is itself what restores reading.
   expect(state.accept(current)).toBe(true);
+  expect(state.resumeAccepted("a", [current])).toBe(false);
   expect(state.get("a")).toMatchObject({ readOnly: true });
   state.deny("a");
-  expect(state.resume("a", current)).toBe(true);
+  expect(state.resumeAccepted("a", [current])).toBe(true);
   expect(state.get("a")).toMatchObject({ readOnly: true });
+});
+
+it("keeps only the version of a roster it refused for room, not the roster", async () => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc") as () => void;
+  const viewer = keypair(),
+    relay = keypair();
+  const first = roster(relay, "a", [viewer.pubkey]);
+  const state = new DiscoveryState(
+    viewer.pubkey,
+    relay.pubkey,
+    byteSize(first),
+    true,
+  );
+  expect(state.accept(first)).toBe(true);
+  const refused = (() => {
+    const big = roster(
+      relay,
+      "a",
+      Array.from({ length: 10 }, () => relay.pubkey),
+      first.created_at + 5,
+    );
+    expect(state.accept(big)).toBe(false);
+    return { event: new WeakRef(big), version: big };
+  })();
+  const version = {
+    id: refused.version.id,
+    created_at: refused.version.created_at,
+  };
+  (refused as { version?: unknown }).version = undefined;
+  expect(state.membership("a").status).toBe("transition");
+
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  collect();
+  // The refusal is remembered as a version, outside the byte budget, so the
+  // refused body must not be what is remembered.
+  expect(refused.event.deref()).toBeUndefined();
+  const records = (
+    state as unknown as { refused: Map<string, { roster?: object }> }
+  ).refused;
+  expect(records.get("a")?.roster).toEqual(version);
+
+  // A list discovery takes, at least as new, ends the refusal and its record.
+  expect(
+    state.accept(roster(relay, "a", [viewer.pubkey], first.created_at + 9)),
+  ).toBe(true);
+  expect(records.size).toBe(0);
+  expect(state.membership("a").status).not.toBe("transition");
 });

@@ -666,7 +666,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
     },
     enabledByDefault: false,
     module: {
-      inject: ["pages"],
+      inject: ["pages", "relay"],
       apply(ctx) {
         for (const [id, title, placement] of [
           ["wide", "A deliberately long topbar destination", "topbar"],
@@ -684,7 +684,42 @@ export const fixturePlugins: readonly BundledPlugin[] = [
           id: "listed",
           title: "Listed destination",
           primary: true,
-          component: () => <h1>Listed destination</h1>,
+          component: function ChannelList() {
+            const { session } = useSyncExternalStore(
+              ctx.relay.subscribe,
+              ctx.relay.snapshot,
+            );
+            const rows = ctx.reflect.get("sidebarRows");
+            const target = { session, channelId: "beta" };
+            return (
+              <>
+                <h1>Listed destination</h1>
+                <button
+                  type="button"
+                  onContextMenu={(event) => {
+                    if (
+                      rows?.openChannelMenu?.(
+                        target,
+                        event.currentTarget,
+                        event,
+                      )
+                    )
+                      event.preventDefault();
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      (event.key === "ContextMenu" ||
+                        (event.shiftKey && event.key === "F10")) &&
+                      rows?.openChannelMenu?.(target, event.currentTarget)
+                    )
+                      event.preventDefault();
+                  }}
+                >
+                  Saved channel
+                </button>
+              </>
+            );
+          },
         });
         ctx.pages.register({
           id: "sidebar",
@@ -858,6 +893,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   trailing?: "none" | "short" | "long";
                   aside?: AsideSize;
                   hold?: boolean;
+                  embeddedChannel?: string;
                   /** The message the trailing card is about. */
                   source?: WorkspaceMessageTarget;
                   /** Each item gets its own workspace, as an item page does. */
@@ -865,6 +901,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                 })
               : undefined;
           // A page confirming its target holds replies until it releases them.
+          const [innerHold, setInnerHold] = useState(true);
           const [replyHold, setReplyHold] = useState<boolean>();
           useEffect(() => {
             window.fixtureReplyHold = setReplyHold;
@@ -875,6 +912,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
           const held =
             ctx.conversation.workspaceSlots?.replyHold === true &&
             (replyHold ?? !!params?.hold);
+          const embeddedChannel = params?.embeddedChannel;
           const trailing = params?.trailing;
           // A plugin adds or removes its aside in place, as its content arrives.
           const [shownAside, setShownAside] = useState<AsideSize | null>();
@@ -900,6 +938,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               hold: ___,
               item: ____,
               source: _____,
+              embeddedChannel: ______,
               ...target
             } = params;
             return target;
@@ -970,6 +1009,36 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   session={connection.session}
                   scope={connection.scope}
                   label="Transcript fixture"
+                  body={
+                    embeddedChannel
+                      ? () => (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              flex: 1,
+                              minHeight: 0,
+                            }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setInnerHold(false)}
+                            >
+                              Confirm reader
+                            </button>
+                            <Workspace
+                              id="inner-reader"
+                              embedded
+                              session={connection.session}
+                              scope={connection.scope}
+                              label="Embedded conversation"
+                              target={{ channelId: embeddedChannel }}
+                              replyHold={innerHold}
+                            />
+                          </div>
+                        )
+                      : undefined
+                  }
                   target={target as PageTabTarget}
                   ref={workspace}
                   {...(held ? { replyHold: true } : {})}
@@ -1181,14 +1250,17 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             </p>
           ),
         });
-        // A web-card stand-in the composer draws for a draft, as tall as one.
+        // A web-card stand-in the composer draws for a draft, filling its slot.
         ctx.conversation.registerLinkPreview({
           id: "pages",
           title: "Pages",
           matches: (url) => new URL(url).host === "pages.example",
           drafts: true,
           component: ({ url, dismiss }) => (
-            <p data-page-card style={{ width: "24rem", height: "98px" }}>
+            <p
+              data-page-card
+              style={{ width: "100%", height: "100%", margin: 0 }}
+            >
               <a href={url}>Page {new URL(url).pathname}</a>
               {dismiss ? (
                 <button

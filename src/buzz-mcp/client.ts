@@ -116,6 +116,9 @@ export interface BuzzClient {
   /** Cancellation for this call, or its owning turn or connection when the
    * host only supplies a lifetime signal. Keep it across waits. */
   readonly signal?: AbortSignal;
+  /** When present, normal completion aborts `signal` with a plain Error whose
+   * message is this value. Other reasons cancel. Ended clients remain unusable. */
+  readonly normalCompletionReason?: string;
   protect?(action: ProtectionAction): Promise<void>;
   /** Waits while the agent's community reloads in place; a call built from a
    * client builder is built again after it. */
@@ -315,4 +318,8 @@ export type Context = Readonly<{
   sourceRoot?: string;
   topLevel?: boolean;
   wholeChannel?: boolean;
+  /** Set only for a hosted agent's call, from what its provider reports:
+   * `call` names the call across retries and restarts, and `turn` the turn
+   * that made it. `channel` and `root` are then that turn's conversation. */
+  hosted?: Readonly<{ call: string; turn: string }>;
 }>;

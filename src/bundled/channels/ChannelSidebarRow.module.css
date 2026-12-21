@@ -33,6 +33,11 @@
   height: var(--sidebar-row-action-size);
   min-height: 0;
 }
+.row [data-card-row-actions] {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
 /* Shared marks the chat at rest. Working takes its place, and the revealed
    menu covers its slot, so a row shows one trailing occupant at a time. */
 .row [data-solo-shared] {
@@ -57,27 +62,73 @@
   .row[data-row-action="solo"]:not([data-working]):has(> [data-solo-shared]) {
     --row-action-reserve: 0px;
   }
-  .row :is([data-channel-row-action], [data-solo-row-action]) {
+  .row[data-row-action="card"] {
+    --row-action-reserve: calc(
+      var(--card-action-count, 1) *
+      var(--size-control-sm)
+    );
+  }
+  .row[data-row-action="card"]:not([data-working]):has(> [data-solo-shared]) {
+    --row-action-reserve: max(
+      0px,
+      calc(
+        var(--card-action-count, 1) *
+        var(--size-control-sm) -
+        var(--sidebar-row-action-size)
+      )
+    );
+  }
+  .row
+    :is(
+      [data-channel-row-action],
+      [data-solo-row-action],
+      [data-card-row-actions]
+    ) {
     position: absolute;
     inset-inline-end: var(--sidebar-row-action-end);
     opacity: 0;
     pointer-events: none;
   }
+  .row [data-card-row-actions] {
+    inset-inline-end: calc(
+      var(--channel-row-fill-end, 0%) +
+      var(--sidebar-row-inset, var(--space-3)) -
+      (var(--size-control-sm) - 1rem) /
+      2
+    );
+  }
+  .row[data-multiline] [data-card-row-actions] {
+    inset-block-start: 0;
+  }
   .row[data-row-action="channel"]:hover [data-channel-row-action],
   .row[data-row-action="solo"]:hover [data-solo-row-action],
+  .row[data-row-action="card"]:hover [data-card-row-actions],
   .row[data-action-menu-open]
-    :is([data-channel-row-action], [data-solo-row-action]),
+    :is(
+      [data-channel-row-action],
+      [data-solo-row-action],
+      [data-card-row-actions]
+    ),
   :where(html[data-keyboard-navigation])
     .row[data-row-action]:has(:focus-visible)
-    :is([data-channel-row-action], [data-solo-row-action]) {
+    :is(
+      [data-channel-row-action],
+      [data-solo-row-action],
+      [data-card-row-actions]
+    ) {
     opacity: 1;
     pointer-events: auto;
   }
   .row[data-row-action]:not([data-action-menu-open], :has(:focus-visible))
-    :is([data-channel-row-action], [data-solo-row-action]) {
+    :is(
+      [data-channel-row-action],
+      [data-solo-row-action],
+      [data-card-row-actions]
+    ) {
     transition: opacity var(--sidebar-action-hover-timing, 0s);
   }
-  .row[data-row-action="solo"] > [data-solo-shared] {
+  .row[data-row-action="solo"] > [data-solo-shared],
+  .row[data-row-action="card"] > [data-solo-shared] {
     transition: visibility var(--sidebar-action-hover-duration, 0s) step-end;
   }
   /* The revealed menu covers Shared. Separate rules: the build wraps a list of
@@ -86,7 +137,8 @@
     visibility: hidden;
     transition: none;
   }
-  .row[data-row-action="solo"]:hover > [data-solo-shared] {
+  .row[data-row-action="solo"]:hover > [data-solo-shared],
+  .row[data-row-action="card"]:hover > [data-solo-shared] {
     visibility: hidden;
     transition: none;
   }
@@ -100,26 +152,23 @@
   .row[data-row-action] .badges {
     transition: transform var(--sidebar-action-hover-duration, 0s) step-end;
   }
+  /* Card rows with plugin actions swap rest trailing content for revealed actions in place. */
+  .row[data-row-action="card"][data-card-plugin-actions] .badges {
+    transition: opacity 0s var(--sidebar-action-hover-duration, 0s);
+  }
   /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
   :where(.row[data-row-action]) .select :global(.navigation-item-label) {
     transition: clip-path var(--sidebar-action-hover-duration, 0s) step-end
       allow-discrete;
   }
-  /* Keep badges in their usual column until the trailing menu appears.
-     Shift with transform so hover triggers no layout pass. */
+  /* Clip the title while the trailing actions are revealed so hover triggers no layout pass. */
   :is(
     .row[data-row-action="channel"]:hover,
     .row[data-row-action="solo"]:hover,
+    .row[data-row-action="card"]:hover,
     html[data-keyboard-navigation] .row[data-row-action]:has(:focus-visible),
     .row[data-row-action][data-action-menu-open]
   ) {
-    & .badges {
-      transform: translateX(calc(-1 * var(--row-action-reserve)));
-      transition: none;
-    }
-    &:dir(rtl) .badges {
-      transform: translateX(var(--row-action-reserve));
-    }
     /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; a class selector, not [class~=], because Chromium treats [class~=] as a class-attribute feature and this :has() rule would restyle every classed element in the sidebar on unread changes. */
     & .select :global(.navigation-item-label) {
       clip-path: inset(0 var(--row-action-reserve) 0 0);
@@ -128,6 +177,47 @@
     /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
     &:dir(rtl) .select :global(.navigation-item-label) {
       clip-path: inset(0 0 0 var(--row-action-reserve));
+    }
+  }
+  :is(
+    .row[data-row-action="card"][data-card-plugin-actions]:hover,
+    html[data-keyboard-navigation]
+      .row[data-row-action="card"][data-card-plugin-actions]:has(
+        :focus-visible
+      ),
+    .row[data-row-action="card"][data-card-plugin-actions][data-action-menu-open]
+  ) {
+    & .badges {
+      opacity: 0;
+      transition: none;
+    }
+  }
+  /* Keep badges in their usual column until the trailing menu appears.
+     Shift with transform so hover triggers no layout pass. */
+  :is(
+    .row[data-row-action="channel"]:hover,
+    .row[data-row-action="solo"]:hover,
+    .row[data-row-action="card"]:not([data-card-plugin-actions]):hover,
+    html[data-keyboard-navigation]
+      .row[data-row-action="channel"]:has(:focus-visible),
+    html[data-keyboard-navigation]
+      .row[data-row-action="solo"]:has(:focus-visible),
+    html[data-keyboard-navigation]
+      .row[data-row-action="card"]:not([data-card-plugin-actions]):has(
+        :focus-visible
+      ),
+    .row[data-row-action="channel"][data-action-menu-open],
+    .row[data-row-action="solo"][data-action-menu-open],
+    .row[data-row-action="card"]:not(
+      [data-card-plugin-actions]
+    )[data-action-menu-open]
+  ) {
+    & .badges {
+      transform: translateX(calc(-1 * var(--row-action-reserve)));
+      transition: none;
+    }
+    &:dir(rtl) .badges {
+      transform: translateX(var(--row-action-reserve));
     }
   }
 }
@@ -146,6 +236,25 @@
 }
 .row:is([data-selected], :has([data-spring-loaded="on"]))::before {
   background: var(--surface-sidebar-selected);
+}
+/* An active inline row control frames its unselected row in an accent-tinted
+   chassis so the row keeps its full-width landmark. Keep :has() direct-child
+   so WebKit never restyles unrelated rows. */
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]
+)::before {
+  background: var(--surface-sidebar-row-active);
+  box-shadow: inset 0 0 0 1.25px var(--border-sidebar-row-active);
+}
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]
+):is(:hover, :has([data-context-menu-present]))::before {
+  background: var(--affordance-sidebar-row-active-hover);
+}
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]:hover
+)::before {
+  background: var(--surface-sidebar-row-active);
 }
 .row:has([data-spring-loaded]) {
   transition: none;
@@ -214,6 +323,32 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.labelStack {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+.subtitle {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  font-weight: var(--type-weight-regular);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+}
+.trailingText {
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
 .muted {
   display: inline-flex;
   flex-shrink: 0;
@@ -241,6 +376,18 @@
    saturated accent; the weight still marks it unread. */
 .row[data-selected][data-ordinary] .label {
   color: var(--text-row-selected);
+}
+.row:not([data-selected], :has([data-spring-loaded="on"])):has(
+  > [data-team-row-control-slot] [data-team-row-control][aria-current]
+) {
+  & [data-variant="row"] {
+    --navigation-item-text: var(--text-standard);
+    color: var(--text-standard);
+  }
+
+  &:not([data-ordinary]) .label {
+    font-weight: var(--type-weight-medium);
+  }
 }
 .menu {
   width: max-content;

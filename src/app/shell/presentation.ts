@@ -31,6 +31,10 @@ const bundledOrder = [
   "buzz.reminders/reminders",
   "buzz.bestie/bestie",
 ];
+export function orderSearchablePages(pages: readonly RegisteredPage[]) {
+  return orderPages(pages.filter((page) => page.searchable !== false));
+}
+
 export function orderPages(pages: readonly RegisteredPage[]) {
   const rank = (page: RegisteredPage) => {
     const slot = bundledOrder.indexOf(page.key);

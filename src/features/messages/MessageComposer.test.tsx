@@ -51,6 +51,9 @@ import {
   useState,
 } from "react";
 import { createRecovery, RECOVERY_NOTICE_DELAY_MS } from "../relay/recovery";
+import { readyAgentChoices } from "../agents/test-fakes";
+import type { ThreadSnapshot } from "../relay/threads";
+import type { ThreadBroadcastPolicy } from "../conversation/contracts";
 import type { Contribution } from "../../plugins/contributions";
 import type {
   ComposerAccessory,
@@ -69,7 +72,10 @@ import type {
   LinkPreviewRenderer,
 } from "../conversation/contracts";
 import { MENTION_RESOLVE_TIMEOUT_MS } from "../conversation/completion";
-import { bundledContribution } from "../../plugins/provenance";
+import {
+  bundledContribution,
+  issuedContribution,
+} from "../../plugins/provenance";
 import { mentionQuery } from "../../bundled/mentions/mention-query";
 import { MentionCompletion } from "../../bundled/mentions/MentionCompletion";
 import { MentionPicker } from "../../bundled/mentions/MentionPicker";
@@ -135,7 +141,12 @@ import {
   writeView,
 } from "../../shared/view-state";
 import { clearDraft } from "../drafts-sent/drafts";
-import { followupDraft, withHumanMentionSelection } from "./mention-draft";
+import {
+  followupDraft,
+  hasDraftContent,
+  mentionDraft,
+  withHumanMentionSelection,
+} from "./mention-draft";
 import { emojiMatches, type CustomEmoji } from "../relay/emoji";
 import { CustomEmoji as CustomEmojiImage } from "../../bundled/emoji/CustomEmoji";
 import { EmojiCompletion } from "../../bundled/emoji/EmojiCompletion";
@@ -157,6 +168,7 @@ import { entityHref } from "../repos/routes";
 import type { Entity, RepositoryHome } from "../repos/destinations";
 import { HELPFUL_HINT_REST_MS } from "../../shared/design-system/ui/hoverIntent";
 import { MENTION_END_KEYS } from "./mention-draft";
+import { QUIET_LIMIT } from "./quiet-mentions";
 
 // Pass-through spies: the real renderers run; tests count chip redraws.
 vi.mock("./MessageMarkdown", async (importOriginal) => {
@@ -2156,6 +2168,8 @@ async function mountUploadComposer(
     publish?: (event: RelayEvent, signal?: AbortSignal) => Promise<void>;
     emojiRead?: () => Promise<RelayEvent[]>;
     profiles?: readonly RelayEvent[];
+    /** Answers the directory's profile search; otherwise it finds `profiles`. */
+    search?: (text: string) => Promise<RelayEvent[]>;
     editable?: boolean;
     media?: (url: string) => string | undefined;
     extensions?: MessageComposerProps["extensions"];
@@ -2221,6 +2235,8 @@ async function mountUploadComposer(
             .filter((event) =>
               filters.some((filter) => filter.ids?.includes(event.id)),
             );
+        const searched = filters.find((filter) => filter.search)?.search;
+        if (searched && options.search) return options.search(searched);
         if (filters.some((filter) => filter.kinds?.includes(0)))
           return [...(options.profiles ?? [])];
         if (
@@ -4581,8 +4597,10 @@ it("keeps a pick through a failed discovery of the agent's same type", async () 
   expect(await honey.sentPick()).toEqual({ effort: "high" });
 });
 
-/** Agents with none here yet, where an earlier Buzz saved `first` and `second`. */
-const oldBuzzAgents = () => {
+/** Agents with none here yet, where an earlier Buzz saved `listed`. */
+const oldBuzzAgents = (
+  listed: readonly { pubkey: string; name: string }[] = [first, second],
+) => {
   const port = vi.fn<Agents["port"]>(async () => ({
     agent: {} as never,
     notes: [],
@@ -4597,7 +4615,7 @@ const oldBuzzAgents = () => {
     find: () => undefined,
     joinable: () => [],
     portable: async () => ({
-      agents: [first, second].map((agent) => ({
+      agents: listed.map((agent) => ({
         ...agent,
         source: "installed",
         relay: "wss://relay.example.test",
@@ -4747,6 +4765,180 @@ it("keeps focus on the import action while it runs, fails and finishes", async (
   expect(h.messages.send).not.toHaveBeenCalled();
 });
 
+it("offers to import an old Buzz agent a Solo chat sends to", async () => {
+  const { agents, port } = oldBuzzAgents();
+  const { h } = mountSoloAgents({ agents });
+  h.fill("hello");
+  h.submit();
+  await screen.findByRole("dialog", { name: "Import Honey?" });
+  expect(h.messages.send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Import and send" }));
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(port).toHaveBeenCalledExactlyOnceWith({
+    source: "installed",
+    pubkey: first.pubkey,
+    type: "test/agent",
+  });
+});
+
+it("offers to import an old Buzz agent before a new chat's opening send", async () => {
+  const { agents, port } = oldBuzzAgents();
+  const h = mountNewSoloChat("Cached", first.pubkey, agents);
+  await waitFor(() => expect(pillSendingTo("Cached")).toBeInTheDocument());
+  h.fill("hello");
+  h.submit();
+  await screen.findByRole("dialog", { name: "Import Honey?" });
+  expect(h.submitted).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Import and send" }));
+  await waitFor(() => expect(h.submitted).toHaveBeenCalledOnce());
+  expect(port).toHaveBeenCalledExactlyOnceWith({
+    source: "installed",
+    pubkey: first.pubkey,
+    type: "test/agent",
+  });
+});
+
+it("drops a new chat's opening send whose draft changed during the import lookup", async () => {
+  const { agents } = oldBuzzAgents();
+  const late = deferred<Awaited<ReturnType<Agents["portable"]>>>();
+  Object.assign(agents, { portable: () => late.promise });
+  const h = mountNewSoloChat("Cached", first.pubkey, agents);
+  await waitFor(() => expect(pillSendingTo("Cached")).toBeInTheDocument());
+  h.fill("hello");
+  h.submit();
+  h.fill("hello again");
+  await act(async () =>
+    late.resolve({ agents: [], teams: [], warnings: [] } as never),
+  );
+  expect(h.submitted).not.toHaveBeenCalled();
+});
+
+it("locks a Solo draft and its agents while the import lookup reads", async () => {
+  const { agents } = oldBuzzAgents();
+  const late = deferred<Awaited<ReturnType<Agents["portable"]>>>();
+  Object.assign(agents, { portable: () => late.promise });
+  const { h } = mountSoloAgents({ agents });
+  h.fill("hello");
+  h.submit();
+  await waitFor(() =>
+    expect(h.input()).toHaveAttribute("contenteditable", "false"),
+  );
+  await act(async () =>
+    late.resolve({ agents: [], teams: [], warnings: [] } as never),
+  );
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
+it("locks a new chat's draft and its agents while the import lookup reads", async () => {
+  const { agents } = oldBuzzAgents();
+  const late = deferred<Awaited<ReturnType<Agents["portable"]>>>();
+  Object.assign(agents, { portable: () => late.promise });
+  const h = mountNewSoloChat("Cached", first.pubkey, agents);
+  await waitFor(() => expect(pillSendingTo("Cached")).toBeInTheDocument());
+  h.fill("hello");
+  h.submit();
+  await waitFor(() =>
+    expect(h.input()).toHaveAttribute("contenteditable", "false"),
+  );
+  await act(async () =>
+    late.resolve({ agents: [], teams: [], warnings: [] } as never),
+  );
+  await waitFor(() => expect(h.submitted).toHaveBeenCalledOnce());
+  expect(h.submitted.mock.calls[0]?.[2]).toEqual([
+    expect.objectContaining({ pubkey: first.pubkey }),
+  ]);
+});
+
+it("hands a submission outside Solo off without an import offer", async () => {
+  const { agents, port } = oldBuzzAgents();
+  const submit = vi.fn();
+  const h = mount(
+    {
+      submission: {
+        draftKey: "new-message",
+        locked: false,
+        disabled: false,
+        submit,
+      },
+    },
+    undefined,
+    undefined,
+    agents,
+  );
+  act(() => {
+    h.commands().insertMention(first);
+    h.commands().insertText("see them");
+  });
+  h.submit();
+  await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(port).not.toHaveBeenCalled();
+});
+
+it("asks again after a new chat's opening send without importing", async () => {
+  const { agents, port } = oldBuzzAgents();
+  const h = mountNewSoloChat("Cached", first.pubkey, agents);
+  await waitFor(() => expect(pillSendingTo("Cached")).toBeInTheDocument());
+  h.fill("hello");
+  h.submit();
+  await screen.findByRole("dialog", { name: "Import Honey?" });
+  fireEvent.click(screen.getByRole("button", { name: "Just send" }));
+  await waitFor(() => expect(h.submitted).toHaveBeenCalledOnce());
+  // The chat may still fail to start, so the prompt stays on offer.
+  h.submit();
+  await screen.findByRole("dialog", { name: "Import Honey?" });
+  expect(port).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["still lists", true],
+  ["no longer lists", false],
+])(
+  "offers to import a Solo member that is not yours only while the fresh roster %s it",
+  async (_, listed) => {
+    const outsider = { pubkey: "9a".repeat(32), name: "Outsider" };
+    const { agents, port } = oldBuzzAgents([outsider]);
+    const { h } = mountSoloAgents({
+      agents,
+      members: [first.pubkey, outsider.pubkey],
+      refreshed: listed ? [first.pubkey, outsider.pubkey] : [first.pubkey],
+    });
+    act(() => {
+      h.commands().insertMention(outsider);
+      h.commands().insertText("ask them");
+    });
+    await choicesLoaded();
+    h.submit();
+    if (listed) {
+      await screen.findByRole("dialog", { name: "Import Outsider?" });
+      expect(h.messages.send).not.toHaveBeenCalled();
+      return;
+    }
+    // Freshly a reference, it addresses nobody, as admission already says.
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Tag an agent to send.",
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(port).not.toHaveBeenCalled();
+  },
+);
+
+it("never offers to import someone a Solo chat only references", async () => {
+  const outsider = { pubkey: "9a".repeat(32), name: "Outsider" };
+  const { agents, port } = oldBuzzAgents([outsider]);
+  const { h } = mountSoloAgents({ agents });
+  act(() => {
+    h.commands().insertMention(outsider);
+    h.commands().insertText("ask them");
+  });
+  await choicesLoaded();
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(port).not.toHaveBeenCalled();
+  expect(h.messages.send.mock.calls[0]?.[2]).toEqual([first.pubkey]);
+});
+
 it("keeps the draft when the import dialog is closed", async () => {
   const { agents, port } = oldBuzzAgents();
   const h = mount({}, undefined, undefined, agents);
@@ -4822,6 +5014,7 @@ const sessionAgents = (
     find: (pubkey: string) =>
       snapshot.agents.find((agent) => agent.pubkey === pubkey),
     joinable: () => [],
+    portable: async () => ({ agents: [] }),
     sessionState: () => state,
     session,
     setSessionState(
@@ -8111,10 +8304,20 @@ it("previews a draft's links for renderers that opt in and sends a removed one a
       linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
     },
   });
+  const old = "https://example.com/old";
   await h.user.type(
     h.input(),
-    "see https://example.com/a and https://approve.example/1 now",
+    `see https://example.com/a and https://approve.example/1 now ${old}`,
   );
+  // Pointing a link elsewhere keeps its text; its card follows the destination.
+  const at = h.input().value.indexOf(old);
+  act(() => h.input().setSelectionRange(at, at + old.length));
+  fireEvent.click(screen.getByRole("button", { name: "Toggle formatting" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Link/ }));
+  fireEvent.change(screen.getByRole("textbox", { name: "URL" }), {
+    target: { value: "https://example.com/new" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await h.user.click(
     await screen.findByRole("button", {
       name: "Remove https://example.com/a",
@@ -8124,14 +8327,25 @@ it("previews a draft's links for renderers that opt in and sends a removed one a
   // doesn't stand in for it.
   expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
   expect(h.input()).toHaveValue(
-    "see <https://example.com/a> and https://approve.example/1 now",
+    `see <https://example.com/a> and https://approve.example/1 now ${old}`,
   );
   expect(h.input()).toHaveFocus();
+  expect(screen.queryByRole("button", { name: `Remove ${old}` })).toBeNull();
+  // Code typing mode at the caret stays there, not in the rewritten link.
+  act(() => {
+    h.input().setSelectionRange(0, 0);
+    h.input().toggleFormat("code");
+  });
+  await h.user.click(
+    screen.getByRole("button", { name: "Remove https://example.com/new" }),
+  );
+  const sent = `see <https://example.com/a> and https://approve.example/1 now [${old}](<https://example.com/new>)`;
+  expect(h.input()).toHaveValue(sent);
   expect(screen.queryByRole("button", { name: /^Remove/ })).toBeNull();
   await h.user.click(screen.getByRole("button", { name: "Send message" }));
   expect(h.messages.send).toHaveBeenCalledExactlyOnceWith(
     "channel",
-    "see <https://example.com/a> and https://approve.example/1 now",
+    sent,
     [],
     [],
   );
@@ -8983,7 +9197,7 @@ it("shows tools who the draft mentions, keeping the list while only prose change
   expect(h.commands().recipients).toEqual([]);
 });
 
-it("serializes tool commands in one React batch and rejects malformed recipients", () => {
+it("serializes tool commands in one React batch, notifies even a name a plugin tool asks to keep quiet, and rejects malformed recipients", () => {
   const h = mount();
   h.fill("Hi ");
   act(() => {
@@ -8991,7 +9205,10 @@ it("serializes tool commands in one React batch and rejects malformed recipients
     expect(insertText("there ")).toBe(true);
     expect(insertMention(first)).toBe(true);
     expect(insertText("and ")).toBe(true);
-    expect(insertMention(second)).toBe(true);
+    // Quiet names aren't in the tool contract; a plugin tool can't make one.
+    expect(insertMention({ ...second, quiet: true } as typeof second)).toBe(
+      true,
+    );
     expect(insertMention({ pubkey: "wrong", name: "Honey" })).toBe(false);
     expect(insertMention({ ...first, name: "  " })).toBe(false);
     expect(insertMention(null as unknown as typeof first)).toBe(false);
@@ -11014,6 +11231,74 @@ it("seeds an untouched thread composer from the viewer's latest message without 
   });
 });
 
+it("clearing a draft back to the agent Buzz tagged saves nothing, and undo saves the draft again", async () => {
+  const h = mount({
+    threadRootId: "root",
+    threadSeed: editableMessage({ mentions: [first.pubkey] }),
+  });
+  h.setProfiles(honeyAgent);
+  const editor = h.input();
+  act(() => {
+    editor.focus();
+    editor.setSelectionRange(editor.value.length, editor.value.length);
+    h.commands().insertText("hi");
+  });
+  await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+  expect(h.input()).toHaveValue("@Honey ");
+  act(() => editor.blur());
+  expect(readView("scope", "draft:channel:thread:root", "")).toEqual(emptied);
+  act(() => {
+    editor.focus();
+    h.input().undo(false);
+  });
+  expect(h.input()).toHaveValue("@Honey hi");
+  act(() => editor.blur());
+  expect(readView("scope", "draft:channel:thread:root", "")).toMatchObject({
+    text: "@Honey hi",
+  });
+});
+
+it("clearing a draft back to a workspace's default agent saves nothing", async () => {
+  const h = mount({
+    threadRootId: "channel-id",
+    threadSeed: startedSeed([first.pubkey]),
+  });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  h.setWorkspaceDefault(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+  act(() => {
+    h.input().focus();
+    h.input().setSelectionRange(5, 5);
+    h.commands().insertText("hi");
+  });
+  await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+  expect(h.input()).toHaveValue("@Bea ");
+  act(() => h.input().blur());
+  expect(readView("scope", "draft:channel:thread:channel-id", emptied)).toEqual(
+    emptied,
+  );
+});
+
+it("clearing a draft keeps an agent Buzz didn't tag here as the saved draft", async () => {
+  const h = mount();
+  h.setProfiles(honeyAgent);
+  act(() => {
+    h.commands().insertMention(first);
+    h.commands().insertText("hello");
+  });
+  await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+  expect(h.input()).toHaveValue("@Honey ");
+  act(() => h.input().blur());
+  const saved = mentionDraft(readView("scope", "draft:channel", ""));
+  expect(saved.text).toBe("@Honey ");
+  expect(hasDraftContent(saved)).toBe(true);
+});
+
 it("keeps a saved thread draft over the viewer's latest mentions", () => {
   writeView("scope", "draft:channel:thread:root", "Already typed");
   const h = mount({
@@ -11238,19 +11523,25 @@ it("a Berd draft with nobody addressed needs a tag to send", async () => {
 const pillSendingTo = (names: string) =>
   screen.getByRole("status", { name: `Sending to ${names}. Change agents` });
 
-function mountNewSoloChat(name: string, pubkey: string) {
-  const h = mount({
-    submission: {
-      draftKey: "new-chat",
-      locked: false,
-      disabled: false,
-      submit: vi.fn(),
+function mountNewSoloChat(name: string, pubkey: string, agents?: Agents) {
+  const submit = vi.fn();
+  const h = mount(
+    {
+      submission: {
+        draftKey: "new-chat",
+        locked: false,
+        disabled: false,
+        submit,
+      },
+      ownSoloConversation: true,
+      soloConversation: true,
+      requireMention: true,
+      defaultMention: { pubkey, name },
     },
-    ownSoloConversation: true,
-    soloConversation: true,
-    requireMention: true,
-    defaultMention: { pubkey, name },
-  });
+    undefined,
+    undefined,
+    agents,
+  );
   h.setLibrary([
     { pubkey: first.pubkey, name: "Cached" },
     { pubkey: second.pubkey, name: "Saved" },
@@ -11258,7 +11549,7 @@ function mountNewSoloChat(name: string, pubkey: string) {
   Object.assign(h.session, {
     channels: { ...h.session.channels, list: () => soloList },
   });
-  return h;
+  return Object.assign(h, { submitted: submit });
 }
 
 it("puts the default agent in a new chat's pill, never the text or a saved draft", async () => {
@@ -11696,6 +11987,28 @@ it.each([["bold", "**Revised**"]] as const)(
   },
 );
 
+it("edits an own reply also sent to the channel from the channel composer", () => {
+  const h = mount({}, undefined, first.pubkey);
+  h.setRows([
+    editableMessage({ threadRootId: "root", channelBroadcast: true }),
+    editableMessage({
+      id: "d".repeat(64),
+      createdAt: 11,
+      content: "Thread-only reply",
+      threadRootId: "root",
+    }),
+  ]);
+  fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+  expect(h.input()).toHaveValue("Original message");
+  h.fill("Revised");
+  h.submit();
+  expect(h.messages.edit).toHaveBeenCalledExactlyOnceWith(
+    "c".repeat(64),
+    "Revised",
+    "c".repeat(64),
+  );
+});
+
 it("continues a list while editing and saves through Save changes", async () => {
   const h = mount({}, undefined, first.pubkey);
   h.setRows([editableMessage()]);
@@ -11731,19 +12044,17 @@ it.each(["bullet_list", "ordered_list", "code_block"] as const)(
   },
 );
 
-it("saves an edited fenced message on Enter instead of opening a block from its closing fence", () => {
+it("edits a fenced message in its code block and saves it on Enter", () => {
   const h = mount({}, undefined, first.pubkey);
   h.setRows([editableMessage({ content: "```js\ncode\n```" })]);
   fireEvent.keyDown(h.input(), { key: "ArrowUp" });
-  expect(h.input()).toHaveValue("```js\ncode\n```");
+  expect(h.input().querySelector("pre")).toHaveAttribute("data-language", "js");
+  expect(h.input()).toHaveValue("code");
   act(() => {
-    h.input().setSelectionRange(10, 10);
+    h.input().setSelectionRange(4, 4);
     h.input().insertText("!");
-    const end = h.input().value.length;
-    h.input().setSelectionRange(end, end);
   });
   fireEvent.keyDown(h.input(), { key: "Enter", keyCode: 13 });
-  expect(h.input().querySelector("pre")).toBeNull();
   expect(h.messages.edit).toHaveBeenCalledExactlyOnceWith(
     "c".repeat(64),
     "```js\ncode!\n```",
@@ -11983,6 +12294,25 @@ describe.each([true])(
   },
 );
 
+it("reopens a formatted message with its mention chips in place", () => {
+  const h = mount({}, undefined, first.pubkey);
+  h.setProfiles(
+    new Map([[second.pubkey, { id: second.pubkey, name: "Honey" }]]),
+  );
+  const link = `[@Honey](${profileTarget(second.pubkey)})`;
+  h.setRows([
+    editableMessage({
+      content: `Todo:\n\n- ${link} review\n- **ship**`,
+      mentions: [second.pubkey],
+      edited: true,
+    }),
+  ]);
+  fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+  expect(h.input().querySelector("ul li .inline-chip")).not.toBeNull();
+  expect(h.input().querySelector("ul li strong")).toHaveTextContent("ship");
+  expect(h.input().textContent).not.toContain("nostr:");
+});
+
 it.each([false, true])(
   "renders preserved mention links as chips when editing (already edited: %s)",
   (edited) => {
@@ -12017,22 +12347,24 @@ it.each([false, true])(
   },
 );
 
+const honeyLink = () => `[@Honey](${profileTarget(second.pubkey)})`;
 it.each([
-  (link: string) => `\`${link}\``,
-  (link: string) => `\`\`\`\n${link}\n\`\`\``,
-  () => "[@Honey](nostr:npub1invalid)",
-])("keeps literal or unbound edit text unchanged", (source) => {
+  [`\`${honeyLink()}\``, honeyLink()],
+  [`\`\`\`\n${honeyLink()}\n\`\`\``, honeyLink()],
+  ["[@Honey](nostr:npub1invalid)", "[@Honey](nostr:npub1invalid)"],
+])("keeps literal or unbound edit text unchanged", (content, shown) => {
   const h = mount({}, undefined, first.pubkey);
-  const content = source(`[@Honey](${profileTarget(second.pubkey)})`);
   h.setRows([editableMessage({ content })]);
   fireEvent.keyDown(h.input(), { key: "ArrowUp" });
-  expect(h.input().textContent).toBe(content);
+  expect(h.input().textContent).toBe(shown);
   expect(h.input().querySelector(".inline-chip")).toBeNull();
 });
 
 it("inserts readable literal mention links without new notification recipients during edits", () => {
   const h = mount({}, undefined, first.pubkey);
-  h.setRows([editableMessage()]);
+  // The message being edited notified Honey.
+  const notified = { mentions: [second.pubkey] };
+  h.setRows([editableMessage(notified)]);
   fireEvent.keyDown(h.input(), { key: "ArrowUp" });
   const target = profileTarget(second.pubkey);
   const names = [
@@ -12081,6 +12413,14 @@ it("inserts readable literal mention links without new notification recipients d
     ]);
   };
   readable(h.input().value);
+  // An edit carries no tags: only the name it already notified stays solid,
+  // as the edited message will show it.
+  const quiet = () =>
+    within(h.input()).queryAllByRole("img", { name: /won't be notified/ });
+  expect(quiet()).toHaveLength(5);
+  expect(
+    within(h.input()).getByRole("img", { name: "Person Honey" }),
+  ).toBeInTheDocument();
   expect(
     screen.queryByRole("region", { name: "Explicit mentions" }),
   ).not.toBeInTheDocument();
@@ -12092,10 +12432,11 @@ it("inserts readable literal mention links without new notification recipients d
   readable(saved);
   expect(h.messages.send).not.toHaveBeenCalled();
   // Reopening the saved edit keeps the same readable identity links.
-  h.setRows([editableMessage({ content: saved, edited: true })]);
+  h.setRows([editableMessage({ ...notified, content: saved, edited: true })]);
   fireEvent.keyDown(h.input(), { key: "ArrowUp" });
   expect(h.input().value).toBe(saved);
   readable(saved);
+  expect(quiet()).toHaveLength(5);
 });
 
 const pasteText = (input: ComposerInputElement, text: string, html = "") =>
@@ -12109,6 +12450,370 @@ const pasteText = (input: ComposerInputElement, text: string, html = "") =>
       },
     });
   });
+
+/** The bundled mentions plugin's own completions, `@name` and `@.name`. */
+async function bundledMentionCompletions() {
+  const { apply } = await import("../../bundled/mentions");
+  const completions: Contribution<ComposerCompletion>[] = [];
+  apply({
+    conversation: {
+      registerCompletion: (completion: ComposerCompletion & { id: string }) => {
+        const entry = {
+          ...completion,
+          key: `buzz.mentions/${completion.id}`,
+          pluginId: "buzz.mentions",
+          revision: "1",
+        };
+        bundledContribution(entry);
+        completions.push(entry);
+      },
+      registerTool: () => {},
+    },
+  } as never);
+  return { snapshot: () => completions, subscribe: () => () => {} };
+}
+
+async function mountQuietMentions(
+  people: Record<string, ReturnType<typeof keypair>>,
+  options: Parameters<typeof mountUploadComposer>[0] = {},
+) {
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const h = await mountUploadComposer({
+    members: Object.values(people).map((person) => person.pubkey),
+    profiles: Object.entries(people).map(([name, key]) =>
+      signed(key, { kind: 0, content: JSON.stringify({ name }), tags: [] }),
+    ),
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: await bundledMentionCompletions(),
+    },
+    ...options,
+  });
+  await act(() =>
+    h.owner.session.profiles.ensure(
+      Object.values(people).map((person) => person.pubkey),
+    ),
+  );
+  return h;
+}
+
+it("sends a name picked after @. as a mention tag without a p tag, beside a notified mention, pastes it back quiet from either clipboard flavor or a quiet profile link, and holds a typed one on Space while the directory searches", async () => {
+  const honey = keypair(),
+    bea = keypair(),
+    zed = keypair(),
+    zoe = keypair();
+  // The directory finds Zoe, who isn't a member, once the test lets it answer.
+  const search = deferred<void>();
+  const zoeProfile = signed(zoe, {
+    kind: 0,
+    content: JSON.stringify({ name: "Zoe" }),
+    tags: [],
+  });
+  const h = await mountQuietMentions(
+    { Honey: honey, Bea: bea },
+    {
+      search: async (text) => {
+        if (!/^zo/i.test(text)) return [];
+        await search.promise;
+        return [zoeProfile];
+      },
+    },
+  );
+  const user = userEvent.setup();
+  await user.type(h.input(), "Ask @.Be");
+  await user.click(
+    await screen.findByRole("option", { name: /Bea.*won't be notified/ }),
+  );
+  expect(
+    within(h.input()).getByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  // The caret back at the end of her chip opens no picker over it.
+  act(() => h.input().setSelectionRange(8, 8));
+  await act(async () => {});
+  expect(screen.queryByRole("option", { name: /Bea/ })).toBeNull();
+  act(() =>
+    h.input().setSelectionRange(h.input().value.length, h.input().value.length),
+  );
+  // The saved draft keeps her out of `recipient`, which older builds read.
+  await waitFor(() =>
+    expect(readView(h.scope, "draft:channel", null)).toMatchObject({
+      recipients: [],
+      quiet: [{ pubkey: bea.pubkey, name: "Bea" }],
+    }),
+  );
+  expect(
+    JSON.stringify(readView(h.scope, "draft:channel", null)),
+  ).not.toContain(`"recipient":{"pubkey":"${bea.pubkey}"`);
+  // Cut and pasted back, she is still named quietly, not notified.
+  const copied = new Map<string, string>();
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  act(() => {
+    fireEvent.cut(h.input(), {
+      clipboardData: {
+        setData: (type: string, value: string) => copied.set(type, value),
+      },
+    });
+  });
+  expect(h.input()).toHaveValue("");
+  pasteText(h.input(), copied.get("text/plain") ?? "", copied.get("text/html"));
+  expect(
+    within(h.input()).getByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  // The plain flavor alone reads `@.Bea`, which resolves as a typed one does.
+  expect(copied.get("text/plain")).toBe("Ask @.Bea ");
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  await user.keyboard("{Backspace}");
+  pasteText(h.input(), copied.get("text/plain") ?? "");
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  await user.keyboard("about @Ho");
+  await user.click(await screen.findByRole("option", { name: /^Honey/ }));
+  // A quiet chip's X removes that chip alone, never her notified mention.
+  await user.keyboard("@.Ho");
+  await user.click(
+    await screen.findByRole("option", { name: /Honey.*won't be notified/ }),
+  );
+  // Her chips in order: the notified one, then the quiet one. The message
+  // notifies her, so both read as it will: notified.
+  const honeys = () =>
+    within(h.input()).queryAllByRole("img", { name: /^Person Honey/ });
+  expect(honeys().map((chip) => chip.getAttribute("aria-label"))).toEqual([
+    "Person Honey",
+    "Person Honey",
+  ]);
+  const removes = within(h.input()).getAllByRole("button", {
+    name: "Remove mention Honey",
+  });
+  expect(removes).toHaveLength(2);
+  await user.click(removes[1] as HTMLElement);
+  expect(honeys()).toHaveLength(1);
+  // Undo brings the quiet chip back; redo removes it again.
+  act(() => h.input().undo(false));
+  expect(honeys()).toHaveLength(2);
+  act(() => h.input().undo(true));
+  expect(honeys()).toHaveLength(1);
+  // Copy message writes a quiet name as `[@.Name](…)`: its key names them
+  // without notifying them, outside this conversation too.
+  pasteText(h.input(), `and [@.Zed](${profileTarget(zed.pubkey)}) `);
+  expect(
+    within(h.input()).getByRole("img", {
+      name: "Person Zed, won't be notified",
+    }),
+  ).toBeVisible();
+  await user.keyboard("today");
+  // Space after `@.Zoe` while the directory is still searching holds her as
+  // a pending chip, as `@Zoe` would, and the search settles it quietly.
+  await user.keyboard(" with @.Zoe ");
+  // Dashed while it resolves, as the quiet chip it becomes.
+  expect(
+    within(h.input()).getByRole("img", { name: "Resolving mention Zoe" }),
+  ).toHaveAttribute("data-muted");
+  await act(async () => search.resolve());
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Zoe, won't be notified",
+    }),
+  ).toBeVisible();
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  const event = h.publish.mock.calls[0]?.[0] as RelayEvent;
+  expect(event.content).toBe("Ask @Bea about @Honey and @Zed today with @Zoe");
+  expect(event.tags.filter(([name]) => name === "p")).toEqual([
+    ["p", honey.pubkey],
+  ]);
+  expect(event.tags.filter(([name]) => name === "mention")).toEqual([
+    ["mention", bea.pubkey],
+    ["mention", zed.pubkey],
+    ["mention", zoe.pubkey],
+  ]);
+});
+
+it("refuses a paste that would name more than 32 people without notifying them, and keeps the draft, while 32 notified people leave room for a pasted @.name", async () => {
+  const members = Array.from({ length: 32 }, () => keypair());
+  const bea = keypair();
+  const h = await mountQuietMentions({
+    ...Object.fromEntries(
+      members.map((member, index) => [`Member${index}`, member]),
+    ),
+    Bea: bea,
+  });
+  const people = Array.from({ length: 33 }, (_, index) => ({
+    key: keypair().pubkey,
+    name: `@Person${index}`,
+  }));
+  const paste = (some: typeof people) =>
+    pasteText(
+      h.input(),
+      some.map(({ name }) => name).join(" "),
+      // The composer's own copy, as it puts quiet names on the clipboard.
+      `<div data-buzz-copy><p>${some
+        .map(
+          ({ key, name }) =>
+            `<a data-buzz-quiet href="${profileTarget(key)}">${name}</a>`,
+        )
+        .join(" ")}</p></div>`,
+    );
+  // As Markdown text too: promotion would name only 32 and leave the first a
+  // link that a later send could notify, so the paste is refused whole.
+  pasteText(
+    h.input(),
+    people
+      .map(
+        ({ key, name }) =>
+          `[${name.replace("@", "@.")}](${profileTarget(key)})`,
+      )
+      .join(" "),
+  );
+  expect(await screen.findByText(QUIET_LIMIT)).toBeVisible();
+  expect(h.input()).toHaveValue("");
+  paste(people);
+  expect(h.input()).toHaveValue("");
+  expect(screen.getByText(QUIET_LIMIT)).toBeVisible();
+  paste(people.slice(0, 32));
+  expect(
+    within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+  ).toHaveLength(32);
+  // Pasting over all 32 replaces them, so one new name fits, as Markdown
+  // text and as the composer's own copy.
+  const extra = people[32];
+  const replaceAll = (name: string, paste: () => void) => {
+    act(() => h.input().setSelectionRange(0, h.input().value.length));
+    paste();
+    expect(
+      within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+    ).toEqual([
+      within(h.input()).getByRole("img", {
+        name: `Person ${name}, won't be notified`,
+      }),
+    ]);
+  };
+  replaceAll("Person32", () =>
+    pasteText(h.input(), `[@.Person32](${profileTarget(extra?.key ?? "")})`),
+  );
+  paste(people.slice(0, 31));
+  expect(
+    within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+  ).toHaveLength(32);
+  replaceAll("Person31", () => paste(people.slice(31, 32)));
+  // The quiet cap is its own: a draft already tagging 32 people can still
+  // name Bea with a pasted `@.Bea`.
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  await userEvent.setup().keyboard("{Backspace}");
+  pasteText(
+    h.input(),
+    `${members
+      .map(
+        (member, index) => `[@Member${index}](${profileTarget(member.pubkey)})`,
+      )
+      .join(" ")} and @.Bea`,
+  );
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Bea, won't be notified",
+    }),
+  ).toBeVisible();
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  const event = h.publish.mock.calls[0]?.[0] as RelayEvent;
+  expect(event.tags.filter(([name]) => name === "p")).toHaveLength(32);
+  expect(event.tags.filter(([name]) => name === "mention")).toEqual([
+    ["mention", bea.pubkey],
+  ]);
+});
+
+it("pastes more than 32 quiet links inside a code block as literal text, since code names no one", async () => {
+  const h = await mountQuietMentions({});
+  await userEvent.setup().type(h.input(), "```");
+  expect(h.input().querySelector("pre")).not.toBeNull();
+  const links = Array.from(
+    { length: 33 },
+    (_, index) => `[@.Person${index}](${profileTarget(keypair().pubkey)})`,
+  ).join(" ");
+  pasteText(h.input(), links);
+  expect(h.input().querySelector("pre code")).toHaveTextContent(links);
+  expect(screen.queryByText(QUIET_LIMIT)).toBeNull();
+});
+
+it("says why pasted @.names for the agents a Solo chat sends to stay text, in one sentence for both", async () => {
+  const { h, ada, bea, sendingTo } = mountSoloAgents();
+  act(() => h.commands().audience?.only([ada, bea]));
+  expect(sendingTo("Ada, Bea")).toBeInTheDocument();
+  pasteText(h.input(), "@.Ada @.Bea hi");
+  h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "@Ada, @Bea are already agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first. Send again to send them as text.",
+  );
+  expect(h.messages.send).not.toHaveBeenCalled();
+});
+
+it("doesn't offer or settle a one-to-one DM's other member after @., since every message there notifies them, but holds someone outside the DM on Space", async () => {
+  const honey = keypair(),
+    zoe = keypair();
+  // The directory finds Zoe, who isn't in the DM, once the test lets it answer.
+  const search = deferred<void>();
+  const zoeProfile = signed(zoe, {
+    kind: 0,
+    content: JSON.stringify({ name: "Zoe" }),
+    tags: [],
+  });
+  const h = await mountQuietMentions(
+    { Honey: honey },
+    {
+      sourcePrivacy: "dm",
+      search: async (text) => {
+        if (!/^zo/i.test(text)) return [];
+        await search.promise;
+        return [zoeProfile];
+      },
+    },
+  );
+  const user = userEvent.setup();
+  await user.type(h.input(), "@Ho");
+  expect(await screen.findByRole("option", { name: /^Honey/ })).toBeVisible();
+  await user.clear(h.input());
+  await user.type(h.input(), "@.Ho");
+  await waitFor(() =>
+    expect(screen.queryByRole("option", { name: /Honey/ })).toBeNull(),
+  );
+  // A pasted `@.Honey` stays text too, rather than a chip the send refuses.
+  await user.clear(h.input());
+  pasteText(h.input(), "@.Honey");
+  // A send that waits on it says why, as the send-time check would.
+  fireEvent.click(h.send());
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "@Honey already gets every message in this DM, so you can't name them without notifying them. Send again to send it as text.",
+  );
+  await waitFor(() =>
+    expect(within(h.input()).queryByRole("img", { name: /Honey/ })).toBeNull(),
+  );
+  expect(h.input()).toHaveValue("@.Honey");
+  // Zoe, outside the DM, is held on Space while the directory searches and
+  // settles quietly, as the `@.` chooser would name her.
+  await user.keyboard(" meet @.Zoe ");
+  await act(async () => search.resolve());
+  expect(
+    await within(h.input()).findByRole("img", {
+      name: "Person Zoe, won't be notified",
+    }),
+  ).toBeVisible();
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  const event = h.publish.mock.calls[0]?.[0] as RelayEvent;
+  expect(event.content).toBe("@.Honey meet @Zoe");
+  expect(event.tags.filter(([name]) => name === "mention")).toEqual([
+    ["mention", zoe.pubkey],
+  ]);
+  expect(event.tags).not.toContainEqual(["p", zoe.pubkey]);
+});
 
 it("notifies a pasted identity link for a member under their current name, not an unknown key", () => {
   const h = mount();
@@ -12124,11 +12829,40 @@ it("notifies a pasted identity link for a member under their current name, not a
       screen.getByRole("region", { name: "Explicit mentions" }),
     ).getAllByRole("button"),
   ).toHaveLength(1);
+  // The link that stays a link is the only chip that says so.
+  expect(
+    within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+  ).toEqual([
+    within(h.input()).getByRole("img", {
+      name: "Person Eve, won't be notified",
+    }),
+  ]);
   h.submit();
   expect(h.messages.send).toHaveBeenCalledExactlyOnceWith(
     "channel",
     `Ask @Honey Bee and ${eve} `,
     [first.pubkey],
+    [],
+  );
+});
+
+it("draws a profile link to someone the draft notifies as notified, as the sent message will", () => {
+  const h = mount();
+  act(() => {
+    h.commands().insertMention(second);
+  });
+  const link = `[@Honey](${profileTarget(second.pubkey)})`;
+  act(() => {
+    h.commands().insertText(`thanks to ${link}`);
+  });
+  expect(
+    within(h.input()).queryAllByRole("img", { name: /won't be notified/ }),
+  ).toEqual([]);
+  h.submit();
+  expect(h.messages.send).toHaveBeenCalledExactlyOnceWith(
+    "channel",
+    `@Honey thanks to ${link}`,
+    [second.pubkey],
     [],
   );
 });
@@ -12506,20 +13240,29 @@ for (const channelType of ["stream"] as const)
     expect(h.messages.send.mock.calls[0]?.at(-1)).toEqual([first.pubkey]);
   });
 
-it("keeps pasted identity links display-only during edits", () => {
+it("keeps pasted identity links and names without notifying display-only during edits", () => {
   const h = mount({}, undefined, first.pubkey);
   h.setRows([editableMessage()]);
   fireEvent.keyDown(h.input(), { key: "ArrowUp" });
   const link = `[@Honey](${profileTarget(second.pubkey)})`;
   pasteText(h.input(), ` ${link} `);
-  expect(h.input()).toHaveValue(`Original message ${link} `);
+  // A copied name-without-notifying keeps its identity as the same link.
+  pasteText(
+    h.input(),
+    "@.Honey",
+    `<div data-buzz-copy><p><a data-buzz-quiet href="${profileTarget(second.pubkey)}">@.Honey</a></p></div>`,
+  );
+  expect(h.input()).toHaveValue(`Original message ${link} ${link}`);
+  // So does Copy message's plain link for one, under the edit's own label.
+  pasteText(h.input(), ` [@.Honey](${profileTarget(second.pubkey)})`);
+  expect(h.input()).toHaveValue(`Original message ${link} ${link} ${link}`);
   expect(
     screen.queryByRole("region", { name: "Explicit mentions" }),
   ).not.toBeInTheDocument();
   h.submit();
   expect(h.messages.edit).toHaveBeenCalledExactlyOnceWith(
     "c".repeat(64),
-    `Original message ${link} `,
+    `Original message ${link} ${link} ${link}`,
     "c".repeat(64),
   );
 });
@@ -16038,10 +16781,12 @@ it("locks the composer until the sent draft's cleanup succeeds, keeping the reme
   expect(h.messages.send).toHaveBeenCalledOnce();
 });
 
-it("batch insertion deduplicates exact keys and sends individual recipients", async () => {
+it("batch insertion deduplicates exact keys and sends individual recipients, notifying even a name a plugin tool asks to keep quiet", async () => {
   const h = mount();
+  // Quiet names aren't in the tool contract; a plugin tool can't make one.
+  const quiet = { ...second, quiet: true } as typeof second;
   act(() =>
-    expect(h.commands().insertMentions([first, second, first])).toBe(true),
+    expect(h.commands().insertMentions([first, quiet, first])).toBe(true),
   );
   expect(h.input()).toHaveValue("@Honey @Honey ");
   h.submit();
@@ -16211,10 +16956,11 @@ it("leads the attachments row with a draft's link cards, and a blank card alone 
     title: "Web",
     order: 100,
     drafts: true,
-    matches: (url: string) => url.startsWith("https://"),
+    matches: (url: string) => /^(https|buzz):\/\//.test(url),
     component: ({ url }) =>
       url.includes("blank") ? <span hidden /> : <a href={url}>Card {url}</a>,
   } as Contribution<LinkPreviewRenderer>;
+  issuedContribution(web);
   const previews = [web];
   const none: readonly never[] = [];
   const h = await mountUploadComposer({
@@ -16248,6 +16994,10 @@ it("leads the attachments row with a draft's link cards, and a blank card alone 
     "Card https://pages.example/1",
     expect.stringContaining("pending.txt"),
   ]);
+  // A draft whose only link is a plugin's gets that plugin's card too.
+  const plugin = "buzz://plugin?id=test&page=home";
+  h.fill(`open ${plugin}`);
+  await screen.findByRole("link", { name: `Card ${plugin}` });
 });
 
 it("drops the attachments mark while a row-requested edit holds pending items, and a cancel restores the draft's own link card at once", async () => {
@@ -16802,12 +17552,18 @@ it("solo follow-ups keep every selected agent in the pill, never the text", asyn
   fireEvent.keyDown(h.input(), { key: "Escape" });
   expect(h.input()).toHaveValue("");
   expect(sendingTo("Honey, Honey")).toBeInTheDocument();
-  // A pick keeps only that agent for the next send.
+  // A pick keeps only that agent for the next send, so a link to it reads
+  // as notified and a link to the other agent doesn't.
   act(() => {
     h.commands().audience?.only([second]);
-    h.commands().insertText("next");
+    h.commands().insertText(
+      `next for [@Honey](${profileTarget(second.pubkey)}), not [@Honey](${profileTarget(first.pubkey)})`,
+    );
   });
   expect(sendingTo("Honey")).toBeInTheDocument();
+  expect(
+    within(h.input()).getAllByRole("img", { name: /won't be notified/ }),
+  ).toHaveLength(1);
   h.submit();
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(2));
   expect(h.messages.send.mock.calls.at(-1)?.[2]).toEqual([second.pubkey]);
@@ -17641,6 +18397,17 @@ it("after a Solo send the pill keeps whoever received it, and a mention-addresse
   h.submit();
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(2));
   expect(h.messages.send.mock.calls.at(-1)?.[2]).toEqual([second.pubkey]);
+  // Naming her quietly as well doesn't count as picking her in the toolbar:
+  // her typed mention notifies her, as it would in any other conversation.
+  act(() => {
+    h.commands().insertMention(bea);
+    h.commands().insertText("ask ");
+    // The `@.` completion's pick; the commands type leaves `quiet` out.
+    h.commands().insertMention({ ...bea, quiet: true } as typeof bea);
+  });
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(3));
+  expect(h.messages.send.mock.calls.at(-1)?.[2]).toEqual([second.pubkey]);
 });
 
 function mountSoloHistory(options: { remember?: boolean } = {}) {
@@ -18433,49 +19200,62 @@ it.each([
   },
 );
 
-it("withholds recording tools while a message edit cannot take attachments", async () => {
-  const empty: readonly never[] = [];
-  const tools: readonly Contribution<ComposerTool>[] = [
-    {
-      id: "capture",
-      key: "test/capture",
-      pluginId: "test",
-      revision: "1",
-      title: "Capture",
-      component: ({ capture }) =>
-        capture ? <button type="button">Start recording</button> : null,
-    },
-  ];
-  const extensions = {
-    tools: { snapshot: () => tools, subscribe: () => () => {} },
-    inline: { snapshot: () => empty, subscribe: () => () => {} },
-    completions: { snapshot: () => empty, subscribe: () => () => {} },
-  };
-  const h = await mountUploadComposer({ editable: true, extensions });
-  h.unmount();
-  const viewer = h.owner.session.viewer;
-  if (!viewer) throw new Error("Expected upload viewer");
-  const view = render(
-    <MessageComposer
-      session={h.owner.session}
-      scope={h.scope}
-      channelId="channel"
-      channelName="General"
-      extensions={extensions}
-      editMessages={[editableMessage({ authorId: viewer })]}
-    />,
-    { wrapper: ToastProvider },
-  );
-  const input = within(view.container).getByRole("textbox");
-  expect(screen.getByRole("button", { name: "Start recording" })).toBeVisible();
-  fireEvent.keyDown(input, { key: "ArrowUp" });
-  expect(input).toHaveAccessibleName("Edit message");
-  expect(screen.queryByRole("button", { name: "Start recording" })).toBeNull();
-  fireEvent.click(
-    within(view.container).getByRole("button", { name: "Cancel edit" }),
-  );
-  expect(screen.getByRole("button", { name: "Start recording" })).toBeVisible();
-});
+it.each([
+  ["in the tool row", undefined],
+  ["beside Send", "send" as const],
+])(
+  "withholds recording tools %s while a message edit cannot take attachments",
+  async (_where, placement) => {
+    const empty: readonly never[] = [];
+    const tools: readonly Contribution<ComposerTool>[] = [
+      {
+        id: "capture",
+        key: "test/capture",
+        pluginId: "test",
+        revision: "1",
+        title: "Capture",
+        ...(placement ? { placement } : {}),
+        component: ({ capture }) =>
+          capture ? <button type="button">Start recording</button> : null,
+      },
+    ];
+    const extensions = {
+      tools: { snapshot: () => tools, subscribe: () => () => {} },
+      inline: { snapshot: () => empty, subscribe: () => () => {} },
+      completions: { snapshot: () => empty, subscribe: () => () => {} },
+    };
+    const h = await mountUploadComposer({ editable: true, extensions });
+    h.unmount();
+    const viewer = h.owner.session.viewer;
+    if (!viewer) throw new Error("Expected upload viewer");
+    const view = render(
+      <MessageComposer
+        session={h.owner.session}
+        scope={h.scope}
+        channelId="channel"
+        channelName="General"
+        extensions={extensions}
+        editMessages={[editableMessage({ authorId: viewer })]}
+      />,
+      { wrapper: ToastProvider },
+    );
+    const input = within(view.container).getByRole("textbox");
+    expect(
+      screen.getByRole("button", { name: "Start recording" }),
+    ).toBeVisible();
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input).toHaveAccessibleName("Edit message");
+    expect(
+      screen.queryByRole("button", { name: "Start recording" }),
+    ).toBeNull();
+    fireEvent.click(
+      within(view.container).getByRole("button", { name: "Cancel edit" }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Start recording" }),
+    ).toBeVisible();
+  },
+);
 
 it.each([true, false])(
   "Solo human addressing is explicit for owner=%s and only references outsiders",
@@ -18727,6 +19507,60 @@ it("sends only to a restored agent chip a cold partial read has not listed yet",
   expect(h.messages.send.mock.calls[0]?.[2]).toEqual([second.pubkey]);
   expect(h.messages.send.mock.calls[0]?.[5] ?? []).toEqual([]);
 });
+
+it.each([
+  undefined,
+  "Local library unavailable; showing relay inventory. Refresh agents to include local identities.",
+])(
+  "offers to import a restored agent chip a cold partial read has not listed yet (refresh error: %s)",
+  async (refreshError) => {
+    // Another test declines `second` for the rest of the run.
+    const bea = { pubkey: "c7".repeat(32), name: "Bea" };
+    const before = mountSoloAgents({ members: [first.pubkey] });
+    act(() => {
+      before.h.commands().insertMention(bea);
+      before.h.commands().insertText("hi");
+    });
+    before.h.unmount();
+    writeView("scope", "draft:channel:agents", [before.ada]);
+    const { agents } = oldBuzzAgents([bea]);
+    const h = mount({}, undefined, "viewer", agents);
+    h.setLibrary([first], "ready", "Relay inventory unavailable");
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Ada", isAgent: true }],
+        [bea.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    const list = {
+      ...soloList,
+      channels: [{ ...soloList.channels[0], members: [first.pubkey] }],
+    };
+    h.retarget({
+      soloConversation: true,
+      session: {
+        ...h.session,
+        viewer: "viewer",
+        channels: { ...h.session.channels, list: () => list },
+        channelWrites: {
+          refreshMembership: async () => ({
+            id: "channel",
+            channelType: "solo",
+            members: [first.pubkey],
+          }),
+          addAgents: vi.fn(),
+        },
+      } as unknown as RelaySession,
+    });
+    expect(h.input()).toHaveTextContent("@Bea hi");
+    vi.mocked(h.session.agentLibrary.refresh).mockImplementation(async () =>
+      h.setLibrary([first, bea], "ready", refreshError),
+    );
+    h.submit();
+    await screen.findByRole("dialog", { name: "Import Bea?" });
+    expect(h.messages.send).not.toHaveBeenCalled();
+  },
+);
 
 it("does not seed the pill with another person's agent outside the Solo chat", () => {
   setDefaultAgent("scope", first.pubkey);
@@ -22026,6 +22860,156 @@ it.each(["channel", "thread", "task"])(
     );
   },
 );
+it("updates the broadcast choice for thread participants and clears a hidden check", async () => {
+  const published = deferred<RelayEvent>();
+  const h = await mountUploadComposer({
+    publish: async (event) => published.resolve(event),
+  });
+  // An agent's avatar asks whether motion is reduced.
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  const session = h.owner.session;
+  const viewer = session.viewer;
+  if (!viewer) throw new Error("The fixture session has no viewer");
+  const agent = "e".repeat(64);
+  const choices = readyAgentChoices([{ pubkey: agent, name: "Agent" }]);
+  const root = editableMessage();
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const changes = new EventTarget();
+  const subscribe = (listener: () => void) => {
+    changes.addEventListener("change", listener);
+    return () => changes.removeEventListener("change", listener);
+  };
+  const update = () =>
+    act(() => {
+      changes.dispatchEvent(new Event("change"));
+    });
+  // The fixture channel is an ordinary stream, where a thread can broadcast.
+  const listed = session.channels.list();
+  const streams = {
+    ...listed,
+    channels: listed.channels.map((channel) => ({
+      ...channel,
+      channelType: "stream" as const,
+    })),
+  };
+  let snapshot: ThreadSnapshot = {
+    status: "ready",
+    root,
+    replies: [],
+    error: undefined,
+    canLoadMore: false,
+    limited: false,
+  };
+  let mode: "alone" | "off" | "always" = "alone";
+  const policies: Contribution<ThreadBroadcastPolicy>[] = [
+    {
+      id: "quiet",
+      key: "example/quiet",
+      pluginId: "example",
+      revision: "1",
+      hide: ({ channelId, threadRootId, hasOtherHuman }) =>
+        channelId === root.channelId &&
+        threadRootId === root.id &&
+        (mode === "always" || (mode === "alone" && !hasOtherHuman)),
+      subscribe,
+    },
+  ];
+  h.rerender(
+    <ThreadPanel
+      session={{
+        ...session,
+        channels: { ...session.channels, list: () => streams },
+        agentChoices: { ...session.agentChoices, snapshot: () => choices },
+        thread: () => ({
+          snapshot: () => snapshot,
+          subscribe,
+          refresh: async () => {},
+          loadMore: async () => {},
+          retarget: async () => "selected",
+          dispose() {},
+        }),
+      }}
+      scope={h.scope}
+      channelId={root.channelId}
+      channelName="General"
+      messageId={root.id}
+      extensions={{
+        tools: none,
+        inline: none,
+        completions: none,
+        threadBroadcastPolicies: {
+          snapshot: () => policies,
+          subscribe: () => () => {},
+        },
+      }}
+      onOpenLink={() => false}
+      close={() => {}}
+    />,
+  );
+  const option = { name: "Also send to channel" };
+  const choice = () => screen.getByRole("checkbox", option);
+  const hidden = () =>
+    expect(screen.queryByRole("checkbox", option)).not.toBeInTheDocument();
+  // Another person wrote the root, so the policy leaves the choice.
+  expect(await screen.findByRole("checkbox", option)).toBeVisible();
+  // An agent envelope is not a person, even before its profile loads.
+  snapshot = { ...snapshot, root: { ...root, agentEnvelope: true } };
+  update();
+  hidden();
+  const reply = (id: string, fields: Partial<ChannelMessage>) =>
+    editableMessage({
+      id: id.repeat(64),
+      replyParentId: root.id,
+      ...fields,
+    });
+  snapshot = {
+    ...snapshot,
+    root: { ...root, authorId: viewer },
+    replies: [
+      reply("1", { authorId: agent }),
+      reply("2", { agentEnvelope: true }),
+      reply("3", { workflowOwnerId: viewer }),
+      reply("4", { relayedFrom: { agent, verified: true } }),
+    ],
+  };
+  update();
+  hidden();
+  // The policy's answer changes live.
+  mode = "off";
+  update();
+  h.fill("Keep this draft");
+  fireEvent.click(choice());
+  expect(choice()).toBeChecked();
+  mode = "alone";
+  update();
+  hidden();
+  // Another person's reply restores the choice, unchecked.
+  snapshot = { ...snapshot, replies: [...snapshot.replies, reply("5", {})] };
+  update();
+  expect(choice()).toBeVisible();
+  expect(choice()).not.toBeChecked();
+  expect(h.input()).toHaveValue("Keep this draft");
+  // A policy may hide the choice even with another person in the thread, and
+  // a check it hides is not sent.
+  fireEvent.click(choice());
+  expect(choice()).toBeChecked();
+  mode = "always";
+  update();
+  hidden();
+  await waitFor(() => expect(h.send()).toBeEnabled());
+  fireEvent.click(h.send());
+  const event = await published.promise;
+  expect(event.tags.filter(([name]) => name === "e")).toEqual([
+    ["e", root.id, "", "reply"],
+  ]);
+  expect(event.tags.filter(([name]) => name === "broadcast")).toEqual([]);
+});
+
 const heldReplies = [
   { name: "checked direct reply", subthread: false, broadcast: true },
   { name: "unchecked direct reply", subthread: false, broadcast: false },
@@ -22668,3 +23652,206 @@ it.each(["no history that way", "a rebound Back"])(
     expect(h.input()).toHaveValue(`@${second.name} `);
   },
 );
+
+describe("clearing a draft back to the agents Buzz tagged", () => {
+  const viewer = "e".repeat(64);
+  const own = (id: string) =>
+    editableMessage({
+      id: id.repeat(64),
+      authorId: viewer,
+      mentions: [first.pubkey],
+    });
+  const typeAfterTag = (h: ReturnType<typeof mount>, text: string) =>
+    act(() => {
+      h.input().focus();
+      h.input().setSelectionRange(7, 7);
+      h.commands().insertText(text);
+    });
+  /** A draft typed after a send, before the sent message lands. */
+  const sentThenTyped = () => {
+    const h = mount({}, undefined, viewer);
+    h.setProfiles(honeyAgent);
+    h.setRows([own("1")]);
+    typeAfterTag(h, "one");
+    h.submit();
+    typeAfterTag(h, "two");
+    h.setRows([own("1"), own("2")]);
+    return h;
+  };
+
+  it("undoes a clear of a saved draft reopened later", async () => {
+    const before = mount({}, undefined, viewer);
+    before.setProfiles(honeyAgent);
+    before.setRows([own("1")]);
+    typeAfterTag(before, "hi there");
+    act(() => before.input().blur());
+    before.unmount();
+    const h = mount({}, undefined, viewer);
+    h.setProfiles(honeyAgent);
+    h.setRows([own("1")]);
+    act(() => h.input().focus());
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Honey ");
+    act(() => h.input().undo(false));
+    expect(h.input()).toHaveValue("@Honey hi there");
+  });
+
+  it("undoes a clear of a draft typed before the last message landed", async () => {
+    const h = sentThenTyped();
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Honey ");
+    act(() => h.input().undo(false));
+    expect(h.input()).toHaveValue("@Honey two");
+  });
+
+  it("removes the kept agent with one Backspace after that clear", async () => {
+    const h = sentThenTyped();
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}{Backspace}");
+    expect(h.input()).toHaveValue("");
+  });
+
+  it.each([
+    ["handle", false],
+    ["identity link", true],
+  ])("tags a kept agent a pasted %s repeats once", async (_kind, link) => {
+    const h = mount();
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Robin" }],
+      ]),
+    );
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("hello");
+    });
+    await h.user.keyboard("{Control>}a{/Control}");
+    const honey = `[@Honey](${profileTarget(first.pubkey)})`;
+    const robin = `[@Robin](${profileTarget(second.pubkey)})`;
+    pasteText(h.input(), link ? `${honey} ask ${robin}` : "@Honey ask @Robin");
+    await waitFor(() =>
+      expect(h.commands().recipients?.map((person) => person.name)).toEqual([
+        "Honey",
+        "Robin",
+      ]),
+    );
+    expect(h.input()).toHaveValue("@Honey ask @Robin");
+  });
+
+  it("adds a resource after the agents", async () => {
+    const h = mount();
+    h.setProfiles(honeyAgent);
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("hello");
+    });
+    await h.user.keyboard("{Control>}a{/Control}");
+    act(() => {
+      expect(h.commands().insertResource(resource)).toBe(true);
+    });
+    expect(h.commands().recipients?.map((person) => person.name)).toEqual([
+      "Honey",
+    ]);
+    expect(h.input()).toHaveTextContent("Resource: Fix login");
+  });
+
+  it.each(["saves nothing", "takes one Backspace"])(
+    "a redone clear %s",
+    async (kind) => {
+      const h = mount({
+        threadRootId: "root",
+        threadSeed: editableMessage({ mentions: [first.pubkey] }),
+      });
+      h.setProfiles(honeyAgent);
+      typeAfterTag(h, "hello");
+      await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+      act(() => h.input().undo(false));
+      act(() => h.input().undo(true));
+      expect(h.input()).toHaveValue("@Honey ");
+      if (kind === "saves nothing") {
+        act(() => h.input().blur());
+        expect(readView("scope", "draft:channel:thread:root", "")).toEqual(
+          emptied,
+        );
+      } else {
+        await h.user.keyboard("{Backspace}");
+        expect(h.input()).toHaveValue("");
+      }
+    },
+  );
+
+  const beaDefault = () => {
+    const h = mount({
+      threadRootId: "channel-id",
+      threadSeed: startedSeed([first.pubkey]),
+    });
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    h.setWorkspaceDefault(second.pubkey);
+    act(() => {
+      h.input().focus();
+      h.input().setSelectionRange(5, 5);
+      h.commands().insertText("hi");
+    });
+    return h;
+  };
+  const clearAndUndo = async (
+    h: ReturnType<typeof mount>,
+    key: string,
+    saved: string,
+  ) => {
+    act(() => h.input().focus());
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    act(() => h.input().blur());
+    expect(h.input()).toHaveValue(saved || "@Bea ");
+    expect(mentionDraft(readView("scope", key, "")).text).toBe(saved);
+    act(() => {
+      h.input().focus();
+      h.input().undo(false);
+    });
+    expect(h.input().value).toMatch(/ hi$/);
+  };
+
+  it("keeps an agent as a draft once the workspace default moves on", async () => {
+    const h = beaDefault();
+    h.setWorkspaceDefault(first.pubkey);
+    expect(h.input()).toHaveValue("@Bea hi");
+    await clearAndUndo(h, "draft:channel:thread:channel-id", "@Bea ");
+  });
+
+  it("clears a reopened draft back to the workspace default", async () => {
+    const before = beaDefault();
+    act(() => before.input().blur());
+    before.remount();
+    expect(before.input()).toHaveValue("@Bea hi");
+    await clearAndUndo(before, "draft:channel:thread:channel-id", "");
+  });
+
+  it("keeps the agent as a draft once Remember is turned off", async () => {
+    const h = mount({
+      threadRootId: "root",
+      threadSeed: editableMessage({ mentions: [first.pubkey] }),
+    });
+    h.setProfiles(honeyAgent);
+    typeAfterTag(h, "hi");
+    setRememberAgentsPreference(false);
+    try {
+      await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+      act(() => h.input().blur());
+      expect(
+        mentionDraft(readView("scope", "draft:channel:thread:root", "")).text,
+      ).toBe("@Honey ");
+      act(() => {
+        h.input().focus();
+        h.input().undo(false);
+      });
+      expect(h.input()).toHaveValue("@Honey hi");
+    } finally {
+      setRememberAgentsPreference(true);
+    }
+  });
+});

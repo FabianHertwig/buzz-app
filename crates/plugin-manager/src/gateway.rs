@@ -35,6 +35,9 @@ pub const FIELDS: [&str; 8] = [
     "message_id",
     "thread_id",
 ];
+/// Context fields a descriptor may leave out. One it doesn't name is never
+/// sent, so a build adds one only once its gateway accepts the header.
+pub const OPTIONAL_FIELDS: [&str; 1] = ["trigger"];
 const PREFIX_LIMIT: usize = 4;
 /// The stable capability names an upstream may be configured for.
 /// `pi-databricks` is Pi's Databricks provider, apart from `pi`'s base.
@@ -385,16 +388,24 @@ fn protected(name: &str) -> bool {
     PROTECTED_EXACT.contains(&name) || PROTECTED_FAMILIES.iter().any(|f| name.starts_with(f))
 }
 
-/// The eight context header names: plain lowercase tokens, none protected,
-/// each distinct.
+/// The eight required context header names and any optional ones named:
+/// plain lowercase tokens, none protected, each distinct.
 fn headers(value: &Value) -> Result<BTreeMap<String, String>, Invalid> {
-    let names = value
-        .as_object()
-        .filter(|headers| exactly(headers, &FIELDS))
-        .ok_or(Invalid::HeaderName)?;
+    let object = value.as_object().ok_or(Invalid::HeaderName)?;
+    let fields: Vec<&str> = FIELDS
+        .into_iter()
+        .chain(
+            OPTIONAL_FIELDS
+                .into_iter()
+                .filter(|f| object.contains_key(*f)),
+        )
+        .collect();
+    if !exactly(object, &fields) {
+        return Err(Invalid::HeaderName);
+    }
     let mut headers = BTreeMap::new();
-    for field in FIELDS {
-        let name = names[field]
+    for field in fields.iter().copied() {
+        let name = object[field]
             .as_str()
             .filter(|name| token(name, 1))
             .ok_or(Invalid::HeaderName)?;
@@ -406,7 +417,7 @@ fn headers(value: &Value) -> Result<BTreeMap<String, String>, Invalid> {
     let mut distinct: Vec<&String> = headers.values().collect();
     distinct.sort();
     distinct.dedup();
-    if distinct.len() != FIELDS.len() {
+    if distinct.len() != fields.len() {
         return Err(Invalid::HeaderDuplicate);
     }
     Ok(headers)

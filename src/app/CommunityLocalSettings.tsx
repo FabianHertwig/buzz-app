@@ -27,10 +27,12 @@ export function CommunityLocalSettings({
   communities,
   community,
   viewer,
+  onUnsavedChange,
 }: {
   communities: Communities;
   community: Membership;
   viewer: string | undefined;
+  onUnsavedChange?: (dirty: boolean) => void;
 }) {
   const notify = useToastNotification();
   const { copied, copy, status } = useCopyFeedback();
@@ -85,6 +87,7 @@ export function CommunityLocalSettings({
         <DefaultLifetimeSettings scope={relayPartition(address, viewer)} />
       )}
       <CommunityRepositoriesSettings
+        onUnsavedChange={onUnsavedChange}
         communities={communities}
         community={community.id}
         viewer={viewer}

@@ -6,6 +6,7 @@ import type { PresenceActivity } from "../presence/activity";
 import type { Context } from "@deepseek-ai/cordis";
 import { createRelaySession, type RelaySession } from "./session";
 import { wakeGap } from "./wake-gap";
+import type { ShadowBadgeGates, ShadowReportRegistry } from "./activity-shadow";
 import type { QuietAgentRegistry } from "./quiet-agents";
 import { createHeadPersistence } from "./persistence";
 import { nativeChannelMedia, nativeMediaUrl } from "./native";
@@ -119,6 +120,10 @@ export function provideRelay(
   askAgain?: (relay: string) => Promise<void>,
   /** Conversations plugins made quiet for agents, read per session. */
   quietAgents?: QuietAgentRegistry,
+  /** Host-side registry collecting per-session unread shadow reports. */
+  shadowReports?: ShadowReportRegistry,
+  /** Notification gates matching `observeCommunityUnread` badge filtering. */
+  badgeGates?: ShadowBadgeGates,
 ) {
   let disposed = false;
   let generation = 0;
@@ -214,6 +219,11 @@ export function provideRelay(
           verifiedProfiles: savedVerifiedProfileAuthority(
             startup?.verifiedProfiles,
           ),
+          // What the relay last advertised, so saved channels whose roster a
+          // membership authority signs show before the connection.
+          ...(startup?.membershipAuthority === true
+            ? { membershipAuthority: true as const }
+            : {}),
           query: () =>
             Promise.reject(
               new ReadError(
@@ -428,6 +438,8 @@ export function provideRelay(
           const successor = createRelaySession(transport, {
             identityNames,
             ...(quietAgents ? { quietAgents } : {}),
+            ...(shadowReports ? { shadowReports } : {}),
+            ...(badgeGates ? { badgeGates } : {}),
             agentChoices,
             localAgents,
             ...(ownerMentionStore ? { ownerMentionStore } : {}),

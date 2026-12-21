@@ -45,7 +45,10 @@ import {
   type BestieMark,
 } from "../../app/shell/bestie-context";
 import { PageIcon } from "../../app/shell/PageIcon";
-import { orderPages, pagePresentation } from "../../app/shell/presentation";
+import {
+  orderSearchablePages,
+  pagePresentation,
+} from "../../app/shell/presentation";
 import {
   holdsLead,
   type JumpCandidate,
@@ -671,7 +674,7 @@ function sources(
         ).join(", ") || "Notes to self"
       : channel.name;
   return {
-    pages: orderPages(pages).map((page) => {
+    pages: orderSearchablePages(pages).map((page) => {
       const presented = presentPage(page, bestie);
       const about =
         presented.detail ??

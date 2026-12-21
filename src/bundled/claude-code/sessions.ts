@@ -18,13 +18,12 @@ import {
 } from "./claude";
 import type { AgentStore } from "../../features/agents/store";
 import type { GatewayBinding } from "../../features/agents/gateway/contract";
+import { PROCESS_LIMIT } from "../../features/host/service";
 
 /** A conversation's process stops after this long without a message or its
  * own activity, such as background work. */
 export const IDLE_MS = 15 * 60_000;
-/** How the host refuses a process when it runs all it allows, as the plugin
- * bridge rejects (`host_process.rs`). */
-export const PROCESS_LIMIT = "Too many processes are running";
+export { PROCESS_LIMIT };
 /** `spawn` that, at the host's process limit, asks `room` for a place and
  * tries again, while the process is still `wanted`. */
 export const withRoom =
@@ -659,6 +658,7 @@ export class AgentSessions {
     prompt: () => string | undefined | Promise<string | undefined>,
     signal?: AbortSignal,
     attribute?: Attribute,
+    current?: () => boolean,
   ): Promise<Settled> {
     if (this.disposed) return { ok: false, error: "Claude was stopped" };
     if (signal?.aborted) return { ok: false, error: message(signal.reason) };
@@ -669,6 +669,7 @@ export class AgentSessions {
     // stopped; one that spawns after the turn was given up is stopped at once.
     let spawned: ClaudeProcess | undefined;
     let over = false;
+    let preparingInput = false;
     try {
       const live = await abortable(
         this.start(
@@ -688,6 +689,7 @@ export class AgentSessions {
       live.process.conversation = key;
       live.process.onActivity = this.options.onChange;
       this.once.set(key, live);
+      preparingInput = true;
       const text = await abortable(Promise.resolve(prompt()), signal);
       if (text === undefined || this.disposed) return { ok: true };
       if (attribute)
@@ -698,12 +700,20 @@ export class AgentSessions {
             signal,
           )
         : "";
+      signal?.throwIfAborted();
+      if (current?.() === false) return { ok: true, undelivered: true };
+      preparingInput = false;
       return await abortable(
         live.process.send(note ? `${note}\n\n${text}` : text),
         signal,
       );
     } catch (error) {
-      if (signal?.aborted) return { ok: false, error: message(signal.reason) };
+      if (signal?.aborted)
+        return {
+          ok: false,
+          error: message(signal.reason),
+          ...(preparingInput && { undelivered: true }),
+        };
       console.warn("Claude could not start a one-off session", error);
       return { ok: false, error: "Claude could not start" };
     } finally {

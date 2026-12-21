@@ -2,8 +2,10 @@ import { setPluginEnabled } from "./plugin-settings.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import {
+  openExplorePlugins,
   openPage,
   openSettings,
+  pluginsPage,
   settingsDialog,
   settingsSections,
 } from "./navigation.mjs";
@@ -16,7 +18,10 @@ const composer = (page, name) =>
 const entry = (page) =>
   page.evaluate(() => history.state.buzzNavigationV1.entry);
 
-const providerTest = test.extend({ pluginFixtures: true });
+const providerTest = test.extend({
+  pluginFixtures: true,
+  enabledPlugins: ["fixture.provider"],
+});
 providerTest(
   "Settings provider closes before its parent and retires only its own return path",
   async ({ page, app }) => {
@@ -26,10 +31,6 @@ providerTest(
     await expect(composer(page, "Beta")).toBeVisible();
     const beta = await entry(page);
     await openSettings(page);
-    await settingsSections(page)
-      .getByRole("button", { name: "Manage plugins", exact: true })
-      .click();
-    await setPluginEnabled(page, "Provider fixture", true);
     await settingsSections(page)
       .getByRole("button", { name: "Agent setup", exact: true })
       .click();
@@ -83,15 +84,6 @@ providerTest(
   "Agents provider Back is reversible; Close skips its visit and returns to Agents",
   async ({ page, app }) => {
     await open(page, app);
-    await openSettings(page);
-    await settingsSections(page)
-      .getByRole("button", { name: "Manage plugins", exact: true })
-      .click();
-    await setPluginEnabled(page, "Provider fixture", true);
-    await settingsDialog(page)
-      .getByRole("button", { name: "Close Settings", exact: true })
-      .click();
-    await expect(settingsDialog(page)).toHaveCount(0);
     const alpha = await entry(page);
     await openPage(page, "Agents");
     const agents = await entry(page);
@@ -198,45 +190,91 @@ test("a collapsible sidebar yields to narrow drawer styles during resize", async
   await expect(navigation).toBeVisible();
 });
 
-test("a retired contributed Settings destination promptly reports the plugin turned off on Back", async ({
+test("category returns to the same place in All and one more Back leaves Plugins", async ({
   page,
   app,
 }) => {
   await open(page, app);
-  await openSettings(page);
-  const sections = settingsSections(page);
-  await sections
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
-  await setPluginEnabled(page, "GitHub", true);
-  const github = sections.getByRole("button", {
-    name: "GitHub",
-    exact: true,
-  });
-  await expect(github).toBeVisible();
-  await github.click();
-  await expect(github).toHaveAttribute("aria-current", "page");
-  await sections
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
-  await setPluginEnabled(page, "GitHub", false);
-  await expect(github).toHaveCount(0);
-  // The shell toolbar is inert behind the Settings modal; traverse history.
-  await page.goBack();
-  const card = page.getByRole("alert");
-  await expect(
-    card.getByRole("heading", {
-      name: "GitHub is turned off",
-      exact: true,
-    }),
-  ).toBeVisible({ timeout: 3000 });
-  await expect(
-    card.getByRole("button", { name: "Manage plugins", exact: true }),
-  ).toBeVisible();
-  await expect(
-    card.getByRole("button", { name: "Go to Messages" }),
-  ).toHaveCount(0);
+  for (const source of ["Explore", "link"]) {
+    if (source === "Explore") await openExplorePlugins(page);
+    else
+      await page.evaluate(() => {
+        const target = { version: 1, kind: "settings", section: "plugins" };
+        location.hash = `#buzz=${encodeURIComponent(JSON.stringify(target))}`;
+      });
+    const category = button(page, /^Engineering [0-9]+ plugins?$/);
+    for (const back of ["Go back", "Back"]) {
+      await category.scrollIntoViewIfNeeded();
+      await category.click();
+      await expect(button(page, "Back")).toBeVisible();
+      await button(page, back).click();
+      await expect(category).toBeInViewport();
+    }
+    await button(page, "Go back").click();
+    await expect(pluginsPage(page)).toBeHidden();
+  }
 });
+
+test.extend({ pluginFixtures: true })(
+  "Plugins preserves an unsaved page draft and restores focus after keyboard Back",
+  async ({ page, app }) => {
+    await open(page, app);
+    await openPage(page, "Legacy");
+    const draft = page.getByRole("textbox", { name: "Legacy page draft" });
+    await draft.fill("Keep my draft");
+    await openSettings(page);
+    await button(page, "Manage plugins").click();
+    await expect(
+      page.getByRole("region", { name: "Explore plugins" }),
+    ).toBeVisible();
+    await page.goBack();
+    await expect(settingsDialog(page)).toBeVisible();
+    await page.goBack();
+    await expect(draft).toHaveValue("Keep my draft");
+    await openExplorePlugins(page);
+    await button(page, "Search plugins").click();
+    await expect(
+      page.getByRole("searchbox", { name: "Search plugins" }),
+    ).toBeFocused();
+    await page.keyboard.press("ControlOrMeta+BracketLeft");
+    await expect(draft).toHaveValue("Keep my draft");
+    await expect(page.getByRole("main")).toBeFocused();
+  },
+);
+
+test.extend({ enabledPlugins: ["buzz.github"] })(
+  "a retired contributed Settings destination promptly reports the plugin turned off on Back",
+  async ({ page, app }) => {
+    await open(page, app);
+    await openSettings(page);
+    const sections = settingsSections(page);
+    const github = sections.getByRole("button", {
+      name: "GitHub",
+      exact: true,
+    });
+    await expect(github).toBeVisible();
+    await github.click();
+    await expect(github).toHaveAttribute("aria-current", "page");
+    await sections
+      .getByRole("button", { name: "Manage plugins", exact: true })
+      .click();
+    await setPluginEnabled(page, "GitHub", false);
+    await page.goBack();
+    const card = page.getByRole("alert");
+    await expect(
+      card.getByRole("heading", {
+        name: "GitHub is turned off",
+        exact: true,
+      }),
+    ).toBeVisible({ timeout: 3000 });
+    await expect(
+      card.getByRole("button", { name: "Manage plugins", exact: true }),
+    ).toBeVisible();
+    await expect(
+      card.getByRole("button", { name: "Go to Messages" }),
+    ).toHaveCount(0);
+  },
+);
 
 test("channel visits, toolbar, browser traversal and Settings sections share one history", async ({
   page,

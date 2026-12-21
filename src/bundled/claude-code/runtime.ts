@@ -593,6 +593,12 @@ export class ClaudeRuntime {
       throw new Error("Invalid saved Claude execution session");
     return value as { key: string; intent: "new" | "existing" };
   }
+  /** Keeps a remote runtime's session open across an update of its
+   * execution provider until `work` settles. */
+  private holding<T>(runtime: ClaudeRuntime, work: Promise<T>): Promise<T> {
+    runtime.target?.workingUntil(work);
+    return work;
+  }
   private async connection(
     agent: AgentKey,
     conversation: string,
@@ -1346,7 +1352,7 @@ export class ClaudeRuntime {
           if (!session?.id || session.pending) return;
           signal.throwIfAborted();
           const runtime = await this.connection(agent.key, key, signal);
-          await runtime.session(agent, place, action);
+          await this.holding(runtime, runtime.session(agent, place, action));
         },
       );
     }
@@ -1555,7 +1561,7 @@ export class ClaudeRuntime {
     const replyRoot =
       route?.parent ?? threadReference(event)?.rootId ?? event.id;
     await rememberCommunitySource(this.storage, agent.key, key, channel);
-    const admission = (deferred: boolean) =>
+    const admission = (deferred: boolean, requestSignal?: AbortSignal) =>
       delivery.prepareSession?.(
         {
           source: wake
@@ -1576,6 +1582,7 @@ export class ClaudeRuntime {
           },
         },
         deferred,
+        requestSignal,
       );
 
     let session = delivery.session;
@@ -1610,13 +1617,20 @@ export class ClaudeRuntime {
           const accepted = handover
             ? AbortSignal.any([lifetime, handover])
             : lifetime;
-          await runtime.run({
-            ...delivery,
-            routeConversation: async () => route,
-            ...(session ? { session } : {}),
-            ...(sessionContext ? { sessionContext } : {}),
-            signal: accepted,
-          });
+          await this.holding(
+            runtime,
+            runtime.run({
+              ...delivery,
+              workingUntil: (done) =>
+                delivery.workingUntil(
+                  this.holding(runtime, Promise.resolve(done)),
+                ),
+              routeConversation: async () => route,
+              ...(session ? { session } : {}),
+              ...(sessionContext ? { sessionContext } : {}),
+              signal: accepted,
+            }),
+          );
         },
       );
       if (handoff.deferred && !reserved) {
@@ -1644,6 +1658,11 @@ export class ClaudeRuntime {
         : prior && (same ? prior.handed : prior.settled);
     let delivered!: Promise<Settled>;
     let interrupted = false;
+    const admissionStop = new AbortController();
+    const cancel = () => {
+      interrupted = true;
+      admissionStop.abort(new Error("The owner stopped the request"));
+    };
     let submitted = false;
     // Keep an idle process available until delivery takes over.
     const arriving = entry.sessions.incoming(key);
@@ -1658,7 +1677,15 @@ export class ClaudeRuntime {
           return;
         }
         if (reserved || !deferred) signal.throwIfAborted();
-        const admitted = await admission(deferred);
+        let admitted: Awaited<ReturnType<typeof admission>>;
+        try {
+          admitted = await admission(deferred, admissionStop.signal);
+        } catch (error) {
+          if (!admissionStop.signal.aborted) throw error;
+          await wait;
+          delivered = Promise.resolve({ ok: true, stopped: true });
+          return;
+        }
         session = admitted?.session ?? session;
         sessionContext = admitted?.context ?? sessionContext;
         const turnContext = [sessionContext, route?.turnContext]
@@ -1842,7 +1869,7 @@ export class ClaudeRuntime {
         (!nextEffort || nextEffort === picks.effort),
       picks,
       cancel() {
-        interrupted = true;
+        cancel();
         prior?.cancel();
       },
       handed: handed.catch(() => undefined),
@@ -1861,12 +1888,17 @@ export class ClaudeRuntime {
       this.notify();
     });
     interruptible?.(() => {
-      interrupted = true;
+      cancel();
       return submitted ? entry.sessions.interrupt(key) : Promise.resolve();
     });
     // Deliveries keep their order: a later one waits on this handover, and
     // one with nothing to wait for is handed over before `run` returns.
     if (!wait && !handoff.deferred && !admittedDeferred) await handed;
+    // A background task can outlive the turn and still reply, so a draining
+    // remote session stays open until the session is idle.
+    this.target?.workingUntil(
+      done.catch(() => {}).then(() => entry.sessions.idle(key)),
+    );
     // The turn outlives `run`, which the host is told so it shows it as
     // working, and whether it failed signed out.
     workingUntil(
@@ -1968,9 +2000,9 @@ export class ClaudeRuntime {
       try {
         signal.throwIfAborted();
         const remote = await this.connection(agent.key, conversation, signal);
-        return await remote.runOnce(
-          { delivery, key, signal, prompt },
-          published,
+        return await this.holding(
+          remote,
+          remote.runOnce({ delivery, key, signal, prompt }, published),
         );
       } finally {
         if (!shared) {
@@ -2069,6 +2101,7 @@ export class ClaudeRuntime {
             prompt,
             signal,
             this.attribution(agent.key, delivery.gateway, "standalone", warned),
+            delivery.current,
           );
     this.notify();
     return done.finally(() => this.notify());
@@ -2465,6 +2498,8 @@ export class ClaudeRuntime {
         const client = () =>
           handle &&
           appClient(handle, {
+            attentionSession: conversation,
+            workspaceContext: conversation === COMMUNITY_SESSION ? {} : context,
             // Each message it posts carries its session's context size.
             contextTokens: () => contextTokens,
             // Its PreToolUse hook reviews every tool, Buzz's included.

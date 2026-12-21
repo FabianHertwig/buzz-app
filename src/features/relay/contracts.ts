@@ -1,6 +1,6 @@
 import type { ForwardSnapshot } from "./forwarded-message";
 import type { VerifiedProfile } from "./verified-profile";
-import type { ReadFilter } from "./events";
+import type { ReadFilter, RelayEvent } from "./events";
 import type { CustomEmoji } from "./emoji";
 import type { ReadOptions } from "./reader";
 import type { Delivery } from "./outbox";
@@ -66,6 +66,10 @@ export type ChannelSummary = Readonly<{
   archived?: true;
   /** Signed metadata cleanup interval in seconds; absent means ongoing or unknown. */
   ttlSeconds?: number;
+  /** Relay-signed archive deadline in Unix seconds, as of its last metadata
+   * write (creation, lifetime change, unarchive). Activity since moves the
+   * real deadline later without republishing this. */
+  ttlDeadline?: number;
   /** Exact members from the relay-signed roster; absent means unknown. */
   members?: readonly string[];
   /** Members the signed roster marks as owners. Offers lifecycle actions;
@@ -77,6 +81,10 @@ export type ChannelSummary = Readonly<{
   creator?: string;
   /** Relay-written creation time in Unix seconds; compare channel age with this. */
   createdAt?: number;
+  /** NIP-MA: the key that signs this channel's member list in place of the
+   * relay, from its relay-written metadata. Set only when the relay supports
+   * NIP-MA. Membership changes here are requests the authority decides. */
+  membershipAuthority?: string;
   /** Other DM members from the authorized roster; empty for a self-DM. */
   participants?: readonly string[];
 }>;
@@ -134,6 +142,8 @@ export type ChannelMessage = Readonly<{
   channelId: string;
   delivery?: Delivery | undefined;
   deliveryError?: string | undefined;
+  /** This send waits before publishing. Show delivery feedback on failure or uncertainty. */
+  deliveryNoticeOnError?: true | undefined;
   authorId: string;
   /** Actual signing key when relay attribution makes authorId a different identity. */
   signerId?: string | undefined;
@@ -441,6 +451,36 @@ export interface ChannelQueries {
     channelId: string,
     options?: ChannelReadOptions,
   ): Promise<boolean>;
+  /** NIP-MA: who signs this channel's roster, and whether that answer is
+   * final. `settled`: the signer the chain of signed lists reached, from
+   * which membership may be read. `transition`: the relay's metadata names
+   * another authority, or a read to catch up on a signed handoff or upgrade
+   * is owed or failed, so membership is unknown. `unknown`: no metadata yet.
+   * Off NIP-MA it is always the relay, settled. Local evidence; never reads. */
+  membership?(channelId: string):
+    | Readonly<{
+        signer: string;
+        status: "settled" | "transition" | "unknown";
+      }>
+    | undefined;
+  /** Applies signed channel metadata and rosters a read returned, as a scan
+   * does, so a decision then reads what discovery took. */
+  acceptDiscovery?(events: readonly RelayEvent[]): void;
+  /** The roster discovery holds for a channel: the newest it took, whoever
+   * signed it. What a decision reads after a response was applied. */
+  appliedRoster?(channelId: string): RelayEvent | undefined;
+  /** NIP-MA: a list an earlier step of its chain signed, which a newer list
+   * from another key replaced. It says who was listed then, not now. */
+  superseded?(event: RelayEvent): boolean;
+  /** NIP-MA: reads until each channel's `membership` is `settled`, or no
+   * further read moves it; check `membership` afterwards. Rejects when a read
+   * fails or is cancelled, which leaves the channel in transition. Resolves
+   * with, per channel a strong read covered, whether it succeeded: a read
+   * another caller started counts, and its failure is reported, not hidden. */
+  settleMembership?(
+    channelIds: readonly string[],
+    options?: ChannelReadOptions,
+  ): Promise<ReadonlyMap<string, "confirmed" | "failed">>;
   /** Lists a Solo chat this device is creating, as `pending`, until the
    * relay's signed metadata and roster for it arrive. It has no history to
    * read meanwhile. Local display and intent only; never saved. */

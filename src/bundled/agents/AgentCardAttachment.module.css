@@ -1,11 +1,49 @@
-/* One card in a message keeps the Agents page card's size; the card fills
-   its frame as it fills a grid track there. */
-.frame {
-  width: 14rem;
-  max-width: 100%;
+/* The rail's large slot sets the size, 15rem tall; the card fills it and never
+   grows, with its portrait beside its text. Its backdrop is the Marketplace
+   card's. */
+.large {
+  --profile-backdrop-mask: linear-gradient(to right, black, 25%, transparent);
+  --profile-backdrop-filter: blur(40px) saturate(4);
+  --profile-backdrop-scale: 2;
+  --profile-backdrop-opacity: 0.64;
+  /* Keep filtered artwork static so hover never recomposites the foreground. */
+  --profile-backdrop-duration: 0s;
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  width: 100%;
+  height: 100%;
+  padding: var(--space-6);
+  overflow: hidden;
+  border-radius: var(--radius-container);
+  background: var(--interaction-fill);
+}
+.large .portrait {
+  width: 8rem;
+  height: 8rem;
+}
+.text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.description {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
 }
 .picture {
   display: block;
-  max-width: min(100%, 20rem);
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
   border-radius: var(--radius-card);
 }

@@ -79,6 +79,8 @@ export const PREVIEW_LIMIT = 320;
 
 /** Characters of a note the Saved page shows before "…". */
 export const NOTE_LIMIT = 200;
+/** The longest note a save may write, from the form or an agent. */
+export const NOTE_MAX_LENGTH = 4096;
 
 /** A note cut to `NOTE_LIMIT` characters, whole code points, with "…" when
  * cut. */
@@ -166,6 +168,30 @@ export function completedItems(reminders: readonly Reminder[]) {
       seen.add(message);
       return true;
     });
+}
+
+/** The closed records behind the Completed rows `rowIds` names. A row shows
+ * only its message's newest close, so deleting the row also deletes the older
+ * closes of that message, which would otherwise take its place. A note-only
+ * row is its own record. */
+export function closedRecordIds(
+  reminders: readonly Reminder[],
+  rowIds: readonly string[],
+) {
+  const rows = new Set(rowIds);
+  const messages = new Set<string>();
+  for (const reminder of reminders)
+    if (rows.has(reminder.id) && closed(reminder) && reminder.target)
+      messages.add(reminder.target.eventId);
+  return reminders
+    .filter(
+      (reminder) =>
+        closed(reminder) &&
+        (rows.has(reminder.id) ||
+          (reminder.target !== undefined &&
+            messages.has(reminder.target.eventId))),
+    )
+    .map((reminder) => reminder.id);
 }
 
 /** How many items each filter shows. */

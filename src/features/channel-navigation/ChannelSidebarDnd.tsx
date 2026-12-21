@@ -38,7 +38,14 @@ import { ROW_CLICK_SLOP } from "./pressed-row-click";
 const Writable = createContext(false);
 
 // Group gaps target the neighbour whose insertion edge lies in that same gap.
-export const sidebarCollisions: CollisionDetection = (args) => {
+export const sidebarCollisions: CollisionDetection = (all) => {
+  // Cards behind an open See all page are inert: nothing lands there unseen.
+  const args = {
+    ...all,
+    droppableContainers: all.droppableContainers.filter(
+      ({ node }) => !node.current?.closest("[inert]"),
+    ),
+  };
   if (!args.active.data.current?.group)
     return pointerWithin({
       ...args,
@@ -157,12 +164,15 @@ export function ChannelSidebarDnd({
   writable,
   onMove,
   onReorder,
+  onDraggingChange,
   overlay,
   children,
 }: {
   writable: boolean;
   onMove: (channelId: string, sectionKey: string) => void;
   onReorder: (sectionKey: string, overKey: string) => void;
+  /** A row or card drag started (true) or ended (false). */
+  onDraggingChange?: ((dragging: boolean) => void) | undefined;
   overlay: (id: string, group: boolean) => ReactNode;
   children: ReactNode;
 }) {
@@ -183,17 +193,22 @@ export function ChannelSidebarDnd({
       autoScroll={{ threshold: { x: 0, y: 0.15 }, acceleration: 20 }}
       // The sidebar's own status is its loading notice; drag announcements live outside it.
       accessibility={{ container: document.body }}
-      onDragStart={({ active }) =>
+      onDragStart={({ active }) => {
         setDragging({
           id: String(active.id),
           group: !!active.data.current?.group,
           headerless: !!active.data.current?.headerless,
           unpadded: !!active.data.current?.unpadded,
-        })
-      }
-      onDragCancel={() => setDragging(undefined)}
+        });
+        onDraggingChange?.(true);
+      }}
+      onDragCancel={() => {
+        setDragging(undefined);
+        onDraggingChange?.(false);
+      }}
       onDragEnd={({ active, over }) => {
         setDragging(undefined);
+        onDraggingChange?.(false);
         if (!over) return;
         if (active.data.current?.group) {
           if (over.id !== active.id)
@@ -249,7 +264,11 @@ const headerOf = (id: string) => {
   );
   // A headerless body may hold a summary of its own.
   if (card?.hasAttribute("data-sidebar-headerless")) return card;
-  return card?.querySelector<HTMLElement>("summary") ?? card;
+  return (
+    card?.querySelector<HTMLElement>(
+      "summary, [data-sidebar-static-heading]",
+    ) ?? card
+  );
 };
 
 /**

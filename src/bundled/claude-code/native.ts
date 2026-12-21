@@ -146,6 +146,13 @@ export function claudeNative(host: NativeHost) {
     /** Bytes `start` to `end` of `path`, fewer at its end. */
     readPage: async (path: string, cwd: string, start: number, end: number) =>
       (await host.readFilePage(await under(cwd, path), start, end)).bytes,
+    readVerifiedPage: async (
+      path: string,
+      cwd: string,
+      start: number,
+      end: number,
+      prefix: string,
+    ) => host.readFilePage(await under(cwd, path), start, end, prefix),
     /** The `.jsonl` files under `cwd`, by path from it, with their
      * modification times; none for a folder not there yet, which this never
      * creates. */

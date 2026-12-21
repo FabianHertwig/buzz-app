@@ -5,6 +5,7 @@ import { AlarmIcon } from "../../shared/design-system/icons/index";
 import {
   MenuIcon,
   MenuItem,
+  MenuSeparator,
   MenuSubmenu,
   MenuSubmenuPopup,
   MenuSubmenuTrigger,
@@ -19,36 +20,75 @@ import {
   presetHint,
   savedForMessages,
 } from "./model";
+import { ItemEditor } from "./ItemEditor";
 import { createFor, savingMessage } from "./saving";
 
-/** Gives the message's item the due time: one saved already, one done or
+/** A due time, with a note. */
+type MessageChange = Readonly<{
+  notBefore: number;
+  note?: string;
+}>;
+
+/** Gives the message's item the change: one saved already, one done or
  * dismissed before (reopened in one write), or one whose save is still
  * landing. Otherwise saves a new item. Read at choice time, since the menu may
  * have opened before a save landed. */
-async function remindAt(
+async function changeForMessage(
   reminders: Reminders,
   message: ChannelMessage,
-  notBefore: number,
+  change: MessageChange,
   onSaved: ((id: string) => void) | undefined,
 ) {
+  const { notBefore, note } = change;
+  const update = (id: string) =>
+    note === undefined
+      ? reminders.snooze(id, notBefore)
+      : reminders.edit(id, { notBefore, note });
   const state = reminders.snapshot();
   const saved = savedForMessages(state).get(message.id);
   const closed = closedForMessage(state, message.id);
   const landing = savingMessage(reminders, message.id);
-  if (saved?.length)
-    await Promise.all(saved.map(({ id }) => reminders.snooze(id, notBefore)));
+  if (saved?.length) await Promise.all(saved.map(({ id }) => update(id)));
   else if (closed) {
-    await reminders.snooze(closed.id, notBefore);
+    await update(closed.id);
     if (closed.label === undefined) onSaved?.(closed.id);
   }
   // The label that save asked for still lands on it.
-  else if (landing) await reminders.snooze(await landing, notBefore);
+  else if (landing) await update(await landing);
   else {
     const id = await createFor(reminders, message.id, () =>
-      reminders.create(messageTarget(message), notBefore),
+      reminders.create(messageTarget(message), notBefore, note),
     );
     onSaved?.(id);
   }
+}
+
+/** The editor for a message's item, opening on its values. */
+export function RemindEditor({
+  message,
+  session,
+  onSaved,
+  close,
+}: {
+  message: ChannelMessage;
+  session: RelaySession;
+  onSaved?: (id: string) => void;
+  close(): void;
+}) {
+  const reminders = session.reminders;
+  if (!reminders) return null;
+  const state = reminders.snapshot();
+  const item =
+    savedForMessages(state).get(message.id)?.[0] ??
+    closedForMessage(state, message.id);
+  return (
+    <ItemEditor
+      notBefore={item?.status === "pending" ? item.notBefore : undefined}
+      note={item?.note}
+      save={(change) => changeForMessage(reminders, message, change, onSaved)}
+      close={close}
+    />
+  );
 }
 
 /** "Remind me" for one message: a submenu of preset times, saved on choice. */
@@ -56,11 +96,15 @@ export function RemindMenu({
   message,
   session,
   onSaved,
+  openPopover,
 }: {
   message: ChannelMessage;
   session: RelaySession;
   /** Runs after a save lands with no label, new or reopened, with its id. */
   onSaved?: (id: string) => void;
+  /** Opens the editor beside the item that asked; without it there is no
+   * "Add a note or custom time…". */
+  openPopover?: ((from: Element) => void) | undefined;
 }) {
   const notify = useToastNotification();
   const reminders = session.reminders;
@@ -68,7 +112,7 @@ export function RemindMenu({
   const now = nowSeconds();
   const remind = (at: number) => {
     // The menu closes on choice, so a toast reports the outcome.
-    void remindAt(reminders, message, at, onSaved).then(
+    void changeForMessage(reminders, message, { notBefore: at }, onSaved).then(
       () =>
         notify(`Reminder set for ${presetHint(at, nowSeconds())}`, "success"),
       () => notify("The reminder could not be saved. Try again.", "error"),
@@ -96,6 +140,14 @@ export function RemindMenu({
             </MenuItem>
           );
         })}
+        {openPopover && (
+          <>
+            <MenuSeparator />
+            <MenuItem onClick={(event) => openPopover(event.currentTarget)}>
+              Add a note or custom time…
+            </MenuItem>
+          </>
+        )}
       </MenuSubmenuPopup>
     </MenuSubmenu>
   );

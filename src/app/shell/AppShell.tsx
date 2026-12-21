@@ -334,24 +334,10 @@ function AppShellContent({
     pluginPins,
     allPlugins,
   ]);
-  return (
-    <div
-      data-shell-tone={tone}
-      className="shell-background flex h-dvh min-h-0 flex-col overflow-hidden text-ink"
-    >
-      {backdrop}
-      {/* biome-ignore lint/a11y/useValidAnchor: A skip link navigates to a real fragment; enhance focus without replacing the app route hash. */}
-      <a
-        href="#main-content"
-        onClick={(event) => {
-          // Focus intent is not a navigation visit and must not replace the route hash.
-          event.preventDefault();
-          document.getElementById("main-content")?.focus();
-        }}
-        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded-lg focus:bg-surface focus:p-3"
-      >
-        Skip to content
-      </a>
+  // The header's chrome follows its own inputs, not each visit the shell
+  // renders for: a channel switch changes only the page and the sidebar.
+  const chrome = useMemo(
+    () => (
       <header
         ref={header}
         data-integrated-window-controls={
@@ -452,6 +438,62 @@ function AppShellContent({
           </div>
         </div>
       </header>
+    ),
+    [
+      hasNavigation,
+      collapsibleSidebar,
+      narrow,
+      toggleLabel,
+      visibleSidebar,
+      navigationService,
+      navigationToolbar,
+      toolbarRoom,
+      pages,
+      onSelect,
+      searchServices,
+      launchers,
+      communities,
+      communityUnreads,
+      invite,
+      joinVisit,
+      onJoin,
+      joinReports,
+      onInviteClose,
+      settingsCards,
+      federatedIdentity,
+      onCommunitySelect,
+      onOpenTarget,
+      switcherOpen,
+      accountActions,
+      selected,
+      settingsOpen,
+      appearance,
+      pluginRecommendations,
+    ],
+  );
+  const creation = useMemo(
+    () => creationAction?.(creationOpen, setCreationOpen, creationContainer),
+    [creationAction, creationOpen, creationContainer],
+  );
+  return (
+    <div
+      data-shell-tone={tone}
+      className="shell-background flex h-dvh min-h-0 flex-col overflow-hidden text-ink"
+    >
+      {backdrop}
+      {/* biome-ignore lint/a11y/useValidAnchor: A skip link navigates to a real fragment; enhance focus without replacing the app route hash. */}
+      <a
+        href="#main-content"
+        onClick={(event) => {
+          // Focus intent is not a navigation visit and must not replace the route hash.
+          event.preventDefault();
+          document.getElementById("main-content")?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded-lg focus:bg-surface focus:p-3"
+      >
+        Skip to content
+      </a>
+      {chrome}
 
       <div className="shell-workspace">
         <div
@@ -523,7 +565,7 @@ function AppShellContent({
           </div>
         </div>
       </div>
-      {creationAction?.(creationOpen, setCreationOpen, creationContainer)}
+      {creation}
       {searchServices && (
         <>
           <MarkAllReadShortcut

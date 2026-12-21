@@ -54,6 +54,7 @@ import {
   type ReadStateStorage,
   type UnreadJournal,
 } from "./read-state-storage";
+import type { TimingSamples } from "./timing-samples";
 import {
   LARGE_READ_DEADLINE_MS,
   type Priority,
@@ -386,6 +387,7 @@ export function createReadState({
   debounceMs = 5000,
   broadcastName,
   floor = () => now() - READ_RETENTION_SECONDS,
+  publishTiming,
 }: {
   viewer: string;
   reader: RelayReader;
@@ -398,6 +400,9 @@ export function createReadState({
   broadcastName?: string | undefined;
   /** Every message at or before this time counts as read. */
   floor?: (() => number) | undefined;
+  /** Publish-to-readback durations of confirmed sends, for shadow
+   * diagnostics; local storage writes stay outside them. */
+  publishTiming?: TimingSamples | undefined;
 }) {
   let closed = false;
   const lifetime = new AbortController();
@@ -1901,6 +1906,7 @@ export function createReadState({
     }
     // An automatic resend keeps showing the refusal until a send is accepted.
     if (!notSent) health({ status: "pending", error: undefined });
+    const publishStartedAt = publishTiming?.start();
     let expired = false;
     try {
       await host.publish(pending.event, signal);
@@ -1933,6 +1939,7 @@ export function createReadState({
       ],
       { signal, priority: "background", fresh: true },
     );
+    const publishMs = publishTiming?.since(publishStartedAt);
     await ingest(events, signal);
     const own = slots.get(coordinate);
     const payload = (await decode([pending.event], signal))[0]?.parsed;
@@ -1963,6 +1970,8 @@ export function createReadState({
       });
       return;
     }
+    // A refused retry found an earlier send: not this send's round trip.
+    if (!expired) publishTiming?.add(publishMs);
     const saved = await save((current) => {
       if (current.pending?.event.id !== pending.event.id) return current;
       const { pending: _pending, ...rest } = current;
@@ -2042,6 +2051,31 @@ export function createReadState({
     /** Markers may be missing: a snapshot read is still owed. */
     owed: () => observationOwed,
     state: () => state,
+    /** Whether merged NIP-RS state holds a frontier for this scope from
+     * another installation that is strictly newer than any frontier this
+     * installation advanced (`journal.own` / `journal.reserve`). */
+    hasRemoteOnlyFrontier(channelId: string, rootId?: string): boolean {
+      const keys = rootId
+        ? [`thread:${rootId}`, `thread-activity:${rootId}`, channelId]
+        : [channelId, `activity:${channelId}`];
+      const maxOf = (
+        ...maps: readonly (Readonly<Record<string, number>> | undefined)[]
+      ) => {
+        let best: number | undefined;
+        for (const map of maps) {
+          for (const key of keys) {
+            const val = ownValue(map, key);
+            if (val !== undefined && (best === undefined || val > best))
+              best = val;
+          }
+        }
+        return best;
+      };
+      const merged = maxOf(state.frontiers);
+      if (merged === undefined) return false;
+      const mine = maxOf(journal?.own, journal?.reserve);
+      return mine === undefined || merged > mine;
+    },
     localUnread: (key: string) => ownValue(journal?.localUnread, key),
     localUnreadKeys: () => Object.keys(journal?.localUnread ?? {}),
     /** A mark's saved covering context, while it is still the saved mark. */

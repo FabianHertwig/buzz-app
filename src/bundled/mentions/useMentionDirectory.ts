@@ -1,14 +1,26 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { ComposerSession } from "../../features/messages/composer-session";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { matchPerson } from "../../features/search/person-match";
-import { searchedNames } from "../../features/profiles/useVerifiedNames";
+import {
+  namesPending,
+  searchedNames,
+  useNamesRevision,
+} from "../../features/profiles/useVerifiedNames";
 import {
   prefixSearchable,
   searchDebounce,
   searchable,
 } from "../../shared/search-debounce";
 import { typedPublicKey } from "../../shared/identity/public-key";
+import { foldProfiles } from "../../features/relay/profiles";
+import { newer, type EventData } from "../../features/relay/events";
 
 type Person = Awaited<
   ReturnType<ComposerSession["directMessages"]["people"]>
@@ -53,7 +65,8 @@ function remember(session: ComposerSession, query: string, page: Page) {
  * it is a plain profile read, not a name search, and once complete (a
  * community with fewer than 15 profiles) it is a prefix of every query, so it
  * would answer each name search for the session and hide a member who joins
- * or renames after it.
+ * or renames after it. A page whose verified names are pending or expired
+ * would filter by names that may have changed, so it does not derive either.
  */
 function prefixPage(session: ComposerSession, query: string) {
   const queries = pages.get(session);
@@ -68,13 +81,59 @@ function prefixPage(session: ComposerSession, query: string) {
       (!best || key.length > best[0].length)
     )
       best = [key, page];
-  return best?.[1];
+  return best && !namesPending(session, best[1].people) ? best[1] : undefined;
+}
+/** Directory rows named by the session's profile event when it is newer,
+ * in relay order, than the kind:0 the row was read from: a cached page keeps
+ * the names it was read with. */
+export function withCurrentHandles<
+  T extends {
+    pubkey: string;
+    name: string;
+    username?: string | undefined;
+    profileEvent?: Pick<EventData, "created_at" | "id">;
+  },
+>(session: ComposerSession, people: readonly T[]): readonly T[] {
+  let changed = false;
+  const current = people.map((person) => {
+    const event = session.profiles.event?.(person.pubkey);
+    const profile =
+      event &&
+      newer(person.profileEvent, event) === event &&
+      foldProfiles([event]).get(person.pubkey);
+    if (!profile) return person;
+    changed = true;
+    const { username: _removed, ...rest } = person;
+    return {
+      ...rest,
+      name: profile.name,
+      ...(profile.username ? { username: profile.username } : {}),
+    } as T;
+  });
+  return changed ? current : people;
+}
+/** The ids of the profile events behind `people`, so a caller of
+ * {@link withCurrentHandles} redraws when one changes even while a verified
+ * name keeps the shared snapshot the same. */
+export function useProfileEvents(
+  session: ComposerSession,
+  people: readonly { pubkey: string }[],
+  watch: boolean,
+) {
+  return useSyncExternalStore(
+    watch ? session.profiles.subscribe : subscribeNone,
+    () =>
+      people
+        .map(({ pubkey }) => session.profiles.event?.(pubkey)?.id ?? "")
+        .join(),
+  );
 }
 /** The page for `query` read out of a complete page for its prefix: the
  * people still matching it by a name the relay searches, so refining `fake`
- * to `fake n` keeps someone verified as Fake Name. */
+ * to `fake n` keeps someone verified as Fake Name, or by the names of a newer
+ * profile event. */
 const derive = (session: ComposerSession, page: Page, query: string): Page => ({
-  people: page.people.filter((person) =>
+  people: withCurrentHandles(session, page.people).filter((person) =>
     searchedNames(session.profiles, person).some((name) =>
       matchPerson(name, query),
     ),
@@ -101,6 +160,7 @@ function settle(session: ComposerSession, lifetime: string, page: Page) {
 // cannot match anyone. Re-entering the same query searches afresh.
 const exhausted = new WeakMap<ComposerSession, string>();
 const refutedPage: Page = { people: empty, more: false };
+const subscribeNone = () => () => {};
 
 /**
  * The first page for `query`: the shared cache, a complete cached page for a
@@ -188,12 +248,16 @@ export function useMentionDirectory(
   const exact = active ? cached(session, query) : undefined;
   // Like the refuted shortcut, a prefix page serves only until a retry asks
   // for a fresh read. Its identity keys the derived page, so the result is
-  // stable across renders until another read lands in the cache.
+  // stable across renders until another read lands in the cache or a name it
+  // filtered by changes.
   const source =
     active && !exact && attempt === 0 ? prefixPage(session, query) : undefined;
+  const names = useNamesRevision(session.profiles);
+  const events = useProfileEvents(session, source?.people ?? empty, !!source);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: changed names and profile events refilter the page.
   const derived = useMemo(
     () => (source ? derive(session, source, query) : undefined),
-    [session, source, query],
+    [session, source, query, names, events],
   );
   const hit = active
     ? (exact ?? own?.page ?? derived ?? (refuted ? refutedPage : undefined))

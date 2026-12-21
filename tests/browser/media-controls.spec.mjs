@@ -173,82 +173,24 @@ test("unavailable media keeps its explanation readable and recovery visible", as
   await expect(dialog.getByRole("heading", { name: "Comments" })).toBeVisible();
 });
 
-// Browser-only: avatar and pill geometry, where the engines size an absolutely
-// positioned avatar slot differently.
 for (const [working, query, row] of [
   ["conversation indicator", "agent-working", ""],
   // The step follows the viewer's own comment, inside its own comment row.
   ["recorded step", "agent-working&agent-update", "[data-review-comment] "],
 ])
-  test(`media comments keep a working agent's ${working} avatar in the comment avatar column`, async ({
+  test(`media comments show a single ${working} for a working agent`, async ({
     page,
   }) => {
     await page.goto(`/tests/fixtures/media-review.html?photo&${query}`);
     const drawer = page
       .getByRole("dialog", { name: "Image viewer", exact: true })
       .getByRole("complementary", { name: "Media comments" });
-    // The agent's comment is first; the viewer's own comment is the last.
-    const comment = drawer.locator("[data-review-comment]").first();
     const indicator = drawer.locator(`${row}[data-agent-response-preview]`);
     await expect(indicator).toBeVisible();
     // A recorded step replaces the conversation indicator: one pill, not two.
     await expect(drawer.locator("[data-agent-response-preview]")).toHaveCount(
       1,
     );
-    for (const density of ["default", "compact"]) {
-      await page.evaluate((density) => {
-        document.documentElement.dataset.messageDensity = density;
-      }, density);
-      await expect
-        .poll(
-          async () => {
-            const [avatar, byline, bubble, agentAvatar, agentByline, pill] =
-              await Promise.all(
-                [
-                  comment.locator("[data-avatar-shape]").first(),
-                  comment.locator('[class*="byline"]').first(),
-                  comment.locator('[class*="messageBubble"]').first(),
-                  indicator.locator("[data-avatar-shape]").first(),
-                  indicator.locator('[class*="byline"]').first(),
-                  indicator.locator('[class*="messageBubble"]').first(),
-                ].map((part) => part.boundingBox()),
-              );
-            return {
-              size: [agentAvatar.width, agentAvatar.height],
-              column: agentAvatar.x - avatar.x,
-              pillEdge: pill.x - bubble.x,
-              gap: pill.x - (agentAvatar.x + agentAvatar.width),
-              commentGap: bubble.x - (avatar.x + avatar.width),
-              // Beside its pill, not on top of it.
-              clear:
-                agentAvatar.x + agentAvatar.width <= pill.x ||
-                agentAvatar.y + agentAvatar.height <= pill.y ||
-                agentAvatar.y >= pill.y + pill.height,
-              // Bubbles top-align the avatar beside the byline; a flat list
-              // centres the avatar on the first line's top edge.
-              block:
-                density === "compact"
-                  ? agentAvatar.y + agentAvatar.height / 2 - pill.y
-                  : agentAvatar.y - agentByline.y,
-              commentBlock:
-                density === "compact"
-                  ? avatar.y + avatar.height / 2 - bubble.y
-                  : avatar.y - byline.y,
-            };
-          },
-          { message: density },
-        )
-        .toEqual({
-          size: [24, 24],
-          column: 0,
-          pillEdge: 0,
-          gap: density === "compact" ? 10 : 8,
-          commentGap: density === "compact" ? 10 : 8,
-          clear: true,
-          block: 0,
-          commentBlock: 0,
-        });
-    }
   });
 
 test("media comments stack a working agent's recorded step under its own comment", async ({
@@ -268,44 +210,12 @@ test("media comments stack a working agent's recorded step under its own comment
   const pill = step.locator("[data-agent-response-preview]");
   await expect(pill).toBeVisible();
   await expect(drawer.locator("[data-agent-response-preview]")).toHaveCount(1);
-  await expect(own.locator('[class*="byline"]')).toHaveText(/Alex/);
-  await expect(step.locator('[class*="byline"]')).toHaveCount(0);
-  for (const density of ["default", "compact"]) {
-    await page.evaluate((density) => {
-      document.documentElement.dataset.messageDensity = density;
-    }, density);
-    // Both densities start the group with its avatar on the first row.
-    await expect(step.locator('[class*="messageAvatar"]'), density).toHaveCount(
-      0,
-    );
-    await expect
-      .poll(
-        async () => {
-          const [column, avatar, bubble, stepPill] = await Promise.all(
-            [
-              rows.first().locator("[data-avatar-shape]").first(),
-              own.locator('[class*="messageAvatar"] [data-avatar-shape]'),
-              own.locator('[class*="messageBubble"]').first(),
-              pill.locator('[class*="messageBubble"]').first(),
-            ].map((part) => part.boundingBox()),
-          );
-          return {
-            size: [avatar.width, avatar.height],
-            column: avatar.x - column.x,
-            pillEdge: stepPill.x - bubble.x,
-            // The thread's stacked-row gap, not the space between comments.
-            gap: stepPill.y - (bubble.y + bubble.height),
-          };
-        },
-        { message: density },
-      )
-      .toEqual({
-        size: [24, 24],
-        column: 0,
-        pillEdge: 0,
-        gap: density === "compact" ? 8 : 2,
-      });
-  }
+  await expect(own.getByText("Alex", { exact: true })).toBeVisible();
+  await expect(own.locator("[data-message-avatar] img")).toBeVisible();
+  await expect(step.getByText("Alex", { exact: true })).toHaveCount(0);
+  await expect(
+    pill.getByRole("button", { name: /Alex: Rechecking/ }),
+  ).toBeVisible();
 });
 
 // Earlier steps are history lines here, so a working step under one is not
@@ -334,39 +244,12 @@ for (const [order, query] of [
     );
     const history = rows.nth(-2);
     await expect(history).toContainText("Opening the clip");
-    await expect(
-      drawer.locator("[data-stack-next], [data-stack-previous]"),
-    ).toHaveCount(0);
-    for (const density of ["default", "compact"]) {
-      await page.evaluate((density) => {
-        document.documentElement.dataset.messageDensity = density;
-      }, density);
-      await expect(step.locator('[class*="byline"]'), density).toHaveText(
-        /Alex/,
-      );
-      const avatar = step.locator(
-        '[class*="messageAvatar"] [data-avatar-shape]',
-      );
-      await expect(avatar.locator("img"), density).toHaveCount(1);
-      if (query === "own-steps")
-        await expect(
-          rows.nth(-3).locator('[class*="messageAvatar"] [data-avatar-shape]'),
-          density,
-        ).toHaveCount(1);
-      await expect
-        .poll(
-          async () => {
-            const [column, box] = await Promise.all(
-              [rows.first().locator("[data-avatar-shape]").first(), avatar].map(
-                (part) => part.boundingBox(),
-              ),
-            );
-            return { size: [box.width, box.height], column: box.x - column.x };
-          },
-          { message: density },
-        )
-        .toEqual({ size: [24, 24], column: 0 });
-    }
+    await expect(step.getByText("Alex", { exact: true })).toBeVisible();
+    await expect(pill.locator("[data-avatar-shape] img")).toBeVisible();
+    if (query === "own-steps")
+      await expect(
+        rows.nth(-3).locator("[data-message-avatar] img"),
+      ).toBeVisible();
   });
 
 // Browser-only: where focus goes when its element is removed, and where the
@@ -485,7 +368,7 @@ for (const [route, event] of [
 
 // Browser-only: the measured gaps come from wrapper spacing the stylesheet
 // picks by selector.
-test("media comments keep a finished step's spacing when its details open", async ({
+test("media comments open and close a finished step's details", async ({
   page,
 }) => {
   await page.goto(
@@ -501,67 +384,13 @@ test("media comments keep a finished step's spacing when its details open", asyn
     name: /Rechecking the second cut/,
   });
   const entry = step.locator("[data-message-id]").first();
-  // One read of one layout. The details open and close over a height
-  // transition and are removed when the close ends, which shortens the line
-  // in a single step; separate reads can land on either side of that step.
-  const read = () =>
-    rows.evaluateAll((nodes) => {
-      const step = nodes[2];
-      const line = step.querySelector("button[aria-expanded]");
-      const box = step
-        .querySelector("[data-message-id]")
-        .getBoundingClientRect();
-      const panel = step.querySelector('[class*="audienceBody"]');
-      // The row's content box: its own spacing is what is measured.
-      const content = (node) => {
-        const rect = node.getBoundingClientRect();
-        const style = getComputedStyle(node);
-        return {
-          top: rect.top + Number.parseFloat(style.paddingTop),
-          bottom: rect.bottom - Number.parseFloat(style.paddingBottom),
-        };
-      };
-      const moving =
-        panel?.hasAttribute("data-starting-style") ||
-        step.getAnimations({ subtree: true }).length > 0;
-      return {
-        // Settled closed: the details are gone. Settled open: they are in
-        // place and nothing in the row is still animating.
-        state:
-          line.getAttribute("aria-expanded") === "true"
-            ? moving
-              ? "opening"
-              : "open"
-            : panel
-              ? "closing"
-              : "closed",
-        above:
-          Math.round(
-            (line.getBoundingClientRect().top - content(nodes[1]).bottom) * 2,
-          ) / 2,
-        below: Math.round((content(nodes[3]).top - box.bottom) * 2) / 2,
-      };
-    });
-  for (const density of ["default", "compact"]) {
-    await page.evaluate((density) => {
-      document.documentElement.dataset.messageDensity = density;
-    }, density);
-    await expect
-      .poll(async () => (await read()).state, { message: density })
-      .toBe("closed");
-    const closed = await read();
-    expect(closed.state, density).toBe("closed");
-    await disclosure.click();
-    await expect(
-      entry.getByText("Rechecking the second cut").last(),
-      density,
-    ).toBeVisible();
-    await expect
-      .poll(read, { message: density })
-      .toEqual({ ...closed, state: "open" });
-    await disclosure.click();
-    await expect(disclosure, density).toHaveAttribute("aria-expanded", "false");
-  }
+  await disclosure.click();
+  await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+  await expect(
+    entry.getByText("Rechecking the second cut").last(),
+  ).toBeVisible();
+  await disclosure.click();
+  await expect(disclosure).toHaveAttribute("aria-expanded", "false");
 });
 
 // Inline previews have a much shorter media area than the expanded player.

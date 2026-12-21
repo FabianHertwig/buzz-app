@@ -26,6 +26,7 @@ import {
   readPullFileViews,
   setPullFileViewed,
 } from "./file-review";
+import { diffFileHash, type DiffLines } from "./pull-diff-link";
 import { readable } from "./object";
 import styles from "./GitHub.module.css";
 
@@ -108,6 +109,20 @@ function describeFile(content: string, index: number) {
 
 type Review = { gh: GitHubCli; id: string };
 
+function toSelectedLines(lines: DiffLines | undefined) {
+  if (!lines) return undefined;
+  return {
+    start: lines.start.line,
+    side:
+      lines.start.side === "L"
+        ? ("deletions" as const)
+        : ("additions" as const),
+    end: lines.end.line,
+    endSide:
+      lines.end.side === "L" ? ("deletions" as const) : ("additions" as const),
+  };
+}
+
 function PullFile({
   file,
   viewed,
@@ -115,6 +130,8 @@ function PullFile({
   refresh,
   changeViewed,
   visible,
+  focused = false,
+  selectedLines,
 }: {
   file: ReturnType<typeof describeFile>;
   viewed: boolean | undefined;
@@ -122,13 +139,29 @@ function PullFile({
   refresh: (() => unknown) | undefined;
   changeViewed: ((viewed: boolean) => void) | undefined;
   visible: boolean;
+  focused?: boolean;
+  selectedLines?: ReturnType<typeof toSelectedLines>;
 }) {
   const bodyId = useId();
+  const figure = useRef<HTMLElement>(null);
+  const scrolled = useRef(false);
   const [expanded, setExpanded] = useState<boolean>();
-  const open = expanded ?? !viewed;
+  const open = expanded ?? (focused || !viewed);
+  useEffect(() => {
+    if (!focused) {
+      scrolled.current = false;
+      return;
+    }
+    if (!visible || scrolled.current) return;
+    scrolled.current = true;
+    const hasSelectedLine = figure.current
+      ?.querySelector("diffs-container")
+      ?.shadowRoot?.querySelector("[data-column-number][data-selected-line]");
+    if (!hasSelectedLine) figure.current?.scrollIntoView?.({ block: "start" });
+  }, [focused, visible]);
   const toggleLabel = `${open ? "Collapse" : "Expand"} ${file.name}`;
   return (
-    <figure className={styles.fileChange} aria-label={file.name}>
+    <figure ref={figure} className={styles.fileChange} aria-label={file.name}>
       <figcaption className={styles.fileChangeHeader}>
         <IconButton
           size="xs"
@@ -189,6 +222,8 @@ function PullFile({
             files={file.files}
             visible={visible}
             hideFileHeader
+            selectedLines={selectedLines}
+            scrollToSelected={!!selectedLines && expanded === undefined}
           />
         )}
       </div>
@@ -243,6 +278,9 @@ export function PullFiles({
   refresh,
   visible = true,
   retry,
+  filesUrl,
+  targetFileHash,
+  targetLines,
 }: {
   url: string;
   pull: Parameters<GitHubDiff>[0];
@@ -254,6 +292,12 @@ export function PullFiles({
   /** Reads it again after a failure, as once GitHub answers again; shown
    * pending until it settles. */
   retry?: (() => Promise<unknown>) | undefined;
+  /** External GitHub URL for the failure fallback (preserves `#diff-...` anchors). */
+  filesUrl?: string | undefined;
+  /** SHA-256 of a file path from a `#diff-<hash>` link to highlight and scroll to. */
+  targetFileHash?: string | undefined;
+  /** Linked line range within the target file, if present in the URL hash. */
+  targetLines?: DiffLines | undefined;
 }) {
   const { repository, base, head, merged } = pull;
   const [result, setResult] = useState<string | Error>();
@@ -350,6 +394,39 @@ export function PullFiles({
   // Files wait for their Viewed status, so a viewed one never opens first.
   const waitingForViews = !!gh && !!id && hasFiles && viewed === undefined;
   const shown = waitingForViews ? undefined : parts;
+  const [targetMatch, setTargetMatch] = useState<number | "missing">();
+  useEffect(() => {
+    if (!shown || !targetFileHash) {
+      setTargetMatch(undefined);
+      return;
+    }
+    let live = true;
+    void Promise.all(
+      shown.map((file) =>
+        file.path ? diffFileHash(file.path) : Promise.resolve(undefined),
+      ),
+    ).then(
+      (hashes) => {
+        if (!live) return;
+        const index =
+          targetLines?.start.side === "R"
+            ? hashes.lastIndexOf(targetFileHash)
+            : hashes.indexOf(targetFileHash);
+        setTargetMatch(index >= 0 ? index : "missing");
+      },
+      () => {
+        if (live) setTargetMatch(undefined);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [shown, targetFileHash, targetLines?.start.side]);
+  const targetIndex = typeof targetMatch === "number" ? targetMatch : undefined;
+  const selectedLines = useMemo(
+    () => toSelectedLines(targetLines),
+    [targetLines],
+  );
   const list = useRef<HTMLDivElement>(null);
   useHoldPlace(list, shown);
   return (
@@ -362,7 +439,7 @@ export function PullFiles({
             <p>{result.message}</p>
             <a
               className={styles.external}
-              href={`${url}/files`}
+              href={filesUrl ?? `${url}/files`}
               target="_blank"
               rel="noreferrer"
             >
@@ -411,6 +488,21 @@ export function PullFiles({
                 </Button>
               </div>
             )}
+            {targetMatch === "missing" && (
+              <div className={styles.fileViewNotice}>
+                <span role="status">Linked file not in this diff.</span>
+                {filesUrl && (
+                  <a
+                    className={styles.external}
+                    href={filesUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open on GitHub <ArrowSquareOutIcon size={14} />
+                  </a>
+                )}
+              </div>
+            )}
             <div ref={list} className={styles.files}>
               {shown.map((file, index) => (
                 <PullFile
@@ -430,6 +522,10 @@ export function PullFiles({
                       : undefined
                   }
                   visible={visible}
+                  focused={index === targetIndex}
+                  selectedLines={
+                    index === targetIndex ? selectedLines : undefined
+                  }
                 />
               ))}
             </div>

@@ -6,7 +6,8 @@ import {
   useRef,
   useSyncExternalStore,
 } from "react";
-import { resolveMatch, type Contribution } from "../../plugins/contributions";
+import type { Contribution } from "../../plugins/contributions";
+import { resolveLink } from "../conversation/link-claims";
 import {
   ContributionBoundary,
   contributionKey,
@@ -174,9 +175,8 @@ function useRendererStates(
 function linkSlot(
   renderer: Contribution<LinkPreviewRenderer>,
   url: string,
-): RailItem["slot"] {
+): NonNullable<RailItem["slot"]> {
   const choice = cardChoice(renderer, url, url);
-  if (!choice) return undefined;
   return cardSize(choice) === "large" && choice.large !== undefined
     ? { large: choice.large }
     : "small";
@@ -206,7 +206,7 @@ function claims(
   return (
     links
       .flatMap(({ url, at }) => {
-        const renderer = resolveMatch(renderers, url);
+        const renderer = resolveLink(url, renderers);
         return renderer ? [{ url, at, renderer }] : [];
       })
       // Links, not drawn cards, fill the places, so an empty card never pulls
@@ -265,7 +265,7 @@ function cardItem(
           url={url}
           registry={card.reader}
           renderer={renderer}
-          size={slot && (slot === "small" ? "small" : "large")}
+          size={slot === "small" ? "small" : "large"}
           report={report}
         />
       </ContributionBoundary>

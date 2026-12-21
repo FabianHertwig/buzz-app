@@ -984,6 +984,9 @@ test("local previews stay interactive during eager upload and removal collapses 
       await editor.hover();
       await expect(retry).toHaveCSS("opacity", "1");
       await expect(failedRemove).toHaveCSS("opacity", "1");
+      // A narrow pane can't fit the strip, editor and toolbar, so the strip
+      // scrolls inside the composer and the toolbar stays in view.
+      await failure.scrollIntoViewIfNeeded();
       await expect(failure).toBeInViewport();
       if (width === 640) {
         // A narrow pane must not inherit an 18rem floor at enlarged text sizes.

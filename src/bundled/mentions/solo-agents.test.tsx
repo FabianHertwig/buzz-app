@@ -29,6 +29,7 @@ import type { ComposerInputElement } from "../../features/messages/composer-dom"
 import type { Contribution } from "../../plugins/contributions";
 import { bundledContribution } from "../../plugins/provenance";
 import { mentionQuery } from "./mention-query";
+import { rememberVerified } from "../../features/profiles/useVerifiedNames";
 import { createAgentChoices } from "../../features/agents/choices";
 import { createAgentLibrary } from "../../features/agents/library";
 import type { CompletionResult } from "../../features/conversation/contracts";
@@ -4494,7 +4495,13 @@ it.each([
   },
 );
 type DirectoryPage = {
-  people: { pubkey: string; name: string; isAgent?: true }[];
+  people: {
+    pubkey: string;
+    name: string;
+    username?: string;
+    isAgent?: true;
+    profileEvent?: { created_at: number; id: string };
+  }[];
   hasMore: boolean;
 };
 /** Other members map to a profile name, or null for a profile still loading. */
@@ -4580,24 +4587,30 @@ function spaceFixture(
     channels: { ...h.session.channels, list: () => list },
     directMessages: { ...h.session.directMessages, people },
   } as unknown as RelaySession;
-  const end = query.length + 1;
-  const view = render(
-    <MentionCompletion
-      session={session}
-      scope="space-test"
-      channelId="parent"
-      observation={{ revision: 1, text: `@${query}`, start: end, end }}
-      query={{ start: 0, end, query }}
-      publish={publish}
-      inviteAgents={options.solo}
-    />,
-  );
+  let revision = 0;
+  const completion = (typed: string) => {
+    const end = typed.length + 1;
+    revision += 1;
+    return (
+      <MentionCompletion
+        session={session}
+        scope="space-test"
+        channelId="parent"
+        observation={{ revision, text: `@${typed}`, start: end, end }}
+        query={{ start: 0, end, query: typed }}
+        publish={publish}
+        inviteAgents={options.solo}
+      />
+    );
+  };
+  const view = render(completion(query));
   return {
     ...h,
     session,
     people,
     result,
     finish: (page: DirectoryPage) => act(async () => finish(page)),
+    type: (typed: string) => view.rerender(completion(typed)),
     fail: () => act(async () => fail(new Error("offline"))),
     canSpace: (id: string) =>
       result()
@@ -5180,6 +5193,409 @@ it.each([
     }
   },
 );
+it.each([
+  { case: "alone" },
+  { case: "beside a profile namesake", namesake: { name: "Jose" } },
+  // The handle comes only from the directory row, never the shared snapshot.
+  {
+    case: "beside a directory handle namesake",
+    namesake: { name: "Bea", username: "jose" },
+  },
+  // A newer shared profile removed that handle, so it no longer matches.
+  {
+    case: "beside a namesake whose shared profile removed the handle",
+    namesake: { name: "Alex", username: "jose" },
+    removed: "newer" as const,
+  },
+  // The row's kind 0 added the handle after the shared one.
+  {
+    case: "beside a namesake whose handle is newer than their shared profile",
+    namesake: { name: "Alex", username: "jose" },
+    removed: "older" as const,
+  },
+  // A newer shared head (here inactive) arrives while the lookup reads.
+  { case: "replaced during the read", superseded: true },
+  // The authority rotates during the read, so its answer no longer counts
+  // and the profile namesake must not become the sole match.
+  {
+    case: "after the authority rotates beside a profile namesake",
+    namesake: { name: "Jose" },
+    rotated: true,
+  },
+  // A search answered since the cached lookups, so they are out of date.
+  {
+    case: "beside a profile namesake after a search outdates cached lookups",
+    namesake: { name: "Jose" },
+    searched: true,
+  },
+])(
+  "the resolver names a person found only by their verified name $case",
+  async ({
+    namesake,
+    removed,
+    superseded,
+    rotated,
+    searched,
+  }: {
+    namesake?: { name: string; username?: string };
+    removed?: "newer" | "older";
+    superseded?: boolean;
+    rotated?: boolean;
+    searched?: boolean;
+  }) => {
+    const h = spaceFixture("Member");
+    const authority = { pubkey: "a".repeat(64), multipleIssuers: false };
+    const scout = "d".repeat(64);
+    if (removed) {
+      h.profiles.set(outsideJose, { name: "Alex" });
+      Object.assign(h.session.profiles, {
+        event: (pubkey: string) =>
+          pubkey === outsideJose
+            ? {
+                id: "e".repeat(64),
+                pubkey,
+                kind: 0,
+                created_at: 2,
+                tags: [],
+                content: JSON.stringify({ name: "Alex" }),
+                sig: "",
+              }
+            : undefined,
+      });
+    }
+    let read = false;
+    Object.assign(h.session.profiles, { verifiedAuthority: () => authority });
+    if (searched)
+      rememberVerified(
+        h.session.profiles,
+        {
+          authority,
+          profiles: new Map(),
+          at: new Map(
+            [scout, outsideJose].map((pubkey) => [pubkey, Date.now()]),
+          ),
+        },
+        [scout, outsideJose],
+        0,
+      );
+    Object.assign(h.session.directMessages, {
+      searched: (pubkey: string) => !!searched && !read && pubkey === scout,
+      verified: async (pubkeys: readonly string[]) => {
+        read = true;
+        if (superseded)
+          Object.assign(h.session.profiles, {
+            verifiedHeld: (pubkey: string) => pubkey === scout,
+          });
+        return {
+          authority: rotated
+            ? { ...authority, pubkey: "b".repeat(64) }
+            : authority,
+          profiles: new Map(
+            pubkeys.includes(scout)
+              ? [
+                  [
+                    scout,
+                    {
+                      displayName: "Jose",
+                      username: "jvale",
+                      issuerLabel: "Example",
+                      verifiedAt: 1,
+                      status: "checked",
+                      multipleIssuers: false,
+                    },
+                  ],
+                ]
+              : [],
+          ),
+        };
+      },
+    });
+    try {
+      await waitFor(() => expect(h.people).toHaveBeenCalledTimes(1));
+      const pending = resolver(h);
+      await waitFor(() => expect(h.people).toHaveBeenCalledTimes(2));
+      // Found by the verified head alone, Jose has no profile name.
+      await h.finish({
+        people: [
+          { pubkey: scout, name: scout.slice(0, 10) },
+          ...(namesake
+            ? [
+                {
+                  pubkey: outsideJose,
+                  ...namesake,
+                  profileEvent: {
+                    created_at: removed === "older" ? 3 : 1,
+                    id: "1".repeat(64),
+                  },
+                },
+              ]
+            : []),
+        ],
+        hasMore: false,
+      });
+      const outcome = await pending;
+      expect(outcome && "pubkey" in outcome ? outcome.pubkey : outcome).toBe(
+        (namesake && removed !== "newer") || superseded || rotated || searched
+          ? null
+          : scout,
+      );
+    } finally {
+      h.dispose();
+    }
+  },
+);
+const joseNamesake = { pubkey: "c".repeat(64), name: "Jose" };
+it.each([
+  {
+    case: "removed from both public names",
+    shared: { at: 2, name: "Alex" },
+    row: { name: "jose", profileEvent: { created_at: 1, id: "1".repeat(64) } },
+  },
+  {
+    case: "added after the shared one, beside a namesake",
+    shared: { at: 1, name: undefined },
+    row: {
+      name: "Alex",
+      username: "jose",
+      profileEvent: { created_at: 3, id: "1".repeat(64) },
+    },
+    namesake: true,
+  },
+])(
+  "Space and the resolver follow a verified person's public handle their profile $case",
+  async ({ shared, row, namesake }) => {
+    const h = spaceFixture("Member");
+    // Verified as Alex / avale; the newer kind 0 decides whether `jose` holds.
+    h.profiles.set(outsideJose, {
+      name: "Alex",
+      verified: {
+        displayName: "Alex",
+        username: "avale",
+        issuerLabel: "Example",
+        verifiedAt: 1,
+        status: "checked",
+        multipleIssuers: false,
+      },
+    } as never);
+    Object.assign(h.session.profiles, {
+      event: (pubkey: string) =>
+        pubkey === outsideJose
+          ? {
+              id: "e".repeat(64),
+              pubkey,
+              kind: 0,
+              created_at: shared.at,
+              tags: [],
+              content: JSON.stringify({
+                display_name: "Alex",
+                name: shared.name,
+              }),
+              sig: "",
+            }
+          : undefined,
+    });
+    try {
+      await waitFor(() => expect(h.people).toHaveBeenCalledTimes(1));
+      await h.finish({
+        people: [
+          { pubkey: outsideJose, ...row },
+          ...(namesake ? [joseNamesake] : []),
+        ],
+        hasMore: false,
+      });
+      const outcome = await resolver(h);
+      expect(h.result()?.spaceId).toBeUndefined();
+      expect(h.canSpace(outsideJose)).not.toBe(true);
+      expect(outcomeOf(outcome)).toBeNull();
+    } finally {
+      h.dispose();
+    }
+  },
+);
+it("Space waits for a pending verified name before choosing an outside namesake", async () => {
+  const h = spaceFixture("Member");
+  const authority = { pubkey: "a".repeat(64), multipleIssuers: false };
+  const scout = "d".repeat(64);
+  let answer: (() => void) | undefined;
+  Object.assign(h.session.profiles, { verifiedAuthority: () => authority });
+  Object.assign(h.session.directMessages, {
+    verified: (pubkeys: readonly string[]) =>
+      new Promise((resolve) => {
+        answer = () =>
+          resolve({
+            authority,
+            profiles: new Map(
+              pubkeys.includes(scout)
+                ? [
+                    [
+                      scout,
+                      {
+                        displayName: "Jose",
+                        username: "jvale",
+                        issuerLabel: "Example",
+                        verifiedAt: 1,
+                        status: "checked",
+                        multipleIssuers: false,
+                      },
+                    ],
+                  ]
+                : [],
+            ),
+          });
+      }),
+  });
+  try {
+    await waitFor(() =>
+      expect(h.people).toHaveBeenCalledWith("jose", 1, expect.anything()),
+    );
+    // Found by the verified head alone, the second Jose has no profile name.
+    await h.finish({
+      people: [
+        { pubkey: scout, name: scout.slice(0, 10) },
+        { pubkey: outsideJose, name: "Jose" },
+      ],
+      hasMore: false,
+    });
+    await waitFor(() =>
+      expect(h.result()?.items.some((item) => item.id === outsideJose)).toBe(
+        true,
+      ),
+    );
+    expect(h.result()?.spaceId).toBeUndefined();
+    expect(h.canSpace(outsideJose)).toBe(false);
+    await waitFor(() => expect(answer).toBeDefined());
+    await act(async () => answer?.());
+    expect(h.result()?.spaceId).toBeUndefined();
+    expect(h.canSpace(outsideJose)).toBe(false);
+  } finally {
+    h.dispose();
+  }
+});
+it("Space stops choosing a kept row once a rename leaves its name unmatched", async () => {
+  const h = spaceFixture("Member", {}, { query: "jos" });
+  const scout = "d".repeat(64);
+  const verified = (displayName: string) => ({
+    name: scout.slice(0, 10),
+    verified: {
+      displayName,
+      issuerLabel: "Example",
+      verifiedAt: 1,
+      status: "checked",
+      multipleIssuers: false,
+    },
+  });
+  let shared = new Map([...h.profiles, [scout, verified("Jose")]]);
+  let revision = 1;
+  const listeners = new Set<() => void>();
+  Object.assign(h.session.profiles, {
+    snapshot: () => shared,
+    verifiedRevision: () => revision,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  try {
+    await waitFor(() => expect(h.people).toHaveBeenCalledTimes(1));
+    await h.finish({
+      people: [{ pubkey: scout, name: scout.slice(0, 10) }],
+      hasMore: false,
+    });
+    h.type("jose");
+    await waitFor(() => expect(h.result()?.spaceId).toBe(scout));
+    // A shared refresh renames them while `jose` stays open.
+    act(() => {
+      shared = new Map([...shared, [scout, verified("Josh")]]);
+      revision += 1;
+      for (const listener of listeners) listener();
+    });
+    await waitFor(() => expect(h.result()?.spaceId).toBeUndefined());
+    expect(h.canSpace(scout)).toBe(false);
+    expect(h.people).toHaveBeenCalledTimes(1);
+  } finally {
+    h.dispose();
+  }
+});
+it.each([
+  { case: "before narrowing", after: false },
+  { case: "after narrowing", after: true },
+])(
+  "a narrowed prefix page keeps a namesake whose newer profile took the typed handle $case",
+  async ({ after }) => {
+    const h = spaceFixture("Member", {}, { query: "jos" });
+    h.profiles.set(outsideJose, {
+      name: "Alex",
+      verified: {
+        displayName: "Alex",
+        username: "avale",
+        issuerLabel: "Example",
+        verifiedAt: 1,
+        status: "checked",
+        multipleIssuers: false,
+      },
+    } as never);
+    const snapshot = new Map(h.profiles);
+    const listeners = new Set<() => void>();
+    let handle: string | undefined;
+    Object.assign(h.session.profiles, {
+      snapshot: () => snapshot,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      event: (pubkey: string) =>
+        pubkey === outsideJose && handle
+          ? {
+              id: "e".repeat(64),
+              pubkey,
+              kind: 0,
+              created_at: 2,
+              tags: [],
+              content: JSON.stringify({ display_name: "Alex", name: handle }),
+              sig: "",
+            }
+          : undefined,
+    });
+    // A newer public profile moves Alex from `josh` to `jose`; verification
+    // keeps the shared snapshot the same.
+    const rename = () =>
+      act(() => {
+        handle = "jose";
+        for (const listener of listeners) listener();
+      });
+    try {
+      await waitFor(() => expect(h.people).toHaveBeenCalledTimes(1));
+      await h.finish({
+        people: [
+          {
+            pubkey: outsideJose,
+            name: "Alex",
+            username: "josh",
+            profileEvent: { created_at: 1, id: "1".repeat(64) },
+          },
+          joseNamesake,
+        ],
+        hasMore: false,
+      });
+      if (after) {
+        h.type("jose");
+        await waitFor(() =>
+          expect(h.result()?.spaceId).toBe(joseNamesake.pubkey),
+        );
+        rename();
+      } else {
+        rename();
+        h.type("jose");
+      }
+      await waitFor(() => expect(h.result()?.spaceId).toBeUndefined());
+      expect(h.canSpace(joseNamesake.pubkey)).not.toBe(true);
+      expect(outcomeOf(await resolver(h))).toBeNull();
+      expect(h.people).toHaveBeenCalledTimes(1);
+    } finally {
+      h.dispose();
+    }
+  },
+);
 it("the resolver leaves a one-character outside name unread and unselected", async () => {
   const h = spaceFixture("Member");
   try {
@@ -5363,12 +5779,17 @@ it("the resolver keeps an outside agent's chip in a DM that adds agents, but not
     h.dispose();
   }
 });
-it("the resolver returns a Solo chat outsider to prose but still selects the viewer's agent", async () => {
+it("the resolver returns a Solo chat outsider to prose but still selects the viewer's agent, and names the outsider for `@.`", async () => {
   const h = spaceFixture("Member", {}, { solo: true });
-  const solo = (name: string) =>
+  const solo = (name: string, quiet?: boolean) =>
     resolveSpaceMention(
       h.session,
-      { channelId: "parent", selected: [], inviteAgents: true },
+      {
+        channelId: "parent",
+        selected: [],
+        inviteAgents: true,
+        ...(quiet ? { quiet } : {}),
+      },
       name,
       new AbortController().signal,
     );
@@ -5388,8 +5809,29 @@ it("the resolver returns a Solo chat outsider to prose but still selects the vie
       name: "Outside agent",
       agent: true,
     });
+    // `@.` adds no one, so it names the outsider the `@.` chooser offers.
+    expect(outcomeOf(await solo("jose", true))).toMatchObject({
+      pubkey: outsideJose,
+    });
   } finally {
     h.dispose();
+  }
+  // A team named Jose declines Space for `@jose`, but `@.` offers no teams.
+  const teams = spaceFixture("Jose", {}, { teams: ["Jose"] });
+  const typed = (quiet?: boolean) =>
+    resolveSpaceMention(
+      teams.session,
+      { channelId: "parent", selected: [], ...(quiet ? { quiet } : {}) },
+      "jose",
+      new AbortController().signal,
+    );
+  try {
+    expect(await typed()).toBeNull();
+    expect(outcomeOf(await typed(true))).toMatchObject({
+      pubkey: teams.member,
+    });
+  } finally {
+    teams.dispose();
   }
 });
 it("the resolver settles to prose when its chip is gone before the directory answers", async () => {

@@ -83,14 +83,6 @@ import { AgentConfigHistoryRow } from "../../features/agents/AgentConfigHistoryR
 import { useAgentSettingsHost } from "./AgentSettingsHost";
 import { AgentEnvironment } from "./AgentEnvironment";
 import { AgentMcpServers } from "./AgentMcpServers";
-
-/** The bundled harnesses that start an agent with its own variables. */
-const OWN_ENV_TYPES = new Set([
-  "buzz.claude-code",
-  "buzz.codex",
-  "buzz.goose",
-  "buzz.pi",
-]);
 import styles from "./AgentsPage.module.css";
 import { PackedAgentAvatar } from "./PackedAgentAvatar";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
@@ -113,6 +105,7 @@ export function AgentDetails({
   conversation,
   initialActivity,
   initialTranscript,
+  memoryRequest,
   close,
   openConversation,
   openLink,
@@ -138,6 +131,8 @@ export function AgentDetails({
   conversation?: AgentConversation | undefined;
   initialActivity?: boolean;
   initialTranscript?: TranscriptRequest | undefined;
+  /** Each new value shows the Memory tab. */
+  memoryRequest?: string | undefined;
   /** Closes the panel showing the agent. */
   close?: () => void;
   /** Opens a turn's conversation from its activity; see AgentViewProps. */
@@ -522,6 +517,7 @@ export function AgentDetails({
               conversation={conversation}
               initialActivity={initialActivity}
               initialTranscript={initialTranscript}
+              memoryRequest={memoryRequest}
               close={close}
               openConversation={openConversation}
               openLink={openLink}
@@ -663,10 +659,12 @@ export function AgentDetails({
                     )}
                   {agent.place === "here" &&
                     !agent.protection &&
-                    type &&
-                    OWN_ENV_TYPES.has(type.pluginId) && (
+                    type?.agentEnv && (
                       <AgentEnvironment
+                        key={`${agent.pubkey}:${agent.type}`}
                         agent={agent.pubkey}
+                        harnessTitle={type.title}
+                        harnessPlugin={type.pluginId}
                         restartAgent={() => agents.restartAgent(agent.pubkey)}
                         openSettings={openSettings}
                       />

@@ -833,14 +833,14 @@ it("cancels a departing view's background reads after the task while its room is
   try {
     const release = directory.queries.reserve?.(500);
     directory.accept(unsignedProfiles(1524));
-    const departing = directory.ensure(["departing"], "background");
+    const departing = directory.ensure([keypair().pubkey], "background");
     release?.();
     await vi.advanceTimersByTimeAsync(0);
     await expect(departing).resolves.toBeUndefined();
     expect(directory.queries.evictions?.()).toBe(1);
     expect(directory.queries.limit?.()).toBe(1024);
     // A read asked for while the room is held survives the shrink.
-    directory.ensure(["next"], "background").catch(() => {});
+    directory.ensure([keypair().pubkey], "background").catch(() => {});
     await vi.advanceTimersByTimeAsync(30_000);
     expect(directory.queries.limit?.()).toBe(1024);
     expect(directory.queries.evictions?.()).toBe(501);
