@@ -1869,6 +1869,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ))
             .err()
             .unwrap()
@@ -1890,6 +1891,7 @@ mod tests {
                 commit.map(Into::into),
                 None,
                 Some(follow),
+                None,
             ))
             .err()
             .unwrap()
@@ -1906,6 +1908,7 @@ mod tests {
                 Some(check_only),
                 None,
                 Some(path.into()),
+                None,
                 None,
             ))
             .err()

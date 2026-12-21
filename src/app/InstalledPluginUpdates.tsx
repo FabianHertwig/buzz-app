@@ -213,7 +213,7 @@ export function useInstalledPluginUpdates({
       )
     : undefined;
   function statusText() {
-    if (preparing) return "Checking packages…";
+    if (preparing) return "Reviewing updates…";
     if (checking) return null;
     if (checkPackages && publisher.unavailable)
       return "Couldn’t refresh the publisher catalog. Check for updates again.";
