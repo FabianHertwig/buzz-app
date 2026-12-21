@@ -414,6 +414,24 @@ it.each(["archive", "guest"])(
   },
 );
 
+it.each(["Return to list", "Close alpha tab"])(
+  "keeps a tab reopened with keep after %s",
+  (action) => {
+    const page = fixture(false, true);
+    const target = { channelId: "alpha" };
+    const showPage = () =>
+      fireEvent.click(screen.getByRole("button", { name: "Return to list" }));
+    page.open(target);
+    fireEvent.click(screen.getByRole("button", { name: action }));
+    expect(page.isOpen(target)).toBe(false);
+    page.open(target, { keep: true });
+    showPage();
+    expect(page.isOpen(target)).toBe(true);
+    page.archiveAlpha();
+    expect(page.isOpen(target)).toBe(true);
+  },
+);
+
 it("keeps earlier targets until an explicit tab close", () => {
   const page = fixture(false, true);
   page.open({ channelId: "beta" });

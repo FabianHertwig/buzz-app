@@ -504,7 +504,7 @@ export function PageTabs({
     );
   const isOpen = (target: PageTabTarget) => !!tabOf(target);
   const showPage = () => {
-    tabState.selectMain(undefined);
+    revealPage();
     const preview = previews.get(session)?.get(id);
     if (preview)
       tabState.setTabs((tabs) =>
@@ -574,9 +574,10 @@ export function PageTabs({
       previews.set(session, page);
       const opened = existing?.id || tabState.getSelected();
       const preview = page.get(id);
-      if (known.has(opened)) {
-        if (keep && opened === preview) page.delete(id);
-      } else if (!keep) {
+      if (keep) {
+        // A closed preview can reopen with the same tab ID.
+        if (opened === preview) page.delete(id);
+      } else if (!known.has(opened)) {
         if (preview && known.has(preview))
           tabState.setTabs((tabs) =>
             tabs.filter((tab) => tab.id !== preview || tabPane(tab) === "main"),
@@ -680,14 +681,15 @@ export function PageTabs({
   const latestRequest = primaryTarget?.messageId
     ? undefined
     : workspace?.latestRequest;
-  const revealLatest = useEffectEvent(() => {
+  function revealPage() {
     tabState.selectMain(undefined);
     // The coverage observer may still be measuring a newly mounted workspace.
     const dock = showingPanel ? coveringDock(split.ref.current) : undefined;
     if (!dock) return;
     if (dock.contains(document.activeElement)) secondary.closePane();
     else tabState.setPaneOpen(false);
-  });
+  }
+  const revealLatest = useEffectEvent(revealPage);
   useLayoutEffect(() => {
     if (latestRequest && !latestRequest.aborted) revealLatest();
   }, [latestRequest]);
