@@ -565,9 +565,9 @@ export function createRunnerHandle(
         lifetime.throwIfAborted();
         return requireCustody(host).media(agent, url);
       },
-      gitAuth: async (owner: string, repo: string) => {
+      gitAuth: async (owner: string, repo: string, scopedGit?: boolean) => {
         lifetime.throwIfAborted();
-        return requireCustody(host).gitAuth(agent, owner, repo);
+        return requireCustody(host).gitAuth(agent, owner, repo, scopedGit);
       },
       remember: async (slug: string, body: string | null, after: number) => {
         lifetime.throwIfAborted();

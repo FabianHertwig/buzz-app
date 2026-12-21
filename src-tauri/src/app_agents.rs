@@ -1643,10 +1643,19 @@ pub(crate) async fn app_agent_git_auth<R: tauri::Runtime>(
     relay: String,
     owner: String,
     repo: String,
+    scoped_git: Option<bool>,
 ) -> Result<Value, String> {
-    let scoped = bundled_git_carrier(&app);
+    use tauri::Manager as _;
+    let credentials = app.state::<crate::credential_service::CredentialService>();
+    let (member, stamp) = state.caller_stamp(pubkey.clone(), relay.clone()).await?;
+    let origin = member.relay.replacen("wss://", "https://", 1);
+    let scoped = scoped_git == Some(true)
+        && bundled_git_carrier(&app)
+        && credentials
+            .exact_git_proofs(origin.trim_end_matches('/'))
+            .await;
     let margin = if scoped { Duration::ZERO } else { GIT_EVIDENCE };
-    let (agent, key, evidence) = state.signer_for(pubkey, relay, margin).await?;
+    let (agent, key, evidence) = state.signer_at(pubkey, relay, stamp, margin).await?;
     if scoped && evidence.header().is_some() {
         let url = agent.git_repository_url(&owner, &repo)?;
         evidence.dispatch()?;

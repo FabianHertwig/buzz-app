@@ -70,6 +70,8 @@ export function appClient(
     captureProtectionContext?(): Promise<{ value: unknown; release(): void }>;
     /** The runtime reviews each tool call itself before Buzz dispatches it. */
     nativeToolGate?: boolean;
+    /** The harness supplies the agent credential to its shell commands. */
+    scopedGit?: boolean;
     /** False when this client's `read` returns bytes from somewhere other than
      * this desktop. Default true preserves existing local-reader behaviour.
      * When false, publish drops managedAttachments hints before forwarding so
@@ -446,7 +448,7 @@ export function appClient(
     },
     gitAuth: (owner, repo) => {
       check();
-      return agent.gitAuth(owner, repo);
+      return agent.gitAuth(owner, repo, options.scopedGit === true);
     },
     read: async (path) => {
       check();

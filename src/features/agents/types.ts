@@ -710,7 +710,7 @@ export type AgentHandle = Readonly<{
   media(url: string): Promise<AgentMedia>;
   /** Repository `repo` of `owner` in its community: its URL, and the Git
    * header that authorizes it there as the agent for a minute. */
-  gitAuth(owner: string, repo: string): Promise<GitAuth>;
+  gitAuth(owner: string, repo: string, scopedGit?: boolean): Promise<GitAuth>;
   /** Writes memory entry `slug`, newer than the entry it replaces (`after`,
    * that entry's `createdAt`, or 0); a `null` body deletes it. The owner
    * reads it back. */

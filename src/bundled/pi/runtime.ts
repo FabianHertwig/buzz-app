@@ -1383,6 +1383,7 @@ export class PiRuntime {
     const client = () =>
       entry?.handle &&
       appClient(entry.handle, {
+        scopedGit: true,
         attentionSession: String(call.conversation),
         workspaceContext: call.context.workspaceConversation
           ? call.context

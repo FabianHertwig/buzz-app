@@ -25,7 +25,43 @@ const HTTP_AUTH: u16 = 27235;
 const TRACE_FILE: &str = "BUZZ_GIT_PROVIDER_TRACE";
 const UPLOAD_PACK: &str = "git-upload-pack";
 
+// Only completed NIP-11 reads are cached. Each proxy snapshots its choice so
+// discovery and pack requests cannot switch proof forms mid-operation.
+#[derive(Default)]
+pub(super) struct Capabilities(
+    Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::OnceCell<bool>>>>,
+);
+
+impl Capabilities {
+    async fn exact(&self, origin: &str) -> bool {
+        let cell = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(origin.to_owned())
+            .or_default()
+            .clone();
+        cell.get_or_try_init(|| async {
+            let info = crate::relay::relay_info(origin).await?;
+            if !info.is_object() {
+                return Err("Invalid relay information".to_owned());
+            }
+            Ok(info["supported_extensions"]
+                .as_array()
+                .is_some_and(|extensions| {
+                    extensions
+                        .iter()
+                        .any(|entry| entry == "buzz-git-exact-proof")
+                }))
+        })
+        .await
+        .copied()
+        .unwrap_or(false)
+    }
+}
+
 struct NativeGitSigner {
+    exact: bool,
     identity: IdentityHost,
     session: FederatedIdentity,
     trace: Trace,
@@ -49,6 +85,11 @@ impl git_carrier::Signer for NativeGitSigner {
         let assertion = session
             .assertion_for_relay(identity, &self.repository)
             .await?;
+        let url = if self.exact {
+            url
+        } else {
+            &self.canonical_repo
+        };
         let signed = sign_owner(identity, Proof { method, url })
             .await
             .map_err(|failure| failure.message)?;
@@ -128,16 +169,30 @@ impl Proof<'_> {
 }
 
 impl CredentialService {
+    pub(crate) async fn exact_git_proofs(&self, origin: &str) -> bool {
+        self.0.git_capabilities.exact(origin).await
+    }
+
     pub(crate) async fn native_git_read(
         &self,
         repository: url::Url,
         lease: Authorization,
     ) -> Result<git_carrier::Proxy, String> {
+        let (scope, signer) = self.native_git_signer(repository, lease).await?;
+        git_carrier::start(scope, signer).await
+    }
+
+    async fn native_git_signer(
+        &self,
+        repository: url::Url,
+        lease: Authorization,
+    ) -> Result<(git_carrier::Scope, NativeGitSigner), String> {
         let identity = &self.0.identity;
         let viewer = identity.viewer().await?;
         self.0.session.admit_authorization(identity, &lease).await?;
         let scope = git_carrier::Scope::parse(repository.as_str(), UPLOAD_PACK)?;
         let signer = NativeGitSigner {
+            exact: self.exact_git_proofs(&scope.origin).await,
             identity: identity.clone(),
             session: self.0.session.clone(),
             trace: self.0.git_trace.clone(),
@@ -146,7 +201,7 @@ impl CredentialService {
             lease,
             viewer,
         };
-        git_carrier::start(scope, signer).await
+        Ok((scope, signer))
     }
 
     pub(super) fn issue_git_scope(
@@ -396,80 +451,151 @@ mod tests {
     use buzz_git_carrier::Signer;
 
     #[tokio::test]
+    async fn legacy_capability_is_cached() {
+        let community = community(false).await;
+        let server = community.serve(vec![reply("200 OK", "{}")]);
+        let capabilities = Capabilities::default();
+        let origin = community.origin.origin().ascii_serialization();
+        assert!(!capabilities.exact(&origin).await);
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(1), capabilities.exact(&origin))
+                .await
+                .unwrap()
+        );
+        assert_eq!(server.heads().await.len(), 1);
+    }
+
+    #[tokio::test]
     async fn native_signer_binds_each_request_with_or_without_fi() {
         for required in [true, false] {
             let community = community(required).await;
-            let server = community.serve(vec![reply("404 Not Found", "{}")]);
+            use super::super::tests::{fixture_signed_in, service_over};
+            let fixture = fixture_signed_in(community.fi.clone());
+            let service = service_over(
+                &fixture.host,
+                &community.fi,
+                &fixture.keychain,
+                &fixture.notices,
+                community.host.clone(),
+            );
+            let advertisement = reply("200 OK", "000eversion 2\n000cls-refs\n0000").replace(
+                "application/json",
+                "application/x-git-upload-pack-advertisement",
+            );
+            let refs = reply("200 OK", "0000")
+                .replace("application/json", "application/x-git-upload-pack-result");
+            let server = community.serve(vec![
+                reply("503 Unavailable", "{}"),
+                advertisement.clone(),
+                refs.clone(),
+                reply(
+                    "200 OK",
+                    r#"{"supported_extensions":["buzz-git-exact-proof"]}"#,
+                ),
+                advertisement,
+                refs,
+                reply("403 Forbidden", "{}"),
+            ]);
             let repository = community
                 .origin
                 .join(&format!("/git/{}/repo", "a".repeat(64)))
                 .unwrap();
-            let lease = community
-                .fi
-                .assertion_for_relay(&community.host, &repository)
-                .await
-                .unwrap();
-            let viewer = community.host.viewer().await.unwrap();
-            let signer = NativeGitSigner {
-                identity: community.host.clone(),
-                session: community.fi.clone(),
-                trace: Trace::default(),
-                canonical_repo: repository.to_string(),
-                repository: repository.clone(),
-                lease,
-                viewer,
-            };
-            let rpc = format!("{repository}/git-upload-pack");
-            let mut previous = None;
-            for _ in 0..2 {
-                let headers = signer.sign("POST", &rpc).await.unwrap();
-                let event = proof_event(&headers.authorization);
-                let tags = event["tags"].as_array().unwrap();
-                assert!(tags.contains(&json!(["u", rpc])));
-                assert!(tags.contains(&json!(["method", "POST"])));
-                assert_ne!(
-                    previous.replace(event["id"].clone()).as_ref(),
-                    Some(&event["id"])
-                );
-            }
 
-            let scope = git_carrier::Scope::parse(repository.as_str(), UPLOAD_PACK).unwrap();
-            let proxy = git_carrier::start_trusting(scope, signer, Some(trusted_root()))
-                .await
-                .unwrap();
-            let config = proxy.git_config();
-            let mut git = tokio::process::Command::new("git");
-            git.args(["-c", "http.proxy=", "ls-remote", "--", &proxy.local_url()])
+            for operation in 0..3 {
+                let lease = community
+                    .fi
+                    .assertion_for_relay(&community.host, &repository)
+                    .await
+                    .unwrap();
+                let (scope, signer) = service
+                    .native_git_signer(repository.clone(), lease)
+                    .await
+                    .unwrap();
+                let rpc = format!("{repository}/git-upload-pack");
+                let mut previous = None;
+                for _ in 0..2 {
+                    let headers = signer.sign("POST", &rpc).await.unwrap();
+                    let event = proof_event(&headers.authorization);
+                    let tags = event["tags"].as_array().unwrap();
+                    let expected = if operation == 0 {
+                        repository.as_str()
+                    } else {
+                        &rpc
+                    };
+                    assert!(tags.contains(&json!(["u", expected])));
+                    assert!(tags.contains(&json!(["method", "POST"])));
+                    assert_ne!(
+                        previous.replace(event["id"].clone()).as_ref(),
+                        Some(&event["id"])
+                    );
+                }
+
+                let proxy = git_carrier::start_trusting(scope, signer, Some(trusted_root()))
+                    .await
+                    .unwrap();
+                let config = proxy.git_config();
+                let mut git = tokio::process::Command::new("git");
+                git.args([
+                    "-c",
+                    "http.proxy=",
+                    "-c",
+                    "protocol.version=2",
+                    "ls-remote",
+                    "--",
+                    &proxy.local_url(),
+                ])
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .env_remove("GIT_CONFIG_PARAMETERS")
                 .env("GIT_CONFIG_COUNT", config.len().to_string())
                 .kill_on_drop(true);
-            for (index, (key, value)) in config.into_iter().enumerate() {
-                git.env(format!("GIT_CONFIG_KEY_{index}"), key)
-                    .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+                for (index, (key, value)) in config.into_iter().enumerate() {
+                    git.env(format!("GIT_CONFIG_KEY_{index}"), key)
+                        .env(format!("GIT_CONFIG_VALUE_{index}"), value);
+                }
+                let output = tokio::time::timeout(Duration::from_secs(10), git.output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    output.status.success(),
+                    operation < 2,
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
             }
-            let output = tokio::time::timeout(Duration::from_secs(10), git.output())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(!output.status.success());
             let heads = server.heads().await;
-            let head = &heads[0];
-            community.assert_carried(head);
-            let authorization = head
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| key.eq_ignore_ascii_case("authorization"))
-                .unwrap()
-                .1
-                .trim();
-            let event = proof_event(authorization);
-            let tags = event["tags"].as_array().unwrap();
-            let discovery = format!("{repository}/info/refs?service={UPLOAD_PACK}");
-            assert!(tags.contains(&json!(["u", discovery])));
-            assert!(tags.contains(&json!(["method", "GET"])));
+            assert_eq!(heads.len(), 7);
+            for (index, head) in heads.iter().enumerate() {
+                if matches!(index, 0 | 3) {
+                    assert!(head.starts_with("GET / "));
+                    continue;
+                }
+                community.assert_carried(head);
+                let authorization = head
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+                    .unwrap()
+                    .1
+                    .trim();
+                let event = proof_event(authorization);
+                let tags = event["tags"].as_array().unwrap();
+                let (method, path) = if matches!(index, 2 | 5) {
+                    ("POST", "/git-upload-pack")
+                } else {
+                    ("GET", "/info/refs?service=git-upload-pack")
+                };
+                assert!(head.starts_with(&format!("{method} {}{path} ", repository.path())));
+                let expected = if index < 3 {
+                    repository.to_string()
+                } else {
+                    format!("{repository}{path}")
+                };
+                assert!(tags.contains(&json!(["u", expected])));
+                assert!(tags.contains(&json!(["method", method])));
+            }
         }
     }
 

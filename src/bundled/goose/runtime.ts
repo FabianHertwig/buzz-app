@@ -2105,6 +2105,7 @@ export class GooseRuntime {
       const client = () =>
         handle &&
         appClient(handle, {
+          scopedGit: true,
           attentionSession: conversation,
           workspaceContext: conversation === COMMUNITY_SESSION ? {} : context,
           signal,

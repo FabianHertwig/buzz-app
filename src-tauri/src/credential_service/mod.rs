@@ -98,6 +98,7 @@ struct Inner {
     callers: Mutex<HashMap<[u8; 32], Caller>>,
     git_scopes: Mutex<HashMap<[u8; 32], git::Scope>>,
     git_trace: git::Trace,
+    git_capabilities: git::Capabilities,
     /// Paired tools act as the human: its key and its NIP-FI session.
     identity: IdentityHost,
     session: FederatedIdentity,
@@ -233,6 +234,7 @@ impl CredentialService {
             callers: Mutex::default(),
             git_scopes: Mutex::default(),
             git_trace: git::Trace::default(),
+            git_capabilities: git::Capabilities::default(),
             identity,
             session,
             pairings: Pairings::new(keychain, notify),
