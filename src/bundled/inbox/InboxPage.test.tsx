@@ -1734,7 +1734,10 @@ function fixture(
   const open = vi.fn<Navigation["open"]>(async () => ({ status: "opened" }));
   const navigator = {
     open,
-    snapshot: () => ({ entry: { id: "activity" } }),
+    snapshot: () => ({
+      entry: { id: "activity" },
+      retainedVisits: ["entry", "activity"],
+    }),
   } as unknown as Navigation;
   const focus = createConversationFocus();
   const host = {
@@ -4692,6 +4695,23 @@ it("preserves a failed captured read across verified root regrouping", async () 
     expect(h.journal()?.state.frontiers[`msg:${orphan.id}`]).toBe(30),
   );
   expect(h.readSteps.map((step) => step.id)).toEqual([orphan.id, orphan.id]);
+});
+
+it("Back to a thread clears the failed DM read retry", async () => {
+  const h = fixture({ withDm: true });
+  const view = render(viewAt(h, visit()));
+  await waitFor(() => expect(rows()).toHaveLength(3));
+  openRow("A thread update");
+  await waitFor(() => expect(h.focus.snapshot()?.threadId).toBe(h.root?.id));
+  h.failSave();
+  openRow("A direct reply");
+  expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
+  view.rerender(viewAt(h, { ...visit(), traversal: true }));
+  await waitFor(() => expect(h.focus.snapshot()?.threadId).toBe(h.root?.id));
+  // The sync error still offers Retry. It should refresh Activity instead
+  // of replaying the DM's mark-read operation.
+  fireEvent.click(screen.getByRole("button", { name: "Retry activity" }));
+  await waitFor(() => expect(h.retrySync).toHaveBeenCalledOnce());
 });
 
 it("DM read Retry retains the original cutoff and survives re-click of the selected row", async () => {

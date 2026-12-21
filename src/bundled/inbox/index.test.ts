@@ -10,7 +10,9 @@ it("opens the Activity page with filters from four chords, including from the co
   const open = vi.fn();
   apply({
     pages,
-    relay: {},
+    relay: {
+      snapshot: () => ({ scope: "example.org:viewer", viewer: "viewer" }),
+    },
     navigation: { open },
     shortcuts,
   } as unknown as Parameters<typeof apply>[0]);
@@ -50,6 +52,7 @@ it("opens the Activity page with filters from four chords, including from the co
       kind: "page",
       pluginId: "buzz.inbox",
       pageId: "inbox",
+      scope: { communityOrigin: "example.org", viewer: "viewer" },
       route: { version: 1, params },
     });
   }

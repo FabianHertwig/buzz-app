@@ -4,6 +4,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useMemo,
@@ -182,7 +183,8 @@ type Selection = {
   rootId?: string;
   reaction?: string;
 };
-type ItemVisit = { tab: PageTabTarget; selection: Selection };
+// null records a visit whose preview was explicitly closed.
+type ItemVisit = { tab: PageTabTarget; selection: Selection } | null;
 const itemVisits = new WeakMap<RelaySession, Map<string, ItemVisit>>();
 
 // The row a tab opened and the list's offset, kept as long as the session's
@@ -436,7 +438,7 @@ function InboxList({
         tab: opened,
         selection: selectedTarget,
       });
-      void navigator.open(inboxItemTarget());
+      void navigator.open(inboxItemTarget(scope));
     }
     const { entry, retainedVisits } = navigator.snapshot();
     for (const id of visits.keys())
@@ -599,14 +601,6 @@ function InboxList({
       target: selectedTarget,
     });
   }, [session, opened, selectedTarget]);
-  // Restore the preview directly, without repeating the row's read or thread offer.
-  useEffect(() => {
-    if (!navigation?.traversal) return;
-    const visit = itemVisits.get(session)?.get(navigation.entryId);
-    if (!visit || !openTab(visit.tab)) return;
-    setOpened(visit.tab);
-    setSelectedTarget(visit.selection);
-  }, [navigation, session, openTab]);
   const fallbackControl = useRef<HTMLButtonElement | null>(null);
   const focusToolbar = useCallback(
     () => fallbackControl.current?.focus({ preventScroll: true }),
@@ -659,6 +653,30 @@ function InboxList({
     failedMutation.current = undefined;
     setError(undefined);
   }
+  // A passive return resumes a thread by root. Only reactions need to
+  // reveal an exact message again. Never replay an old unread cutoff.
+  const restore = useEffectEvent((visit: ItemVisit) => {
+    if (!visit) {
+      if (opened) closeTab(opened);
+      setOpened(undefined);
+      setSelectedTarget(undefined);
+    } else {
+      const { tab, selection } = visit;
+      const target =
+        tab.threadId && !selection.reaction
+          ? { channelId: tab.channelId, threadId: tab.threadId }
+          : tab;
+      if (!openTab(target)) return;
+      setOpened(target);
+      setSelectedTarget(selection);
+    }
+    cancelRetry();
+  });
+  useEffect(() => {
+    if (!navigation?.traversal) return;
+    const visit = itemVisits.get(session)?.get(navigation.entryId);
+    if (visit !== undefined) restore(visit);
+  }, [navigation, session]);
   useEffect(() => {
     active.current = true;
     return () => {
@@ -736,7 +754,7 @@ function InboxList({
         retiredFocus.current = true;
       // A closed tab ends its visit, so reopening the row reads it again.
       if (selectedRetired || !showing) {
-        if (navigation) itemVisits.get(session)?.delete(navigation.entryId);
+        if (navigation) itemVisits.get(session)?.set(navigation.entryId, null);
         intentRevision.current++;
         failedMutation.current = undefined;
         setError(undefined);

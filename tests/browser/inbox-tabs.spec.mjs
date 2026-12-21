@@ -1,7 +1,12 @@
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
-import { activate, activityRow, openPage } from "./navigation.mjs";
+import {
+  activate,
+  activityRow,
+  openPage,
+  selectCommunity,
+} from "./navigation.mjs";
 
 test.use({
   productionBroker: true,
@@ -140,6 +145,26 @@ test("Inbox rows open their conversation in one side tab beside the list", async
   await step("Go forward", "Thread root 1");
   await step("Go forward", "Thread root 0");
   await step("Go forward", "Alice Fixture");
+
+  // The item belongs to the community where it was opened.
+  await selectCommunity(page, "Secondary");
+  await expect(
+    page.getByRole("button", { name: "Community switcher: Secondary" }),
+  ).toBeVisible();
+  await step("Go back", "Alice Fixture");
+  await expect(
+    page.getByRole("button", { name: "Community switcher: Primary" }),
+  ).toBeVisible();
+
+  // Forward to a closed preview restores the list on its own.
+  await inbox
+    .getByRole("button", { name: "Close Alice Fixture tab", exact: true })
+    .click();
+  await expect(side).toHaveCount(0);
+  await step("Go back", "Thread root 0");
+  await page.getByRole("button", { name: "Go forward", exact: true }).click();
+  await expect(side).toHaveCount(0);
+  await expectList();
 
   // Reopening the first thread restores its retained draft in a fresh tab.
   await rows

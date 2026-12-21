@@ -1,4 +1,8 @@
-import type { JsonValue, OpenTarget } from "../../features/navigation/targets";
+import type {
+  JsonValue,
+  NavigationScope,
+  OpenTarget,
+} from "../../features/navigation/targets";
 import type { ActivityFilter, SenderFilter } from "./InboxFilters";
 
 /** Activity's page address; the route contract below applies only to it. */
@@ -75,7 +79,8 @@ export const isInboxRoute = (params: JsonValue) =>
     "visit" in params &&
     typeof params.visit === "string");
 
-export const inboxItemTarget = (): OpenTarget => ({
+export const inboxItemTarget = (scope: NavigationScope): OpenTarget => ({
+  scope,
   ...inboxTarget,
   route: { version: 1, params: { visit: crypto.randomUUID() } },
 });

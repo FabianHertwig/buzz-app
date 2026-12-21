@@ -1,3 +1,4 @@
+import { splitPartition } from "../../features/relay/partition";
 import { threadClaims } from "../../features/pages/message-link";
 import type { PluginModule } from "../../plugins/api";
 import { InboxBadge } from "./InboxBadge";
@@ -31,7 +32,12 @@ export const apply: PluginModule["apply"] = (ctx) => {
       order,
       allowInEditable: true,
       run: () => {
-        void navigator.open(inboxRouteTarget(params));
+        const { scope, viewer } = relay.snapshot();
+        const partition = scope && splitPartition(scope);
+        void navigator.open({
+          ...inboxRouteTarget(params),
+          ...(partition && partition.viewer === viewer && { scope: partition }),
+        });
       },
     });
   open("open-unread", "Open unread in Activity", "a", 20, {
