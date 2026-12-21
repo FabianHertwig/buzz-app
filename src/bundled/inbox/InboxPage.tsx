@@ -293,6 +293,25 @@ type InboxViewProps = {
   threads?: ThreadClaims | undefined;
 };
 
+function dismissVisits(
+  session: RelaySession,
+  navigator: Navigation,
+  scope: NavigationScope,
+  closed: (target: PageTabTarget) => boolean,
+) {
+  const visits = itemVisits.get(session);
+  if (!visits) return;
+  const ids: string[] = [];
+  for (const [id, visit] of visits) {
+    if (!closed(visit.tab)) continue;
+    ids.push(id);
+    visits.delete(id);
+  }
+  // Give the remaining list a distinct address, even if the previous
+  // item occupied the original, plain Activity visit.
+  if (ids.length) navigator.dismiss(ids, inboxItemTarget(scope));
+}
+
 const never = () => false;
 
 /** A row's stable click, which runs the latest committed render's handler.
@@ -330,20 +349,10 @@ export function InboxView({ tabs: Tabs, ...props }: InboxViewProps) {
       navigation={props.navigation}
       // Opening reveals a conversation; reading is earned as it is seen.
       visits={false}
-      onDismissTabs={(closed) => {
-        const visits = itemVisits.get(props.session);
-        if (!visits) return;
-        const ids: string[] = [];
-        for (const [id, visit] of visits) {
-          if (!closed(visit.tab)) continue;
-          ids.push(id);
-          visits.delete(id);
-        }
-        // Give the remaining list a distinct address, even if the previous
-        // item occupied the original, plain Activity visit.
-        if (ids.length)
-          props.navigator.dismiss(ids, inboxItemTarget(props.scope));
-      }}
+      dismissArchivedPreview
+      onDismissTabs={(closed) =>
+        dismissVisits(props.session, props.navigator, props.scope, closed)
+      }
     >
       {list}
     </Tabs>
@@ -671,19 +680,27 @@ function InboxList({
     failedMutation.current = undefined;
     setError(undefined);
   }
-  // The workspace retains moved tabs, collapsed panes and focus. Leave it
-  // alone when we return to the item it already holds.
+  // An archive can arrive while another item or another page is active.
+  useEffect(() => {
+    dismissVisits(
+      session,
+      navigator,
+      scope,
+      ({ channelId }) => !!channelById.get(channelId)?.archived,
+    );
+  }, [channelById, navigator, scope, session]);
+  function retired(channelId: string) {
+    const channel = channelById.get(channelId);
+    return (
+      !!channel &&
+      (channel.archived || channel.huddle || channel.metadataPending)
+    );
+  }
   const restore = useEffectEvent((visit: ItemVisit | undefined) => {
-    if (
-      showing &&
-      visit &&
-      visit.selection.channelId === selectedTarget?.channelId &&
-      visit.selection.messageId === selectedTarget.messageId &&
-      visit.selection.reaction === selectedTarget.reaction
-    )
-      return;
+    // Returning to this visit preserves the workspace even if its row vanished.
+    if (navigation?.entryId === selections.get(session)?.entryId) return;
     cancelRetry();
-    if (visit) {
+    if (visit && !retired(visit.tab.channelId)) {
       // Exact reveals and unread cutoffs belong to the original click.
       const { channelId, threadId } = visit.tab;
       const target = threadId ? { channelId, threadId } : { channelId };
@@ -699,15 +716,13 @@ function InboxList({
   });
   useEffect(() => {
     if (!navigation?.traversal) return;
-    const visit = itemVisits.get(session)?.get(navigation.entryId);
-    if (!visit && navigation.entryId === selections.get(session)?.entryId)
-      return;
-    restore(visit);
+    restore(itemVisits.get(session)?.get(navigation.entryId));
   }, [navigation, session]);
   useEffect(() => {
     selections.set(session, {
       ...selections.get(session),
-      entryId: navigation?.entryId,
+      // The workspace mounts before the host supplies its navigation.
+      ...(navigation?.entryId && { entryId: navigation.entryId }),
       opened,
       target: selectedTarget,
     });
@@ -770,13 +785,7 @@ function InboxList({
   const selectedId =
     selected?.id ?? (selectedReaction ? selectedTarget?.reaction : undefined);
   // A room reclassified as a Huddle belongs to its Huddle composer, not Inbox.
-  const selectedChannel =
-    selectedTarget && channelById.get(selectedTarget.channelId);
-  const selectedRetired =
-    !!selectedChannel &&
-    (selectedChannel.archived ||
-      selectedChannel.huddle ||
-      selectedChannel.metadataPending);
+  const selectedRetired = !!selectedTarget && retired(selectedTarget.channelId);
   useEffect(() => {
     if (
       selectedTarget &&

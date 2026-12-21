@@ -1076,6 +1076,8 @@ export type PageTabsProps = {
     /** Show the page, dropping only its replaceable side preview. */
     showPage: () => void,
   ): ReactNode;
+  /** Drop a replaceable side preview when its channel is archived. */
+  dismissArchivedPreview?: boolean;
   /** Explicit tab closes, excluding passive replacement by another preview. */
   onDismissTabs?(closed: (target: PageTabTarget) => boolean): void;
   /** `false` keeps showing a tab out of its channel visit, so the page decides

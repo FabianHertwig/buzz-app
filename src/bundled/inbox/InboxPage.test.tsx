@@ -4707,6 +4707,7 @@ it("Back to a thread clears the failed DM read retry", async () => {
   h.failSave();
   openRow("A direct reply");
   expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
+  view.rerender(viewAt(h, { ...visit(), entryId: "activity" }));
   view.rerender(viewAt(h, { ...visit(), traversal: true }));
   await waitFor(() => expect(h.focus.snapshot()?.threadId).toBe(h.root?.id));
   // The sync error still offers Retry. It should refresh Activity instead
