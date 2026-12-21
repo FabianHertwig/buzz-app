@@ -4452,11 +4452,12 @@ async function access(
 ) {
   const auth = await gitAuth(event.pubkey, tag(event, "d") ?? "");
   const label = `${tag(event, "name") ?? tag(event, "d")}: ${auth.url}`;
-  if ("scoped" in auth) {
+  if ("launcher" in auth) {
+    const cli = "'" + auth.launcher.replaceAll("'", `'"'"'`) + "'";
     return [
       label,
-      `buzz git clone '${auth.url}'`,
-      "Use buzz git fetch or buzz git push for later operations.",
+      `${cli} git clone '${auth.url}'`,
+      `Use ${cli} git fetch or ${cli} git push for later operations.`,
     ].join("\n");
   }
   const { url, header } = auth;

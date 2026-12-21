@@ -6906,10 +6906,13 @@ it("gives a scoped Git command without putting credentials in the repo tool resp
     repo(bob, "hive", ["chan"]),
   ]);
   const url = `https://relay/git/${bob}/hive.git`;
-  client.gitAuth = vi.fn(async () => ({ url, scoped: true as const }));
+  client.gitAuth = vi.fn(async () => ({
+    url,
+    launcher: "/Buzz Foundation/bin/buzz",
+  }));
   const answer = await callTool(client, { channel: "chan" }, "repo", {});
   expect(answer).toBe(
-    `hive: ${url}\nbuzz git clone '${url}'\nUse buzz git fetch or buzz git push for later operations.`,
+    `hive: ${url}\n'/Buzz Foundation/bin/buzz' git clone '${url}'\nUse '/Buzz Foundation/bin/buzz' git fetch or '/Buzz Foundation/bin/buzz' git push for later operations.`,
   );
 });
 

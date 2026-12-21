@@ -42,7 +42,10 @@ impl Capabilities {
             .or_default()
             .clone();
         cell.get_or_try_init(|| async {
-            let info = crate::relay::relay_info(origin).await?;
+            let info =
+                tokio::time::timeout(Duration::from_secs(3), crate::relay::relay_info(origin))
+                    .await
+                    .map_err(|_| "Git discovery timed out")??;
             if !info.is_object() {
                 return Err("Invalid relay information".to_owned());
             }
@@ -469,15 +472,9 @@ mod tests {
     async fn native_signer_binds_each_request_with_or_without_fi() {
         for required in [true, false] {
             let community = community(required).await;
-            use super::super::tests::{fixture_signed_in, service_over};
-            let fixture = fixture_signed_in(community.fi.clone());
-            let service = service_over(
-                &fixture.host,
-                &community.fi,
-                &fixture.keychain,
-                &fixture.notices,
-                community.host.clone(),
-            );
+            let directory = tempfile::tempdir().unwrap();
+            let service =
+                CredentialService::test_fixture(community.host.clone(), community.fi.clone());
             let advertisement = reply("200 OK", "000eversion 2\n000cls-refs\n0000").replace(
                 "application/json",
                 "application/x-git-upload-pack-advertisement",
@@ -537,7 +534,7 @@ mod tests {
                 let mut git = tokio::process::Command::new("git");
                 let forward = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let address = format!("http://{}", forward.local_addr().unwrap());
-                git.current_dir(fixture._dir.path())
+                git.current_dir(directory.path())
                     .env("http_proxy", &address)
                     .env_remove("no_proxy")
                     .env_remove("NO_PROXY")

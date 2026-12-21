@@ -350,6 +350,8 @@ describe("AcpRuntime", () => {
     const result = listed?.result as { tools?: { name: string }[] } | undefined;
     expect(result?.tools?.map((tool) => tool.name)).toContain("send");
     // Buzz tools act with the relay session's authorities, as Goose's do.
+    // Plain ACP has no agent credential and must use the signed header.
+    expect(appClient.mock.calls.at(-1)?.[1].scopedGit).not.toBe(true);
     expect(appClient).toHaveBeenLastCalledWith(
       expect.anything(),
       expect.objectContaining({

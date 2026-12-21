@@ -135,7 +135,7 @@ export type AgentMedia = Readonly<{
 }>;
 /** A repository's URL and the `Authorization` header Git sends there. */
 export type GitAuth = Readonly<
-  { url: string; header: string } | { url: string; scoped: true }
+  { url: string; header: string } | { url: string; launcher: string }
 >;
 export type AgentsNative = {
   list(): Promise<readonly AgentIdentity[]>;

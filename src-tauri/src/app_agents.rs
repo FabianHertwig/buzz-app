@@ -1649,17 +1649,26 @@ pub(crate) async fn app_agent_git_auth<R: tauri::Runtime>(
     let credentials = app.state::<crate::credential_service::CredentialService>();
     let (member, stamp) = state.caller_stamp(pubkey.clone(), relay.clone()).await?;
     let origin = member.relay.replacen("wss://", "https://", 1);
-    let scoped = scoped_git == Some(true)
-        && bundled_git_carrier(&app)
+    let launcher = bundled_git_carrier(&app).filter(|_| scoped_git == Some(true));
+    let launcher = if launcher.is_some()
         && credentials
             .exact_git_proofs(origin.trim_end_matches('/'))
-            .await;
-    let margin = if scoped { Duration::ZERO } else { GIT_EVIDENCE };
+            .await
+    {
+        launcher
+    } else {
+        None
+    };
+    let margin = if launcher.is_some() {
+        Duration::ZERO
+    } else {
+        GIT_EVIDENCE
+    };
     let (agent, key, evidence) = state.signer_at(pubkey, relay, stamp, margin).await?;
-    if scoped && evidence.header().is_some() {
+    if let Some(launcher) = launcher.filter(|_| evidence.header().is_some()) {
         let url = agent.git_repository_url(&owner, &repo)?;
         evidence.dispatch()?;
-        return Ok(serde_json::json!({ "url": url, "scoped": true }));
+        return Ok(serde_json::json!({ "url": url, "launcher": launcher }));
     }
     let (url, auth) = agent.git_auth(&key, &owner, &repo)?;
     let auth = serde_json::to_vec(&auth).map_err(|_| "Could not authorize Git")?;
@@ -1667,24 +1676,29 @@ pub(crate) async fn app_agent_git_auth<R: tauri::Runtime>(
     Ok(serde_json::json!({ "url": url, "header": git_headers(&auth, evidence.header()) }))
 }
 
-fn bundled_git_carrier<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+fn bundled_git_carrier<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
     #[cfg(windows)]
     {
         let _ = app;
-        false
+        None
     }
     #[cfg(not(windows))]
     {
         use tauri::Manager;
         app.path()
             .resource_dir()
-            .is_ok_and(|root| bundled_git_carrier_at(&root))
+            .ok()
+            .and_then(|root| bundled_git_carrier_at(&root))
     }
 }
 
 #[cfg(not(windows))]
-fn bundled_git_carrier_at(root: &std::path::Path) -> bool {
-    root.join("bin/buzz").is_file()
+fn bundled_git_carrier_at(root: &std::path::Path) -> Option<String> {
+    let path = root.join("bin/buzz");
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    path.into_os_string().into_string().ok()
 }
 
 #[cfg(all(test, not(windows)))]
@@ -1694,9 +1708,12 @@ fn bundled_git_carrier_requires_the_buzz_launcher() {
     let bin = resources.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     std::fs::write(bin.join("git-remote-buzz"), b"helper").unwrap();
-    assert!(!bundled_git_carrier_at(resources.path()));
+    assert!(bundled_git_carrier_at(resources.path()).is_none());
     std::fs::write(bin.join("buzz"), b"launcher").unwrap();
-    assert!(bundled_git_carrier_at(resources.path()));
+    assert_eq!(
+        bundled_git_carrier_at(resources.path()).as_deref(),
+        bin.join("buzz").to_str()
+    );
 }
 
 /// How long the Git headers must stay valid: the minute the `repo` tool

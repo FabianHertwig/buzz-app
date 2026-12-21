@@ -1007,7 +1007,6 @@ export class AcpRuntime {
       const client = () =>
         handle && {
           ...appClient(handle, {
-            scopedGit: true,
             attentionSession: conversation,
             workspaceContext: place?.context ?? {},
             // The serving work's lifetime: nothing acts after it ends.
