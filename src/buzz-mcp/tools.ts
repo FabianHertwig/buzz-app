@@ -456,7 +456,7 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "channel_create",
-    "Create a channel. template: one of your owner's, by name. solo: start a new private Solo chat (stream; no about or template); put your owner in members to include them.",
+    "Create a channel. template: one of your owner's, by name. solo: start a new private Solo chat (stream; no about or template); put your owner in members to include them, and they become its owner with you as an admin.",
     {
       name: str,
       visibility: { type: "string", enum: ["open", "private"] },
@@ -2985,7 +2985,40 @@ class Tools {
       } catch (error) {
         lines.push(`join_role not set: ${reason(error)}`);
       }
+    // Last, so this agent still manages the chat for the setup above.
+    if (solo && labeled(shown)) {
+      const owner = this.client.owner && pubkey(this.client.owner);
+      if (owner && owner !== this.client.pubkey && joining.includes(owner))
+        lines.push(await this.handOver(id, owner));
+    }
     return lines.join("\n");
+  }
+
+  /** A Solo chat this agent started for its owner is theirs: the owner
+   * becomes its owner and this agent steps down to admin, in one event, as
+   * the members dialog transfers ownership. */
+  async handOver(id: string, owner: string) {
+    try {
+      await this.client.publish({
+        kind: 9000,
+        content: "",
+        tags: [
+          ["h", id],
+          ["p", owner, "owner"],
+          ["p", this.client.pubkey, "admin"],
+        ],
+      });
+    } catch (error) {
+      return `your owner was not made its owner: ${reason(error)}`;
+    }
+    const owns = (now: Member[]) =>
+      now.some((m) => m.pubkey === owner && m.role === "owner");
+    const roster = await until(() => this.roster(id), owns).catch(unread);
+    return roster instanceof Error
+      ? `your owner's ownership: the community accepted it but ${roster.message}`
+      : owns(roster)
+        ? "your owner is its owner; you are an admin"
+        : "your owner's ownership: the community accepted it but does not show it yet";
   }
 
   /** Reports each of a new channel's `members` as its roster shows them. */

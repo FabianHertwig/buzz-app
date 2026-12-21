@@ -3497,7 +3497,12 @@ function relay(refused: Readonly<Record<string, string>> = {}) {
         }),
       );
     }
-    if (kind === 9000 || kind === 9021) {
+    // Like the relay, an ownership transfer sets each `p` tag's own role in order.
+    const roled = template.tags.filter((t) => t[0] === "p" && t[2]);
+    if (kind === 9000 && roled.length)
+      for (const [, key = "", role = ""] of roled)
+        put(39002, id, (tags) => [...without(tags, key), ["p", key, "", role]]);
+    if ((kind === 9000 && !roled.length) || kind === 9021) {
       const key = kind === 9021 ? me : target;
       // Like the relay, with no role asked for a member keeps theirs and a
       // new one gets the channel's join_role.
@@ -3743,6 +3748,70 @@ it("creates a Solo chat with its members in the create, as Buzz does", async () 
   await expect(
     callTool(client, {}, "channel_get", { channel: plain }),
   ).resolves.toBe(`${plain} ops (stream, private)\nyou: owner`);
+});
+
+it("hands a Solo chat it starts with its owner over to them, staying an admin", async () => {
+  const { client: base, published } = relay();
+  const client = { ...base, owner: npubEncode(alice) };
+  const answer = await callTool(client, {}, "channel_create", {
+    name: "triage",
+    visibility: "private",
+    solo: true,
+    members: [alice, bob],
+  });
+  const id = published[0]?.tags[0]?.[1] as string;
+  expect(published.slice(1)).toEqual([
+    {
+      kind: 9000,
+      content: "",
+      tags: [
+        ["h", id],
+        ["p", alice, "owner"],
+        ["p", me, "admin"],
+      ],
+    },
+  ]);
+  expect(answer).toBe(
+    `created ${id}\nadded ${alice} Alice Smith\nadded ${bob}\nyour owner is its owner; you are an admin`,
+  );
+  await expect(
+    callTool(client, {}, "member_list", { channel: id }),
+  ).resolves.toBe(`${bob} \n${alice} Alice Smith (owner)\n${me}  (admin)`);
+  // Without the owner in it, or in an ordinary channel, the agent keeps it.
+  await callTool(client, {}, "channel_create", {
+    name: "solo",
+    visibility: "private",
+    solo: true,
+    members: [bob],
+  });
+  await callTool(client, {}, "channel_create", {
+    name: "ops",
+    visibility: "private",
+    members: [alice],
+  });
+  expect(published.filter((e) => e.kind === 9000)).toHaveLength(1);
+});
+
+it("reports a refused Solo handover without failing the create", async () => {
+  const { client: base, published } = relay();
+  const client = {
+    ...base,
+    owner: alice,
+    publish: vi.fn(async (template: Template) => {
+      if (template.kind === 9000) throw new Error("restricted: no");
+      return base.publish(template);
+    }),
+  };
+  const answer = await callTool(client, {}, "channel_create", {
+    name: "triage",
+    visibility: "private",
+    solo: true,
+    members: [alice],
+  });
+  const id = published[0]?.tags[0]?.[1] as string;
+  expect(answer).toBe(
+    `created ${id}\nadded ${alice} Alice Smith\nyour owner was not made its owner: restricted: no`,
+  );
 });
 
 /** A host's workspaces that file everything and have no defaults. */
