@@ -120,11 +120,14 @@ export type SearchUsage = {
   /** The destination last chosen for this typed text, a longer text that
    * starts with it, or a shorter text it starts with, among `candidates`. */
   pick(typed: string, candidates: ReadonlySet<string>): string | undefined;
+  /** When each destination key was last opened, in milliseconds. */
+  visited: ReadonlyMap<string, number>;
 };
 
 export const noSearchUsage: SearchUsage = {
   boost: () => 0,
   pick: () => undefined,
+  visited: new Map(),
 };
 
 export function readSearchUsage(scope: string, now = Date.now()): SearchUsage {
@@ -133,6 +136,7 @@ export function readSearchUsage(scope: string, now = Date.now()): SearchUsage {
     stored.visits.map(([key, score, at]) => [key, decayed(score, at, now)]),
   );
   return {
+    visited: new Map(stored.visits.map(([key, , at]) => [key, at])),
     // Half the maximum at four visits' worth of score.
     boost: (...keys) => {
       const score = keys.reduce((sum, key) => sum + (scores.get(key) ?? 0), 0);

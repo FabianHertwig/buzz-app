@@ -80,6 +80,7 @@ it("puts the earlier choice for this text and usage ahead, within the order", ()
   const usage: SearchUsage = {
     boost: (...keys) => (keys.includes(personKey("b")) ? 1 : 0),
     pick: () => undefined,
+    visited: new Map(),
   };
   expect(order(people, "dana", usage)).toEqual(["Dana Two", "Dana One"]);
 });
@@ -103,6 +104,7 @@ it.each(["", " \t "])(
           ? 1
           : 0,
       pick: () => undefined,
+      visited: new Map(),
     };
     expect(order(people, needle, usage)).toEqual([
       "Direct",

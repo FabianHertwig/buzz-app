@@ -27,20 +27,26 @@ export type ViewState = {
 };
 const noop = () => {};
 
-/** A live view of the viewer's own messages: new sends arrive without a refresh. */
-export function useSent(session: RelaySession, viewer: string) {
+/** A live view of the viewer's own messages: new sends arrive without a refresh.
+ * Reads nothing until there is a `viewer`; a surface opened often asks for less. */
+export function useSent(
+  session: RelaySession,
+  viewer: string | undefined,
+  { messages = SENT_LIMIT, updates = UPDATE_LIMIT } = {},
+) {
   const [sent, setSent] = useState<ViewState>({
     status: "loading",
     events: [],
   });
   const refresh = useRef<() => void>(noop);
   useEffect(() => {
+    if (!viewer) return;
     let view: View;
     try {
       // Own edits and deletions ride along, so each message reads as it does in Buzz now.
       view = session.observe([
-        { kinds: [9], authors: [viewer], limit: SENT_LIMIT },
-        { kinds: UPDATE_KINDS, authors: [viewer], limit: UPDATE_LIMIT },
+        { kinds: [9], authors: [viewer], limit: messages },
+        { kinds: UPDATE_KINDS, authors: [viewer], limit: updates },
       ]);
     } catch {
       setSent({ status: "error", events: [], error: "unavailable" });
@@ -56,7 +62,7 @@ export function useSent(session: RelaySession, viewer: string) {
       stop();
       view.dispose();
     };
-  }, [session, viewer]);
+  }, [session, viewer, messages, updates]);
   return { sent, refresh };
 }
 
