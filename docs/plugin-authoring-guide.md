@@ -949,6 +949,22 @@ Ship your own artwork for `badge`, such as an inline `svg` drawn in
 badge icons. `ctx.conversation.ui.SubtaskIcon` is deprecated: it remains only
 so plugins that already use it keep their badge, and may be absent.
 
+### Return to a page from a conversation preview
+
+The child of `ctx.conversation.ui.Tabs` receives `(open, close, isOpen, showPage)`.
+Check for `showPage` before using preview history. Call `showPage?.()` to
+select the page and drop only its replaceable side preview. Tabs moved to
+the main pane stay open.
+
+When `showPage` is present, the host also supports two optional props.
+Set `dismissArchivedPreview` to drop the preview when its channel is archived.
+Use `onDismissTabs` to receive a predicate matching explicitly closed targets.
+Replacing one preview with another does not trigger that callback. For example,
+a search page can keep earlier results in history until their tabs close.
+
+Older hosts pass only the first three arguments and ignore both props.
+Keep the current preview on those hosts and let the host manage tab closes.
+
 ### Route a message link to your page
 
 A versioned page route can define `route.resolveMessageLink(link, signal)`.

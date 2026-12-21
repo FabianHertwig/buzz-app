@@ -210,6 +210,7 @@ export function useConversationTabs({
   navigation,
   routed,
   onCloseThread,
+  onCloseConversation,
   moveThreadInline,
   onRetryNavigation,
   conversationToolbar,
@@ -276,6 +277,7 @@ export function useConversationTabs({
   routed?:
     | { channelId: string; messageId: string; navigation: PageNavigation }
     | undefined;
+  onCloseConversation?(tab: Extract<Tab, { kind: "conversation" }>): void;
   onCloseThread?(
     tab: Extract<Tab, { kind: "thread" }>,
     active: boolean,
@@ -736,7 +738,9 @@ export function useConversationTabs({
     // Once its pane empties, the page's own focus return (to the opener) is
     // the last word; until then focus stays with the remaining tabs.
     const notify = (last: boolean) => {
-      if (closing?.kind !== "thread") return;
+      if (!closing) return;
+      if (closing.kind === "conversation")
+        return onCloseConversation?.(closing);
       if (inline && moveThreadInline) moveThreadInline.run(closing);
       else onCloseThread?.(closing, !!wasActive, last);
     };

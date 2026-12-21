@@ -191,7 +191,8 @@ afterEach(() => {
   localStorage.clear();
 });
 
-function fixture(visits?: boolean) {
+function fixture(visits?: boolean, previewHistory = false) {
+  const history = new Set(["alpha", "beta"]);
   const channels = [
     { id: "alpha", name: "alpha" },
     { id: "beta", name: "beta" },
@@ -276,8 +277,14 @@ function fixture(visits?: boolean) {
       host={host}
       extensions={{} as ConversationExtensions}
       visits={visits}
+      dismissArchivedPreview={previewHistory}
+      onDismissTabs={(closed) => {
+        for (const channelId of history) {
+          if (closed({ channelId })) history.delete(channelId);
+        }
+      }}
     >
-      {(next, closer, opened) => {
+      {(next, closer, opened, showPage) => {
         open = next;
         close = closer;
         isOpen = opened;
@@ -285,6 +292,11 @@ function fixture(visits?: boolean) {
         return (
           <>
             <p>Chat list</p>
+            {previewHistory && showPage && (
+              <button type="button" onClick={showPage}>
+                Return to list
+              </button>
+            )}
             <Links />
           </>
         );
@@ -295,6 +307,17 @@ function fixture(visits?: boolean) {
     host,
     session,
     openers,
+    history,
+    archiveAlpha() {
+      list = {
+        channels: channels.map((c) =>
+          c.id === "alpha" ? { id: c.id, name: c.name, archived: true } : c,
+        ),
+      };
+      act(() => {
+        for (const notify of listeners) notify();
+      });
+    },
     confirmPending() {
       list = {
         channels: channels.map((c) => (c.cached ? { ...c, cached: false } : c)),
@@ -390,6 +413,21 @@ it.each(["archive", "guest"])(
     expect(screen.getByText(`thread in ${channelId}`)).toBeVisible();
   },
 );
+
+it("keeps earlier targets until an explicit tab close", () => {
+  const page = fixture(false, true);
+  page.open({ channelId: "beta" });
+  page.open({ channelId: "alpha" });
+  page.open({ channelId: "beta" }, { keep: true });
+  fireEvent.click(screen.getByRole("button", { name: "Return to list" }));
+  expect(side()).toEqual(["beta"]);
+  page.open({ channelId: "alpha" });
+  page.archiveAlpha();
+  expect(side()).toEqual(["beta"]);
+  expect([...page.history]).toEqual(["alpha", "beta"]);
+  fireEvent.click(screen.getByRole("button", { name: "Close beta tab" }));
+  expect([...page.history]).toEqual(["alpha"]);
+});
 
 it("gives each conversation tab its sidebar icon", () => {
   const page = fixture();

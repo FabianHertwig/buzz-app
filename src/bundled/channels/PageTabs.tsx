@@ -295,6 +295,8 @@ export function PageTabs({
   extensions,
   visits,
   navigation,
+  onDismissTabs,
+  dismissArchivedPreview,
   focus,
   seen,
   workspace,
@@ -329,8 +331,36 @@ export function PageTabs({
     };
   }, []);
   const fallbackFocus = useRef<HTMLDivElement>(null);
+  function dismissed(tabs: readonly ConversationTab[]) {
+    onDismissTabs?.((target) => {
+      const tab = tabOf(target);
+      return !!tab && tabs.includes(tab);
+    });
+  }
+  // A channel can be archived while the page is away. Omit its preview
+  // before the first render can mount a reader and request the thread.
+  const previewId = dismissArchivedPreview && previews.get(session)?.get(id);
+  const retired =
+    previewId &&
+    tabState.tabs.find(
+      (tab) =>
+        tab.id === previewId &&
+        tabPane(tab) === "side" &&
+        list.channels.some(
+          (channel) => channel.id === tab.channelId && channel.archived,
+        ),
+    );
+  useLayoutEffect(() => {
+    if (retired)
+      tabState.setTabs((tabs) => tabs.filter((tab) => tab !== retired));
+  });
   const secondary = useConversationTabs({
-    state: tabState,
+    onCloseConversation: (tab) => dismissed([tab]),
+    onCloseThread: (tab) => dismissed([tab]),
+    onCloseTabs: dismissed,
+    state: retired
+      ? { ...tabState, tabs: tabState.tabs.filter((tab) => tab !== retired) }
+      : tabState,
     relay: host.relay,
     session,
     panels: host.panels,
@@ -473,6 +503,14 @@ export function PageTabs({
           : `conversation:${channelId}`),
     );
   const isOpen = (target: PageTabTarget) => !!tabOf(target);
+  const showPage = () => {
+    tabState.selectMain(undefined);
+    const preview = previews.get(session)?.get(id);
+    if (preview)
+      tabState.setTabs((tabs) =>
+        tabs.filter((tab) => tab.id !== preview || tabPane(tab) === "main"),
+      );
+  };
   useLayoutEffect(() => {
     closing.current = (target) => {
       const tab = tabOf(target);
@@ -1205,7 +1243,7 @@ export function PageTabs({
                             )}
                           </WorkspaceRow>
                         ) : (
-                          children(open, close, isOpen)
+                          children(open, close, isOpen, showPage)
                         ),
                       },
                       ...secondary.mainItems,
