@@ -586,6 +586,23 @@ it("opens a thread at one of its messages", () => {
   expect(thread()).not.toHaveAttribute("data-reveal");
 });
 
+it("keeps a link that reuses a deduplicated preview ID", () => {
+  setThreadPlacementPreference("side");
+  const page = fixture(false, true);
+  const root = { channelId: "alpha", threadId: "older" };
+  const reply = { channelId: "alpha", threadId: "reply" };
+  expect(page.open(root, { keep: true })).toBe(true);
+  expect(page.open(reply)).toBe(true);
+  expect(side()).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Resolve root" }));
+  expect(side()).toHaveLength(1);
+  expect(page.close(root)).toBe(true);
+  expect(page.link("alpha", "reply")).toBe(true);
+  expect(page.isOpen(reply)).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Return to list" }));
+  expect(page.isOpen(reply)).toBe(true);
+});
+
 it("reopens a thread opened at a reply in its tab once its root resolves", () => {
   const page = fixture();
   page.open({ channelId: "alpha", threadId: "reply" });

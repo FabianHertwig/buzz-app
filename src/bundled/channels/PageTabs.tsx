@@ -358,9 +358,16 @@ export function PageTabs({
       ? previewTab
       : undefined;
   useLayoutEffect(() => {
-    if (previewTab && tabPane(previewTab) === "main") forgetPreview(previewTab);
+    // Resolving a reply can merge its tab into an existing thread without
+    // a close event. Only clear the marker this render observed.
+    const page = previews.get(session);
+    if (
+      previewId &&
+      (!previewTab || retired || tabPane(previewTab) === "main") &&
+      page?.get(id) === previewId
+    )
+      page.delete(id);
     if (retired) {
-      forgetPreview(retired);
       tabState.setTabs((tabs) => tabs.filter((tab) => tab !== retired));
     }
   });
