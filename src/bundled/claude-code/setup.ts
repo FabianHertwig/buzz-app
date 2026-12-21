@@ -91,7 +91,10 @@ async function queryModels(spawn: Spawn, signal: AbortSignal) {
       { cwd: "~", systemPrompt: "", discovery: true },
     );
     request.signal.throwIfAborted();
-    const models = await process.models();
+    const models = await process.models({
+      settle: true,
+      signal: request.signal,
+    });
     request.signal.throwIfAborted();
     return models;
   } finally {

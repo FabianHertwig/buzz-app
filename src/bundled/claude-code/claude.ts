@@ -173,6 +173,10 @@ export type Settled = Readonly<{
 }>;
 
 const STDERR_LIMIT = 4_000;
+/** How long a freshly started process waits for Claude Code to finish loading
+ * its served model catalog after `initialize` (signaled by `commands_changed`)
+ * before reading `list_models` again. */
+const CATALOG_SETTLE_MS = 1_500;
 /** What `claude` is started with: as the SDK starts it, reporting when it is
  * idle, and never as part of a Claude session that started the app. Its
  * credentials come from `ClaudeAuth`. */
@@ -297,6 +301,14 @@ export class ClaudeProcess {
   private calls = new Map<string, (response: Message) => void>();
   /** The models Claude lists, from its answer to `initialize`. */
   private listed: Promise<readonly ClaudeModel[]> = Promise.resolve([]);
+  /** When this process was spawned, to bound startup catalog settling. */
+  private readonly spawnedAt = Date.now();
+  /** Whether Claude has emitted `commands_changed`, after which its served
+   * model catalog has replaced the compiled startup fallback. */
+  private catalogSettled = false;
+  private readonly catalogWaiters = new Set<() => void>();
+  /** The error this process ended with, once `exited` has settled. */
+  private failure: string | undefined;
   /** The model the next turn runs on; undefined is the session's own. */
   private pickedModel: string | undefined;
   /** The effort the next turn runs at; undefined is the session's own. */
@@ -329,6 +341,8 @@ export class ClaudeProcess {
     this.exited = process.exited.then((code) => {
       this.protectionLifetime.abort();
       this.alive = false;
+      for (const wake of this.catalogWaiters) wake();
+      this.catalogWaiters.clear();
       for (const resolve of this.calls.values())
         resolve({ subtype: "error", error: "Claude exited" });
       this.calls.clear();
@@ -336,6 +350,7 @@ export class ClaudeProcess {
         this.lastError ??
         (this.stderr.trim().split("\n").at(-1) ||
           `Claude exited (${code ?? "signal"})`);
+      this.failure = error;
       this.settle(
         this.stopped && !this.lastError
           ? { ok: true, stopped: true }
@@ -733,12 +748,62 @@ export class ClaudeProcess {
   get started() {
     return this.began;
   }
+  get exitError() {
+    return this.failure;
+  }
   get model() {
     return this.reported;
   }
-  /** The models this session can switch to, without sending a turn. */
-  models() {
-    return this.listed;
+  private async listModels() {
+    if (!this.alive) return undefined;
+    const answer = await this.call({ subtype: "list_models" });
+    if (answer.subtype !== "success") return undefined;
+    const models = (answer.response as Message | undefined)?.models;
+    return Array.isArray(models)
+      ? models.filter(
+          (model): model is ClaudeModel => typeof model?.value === "string",
+        )
+      : undefined;
+  }
+  private waitForCatalog(ms: number, signal?: AbortSignal) {
+    if (this.catalogSettled || !this.alive || ms <= 0 || signal?.aborted)
+      return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.catalogWaiters.delete(done);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.catalogWaiters.add(done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+  /** The models this session can switch to, without sending a turn. Queries
+   * `list_models` when supported so sessions see catalogs loaded after
+   * `initialize`. With `settle`, a freshly started process waits briefly for
+   * startup's served catalog (`commands_changed`) before reading it again. */
+  async models({
+    settle = false,
+    signal,
+  }: Readonly<{ settle?: boolean; signal?: AbortSignal }> = {}) {
+    const initial = await this.listed;
+    if (!this.alive || signal?.aborted) return initial;
+    const refreshed = await this.listModels();
+    if (!refreshed) return initial;
+    if (
+      !settle ||
+      this.catalogSettled ||
+      JSON.stringify(refreshed) !== JSON.stringify(initial)
+    )
+      return refreshed.length ? refreshed : initial;
+    const remaining = CATALOG_SETTLE_MS - (Date.now() - this.spawnedAt);
+    if (remaining > 0) await this.waitForCatalog(remaining, signal);
+    if (!this.alive || signal?.aborted)
+      return refreshed.length ? refreshed : initial;
+    const settled = await this.listModels();
+    return settled?.length ? settled : refreshed.length ? refreshed : initial;
   }
   /** The effort a turn without a pick runs at, when Claude reports it. */
   async readEffort() {
@@ -1146,6 +1211,12 @@ export class ClaudeProcess {
       this.calls.delete(id);
       return;
     }
+    if (message.type === "system" && message.subtype === "commands_changed") {
+      this.catalogSettled = true;
+      for (const wake of this.catalogWaiters) wake();
+      this.catalogWaiters.clear();
+      return;
+    }
     if (
       message.type === "system" &&
       message.subtype === "session_state_changed"
@@ -1273,11 +1344,17 @@ export class ClaudeProcess {
       message.is_error &&
       !this.stopping &&
       message.terminal_reason !== "aborted_streaming"
-    )
+    ) {
+      const listed = Array.isArray(message.errors)
+        ? message.errors.find(
+            (entry): entry is string => typeof entry === "string" && !!entry,
+          )
+        : undefined;
       this.lastError =
         typeof message.result === "string" && message.result
           ? message.result
-          : `Claude stopped (${String(message.subtype)})`;
+          : (listed ?? `Claude stopped (${String(message.subtype)})`);
+    }
     if (!this.reportsState) {
       const active = this.active;
       this.continuation = undefined;

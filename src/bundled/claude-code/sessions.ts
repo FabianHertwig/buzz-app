@@ -153,6 +153,8 @@ type Stoppable = Readonly<{ kill(): unknown; exited: Promise<unknown> }>;
 type Live = {
   process: ClaudeProcess;
   submitted?: boolean;
+  /** Stopped by Buzz (stale settings, idle, eviction, shutdown), not on its own. */
+  killed?: boolean;
   fingerprint: string;
   sections?: string | undefined;
   used: number;
@@ -280,8 +282,8 @@ export class AgentSessions {
   private async lookup() {
     const fingerprint = this.options.fingerprint();
     const read = async (process: ClaudeProcess): Promise<Metadata> => {
-      const [models, model, effort] = await Promise.all([
-        process.models(),
+      const models = await process.models({ settle: true });
+      const [model, effort] = await Promise.all([
         process.readModel(),
         process.readEffort(),
       ]);
@@ -416,6 +418,56 @@ export class AgentSessions {
     handed: () => void,
   ): Promise<Settled> {
     let readmitted = 0;
+    let restarted = false;
+    const crashed = (live: Live) =>
+      !live.process.running && !live.killed && !this.stale(key, live, true);
+    const resetMissing = async (
+      live: Live,
+      saved: SavedSession,
+      error?: string,
+    ): Promise<Settled | "retry"> => {
+      if (
+        this.options.strictResume &&
+        !(saved.pending && error?.includes("No conversation found"))
+      )
+        return {
+          ok: false,
+          error:
+            "The remote Claude session cannot be restored. Start a new session to continue.",
+          ...(error ? { cause: error } : {}),
+        };
+      try {
+        await this.options.store.delete(key);
+        this.drop(key, live);
+        if (fresh) {
+          text = await fresh();
+          steer = steerPrompt(text);
+        }
+      } catch (cause) {
+        console.warn("Claude could not start over", cause);
+        return {
+          ok: false,
+          error: `Claude could not start over: ${message(cause)}`,
+          undelivered: true,
+        };
+      }
+      restarted = true;
+      return "retry";
+    };
+    const recoverGone = async (
+      live: Live,
+      saved: SavedSession | undefined,
+    ): Promise<Settled | "retry"> => {
+      if (!live.process.started && crashed(live)) {
+        if (saved) return resetMissing(live, saved, live.process.exitError);
+        return {
+          ok: false,
+          error: live.process.exitError ?? "Claude exited",
+          undelivered: true,
+        };
+      }
+      return "retry";
+    };
     for (;;) {
       if (this.disposed)
         return { ok: false, error: "Claude was stopped", undelivered: true };
@@ -442,7 +494,7 @@ export class AgentSessions {
         live = opened;
       }
       if (refresh) {
-        text = await refresh();
+        text = await refresh(restarted);
         steer = steerPrompt(text);
       }
       // Last, after every wait: a new turn starts only on settings that still
@@ -451,6 +503,17 @@ export class AgentSessions {
         try {
           await admit();
         } catch (error) {
+          // A saved session that exits on startup cannot answer `initialize`,
+          // so drop it and start over rather than blaming a synced setting.
+          if (saved && !live.process.started && crashed(live)) {
+            const recovered = await resetMissing(
+              live,
+              saved,
+              live.process.exitError ?? message(error),
+            );
+            if (recovered === "retry") continue;
+            return recovered;
+          }
           // Settings that changed during the check stopped the process it
           // read. A process that keeps dying on its own settles here instead.
           if (
@@ -483,8 +546,11 @@ export class AgentSessions {
         this.live.get(key) !== live ||
         !live.process.running ||
         this.stale(key, live, true)
-      )
-        continue;
+      ) {
+        const recovered = await recoverGone(live, saved);
+        if (recovered === "retry") continue;
+        return recovered;
+      }
       if (this.options.strictResume) live.submitted = true;
       const savedState = this.touch(key, live, seen, contextRoot);
       if (this.options.strictResume) {
@@ -496,8 +562,11 @@ export class AgentSessions {
           this.live.get(key) !== live ||
           !live.process.running ||
           this.stale(key, live, true)
-        )
-          continue;
+        ) {
+          const recovered = await recoverGone(live, saved);
+          if (recovered === "retry") continue;
+          return recovered;
+        }
       }
       const activity = {
         ...pick,
@@ -887,7 +956,7 @@ export class AgentSessions {
     await this.touch(key, live, seen, contextRoot);
     this.options.onChange?.();
     void live.process.exited.then(() => {
-      if (this.live.get(key) === live) this.drop(key, live);
+      if (this.live.get(key) === live) this.drop(key, live, false);
     });
   }
   /** Applies a new turn's attribution and keeps the binding it ran with,
@@ -976,14 +1045,15 @@ export class AgentSessions {
         (delivering || !live.process.active))
     );
   }
-  private drop(key: string, live: Live) {
+  private drop(key: string, live: Live, killed = true) {
+    if (killed) live.killed = true;
     clearTimeout(live.timer);
     if (this.live.get(key) === live) {
       this.live.delete(key);
       this.options.onClose?.(key);
       this.options.onChange?.();
     }
-    void live.process.kill();
+    if (killed) void live.process.kill();
   }
 }
 

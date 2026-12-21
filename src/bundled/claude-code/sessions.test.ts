@@ -1953,3 +1953,122 @@ it("settles a failed remote save and permits the next delivery", async () => {
     await f.pool.shutdown();
   }
 });
+
+it("starts over when a resumed session exits before answering initialize during admission", async () => {
+  const store = memoryStore();
+  store.set("c/root", { id: "missing-session", seen: 10, at: 1 });
+  const { pool, claudes } = sessions({ store });
+  const admit = async () => {
+    const current = claudes().at(-1);
+    if (current?.options.args?.includes("--resume")) {
+      current.emit({
+        type: "result",
+        subtype: "error_during_execution",
+        is_error: true,
+        errors: ["No conversation found with session ID: missing-session"],
+      });
+      current.exit(
+        1,
+        "No conversation found with session ID: missing-session\n",
+      );
+    }
+    const { models } = await pool.metadata();
+    if (!models.length) throw new Error("Couldn't check the effort");
+  };
+  try {
+    await expect(
+      pool.deliver("c/root", "follow-up", 20, {
+        admit,
+        fresh: async () => "full history + follow-up",
+      }),
+    ).resolves.toEqual({ ok: true });
+    expect(store.get("c/root")?.id).toBe("new-1");
+    expect(claudes()).toHaveLength(2);
+    expect(claudes()[1]?.prompts).toEqual(["full history + follow-up"]);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+it("starts over when a resumed session exits before the prompt is sent", async () => {
+  const store = memoryStore();
+  store.set("c/root", { id: "missing-session", seen: 10, at: 1 });
+  const { pool, claudes } = sessions({ store });
+  const attribute = async () => {
+    const current = claudes().at(-1);
+    if (current?.options.args?.includes("--resume")) {
+      current.exit(
+        1,
+        "No conversation found with session ID: missing-session\n",
+      );
+    }
+    return undefined;
+  };
+  try {
+    await expect(
+      pool.deliver("c/root", "follow-up", 20, {
+        attribute,
+        fresh: async () => "full history + follow-up",
+      }),
+    ).resolves.toEqual({ ok: true });
+    expect(store.get("c/root")?.id).toBe("new-1");
+    expect(claudes()).toHaveLength(2);
+    expect(claudes()[1]?.prompts).toEqual(["full history + follow-up"]);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+it("retains a missing remote session that exits before the prompt is sent", async () => {
+  const store = memoryStore();
+  store.set("room", { id: "missing-session", seen: 10, at: 1 });
+  const { pool, claudes } = sessions({ store, strictResume: true });
+  const attribute = async () => {
+    const current = claudes().at(-1);
+    current?.emit({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["No conversation found with session ID: missing-session"],
+    });
+    current?.exit(
+      1,
+      "No conversation found with session ID: missing-session\n",
+    );
+    return undefined;
+  };
+  try {
+    await expect(
+      pool.deliver("room", "continue", 20, { attribute }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error:
+        "The remote Claude session cannot be restored. Start a new session to continue.",
+      cause: "No conversation found with session ID: missing-session",
+    });
+    expect(store.get("room")?.id).toBe("missing-session");
+    expect(claudes()).toHaveLength(1);
+  } finally {
+    await pool.shutdown();
+  }
+});
+
+it("fails cleanly when a fresh session exits before its first prompt", async () => {
+  const { pool, claudes } = sessions();
+  const attribute = async () => {
+    claudes().at(-1)?.exit(1, "startup crash\n");
+    return undefined;
+  };
+  try {
+    await expect(
+      pool.deliver("c/root", "hello", 1, { attribute }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: "startup crash",
+      undelivered: true,
+    });
+    expect(claudes()).toHaveLength(1);
+  } finally {
+    await pool.shutdown();
+  }
+});

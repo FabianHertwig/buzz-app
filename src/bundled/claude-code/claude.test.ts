@@ -22,6 +22,7 @@ import {
   type FakeClaude,
   fakeSpawn,
   flush,
+  MODELS,
   sessionState,
 } from "./claude-testing";
 
@@ -1721,4 +1722,60 @@ it("reports identified assistant actions only once to the acknowledged request",
     now.mockRestore();
     await claude.kill();
   }
+});
+
+it("waits for commands_changed when settling models and refreshes via list_models", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const served = [
+    { value: "default", resolvedModel: "claude-opus-5-6" },
+    {
+      value: "opus",
+      resolvedModel: "claude-opus-5-6",
+      supportedEffortLevels: ["low", "medium", "high", "xhigh"],
+    },
+  ];
+  const claude = await ClaudeProcess.start(spawn, {
+    cwd: "/tmp/project",
+    systemPrompt: "",
+    discovery: true,
+  });
+  const [fake] = processes;
+  if (!fake) throw new Error("no process");
+  // Initially list_models still returns the same compiled catalog as initialize.
+  fake.catalog = MODELS;
+  try {
+    const settling = claude.models({ settle: true });
+    await flush();
+    fake.catalog = served;
+    fake.emit({ type: "system", subtype: "commands_changed", commands: [] });
+    await expect(settling).resolves.toEqual(served);
+    // Live sessions also read the latest catalog rather than the stale initialize one.
+    const next = [{ value: "opus", resolvedModel: "claude-opus-5-7" }];
+    fake.catalog = next;
+    await expect(claude.models()).resolves.toEqual(next);
+  } finally {
+    await claude.kill();
+  }
+});
+
+it("captures startup errors from result.errors when result text is absent", async () => {
+  const { spawn, processes } = fakeSpawn();
+  const claude = await ClaudeProcess.start(spawn, {
+    cwd: "/tmp/project",
+    systemPrompt: "",
+    resume: "missing-session",
+  });
+  const [fake] = processes;
+  if (!fake) throw new Error("no process");
+  fake.emit({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    errors: ["No conversation found with session ID: missing-session"],
+  });
+  fake.exit(1, "No conversation found with session ID: missing-session\n");
+  await claude.exited;
+  expect(claude.exitError).toBe(
+    "No conversation found with session ID: missing-session",
+  );
 });

@@ -51,6 +51,9 @@ export type FakeClaude = {
   refuseEnv?: boolean;
   /** What its `mcp_status` answer lists. */
   mcpServers?: Record<string, unknown>[];
+  /** When set, `list_models` returns this catalog; unset mimics an older
+   * Claude without `list_models`. */
+  catalog?: readonly Record<string, unknown>[];
   /** Control requests of this subtype, or that this picks, go unanswered
    * until `answerLate()`. */
   withhold?:
@@ -274,6 +277,9 @@ export function fakeSpawn(
             request_id: message.request_id,
             ...(request.subtype === "mcp_status"
               ? { response: { mcpServers: fake.mcpServers ?? [] } }
+              : {}),
+            ...(request.subtype === "list_models" && fake.catalog
+              ? { response: { models: fake.catalog } }
               : {}),
             ...(request.subtype === "get_settings"
               ? {

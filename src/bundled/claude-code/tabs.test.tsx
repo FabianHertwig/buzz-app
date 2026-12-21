@@ -353,7 +353,21 @@ function applied({
           request_id?: string;
           request?: { subtype?: string };
         };
-        if (message.request?.subtype !== "initialize") return;
+        if (message.request?.subtype !== "initialize") {
+          queueMicrotask(() =>
+            options.onStdout?.(
+              `${JSON.stringify({
+                type: "control_response",
+                response: {
+                  subtype: "error",
+                  request_id: message.request_id,
+                  error: `Unsupported control request subtype: ${message.request?.subtype}`,
+                },
+              })}\n`,
+            ),
+          );
+          return;
+        }
         await catalog.ready;
         queueMicrotask(() =>
           options.onStdout?.(
