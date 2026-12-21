@@ -789,6 +789,76 @@ describe("GooseSetup", () => {
     ).toEqual(supported);
   });
 
+  it("lists databricks_v2 models in filter pattern order, one per name", async () => {
+    vi.stubEnv("VITE_BUZZ_DATABRICKS_MODEL_FILTER", "acme.prod.*,system.ai.*");
+    const v2 = {
+      providerId: "databricks_v2",
+      providerName: "Databricks AI Gateway",
+      configured: true,
+      visibleInSetup: true,
+    };
+    const supported = [
+      "system.ai.gpt-6-1-sol",
+      "system.ai.llama-4",
+      "acme.prod.gpt-6-1-sol",
+      "acme.prod.gpt-6-1-sol-fast",
+      "system.ai.gpt-6-1-sol-2026-11-01",
+      "goose-gpt-5-5",
+    ];
+    const { setup: goose } = setup({
+      providers: [v2],
+      supported,
+      thinking: {
+        "system.ai.gpt-6-1-sol": { current: "low", levels: ["low", "high"] },
+      },
+    });
+    expect((await goose.models("databricks_v2")).map(({ id }) => id)).toEqual([
+      "acme.prod.gpt-6-1-sol",
+      "acme.prod.gpt-6-1-sol-fast",
+      "system.ai.llama-4",
+      "system.ai.gpt-6-1-sol-2026-11-01",
+    ]);
+    // The hidden same-name model still runs and stays an agent's current one.
+    await expect(
+      goose.offers({
+        provider: "databricks_v2",
+        model: "system.ai.gpt-6-1-sol",
+        effort: "high",
+      }),
+    ).resolves.toBe(true);
+    const picks = await goose.picks({
+      provider: "databricks_v2",
+      model: "system.ai.gpt-6-1-sol",
+    });
+    expect(picks.current).toBe("system.ai.gpt-6-1-sol");
+    expect(picks.models[0]?.id).toBe("system.ai.gpt-6-1-sol");
+    // A person's own filter sets the order the same way; one pattern keeps
+    // goose's order and every match.
+    const own = setup({
+      providers: [v2],
+      supported,
+      modelFilter: "system.ai.*,acme.prod.*",
+    });
+    expect(
+      (await own.setup.models("databricks_v2")).map(({ id }) => id),
+    ).toEqual([
+      "system.ai.gpt-6-1-sol",
+      "system.ai.llama-4",
+      "system.ai.gpt-6-1-sol-2026-11-01",
+      "acme.prod.gpt-6-1-sol-fast",
+    ]);
+    const single = setup({ providers: [v2], supported, modelFilter: "*.*" });
+    expect(
+      (await single.setup.models("databricks_v2")).map(({ id }) => id),
+    ).toEqual([
+      "system.ai.gpt-6-1-sol",
+      "system.ai.llama-4",
+      "acme.prod.gpt-6-1-sol",
+      "acme.prod.gpt-6-1-sol-fast",
+      "system.ai.gpt-6-1-sol-2026-11-01",
+    ]);
+  });
+
   it("discovers Databricks V2 models despite a populated catalog and refreshes on check", async () => {
     const supported = ["goose-gpt-6-1-sol", "workspace.models.gpt-6-astra"];
     const { fake, setup: goose } = setup({
