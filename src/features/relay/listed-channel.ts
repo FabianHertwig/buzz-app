@@ -11,6 +11,9 @@ export function useListedChannel<T>(
   queries: Partial<Pick<ChannelQueries, "list" | "subscribeList">> | undefined,
   channelId: string | undefined,
   select: (channel: ChannelSummary | undefined) => T,
+  /** Also follow what messages move (previews, activity times) for a
+   * `select` that reads them. */
+  traffic = false,
 ): T {
   const snapshot = () => {
     const list = queries?.list?.();
@@ -19,8 +22,8 @@ export function useListedChannel<T>(
   };
   const subscribe = useCallback(
     (listener: () => void) =>
-      queries?.subscribeList?.(listener, { traffic: false }) ?? unlisted(),
-    [queries],
+      queries?.subscribeList?.(listener, { traffic }) ?? unlisted(),
+    [queries, traffic],
   );
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
@@ -33,8 +36,12 @@ export function useHeaderChannel<T>(
   queries: Pick<ChannelQueries, "list" | "get" | "subscribeList">,
   channelId: string,
   select: (channel: ChannelSummary | undefined) => T,
+  traffic = false,
 ): T {
-  return useListedChannel(queries, channelId, (listed) =>
-    select(listed ?? queries.get?.(channelId)),
+  return useListedChannel(
+    queries,
+    channelId,
+    (listed) => select(listed ?? queries.get?.(channelId)),
+    traffic,
   );
 }

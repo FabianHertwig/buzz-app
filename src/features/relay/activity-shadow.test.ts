@@ -11,6 +11,7 @@ import {
   totals,
 } from "./activity-relay-fixture";
 import {
+  aggregateShadowHealth,
   compareUnread,
   createShadowComparer,
   createShadowReportRegistry,
@@ -19,10 +20,14 @@ import {
   SHADOW_DEBOUNCE_MS,
   SHADOW_PERSISTENCE_MS,
   type ShadowBase,
+  type ShadowCommunityReport,
   type ShadowMember,
   type ShadowRelayState,
 } from "./activity-shadow";
-import { createActivityStore } from "./activity-store";
+import {
+  type ActivityHealthSnapshot,
+  createActivityStore,
+} from "./activity-store";
 import type {
   ThreadActivitySnapshot,
   UnreadCapability,
@@ -1181,4 +1186,97 @@ it("copies a report without conversation ids or names", () => {
       kind: "unexplained",
     },
   ]);
+});
+
+const healthOf = (
+  applied: number,
+  since: number,
+  extra: Partial<ActivityHealthSnapshot> = {},
+): ActivityHealthSnapshot => ({
+  writes: { applied, blocked: 0, invalid: 0, unknown: 0, held: 0, dropped: 0 },
+  reads: { since, fill: 1, reset: 0, failures: 0, retryAfter: 0 },
+  settleSamples: [100],
+  ...extra,
+});
+
+it("groups shadow reports per community, keeps retired counters per origin and shares a frozen list", async () => {
+  vi.stubEnv("DEV", false);
+  const registry = createShadowReportRegistry();
+  const notified = vi.fn();
+  registry.subscribe(notified);
+  const source = (origin: string, applied: number, since: number) => ({
+    snapshot: () => ({
+      communityOrigin: origin,
+      mode: "shadow" as const,
+      relay: applied ? ("ready" as const) : ("unsupported" as const),
+      carryover: applied ? ("done" as const) : ("held" as const),
+      summary: emptyShadowSummary(),
+      ...(applied ? { health: healthOf(applied, since) } : {}),
+    }),
+    subscribe: () => () => {},
+  });
+  const stopBeta = registry.register(source("wss://beta.example.org", 10, 4));
+  const stopAlpha = registry.register(source("wss://alpha.example.org", 0, 0));
+  // Listeners hear later, never inside the change.
+  expect(notified).not.toHaveBeenCalled();
+  await new Promise((resolve) => setTimeout(resolve));
+  expect(notified).toHaveBeenCalledTimes(1);
+
+  const list = registry.communities();
+  expect(list.map((c) => [c.communityOrigin, c.relay, c.carryover])).toEqual([
+    ["wss://alpha.example.org", "unsupported", "held"],
+    ["wss://beta.example.org", "ready", "done"],
+  ]);
+  expect(list[1]?.health).toMatchObject({
+    writes: { applied: 10 },
+    reads: { since: 4 },
+  });
+  expect(Object.isFrozen(list)).toBe(true);
+  expect(() => (list as ShadowCommunityReport[]).pop()).toThrow(TypeError);
+
+  // A reconnect keeps beta's retired counters without bleeding into alpha.
+  stopBeta();
+  const stopBeta2 = registry.register(source("wss://beta.example.org", 3, 2));
+  expect(registry.communities()[0]?.health.writes.applied).toBe(0);
+  expect(registry.communities()[1]?.health).toMatchObject({
+    writes: { applied: 13 },
+    reads: { since: 6 },
+  });
+  expect(registry.snapshot()?.health.writes.applied).toBe(13);
+  stopAlpha();
+  stopBeta2();
+  expect(registry.communities()).toEqual([]);
+  registry.dispose();
+  vi.unstubAllEnvs();
+});
+
+it("aggregates NIP-RS vs relay timing stats across sessions", () => {
+  const health = aggregateShadowHealth(
+    [
+      healthOf(1, 2, { readSamples: [40, 80], firstReadyKind: "since" }),
+      healthOf(1, 0, { readSamples: [160], firstReadyKind: "fill" }),
+    ],
+    [
+      {
+        relayReadyMs: 120,
+        nipRsReadyMs: 450,
+        nipRsCalcSamples: [1.5, 4.5],
+        nipRsPublishSamples: [300],
+      },
+      {
+        relayReadyMs: 310,
+        nipRsReadyMs: 920,
+        nipRsCalcSamples: [9.5],
+        nipRsPublishSamples: [500, 900],
+      },
+    ],
+  );
+  expect(health.timing).toEqual({
+    relayReadyMs: 310,
+    relayStart: "fill",
+    nipRsReadyMs: 920,
+    relayReadMs: { count: 3, p50: 80, p95: 160 },
+    nipRsCalcMs: { count: 3, p50: 4.5, p95: 9.5 },
+    nipRsPublishMs: { count: 3, p50: 500, p95: 900 },
+  });
 });

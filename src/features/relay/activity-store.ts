@@ -70,6 +70,8 @@ export type ActivityHealthSnapshot = Readonly<{
     retryAfter: number;
   }>;
   settleSamples: readonly number[];
+  readSamples?: readonly number[];
+  firstReadyKind?: "fill" | "since";
 }>;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
@@ -483,6 +485,9 @@ export class ActivityStore {
   };
   /** Dispatch-to-answer times of the batches that applied a `mark_through`. */
   private readonly settleSamples: number[] = [];
+  /** Round-trip times of each successful `GET /me/activity` request. */
+  private readonly readSamples: number[] = [];
+  private firstReadyKind: "fill" | "since" | undefined;
   /** Monotonic counter incremented whenever health metrics (write outcomes,
    * read counts, held queue, or settle samples) change, so subscribers can
    * detect health updates in O(1) without calling `snapshot()`. */
@@ -640,6 +645,10 @@ export class ActivityStore {
       }),
       reads: Object.freeze({ ...this.readCounts }),
       settleSamples: freezeArray([...this.settleSamples]),
+      readSamples: freezeArray([...this.readSamples]),
+      ...(this.firstReadyKind !== undefined
+        ? { firstReadyKind: this.firstReadyKind }
+        : {}),
     });
   }
 
@@ -792,7 +801,11 @@ export class ActivityStore {
   }
 
   private async readPage(read: Parameters<typeof activityQuery>[0]) {
-    return parseActivityPage(await this.request(activityQuery(read)));
+    const startedAt = this.now();
+    const page = parseActivityPage(await this.request(activityQuery(read)));
+    this.readSamples.push(Math.max(0, this.now() - startedAt));
+    if (this.readSamples.length > SETTLE_SAMPLES_MAX) this.readSamples.shift();
+    return page;
   }
 
   /** Page one and its followers into a fresh list. */
@@ -856,6 +869,7 @@ export class ActivityStore {
       const { list, sinceSeq, readSeq, page } = await this.readOnce(this.list);
       // Cleared or closed meanwhile: this read was for what came before.
       if (this.closed || epoch !== this.epoch) return;
+      this.firstReadyKind ??= page ? "since" : "fill";
       this.list = list;
       if (page) {
         // Removed keys keep their `readSeq` too, so a slower POST echo cannot
@@ -1195,10 +1209,15 @@ export class ActivityStore {
     await this.writing;
   };
 
-  /** `carry_unread` and `set_state` only: never held by the carryover gate,
-   * and returns each intent's outcome plus any `Retry-After` wait so callers
-   * stop immediately on rate-limit/error responses and back off cleanly. */
-  carry = async (intents: readonly ReadIntent[]): Promise<CarryResult> => {
+  /** `carry_unread`, `set_state`, and whole-thread `mark_unread` (sent by
+   * carryover after `carry_unread` settles) only: never held by the carryover
+   * gate, and returns each intent's outcome plus any `Retry-After` wait so
+   * callers stop immediately on rate-limit/error responses and back off
+   * cleanly. */
+  carry = async (
+    intents: readonly ReadIntent[],
+    deferred?: { refresh?: () => void },
+  ): Promise<CarryResult> => {
     if (this.closed || !intents.length)
       return {
         outcomes: [],
@@ -1207,9 +1226,15 @@ export class ActivityStore {
         sinceReadStarted: this.sinceStarted,
       };
     const early = (intent: ReadIntent) =>
-      intent.type === "carry_unread" || intent.type === "set_state";
+      intent.type === "carry_unread" ||
+      intent.type === "set_state" ||
+      (intent.type === "mark_unread" &&
+        Boolean(intent.target.rootId) &&
+        intent.messageId === undefined);
     if (!intents.every(early))
-      throw new Error("Only carryover and mute intents skip the hold");
+      throw new Error(
+        "Only carryover, mute, and manual thread unread intents skip the hold",
+      );
     const epoch = this.epoch;
     const job = async (): Promise<CarryResult> => {
       const outcomes: IntentOutcome[] = [];
@@ -1253,8 +1278,13 @@ export class ActivityStore {
     const result = this.writing.then(job);
     this.writing = result.catch(() => {});
     const settled = await result;
-    if (!this.closed && epoch === this.epoch && !settled.failed)
-      void this.sync();
+    if (!settled.failed) {
+      const refresh = () => {
+        if (!this.closed && epoch === this.epoch) void this.sync();
+      };
+      if (deferred) deferred.refresh = refresh;
+      else refresh();
+    }
     return settled;
   };
 

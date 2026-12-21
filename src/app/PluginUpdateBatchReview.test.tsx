@@ -42,6 +42,7 @@ const plugin = (slug: string, name: string): PluginInfo => ({
 const marketplace = plugin("market", "Example Market");
 const notes = plugin("notes", "Notes");
 const boards = plugin("boards", "Boards");
+const signed = { ...plugin("signed", "Signed"), hasSignature: true };
 const clock = plugin("clock", "Clock");
 const command = { id: "sample", program: "sample-tool", args: [] };
 const shared = plugin("shared", "Shared lists");
@@ -63,14 +64,16 @@ const offer = ({ manifest }: PluginInfo) => ({
   sha256: target,
   installedSha256: old,
 });
-const initial = [marketplace, notes, boards, clock, shared, weather];
+const initial = [marketplace, notes, boards, clock, shared, weather, signed];
 
 function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("Missing test fixture value");
   return value;
 }
 
-function setup() {
+function setup(
+  candidateManifest?: (installed: PluginInfo) => PluginInfo["manifest"],
+) {
   const state: ReturnType<PluginManager["snapshot"]> = {
     configuration: {
       status: "ready",
@@ -105,8 +108,9 @@ function setup() {
           {
             path: ".",
             revision: sha256,
-            manifest:
-              installed === shared
+            manifest: candidateManifest
+              ? candidateManifest(installed)
+              : installed === shared
                 ? { ...installed.manifest, host: { commands: [command] } }
                 : installed.manifest,
           },
@@ -239,6 +243,7 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
       offer(notes),
       offer(boards),
       offer(marketplace),
+      offer(signed),
       { ...offer(clock), sha256: old.toUpperCase() },
       {
         ...offer(shared),
@@ -254,7 +259,7 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
   expect(
     dialog.getByRole("button", { name: "Update 0 plugins" }),
   ).toBeDisabled();
-  for (const name of ["Weather", "Example Market", "Clock"]) {
+  for (const name of ["Weather", "Example Market", "Clock", "Signed"]) {
     expect(dialog.getByRole("checkbox", { name })).toHaveAttribute(
       "aria-disabled",
       "true",
@@ -265,6 +270,7 @@ it("reviews one exact set, leaves new access unchecked with Select all, and cont
   expect(dialog.getByText(/package is already installed/)).toBeVisible();
   const previewed = f.url.mock.calls.map(([, , review]) => review.id);
   expect(previewed).not.toContain(marketplace.manifest.id);
+  expect(previewed).not.toContain(signed.manifest.id);
   expect(previewed).not.toContain(clock.manifest.id);
   expect(
     dialog.getByText(/Save unfinished forms and stop active plugin workers/),
@@ -533,3 +539,59 @@ it.each(["requester", "host"] as const)(
     await f.root.fiber.dispose();
   },
 );
+
+it("waits for saved device-wide variable names before enabling batch updates that add agentEnv", async () => {
+  const f = setup((installed) =>
+    installed === shared
+      ? {
+          ...installed.manifest,
+          host: {
+            processes: [
+              { id: "agent", program: "example-agent", agentEnv: true },
+            ],
+          },
+        }
+      : installed.manifest,
+  );
+  const { installer } = await f.openCaller();
+  type TauriGlobal = typeof globalThis & {
+    isTauri?: boolean;
+    __TAURI_INTERNALS__?: {
+      invoke: (command: string, args?: unknown) => Promise<unknown>;
+    };
+  };
+  let resolveEnv!: (value: unknown) => void;
+  const host = globalThis as TauriGlobal;
+  host.isTauri = true;
+  host.__TAURI_INTERNALS__ = {
+    invoke: (command: string) =>
+      command === "agent_env_status"
+        ? new Promise((resolve) => {
+            resolveEnv = resolve;
+          })
+        : Promise.resolve(null),
+  };
+  try {
+    f.render();
+    const request = required(installer.requestUpdateBatch);
+    await act(async () => {
+      void request([offer(shared)]);
+    });
+    const dialog = within(
+      await screen.findByRole("dialog", { name: "Select plugin updates" }),
+    );
+    const user = userEvent.setup();
+    await user.click(dialog.getByRole("checkbox", { name: "Shared lists" }));
+    const confirm = dialog.getByRole("button", { name: "Update 1 plugin" });
+    expect(confirm).toBeDisabled();
+    await act(async () => {
+      resolveEnv({ names: ["BATCH_KEY"] });
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await user.click(dialog.getByRole("button", { name: "Cancel" }));
+  } finally {
+    delete host.isTauri;
+    delete host.__TAURI_INTERNALS__;
+    await f.root.fiber.dispose();
+  }
+});

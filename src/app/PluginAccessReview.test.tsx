@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -9,15 +10,44 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
+import { deviceEnvSaved } from "../bundled/agents/agent-env";
 import { AgentsContext } from "../features/agents/react";
 import type { Agents } from "../features/agents/service";
 import type { PluginManifest } from "../plugins/api";
 import {
+  grantsNewProcessAgentEnv,
   PluginAccessReview,
   pluginAccessIncreases,
 } from "./PluginAccessReview";
 
-afterEach(cleanup);
+type TauriGlobal = typeof globalThis & {
+  isTauri?: boolean;
+  __TAURI_INTERNALS__?: {
+    invoke: (command: string, args?: unknown) => Promise<unknown>;
+  };
+};
+
+const nativeCalls: { command: string; args: unknown }[] = [];
+function installTauriInvoke(
+  handler: (command: string, args?: unknown) => Promise<unknown>,
+) {
+  const host = globalThis as TauriGlobal;
+  host.isTauri = true;
+  host.__TAURI_INTERNALS__ = {
+    invoke: (command: string, args?: unknown) => {
+      nativeCalls.push({ command, args });
+      return handler(command, args);
+    },
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  nativeCalls.length = 0;
+  const host = globalThis as TauriGlobal;
+  delete host.isTauri;
+  delete host.__TAURI_INTERNALS__;
+});
 
 const manifest = (files: boolean): PluginManifest => ({
   id: "example.files",
@@ -710,4 +740,233 @@ it("counts choosing the program as changed access", () => {
       screen.getByRole("region", { name: "Changed declarations" }),
     ).getByRole("button", { name: /Start any program the plugin names/ }),
   ).toBeVisible();
+});
+
+const agentProcess = (
+  overrides: Partial<
+    NonNullable<NonNullable<PluginManifest["host"]>["processes"]>[number]
+  > = {},
+): PluginManifest => ({
+  ...manifest(false),
+  host: {
+    processes: [{ id: "agent", program: "example-agent", ...overrides }],
+  },
+});
+
+it.each([
+  ["adding agentEnv", {}, { agentEnv: true }, true],
+  ["removing agentEnv", { agentEnv: true }, {}, false],
+  [
+    "dropping agentEnv to false",
+    { agentEnv: true },
+    { agentEnv: false },
+    false,
+  ],
+  [
+    "dropping agentEnv while changing the program",
+    { agentEnv: true },
+    { program: "other-agent" },
+    true,
+  ],
+  [
+    "dropping agentEnv while adding arguments",
+    { agentEnv: true },
+    { args: ["--serve"] },
+    true,
+  ],
+] as const)(
+  "compares process agentEnv changes: %s",
+  (_, before, after, increases) => {
+    const previous = agentProcess(before);
+    const next = agentProcess(after);
+    expect(pluginAccessIncreases(next, previous)).toBe(increases);
+    render(<PluginAccessReview manifest={next} previousManifest={previous} />);
+    expect(
+      within(
+        screen.getByRole("region", { name: "Changed declarations" }),
+      ).getByRole("button", { name: /^Start / }),
+    ).toBeVisible();
+  },
+);
+
+it.each([
+  ["both true", { agentEnv: true }, { agentEnv: true }],
+  ["absent to false", {}, { agentEnv: false }],
+  ["false to absent", { agentEnv: false }, {}],
+] as const)(
+  "keeps unchanged process agentEnv quiet: %s",
+  (_, before, after) => {
+    const previous = agentProcess(before);
+    const next = agentProcess(after);
+    expect(pluginAccessIncreases(next, previous)).toBe(false);
+    render(<PluginAccessReview manifest={next} previousManifest={previous} />);
+    expect(screen.getByText("No declared access changes")).toBeVisible();
+  },
+);
+
+it("still reports increased access when one process drops agentEnv and another process is added", () => {
+  const previous = agentProcess({ agentEnv: true });
+  const next: PluginManifest = {
+    ...manifest(false),
+    host: {
+      processes: [
+        { id: "agent", program: "example-agent" },
+        { id: "helper", program: "helper-cli" },
+      ],
+    },
+  };
+  expect(pluginAccessIncreases(next, previous)).toBe(true);
+});
+
+it("warns about saved agent API keys in the collapsed row and refreshes concrete device-wide variable names", async () => {
+  let savedNames = ["GEMINI_API_KEY", "GITHUB_TOKEN"];
+  installTauriInvoke(async (command) =>
+    command === "agent_env_status" ? { names: savedNames } : null,
+  );
+
+  render(<PluginAccessReview manifest={agentProcess({ agentEnv: true })} />);
+  const row = screen.getByRole("button", { name: /Start example-agent/ });
+  await waitFor(() =>
+    expect(row).toHaveTextContent(
+      /can read your saved agent API keys and environment variables \(device-wide: GEMINI_API_KEY, GITHUB_TOKEN\)/,
+    ),
+  );
+  expect(nativeCalls).toEqual([{ command: "agent_env_status", args: {} }]);
+
+  fireEvent.click(row);
+  await waitFor(() =>
+    expect(
+      screen.getByText(
+        /Device-wide variables currently saved on this computer:/,
+      ),
+    ).toBeVisible(),
+  );
+  expect(screen.getByText("GEMINI_API_KEY, GITHUB_TOKEN")).toBeVisible();
+
+  savedNames = ["KEY_1", "KEY_2", "KEY_3", "KEY_4", "KEY_5", "KEY_6", "KEY_7"];
+  act(() => {
+    deviceEnvSaved.dispatchEvent(new Event("saved"));
+  });
+  await waitFor(() =>
+    expect(row).toHaveTextContent(
+      /\(device-wide: KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, \+2 more\)/,
+    ),
+  );
+  expect(
+    screen.getByText("KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7"),
+  ).toBeVisible();
+});
+
+it("handles loading, empty, error with Retry, and non-agentEnv states without calling native unnecessarily", async () => {
+  const disclosure =
+    /API keys and other secrets, and the plugin can read them through its spawned process/i;
+  installTauriInvoke(async () => null);
+  render(<PluginAccessReview manifest={agentProcess()} />);
+  const plainRow = screen.getByRole("button", { name: /Start example-agent/ });
+  expect(plainRow).not.toHaveTextContent(/saved agent API keys/i);
+  fireEvent.click(plainRow);
+  await waitFor(() =>
+    expect(
+      screen.getByText(/Allows further arguments and standard input/),
+    ).toBeVisible(),
+  );
+  expect(screen.queryByText(disclosure)).not.toBeInTheDocument();
+  expect(nativeCalls).toHaveLength(0);
+  cleanup();
+
+  let resolveEnv!: (value: unknown) => void;
+  installTauriInvoke(
+    () =>
+      new Promise((resolve) => {
+        resolveEnv = resolve;
+      }),
+  );
+
+  render(<PluginAccessReview manifest={agentProcess({ agentEnv: true })} />);
+  const row = screen.getByRole("button", { name: /Start example-agent/ });
+  expect(row).toHaveTextContent(
+    /can read your saved agent API keys and environment variables \(loading saved variable names…\)/,
+  );
+  fireEvent.click(row);
+  await waitFor(() =>
+    expect(
+      screen.getByText("Loading saved device-wide variable names…"),
+    ).toBeVisible(),
+  );
+  expect(screen.getByText(disclosure)).toBeVisible();
+
+  await act(async () => {
+    resolveEnv({ names: [] });
+  });
+  await waitFor(() =>
+    expect(
+      screen.getByText(
+        "No device-wide agent environment variables are saved on this computer yet.",
+      ),
+    ).toBeVisible(),
+  );
+  expect(row).not.toHaveTextContent("(device-wide:");
+
+  installTauriInvoke(async () => {
+    throw new Error("Credential store locked");
+  });
+  act(() => {
+    deviceEnvSaved.dispatchEvent(new Event("saved"));
+  });
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(
+    "Couldn’t load the saved device-wide variable names on this computer.",
+  );
+  expect(row).toHaveTextContent(/couldn’t load saved variable names/);
+
+  installTauriInvoke(async () => ({ names: ["RECOVERED_KEY"] }));
+  fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+  await waitFor(() =>
+    expect(row).toHaveTextContent(/\(device-wide: RECOVERED_KEY\)/),
+  );
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("loads device-wide variable names when only the previous manifest declared agentEnv", async () => {
+  installTauriInvoke(async (command) =>
+    command === "agent_env_status" ? { names: ["SHARED_TOKEN"] } : null,
+  );
+
+  const previous = agentProcess({ agentEnv: true });
+  const next = agentProcess();
+  expect(pluginAccessIncreases(next, previous)).toBe(false);
+
+  render(<PluginAccessReview manifest={next} previousManifest={previous} />);
+  fireEvent.click(
+    within(
+      screen.getByRole("region", { name: "Changed declarations" }),
+    ).getByRole("button", { name: /Start example-agent/ }),
+  );
+  await waitFor(() => expect(screen.getByText("SHARED_TOKEN")).toBeVisible());
+});
+
+it("compares agentEnv grants per process declaration when deciding whether an update grants new access", () => {
+  const withProcesses = (
+    processes: NonNullable<NonNullable<PluginManifest["host"]>["processes"]>,
+  ): PluginManifest => ({
+    ...manifest(false),
+    host: { processes },
+  });
+  const agentOnly = withProcesses([
+    { id: "agent", program: "example-agent", agentEnv: true },
+    { id: "helper", program: "example-helper" },
+  ]);
+  const agentAndHelper = withProcesses([
+    { id: "agent", program: "example-agent", agentEnv: true },
+    { id: "helper", program: "example-helper", agentEnv: true },
+  ]);
+  const changedProgram = withProcesses([
+    { id: "agent", program: "other-agent", agentEnv: true },
+    { id: "helper", program: "example-helper" },
+  ]);
+  expect(grantsNewProcessAgentEnv(agentOnly, undefined)).toBe(true);
+  expect(grantsNewProcessAgentEnv(agentOnly, agentOnly)).toBe(false);
+  expect(grantsNewProcessAgentEnv(agentAndHelper, agentOnly)).toBe(true);
+  expect(grantsNewProcessAgentEnv(changedProgram, agentOnly)).toBe(true);
+  expect(grantsNewProcessAgentEnv(agentOnly, agentAndHelper)).toBe(false);
 });

@@ -2,7 +2,13 @@ import { assert, describe, expect, it } from "vitest";
 import { shareMessageRows } from "../relay/row-identity";
 import { foldMessages } from "../relay/fold";
 import { profileTarget } from "../profiles/target";
-import { messageEditText, validateMessageEdit } from "./message-edit";
+import {
+  messageEditDraft,
+  messageEditText,
+  validateMessageEdit,
+} from "./message-edit";
+import { composerMarkdown } from "./composer-markdown";
+import { readComposerDocument } from "./composer-document";
 import type { EventData } from "../relay/events";
 
 const author = "a".repeat(64),
@@ -180,4 +186,110 @@ it("row sharing retains latest editable source even when attachment rendering is
     "Updated ![photo](<https://example.com/photo.png>)",
   );
   expect(shareMessageRows(next, next)[0]).toBe(next[0]);
+});
+
+/** The top-level blocks the composer opens for a message, each with its text. */
+const LIMIT = 16_000;
+
+const editorBlocks = (content: string) =>
+  readComposerDocument(
+    messageEditDraft(content, LIMIT),
+    [],
+    "chat",
+  ).content.content.map((block) => `${block.type.name}: ${block.textContent}`);
+
+describe("messageEditDraft", () => {
+  it.each([
+    ["- one\n- two", ["bullet_list: onetwo"]],
+    ["3. three\n4. four", ["ordered_list: threefour"]],
+    [
+      "intro\n\n- one\n- two\n\nafter",
+      ["paragraph: intro", "bullet_list: onetwo", "paragraph: after"],
+    ],
+    [
+      "**bold**, _italic_, ~~gone~~ and `code`",
+      ["paragraph: bold, italic, gone and code"],
+    ],
+    ["> quoted\n> line two", ["blockquote: quoted\nline two"]],
+    ["```js\nconst x = 1\n```", ["code_block: const x = 1"]],
+    ["line one\nline two", ["paragraph: line one\nline two"]],
+    [
+      "para one\n\n\npara two",
+      [
+        "paragraph: para one",
+        "paragraph: ",
+        "paragraph: ",
+        "paragraph: para two",
+      ],
+    ],
+    ["- alpha\n  \n  - nested\n- beta", ["bullet_list: alphanestedbeta"]],
+    [
+      "> quoted\n\n\nafter",
+      ["blockquote: quoted", "paragraph: ", "paragraph: after"],
+    ],
+    ["a \\*literal\\*", ["paragraph: a \\*literal\\*"]],
+    ["R&amp;D at example.org", ["paragraph: R&amp;D at example.org"]],
+    [
+      "**example&#46;org**\n\n**bold**",
+      ["paragraph: **example&#46;org**", "paragraph: ", "paragraph: bold"],
+    ],
+    [
+      "Use \\|\\| before ||secret||",
+      ["paragraph: Use \\|\\| before ||secret||"],
+    ],
+    [
+      "||example&#46;org||\n\n**bold**",
+      ["paragraph: ||example&#46;org||", "paragraph: ", "paragraph: bold"],
+    ],
+    [
+      "||secret|| and ||**bold secret**||",
+      ["paragraph: secret and bold secret"],
+    ],
+  ])(
+    "opens %j formatted as typed, and saving it unchanged sends it as it was",
+    (content, blocks) => {
+      expect(editorBlocks(content)).toEqual(blocks);
+      expect(composerMarkdown(messageEditDraft(content, LIMIT))).toBe(content);
+    },
+  );
+
+  it.each([
+    ["* star\n* bullets", "- star\n- bullets"],
+    ["1) paren", "1. paren"],
+    ["**bold** and *italic*", "**bold** and _italic_"],
+    ["intro\n- one", "intro\n\n- one"],
+    ["- item\n\n- loose", "- item\n- loose"],
+    ["- alpha\n  - nested", "- alpha\n  \n  - nested"],
+  ])(
+    "opens %j formatted and saves it in the form the composer sends",
+    (content, sent) => {
+      expect(messageEditDraft(content, LIMIT).document).toBeDefined();
+      expect(composerMarkdown(messageEditDraft(content, LIMIT))).toBe(sent);
+    },
+  );
+
+  // The chat composer has no heading, table or task item, and these would
+  // change what the timeline shows, so they show and send exactly as typed.
+  it.each([
+    "# Heading\ntext",
+    "| a | b |\n| --- | --- |\n| 1 | 2 |",
+    "- [ ] task\n- [x] done",
+    // Formatted, it holds no text, so saving would ask to delete it.
+    ">",
+  ])("opens %j as its typed source", (content) => {
+    const draft = messageEditDraft(content, LIMIT);
+    expect(draft.text).toBe(content);
+    expect(composerMarkdown(draft)).toBe(content);
+  });
+
+  it("opens as typed source when the timeline shows its table as source", () => {
+    // Formatted, saving would renumber the list the timeline shows as typed.
+    const table = `| ${"h | ".repeat(101)}\n| ${"- | ".repeat(101)}\n${"| x |\n".repeat(99)}`;
+    const content = `1. one\n1. two\n\n${table}`;
+    expect(messageEditDraft(content, LIMIT).document).toBeUndefined();
+  });
+
+  it("opens as typed source when the composer's form would not fit", () => {
+    expect(messageEditDraft("intro\n- one", 11).document).toBeUndefined();
+  });
 });

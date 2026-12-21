@@ -118,6 +118,7 @@ export const visitBeneath = (
 export function createNavigationController(
   history: NavigationHistory,
   timeoutMs = 15_000,
+  normalizeOpen?: (target: OpenTarget) => OpenTarget | undefined,
 ) {
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1)
     throw new Error("Invalid open timeout");
@@ -461,6 +462,9 @@ export function createNavigationController(
             targetKey(withoutJoin(target)) === targetKey(snapshot.entry.target)
           )
             target = parseOpenTarget({ ...address, join: target.join });
+          const normalized = normalizeOpen?.(target);
+          if (normalized)
+            target = parseOpenTarget({ ...normalized, join: target.join });
         } catch {
           return Promise.resolve<OpenResult>({
             status: "failed",
@@ -542,11 +546,12 @@ export function createNavigationController(
           if (options?.replace || dismiss) history.replace(target);
           else {
             const { current, previous } = history.snapshot();
-            // Members hands off to what opens from it, but the join dialog
-            // presents over Members, which stays beneath it.
+            // Members hands off to what opens from it, but Settings and the
+            // join dialog cover the workspace: they present over Members,
+            // which stays beneath them.
             if (
               !history.snapshot().invalidAddress &&
-              !target.join &&
+              !coversWorkspace(target) &&
               current.target.kind === "conversation" &&
               current.target.panel === "members"
             ) {

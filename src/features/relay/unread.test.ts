@@ -1909,15 +1909,23 @@ it("Inbox rows carry their preview message's signed mentions and edit state", ()
     mentionReferences: [h.alice.pubkey],
   });
   expect(preview()?.edited).toBeUndefined();
-  // An edited body no longer binds its original recipients, as in a message.
+  const activity = () =>
+    h.session.unread.activity("room").mentions?.[0]?.previewMentions;
+  expect(activity()).toMatchObject({
+    mentions: [h.viewer.pubkey],
+    mentionReferences: [h.alice.pubkey],
+  });
+  // An edited body no longer binds its original recipients, as in a message,
+  // even when its text is unchanged.
   h.emit([
     signed(h.alice, {
       kind: 40003,
-      content: "@viewer edited",
+      content: "@viewer look",
       tags: [["e", mention.id]],
     }),
   ]);
   expect(preview()?.edited).toBe(true);
+  expect(activity()?.edited).toBe(true);
 });
 
 it("Inbox previews apply each channel's own edits and deletions across several channels", () => {
@@ -9418,7 +9426,11 @@ it("planCarryover covers sharedRow mark-only exclusions, unfollowed thread menti
     expect(plan1.kind).toBe("ready");
     if (plan1.kind === "ready") {
       expect(plan1.targets).toContainEqual({ channelId: room });
-      expect(plan1.targets).toContainEqual({
+      expect(plan1.targets).not.toContainEqual({
+        channelId: room,
+        rootId: unfollowedRoot.id,
+      });
+      expect(plan1.manualThreads).toContainEqual({
         channelId: room,
         rootId: unfollowedRoot.id,
       });
@@ -10073,6 +10085,7 @@ it("planCarryover preserves local-only explicit marks with empty synced maps, sc
 
   let mutateDuringRead = false;
   let seenCutMention: RelayEvent | undefined;
+  const fetchedIds: string[] = [];
   const cutUnread = createUnread({
     viewer: viewer.pubkey,
     reader: {
@@ -10084,6 +10097,7 @@ it("planCarryover preserves local-only explicit marks with empty synced maps, sc
         }[],
       ) => {
         const f = filters[0];
+        if (f?.ids) fetchedIds.push(...f.ids);
         if (f?.["#h"] && f.limit !== 200) {
           // Repair sample omits unseenBroadcast and olderPeerPost.
           return [...filler(chOwnPreview), ...filler(chUnseenBroadcast)];
@@ -10262,6 +10276,92 @@ it("planCarryover preserves local-only explicit marks with empty synced maps, sc
       kind: "ready",
       targets: [{ channelId: chUnseenBroadcast }],
     });
+
+    // Fourth pass: on a cut-off channel, an unloaded thread listed by the relay
+    // is never fetched or carried (even when the channel has a read mark),
+    // while a loaded unread thread and an explicit whole-thread manual mark
+    // still carry.
+    const unloadedRoot = message(viewer, chUnseenBroadcast, "old root", 105);
+    const unloadedReply = message(peer, chUnseenBroadcast, "old reply", 150, [
+      ["e", unloadedRoot.id, "", "root"],
+      ["e", unloadedRoot.id, "", "reply"],
+    ]);
+    const manualRoot = message(
+      viewer,
+      chUnseenBroadcast,
+      "manual old root",
+      90,
+    );
+    const loadedRoot = message(viewer, chUnseenBroadcast, "loaded root", 310);
+    const loadedReply = message(peer, chUnseenBroadcast, "loaded reply", 320, [
+      ["e", loadedRoot.id, "", "root"],
+      ["e", loadedRoot.id, "", "reply"],
+    ]);
+    cutUnread.accept([manualRoot, loadedRoot, loadedReply]);
+    await cutUnread.capability.markUnreadLocal({
+      kind: "thread",
+      channelId: chUnseenBroadcast,
+      rootId: manualRoot.id,
+    });
+    fetchedIds.length = 0;
+    const cutPlan4 = await cutUnread.planCarryover({
+      channels: [{ id: chUnseenBroadcast, dm: false }],
+      rows: activityRows([
+        {
+          kind: "channel",
+          id: chUnseenBroadcast,
+          channelId: chUnseenBroadcast,
+          preview: {
+            id: ordinaryAt300.id,
+            pubkey: peer.pubkey,
+            createdAt: ordinaryAt300.created_at,
+          },
+        },
+        {
+          kind: "thread",
+          id: unloadedRoot.id,
+          channelId: chUnseenBroadcast,
+          rootId: unloadedRoot.id,
+          preview: {
+            id: unloadedReply.id,
+            pubkey: peer.pubkey,
+            createdAt: unloadedReply.created_at,
+          },
+        },
+        {
+          kind: "thread",
+          id: loadedRoot.id,
+          channelId: chUnseenBroadcast,
+          rootId: loadedRoot.id,
+          preview: {
+            id: loadedReply.id,
+            pubkey: peer.pubkey,
+            createdAt: loadedReply.created_at,
+          },
+        },
+      ]),
+      muted: new Set<string>(),
+    });
+    expect(cutPlan4.kind).toBe("ready");
+    if (cutPlan4.kind === "ready") {
+      expect(cutPlan4.targets).toContainEqual({
+        channelId: chUnseenBroadcast,
+        rootId: loadedRoot.id,
+      });
+      expect(cutPlan4.targets).not.toContainEqual({
+        channelId: chUnseenBroadcast,
+        rootId: manualRoot.id,
+      });
+      expect(cutPlan4.targets).not.toContainEqual({
+        channelId: chUnseenBroadcast,
+        rootId: unloadedRoot.id,
+      });
+      expect(cutPlan4.manualThreads).toEqual([
+        { channelId: chUnseenBroadcast, rootId: manualRoot.id },
+      ]);
+    }
+    expect(fetchedIds).not.toContain(unloadedRoot.id);
+    expect(fetchedIds).not.toContain(unloadedReply.id);
   } finally {
     cutUnread.dispose();
   }

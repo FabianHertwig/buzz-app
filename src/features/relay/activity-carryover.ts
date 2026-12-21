@@ -2,8 +2,9 @@
  * The one-time move from NIP-RS to the relay's read state, per
  * `docs/buzz-v1-activity.md` "Moving over from NIP-RS" in block/buzz: mutes
  * first (one `set_state` each), then one `carry_unread` for every channel and
- * listed thread `unread.planCarryover()` decides is unread. Every other intent
- * waits in the store until both have a known outcome for every scope.
+ * listed thread `unread.planCarryover()` decides is unread, then one
+ * `mark_unread` for each whole-thread manual mark once every carry settles.
+ * Every other intent waits in the store until all have a known outcome.
  *
  * All NIP-RS unread rules live in `unread.ts` (`planCarryover`); this module
  * owns only the `/buzz/v1` transition protocol and the mute sync.
@@ -71,6 +72,11 @@ const carryUnread = (target: ActivityTarget): ReadIntent => ({
   target,
 });
 
+const markUnread = (target: ActivityTarget): ReadIntent => ({
+  type: "mark_unread",
+  target,
+});
+
 type SetState = Extract<ReadIntent, { type: "set_state" }>;
 
 const CARRY_BACKOFF_MS = 2_000;
@@ -83,14 +89,21 @@ export function carryBackoff(failures: number, random: () => number) {
   );
 }
 
-/** Sends `carry_unread` intents, re-sending only those whose outcome is
- * unknown on a 200 response, and stopping immediately on any failed HTTP
- * request or `Retry-After` wait so the caller honours backoff and rate limits
- * without replaying already-applied batches. */
-async function settle(store: ActivityStore, intents: readonly ReadIntent[]) {
+/** Sends carryover intents, re-sending only those whose outcome is unknown on
+ * a 200 response, and stopping immediately on any failed HTTP request or
+ * `Retry-After` wait so the caller honours backoff and rate limits without
+ * replaying already-applied batches. */
+async function settle(
+  store: ActivityStore,
+  intents: readonly ReadIntent[],
+  deferred?: { refresh?: () => void },
+) {
   let left = intents;
   for (let attempt = 0; attempt < ATTEMPTS && left.length; attempt++) {
-    const { outcomes, retryAfterMs, failed } = await store.carry(left);
+    const { outcomes, retryAfterMs, failed } = await store.carry(
+      left,
+      deferred,
+    );
     left = left.filter((_, index) => {
       const outcome = outcomes[index];
       return !outcome || outcome === "unknown";
@@ -310,7 +323,16 @@ const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string> | undefined) =>
 type MoveOutcome = { kind: "done" } | { kind: "retry"; retryAfterMs: number };
 
 type PendingMove = {
+  /** Successful writes share one refresh across a relay Retry-After pause. */
+  refresh?: () => void;
   carries: readonly ReadIntent[] | undefined;
+  /** Whole-thread `mark_unread` intents sent after every `carry_unread`
+   * settles so hand-marked threads do not expire after 30 days. */
+  manualMarks: readonly ReadIntent[] | undefined;
+  /** Set once every `carry_unread` settles and only `manualMarks` remain.
+   * `mark_unread` closes carryover on the relay, so a later mute change must
+   * not rewind to re-planning `carry_unread`. */
+  carriesSettled: boolean;
   /** The muted set the pending `carries` were planned with. */
   plannedMuted: ReadonlySet<string>;
   /** Scopes (`channelId/rootId`) carried as unread by this move, passed to
@@ -322,6 +344,34 @@ type PendingMove = {
    * carried scopes while keeping reads made afterwards. */
   heldCursor: number;
 };
+
+function flushRefresh(pending: PendingMove) {
+  const refresh = pending.refresh;
+  delete pending.refresh;
+  refresh?.();
+}
+
+async function finishCarryover(
+  store: ActivityStore,
+  pending: PendingMove,
+  isClosed: () => boolean,
+): Promise<MoveOutcome> {
+  if (pending.manualMarks?.length) {
+    const res = await settle(store, pending.manualMarks, pending);
+    if (isClosed()) return { kind: "done" };
+    if (!res.done) {
+      pending.manualMarks = res.remaining;
+      return { kind: "retry", retryAfterMs: res.retryAfterMs };
+    }
+    pending.manualMarks = undefined;
+  }
+  pending.carriesSettled = false;
+  // Start the read before held writes capture the store's read sequence.
+  // Otherwise its stale snapshot can suppress their acknowledgements.
+  flushRefresh(pending);
+  store.settleCarryover(pending.carriedScopes, pending.heldCursor);
+  return { kind: "done" };
+}
 
 async function move(
   source: CarryoverSource,
@@ -340,11 +390,15 @@ async function move(
     store.settleMutes();
   }
   if (isClosed() || !source.confirmed()) return { kind: "done" };
+  if (pending.carriesSettled) return finishCarryover(store, pending, isClosed);
   // The plan read mutes as they were when it started: a mute change since
   // re-runs it (the change itself triggers the next attempt). Carries already
   // applied stay applied; the new plan sends its own.
   const mutesChanged = () => !sameSet(pending.plannedMuted, mutes.muted());
-  if (pending.carries && mutesChanged()) pending.carries = undefined;
+  if (pending.carries && mutesChanged()) {
+    pending.carries = undefined;
+    pending.manualMarks = undefined;
+  }
   let carryBatch = pending.carries;
   if (!carryBatch) {
     const muted = mutes.muted();
@@ -368,13 +422,29 @@ async function move(
     const targets = plan.targets.filter((target) =>
       isValidActivityChannelId(target.channelId),
     );
+    const manualThreads = (plan.manualThreads ?? []).filter(
+      (target) =>
+        isValidActivityChannelId(target.channelId) && Boolean(target.rootId),
+    );
     carryBatch = targets.map(carryUnread);
+    pending.manualMarks = manualThreads.length
+      ? manualThreads.map(markUnread)
+      : undefined;
+    pending.carriedScopes.clear();
     for (const target of targets)
       pending.carriedScopes.add(`${target.channelId}/${target.rootId ?? ""}`);
+    for (const target of manualThreads)
+      pending.carriedScopes.add(`${target.channelId}/${target.rootId}`);
   }
-  const res = await settle(store, carryBatch);
+  const res = await settle(
+    store,
+    carryBatch,
+    pending.manualMarks || pending.refresh ? pending : undefined,
+  );
+  if (isClosed()) return { kind: "done" };
   if (mutesChanged()) {
     pending.carries = undefined;
+    pending.manualMarks = undefined;
     // Keep a failed POST's backoff; the next attempt plans again.
     return res.done
       ? { kind: "done" }
@@ -385,12 +455,13 @@ async function move(
     return { kind: "retry", retryAfterMs: res.retryAfterMs };
   }
   pending.carries = undefined;
-  store.settleCarryover(pending.carriedScopes, pending.heldCursor);
-  return { kind: "done" };
+  pending.carriesSettled = true;
+  return finishCarryover(store, pending, isClosed);
 }
 
 /** Runs the one-time NIP-RS carryover once ready: mutes first (`set_state`),
- * then `carry_unread` for every NIP-RS-unread channel and listed thread,
+ * then `carry_unread` for every NIP-RS-unread channel and listed thread, then
+ * `mark_unread` for manual whole-thread marks once every carry settles,
  * retrying unknowns (honouring `Retry-After`) until every outcome is known,
  * then opening the write hold via `store.settleCarryover()`. */
 export function createCarryover(
@@ -406,13 +477,25 @@ export function createCarryover(
   let closed = false;
   const pending: PendingMove = {
     carries: undefined,
+    manualMarks: undefined,
+    carriesSettled: false,
     plannedMuted: new Set(),
     carriedScopes: new Set(),
     heldCursor: 0,
   };
   async function attempt() {
-    if (store.isCarried || !readyMutes(source, store, mutes)) return;
-    const moved = await move(source, store, mutes, pending, () => closed);
+    let moved: MoveOutcome;
+    let refreshDelay = 0;
+    try {
+      if (store.isCarried || !readyMutes(source, store, mutes)) return;
+      moved = await move(source, store, mutes, pending, () => closed);
+      // Keep the refresh for the next attempt. Shared API admission adds
+      // one second to Retry-After (activity-api.ts, rateLimitPauseMs).
+      if (pending.refresh && moved.kind === "retry" && moved.retryAfterMs > 0)
+        refreshDelay = moved.retryAfterMs + 1_000;
+    } finally {
+      if (!closed && !refreshDelay) flushRefresh(pending);
+    }
     if (moved.kind === "done" || closed) {
       failures = 0;
       return;
@@ -422,7 +505,11 @@ export function createCarryover(
         waiting = undefined;
         void carryover.run();
       },
-      Math.max(moved.retryAfterMs, carryBackoff(failures++, random)),
+      Math.max(
+        refreshDelay,
+        moved.retryAfterMs,
+        carryBackoff(failures++, random),
+      ),
     );
   }
   const carryover = {

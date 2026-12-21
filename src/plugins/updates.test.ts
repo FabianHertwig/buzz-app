@@ -3038,3 +3038,58 @@ it.each([false, true])(
     }
   },
 );
+
+it("surfaces and prunes a same-revision Git update when stripped agentEnv becomes granted", async () => {
+  const f = fixture();
+  const manifestWith = (agentEnv: boolean) => ({
+    ...f.plugin.manifest,
+    host: {
+      processes: [{ id: "agent", program: "example-agent", agentEnv }],
+    },
+  });
+  const unreviewed: PluginInfo = {
+    ...f.plugin,
+    manifest: manifestWith(false),
+  };
+  const candidate = {
+    ...f.candidate,
+    manifest: manifestWith(true),
+    revision: unreviewed.revision,
+  };
+  const manager = {
+    ...f.manager,
+    imports: {
+      ...f.imports,
+      checkGit: async () => ({ ...f.preview, candidates: [candidate] }),
+    },
+  } as unknown as PluginManager;
+  f.set({
+    status: "ready",
+    externalPluginsPaused: false,
+    catalog: { profile: "test", location: "test", plugins: [unreviewed] },
+  });
+  const updates = createPluginUpdates(manager, async () => null);
+  try {
+    await updates.check(true);
+    expect(updates.capability.getSnapshot().candidates).toEqual([
+      expect.objectContaining({
+        id: unreviewed.manifest.id,
+        installedRevision: unreviewed.revision,
+        candidateRevision: unreviewed.revision,
+      }),
+    ]);
+
+    f.set({
+      status: "ready",
+      externalPluginsPaused: false,
+      catalog: {
+        profile: "test",
+        location: "test",
+        plugins: [{ ...unreviewed, manifest: manifestWith(true) }],
+      },
+    });
+    expect(updates.capability.getSnapshot().candidates).toEqual([]);
+  } finally {
+    updates.dispose();
+  }
+});

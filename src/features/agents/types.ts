@@ -36,6 +36,7 @@ import type {
   ProtectionBinding,
 } from "../agent-protection/service";
 import type { StepOrigin } from "./local-activity";
+import type { TurnFolderErrorCode } from "./turn-folder-fallback";
 import type { SettingsSchema, Subject } from "./agent-config";
 import type { Mode } from "./agent-start";
 import type { ConfigBase, Side } from "./community-config";
@@ -449,6 +450,9 @@ export type AgentSessions = Readonly<{
  * zero. `input` excludes the cache counts; together they are the prompt. */
 export type TokenCounts = Readonly<{
   input?: number;
+  /** Total prompt tokens, including cached, when uncached `input` could not
+   * be separated because a cache count was not recorded. */
+  prompt?: number;
   output?: number;
   cacheRead?: number;
   cacheWrite?: number;
@@ -587,6 +591,44 @@ export type Workspaces = Readonly<{
 /** A section in the owner's sidebar order: a workspace as `group:<id>`, or a
  * built-in section by its key, such as `dms`. */
 export type WorkspaceOrderEntry = Readonly<{ key: string; name: string }>;
+export type AgentWorkspaceTools = Readonly<{
+  list(
+    signal?: AbortSignal,
+  ): Promise<readonly Readonly<{ id: string; name: string }>[]>;
+  conversations(
+    workspace: string,
+    includeArchived: boolean,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceInventory>;
+  locate(
+    channel: string,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceSummary | null>;
+  defaults(
+    workspace: string,
+    chat: WorkspaceChat,
+    signal?: AbortSignal,
+  ): Promise<WorkspaceDefaults>;
+  prepare(
+    workspace: string,
+    audience: WorkspaceAudience,
+    channelId: string,
+    signal?: AbortSignal,
+  ): Promise<(id: string) => Promise<WorkspacePlacement>>;
+  move(
+    id: string,
+    workspace: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<WorkspacePlacement>;
+  create(name: string, signal?: AbortSignal): Promise<string>;
+  rename(workspace: string, name: string, signal?: AbortSignal): Promise<void>;
+  remove(workspace: string, signal?: AbortSignal): Promise<void>;
+  order(
+    keys: readonly string[] | undefined,
+    signal?: AbortSignal,
+  ): Promise<readonly WorkspaceOrderEntry[]>;
+}>;
+
 /** The agent as `run` holds it. A run's handle works for as long as the
  * agent exists; one from `Agents.handle` fails each call while `handle`
  * would not return it, and for good once the agent's type or its plugin is
@@ -687,48 +729,8 @@ export type AgentHandle = Readonly<{
   /** The owner's thread tabs on this device in the agent's community;
    * undefined while it is not connected. */
   tabs(): ReturnType<typeof channelTabs> | undefined;
-  /** On a run's handle only: the owner's sidebar workspaces. */
-  workspaces?: Readonly<{
-    list(
-      signal?: AbortSignal,
-    ): Promise<readonly Readonly<{ id: string; name: string }>[]>;
-    conversations(
-      workspace: string,
-      includeArchived: boolean,
-      signal?: AbortSignal,
-    ): Promise<WorkspaceInventory>;
-    locate(
-      channel: string,
-      signal?: AbortSignal,
-    ): Promise<WorkspaceSummary | null>;
-    defaults(
-      workspace: string,
-      chat: WorkspaceChat,
-      signal?: AbortSignal,
-    ): Promise<WorkspaceDefaults>;
-    prepare(
-      workspace: string,
-      audience: WorkspaceAudience,
-      channelId: string,
-      signal?: AbortSignal,
-    ): Promise<(id: string) => Promise<WorkspacePlacement>>;
-    move(
-      id: string,
-      workspace: string | undefined,
-      signal?: AbortSignal,
-    ): Promise<WorkspacePlacement>;
-    create(name: string, signal?: AbortSignal): Promise<string>;
-    rename(
-      workspace: string,
-      name: string,
-      signal?: AbortSignal,
-    ): Promise<void>;
-    remove(workspace: string, signal?: AbortSignal): Promise<void>;
-    order(
-      keys: readonly string[] | undefined,
-      signal?: AbortSignal,
-    ): Promise<readonly WorkspaceOrderEntry[]>;
-  }>;
+  /** Opens the owner's sidebar workspaces from a private conversation. */
+  workspaces?(channel: string | undefined): AgentWorkspaceTools;
   /** On a run's handle only: Buzz settings on this device. */
   settings?: DeviceSettings;
   /** On a run's handle only: the owner's Bestie in its community; undefined
@@ -787,6 +789,11 @@ export type AgentAttention = Readonly<{
    * which counts as used. Returns the wake as it was; throws an
    * AttentionError when refused. */
   cancelWake(id: string, interest?: string): WakeSummary;
+  /** As `cancelWake`, but a skipped timer occurrence that is saved is
+   * returned only once the skip is saved, or another copy moved the timer
+   * on; when that can't be established soon, it throws an AttentionError to
+   * be tried again. */
+  cancelWakeSaved?(id: string, interest?: string): Promise<WakeSummary>;
   /** Replaces, or with `null` removes, one object; returns it as shown after
    * the write, and whether an object was at `slug` in the record the write
    * was applied to. Throws an AttentionError when refused. */
@@ -899,7 +906,11 @@ export type StandaloneTurn<Config = unknown> = Readonly<{
   prompt(): Promise<string | undefined>;
 }>;
 /** How a standalone turn ended. */
-export type TurnResult = Readonly<{ ok: boolean; error?: string }>;
+export type TurnResult = Readonly<{
+  ok: boolean;
+  error?: string;
+  errorCode?: TurnFolderErrorCode;
+}>;
 /** Where a turn lives: its channel, at the top level or in the thread of
  * the message `root`. */
 export type TurnPlace = Readonly<
@@ -928,13 +939,15 @@ export type Delivery<Config = unknown> = Readonly<{
     }>,
     signal?: AbortSignal,
   ): Promise<RoutedInvocation | undefined>;
-  /** The native adapter calls this after authority and conversation checks. */
+  /** The native adapter calls this after authority and conversation checks.
+   * Its request signal cancels admission without stopping the agent. */
   prepareSession?(
     placement: Readonly<{
       source: AgentSessionSource;
       conversation: AgentSessionSource;
     }>,
     deferred?: boolean,
+    requestSignal?: AbortSignal,
   ): Promise<
     Readonly<{ session: AgentSessionAssociation; context?: string }> | undefined
   >;
@@ -970,9 +983,10 @@ export type Delivery<Config = unknown> = Readonly<{
   signal: AbortSignal;
   /** Keeps the run counted as working after `run` returns, until `done`
    * settles, for a type that hands its work off and returns early. `done`
-   * resolving `{ ok: false, error }` fails the request, and with
-   * `signedOut: true` says it failed because the harness was signed out
-   * (`AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
+   * resolving `{ ok: false, error }` fails the request (with `errorCode`
+   * carrying a path-free `TurnFolderErrorCode`, and `signedOut: true` saying
+   * it failed because the harness was signed out,
+   * `AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
    * owner's Stop ended its turn. */
   workingUntil(done: PromiseLike<unknown>): void;
   /** Optional presentation evidence supplied by the harness, not inferred by the UI. */
@@ -1125,6 +1139,10 @@ export type AgentVoicePipe = Omit<
 >;
 export type HostedAgentType = Omit<AgentType, "voice"> & {
   voice?(seat: AgentVoicePipe): Promise<AgentVoiceConnection>;
+  /** Derived by the host from an approved `host.processes[].agentEnv` grant. */
+  readonly agentEnv?: true;
+  /** Derived by the host when an external plugin registers this agent type. */
+  readonly external?: true;
 };
 export type AgentVoiceConnection = Readonly<{
   /** Owner-only 48 kHz mono frames of up to 5760 samples (native plays out 10 ms frames). Borrowed for this call. */

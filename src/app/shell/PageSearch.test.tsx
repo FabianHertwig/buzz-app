@@ -912,6 +912,15 @@ it("shows a plugin page's declared icon on its search row", async () => {
     <PageSearch
       pages={[
         {
+          key: "example.archive/detail",
+          pluginId: "example.archive",
+          id: "detail",
+          title: "Archived Detail",
+          revision: "one",
+          searchable: false,
+          component: () => null,
+        },
+        {
           key: "example.plugin/main",
           pluginId: "example.plugin",
           id: "main",
@@ -934,6 +943,9 @@ it("shows a plugin page's declared icon on its search row", async () => {
   );
   await user.click(screen.getByRole("button", { name: "Search Buzz" }));
   const dialog = await screen.findByRole("dialog", { name: "Search Buzz" });
+  expect(
+    within(dialog).queryByRole("option", { name: "Archived Detail" }),
+  ).toBeNull();
   const beacon = within(dialog).getByRole("option", { name: "Beacon" });
   const plain = within(dialog).getByRole("option", { name: "Plain" });
   const image = beacon.querySelector("img");

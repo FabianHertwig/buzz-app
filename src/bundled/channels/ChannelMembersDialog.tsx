@@ -31,6 +31,10 @@ import type { Agents, Team } from "../../features/agents/service";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import { AgentCommunityScope } from "../../features/agents/AgentCommunityScope";
 import type { CommunityReader } from "../../features/communities/service";
+import { MEMBERSHIP_SECTION } from "../../features/communities/CommunityPickerItem";
+import { communityFromScope } from "../../features/relay/gifs";
+import type { CommunityMembership } from "../moderation/membership";
+import { ChannelInviteSection } from "./ChannelInviteSection";
 import { communityPresentation } from "../../features/communities/community-icon";
 import { buzzOpenUrl } from "../../features/navigation/buzz-links";
 import { splitPartition } from "../../features/relay/partition";
@@ -631,6 +635,8 @@ export type ChannelMembersDialogProps = {
 type HostChannelMembersDialogProps = ChannelMembersDialogProps & {
   agents?: Agents;
   communities?: CommunityReader | undefined;
+  /** The community roster; its owners and admins can invite someone new. */
+  membership?: CommunityMembership | undefined;
   navigator?: Navigation | undefined;
   /** The visit that opened this dialog; leaving it retires late results. */
   signal?: AbortSignal | undefined;
@@ -654,6 +660,7 @@ export function ChannelMembersDialog({
   onOpenMessage,
   agents,
   communities,
+  membership,
   navigator,
   signal,
   visit = false,
@@ -919,6 +926,31 @@ export function ChannelMembersDialog({
   const solo = channel?.channelType === "solo";
   const dm = channel?.channelType === "dm";
   const place = solo ? "chat" : dm ? "DM" : "channel";
+  const inviteScope = splitPartition(session.scope);
+  const manageInviteLinks =
+    navigator && inviteScope
+      ? () => {
+          // Settings opens over this dialog's visit, which stays in history:
+          // closing Settings returns here. Settings owns focus meanwhile.
+          openingDestination.current = true;
+          void navigator
+            .open({
+              version: 1,
+              kind: "settings",
+              section: MEMBERSHIP_SECTION,
+              route: { version: 1, params: "invite" },
+              scope: inviteScope,
+            })
+            .finally(() => {
+              openingDestination.current = false;
+            });
+        }
+      : undefined;
+  // Only the host's own channel picker offers community invites.
+  const inviteCommunity =
+    channel && !solo && !dm && !memberActions
+      ? communityFromScope(session.scope)
+      : null;
   // The relay's moderation DM carries its notices; no one joins it.
   const moderationDm =
     dm &&
@@ -2989,6 +3021,12 @@ export function ChannelMembersDialog({
                   })}
                 </ul>
               </section>
+            )}
+            {inviteCommunity && membership && manageInviteLinks && (
+              <ChannelInviteSection
+                membership={membership}
+                onInvite={manageInviteLinks}
+              />
             )}
             {nameError && (
               <p role="status" className="text-body-sm text-subtle">

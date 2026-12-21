@@ -1,5 +1,6 @@
 import type { SidebarContextProps } from "../../features/sidebar/contracts";
-import { useSyncExternalStore } from "react";
+import { symbols } from "@deepseek-ai/cordis";
+import { useRef, useSyncExternalStore } from "react";
 import { MessagesSidebar } from "./MessagesSidebar";
 import { SeenContext, ToursContext, sidebarTourKey } from "./seen-context";
 import { soloSidebarSource } from "./SoloSidebarSource";
@@ -10,6 +11,9 @@ import { channelQuery } from "./channel-query";
 import { isChannelRoute } from "../../features/channel-navigation/routes";
 import type { PluginModule } from "../../plugins/api";
 import { ChannelsPage } from "./ChannelsPage";
+import { MEMBERSHIP_SECTION } from "../../features/communities/CommunityPickerItem";
+import type { ComponentProps } from "react";
+import type { SettingsCards } from "../../features/settings/service";
 import { ConversationWorkspace, PageTabs } from "./PageTabs";
 import { registerCanvas } from "./canvas-panel";
 import { registerPins } from "./pins-panel";
@@ -40,6 +44,19 @@ export const inject = [
   "communityReader",
   "adminAccess",
 ];
+// Each `reflect.get` wraps the service in a new proxy. Keep the first one while
+// the service underneath is the same, or every card reading it redraws.
+function useSteadyService<T>(service: T): T {
+  const kept = useRef(service);
+  if (kept.current !== service && unwrap(kept.current) !== unwrap(service))
+    kept.current = service;
+  return kept.current;
+}
+const unwrap = (value: unknown): unknown =>
+  value && typeof value === "object"
+    ? ((value as { [symbols.original]?: unknown })[symbols.original] ?? value)
+    : value;
+
 export const apply: PluginModule["apply"] = (ctx) => {
   // News for people who used the earlier sidebar; someone new starts tidy.
   ctx.reflect.get("tours")?.declare({ key: sidebarTourKey, kind: "whats-new" });
@@ -53,9 +70,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
         ctx.communityReader.subscribe,
         ctx.communityReader.snapshot,
       );
+      const seen = useSteadyService(ctx.reflect.get("seen"));
+      const tours = useSteadyService(ctx.reflect.get("tours"));
       return (
-        <SeenContext.Provider value={ctx.reflect.get("seen")}>
-          <ToursContext.Provider value={ctx.reflect.get("tours")}>
+        <SeenContext.Provider value={seen}>
+          <ToursContext.Provider value={tours}>
             <MessagesSidebar
               {...props}
               relay={ctx.relay}
@@ -222,7 +241,8 @@ export const apply: PluginModule["apply"] = (ctx) => {
     handlesNavigation: true,
     route: { version: 1, validate: isChannelRoute },
     component: ({ companion, navigation }) => (
-      <ChannelsPage
+      <ChannelsRoute
+        settingsCards={ctx.settingsCards}
         chatMenus={ctx.conversation.chatMenus}
         navigation={navigation}
         navigator={navigator}
@@ -243,3 +263,20 @@ export const apply: PluginModule["apply"] = (ctx) => {
     ),
   });
 };
+
+/** The channels page, told whether the community's Membership settings exist
+ * to open: the plugin that owns them can be turned off. */
+function ChannelsRoute({
+  settingsCards,
+  ...props
+}: ComponentProps<typeof ChannelsPage> & {
+  settingsCards: Pick<SettingsCards, "subscribe" | "has">;
+}) {
+  const available = () => settingsCards.has(MEMBERSHIP_SECTION);
+  const communityInvites = useSyncExternalStore(
+    settingsCards.subscribe,
+    available,
+    available,
+  );
+  return <ChannelsPage {...props} communityInvites={communityInvites} />;
+}

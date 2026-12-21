@@ -100,6 +100,20 @@ test("reset discards the list and reads page one again", async () => {
   expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
 });
 
+test("a reset read records one timing sample per GET", async () => {
+  const { relay, store } = loaded();
+  await store.sync();
+  const before = store.healthSnapshot().readSamples?.length ?? 0;
+  relay.read({ rows: [], reset: true, marker: null });
+  relay.read(firstPage([conversationRow(CHANNEL)], { next: "cursor1" }));
+  relay.read({
+    ...firstPage([conversationRow(DM, { kind: "dm" })]),
+    next: null,
+  });
+  await store.sync();
+  expect(store.healthSnapshot().readSamples).toHaveLength(before + 3);
+});
+
 test("a removed conversation drops its threads with it", async () => {
   const { relay, store } = loaded();
   await store.sync();

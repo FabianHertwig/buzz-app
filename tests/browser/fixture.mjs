@@ -208,6 +208,7 @@ export const test = base.extend({
   companionFixture: [false, { option: true, scope: "worker" }],
   // Off builds the production channel settings, without Diagnostics.
   diagnostics: [true, { option: true, scope: "worker" }],
+  publisherCatalog: [null, { option: true, scope: "worker" }],
   compiledApp: [buildApp, { scope: "worker" }],
   app: async (
     {
