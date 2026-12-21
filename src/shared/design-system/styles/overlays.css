@@ -798,14 +798,87 @@
 [data-sonner-toast][data-y-position]::before {
   content: none;
 }
-.buzz-toast-viewport [data-sonner-toast]:focus-visible {
+.buzz-toast-viewport [data-sonner-toast]:focus-visible,
+.buzz-composer-toaster [data-sonner-toast]:focus-visible {
   box-shadow: none;
 }
 html[data-keyboard-navigation]
-  .buzz-toast-viewport
+  :is(.buzz-toast-viewport, .buzz-composer-toaster)
   [data-sonner-toast]:focus-visible {
   outline: 2px solid var(--border-focus);
   outline-offset: 2px;
+}
+/* The composer's toasts: one quiet line, a little narrower than the composer,
+   tucked behind its top edge like a card stacked behind it. The toaster sits
+   in a zero-height line on that edge, before the composer, so the composer
+   paints over the tucked part; its own stacking context keeps Sonner's toast
+   order from lifting a toast above the composer. */
+.buzz-composer-toaster[data-sonner-toaster][data-y-position][data-x-position] {
+  --composer-toast-tuck: var(--space-4);
+  position: absolute;
+  inset-inline: var(--space-3);
+  bottom: calc(-1 * var(--composer-toast-tuck));
+  width: auto;
+  transform: none;
+  z-index: auto;
+  isolation: isolate;
+  font-family: inherit;
+}
+.buzz-composer-toaster[data-sonner-toaster] [data-sonner-toast] {
+  inset-inline: 0;
+  /* It slides; it doesn't fade. */
+  opacity: 1;
+  transition: transform var(--motion-edge-small);
+}
+.buzz-composer-toaster[data-sonner-toaster]
+  [data-sonner-toast][data-removed="true"] {
+  opacity: 1;
+  pointer-events: none;
+  transition: transform var(--motion-leaving-small);
+}
+/* Older toasts wait behind the front one, showing only their edge. */
+.buzz-composer-toaster[data-sonner-toaster]
+[data-sonner-toast][data-visible="false"] {
+  opacity: 0;
+}
+.buzz-composer-toaster
+  [data-sonner-toast][data-expanded="false"][data-front="false"]
+  .buzz-toast-composer
+  > * {
+  opacity: 0;
+}
+.buzz-composer-toaster[data-sonner-toaster]
+  [data-sonner-toast][data-y-position]::before {
+  content: none;
+}
+.buzz-toast-composer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  box-sizing: border-box;
+  min-height: calc(var(--space-8) + var(--composer-toast-tuck));
+  /* The tucked part is padding, so the words sit in view. */
+  padding: var(--space-1) var(--space-1)
+    calc(var(--space-1) + var(--composer-toast-tuck)) var(--space-4);
+  border: 1px solid var(--border-standard);
+  border-bottom: 0;
+  border-radius: var(--radius-container) var(--radius-container) 0 0;
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+}
+.buzz-toast-composer > .buzz-toast-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* A failure's reason must be readable, so it wraps rather than truncating. */
+.buzz-toast-composer[data-type="error"] {
+  color: var(--text-danger);
+}
+.buzz-toast-composer[data-type="error"] > .buzz-toast-title {
+  white-space: normal;
 }
 .buzz-toast.floating-surface {
   /* Approximate native window corner minus the toast's window inset. */

@@ -1,4 +1,5 @@
 import { ACCENTS, BRAND_GRADIENTS, PALETTE_FAMILIES } from "./brand";
+import { MOTION_PRESETS } from "./motion";
 
 /**
  * Documentation metadata for the shared tokens: names, purposes, sources,
@@ -2335,6 +2336,12 @@ export const MOTION = [
     value: "cubic-bezier(.645,.045,.355,1)",
     use: "Geometry settling after a deliberate selection or release.",
   },
+  ...Object.values(MOTION_PRESETS).map((preset) => ({
+    token: preset.variable.slice(2),
+    variable: preset.variable,
+    value: `${preset.transition.duration * 1000}ms cubic-bezier(${preset.transition.ease.join(",")})`,
+    use: preset.use,
+  })),
 ];
 
 export const ELEVATION = [

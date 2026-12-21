@@ -1,5 +1,6 @@
 import {
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useEffectEvent,
@@ -233,6 +234,8 @@ export function ToastProvider({
 }
 
 type ToastCardProps = {
+  /** `composer`: one quiet line tucked behind a composer's top edge. */
+  variant?: "floating" | "composer";
   exiting?: boolean;
   reachableOverModal?: boolean | undefined;
   title: string;
@@ -243,10 +246,14 @@ type ToastCardProps = {
   tone: Tone;
   closeLabel?: string;
   onClose?: (() => void) | undefined;
+  /** Move focus to the close button, as when the action that held focus
+   * has gone from the toast. */
+  focusClose?: boolean | undefined;
   navigation?: { label: string; open(): void } | undefined;
 };
 
 function ToastCard({
+  variant = "floating",
   exiting,
   reachableOverModal,
   title,
@@ -256,16 +263,59 @@ function ToastCard({
   tone,
   closeLabel = "Dismiss notification",
   onClose,
+  focusClose,
   navigation,
 }: ToastCardProps) {
   const titleId = useId();
   const descriptionId = useId();
   const card = useRef<HTMLDivElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (focusClose) closeButton.current?.focus({ preventScroll: true });
+  }, [focusClose]);
   useEffect(() => {
     const item = card.current?.closest<HTMLElement>("[data-sonner-toast]");
     if (exiting && reachableOverModal && item === document.activeElement)
       item?.blur();
   }, [exiting, reachableOverModal]);
+  // A composer toast isn't swiped away, so Sonner leaves Escape to it.
+  const closeOnEscape = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key !== "Escape" || !onClose) return;
+    event.stopPropagation();
+    onClose();
+  });
+  useEffect(() => {
+    if (variant !== "composer") return;
+    const item = card.current?.closest<HTMLElement>("[data-sonner-toast]");
+    item?.addEventListener("keydown", closeOnEscape);
+    return () => item?.removeEventListener("keydown", closeOnEscape);
+  }, [variant]);
+  if (variant === "composer")
+    return (
+      <div
+        ref={card}
+        inert={exiting}
+        aria-hidden={exiting}
+        data-buzz-ui=""
+        data-type={tone}
+        className="buzz-toast buzz-toast-composer"
+      >
+        <span id={titleId} className="buzz-toast-title text-body-sm">
+          {title}
+        </span>
+        {children}
+        {onClose && (
+          <IconButton
+            ref={closeButton}
+            size="xs"
+            variant="ghost"
+            aria-label={closeLabel}
+            icon={<XIcon size={12} strokeWidth={1.5} aria-hidden="true" />}
+            onClick={onClose}
+          />
+        )}
+      </div>
+    );
   return (
     <div
       ref={card}
@@ -533,5 +583,233 @@ function notification(
           : {}),
       },
     ),
+  );
+}
+
+type ComposerToastTone = "success" | "error" | "info";
+/** An action a composer toast offers. Once it works, the toast's words say
+ * so and the button goes. */
+export type ComposerToastAction = {
+  label: string;
+  /** The toast's words once the action works, such as "Removed Ivy from
+   * #design". */
+  done: string;
+  /** May return a promise; the button shows it's working until it settles. */
+  onClick(): unknown;
+  /** The toast's words if the action fails. */
+  failed(error: unknown): string;
+  timeout?: number;
+};
+export type ComposerToastNotify = (
+  title: string,
+  tone: ComposerToastTone,
+  action?: ComposerToastAction,
+) => void;
+
+const COMPOSER_QUIET_MS = 4000;
+const COMPOSER_ACTION_MS = 8000;
+// How long a toast stays to show its action worked.
+const COMPOSER_DONE_MS = 3000;
+// Past Sonner's exit, which unmounts a dismissed toast after 200ms.
+const COMPOSER_TOASTER_LINGER_MS = 1000;
+
+/**
+ * Toasts about what the last send did, on a composer's top edge. `element`
+ * is null while there is nothing to show, so an idle composer adds nothing to
+ * the page. Mount it in a zero-height, positioned line on that edge, before
+ * the composer, so the composer covers the tucked part. A toast rises from
+ * behind the edge and slides back down; hover or focus holds it, and its X or
+ * Escape sends it away. The edge holds one toast: a newer
+ * one replaces it.
+ *
+ * When an action works, the toast's words say so, its button goes, and the
+ * toast stays a moment to show it. A failure replaces the toast's words. A failure the composer can't
+ * show, because its toast has gone or the composer isn't `presented` or
+ * mounted, comes as an app toast instead; a success it can't show is dropped.
+ */
+export function useComposerToast({ presented }: { presented: boolean }) {
+  const toasterId = useId();
+  const notify = useToastNotification();
+  const app = useRef(notify);
+  app.current = notify;
+  const shown = useRef(presented);
+  shown.current = presented;
+  // The toast on the edge, which can step aside for a newer one.
+  const current = useRef<{ id: string; leave(): void } | undefined>(undefined);
+  const [open, setOpen] = useState(false);
+  const alive = useRef(false);
+  const hosted = useRef(false);
+  // Toasts published before their toaster subscribes would be lost.
+  const waiting = useRef<(() => void)[]>([]);
+  // An effect that runs again at once, as under StrictMode, hasn't left.
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      queueMicrotask(() => {
+        if (!alive.current) current.current?.leave();
+      });
+    };
+  }, []);
+  const host = useCallback(() => {
+    hosted.current = true;
+    for (const publish of waiting.current.splice(0)) publish();
+    return () => {
+      hosted.current = false;
+      queueMicrotask(() => {
+        if (!hosted.current) current.current?.leave();
+      });
+    };
+  }, []);
+  const hostThen = useCallback((publish: () => void) => {
+    if (hosted.current) return publish();
+    waiting.current.push(publish);
+    setOpen(true);
+  }, []);
+  // Once the last toast has finished leaving, the toaster goes too.
+  const retire = useCallback(() => {
+    setTimeout(() => {
+      if (!current.current && !waiting.current.length) setOpen(false);
+    }, COMPOSER_TOASTER_LINGER_MS);
+  }, []);
+  const show = useCallback<ComposerToastNotify>(
+    function show(
+      title: string,
+      tone: ComposerToastTone,
+      action?: ComposerToastAction,
+    ) {
+      if (!alive.current || !shown.current) {
+        if (tone === "error") app.current(title, "error");
+        return;
+      }
+      current.current?.leave();
+      const id = crypto.randomUUID();
+      // Once it starts to leave, a result can no longer change this toast.
+      let closed = false;
+      let result: "none" | "pending" | "done" = "none";
+      let content = { title, tone, action };
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        if (current.current?.id === id) current.current = undefined;
+        retire();
+      };
+      const dismiss = () => {
+        close();
+        toast.dismiss(id);
+      };
+      current.current = {
+        id,
+        leave() {
+          if (closed) return;
+          close();
+          toast.dismiss(id);
+          // A failure is never dropped.
+          if (content.tone === "error") app.current(content.title, "error");
+        },
+      };
+      const act = (offered: ComposerToastAction, button: HTMLElement) => {
+        if (closed || result !== "none") return;
+        result = "pending";
+        render(Infinity);
+        Promise.resolve()
+          .then(() => offered.onClick())
+          .then(
+            () => {
+              if (closed) return;
+              result = "done";
+              content = {
+                title: offered.done,
+                tone: "success",
+                action: undefined,
+              };
+              render(Infinity, button.contains(document.activeElement));
+              // It leaves on time even under the pointer or focus that just
+              // pressed it: the result is shown and announced.
+              setTimeout(() => {
+                if (!closed) {
+                  close();
+                  toast.dismiss(id);
+                }
+              }, COMPOSER_DONE_MS);
+            },
+            (error: unknown) => {
+              const words = offered.failed(error);
+              if (closed || !shown.current) {
+                if (!closed) {
+                  close();
+                  toast.dismiss(id);
+                }
+                app.current(words, "error");
+                return;
+              }
+              result = "none";
+              const focused = button.contains(document.activeElement);
+              content = { title: words, tone: "error", action: undefined };
+              render(COMPOSER_QUIET_MS, focused);
+            },
+          );
+      };
+      // Updating a toast restarts its timer.
+      // A button that goes while it holds focus hands focus to the X.
+      function render(duration: number, focusClose = false) {
+        const offered = content.action;
+        toast.custom(
+          () => (
+            <ToastCard
+              variant="composer"
+              title={content.title}
+              tone={content.tone}
+              onClose={dismiss}
+              focusClose={focusClose}
+            >
+              {offered ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  loading={result === "pending"}
+                  onClick={(event) => act(offered, event.currentTarget)}
+                >
+                  {offered.label}
+                </Button>
+              ) : null}
+            </ToastCard>
+          ),
+          {
+            id,
+            toasterId,
+            duration,
+            // Not swiped: dragging a toast this small selected text instead.
+            dismissible: false,
+            onDismiss: close,
+            onAutoClose: close,
+          },
+        );
+      }
+      hostThen(() => {
+        if (!closed)
+          render(
+            action ? (action.timeout ?? COMPOSER_ACTION_MS) : COMPOSER_QUIET_MS,
+          );
+      });
+    },
+    [toasterId, hostThen, retire],
+  );
+  const element = open ? <ComposerToaster id={toasterId} host={host} /> : null;
+  return { show, element };
+}
+
+function ComposerToaster({ id, host }: { id: string; host(): () => void }) {
+  useEffect(host, [host]);
+  return (
+    <Toaster
+      id={id}
+      position="bottom-center"
+      offset={0}
+      mobileOffset={0}
+      hotkey={[]}
+      customAriaLabel="Send updates"
+      className="buzz-composer-toaster"
+    />
   );
 }

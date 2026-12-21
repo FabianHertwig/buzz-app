@@ -13,8 +13,10 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  type ComposerToastNotify,
   ToastNotice,
   ToastProvider,
+  useComposerToast,
   useToastNotification,
   useToastDismiss,
 } from "./Toast";
@@ -501,4 +503,274 @@ it("tells an action's source when its feedback closes without the action", async
   );
   await waitFor(() => expect(gaveUp).toHaveBeenCalledTimes(2));
   expect(retry).toHaveBeenCalledOnce();
+});
+
+let composerShow: ComposerToastNotify = () => {};
+function ComposerToasts({
+  hosted = true,
+  presented = true,
+}: {
+  hosted?: boolean;
+  presented?: boolean;
+}) {
+  const composer = useComposerToast({ presented });
+  composerShow = composer.show;
+  return hosted ? composer.element : null;
+}
+function ComposerHarness(props: { hosted?: boolean; presented?: boolean }) {
+  return (
+    <ToastProvider>
+      <ComposerToasts {...props} />
+    </ToastProvider>
+  );
+}
+const appToasts = () =>
+  screen.getByRole("region", { name: "App notifications" });
+const sendUpdates = () => screen.getByRole("region", { name: "Send updates" });
+function pendingScout() {
+  let refuse: (reason: unknown) => void = () => {};
+  let settle = () => {};
+  addedScout(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        settle = resolve;
+        refuse = reject;
+      }),
+  );
+  return {
+    refuse: (reason: unknown) => refuse(reason),
+    settle: () => settle(),
+  };
+}
+function composerItem(text: string) {
+  const item = screen.getByText(text).closest("[data-sonner-toast]");
+  if (!item) throw new Error("Composer toast missing");
+  return item;
+}
+function addedScout(onClick: () => unknown, timeout?: number) {
+  act(() =>
+    composerShow("Added Scout to #design", "success", {
+      label: "Remove",
+      done: "Removed Scout from #design",
+      onClick,
+      failed: (error) => `Couldn't remove Scout. ${String(error)}`,
+      ...(timeout ? { timeout } : {}),
+    }),
+  );
+}
+
+it("a composer toast holds while its action runs, says it worked in its words without the button, then leaves 3 seconds on", async () => {
+  vi.useFakeTimers({
+    toFake: [
+      "setTimeout",
+      "clearTimeout",
+      "Date",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+    ],
+  });
+  render(<ComposerHarness />);
+  let settle = () => {};
+  addedScout(
+    () =>
+      new Promise<void>((resolve) => {
+        settle = resolve;
+      }),
+    1000,
+  );
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  const remove = screen.getByRole("button", { name: "Remove" });
+  remove.focus();
+  fireEvent.click(remove);
+  // Still running long past its own timeout: it stays, and says it's busy.
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  const item = composerItem("Added Scout to #design");
+  expect(item).not.toHaveAttribute("data-removed", "true");
+  expect(screen.getByRole("button", { name: "Remove" })).toHaveAttribute(
+    "aria-busy",
+    "true",
+  );
+  await act(async () => settle());
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(
+    within(item as HTMLElement).getByText("Removed Scout from #design"),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+  // The button that held focus has gone, so focus moves to the X.
+  expect(
+    screen.getByRole("button", { name: "Dismiss notification" }),
+  ).toHaveFocus();
+  await act(() => vi.advanceTimersByTimeAsync(2999));
+  expect(item).not.toHaveAttribute("data-removed", "true");
+  // Sonner applies a dismissal over two animation frames.
+  await act(() => vi.advanceTimersByTimeAsync(1 + 2 * 16));
+  expect(item).toHaveAttribute("data-removed", "true");
+});
+
+it("a composer toast's failure replaces its words, announced, without the action", async () => {
+  render(<ComposerHarness />);
+  addedScout(() => Promise.reject("Offline."));
+  const remove = await screen.findByRole("button", { name: "Remove" });
+  remove.focus();
+  fireEvent.click(remove);
+  expect(
+    await screen.findByText("Couldn't remove Scout. Offline."),
+  ).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Dismiss notification" }),
+    ).toHaveFocus(),
+  );
+  expect(
+    screen
+      .getByText("Couldn't remove Scout. Offline.")
+      .closest("[aria-live='polite']"),
+  ).toHaveAccessibleName("Send updates");
+});
+
+it("a composer toast leaves on Escape or its X, and isn't swiped", async () => {
+  render(<ComposerHarness />);
+  addedScout(() => undefined);
+  const title = await screen.findByText("Added Scout to #design");
+  const item = composerItem("Added Scout to #design");
+  expect(item).toHaveAttribute("data-dismissible", "false");
+  fireEvent.keyDown(title, { key: "Escape" });
+  await waitFor(() => expect(item).toHaveAttribute("data-removed", "true"));
+  act(() => composerShow("Added Ivy to #design", "success"));
+  const next = composerItem(
+    (await screen.findByText("Added Ivy to #design")).textContent ?? "",
+  );
+  fireEvent.click(
+    within(next as HTMLElement).getByRole("button", {
+      name: "Dismiss notification",
+    }),
+  );
+  await waitFor(() => expect(next).toHaveAttribute("data-removed", "true"));
+});
+
+it("a failure after its composer toast has gone comes as an app toast", async () => {
+  render(<ComposerHarness />);
+  const removal = pendingScout();
+  fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+  await act(async () => {});
+  fireEvent.keyDown(screen.getByText("Added Scout to #design"), {
+    key: "Escape",
+  });
+  await act(async () => removal.refuse("Offline."));
+  expect(
+    await within(appToasts()).findByText("Couldn't remove Scout. Offline."),
+  ).toBeInTheDocument();
+});
+
+it("leaving the composer while Remove runs sends its failure to the app toast", async () => {
+  const view = render(<ComposerHarness />);
+  const removal = pendingScout();
+  fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+  await act(async () => {});
+  view.rerender(<ComposerHarness hosted={false} />);
+  await act(async () => removal.refuse("Offline."));
+  expect(
+    await within(appToasts()).findByText("Couldn't remove Scout. Offline."),
+  ).toBeInTheDocument();
+  // A success for a composer that has gone is dropped, not republished.
+  view.rerender(<ComposerHarness />);
+  const second = pendingScout();
+  fireEvent.click(
+    await within(sendUpdates()).findByRole("button", { name: "Remove" }),
+  );
+  await act(async () => {});
+  view.rerender(<ComposerHarness hosted={false} />);
+  await act(async () => second.settle());
+  view.rerender(<ComposerHarness />);
+  await act(async () => {});
+  expect(screen.queryByText("Added Scout to #design")).toBeNull();
+  expect(screen.queryByText("Removed Scout from #design")).toBeNull();
+});
+
+it("a retained composer keeps a pending Remove while another conversation is shown", async () => {
+  const view = render(<ComposerHarness />);
+  const removal = pendingScout();
+  fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+  await act(async () => {});
+  view.rerender(<ComposerHarness presented={false} />);
+  view.rerender(<ComposerHarness />);
+  const item = composerItem("Added Scout to #design");
+  await act(async () => removal.settle());
+  expect(
+    await within(item as HTMLElement).findByText("Removed Scout from #design"),
+  ).toBeInTheDocument();
+});
+
+it("a failure while its composer is hidden comes as an app toast", async () => {
+  const view = render(<ComposerHarness />);
+  const removal = pendingScout();
+  fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+  await act(async () => {});
+  view.rerender(<ComposerHarness presented={false} />);
+  await act(async () => removal.refuse("Offline."));
+  expect(
+    await within(appToasts()).findByText("Couldn't remove Scout. Offline."),
+  ).toBeInTheDocument();
+  expect(
+    within(sendUpdates()).queryByText("Couldn't remove Scout. Offline."),
+  ).toBeNull();
+});
+
+it("the composer edge holds one toast: a newer one replaces it, and a failure it replaces moves to the app toast", async () => {
+  render(<ComposerHarness />);
+  addedScout(() => Promise.reject("Offline."));
+  fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+  await within(sendUpdates()).findByText("Couldn't remove Scout. Offline.");
+  act(() =>
+    composerShow("Added Ivy to #design", "success", {
+      label: "Remove",
+      done: "Removed Ivy from #design",
+      onClick: () => Promise.resolve(),
+      failed: String,
+    }),
+  );
+  expect(
+    await within(appToasts()).findByText("Couldn't remove Scout. Offline."),
+  ).toBeInTheDocument();
+  const ivy = composerItem(
+    (await screen.findByText("Added Ivy to #design")).textContent ?? "",
+  );
+  fireEvent.click(
+    within(ivy as HTMLElement).getByRole("button", { name: "Remove" }),
+  );
+  expect(
+    await within(ivy as HTMLElement).findByText("Removed Ivy from #design"),
+  ).toBeInTheDocument();
+  // Only Ivy's toast is left on the edge.
+  await waitFor(() =>
+    expect(
+      within(sendUpdates()).queryByText("Couldn't remove Scout. Offline."),
+    ).toBeNull(),
+  );
+});
+
+it("a composer toast shows under StrictMode's repeated effects", async () => {
+  render(
+    <StrictMode>
+      <ComposerHarness />
+    </StrictMode>,
+  );
+  addedScout(() => undefined);
+  expect(
+    await within(sendUpdates()).findByText("Added Scout to #design"),
+  ).toBeInTheDocument();
+});
+
+it("an idle composer adds no toaster to the page", async () => {
+  render(<ComposerHarness />);
+  expect(screen.queryByRole("region", { name: "Send updates" })).toBeNull();
+  addedScout(() => undefined);
+  const title = await screen.findByText("Added Scout to #design");
+  fireEvent.keyDown(title, { key: "Escape" });
+  await waitFor(
+    () =>
+      expect(screen.queryByRole("region", { name: "Send updates" })).toBeNull(),
+    { timeout: 2000 },
+  );
 });

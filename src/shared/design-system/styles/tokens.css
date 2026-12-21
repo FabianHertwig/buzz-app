@@ -1684,6 +1684,10 @@
   --easing-state: var(--ease-state);
   --easing-enter: var(--ease-enter);
   --easing-settle: var(--ease-settle);
+  /* Motion presets, listed in tokens/motion.ts: a `transition` duration and
+     easing, as in `transition: transform var(--motion-edge-small)`. */
+  --motion-edge-small: var(--time-glide) var(--ease-enter);
+  --motion-leaving-small: var(--time-settle) var(--ease-settle);
 
   /* `text-on-inverse` was `var(--neutral-1)` in both modes and went with
      `bg-inverse`; its two call sites pair `bg-neutral-11` with
@@ -1720,6 +1724,14 @@
 }
 :root[data-message-avatar-size="large"] {
   --size-message-avatar: var(--size-control-lg);
+}
+
+/* Reduced motion makes every motion preset an instant change. */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-edge-small: 0s linear;
+    --motion-leaving-small: 0s linear;
+  }
 }
 
 :root[data-color-mode="dark"],
