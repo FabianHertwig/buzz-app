@@ -78,7 +78,7 @@ function ReaderAttachments({
   const { session, extensions, canOpenLink, onOpenMediaReview } =
     useConversation();
   const renderers = useAttachmentRenderers(extensions?.attachments);
-  const { groups, drawn } = useReaderAttachments(
+  const { groups } = useReaderAttachments(
     message,
     extensions,
     !!onOpenMediaReview,
@@ -114,9 +114,7 @@ function ReaderAttachments({
         reader
         row={message}
         groups={groups.filter((group) => !inRail(group, renderers))}
-        drawn={drawn}
         session={session}
-        extensions={extensions}
         media={media}
         onOpenLink={onOpenLink}
         canOpenLink={canOpenLink}

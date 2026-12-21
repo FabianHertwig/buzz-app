@@ -4012,6 +4012,77 @@ it("leaves out a card a row contribution hides until it stops", async () => {
   preferences.dispose();
 });
 
+it("hides a held card once a plugin removes its focused row", async () => {
+  const registry = rowRegistry({
+    version: 1,
+    id: "focus",
+    render: (row, Default) =>
+      row.id === "beta" ? (
+        row.unread.observedCount === 2 ? (
+          <button type="button">Custom beta</button>
+        ) : null
+      ) : (
+        Default
+      ),
+    hideSection: (section) =>
+      section.rows.every(
+        (row) => row.id === "beta" && row.unread.observedCount !== 2,
+      ),
+  });
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => ({
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: { beta: "work" },
+      starred: [],
+      muted: [],
+    }),
+  });
+  await preferences.queries.ensure();
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    undefined,
+    undefined,
+    registry,
+  );
+  const original = h.session.unread;
+  const quiet = original.snapshot({ kind: "channel", channelId: "beta" });
+  let beta = { ...quiet, observedCount: 2 as number | null };
+  const listeners = new Set<() => void>();
+  const setBeta = (observedCount: number | null) => {
+    beta = { ...quiet, observedCount };
+    for (const listener of listeners) listener();
+  };
+  h.session.unread = {
+    ...original,
+    snapshot: (target) =>
+      target.kind === "channel" && target.channelId === "beta"
+        ? beta
+        : original.snapshot(target),
+    subscribe: (target, listener) => {
+      if (target.kind !== "channel" || target.channelId !== "beta")
+        return original.subscribe(target, listener);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  const card = (key: string) =>
+    document.querySelector(`[data-sidebar-section="${key}"]`);
+  render(h.view("gamma"));
+  const betaRow = await screen.findByRole("button", { name: "Custom beta" });
+  act(() => betaRow.focus());
+  expect(betaRow).toHaveFocus();
+  // Marking beta read removes the custom focused row (dropping focus to
+  // document.body without blur) and makes hideSection return true, so the
+  // memoized card must still re-render to release its focus hold.
+  act(() => setBeta(null));
+  await waitFor(() => expect(card("group:work")).toBeNull());
+  preferences.dispose();
+});
+
 it("reads activity for a contribution that hides cards", async () => {
   const registry = rowRegistry({
     version: 1,

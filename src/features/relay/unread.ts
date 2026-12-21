@@ -61,11 +61,17 @@ export type CarryoverChannel = Readonly<{ id: string; dm: boolean }>;
  * - `wait`: passive wait for engine signals (`subscribeEvidence`, roster, sync)
  *   while repair or thread lookups are still running;
  * - `retry`: transient relay read failed or an empty preview needs backoff;
- * - `ready`: exact `(channelId, rootId?)` targets to send as `carry_unread`. */
+ * - `ready`: exact `(channelId, rootId?)` targets to send as `carry_unread`,
+ *   plus whole-thread manual marks (`manualThreads`) to send as `mark_unread`
+ *   after every carry settles so they do not expire after 30 days. */
 export type CarryoverPlanResult =
   | Readonly<{ kind: "wait" }>
   | Readonly<{ kind: "retry" }>
-  | Readonly<{ kind: "ready"; targets: readonly ActivityTarget[] }>;
+  | Readonly<{
+      kind: "ready";
+      targets: readonly ActivityTarget[];
+      manualThreads?: readonly ActivityTarget[];
+    }>;
 
 /** Passive, no-fetch, no-refold unread state for one channel with observed local
  * evidence, used by debounced shadow comparison without triggering lookups or
@@ -1097,12 +1103,6 @@ export function createUnread({
     string,
     { since: number; channelSig: string; hit: Evidence | boolean }
   >();
-  /** Thread roots omitted by a successful relay ID read (e.g. deleted roots of
-   * still-listed threads), distinct from failed reads. */
-  const missingRoots = new Set<string>();
-  /** Cached viewer-participation checks (`viewerReplies`) for fetched thread
-   * previews whose root is peer-authored or deleted, keyed by `channelId:rootId`. */
-  const previewMembership = new Map<string, boolean>();
   const queued = new Map<
     string,
     {
@@ -3133,8 +3133,6 @@ export function createUnread({
       if (!allowed(channelOf(event) ?? "")) previewEvents.delete(id);
     for (const [id, ch] of receiptHomes)
       if (!allowed(ch)) receiptHomes.delete(id);
-    missingRoots.clear();
-    previewMembership.clear();
     emptyPreviews.clear();
     missingPreviews.clear();
     afterFrontierCache.clear();
@@ -3307,8 +3305,6 @@ export function createUnread({
   function resetLookups() {
     lookups.clear();
     lookupEvents.clear();
-    missingRoots.clear();
-    previewMembership.clear();
     queued.clear();
     retracted.clear();
     witnesses.clear();
@@ -5014,11 +5010,8 @@ export function createUnread({
     const known = times.filter((time) => time !== undefined);
     return known.length ? Math.max(...known) : undefined;
   };
-  const previewTargetKey = (
-    channelId: string,
-    messageId: string,
-    rootId?: string,
-  ) => `${channelId}:${messageId}:${rootId ?? ""}`;
+  const previewTargetKey = (channelId: string, messageId: string) =>
+    `${channelId}:${messageId}`;
   const afterFrontierCacheKey = (
     channelId: string,
     previewId: string,
@@ -5162,14 +5155,12 @@ export function createUnread({
     channelId: string,
     messageId: string,
     state: ReadState,
-    rootId?: string,
     muted = false,
   ): boolean | undefined {
     if (closed || !allowed(channelId)) return undefined;
     indexEvidence();
     if (tombstones.has(messageId)) return false;
     let entry = byId.get(messageId);
-    const fromPreview = !entry;
     if (!entry) {
       const fetched =
         previewEvents.get(messageId) ?? lookupEvents.get(messageId);
@@ -5177,39 +5168,6 @@ export function createUnread({
         entry = evidenceOf(fetched, channelId);
     }
     if (!entry || entry.channelId !== channelId) return undefined;
-    const dm = isDm(channelId);
-    if (rootId !== undefined) {
-      const knownRoot = entry.rootId ?? entry.threadRootId;
-      if (
-        selfAuthored(entry) ||
-        entry.quiet ||
-        (entry.agentQuiet && !agentMention(entry)) ||
-        !entry.parentId ||
-        (knownRoot !== undefined
-          ? knownRoot !== rootId
-          : entry.parentId !== rootId)
-      )
-        return false;
-      if (coveredByFallbackThreadRoot(entry, state, rootId)) return false;
-      const explicitChoice = choices().get(conversationKey(channelId, rootId));
-      if (explicitChoice === false && !entry.mentioned) return false;
-      const rootEvent =
-        byId.get(rootId)?.event ??
-        lookupEvents.get(rootId) ??
-        previewEvents.get(rootId);
-      const key = conversationKey(channelId, rootId);
-      const inThread =
-        explicitChoice === true ||
-        entry.mentioned ||
-        conversation(entry) ||
-        rootEvent?.pubkey === viewer ||
-        previewMembership.get(key) === true;
-      if (inThread) return afterFrontier(entry, state, dm);
-      if (previewMembership.get(key) === false) return false;
-      if (fromPreview || (dm && entry.rootId === undefined)) return undefined;
-      if (unknownConversation(entry, dm)) return undefined;
-      return false;
-    }
     return timelineUnread(entry, state, muted);
   }
   /** Whether a timeline message counts as unread for carryover: not covered
@@ -5260,116 +5218,36 @@ export function createUnread({
     targets: readonly Readonly<{
       channelId: string;
       messageId: string;
-      rootId?: string;
     }>[],
   ): Promise<boolean> {
     if (closed || !targets.length) return true;
     indexEvidence();
     const wanted = new Map<string, string>();
-    const wantedRoots = new Set<string>();
-    const addWanted = (channelId: string, id: string, isRoot = false) => {
+    for (const { channelId, messageId } of targets) {
       if (
         !allowed(channelId) ||
-        byId.has(id) ||
-        tombstones.has(id) ||
-        lookupEvents.has(id) ||
-        previewEvents.has(id) ||
-        (isRoot && missingRoots.has(id))
-      )
-        return;
-      wanted.set(id, channelId);
-      if (isRoot) wantedRoots.add(id);
-    };
-    for (const { channelId, messageId, rootId } of targets) {
-      addWanted(channelId, messageId);
-      if (rootId) addWanted(channelId, rootId, true);
-    }
-    const ids = [...wanted.keys()];
-    const generation = epoch;
-    const fetchedAll = await readIdsInBatches(
-      ids,
-      contentKinds,
-      true,
-      (fetched, batch) => {
-        const deletions = collectDeletions(fetched);
-        for (const event of fetched) {
-          if (!contentKind(event)) continue;
-          const expectedChannel = wanted.get(event.id);
-          if (!expectedChannel || channelOf(event) !== expectedChannel)
-            continue;
-          if (deletedBy(deletions, event)) {
-            tombstones.add(event.id);
-            continue;
-          }
-          missingRoots.delete(event.id);
-          previewEvents.set(event.id, event);
-        }
-        for (const id of batch) {
-          if (
-            wantedRoots.has(id) &&
-            !byId.has(id) &&
-            !tombstones.has(id) &&
-            !lookupEvents.has(id) &&
-            !previewEvents.has(id)
-          ) {
-            missingRoots.add(id);
-          }
-        }
-      },
-    );
-    if (!fetchedAll) return false;
-    for (const { channelId, messageId, rootId } of targets) {
-      if (!rootId || !allowed(channelId)) continue;
-      if (closed || generation !== epoch) return false;
-      const key = conversationKey(channelId, rootId);
-      if (previewMembership.has(key)) continue;
-      if (choices().get(key) !== undefined) continue;
-      const previewEvent =
-        byId.get(messageId)?.event ??
-        previewEvents.get(messageId) ??
-        lookupEvents.get(messageId);
-      if (!previewEvent || channelOf(previewEvent) !== channelId) continue;
-      const reference = threadReference(previewEvent);
-      if (!reference) continue;
-      const entry = byId.get(messageId) ?? evidenceOf(previewEvent, channelId);
-      if (
-        selfAuthored(entry) ||
-        entry.quiet ||
-        (entry.agentQuiet && !agentMention(entry)) ||
-        entry.mentioned ||
-        conversation(entry)
+        byId.has(messageId) ||
+        tombstones.has(messageId) ||
+        lookupEvents.has(messageId) ||
+        previewEvents.has(messageId)
       )
         continue;
-      const rootEvent =
-        byId.get(rootId)?.event ??
-        lookupEvents.get(rootId) ??
-        previewEvents.get(rootId);
-      if (rootEvent?.pubkey === viewer) continue;
-      if (byId.has(messageId) && !isDm(channelId)) continue;
-      const target: Target = {
-        parentId: reference.parentId,
-        rootId,
-      };
-      let replies: readonly RelayEvent[];
-      try {
-        replies = await viewerReplies(channelId, [target]);
-      } catch {
-        return false;
-      }
-      if (closed || generation !== epoch) return false;
-      const replyDeletions = collectDeletions(replies);
-      const participated = replies.some(
-        (event) =>
-          event.pubkey === viewer &&
-          contentKind(event) &&
-          channelOf(event) === channelId &&
-          !deletedBy(replyDeletions, event) &&
-          !retracted.has(event.id) &&
-          decides(event, target),
-      );
-      previewMembership.set(key, participated);
+      wanted.set(messageId, channelId);
     }
-    return true;
+    const ids = [...wanted.keys()];
+    return readIdsInBatches(ids, contentKinds, true, (fetched) => {
+      const deletions = collectDeletions(fetched);
+      for (const event of fetched) {
+        if (!contentKind(event)) continue;
+        const expectedChannel = wanted.get(event.id);
+        if (!expectedChannel || channelOf(event) !== expectedChannel) continue;
+        if (deletedBy(deletions, event)) {
+          tombstones.add(event.id);
+          continue;
+        }
+        previewEvents.set(event.id, event);
+      }
+    });
   }
   async function resolveUnattributedReceipts(): Promise<boolean> {
     if (closed) return true;
@@ -5808,7 +5686,6 @@ export function createUnread({
                 channel.id,
                 preview.id,
                 state,
-                undefined,
                 channelMuted,
               );
           const channelThrough = newestTime(
@@ -5887,72 +5764,18 @@ export function createUnread({
             ? true
             : undefined;
         };
-        /** The thread row's verdict; undefined when its preview must be
-         * fetched first. */
-        const threadVerdict = (row: ActivityRow): boolean | undefined => {
-          const { preview } = row;
-          if (!preview || preview.pubkey === viewer) return false;
-          const retained = sharedPreviewUnreadOf(
-            row.channelId,
-            preview.id,
-            state,
-            row.id,
-          );
-          if (retained !== undefined) return retained;
-          if (
-            missingPreviews.has(
-              previewTargetKey(row.channelId, preview.id, row.id),
-            )
-          )
-            return false;
-          if (channelOverride(row.channelId, state)) return undefined;
-          const through = newestTime(
-            effectiveFrontier(
-              state,
-              `msg:${preview.id}`,
-              row.channelId,
-              row.id,
-            ),
-            ownValue(state.frontiers, `thread-activity:${row.id}`),
-            floor,
-          );
-          return through !== undefined && preview.createdAt <= through
-            ? false
-            : undefined;
-        };
-        /** Listed thread rows the read state does not already decide. */
-        const undecidedThreads = (channel: ListedChannel) => {
-          const shared = sharedUnreadThreadsOf(channel.id, state);
-          return channel.threads.filter(
-            (row) =>
-              !shared.has(row.id) && threadStoredIn(state, channel.id, row.id),
-          );
-        };
-
-        // 3. Batch-resolve ambiguous unretained previews and DM/thread roots.
+        // 3. Batch-resolve ambiguous unretained timeline previews.
         const needPreviews: {
           channelId: string;
           messageId: string;
-          rootId?: string;
         }[] = [];
         const seenPreviewKeys = new Set<string>();
-        const addPreview = (
-          channelId: string,
-          messageId: string,
-          rootId?: string,
-        ) => {
-          if (
-            missingPreviews.has(previewTargetKey(channelId, messageId, rootId))
-          )
+        const addPreview = (channelId: string, messageId: string) => {
+          if (missingPreviews.has(previewTargetKey(channelId, messageId)))
             return;
-          const key = `${messageId}:${rootId ?? ""}`;
-          if (seenPreviewKeys.has(key)) return;
-          seenPreviewKeys.add(key);
-          needPreviews.push(
-            rootId
-              ? { channelId, messageId, rootId }
-              : { channelId, messageId },
-          );
+          if (seenPreviewKeys.has(messageId)) return;
+          seenPreviewKeys.add(messageId);
+          needPreviews.push({ channelId, messageId });
         };
         for (const channel of listed) {
           if (evidenceDecides(channel, state, lookupIdx)) continue;
@@ -5975,10 +5798,6 @@ export function createUnread({
               facts.underOrdinaryCut)
           )
             addPreview(channel.id, facts.preview.id);
-          for (const thread of undecidedThreads(channel)) {
-            if (thread.preview && threadVerdict(thread) === undefined)
-              addPreview(channel.id, thread.preview.id, thread.id);
-          }
         }
         if (needPreviews.length) {
           const ok = await resolvePreviewsForCarryover(needPreviews).catch(
@@ -5987,16 +5806,11 @@ export function createUnread({
           if (closed) return { kind: "wait" };
           if (!ok) return { kind: "retry" };
           for (const target of needPreviews) {
-            const key = previewTargetKey(
-              target.channelId,
-              target.messageId,
-              target.rootId,
-            );
+            const key = previewTargetKey(target.channelId, target.messageId);
             const resolved = sharedPreviewUnreadOf(
               target.channelId,
               target.messageId,
               state,
-              target.rootId,
               muted.has(target.channelId),
             );
             if (resolved !== undefined) {
@@ -6051,6 +5865,7 @@ export function createUnread({
         const finalLookups = lookupStateOf(finalListed.map((c) => c.id));
 
         const targets: ActivityTarget[] = [];
+        const manualThreads: ActivityTarget[] = [];
         for (const channel of finalListed) {
           const { id: channelId } = channel;
           const sharedUnread = sharedUnreadOf(channel);
@@ -6072,24 +5887,21 @@ export function createUnread({
                 : found;
           }
           if (timeline === undefined) return { kind: "retry" };
-          const carriedThreads = new Set<string>([
-            ...[...sharedUnreadThreadsOf(channelId, state)].filter((rootId) =>
-              threadStoredIn(state, channelId, rootId),
-            ),
-            ...activeManualThreads(channelId, state),
-          ]);
-          if (!evidenceDecides(channel, state, finalLookups)) {
-            for (const row of undecidedThreads(channel)) {
-              const verdict = threadVerdict(row);
-              if (verdict === undefined) return { kind: "retry" };
-              if (verdict) carriedThreads.add(row.id);
-            }
-          }
+          // Carry only loaded unread threads; hand-marked threads go as
+          // mark_unread after carries settle. Older threads outside the loaded
+          // sample are never fetched or carried.
+          const manual = activeManualThreads(channelId, state);
           if (timeline) targets.push({ channelId });
-          for (const rootId of carriedThreads)
-            targets.push({ channelId, rootId });
+          for (const rootId of sharedUnreadThreadsOf(channelId, state)) {
+            if (!manual.has(rootId) && threadStoredIn(state, channelId, rootId))
+              targets.push({ channelId, rootId });
+          }
+          for (const rootId of manual)
+            manualThreads.push({ channelId, rootId });
         }
-        return { kind: "ready", targets };
+        return manualThreads.length
+          ? { kind: "ready", targets, manualThreads }
+          : { kind: "ready", targets };
       }
       // Reads kept landing mid-plan: run again on the next trigger instead
       // of backing off.
@@ -6318,8 +6130,6 @@ export function createUnread({
       emptyPreviews.clear();
       missingPreviews.clear();
       afterFrontierCache.clear();
-      missingRoots.clear();
-      previewMembership.clear();
       hasMissingMsgMark.reset();
       receiptChannels.reset();
       events.clear();

@@ -18,6 +18,7 @@ const variants = [
     first: (keys) => keys.first,
     second: (keys) => keys.second,
     value: "@Honey say hello to @Honey ",
+    whole: 0,
   },
   {
     title: "a label with a space",
@@ -25,6 +26,8 @@ const variants = [
     first: (keys) => keys.second,
     second: (keys) => keys.first,
     value: "@Honey say hello to @Mary Jane ",
+    // The first mention is an agent, which a whole-draft selection leaves out.
+    whole: "@Honey ".length,
   },
 ];
 
@@ -125,7 +128,7 @@ for (const variant of variants) {
     await input.press(`${word}+Shift+ArrowLeft`);
     await expect.poll(selection).toEqual([lastWord, end, "backward"]);
     await input.press("Shift+Home");
-    await expect.poll(selection).toEqual([0, end, "backward"]);
+    await expect.poll(selection).toEqual([variant.whole, end, "backward"]);
     await caret(4);
     await input.press("Shift+End");
     await expect.poll(selection).toEqual([4, end, "forward"]);
@@ -198,6 +201,27 @@ for (const variant of variants) {
     }
   });
 }
+
+// The drag and the range it leaves are the browser's, so only a real one shows
+// that the agent drops out on release and that a delete then keeps it.
+test("a drag over the whole draft leaves out the agent it starts with once released", async ({
+  page,
+}) => {
+  const { input, selection, caret, end } = await compose(page, variants[1]);
+  await caret(end);
+  const line = await input.locator("p").boundingBox();
+  const y = line.y + line.height / 2;
+  await page.mouse.move(line.x + line.width - 4, y);
+  await page.mouse.down();
+  await page.mouse.move(line.x + 1, y, { steps: 8 });
+  await expect.poll(selection).toEqual([0, end, "backward"]);
+  await page.mouse.up();
+  await expect.poll(selection).toEqual([variants[1].whole, end, "backward"]);
+  await input.press("Backspace");
+  await expect(input).toHaveJSProperty("value", "@Honey ");
+  await input.press("ControlOrMeta+z");
+  await expect(input).toHaveJSProperty("value", variants[1].value);
+});
 
 // Browsers have no caret position between a line break and an uneditable
 // node. Without the editor's separator, the caret before a mention that starts

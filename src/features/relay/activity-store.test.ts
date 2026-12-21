@@ -420,9 +420,9 @@ test("a live message follows the contract's rule for each row", async () => {
     threadRow(ROOT, CHANNEL, { unread: false }),
   ]);
   await store.sync();
-  // An agents-only reply moves its thread, never its conversation.
+  // An agents-only reply moves neither its thread nor its conversation.
   store.observe({ ...message, rootId: ROOT, agents: true });
-  expect(row(store, `thread:${ROOT}`)?.unread).toBe(true);
+  expect(row(store, `thread:${ROOT}`)?.unread).toBe(false);
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
   // A top-level message makes the conversation unread; your own reads it.
   store.observe(message);

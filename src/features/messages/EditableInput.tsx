@@ -89,6 +89,16 @@ import {
 } from "./composer-blocks";
 import { composerLinkLabel } from "./composer-link-label";
 import {
+  clearedToAgents,
+  continuesPaste,
+  deletesSelection,
+  keptAgentsPlugin,
+  keptAgentsSpacePlugin,
+  narrowedSelection,
+  removeKeptAgent,
+  type KeepsAgent,
+} from "./composer-kept-agents";
+import {
   applyComposerInlineInput,
   composerInlineDelimiters,
 } from "./composer-inline-input";
@@ -418,7 +428,13 @@ export type EditableInputProps = Omit<
   /** One policy for wire output, editing budgets and both clipboard flavors. */
   markdownMode?: ComposerMarkdownMode;
   preservePlainTextLineBreaks?: boolean;
-  onDraftChange(draft: MentionDraft): void;
+  /** `keptAgents` when a whole-draft clear left only the agents it started
+   * with, or a redo restored that clear (see keepsAgent). */
+  onDraftChange(draft: MentionDraft, keptAgents?: true): void;
+  /** Which tagged keys are agents. With it, selecting the whole draft leaves
+   * out the agents it starts with, so clearing it keeps them; without it,
+   * nothing is left out. */
+  keepsAgent?: KeepsAgent | undefined;
   onFormatsChange(active: readonly ComposerFormat[]): void;
   onScrollCaret?(bottom: number): void;
   /** The composer owns draft content and lifecycle eligibility for empty-input shortcuts. */
@@ -515,6 +531,7 @@ export function EditableInput({
   acceptRecipient,
   onPastedMentions,
   onAnnotationMenu,
+  keepsAgent,
   ...events
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -548,6 +565,7 @@ export function EditableInput({
     acceptRecipient,
     onAnnotationMenu,
     onPastedMentions,
+    keepsAgent,
     disabled,
     placeholder,
     autocorrect,
@@ -574,6 +592,7 @@ export function EditableInput({
     acceptRecipient,
     onAnnotationMenu,
     onPastedMentions,
+    keepsAgent,
     disabled,
     placeholder,
     autocorrect,
@@ -686,7 +705,16 @@ export function EditableInput({
     };
     const release = () => {
       pointing.current = false;
+      if (!root.hasAttribute("data-pointer-selecting")) return;
       root.removeAttribute("data-pointer-selecting");
+      // A drag over the whole draft leaves out its leading agents once it ends.
+      // At once, so an edit right after the release can't take them; a
+      // selection the editor adopts later narrows as it arrives.
+      const editor = view.current;
+      const narrowed =
+        editor && narrowedSelection(editor.state, current.current.keepsAgent);
+      if (editor && narrowed)
+        editor.dispatch(editor.state.tr.setSelection(narrowed));
     };
     root.addEventListener("pointerdown", select);
     document.addEventListener("mousemove", move);
@@ -1202,8 +1230,14 @@ export function EditableInput({
         ...(selection ? { selection } : {}),
         plugins: [
           history(),
+          keptAgentsSpacePlugin(() => current.current.keepsAgent),
           normalize,
           annotations,
+          keptAgentsPlugin(
+            () => current.current.keepsAgent,
+            // A drag narrows once it ends, so its anchor stays put.
+            () => !!mount.current?.hasAttribute("data-pointer-selecting"),
+          ),
           ...(current.current.markdownMode === "document"
             ? [documentTaskControls]
             : []),
@@ -2583,10 +2617,12 @@ export function EditableInput({
         // in one step that reaches the caret, as a plain paste's step does.
         const to = Math.max(last, editor.state.selection.to);
         editor.dispatch(
-          editor.state.tr.replace(
-            from,
-            to,
-            tr.doc.slice(from, tr.mapping.map(to)),
+          continuesPaste(
+            editor.state.tr.replace(
+              from,
+              to,
+              tr.doc.slice(from, tr.mapping.map(to)),
+            ),
           ),
         );
       }
@@ -2996,7 +3032,9 @@ export function EditableInput({
             scrollAfterTokens.current ||=
               tr.scrolledIntoView && hosts.current.size > 0;
             emitted.current = projection().draft;
-            current.current.onDraftChange(emitted.current);
+            if (clearedToAgents(applied.transactions, next))
+              current.current.onDraftChange(emitted.current, true);
+            else current.current.onDraftChange(emitted.current);
             tokenViews();
           }
           selected();
@@ -3259,9 +3297,19 @@ export function EditableInput({
           if (event.key === "Backspace" || event.key === "Delete") {
             const backspace = event.key === "Backspace";
             if (!editable()) return false;
+            const kept =
+              backspace &&
+              !event.altKey &&
+              !primary &&
+              !event.shiftKey &&
+              removeKeptAgent(editor.state, current.current.keepsAgent);
+            if (kept) {
+              editor.dispatch(closeHistory(kept).scrollIntoView());
+              return true;
+            }
             if (
               deleteSelection(editor.state, (tr) =>
-                editor.dispatch(closeHistory(tr)),
+                editor.dispatch(closeHistory(deletesSelection(tr))),
               )
             )
               return true;
@@ -3445,7 +3493,7 @@ export function EditableInput({
                 !composing.current &&
                 editable() &&
                 (deleteSelection(editor.state, (tr) =>
-                  editor.dispatch(closeHistory(tr)),
+                  editor.dispatch(closeHistory(deletesSelection(tr))),
                 ) ||
                   selectAdjacentTable(event.inputType.endsWith("Backward")))
               ) {
@@ -3482,7 +3530,11 @@ export function EditableInput({
             flushTokens();
             copySelection(event);
             if (editable())
-              editor.dispatch(closeHistory(editor.state.tr.deleteSelection()));
+              editor.dispatch(
+                closeHistory(
+                  deletesSelection(editor.state.tr.deleteSelection()),
+                ),
+              );
             return true;
           },
           paste(_view, event) {
