@@ -573,6 +573,31 @@ it("keeps the IDs of Databricks models whose names read the same", async () => {
   expect(onChange).toHaveBeenCalledExactlyOnceWith("system.ai.gpt-6-1-sol");
 });
 
+it("names a listed model cleanly beside an unlisted default of the same name", async () => {
+  const user = userEvent.setup();
+  render(
+    <ModelPicker
+      groupByFamily
+      modelLabelPrefixes={["databricks-", "goose-"]}
+      models={[{ id: "system.ai.gpt-6-1-sol", label: "system.ai.gpt-6-1-sol" }]}
+      value=""
+      defaultModel="acme_models.goose.goose-gpt-6-1-sol"
+      defaultLabel="acme_models.goose.goose-gpt-6-1-sol"
+      onChange={vi.fn()}
+    />,
+  );
+  await user.click(
+    screen.getByRole("button", {
+      name: "Model: acme_models.goose.goose-gpt-6-1-sol · Default",
+    }),
+  );
+  (await screen.findByRole("menuitem", { name: "OpenAI" })).focus();
+  await user.keyboard("{ArrowRight}");
+  expect(
+    await screen.findByRole("menuitemradio", { name: "GPT-6.1 Sol" }),
+  ).toBeVisible();
+});
+
 it("marks a saved model the list lacks in the family menu", async () => {
   const user = userEvent.setup();
   render(

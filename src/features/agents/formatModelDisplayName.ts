@@ -77,23 +77,28 @@ export function formatModelDisplayName(
 /**
  * Formats each model's label. A formatted label that distinct models share,
  * case-insensitively, keeps its raw label instead, so each row stays distinct.
+ * An `unlisted` model yields: only it keeps its raw label beside a listed one.
  * The default `""` row stands for the model its label names.
  */
-export function formatModelChoices<T extends { id: string; label: string }>(
-  models: readonly T[],
-  prefixes: readonly string[] = [],
-): T[] {
-  const labels = models.map((model) =>
-    formatModelDisplayName(model.label, prefixes),
-  );
-  const ids = new Map<string, Set<string>>();
-  models.forEach((model, index) => {
-    const key = (labels[index] ?? "").toLowerCase();
-    ids.set(key, (ids.get(key) ?? new Set()).add(model.id || model.label));
+export function formatModelChoices<
+  T extends { id: string; label: string; unlisted?: boolean },
+>(models: readonly T[], prefixes: readonly string[] = []): T[] {
+  const rows = models.map((model) => {
+    const label = formatModelDisplayName(model.label, prefixes);
+    return {
+      model,
+      label,
+      name: label.toLowerCase(),
+      id: model.id || model.label,
+    };
   });
-  return models.map((model, index) => {
-    const label = labels[index] ?? model.label;
-    const shared = (ids.get(label.toLowerCase())?.size ?? 0) > 1;
+  return rows.map(({ model, label, name, id }) => {
+    const shared = rows.some(
+      (other) =>
+        other.name === name &&
+        other.id !== id &&
+        (model.unlisted || !other.model.unlisted),
+    );
     return { ...model, label: shared ? model.label : label };
   });
 }

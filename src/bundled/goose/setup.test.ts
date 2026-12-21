@@ -684,7 +684,7 @@ describe("GooseSetup", () => {
       "goose-gpt-5-5",
     ]);
     // picks() formats clean display names and still preserves a non-matching
-    // saved model (disambiguating any colliding display name).
+    // saved model, which alone keeps its ID when a listed name reads the same.
     await expect(
       goose.picks({
         provider: "databricks_v2",
@@ -698,7 +698,7 @@ describe("GooseSetup", () => {
           label: "acme_models.prod.gpt-6-1-sol",
         },
         { id: "system.ai.claude-opus-5-5", label: "Claude Opus 5.5" },
-        { id: "system.ai.gpt-6-1-sol", label: "system.ai.gpt-6-1-sol" },
+        { id: "system.ai.gpt-6-1-sol", label: "GPT-6.1 Sol" },
       ],
     });
     await expect(

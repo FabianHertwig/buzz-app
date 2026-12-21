@@ -244,6 +244,7 @@ export function ModelPicker({
   const fallback: ModelChoice = {
     id: "",
     label: defaultModel ? (defaultChoice?.label ?? defaultLabel) : "Default",
+    unlisted: Boolean(defaultModel && !defaultChoice),
   };
   // A named model is always a pin, even when it currently matches Default.
   const listed: ModelChoice[] = [...models];

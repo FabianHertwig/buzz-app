@@ -1480,7 +1480,7 @@ it("keeps a device default the build's model filter hides as a normal choice", a
         : provider,
     ),
     defaults: { providerId: "databricks_v2", modelId: model },
-    supported: [model, "system.ai.claude-opus-5-5"],
+    supported: [model, "system.ai.gpt-6-1-sol"],
   });
   const { DefaultControl } = createTabs({
     setup: new GooseSetup(fake),
@@ -1496,8 +1496,11 @@ it("keeps a device default the build's model filter hides as a normal choice", a
   (await screen.findByRole("menuitem", { name: "OpenAI" })).focus();
   await user.keyboard("{ArrowRight}");
   expect(
-    await screen.findByRole("menuitemradio", { name: /GPT-6\.1 Sol/ }),
-  ).not.toHaveAccessibleName(/Unavailable model/);
+    await screen.findByRole("menuitemradio", { name: model }),
+  ).toBeChecked();
+  expect(
+    screen.getByRole("menuitemradio", { name: "GPT-6.1 Sol" }),
+  ).not.toBeChecked();
   vi.unstubAllEnvs();
 });
 

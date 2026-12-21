@@ -328,7 +328,7 @@ export class GooseSetup {
       routeOf(current) ||
       offered.some((model) => model.id === current)
         ? offered
-        : [{ id: current, label: current }, ...offered];
+        : [{ id: current, label: current, unlisted: true }, ...offered];
     const prefixes = id?.startsWith("databricks")
       ? DATABRICKS_LABEL_PREFIXES
       : undefined;
@@ -371,7 +371,10 @@ export class GooseSetup {
         const found = served.find((item) => item.id === wanted);
         if (!found) return undefined;
         // Labelled beside the listed models, so it reads apart from them.
-        const label = formatModelChoices([...named, found], prefixes).at(-1);
+        const label = formatModelChoices(
+          [...named, { ...found, unlisted: true }],
+          prefixes,
+        ).at(-1);
         const [offers] = await read([found.id]);
         return pick(label ?? found, offers);
       },
@@ -540,7 +543,7 @@ export class GooseSetup {
       include && !shown.some((model) => model.id === include)
         ? kept(models.all).find((model) => model.id === include)
         : undefined;
-    return extra ? [extra, ...shown] : shown;
+    return extra ? [{ ...extra, unlisted: true }, ...shown] : shown;
   }
 
   private supported(id: string): Promise<SupportedModels> {
