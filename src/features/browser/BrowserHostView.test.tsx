@@ -1273,6 +1273,36 @@ it("shows its link once a guest that failed or is still opening opens", async ()
   expect(platform.navigate).toHaveBeenCalledTimes(1);
 });
 
+it("keeps a resumed page that already shows its link when opened again", async () => {
+  const platform = fakePlatform();
+  vi.mocked(platform.status).mockResolvedValue({
+    url: "https://app.example/",
+    title: "App",
+    loading: false,
+    error: null,
+  });
+  const opening = deferred<string>();
+  vi.mocked(platform.attach).mockReturnValueOnce(opening.promise);
+  const sessions = new BrowserSessions(platform);
+  const view = (openRequest?: number) => (
+    <BrowserHostView
+      url="https://app.example/"
+      openRequest={openRequest}
+      platform={platform}
+      sessions={sessions}
+      pollInterval={50_000}
+    />
+  );
+  const { rerender } = render(view());
+  await waitFor(() => expect(platform.attach).toHaveBeenCalledTimes(1));
+  rerender(view(1));
+  await act(async () => opening.resolve("session-1"));
+  await waitFor(() =>
+    expect(platform.status).toHaveBeenCalledWith("session-1"),
+  );
+  expect(platform.navigate).not.toHaveBeenCalled();
+});
+
 it("keeps Reload keyboard-accessible while the website is loading", async () => {
   const platform = fakePlatform();
   vi.mocked(platform.status).mockResolvedValue({

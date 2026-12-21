@@ -129,6 +129,13 @@ export function BrowserHostView({
   // A link opened again while the guest attaches, which may resume an
   // earlier page; the guest goes to the link once it opens.
   const pendingLink = useRef(false);
+  // Sends the guest to the link unless it already shows it: loading the page
+  // it shows again would discard what's typed there.
+  const returnToLink = useEffectEvent(async (sessionId: string) => {
+    const shown = await platform.status(sessionId);
+    if (shown.error || !showsUrl(shown.url, url))
+      await platform.navigate(sessionId, url);
+  });
   // Where the guest last was, so a view whose guest was closed to make room
   // reopens there instead of at its starting URL.
   const resumeUrl = useRef(url);
@@ -317,7 +324,7 @@ export function BrowserHostView({
           syncBounds(true);
           if (pendingLink.current) {
             pendingLink.current = false;
-            platform.navigate(sessionId, url).catch((error) => {
+            returnToLink(sessionId).catch((error) => {
               if (!disposed && session.current === sessionId)
                 setLocalError(message(error));
             });
@@ -467,12 +474,7 @@ export function BrowserHostView({
     setDraft(url);
     const sessionId = session.current;
     if (sessionId && sessions.owns(sessionId)) {
-      // Loading the page it already shows would discard what's typed there.
-      void run(async (id) => {
-        const shown = await platform.status(id);
-        if (shown.error || !showsUrl(shown.url, url))
-          await platform.navigate(id, url);
-      });
+      void run(returnToLink);
       return;
     }
     // A guest closed to make room reopens at `resumeUrl` when shown, and a
