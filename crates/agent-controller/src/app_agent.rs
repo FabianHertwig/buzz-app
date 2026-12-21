@@ -368,8 +368,14 @@ impl AppAgent {
         key.signed(22242, String::new(), tags)
     }
     /// Blossom authorization (24242) to upload the blob with this SHA-256 to
-    /// its community, valid for a minute.
-    pub fn upload_auth(&self, key: &Secret, sha256: &str) -> Result<serde_json::Value> {
+    /// its community, valid for a minute. `usage` tells the relay how an image
+    /// will be shown (block/buzz docs/nips/NIP-B7-labels.md).
+    pub fn upload_auth(
+        &self,
+        key: &Secret,
+        sha256: &str,
+        usage: &str,
+    ) -> Result<serde_json::Value> {
         if !crate::config::canonical_key(sha256) {
             return Err("Invalid upload hash".into());
         }
@@ -379,6 +385,7 @@ impl AppAgent {
             vec![
                 vec!["t".into(), "upload".into()],
                 vec!["x".into(), sha256.into()],
+                vec!["usage".into(), usage.into()],
             ],
         )
     }

@@ -82,6 +82,7 @@ export async function uploadAttachment(req, relay, key, fetchUpstream, signal) {
           "Content-Type": type,
           "Content-Length": String(size),
           "X-SHA-256": sha256,
+          "X-Buzz-Client": "app",
           Authorization: `Nostr ${Buffer.from(JSON.stringify(event)).toString("base64url")}`,
         },
         body,

@@ -1547,6 +1547,7 @@ async fn upload_file_authorized(
             .header("Authorization", auth)
             .header("Content-Type", kind)
             .header("X-SHA-256", &hash)
+            .header("X-Buzz-Client", "app")
             .header(reqwest::header::CONTENT_LENGTH, size)
             .body(reqwest::Body::wrap_stream(file_chunks(
                 file,

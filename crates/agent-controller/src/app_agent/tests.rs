@@ -630,15 +630,15 @@ fn signs_uploads_and_memory_for_its_own_community_and_owner() {
     use sha2::{Digest, Sha256};
     let bytes = b"media body";
     let sha = hex::encode(Sha256::digest(bytes));
-    let auth = agent.upload_auth(&key, &sha).unwrap();
+    let auth = agent.upload_auth(&key, &sha, "attachment").unwrap();
     assert_eq!(auth["kind"], 24242);
     let tags: Vec<Vec<String>> = serde_json::from_value(auth["tags"].clone()).unwrap();
-    assert_eq!(tags[1], ["x", sha.as_str()]);
+    assert_eq!(tags[1..3], [["x", sha.as_str()], ["usage", "attachment"]]);
     assert_eq!(
-        tags[3],
+        tags[4],
         ["server", agent.relay.trim_start_matches("wss://")]
     );
-    assert!(agent.upload_auth(&key, "not-a-hash").is_err());
+    assert!(agent.upload_auth(&key, "not-a-hash", "attachment").is_err());
     let get = agent.media_auth(&key).unwrap();
     assert_eq!(get["kind"], 24242);
     let tags: Vec<Vec<String>> = serde_json::from_value(get["tags"].clone()).unwrap();
@@ -675,7 +675,7 @@ fn signs_uploads_and_memory_for_its_own_community_and_owner() {
     assert_eq!(memory["tags"][1], serde_json::json!(["p", agent.owner]));
     assert!(agent.memory(&key, "../notes", Some("hi"), 0).is_err());
     let other = Secret::generate().unwrap();
-    assert!(agent.upload_auth(&other, &sha).is_err());
+    assert!(agent.upload_auth(&other, &sha, "attachment").is_err());
     assert!(agent.media_auth(&other).is_err());
     assert!(agent.memory(&other, "core", Some("hi"), 0).is_err());
 }

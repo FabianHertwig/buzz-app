@@ -326,7 +326,19 @@ impl AppAgentHost {
         let agents = self.agents.clone()?;
         let evidence = self.tokens.authorize(agent, key, incarnation).await?;
         let receipt = evidence
-            .run(true, upload(agent, key, evidence.header(), bytes, mime))
+            .run(
+                true,
+                upload(
+                    agent,
+                    key,
+                    evidence.header(),
+                    Blob {
+                        bytes,
+                        mime,
+                        usage: "avatar",
+                    },
+                ),
+            )
             .await?;
         let url = receipt["url"].as_str().ok_or("Upload returned no URL")?;
         let (pubkey, relay, picture) = (
@@ -1583,8 +1595,28 @@ pub(crate) async fn app_agent_upload(
         .map_err(|_| "Invalid upload data")?;
     let (agent, key, evidence) = state.signer(pubkey, relay).await?;
     evidence
-        .run(true, upload(&agent, &key, evidence.header(), bytes, &mime))
+        .run(
+            true,
+            upload(
+                &agent,
+                &key,
+                evidence.header(),
+                Blob {
+                    bytes,
+                    mime: &mime,
+                    usage: "attachment",
+                },
+            ),
+        )
         .await
+}
+
+/// A file an agent uploads: its bytes, type, and how the community will show
+/// it (the `usage` hint, block/buzz docs/nips/NIP-B7-labels.md).
+struct Blob<'a> {
+    bytes: Vec<u8>,
+    mime: &'a str,
+    usage: &'a str,
 }
 
 /// Uploads one blob to the agent's community as the agent.
@@ -1592,13 +1624,12 @@ async fn upload(
     agent: &AppAgent,
     key: &Secret,
     evidence: Option<&str>,
-    bytes: Vec<u8>,
-    mime: &str,
+    Blob { bytes, mime, usage }: Blob<'_>,
 ) -> Result<Value, String> {
     use base64::Engine;
     use sha2::{Digest, Sha256};
     let sha256 = hex::encode(Sha256::digest(&bytes));
-    let auth = serde_json::to_vec(&agent.upload_auth(key, &sha256)?)
+    let auth = serde_json::to_vec(&agent.upload_auth(key, &sha256, usage)?)
         .map_err(|_| "Could not authorize upload")?;
     let response = attach(client()?.put(agent.upload_url()), evidence)
         .timeout(Duration::from_secs(120))
@@ -1612,6 +1643,7 @@ async fn upload(
             ),
         )
         .header("x-auth-tag", &agent.auth)
+        .header("X-Buzz-Client", "agent")
         .body(bytes)
         .send()
         .await

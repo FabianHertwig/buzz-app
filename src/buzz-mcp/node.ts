@@ -491,6 +491,7 @@ export function nodeClient(
           ["x", hash],
           ["expiration", String(now() + 60)],
           ["server", new URL(base).host],
+          ["usage", "attachment"],
         ],
       });
       const response = await fetch(`${base}/upload`, {
@@ -499,6 +500,7 @@ export function nodeClient(
           authorization: header(blossom, "base64url"),
           "content-type": mime,
           "x-sha-256": hash,
+          "x-buzz-client": "mcp",
           ...(options.auth ? { "x-auth-tag": options.auth } : {}),
         },
         body: data as Uint8Array<ArrayBuffer>,
