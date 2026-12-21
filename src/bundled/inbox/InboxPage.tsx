@@ -498,14 +498,21 @@ function InboxList({
     if (!navigation) return;
     const visits = itemVisits.get(session) ?? new Map<string, ItemVisit>();
     itemVisits.set(session, visits);
-    if (showing && selectedTarget && opened) {
+    if (
+      !visits.has(navigation.entryId) &&
+      showing &&
+      selectedTarget &&
+      opened
+    ) {
       // Activity may have been reopened with its last preview still in place.
       visits.set(navigation.entryId, {
         tab: opened,
         selection: selectedTarget,
       });
-      void navigator.open(inboxItemTarget(scope));
     }
+    // A reaction can disappear from the feed while its visit remains open.
+    if (visits.has(navigation.entryId))
+      void navigator.open(inboxItemTarget(scope));
     const { entry, retainedVisits } = navigator.snapshot();
     for (const id of visits.keys())
       if (!retainedVisits?.includes(id)) visits.delete(id);
