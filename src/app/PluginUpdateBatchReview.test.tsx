@@ -22,6 +22,7 @@ import type {
   GitScope,
   ImportPreview,
   PluginInfo,
+  PluginRelease,
   ReviewedGitUpdate,
   ReviewedUrlUpdate,
   StorageResult,
@@ -106,6 +107,7 @@ function required<T>(value: T | undefined): T {
 
 function setup(
   candidateManifest?: (installed: PluginInfo) => PluginInfo["manifest"],
+  gitRelease?: (installed: PluginInfo) => Required<PluginRelease>,
 ) {
   const state: ReturnType<PluginManager["snapshot"]> = {
     configuration: {
@@ -174,6 +176,7 @@ function setup(
             path: required(scope.path),
             revision: target,
             publisher: installed.publisher ?? null,
+            ...gitRelease?.(installed),
             manifest: installed.manifest,
           },
         ],
@@ -718,5 +721,37 @@ it("updates a Git install to the offered commit from its own repository and fold
     path: ".",
     commit: "2".repeat(40),
   });
+  await f.root.fiber.dispose();
+});
+
+it("offers a Git update that only changes the publisher signature", async () => {
+  const signedBy = "a".repeat(64);
+  // Same artifact bytes: Lists gains a new signature, Tasks gets nothing new.
+  const f = setup(undefined, ({ manifest, revision, publisher }) => ({
+    revision,
+    publisher:
+      manifest.id === lists.manifest.id ? signedBy : (publisher ?? null),
+  }));
+  const user = userEvent.setup();
+  const { installer } = await f.openCaller();
+  f.render();
+  const request = required(installer.requestUpdateBatchWithResults);
+  await act(async () => {
+    void request([gitOffer(tasks), gitOffer(lists)]);
+  });
+  const dialog = within(
+    await screen.findByRole("dialog", { name: "Select plugin updates" }),
+  );
+  expect(dialog.getByRole("checkbox", { name: "Tasks" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  expect(dialog.getByText("This release is already installed.")).toBeVisible();
+  await user.click(dialog.getByRole("checkbox", { name: "Select all" }));
+  await user.click(dialog.getByRole("button", { name: "Update 1 plugin" }));
+  const results = within(
+    await screen.findByRole("dialog", { name: "Plugin update results" }),
+  );
+  expect(results.getByText("Updated.")).toBeVisible();
   await f.root.fiber.dispose();
 });

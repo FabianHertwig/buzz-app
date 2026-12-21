@@ -1,6 +1,7 @@
 import { comparePackagePin } from "./installed-packages";
 import type { UrlPluginInstallSource } from "./installer";
 import type { PluginManager } from "./manager";
+import { samePluginRelease } from "./same-release";
 import type {
   ConfigurationState,
   ImportPreview,
@@ -178,7 +179,8 @@ async function reviewGitRow(
       { offer, baseline },
       (candidate) => candidate,
     );
-    if (candidate.revision === installed.revision)
+    // A signature-only release keeps the revision, so compare the publisher too.
+    if (samePluginRelease(candidate, installed))
       return { offer, name, reason: "This release is already installed." };
     return { offer, installed, baseline, candidate };
   } catch (error) {
