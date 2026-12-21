@@ -1310,6 +1310,7 @@ function fixture(
     missingRoot?: boolean;
     /** No host tab workspace, so rows open through navigation. */
     noTabs?: boolean;
+    legacyTabs?: boolean;
   } = {},
 ) {
   const viewer = keypair(),
@@ -1925,7 +1926,12 @@ function fixture(
             options.noTabs
               ? undefined
               : (props) => (
-                  <PageTabs {...props} host={host} focus={focus.publish} />
+                  <PageTabs {...props} host={host} focus={focus.publish}>
+                    {options.legacyTabs
+                      ? (open, close, isOpen) =>
+                          props.children(open, close, isOpen)
+                      : props.children}
+                  </PageTabs>
                 )
           }
           relay={relay}
@@ -4837,6 +4843,19 @@ it("preserves a failed captured read across verified root regrouping", async () 
   );
   expect(h.readSteps.map((step) => step.id)).toEqual([orphan.id, orphan.id]);
 });
+
+it.each([true, false])(
+  "Back to the list keeps the preview only on an older tab host (legacy=%s)",
+  async (legacyTabs) => {
+    const h = fixture({ legacyTabs });
+    const view = render(viewAt(h, visit()));
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    openRow("A thread update");
+    await waitFor(() => expect(sideTabs()).toEqual(["Thread · Design"]));
+    view.rerender(viewAt(h, { ...visit(), entryId: "list", traversal: true }));
+    expect(sideTabs()).toEqual(legacyTabs ? ["Thread · Design"] : []);
+  },
+);
 
 it("Back to a thread clears the failed DM read retry", async () => {
   const h = fixture({ withDm: true });

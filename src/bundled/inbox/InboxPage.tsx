@@ -359,7 +359,7 @@ export function InboxView({ tabs: Tabs, ...props }: InboxViewProps) {
     open: (target: PageTabTarget) => boolean,
     close: (target: PageTabTarget) => boolean,
     isOpen: (target: PageTabTarget) => boolean,
-    showPage: () => void,
+    showPage?: () => void,
   ) => (
     <InboxList
       {...props}
@@ -370,7 +370,7 @@ export function InboxView({ tabs: Tabs, ...props }: InboxViewProps) {
     />
   );
   // Without the host tab workspace, rows have nowhere to open.
-  if (!Tabs) return list(never, never, never, never);
+  if (!Tabs) return list(never, never, never);
   return (
     <Tabs
       id="inbox"
@@ -405,7 +405,7 @@ function InboxList({
   open(target: PageTabTarget): boolean;
   close(target: PageTabTarget): boolean;
   isOpen(target: PageTabTarget): boolean;
-  showPage(): void;
+  showPage: (() => void) | undefined;
 }) {
   const previewId = useId();
   const list = useChannelRoster(session.channels, { asOf: true });
@@ -746,6 +746,7 @@ function InboxList({
         return;
       }
     }
+    if (!showPage) return;
     showPage();
     setOpened(undefined);
     setSelectedTarget(undefined);

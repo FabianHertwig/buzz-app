@@ -1073,8 +1073,10 @@ export type PageTabsProps = {
     open: (target: PageTabTarget, options?: PageTabOptions) => boolean,
     close: (target: PageTabTarget) => boolean,
     isOpen: (target: PageTabTarget) => boolean,
-    /** Show the page, dropping only its replaceable side preview. */
-    showPage: () => void,
+    /** Show the page, dropping only its replaceable side preview.
+     * Its presence also signals support for dismissArchivedPreview and
+     * onDismissTabs. Older hosts omit it and ignore both props. */
+    showPage?: () => void,
   ): ReactNode;
   /** Drop a replaceable side preview when its channel is archived. */
   dismissArchivedPreview?: boolean;
