@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { expect, it, vi } from "vitest";
+import type { ConversationExtensions } from "../conversation/contracts";
 import type { ChannelMessage } from "../relay/contracts";
 import type { MessageComposerProps } from "./MessageComposer";
 import type { MessageRowProps } from "./MessageRow";
@@ -82,7 +83,7 @@ function branchOf(text: string) {
   if (!branch) throw new Error(`${text} is not in a branch`);
   return branch;
 }
-function setup(messageId = "root") {
+function setup(messageId = "root", extensions?: ConversationExtensions) {
   const thread = threadSession([
     row("parent", "root"),
     row("child", "parent"),
@@ -90,6 +91,7 @@ function setup(messageId = "root") {
   ]);
   render(
     <ThreadPanel
+      extensions={extensions}
       session={thread.session}
       scope="test"
       channelName="C"
@@ -518,6 +520,48 @@ it("summarises a diff reply target by its file and description, not its patch", 
   ).toBe("Diff: src/__init__.py — Greet the world");
 });
 
+it("regroups both sides of a reply when its matching byline marker changes", () => {
+  const listeners = new Set<() => void>();
+  const marked = new Set(["peer"]);
+  const actions = [
+    {
+      id: "saved",
+      title: "Saved",
+      key: "test.plugin/saved",
+      pluginId: "test.plugin",
+      revision: "one",
+      component: () => null,
+      marker: () => <span>Saved</span>,
+      matches: (message: ChannelMessage) => marked.has(message.id),
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    },
+  ];
+  const empty: never[] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const h = setup("root", {
+    tools: none,
+    inline: none,
+    actions: { ...none, snapshot: () => actions },
+  });
+  h.update(["parent", "peer", "last"].map((id) => row(id, "root")));
+  const item = (id: string) => screen.getByText(id).closest("article");
+  expect(item("parent")).not.toHaveAttribute("data-stack-next");
+  expect(item("peer")).toHaveAttribute("data-layout", "thread");
+  expect(item("peer")).not.toHaveAttribute("data-stack-next");
+  expect(item("last")).toHaveAttribute("data-layout", "thread");
+  act(() => {
+    marked.add("parent");
+    for (const notify of [...listeners]) notify();
+  });
+  expect(item("parent")).toHaveAttribute("data-stack-next", "true");
+  expect(item("peer")).toHaveAttribute("data-layout", "continuation");
+  expect(item("last")).toHaveAttribute("data-layout", "thread");
+});
 it("starts replies with a full author header and only groups replies within the time window", () => {
   const h = setup();
   const root = document.querySelector('[data-message-id="root"]');

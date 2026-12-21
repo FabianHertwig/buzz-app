@@ -1,4 +1,5 @@
 // biome-ignore-all lint/a11y/noNoninteractiveTabindex: The thread region supports keyboard scrolling and Escape.
+import { useMessageGrouping } from "./message-actions";
 import { DialogBarMaterial } from "../../shared/design-system/ui/DialogBarMaterial";
 import { hostComposerProvenance } from "./mention-draft";
 import { useComposerScope } from "./composer-overlay";
@@ -88,7 +89,6 @@ import { findMessageRenderer } from "../conversation/MessageBody";
 import { TargetOpenerProvider } from "../conversation/opener";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
-  continuesMessageGroup,
   gutterRuns,
   liveAgentsStackWithPrevious,
   publicMessageNeighbor,
@@ -928,6 +928,10 @@ function ThreadMessages({
     view.subscribe,
     view.snapshot,
     view.snapshot,
+  );
+  const continuesGroup = useMessageGrouping(
+    localOnly ? undefined : extensions?.actions,
+    session,
   );
   const messageRenderers = useSyncExternalStore(
     extensions?.messages?.subscribe ?? noSubscribe,
@@ -2982,7 +2986,7 @@ function ThreadMessages({
         !!previousReply &&
         previousReply !== snapshot.root &&
         previousParent === parent &&
-        continuesMessageGroup(previousRow, row);
+        continuesGroup(previousRow, row);
       // Only the directly rendered row above: an activity group drawn in
       // between keeps its own gap.
       const previousOwnsSurface =
@@ -3058,9 +3062,7 @@ function ThreadMessages({
               inside ||
               presentation.bubbleAnchors.has(row.id) ||
               (joinsLive && row.id === lastMessage?.id) ||
-              (!!nextRow &&
-                continuesMessageGroup(row, nextRow) &&
-                !children?.length)
+              (!!nextRow && continuesGroup(row, nextRow) && !children?.length)
             }
             profile={profiles.get(row.authorId)}
             participantProfiles={profiles}

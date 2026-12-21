@@ -1,4 +1,5 @@
 // biome-ignore-all lint/a11y/noNoninteractiveTabindex: The history region must support keyboard scrolling.
+import { useMessageGrouping } from "./message-actions";
 import { findMessageRenderer } from "../conversation/MessageBody";
 import { TargetOpenerProvider } from "../conversation/opener";
 import { GutterMarkRun } from "./GutterMarkRun";
@@ -66,7 +67,6 @@ import { MessageRow, type MessageLinkOrigin } from "./MessageRow";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
   gutterRuns,
-  continuesMessageGroup,
   newestRow,
   latestConversationMessage,
   liveAgentsStackWithPrevious,
@@ -981,6 +981,7 @@ function Timeline({
       });
   }, []);
   const titlePresentation = useThreadTitlePresentation(scope, channelId);
+  const continuesGroup = useMessageGrouping(extensions?.actions, queries);
   const messageRenderers = useSyncExternalStore(
     extensions?.messages?.subscribe ?? noSubscribe,
     extensions?.messages?.snapshot ?? noContributions,
@@ -3306,7 +3307,7 @@ function Timeline({
             const stacksUnderPrevious =
               !!previousRow &&
               !foldedActivity.has(previousRow.id) &&
-              continuesMessageGroup(previousRow, row);
+              continuesGroup(previousRow, row);
             const renderMessage = (
               row: ChannelMessage,
               inside = false,
@@ -3357,7 +3358,7 @@ function Timeline({
                       liveAgentsStackWithPrevious(liveAgents, row.authorId)) ||
                     (!!nextRow &&
                       !foldedActivity.has(nextRow.id) &&
-                      continuesMessageGroup(row, nextRow))
+                      continuesGroup(row, nextRow))
                   }
                   session={queries}
                   scope={scope}

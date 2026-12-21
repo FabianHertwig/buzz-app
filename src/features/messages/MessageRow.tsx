@@ -1,3 +1,4 @@
+import { actionMatches, useActionSubscription } from "./message-actions";
 import {
   isAttachmentFilenameTitle,
   isThreadTitleLine,
@@ -3279,11 +3280,7 @@ function useRowActions(
         ? all
             .filter((action) => {
               if (!select(action)) return false;
-              try {
-                return action.matches(row, session);
-              } catch {
-                return false; // A broken optional action leaves the menu usable.
-              }
+              return actionMatches(action, row, session);
             })
             .sort(
               (a, b) =>
@@ -3300,48 +3297,7 @@ function useRowActions(
     shown.current = next;
     return next;
   };
-  const subscribe = useCallback(
-    (listener: () => void) => {
-      if (!registry) return noStop;
-      let stops: (() => void)[] = [];
-      const stopActions = () => {
-        for (const stop of stops) {
-          try {
-            stop();
-          } catch {
-            // Ignore teardown failures from optional actions.
-          }
-        }
-        stops = [];
-      };
-      const changed = () => {
-        changes.current++;
-        listener();
-      };
-      const follow = () => {
-        stopActions();
-        for (const action of registry.snapshot()) {
-          if (!action.subscribe) continue;
-          try {
-            const stop = action.subscribe(changed);
-            if (typeof stop === "function") stops.push(stop);
-          } catch {
-            // A broken optional action leaves the row usable.
-          }
-        }
-      };
-      follow();
-      const stopRegistry = registry.subscribe(() => {
-        follow();
-        listener();
-      });
-      return () => {
-        stopRegistry();
-        stopActions();
-      };
-    },
-    [registry],
-  );
+  const subscribe = useActionSubscription(registry, changes);
   return useSyncExternalStore(subscribe, read, read);
 }
 const noStop = () => {};
