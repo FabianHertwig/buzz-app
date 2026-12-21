@@ -326,8 +326,18 @@
   .search-peek-workspace:not([data-side]) {
     grid-template-columns: minmax(0, 1fr);
   }
-  .search-peek-workspace :is(.search-palette-results, .search-palette-status) {
+  /* Alone, the tabs and rows are one centered column. The field above and the
+     keys below span the window, so what you type never moves. */
+  .search-peek-workspace:not([data-side])
+  :is(
+    .search-peek-rail,
+    .search-palette-results,
+    .search-palette-status,
+    .search-palette-scroll > .search-palette-group-empty
+  ) {
+    width: 100%;
     max-width: var(--search-rows-max);
+    margin-inline: auto;
   }
   .search-peek-body {
     display: flex;
@@ -449,7 +459,8 @@
     grid-column: 1 / -1;
     grid-row: 1;
     min-width: 0;
-    padding-block: var(--space-3) var(--space-2);
+    /* In line with the rows, which leave this much room for focus rings. */
+    padding: var(--space-3) var(--space-1) var(--space-2);
   }
   .search-peek-hints {
     display: flex;
