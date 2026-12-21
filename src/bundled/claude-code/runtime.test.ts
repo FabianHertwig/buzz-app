@@ -159,6 +159,7 @@ function setup(
   thread: readonly EventData[] = [],
   options: Readonly<{
     hold?: boolean;
+    target?: ConstructorParameters<typeof ClaudeRuntime>[11];
     starting?: Promise<void>;
     workflowAuthority?: string;
     signal?: AbortSignal;
@@ -378,7 +379,7 @@ function setup(
     undefined,
     undefined,
     undefined,
-    undefined,
+    options.target,
     undefined,
     options.readyReads,
     options.gatewayRoute,
@@ -537,6 +538,41 @@ it("names each saved session's channel as the community lists it, and omits one 
       at: 5,
     },
   ]);
+});
+
+it("gives remote Claude a signed clone command for the guest", async () => {
+  const event = message("1", "@Claude clone the repo");
+  const f = setup([event], {
+    hold: true,
+    target: {
+      workspace: "/guest/project",
+      signal: new AbortController().signal,
+      spawn: vi.fn(),
+      resolveDirectory: async (path) => path,
+      readFile: async () => new Uint8Array(),
+      workingUntil: () => {},
+      dispose: async () => {},
+    },
+  });
+  Object.assign(f.agent, repositoryAccess(event, channel));
+  await f.deliver({ type: "mention", event });
+  await flush(10);
+  const worker = f.claudes().find((process) => process.prompts.length);
+  const repo = await mcp(worker, 1, "tools/call", {
+    name: "repo",
+    arguments: {},
+  });
+  worker?.finish();
+  const url = `https://relay/git/${alice}/hive.git`;
+  expect(repo).toMatchObject({
+    content: [
+      {
+        text: expect.stringContaining(
+          `git -c http.${url}.extraHeader='Authorization: Nostr abc' clone ${url}`,
+        ),
+      },
+    ],
+  });
 });
 
 it("hands a mention to its thread's session", async () => {

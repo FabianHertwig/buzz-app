@@ -2498,7 +2498,7 @@ export class ClaudeRuntime {
         const client = () =>
           handle &&
           appClient(handle, {
-            scopedGit: true,
+            scopedGit: !this.target,
             attentionSession: conversation,
             workspaceContext: conversation === COMMUNITY_SESSION ? {} : context,
             // Each message it posts carries its session's context size.

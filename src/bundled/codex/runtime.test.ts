@@ -27,7 +27,10 @@ import {
 import { saveFolderFallback } from "../../features/agents/turn-folder-fallback";
 import { pubkeyOf } from "../../features/agents/membership";
 import { createSessionAdmissions } from "../../features/agents/session-admission";
-import { memoryStorage } from "../../features/agents/test-fakes";
+import {
+  memoryStorage,
+  repositoryAccess,
+} from "../../features/agents/test-fakes";
 import {
   createLocalAgentActivity,
   stepText,
@@ -3140,8 +3143,26 @@ it("keeps a remote Codex session open across a provider update until its turn en
     async () => target,
   );
   try {
-    await f.runtime.run(f.delivery("first"));
+    const delivery = f.delivery("first");
+    if (delivery.trigger.type !== "mention")
+      throw new Error("Expected mention");
+    Object.assign(
+      delivery.agent,
+      repositoryAccess(delivery.trigger.event, "channel"),
+    );
+    await f.runtime.run(delivery);
     await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    const url = `https://relay/git/${owner}/hive.git`;
+    expect((await f.tool("repo", {}))?.result).toMatchObject({
+      success: true,
+      contentItems: [
+        {
+          text: expect.stringContaining(
+            `git -c http.${url}.extraHeader='Authorization: Nostr abc' clone ${url}`,
+          ),
+        },
+      ],
+    });
     draining = true;
     closeIfIdle();
     // The reply settles the delivery's work, but Codex's turn goes on.
