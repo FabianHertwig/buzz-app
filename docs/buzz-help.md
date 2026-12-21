@@ -523,13 +523,20 @@ if that desktop app is up and running.
   the agent's name, turn on **Bitties** in **Settings → Plugins → Manage
   plugins** (it is off by default) and use the avatar picker's **Bitties** tab.
   The avatar is saved as an ordinary image, so later renames don't change it.
-- **A Pi agent's provider** is set in **Provider and model**. A provider that
-  signs in, such as GitHub Copilot or Databricks, has a **Sign in** button
-  there: Buzz asks its questions and opens your browser. Keys and sign-ins are
-  saved in Pi's own settings, shared with the `pi` command. After Databricks
-  sign-in, Pi lists supported Claude and GPT endpoints you can query in that
-  workspace. If the workspace list is unavailable, Pi shows its built-in
-  choices. Use **Test connection** to check a model.
+- **Pi providers.** Open a Pi agent's **Provider and model** picker and choose
+  **Manage providers**, or open **Settings → Agent setup → Harness defaults →
+  Pi**. Add a key or sign in once for each provider you want. Changing or
+  removing a saved credential affects all Pi agents and the `pi` command on
+  this computer. Credentials from your environment still apply.
+- **Pi models and thinking.** Pick the agent's provider, model and **Thinking**
+  level when you create it or edit its settings. The choices depend on the
+  model. After Databricks sign-in, Pi lists supported Claude and GPT endpoints
+  you can query in that workspace, or built-in choices if the list is
+  unavailable. Use **Test connection** to check a model. To try a different
+  connected provider, model or effort without changing the agent, use the
+  model control beside **Send**. It applies to the next message, or in a Solo
+  chat until you reset it. Providers marked **(gateway)** use your community's
+  model gateway while the agent is connected to it.
 - **Marketplace**: **Agents → Marketplace** lists agents others shared, with
   who shared each. Its search finds them by name, who shared them, or what
   they do.

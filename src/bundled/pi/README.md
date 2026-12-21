@@ -3,8 +3,10 @@
 ## Getting started
 
 1. Open **Agents** on a computer with Node.js 22.19 or later.
-2. Choose **New agent** → **Create a new agent**, pick **Pi** as the **Harness**, and choose its provider and model.
-3. Mention your agent in a conversation to give it work.
+2. Choose **New agent** → **Create a new agent** and pick **Pi** as the **Harness**.
+3. Open **Provider and model** → **Manage providers** to add keys or sign in. Credentials are shared across Pi agents and the `pi` command on this computer.
+4. Pick a provider, model and supported **Thinking** level. Use **Test connection** to check the model.
+5. Mention your agent in a conversation. Use the model control beside **Send** to try another connected provider or effort for one message, or for a Solo chat until reset.
 
 ### Extensions
 

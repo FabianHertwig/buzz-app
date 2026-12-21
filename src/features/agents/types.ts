@@ -1074,6 +1074,9 @@ export type Model = Readonly<{
   efforts: readonly Effort[];
   /** The effort a run on it uses without a pick, when known. */
   effort?: string;
+  /** Group choices by provider when the harness can switch between them.
+   * A provider-qualified turn ID uses resolvedModel for the agent setting. */
+  provider?: Readonly<{ id: string; name: string }>;
   /** The concrete provider model ID when `id` is an alias (e.g. `opus`). */
   resolvedModel?: string;
 }>;

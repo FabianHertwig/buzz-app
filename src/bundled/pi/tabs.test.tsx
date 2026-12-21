@@ -69,6 +69,7 @@ function fakePi(
       key: true,
       signsIn: true,
       configured: "auth.json",
+      saved: "oauth",
     },
     { id: "openai", name: "OpenAI", key: true, signsIn: false },
     { id: "copilot", name: "GitHub Copilot", key: false, signsIn: true },
@@ -90,7 +91,23 @@ function fakePi(
           (item) => item.id === params.provider,
         );
         const found = providers[index];
-        if (found) providers[index] = { ...found, configured: "auth.json" };
+        if (found)
+          providers[index] = {
+            ...found,
+            configured: "auth.json",
+            saved: "api_key",
+          };
+        return {};
+      }
+      if (method === "logout") {
+        const index = providers.findIndex(
+          (item) => item.id === params.provider,
+        );
+        const found = providers[index];
+        if (found) {
+          const { saved, configured, ...rest } = found;
+          providers[index] = rest;
+        }
         return {};
       }
       if (method === "test")
@@ -262,7 +279,9 @@ const modelPicker = (within_: ReturnType<typeof within> = screen) =>
   within_.getByRole("button", { name: /^Model: / });
 
 const modelButton = () =>
-  screen.getByRole("button", { name: /^Model: (Pi default|Choose a|GPT X)/ });
+  screen.getByRole("button", {
+    name: /^Model: (Pi default|Choose a|Anthropic ·|OpenAI ·|databricks ·)/,
+  });
 
 /** Opens the provider dialog from the Model field. */
 async function openChoices() {
@@ -276,9 +295,7 @@ it.each([undefined, "glass-ghost"] as const)(
     created(fakePi(), appearance);
     expect(screen.queryByRole("combobox", { name: "Provider" })).toBeNull();
     await waitFor(() =>
-      expect(modelButton()).toHaveTextContent(
-        "Pi default (Anthropic · Claude X)",
-      ),
+      expect(modelButton()).toHaveTextContent("Anthropic · Claude X · Default"),
     );
     // Pi's mark, then the provider's.
     expect(modelButton().querySelectorAll("svg")).toHaveLength(2);
@@ -290,6 +307,75 @@ it.each([undefined, "glass-ghost"] as const)(
     expect(screen.getByLabelText("Instructions Optional")).toBeVisible();
   },
 );
+
+it("offers Pi's supported thinking levels in New agent without pinning the inherited model", async () => {
+  const { CreateThinking } = createTabs({
+    setup: new PiSetup(fakePi()),
+    runtime: fakeRuntime(),
+  });
+  const onChange = vi.fn();
+  render(
+    <CreateThinking
+      config={DEFAULT_CONFIG}
+      disabled={false}
+      onChange={onChange}
+    />,
+  );
+  const field = screen.getByRole("combobox", { name: "Thinking" });
+  await waitFor(() => expect(field).toHaveTextContent("High"));
+  await choose("Thinking", "Off");
+  expect(onChange).toHaveBeenCalledWith({ ...DEFAULT_CONFIG, effort: "off" });
+});
+
+it("adds, changes and removes one connection without switching the agent or exposing keys", async () => {
+  const pi = fakePi();
+  const { ProviderDialogBody, CreateModel } = createTabs({
+    setup: new PiSetup(pi),
+    runtime: fakeRuntime(),
+  });
+  const onChange = vi.fn();
+  const user = userEvent.setup();
+  render(
+    <>
+      <CreateModel
+        config={DEFAULT_CONFIG}
+        disabled={false}
+        onChange={onChange}
+      />
+      <ProviderDialogBody onClose={vi.fn()} />
+    </>,
+  );
+  await screen.findByRole("button", { name: "Change Anthropic" });
+  await user.click(screen.getByRole("combobox", { name: "Add provider" }));
+  await user.type(await screen.findByLabelText("Search"), "open");
+  await user.click(await screen.findByRole("option", { name: "OpenAI" }));
+  await user.type(await screen.findByLabelText("API key"), "sk-test{Enter}");
+  await user.click(
+    await screen.findByRole("button", { name: "Change OpenAI" }),
+  );
+  expect(await screen.findByLabelText("API key")).toHaveValue("");
+  await user.click(screen.getByRole("button", { name: "Back to providers" }));
+  const remove = screen.getByRole("button", { name: "Remove OpenAI" });
+  await user.click(remove);
+  const confirmation = await screen.findByRole("alertdialog");
+  await user.click(
+    within(confirmation).getByRole("button", { name: "Cancel" }),
+  );
+  await user.click(remove);
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", {
+      name: "Remove",
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Remove OpenAI" })).toBeNull(),
+  );
+  expect(
+    screen.getByRole("button", { name: "Change Anthropic" }),
+  ).toBeVisible();
+  expect(modelButton()).toHaveTextContent("Anthropic · Claude X");
+  expect(onChange).not.toHaveBeenCalled();
+});
 
 it("saves a provider's key with Pi's login, needs a model for it, and tests it", async () => {
   const { pi, changes } = created();
@@ -330,6 +416,7 @@ it("saves a provider's key with Pi's login, needs a model for it, and tests it",
     ),
   ).toBeVisible();
   await choose("Model", "GPT X");
+  await choose("Thinking", "Off");
   await user.click(
     within(dialog).getByRole("button", { name: "Test connection" }),
   );
@@ -343,11 +430,17 @@ it("saves a provider's key with Pi's login, needs a model for it, and tests it",
   // Nothing reaches the agent until the choice is used.
   expect(changes).toEqual([]);
   await user.click(use);
-  expect(changes.at(-1)).toMatchObject({ provider: "openai", model: "gpt-x" });
+  expect(changes.at(-1)).toMatchObject({
+    provider: "openai",
+    model: "gpt-x",
+    effort: "off",
+  });
   await waitFor(() =>
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
   );
-  await waitFor(() => expect(modelButton()).toHaveTextContent("GPT X"));
+  await waitFor(() =>
+    expect(modelButton()).toHaveTextContent("OpenAI · GPT X"),
+  );
   expect(modelButton().querySelectorAll("svg")).toHaveLength(2);
 });
 
@@ -549,15 +642,13 @@ it("reads Pi's providers again when the window gets focus, after a change in the
   const defaults = { provider: "anthropic", model: "claude-x" };
   created(fakePi({}, defaults));
   await waitFor(() =>
-    expect(modelButton()).toHaveTextContent(
-      "Pi default (Anthropic · Claude X)",
-    ),
+    expect(modelButton()).toHaveTextContent("Anthropic · Claude X · Default"),
   );
   // As /login and /model in the pi command leave Pi's files.
   Object.assign(defaults, { provider: "openai", model: "gpt-x" });
   fireEvent.focus(window);
   await waitFor(() =>
-    expect(modelButton()).toHaveTextContent("Pi default (OpenAI · GPT X)"),
+    expect(modelButton()).toHaveTextContent("OpenAI · GPT X · Default"),
   );
 });
 

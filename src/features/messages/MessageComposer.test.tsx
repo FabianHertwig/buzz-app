@@ -4962,6 +4962,7 @@ const sessionAgents = (
   models: readonly {
     id: string;
     label: string;
+    provider?: { id: string; name: string };
     efforts: readonly { id: string; label: string }[];
   }[] = [{ id: "fast", label: "Fast", efforts: [] }],
   pubkeys: readonly string[] = [first.pubkey],
@@ -5498,6 +5499,50 @@ it.each([
     expect(h.messages.send).not.toHaveBeenCalled();
   },
 );
+
+it("picks a provider and a supported effort for the next message, even when names match", async () => {
+  const agents = sessionAgents("channel", [
+    {
+      id: "fast",
+      provider: { id: "a", name: "First" },
+      label: "Fast",
+      efforts: [{ id: "off", label: "Off" }],
+    },
+    {
+      id: "b/fast",
+      provider: { id: "b", name: "Second" },
+      label: "Fast",
+      efforts: [
+        { id: "low", label: "Low" },
+        { id: "max", label: "Max" },
+      ],
+    },
+  ]);
+  const h = mount({}, undefined, second.pubkey, agents);
+  act(() => h.commands().insertMention(first));
+  await h.user.type(h.input(), "try it");
+  await h.user.click(
+    await screen.findByRole("button", { name: /Model.*effort/ }),
+  );
+  const model = await screen.findByRole("button", {
+    name: "Model for Honey's next run",
+  });
+  expect(model).toHaveTextContent("First · Fast");
+  await h.user.click(model);
+  (await screen.findByRole("menuitem", { name: "Second" })).focus();
+  await h.user.keyboard("{ArrowRight}");
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "Fast" }),
+  );
+  expect(model).toHaveTextContent("Second · Fast");
+  const slider = screen.getByLabelText("Effort for Honey's next run");
+  slider.focus();
+  await h.user.keyboard("{End}{Escape}");
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(h.messages.send.mock.calls.at(-1)?.[6]).toEqual({
+    [first.pubkey]: { model: "b/fast", effort: "max" },
+  });
+});
 
 it("offers a one-to-one DM's agent its model and effort without a mention", async () => {
   const agents = sessionAgents("channel", [

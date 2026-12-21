@@ -15,6 +15,8 @@ export type Provider = Readonly<{
   signsIn: boolean;
   /** Where Pi finds its credentials, when it has them. */
   configured?: string;
+  /** A credential in Pi’s shared file, as opposed to the environment. */
+  saved?: "api_key" | "oauth";
 }>;
 
 export type Providers = Readonly<{
@@ -60,19 +62,44 @@ export function runsAt(levels: readonly string[], level: string) {
 export class PiSetup {
   private readonly listed = new Map<string, Promise<readonly PiModel[]>>();
 
+  private revision = 0;
   private workspaceRevision = 0;
+  private listeners = new Set<() => void>();
+  private listing: Promise<Providers> | undefined;
+  private workspace:
+    | { at: number; models: Promise<readonly PiModel[]> }
+    | undefined;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+  version = () => this.revision;
+
+  /** All cards and settings views share Pi's credentials. Discard even an
+   * in-flight workspace list when the account changes. */
+  private changed(id: string) {
+    this.listing = undefined;
+    this.listed.delete(id);
+    if (id === "databricks") {
+      this.workspaceRevision++;
+      this.workspace = undefined;
+    }
+    this.revision++;
+    for (const listener of this.listeners) listener();
+  }
 
   constructor(private readonly pi: Pick<Pi, "request" | "signIn">) {}
 
   /** Pi's providers and settings as they are now, which the `pi` command
    * changes. */
   providers(): Promise<Providers> {
-    return this.pi.request<Providers>("providers");
-  }
-
-  /** What Pi's settings pick now, which the `pi` command changes. */
-  defaults(): Promise<Providers["defaults"]> {
-    return this.pi.request<Providers["defaults"]>("defaults");
+    if (this.listing) return this.listing;
+    const pending = this.pi.request<Providers>("providers").finally(() => {
+      if (this.listing === pending) this.listing = undefined;
+    });
+    this.listing = pending;
+    return pending;
   }
 
   /** Focus refreshes provider metadata. Only a change in sign-in should
@@ -109,19 +136,36 @@ export class PiSetup {
     return listing;
   }
 
+  /** Mention catalogs are read again while composing and on delivery.
+   * Reuse a recent workspace discovery there. Opening setup still refreshes it. */
+  mentionModels(id: string) {
+    if (id !== "databricks") return this.models(id);
+    if (this.workspace && Date.now() - this.workspace.at < 60_000)
+      return this.workspace.models;
+    const models = this.models(id);
+    this.workspace = { at: Date.now(), models };
+    void models.catch(() => {
+      if (this.workspace?.models === models) this.workspace = undefined;
+    });
+    return models;
+  }
+
   /** Saves a provider's API key with Pi's own login. */
   async login(id: string, key: string) {
     await this.pi.request("login", { provider: id, key });
+    this.changed(id);
   }
 
   /** Signs in to a provider with Pi's own sign-in, which `signIn` answers.
    * The sign-in is saved in Pi, as the `pi` command's /login saves it. */
   async signIn(id: string, signIn: SignIn) {
     await this.pi.signIn(id, signIn);
-    if (id === "databricks") {
-      this.listed.delete(id);
-      this.workspaceRevision++;
-    }
+    this.changed(id);
+  }
+
+  async logout(id: string) {
+    await this.pi.request("logout", { provider: id });
+    this.changed(id);
   }
 
   /** Asks the model for one short reply, without tools. */

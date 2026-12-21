@@ -24,7 +24,7 @@ import {googleGenerativeAIApi} from '@earendil-works/pi-ai/api/google-generative
 import {fauxProvider,fauxAssistantMessage} from '@earendil-works/pi-ai/providers/faux';
 import {Harness,defineDoc} from '@earendil-works/pi-durable';
 import {BACKGROUND_CONTEXT as context,withTelemetry} from '@earendil-works/chord/context';
-import {serve,composeGateway,routeModels,gatewayModel,requestTelemetry,requestOf,databricksProvider} from './host.mjs';
+import {AuthFile,serve,composeGateway,routeModels,gatewayModel,requestTelemetry,requestOf,databricksProvider} from './host.mjs';
 import {createHash} from 'node:crypto';
 import {bindSession,inferenceBundle,bindingAdmits} from './contract.ts';
 import {readFileSync} from 'node:fs';
@@ -261,6 +261,21 @@ for(const model of [models.getModel('faux','faux-1'),models.getModel('google','g
  assert.match((await ask(routeModels(own,admitted({databricks:DATABRICKS}),()=>{}),{...carbon,baseUrl:''})).errorMessage,/has no valid base URL/);
  assert.equal(requests.length,from+4);
  requests.length=from;}
+// Pi shares the credential file with its CLI. Removing one login leaves the
+// other provider intact, and no key is part of the listing.
+{
+ const authFile=new AuthFile(data+'/provider-test.json');
+ const picker=start(undefined,{models:builtinModels({credentials:authFile}),authFile});
+ try {
+  for(const provider of ['anthropic','openai'])await picker.rpc('login',{provider,key:'test-key-'+provider});
+  const list=await picker.rpc('providers',{});
+  assert.ok(!JSON.stringify(list).includes('test-key-'));
+  assert.equal(list.providers.find(p=>p.id==='openai').saved,'api_key');
+  await picker.rpc('logout',{provider:'openai'});
+  assert.equal(await authFile.read('openai'),undefined);
+  assert.equal((await authFile.read('anthropic')).key,'test-key-anthropic');
+ } finally {await picker.stop();}
+}
 // The signed-in picker lists accessible models across pages, including a
 // newly supported Pi model. A successful empty workspace stays empty.
 {
@@ -362,7 +377,8 @@ assert.equal(binds.length+requests.length+elsewhere.length,0);
 result.models=true;
 // A turn: bound before submission, nothing sent until then; tool call and continuation carry its context.
 binds.length=0;let release;gate=new Promise(r=>{release=r;});replies.push(send(),say('done'));
-const first=pi.rpc('deliver',turn('e1'));
+// A cross-provider pick still uses the gateway and the chosen protocol.
+const first=pi.rpc('deliver',turn('e1',{...CLAUDE,pick:GPT}));
 await until(()=>binds.length===1);await new Promise(r=>setTimeout(r,50));
 assert.equal(requests.length,0);release();
 const {submission}=await first;

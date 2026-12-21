@@ -52,6 +52,17 @@ export type GatewaySeam = Readonly<{
   upstreamFor: typeof upstreamFor;
 }>;
 
+/** The providers the host can send through this build's gateway. */
+export function gatewayProvider(seam: GatewaySeam, id: string) {
+  return (
+    id === "anthropic" ||
+    id === "openai" ||
+    Object.entries(PASS_THROUGH).some(
+      ([provider, key]) => id === provider && seam.upstreamFor(key)?.base,
+    )
+  );
+}
+
 /** This app's: inactive while its gateway descriptor is empty, when every
  * route is external. */
 export const GATEWAY_SEAM: GatewaySeam = Object.freeze({

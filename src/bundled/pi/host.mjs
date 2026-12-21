@@ -995,7 +995,7 @@ export class AuthFile {
   async list() {
     return Object.entries(await this.all()).map(([providerId, value]) => ({
       providerId,
-      type: value.type,
+      type: value?.type,
     }));
   }
   /** As pi-ai's stores do: a change that returns nothing, such as a refresh
@@ -1741,6 +1741,7 @@ const argumentsOf = (entries, callId) => {
 export function serve({
   data,
   models,
+  authFile,
   packages = { extensions: [], errors: [] },
   protectedAgent,
   dir = piDir(),
@@ -1822,7 +1823,7 @@ export function serve({
    * default. */
   async function choose({ provider, model, thinking, pick = {} }) {
     const defaults = await piDefaults(dir);
-    const id = provider || defaults.provider;
+    const id = pick.provider || provider || defaults.provider;
     const modelId =
       pick.model ||
       model ||
@@ -2978,6 +2979,12 @@ export function serve({
     /** Pi's providers, as they are now. */
     async providers() {
       const providers = [];
+      // Only report the kind of credential that can be removed here.
+      // Environment credentials can remain usable after a sign-out.
+      const saved = new Map();
+      for (const { providerId, type } of (await authFile?.list()) ?? []) {
+        if (type === "api_key" || type === "oauth") saved.set(providerId, type);
+      }
       for (const provider of models.getProviders()) {
         if (!models.getModels(provider.id).length) continue;
         const auth = await models.checkAuth(provider.id).catch(() => undefined);
@@ -2987,6 +2994,7 @@ export function serve({
           key: Boolean(provider.auth.apiKey),
           signsIn: Boolean(provider.auth.oauth),
           ...(auth ? { configured: auth.source ?? auth.type } : {}),
+          ...(saved.has(provider.id) && { saved: saved.get(provider.id) }),
         });
       }
       providers.sort((a, b) => a.name.localeCompare(b.name));
@@ -3032,6 +3040,11 @@ export function serve({
           );
         },
       });
+    },
+    async logout({ provider }) {
+      if (protectedAgent || !authFile || !models.getProvider(provider))
+        throw new Error("Remove saved credentials in Pi setup");
+      await models.logout(provider);
     },
     /** Signs in to a provider with Pi's own sign-in for it, asking the
      * plugin each of its questions and telling it each step, such as the
@@ -3731,14 +3744,19 @@ export function serve({
 
 if (process.env.BUZZ_PI_HOST === "1") {
   const dir = piDir();
-  const models = builtinModels({
-    credentials: new AuthFile(join(dir, "auth.json")),
-  });
+  const credentials = new AuthFile(join(dir, "auth.json"));
+  const models = builtinModels({ credentials });
   models.setProvider(databricksProvider());
   const packages = await loadPackages(dir);
   for (const provider of packages.providers) models.setProvider(provider);
   for (const { source, error } of packages.errors)
     console.error(`Pi could not load the package ${source}: ${error}`);
-  const { stop } = serve({ data: process.argv[1], models, packages, dir });
+  const { stop } = serve({
+    data: process.argv[1],
+    models,
+    authFile: credentials,
+    packages,
+    dir,
+  });
   process.on("SIGTERM", stop);
 }

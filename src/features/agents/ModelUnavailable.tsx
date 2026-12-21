@@ -120,7 +120,10 @@ function Picker({
     return null;
   const choices: ModelChoice[] = listed.models.models
     .filter((model) => !matchesFailed(model.id, model.resolvedModel))
-    .map(({ id, label }) => ({ id, label }));
+    .map(({ id, label, provider }) => ({
+      id,
+      label: provider ? `${label} · ${provider.name}` : label,
+    }));
   if (!choices.length) return null;
   const save = async (model: string) => {
     const chosen = listed.models.models.find((item) => item.id === model);
@@ -142,12 +145,15 @@ function Picker({
         config: {
           ...base,
           ...(provider ? { provider } : {}),
-          model,
+          // A cross-provider pick has a qualified ID only on the message.
+          ...(chosen?.provider && chosen.resolvedModel
+            ? { provider: chosen.provider.id, model: chosen.resolvedModel }
+            : { model }),
           ...(clearEffort ? { effort: "" } : {}),
         },
         ...(agent.configBase && { base: agent.configBase }),
       });
-      setPicked(model);
+      setPicked(chosen?.provider ? (chosen.resolvedModel ?? model) : model);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {

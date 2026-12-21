@@ -113,6 +113,37 @@ it("lets the owner pick another model for the agent, saved to its own settings",
   ).toBeVisible();
 });
 
+it("saves the provider and native model ID when recovering on another connection", async () => {
+  const user = userEvent.setup();
+  const { save } = setup({
+    catalog: [
+      { id: FAILED, label: FAILED, efforts: [] },
+      {
+        id: "pi:anthropic/claude-9",
+        provider: { id: "anthropic", name: "Anthropic" },
+        resolvedModel: "claude-9",
+        label: "Claude 9",
+        efforts: [],
+      },
+    ],
+  });
+  await user.click(
+    await screen.findByRole("button", { name: /^Model for Fizz:/ }),
+  );
+  (await screen.findByRole("menuitem", { name: "Claude" })).focus();
+  await user.keyboard("{ArrowRight}");
+  await user.click(
+    await screen.findByRole("menuitemradio", { name: /Claude 9.*Anthropic/ }),
+  );
+  expect(save).toHaveBeenCalledWith(`${PUBKEY}:wss://relay.test`, {
+    config: {
+      provider: "anthropic",
+      model: "claude-9",
+      instructions: "Be kind",
+    },
+  });
+});
+
 it("clears an incompatible thinking effort and keeps a supported one on model pick", async () => {
   const user = userEvent.setup();
   const catalog: readonly Model[] = [

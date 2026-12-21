@@ -27,6 +27,7 @@ import {
   AgentSaveButton,
   ClearModelOverrides,
 } from "../../features/agents/AgentSaveButton";
+import { ProviderDialogActions } from "../../features/agents/ProviderDialogActions";
 import { ModelPicker } from "../../features/agents/ModelPicker";
 import {
   ConversationName,
@@ -44,10 +45,16 @@ import {
   type DefinedIcon,
   OpenAILogoIcon,
   PiLogoIcon,
+  PlugIcon,
+  TrashIcon,
 } from "../../shared/design-system/icons";
+import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
+import { Combobox } from "../../shared/design-system/ui/Combobox";
+import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { Field } from "../../shared/design-system/ui/Field";
+import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Input } from "../../shared/design-system/ui/Input";
 import { Select } from "../../shared/design-system/ui/Select";
 import { formatItemTimestamp } from "../../shared/datetime";
@@ -84,12 +91,13 @@ const SCOPES = [
   },
 ];
 
-type Choice = Readonly<{ provider: string; model: string }>;
+type Choice = Pick<Config, "provider" | "model" | "effort">;
 
 /** Marks for the providers Buzz has one for, by Pi's provider ID. */
 const PROVIDER_ICONS: ReadonlyMap<string, DefinedIcon> = new Map([
   ["anthropic", ClaudeLogoIcon],
   ["openai", OpenAILogoIcon],
+  ["openai-codex", OpenAILogoIcon],
 ]);
 /** The provider's mark, or undefined for one without a mark. */
 const providerIcon = (id: string | undefined) => {
@@ -153,7 +161,12 @@ function useRead<T>(
     );
     return () => abort.abort();
   }, [key, round]);
-  return [state, () => setRound((value) => value + 1)] as const;
+  // Never offer the previous provider's models during a switch.
+  const visible: Read<T> =
+    state.scope !== undefined && state.scope !== scope
+      ? { status: "loading" }
+      : state;
+  return [visible, () => setRound((value) => value + 1)] as const;
 }
 
 /** The model Pi's settings give a choice without one: only for the provider
@@ -192,19 +205,66 @@ const levelsOf = (
   models?.find(
     (model) => model.id === (choice.model || defaultModel(choice, defaults)),
   )?.thinking;
-/** The saved thinking level once `next` is chosen: kept while its model has
- * it, else Pi's. `models` are `current`'s provider's; another provider's
- * aren't read yet. */
-const effortAfter = (
-  current: Config,
-  next: Choice,
-  defaults: Providers["defaults"] | undefined,
-  models: readonly PiModel[] | undefined,
-) => {
-  const levels =
-    next.provider === current.provider ? levelsOf(next, defaults, models) : [];
-  return !levels || levels.includes(current.effort) ? current.effort : "";
-};
+/** One representation of Pi's default and supported levels in creation,
+ * the library card picker and Identity. Keep unsupported saved overrides
+ * visible so the owner can clear them. */
+function ThinkingField({
+  choice,
+  providers,
+  models,
+  compact = false,
+  disabled = false,
+  onChange,
+}: {
+  choice: Choice;
+  providers: Providers | undefined;
+  models: Read<readonly PiModel[]>;
+  compact?: boolean;
+  disabled?: boolean;
+  onChange(effort: string): void;
+}) {
+  const levels = levelsOf(choice, providers?.defaults, models.value);
+  const fallback = providers?.defaults.thinking || DEFAULT_THINKING;
+  const resting = levels
+    ? effortLabel(runsAt(levels, fallback))
+    : models.status === "loading"
+      ? "Loading…"
+      : "Default";
+  const { effort } = choice;
+  return (
+    <Select
+      label="Thinking"
+      variant={compact ? "compact" : "preference"}
+      value={effort}
+      valueLabel={effort || compact ? undefined : resting}
+      disabled={disabled || (!effort && (!levels || levels.length < 2))}
+      groups={[
+        {
+          label: "",
+          options: [
+            { value: "", label: levels ? `${resting} · Default` : "Default" },
+            ...(effort && !levels?.includes(effort)
+              ? [
+                  {
+                    value: effort,
+                    label: levels
+                      ? `${effortLabel(effort)} (unavailable)`
+                      : effortLabel(effort),
+                    disabled: true,
+                  },
+                ]
+              : []),
+            ...(levels ?? []).map((id) => ({
+              value: id,
+              label: effortLabel(id),
+            })),
+          ],
+        },
+      ]}
+      onValueChange={onChange}
+    />
+  );
+}
 
 /** A page a sign-in names, when it is one to open: HTTPS, or HTTP on this
  * computer, with no credentials in it. */
@@ -232,6 +292,25 @@ export function createTabs({
     | "subscribeChannels"
   >;
 }>) {
+  function useProviders() {
+    const revision = useSyncExternalStore(setup.subscribe, setup.version);
+    // Also pick up changes made with the pi command when the window regains focus.
+    return useRead(
+      () => setup.providers(),
+      `providers/${revision}`,
+      "providers",
+      true,
+    );
+  }
+
+  function useModels(choice: Choice, providers: Providers | undefined) {
+    const id = choice.provider || providers?.defaults.provider || "";
+    return useRead(
+      () => (id ? setup.models(id) : Promise.resolve([] as PiModel[])),
+      setup.modelsKey(id, providers),
+    );
+  }
+
   /** The provider, its key and its model, and a test that they answer. As
    * `rows` of the agent's settings, only the provider and model: the rest is
    * `ProviderSetup`'s. `listing` is the surface's own read, so what it gates
@@ -242,7 +321,11 @@ export function createTabs({
     listing,
     reload,
     rows = false,
+    showEffort = true,
+    models,
   }: Readonly<{
+    models: Read<readonly PiModel[]>;
+    showEffort?: boolean;
     value: Choice;
     onChange(value: Choice): void;
     listing: Read<Providers>;
@@ -253,10 +336,14 @@ export function createTabs({
     const fallback = providers?.defaults.provider;
     const id = value.provider || fallback || "";
     const provider = providers?.providers.find((item) => item.id === id);
-    const [models] = useRead(
-      () => (id ? setup.models(id) : Promise.resolve([] as PiModel[])),
-      setup.modelsKey(id, listing.value),
-    );
+    const options = (configured: boolean) =>
+      (providers?.providers ?? [])
+        .filter((item) => !!item.configured === configured)
+        .map((item) => ({
+          value: item.id,
+          label: item.name,
+          leading: providerIcon(item.id),
+        }));
     const named = (key: string | undefined) =>
       providers?.providers.find((item) => item.id === key)?.name ?? key;
     const modelDefault = defaultModel(value, providers?.defaults);
@@ -299,16 +386,19 @@ export function createTabs({
                     ? `From Pi settings (${named(fallback)})`
                     : "From Pi settings",
                 },
-                ...(providers?.providers ?? []).map((item) => ({
-                  value: item.id,
-                  label: item.name,
-                  leading: providerIcon(item.id),
-                  ...(item.configured ? { description: "Set up" } : {}),
-                })),
               ],
             },
-          ]}
-          onValueChange={(provider) => onChange({ provider, model: "" })}
+            { label: "Connected", options: options(true) },
+            { label: "Other providers", options: options(false) },
+          ].filter((group) => group.options.length)}
+          onValueChange={(provider) => {
+            // Pinning or unpinning the same provider keeps a compatible choice.
+            onChange(
+              (provider || fallback) === id
+                ? { ...value, provider }
+                : { provider, model: "", effort: "" },
+            );
+          }}
         />
         {listing.status === "error" && (
           <div>
@@ -316,7 +406,7 @@ export function createTabs({
           </div>
         )}
         {!rows && provider && (
-          <ProviderKey key={provider.id} provider={provider} onSaved={reload} />
+          <ProviderKey key={provider.id} provider={provider} />
         )}
         <ModelPicker
           allowCustomModel={false}
@@ -334,8 +424,24 @@ export function createTabs({
                 }
               : {})}
           disabled={Boolean(unknown)}
-          onChange={(model) => onChange({ ...value, model })}
+          onChange={(model) => {
+            const next = { ...value, model };
+            const levels = levelsOf(next, providers?.defaults, models.value);
+            onChange({
+              ...next,
+              effort:
+                levels && !levels.includes(value.effort) ? "" : value.effort,
+            });
+          }}
         />
+        {showEffort && (
+          <ThinkingField
+            choice={value}
+            providers={providers}
+            models={models}
+            onChange={(effort) => onChange({ ...value, effort })}
+          />
+        )}
         {!rows && (
           <TestConnection
             choice={value}
@@ -368,9 +474,7 @@ export function createTabs({
             </p>
           </div>
         )}
-        {provider && (
-          <ProviderKey key={provider.id} provider={provider} onSaved={reload} />
-        )}
+        {provider && <ProviderKey key={provider.id} provider={provider} />}
         <TestConnection
           choice={choice}
           disabled={unusable(choice, listing.value)}
@@ -384,8 +488,10 @@ export function createTabs({
     choice,
     disabled,
   }: Readonly<{ choice: Choice; disabled: boolean }>) {
-    // A result belongs to the choice it tested.
-    const key = `${choice.provider}\u0000${choice.model}`;
+    const [managing, setManaging] = useState(false);
+    const revision = useSyncExternalStore(setup.subscribe, setup.version);
+    // A result belongs to the connection and model it tested.
+    const key = JSON.stringify([choice.provider, choice.model, revision]);
     const [result, setResult] = useState<{
       key: string;
       tested: Tested | "testing";
@@ -400,15 +506,23 @@ export function createTabs({
             setResult({ key, tested: "testing" });
             setResult({
               key,
-              tested: await setup.test(choice).catch((error: unknown) => ({
-                ok: false,
-                message: errorText(error),
-              })),
+              tested: await setup
+                .test({ provider: choice.provider, model: choice.model })
+                .catch((error: unknown) => ({
+                  ok: false,
+                  message: errorText(error),
+                })),
             });
           }}
         >
           Test connection
         </Button>
+        <Button onClick={() => setManaging(true)}>Manage providers</Button>
+        {managing && (
+          <Dialog title="Pi providers" open onOpenChange={setManaging}>
+            <ProviderDialogBody onClose={() => setManaging(false)} />
+          </Dialog>
+        )}
         {tested && tested !== "testing" && (
           <p
             role={tested.ok ? "status" : "alert"}
@@ -486,6 +600,7 @@ export function createTabs({
         if (controller.current === current) {
           setRunning(false);
           setAsking(undefined);
+          setAnswer("");
           setStep(undefined);
         }
       }
@@ -599,11 +714,12 @@ export function createTabs({
   function ProviderKey({
     provider,
     onSaved,
-  }: Readonly<{ provider: Provider; onSaved(): void }>) {
+    edit = false,
+  }: Readonly<{ provider: Provider; onSaved?(): void; edit?: boolean }>) {
     const [key, setKey] = useState("");
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState("");
-    const [changing, setChanging] = useState(false);
+    const [changing, setChanging] = useState(edit);
     const saveKey = async () => {
       setSaving(true);
       setError("");
@@ -611,7 +727,7 @@ export function createTabs({
         await setup.login(provider.id, key.trim());
         setKey("");
         setChanging(false);
-        onSaved();
+        onSaved?.();
       } catch (reason) {
         setError(errorText(reason));
       } finally {
@@ -620,7 +736,7 @@ export function createTabs({
     };
     const signedIn = () => {
       setChanging(false);
-      onSaved();
+      onSaved?.();
     };
     if (provider.configured && !changing)
       return (
@@ -636,7 +752,12 @@ export function createTabs({
     if (!provider.key)
       return provider.signsIn ? (
         <SignInButton provider={provider} onSaved={signedIn} />
-      ) : null;
+      ) : (
+        <p className="m-0 text-body-sm text-subtle">
+          Set up {provider.name} in your environment or with the pi command,
+          then return to Buzz.
+        </p>
+      );
     return (
       <>
         <Field
@@ -675,6 +796,187 @@ export function createTabs({
     );
   }
 
+  /** Manage credentials without editing an agent or Pi's defaults. */
+  function ProviderDialogBody({ onClose }: { onClose(): void }) {
+    const [listing, reload] = useProviders();
+    const providers = listing.value?.providers ?? [];
+    const connected = providers.filter((item) => item.configured || item.saved);
+    const available = providers.filter(
+      (item) => !item.configured && !item.saved,
+    );
+    const [editing, setEditing] = useState("");
+    const [search, setSearch] = useState("");
+    const selected = providers.find((item) => item.id === editing);
+    const [removing, setRemoving] = useState<Provider>();
+    const [pending, setPending] = useState(false);
+    const [error, setError] = useState("");
+    const remove = async (provider: Provider) => {
+      setPending(true);
+      try {
+        await setup.logout(provider.id);
+        setRemoving(undefined);
+      } catch (reason) {
+        setError(errorText(reason));
+      } finally {
+        setPending(false);
+      }
+    };
+    return (
+      <div className="grid gap-4">
+        <p className="m-0 text-body-sm text-subtle">
+          These connections are shared by all Pi agents and the pi command on
+          this computer. Choose a model separately for each agent or chat.
+        </p>
+        {listing.status === "loading" && !listing.value && (
+          <p role="status" className="m-0 text-body-sm">
+            Loading providers…
+          </p>
+        )}
+        {listing.status === "error" && (
+          <div className="flex flex-wrap items-center gap-3">
+            <p role="alert" className="buzz-field-error m-0">
+              {listing.error}
+            </p>
+            <Button onClick={reload}>Try again</Button>
+          </div>
+        )}
+        {selected ? (
+          <>
+            <InlineHeader title={selected.name} />
+            <ProviderKey
+              key={selected.id}
+              provider={selected}
+              edit
+              onSaved={() => setEditing("")}
+            />
+          </>
+        ) : (
+          <>
+            {connected.length > 0 && (
+              <SettingsGroup>
+                {connected.map((item) => (
+                  <PreferenceRow
+                    key={item.id}
+                    title={item.name}
+                    icon={
+                      providerIcon(item.id) ?? (
+                        <PlugIcon size={18} aria-hidden="true" />
+                      )
+                    }
+                    subtitle={
+                      !item.configured
+                        ? "Check saved credentials"
+                        : item.saved === "oauth"
+                          ? "Signed in"
+                          : item.saved === "api_key"
+                            ? "Saved API key"
+                            : "Configured outside Pi"
+                    }
+                    trailing={
+                      <div className="flex flex-wrap gap-2">
+                        {(item.key || item.signsIn) && (
+                          <Button
+                            size="sm"
+                            aria-label={`Change ${item.name}`}
+                            onClick={() => setEditing(item.id)}
+                          >
+                            Change
+                          </Button>
+                        )}
+                        {item.saved && (
+                          <IconButton
+                            size="sm"
+                            aria-label={`Remove ${item.name}`}
+                            title="Remove saved credential"
+                            icon={<TrashIcon size={16} aria-hidden="true" />}
+                            onClick={() => {
+                              setError("");
+                              setRemoving(item);
+                            }}
+                          />
+                        )}
+                      </div>
+                    }
+                  />
+                ))}
+              </SettingsGroup>
+            )}
+            {available.length > 0 && (
+              <Combobox.Root<Provider>
+                items={available}
+                inputValue={search}
+                onInputValueChange={setSearch}
+                onOpenChange={(open) => {
+                  if (open) setSearch("");
+                }}
+                itemToStringLabel={(item) => item.name}
+                itemToStringValue={(item) => item.id}
+                autoHighlight
+                value={null}
+                onValueChange={(item) => {
+                  if (item) setEditing(item.id);
+                }}
+              >
+                <Combobox.Trigger label="Add provider">
+                  Choose a provider
+                </Combobox.Trigger>
+                <Combobox.Popup search empty="No matching providers.">
+                  <Combobox.List>
+                    {(item: Provider) => (
+                      <Combobox.Item key={item.id} value={item}>
+                        {item.name}
+                      </Combobox.Item>
+                    )}
+                  </Combobox.List>
+                </Combobox.Popup>
+              </Combobox.Root>
+            )}
+          </>
+        )}
+        {removing && (
+          <AlertDialog
+            title={`Remove ${removing.name} from Pi?`}
+            description="This removes the saved credential for all Pi agents and the pi command on this computer. Credentials from your environment still apply."
+            onClose={() => setRemoving(undefined)}
+            pending={pending}
+            actions={
+              <>
+                <Button
+                  disabled={pending}
+                  onClick={() => setRemoving(undefined)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  variant="destructive"
+                  loading={pending}
+                  onClick={() => void remove(removing)}
+                >
+                  Remove
+                </Button>
+              </>
+            }
+          >
+            {error && (
+              <p className="buzz-field-error m-0" role="alert">
+                {error}
+              </p>
+            )}
+          </AlertDialog>
+        )}
+        <ProviderDialogActions>
+          {selected ? (
+            <Button onClick={() => setEditing("")}>Back to providers</Button>
+          ) : (
+            <Button variant="prominent" onClick={onClose}>
+              Done
+            </Button>
+          )}
+        </ProviderDialogActions>
+      </div>
+    );
+  }
+
   /** The instructions a new agent starts with. */
   function Create({ config, onChange, disabled }: AgentCreateProps<Config>) {
     const current = readConfig(config);
@@ -691,12 +993,14 @@ export function createTabs({
   /** A provider, its key and its model, chosen apart from the card. */
   function ChooseDialog({
     value,
+    showEffort,
     listing,
     reload,
     onChange,
     onClose,
   }: Readonly<{
     value: Choice;
+    showEffort: boolean;
     /** The card's read of Pi's providers, so both show one result. */
     listing: Read<Providers>;
     reload(): void;
@@ -706,7 +1010,9 @@ export function createTabs({
     const [draft, setDraft] = useState<Choice>({
       provider: value.provider,
       model: value.model,
+      effort: value.effort,
     });
+    const [models] = useModels(draft, listing.value);
     return (
       <Dialog
         open
@@ -714,7 +1020,7 @@ export function createTabs({
           if (!open) onClose();
         }}
         title="Provider and model"
-        description="Pi's own settings are the default. Keys and sign-ins are saved in Pi, for every Pi agent and the pi command."
+        description="Pick a model for this agent. Keys and sign-ins are shared with other Pi agents and the pi command."
         actions={
           <>
             <Button onClick={onClose}>Cancel</Button>
@@ -732,6 +1038,8 @@ export function createTabs({
         <div className="grid gap-4">
           <ProviderFields
             value={draft}
+            models={models}
+            showEffort={showEffort}
             onChange={setDraft}
             listing={listing}
             reload={reload}
@@ -750,22 +1058,14 @@ export function createTabs({
     onReadyChange,
     disabled,
     modelAppearance,
+    showEffort = true,
   }: AgentCreateProps<Config>) {
     const current = readConfig(config);
-    const [listing, reload] = useRead(
-      () => setup.providers(),
-      "providers",
-      // Signing in or choosing defaults with the `pi` command changes them.
-      "providers",
-      true,
-    );
+    const [listing, reload] = useProviders();
     const [choosing, setChoosing] = useState(false);
     const providers = listing.value;
     const id = current.provider || providers?.defaults.provider || "";
-    const [models] = useRead(
-      () => (id ? setup.models(id) : Promise.resolve([] as PiModel[])),
-      setup.modelsKey(id, listing.value),
-    );
+    const [models] = useModels(current, providers);
     const unknown = unknownProvider(current, providers);
     const fallback = defaultModel(current, providers?.defaults);
     const ready =
@@ -779,9 +1079,9 @@ export function createTabs({
     const provider =
       providers?.providers.find((item) => item.id === id)?.name ?? id;
     const label = current.model
-      ? named(current.model)
+      ? [provider, named(current.model)].filter(Boolean).join(" · ")
       : fallback
-        ? `Pi default (${provider} · ${named(fallback)})`
+        ? `${provider} · ${named(fallback)} · Default`
         : !providers
           ? "Pi default"
           : id
@@ -832,25 +1132,37 @@ export function createTabs({
         {choosing && (
           <ChooseDialog
             value={current}
+            showEffort={showEffort}
             listing={listing}
             reload={reload}
             onClose={() => setChoosing(false)}
             onChange={(choice) => {
-              onChange({
-                ...current,
-                ...choice,
-                effort: effortAfter(
-                  current,
-                  choice,
-                  providers?.defaults,
-                  models.value,
-                ),
-              });
+              onChange({ ...current, ...choice });
               setChoosing(false);
             }}
           />
         )}
       </>
+    );
+  }
+
+  function CreateThinking({
+    config,
+    onChange,
+    disabled,
+  }: AgentCreateProps<Config>) {
+    const current = readConfig(config);
+    const [listing] = useProviders();
+    const [models] = useModels(current, listing.value);
+    return (
+      <ThinkingField
+        compact
+        choice={current}
+        providers={listing.value}
+        models={models}
+        disabled={disabled}
+        onChange={(effort) => onChange({ ...current, effort })}
+      />
     );
   }
 
@@ -1079,19 +1391,9 @@ export function createTabs({
     useEffect(() => {
       if (error) saveErrorRef.current?.focus();
     }, [error]);
-    const [listing, reload] = useRead(
-      () => setup.providers(),
-      "providers",
-      // Signing in or choosing defaults with the `pi` command changes them.
-      "providers",
-      true,
-    );
+    const [listing, reload] = useProviders();
     const defaults = listing.value?.defaults;
-    const id = draft.provider || defaults?.provider || "";
-    const [models] = useRead(
-      () => (id ? setup.models(id) : Promise.resolve([] as PiModel[])),
-      setup.modelsKey(id, listing.value),
-    );
+    const [models] = useModels(draft, listing.value);
     const configChanged = JSON.stringify(draft) !== JSON.stringify(saved);
     const changed = configChanged || Boolean(settingsHost?.pendingSave);
     const submit = async () => {
@@ -1124,25 +1426,6 @@ export function createTabs({
         setSaving(false);
       }
     };
-    // Undefined until the model's levels are read.
-    const levels = levelsOf(draft, defaults, models.value);
-    const level = defaults?.thinking ?? DEFAULT_THINKING;
-    const resting = effortLabel(levels ? runsAt(levels, level) : level);
-    const efforts = [
-      { value: "", label: `${resting} · Default` },
-      // A saved level the model doesn't have, or not yet read.
-      ...(draft.effort && !levels?.includes(draft.effort)
-        ? [
-            {
-              value: draft.effort,
-              label: levels
-                ? `${effortLabel(draft.effort)} (unavailable)`
-                : effortLabel(draft.effort),
-            },
-          ]
-        : []),
-      ...(levels ?? []).map((id) => ({ value: id, label: effortLabel(id) })),
-    ];
     return (
       <form
         id={form}
@@ -1169,23 +1452,10 @@ export function createTabs({
               <ProviderFields
                 rows
                 value={draft}
-                onChange={(choice) =>
-                  setDraft({
-                    ...draft,
-                    ...choice,
-                    effort: effortAfter(draft, choice, defaults, models.value),
-                  })
-                }
+                models={models}
+                onChange={(choice) => setDraft({ ...draft, ...choice })}
                 listing={listing}
                 reload={reload}
-              />
-              <Select
-                label="Thinking"
-                variant="preference"
-                value={draft.effort}
-                {...(!draft.effort ? { valueLabel: resting } : {})}
-                groups={[{ label: "", options: efforts }]}
-                onValueChange={(effort) => setDraft({ ...draft, effort })}
               />
               <CompactionField
                 value={draft.compactAt}
@@ -1243,5 +1513,12 @@ export function createTabs({
     );
   }
 
-  return { ActivityTab, Create, CreateModel, SettingsTab };
+  return {
+    ActivityTab,
+    Create,
+    CreateModel,
+    CreateThinking,
+    ProviderDialogBody,
+    SettingsTab,
+  };
 }

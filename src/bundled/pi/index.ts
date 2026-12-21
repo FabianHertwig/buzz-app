@@ -13,6 +13,7 @@ import { PiLogoIcon } from "../../shared/design-system/icons";
 import { type Config, config, DEFAULT_CONFIG, PiRuntime } from "./runtime";
 import { createTabs } from "./tabs";
 import { upstreamFor } from "../../features/agents/gateway/route";
+import { refreshModelLists } from "../../features/agents/model-routes";
 import { readModelSettings } from "../../features/agents/model-settings";
 import { GATEWAY_SEAM, HARNESS } from "./gateway";
 
@@ -69,6 +70,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     (key) => agents.relay(key)?.snapshot().scope,
   );
   runtime.usageOn = usageOn(ctx.settingsCards);
+  ctx.effect(() => runtime.setup.subscribe(refreshModelLists));
   ctx.agentProtection.registerModels({
     label: "Pi",
     models: async () => {
@@ -89,7 +91,14 @@ export const apply: PluginModule["apply"] = (ctx) => {
     complete: (model, prompt, signal) =>
       runtime.setup.review(model, prompt, signal),
   });
-  const { ActivityTab, Create, CreateModel, SettingsTab } = createTabs({
+  const {
+    ActivityTab,
+    Create,
+    CreateModel,
+    CreateThinking,
+    ProviderDialogBody,
+    SettingsTab,
+  } = createTabs({
     setup: runtime.setup,
     runtime,
   });
@@ -107,6 +116,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
     });
   }
 
+  // There is no harness-wide sign-in gate. An agent can also be ready
+  // through a gateway. Only opening Pi setup should install or start Pi.
+  const available = { readiness: "ready" } as const;
   agents.register<Config>({
     supportsGuardedWake: true,
     id: TYPE_ID,
@@ -128,6 +140,13 @@ export const apply: PluginModule["apply"] = (ctx) => {
       readModelSettings(config(saved), { provider: true }),
     Create,
     CreateModel,
+    CreateThinking,
+    provider: {
+      snapshot: () => available,
+      subscribe: () => () => {},
+      check: () => {},
+      DialogBody: ProviderDialogBody,
+    },
     createModelReportsReadiness: true,
     importShared: (source) =>
       source.runtime === "pi"
