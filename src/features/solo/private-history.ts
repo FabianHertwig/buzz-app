@@ -7,37 +7,43 @@ import type { ChannelSummary } from "../relay/contracts";
 export const unverifiedAudience =
   "Can’t verify who can read this message yet. Try sending again when the chat reconnects.";
 
-// The last private roster is a baseline for typing through a reconnect.
-// Only current metadata can authorize the actual send.
+// What the chat last showed is a baseline for typing through a reconnect.
+// Only current metadata can authorize a send for fewer than everyone.
 export function draftBaseline(chat: ChannelSummary | undefined) {
   if (!chat || chat.channelType === "dm" || unmarkedChannel(chat)) return;
   if (chat.visibility === "private") return chat.readers ?? chat.members ?? [];
   // Empty means unknown, which needs confirmation before it is sent.
-  return currentVisibility(chat) === "public" ? ("public" as const) : [];
+  return chat.visibility === "public" ? ("public" as const) : [];
 }
 
-/** NIP-29 lets a relay leave a public channel unmarked. Relays with chat
- * labels mark every channel, so an unmarked chat is still unknown. */
+/** NIP-29 lets a relay leave a public channel unmarked, or send no metadata at
+ * all. Relays with chat labels mark every channel, so an unmarked chat is
+ * still unknown. */
 function unmarkedChannel(chat: ChannelSummary) {
   return (
     !chat.visibility &&
+    !chat.private &&
     !chat.cached &&
     !chat.metadataCached &&
     !chat.metadataPending &&
-    // Set once the relay's metadata has arrived.
-    chat.description !== undefined &&
     chat.channelType !== "solo" &&
     !chat.labels?.includes(NEW_CHAT_LABEL) &&
     !chat.labels?.includes(FLAT_CHAT_LABEL)
   );
 }
 
-export function draftAudience(chat: ChannelSummary | undefined) {
+/** Who can read the chat now, or undefined while that is unknown. Nothing is
+ * wider than an `original` of everyone, so that needs no current metadata. */
+export function draftAudience(
+  chat: ChannelSummary | undefined,
+  original?: readonly string[] | "public",
+) {
   if (!chat || chat.channelType === "dm") return;
   const visibility = currentVisibility(chat);
   if (visibility === "public" || unmarkedChannel(chat))
     return "public" as const;
   if (visibility === "private") return chat.readers ?? chat.members;
+  return original === "public" ? original : undefined;
 }
 
 export function widerAudienceThan(

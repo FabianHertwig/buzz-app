@@ -47,6 +47,15 @@ type Entry = {
   /** A manual Send can accept just the wider audience this row warned about. */
   warnedReaders?: readonly string[] | "public";
 };
+/** Takes a row's saved text, with the audience it was last edited for: a
+ * warning about earlier text doesn't cover it. */
+function adoptEdit(entry: Entry, { text, privateReaders }: FollowUpMessage) {
+  if (entry.text !== text) delete entry.warnedReaders;
+  entry.text = text;
+  if (!entry.message) return;
+  entry.message.text = text;
+  if (privateReaders) entry.message.privateReaders = privateReaders;
+}
 const queues = new WeakMap<RelaySession, ReturnType<typeof createQueue>>();
 /** Rows this window's Outbox may still deliver from memory each hold a Web
  * Lock with this prefix, which other windows can see. */
@@ -182,8 +191,7 @@ function createQueue(session: RelaySession) {
         const existing = entries.find((entry) => entry.id === saved.id);
         if (existing) {
           // Keep the message object captured by the original publish guards.
-          existing.text = saved.text;
-          if (existing.message) existing.message.text = saved.text;
+          adoptEdit(existing, saved);
           const unheld = !heldHere(existing);
           // Another window recovered it.
           if (existing.interrupted && !saved.sending) {
@@ -668,8 +676,7 @@ function createQueue(session: RelaySession) {
     if (locked && storage && entry.message) {
       const saved = storage.load().find((row) => row.id === entry.id);
       if (saved) {
-        entry.text = saved.text;
-        entry.message.text = saved.text;
+        adoptEdit(entry, saved);
       }
       // A window that missed the hold, or whose Send was pressed before it
       // showed the row recovered, sends it only on a new Send.
@@ -799,7 +806,7 @@ function createQueue(session: RelaySession) {
         entry.message &&
         (entry.message.privateReaders ?? (draftBaseline(chat) && []));
       if (original) {
-        const current = draftAudience(chat);
+        const current = draftAudience(chat, original);
         if (!current) throw new Error(unverifiedAudience);
         const allowed = requested.has(entry.id)
           ? (entry.warnedReaders ?? original)
@@ -1351,9 +1358,22 @@ function createQueue(session: RelaySession) {
               throw new Error(
                 "This message changed in another window. Your edit has been kept.",
               );
-            storage.save({ ...saved, text });
-            entry.text = text;
-            if (entry.message) entry.message.text = text;
+            // Text edited since the chat went private was written for its
+            // readers now, as in a draft.
+            const readers =
+              saved.privateReaders === "public" &&
+              draftBaseline(
+                session.channels
+                  .list()
+                  .channels.find((chat) => chat.id === entry.channelId),
+              );
+            const edited = {
+              ...saved,
+              ...(readers ? { privateReaders: readers } : {}),
+              text,
+            };
+            storage.save(edited);
+            adoptEdit(entry, edited);
             entries = [...entries];
             emit();
           });

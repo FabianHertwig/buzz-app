@@ -1323,6 +1323,23 @@ it("sends a restored message queued while its chat was already public", async ()
   await vi.waitFor(() => expect(restored.send).toHaveBeenCalledOnce());
 });
 
+it("asks before text edited while its chat was private goes to everyone", async () => {
+  fixture().enqueue({ ...message, privateReaders: "public" });
+  const restored = fixture();
+  restored.finish();
+  const other = fixture();
+  other.finish();
+  const id = restored.queue.snapshot()[0]?.id ?? "missing";
+  // Another window's edit counts too.
+  await other.queue.edit(id).save("Private now");
+  restored.access({ visibility: "public" });
+  restored.queue.sendNow(id);
+  await vi.waitFor(() =>
+    expect(restored.queue.snapshot()[0]?.error).toContain("Everyone"),
+  );
+  expect(restored.send).not.toHaveBeenCalled();
+});
+
 it("waits for every resumed agent in a chat before releasing its first saved message", async () => {
   const first = fixture();
   first.enqueue();

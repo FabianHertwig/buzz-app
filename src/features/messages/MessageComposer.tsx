@@ -4235,7 +4235,7 @@ function Composer({
           return;
       }
       const readers =
-        original && draftAudience(mentionChannel(session, channelId));
+        original && draftAudience(mentionChannel(session, channelId), original);
       if (original) {
         if (!readers) {
           setError(unverifiedAudience);

@@ -1675,7 +1675,7 @@ export class ClaudeRuntime {
             key,
             topLevel,
             fresh,
-            solo,
+            ownChat,
             () => !interrupted && (!current || current()),
             route,
           );

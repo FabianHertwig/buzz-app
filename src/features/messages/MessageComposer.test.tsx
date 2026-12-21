@@ -999,7 +999,7 @@ it("refuses a send while the chat’s access is unknown, and still asks once it 
 
 it("sends in a public channel whose relay leaves it unmarked", async () => {
   const h = mount();
-  const chat = { id: "channel", name: "General", description: "" };
+  const chat = { id: "channel", name: "" };
   h.retarget({
     session: {
       ...h.session,
@@ -1012,6 +1012,48 @@ it("sends in a public channel whose relay leaves it unmarked", async () => {
   h.fill("Hello");
   h.submit();
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
+it("sends what was written for a public channel while the channel reloads", async () => {
+  const h = mount();
+  const chat: ChannelSummary = {
+    id: "channel",
+    name: "General",
+    visibility: "public",
+    metadataCached: true,
+  };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: {
+        ...h.session.channels,
+        list: () => ({ status: "ready" as const, channels: [chat] }),
+      },
+    },
+  });
+  h.fill("For everyone");
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
+it("asks before an old draft goes to a channel marked both private and public", async () => {
+  writeView("scope", "draft:channel", { text: "Old draft", recipients: [] });
+  const h = mount();
+  const chat = { id: "channel", description: "", private: true };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: {
+        ...h.session.channels,
+        list: () => ({ status: "ready" as const, channels: [chat] }),
+      },
+    } as unknown as RelaySession,
+  });
+  h.submit();
+  expect(
+    await screen.findByText(/Can’t verify who can read this message yet/),
+  ).toBeInTheDocument();
+  expect(h.messages.send).not.toHaveBeenCalled();
 });
 
 it("recognizes a draft written and reopened in a public chat", async () => {
@@ -1076,6 +1118,50 @@ it("holds a private draft for newly admitted readers and checks again on confirm
   expect(input).toHaveValue("For the original readers");
   fireEvent.click(confirm());
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
+it("does not send an edit the wider-audience confirmation didn't show", async () => {
+  const h = mount();
+  const chat = {
+    id: "channel",
+    name: "General",
+    channelType: "stream" as const,
+    visibility: "private" as const,
+    members: [first.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+    },
+  });
+  h.fill("Confirmed");
+  chat.members = [...chat.members, second.pubkey];
+  h.submit();
+  const confirm = await screen.findByRole("button", { name: "Send anyway" });
+  await act(async () => {
+    h.commands().insertText(" and more");
+    fireEvent.click(confirm);
+  });
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it("holds a message whose audience grows while its file uploads", async () => {
+  const members = [first.pubkey];
+  const h = await mountUploadComposer({ sourcePrivacy: "private", members });
+  h.fill("For Honey");
+  attachByPaste(h.input());
+  await waitFor(() => expect(h.uploadCalls).toHaveLength(1));
+  fireEvent.click(h.send());
+  members.push(second.pubkey);
+  await act(() =>
+    h.owner.session.read([{ kinds: [39002], "#d": ["channel"], limit: 1 }]),
+  );
+  await act(async () => h.uploadCalls[0]?.result.resolve(uploadDescriptor()));
+  expect(await screen.findAllByText(/The audience changed/)).not.toEqual([]);
+  expect(h.publish).not.toHaveBeenCalled();
 });
 
 it("consumes a handled slash command without publishing it", async () => {
@@ -2527,7 +2613,7 @@ async function mountUploadComposer(
                     relay,
                     "channel",
                     [viewer.pubkey, ...(options.members ?? [])],
-                    1700000000,
+                    1700000000 + (options.members?.length ?? 0),
                   ),
                 ]
               : filter.kinds?.includes(39000)
@@ -6821,6 +6907,7 @@ it("keeps a pending Solo Send through a scope notification and holds its draft",
     }));
   onTestFinished(() => forward.mockRestore());
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "",
     recipients: [],
     forward: {
@@ -6864,7 +6951,7 @@ it("keeps a pending Solo Send through a scope notification and holds its draft",
   expect(replaced.messages.send).not.toHaveBeenCalled();
 });
 
-it.each(["empty", "saved", "left"])(
+it.each(["empty", "saved", "left", "edited"])(
   "handles Enter during the first New chat choices read (%s)",
   async (scenario) => {
     const gate = deferred<void>();
@@ -6896,12 +6983,20 @@ it.each(["empty", "saved", "left"])(
     fireEvent.keyDown(chat.input(), { key: "Enter" });
     expect(submit).not.toHaveBeenCalled();
     if (scenario === "left") chat.unmount();
+    if (scenario === "edited") fillComposer(chat.input(), "Not yet");
     await act(async () => gate.resolve());
     if (scenario === "left") {
       expect(submit).not.toHaveBeenCalled();
       return;
     }
     await choicesLoaded();
+    if (scenario === "edited") {
+      expect(submit).not.toHaveBeenCalled();
+      expect(
+        await screen.findByText(/The message or recipients changed/),
+      ).toBeInTheDocument();
+      return;
+    }
     if (scenario === "saved") {
       expect(submit).not.toHaveBeenCalled();
       expect(screen.getByRole("alert")).toHaveTextContent(/choices changed/);
@@ -8230,6 +8325,8 @@ it("publishes a queued Solo message with the model and effort captured at submit
   const channel = {
     id: "channel",
     channelType: "solo" as const,
+    visibility: "private" as const,
+    members: [first.pubkey],
     creator: "viewer",
     archived: false,
     readOnly: false,
@@ -10282,6 +10379,7 @@ it.each([
     const channel = {
       id: "channel",
       channelType: "solo" as const,
+      visibility: "private" as const,
       members: [first.pubkey],
     };
     const list = { status: "ready" as const, channels: [channel] };
@@ -10357,6 +10455,7 @@ it("an empty Solo chat with two agents waits for the Bestie's read before seedin
   const channel = {
     id: "channel",
     channelType: "solo" as const,
+    visibility: "private" as const,
     members: [first.pubkey, second.pubkey],
   };
   const list = { status: "ready" as const, channels: [channel] };
@@ -10411,6 +10510,7 @@ it("an empty Solo chat whose Bestie can't be read seeds from this device's cache
   const channel = {
     id: "channel",
     channelType: "solo" as const,
+    visibility: "private" as const,
     members: [first.pubkey, second.pubkey],
   };
   const list = { status: "ready" as const, channels: [channel] };
@@ -10466,6 +10566,7 @@ it("requires explicit recipients when an ordinary Solo chat has multiple agents"
       {
         id: "channel",
         channelType: "solo",
+        visibility: "private" as const,
         members: [first.pubkey, second.pubkey],
       },
     ],
@@ -10500,6 +10601,7 @@ it.each(["ready", "failed", "unmounted"])(
     const channel = {
       id: "channel",
       channelType: "solo",
+      visibility: "private" as const,
       members: [first.pubkey],
     };
     const list = { status: "ready", channels: [channel] };
@@ -11711,7 +11813,10 @@ it.each([{}])(
     expect(h.messages.send).not.toHaveBeenCalled();
     expect(h.messages.reply).not.toHaveBeenCalled();
     act(() => {
-      list = { status: "ready", channels: [{ id: "channel", name: "Joined" }] };
+      list = {
+        status: "ready",
+        channels: [{ id: "channel", name: "Joined", description: "" }],
+      };
       for (const listener of listeners) listener();
     });
     expect(h.input()).not.toHaveAttribute("aria-disabled", "true");
@@ -12838,7 +12943,14 @@ for (const channelType of ["stream"] as const)
     const h = mount();
     const list = {
       status: "ready",
-      channels: [{ id: "channel", channelType, members: ["d".repeat(64)] }],
+      channels: [
+        {
+          id: "channel",
+          channelType,
+          visibility: "private" as const,
+          members: ["d".repeat(64)],
+        },
+      ],
     };
     Object.assign(h.session, {
       viewer: "d".repeat(64),
@@ -12974,6 +13086,7 @@ it("keeps the draft but blocks new messages while archived, then re-enables it o
       channel = {
         id: "channel",
         name: "General",
+        description: "",
         ...(archived ? { archived } : {}),
       };
       list = { ...list, channels: [channel] };
@@ -13091,7 +13204,13 @@ it("uses the full channel choice set for one selected chip and follows membershi
   act(() => {
     list = {
       ...list,
-      channels: [{ id: "channel", name: "General", members: [second.pubkey] }],
+      channels: [
+        {
+          id: "channel",
+          name: "General",
+          members: [second.pubkey],
+        },
+      ],
     };
     for (const notify of listeners) notify();
   });
@@ -13484,6 +13603,7 @@ it("does not ask about outside recipients in a Solo chat media-comment composer"
   const channel = {
     id: "channel",
     channelType: "solo",
+    visibility: "private" as const,
     members: [first.pubkey, second.pubkey],
   };
   const list = { status: "ready", channels: [channel] };
@@ -13559,6 +13679,7 @@ for (const channelType of ["stream"] as const)
           {
             id: "channel",
             channelType,
+            visibility: "private" as const,
             members: ["d".repeat(64), second.pubkey],
           },
         ],
@@ -15048,6 +15169,8 @@ it("names a queued Solo send from the retried cleanup of the draft it cleared", 
       {
         id: "channel",
         channelType: "solo",
+        visibility: "private" as const,
+        members: [first.pubkey],
         creator: "viewer",
         archived: false,
         readOnly: false,
@@ -15800,6 +15923,7 @@ it("keeps the draft when a failed Solo send's storage event arrives after the fa
   const channel = {
     id: "channel",
     channelType: "solo",
+    visibility: "private" as const,
     members: [first.pubkey],
   };
   const list = { status: "ready", channels: [channel] };
@@ -16372,6 +16496,7 @@ it("rechecks the saved revision after held Solo chat admission before submitting
   const channel = {
     id: "channel",
     channelType: "solo",
+    visibility: "private" as const,
     members: [first.pubkey],
   };
   const list = { status: "ready", channels: [channel] };
@@ -17277,6 +17402,7 @@ function mountSoloAgents(
         refreshMembership: async () => ({
           id: "channel",
           channelType: "solo",
+          visibility: "private" as const,
           members: options.refreshed ?? members,
         }),
         addAgents: vi.fn(),
@@ -17317,6 +17443,7 @@ it("a draft that opens with a tag is for that agent alone, and deleting the tag 
 
 it("a tag further in the draft joins the pill's agent", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Plan this, then ask @Bea to build it",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 20, end: 24 }],
   });
@@ -17344,6 +17471,7 @@ it("a tag further in the draft joins the pill's agent", async () => {
 
 it("with a tag further in, removing the pill's last agent sends to the tag alone, and removing the tag too brings the main agent", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Only @Bea this time",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 5, end: 9 }],
   });
@@ -17364,6 +17492,7 @@ it("with a tag further in, removing the pill's last agent sends to the tag alone
 
 it("a pill emptied for a later tag stays empty when the draft reopens, until the tag goes", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Ask @Bea",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 4, end: 8 }],
   });
@@ -17386,6 +17515,7 @@ it("a pill emptied for a later tag stays empty when the draft reopens, until the
 
 it("a reopened draft whose emptied pill still has its tag sends to the tag alone", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Ask @Bea",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 4, end: 8 }],
   });
@@ -17402,6 +17532,7 @@ it("a reopened draft whose emptied pill still has its tag sends to the tag alone
 
 it("removing an agent both the pill and a tag hold, while another tag remains, leaves only that tag", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Ask @Ada and @Bea",
     recipients: [
       { pubkey: first.pubkey, name: "Ada", start: 4, end: 8 },
@@ -17422,6 +17553,7 @@ it("removing an agent both the pill and a tag hold, while another tag remains, l
 
 it("with a tag further in that the pill also holds, removing its avatar removes it from both", () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Then @Bea again",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 5, end: 9 }],
   });
@@ -17435,6 +17567,7 @@ it("with a tag further in that the pill also holds, removing its avatar removes 
 
 it("with a tag further in, the pill's last agent can go and the send reaches the tag alone", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Only @Bea this time",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 5, end: 9 }],
   });
@@ -17454,6 +17587,7 @@ it("with Ada in the pill and the draft opening with Bea, a team of a later-tagge
   const third = "f".repeat(64);
   const cam = { pubkey: third, name: "Cam" };
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey, third],
     text: "@Bea please ask @Cam",
     recipients: [
       { pubkey: second.pubkey, name: "Bea", start: 0, end: 4 },
@@ -17491,6 +17625,7 @@ it("a tag further in can't take a full pill past 32 recipients", () => {
     name: `Agent ${index}`,
   }));
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Ask @Agent 32",
     recipients: [{ ...many[32], start: 4, end: 13 }],
   });
@@ -17526,6 +17661,7 @@ for (const [title, pill] of [
         Bea: { pubkey: second.pubkey, name: "Bea" },
       };
       writeView("scope", "draft:channel", {
+        privateReaders: [first.pubkey, second.pubkey, third],
         text: "@Bea please ask @Cam",
         recipients: [
           { pubkey: second.pubkey, name: "Bea", start: 0, end: 4 },
@@ -17566,6 +17702,7 @@ for (const [title, pill] of [
 
 it("a lone opening tag's X unchecks that agent from a pill of several", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "@Bea hi",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 0, end: 4 }],
   });
@@ -17598,6 +17735,7 @@ it("a lone opening tag's X unchecks that agent from a pill of several", async ()
 
 it("unchecking the pill's only agent, which the text also tags, changes nothing", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "Ask @Ada now",
     recipients: [{ pubkey: first.pubkey, name: "Ada", start: 4, end: 8 }],
   });
@@ -17615,6 +17753,7 @@ it("unchecking the pill's only agent, which the text also tags, changes nothing"
 
 it("unchecking the pill's only agent, which the opening tag also names, changes nothing", async () => {
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "@Ada hi",
     recipients: [{ pubkey: first.pubkey, name: "Ada", start: 0, end: 4 }],
   });
@@ -17636,6 +17775,7 @@ it("removing an agent from opening tags that still open the draft takes it out o
   const third = "f".repeat(64);
   const cam = { pubkey: third, name: "Cam" };
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey, third],
     text: "@Bea @Cam hi",
     recipients: [
       { pubkey: second.pubkey, name: "Bea", start: 0, end: 4 },
@@ -17674,6 +17814,7 @@ it("removing the pill's only agent from opening tags that still open the draft k
   const third = "f".repeat(64);
   const cam = { pubkey: third, name: "Cam" };
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey, third],
     text: "@Bea @Cam hi",
     recipients: [
       { pubkey: second.pubkey, name: "Bea", start: 0, end: 4 },
@@ -17715,6 +17856,7 @@ it("removing the pill's only agent from opening tags that still open the draft k
 it("a person who joins before Send stops the pill's agents from going along with a later tag", async () => {
   const person = "e".repeat(64);
   writeView("scope", "draft:channel", {
+    privateReaders: [first.pubkey, second.pubkey],
     text: "hi @Bea",
     recipients: [{ pubkey: second.pubkey, name: "Bea", start: 3, end: 7 }],
   });
@@ -17735,6 +17877,7 @@ it("an outside agent that joins before Send can't take a full pill past 32 recip
     name: `Agent ${index}`,
   }));
   writeView("scope", "draft:channel", {
+    privateReaders: many.map((agent) => agent.pubkey),
     text: "Ask @Agent 32",
     recipients: [{ ...many[32], start: 4, end: 13 }],
   });
@@ -17827,6 +17970,7 @@ it("a mention typed before the chat's agents were known gives way to the remembe
       {
         id: "channel",
         channelType: "solo" as const,
+        visibility: "private" as const,
         members: [first.pubkey, second.pubkey, third],
       },
     ],
@@ -18158,7 +18302,14 @@ function mountSoloChat(
   );
   const list = {
     status: "ready" as const,
-    channels: [{ id: "channel", channelType: "solo" as const, members }],
+    channels: [
+      {
+        id: "channel",
+        channelType: "solo" as const,
+        visibility: "private" as const,
+        members,
+      },
+    ],
   };
   h.retarget({
     ownSoloConversation: true,
@@ -18240,6 +18391,7 @@ it("with none of your messages loaded, the first member agent that runs on this 
       {
         id: "channel",
         channelType: "solo" as const,
+        visibility: "private" as const,
         members: [first.pubkey, second.pubkey],
       },
     ],
@@ -18313,6 +18465,7 @@ it("a Solo chat with a person that opens on ready history tags the agent at moun
       {
         id: "channel",
         channelType: "solo" as const,
+        visibility: "private" as const,
         members: [first.pubkey, person],
       },
     ],
@@ -18382,6 +18535,7 @@ it("a saved chat's pick is restored whole while agent discovery is incomplete", 
       {
         id: "channel",
         channelType: "solo" as const,
+        visibility: "private" as const,
         members: [first.pubkey, second.pubkey],
       },
     ],
@@ -18419,6 +18573,7 @@ it("a pill that takes over from mount-time text seeding keeps the history's agen
       {
         id: "channel",
         channelType: "solo" as const,
+        visibility: "private" as const,
         members: [first.pubkey, second.pubkey, third],
       },
     ],
@@ -18524,6 +18679,7 @@ it("sends now a shared Solo chat message whose only tag is a reference, like unt
       {
         id: "channel",
         channelType: "solo",
+        visibility: "private" as const,
         creator: "viewer",
         members: ["viewer", first.pubkey, guest.pubkey],
       },
@@ -18603,6 +18759,7 @@ it.each(["joined", "left"] as const)(
     const channel = (members: string[]) => ({
       id: "channel",
       channelType: "solo",
+      visibility: "private" as const,
       creator: "viewer",
       members,
     });
@@ -18684,6 +18841,7 @@ it("queues a tagged agent follow-up while agent choices no longer list it", asyn
       {
         id: "channel",
         channelType: "solo",
+        visibility: "private" as const,
         creator: "viewer",
         members: [first.pubkey],
       },
@@ -18942,6 +19100,7 @@ it.each([true, false])(
       id: "channel",
       name: "Work",
       channelType: "solo" as const,
+      visibility: "private" as const,
       members: [first.pubkey, human.pubkey],
     };
     const list = { status: "ready" as const, channels: [channel] };
@@ -18986,6 +19145,7 @@ it("adds a known agent while one agent source failed, but refuses a name it cann
     id: "channel",
     name: "Work",
     channelType: "solo" as const,
+    visibility: "private" as const,
     members: ["viewer"],
   };
   const list = { status: "ready" as const, channels: [channel] };
@@ -19166,6 +19326,7 @@ it("sends only to a restored agent chip a cold partial read has not listed yet",
         refreshMembership: async () => ({
           id: "channel",
           channelType: "solo",
+          visibility: "private" as const,
           members: [first.pubkey],
         }),
         addAgents: vi.fn(),
@@ -19193,7 +19354,12 @@ it("does not seed the pill with another person's agent outside the Solo chat", (
   const list = {
     status: "ready" as const,
     channels: [
-      { id: "channel", channelType: "solo" as const, members: [first.pubkey] },
+      {
+        id: "channel",
+        channelType: "solo" as const,
+        visibility: "private" as const,
+        members: [first.pubkey],
+      },
     ],
   };
   h.retarget({
@@ -19230,7 +19396,14 @@ it("recovers an uploaded follow-up instead of queuing it after its chat disappea
   // Store snapshots keep their identity until the store changes.
   const presentList = {
     status: "ready",
-    channels: [{ id: "channel", channelType: "solo", creator: "viewer" }],
+    channels: [
+      {
+        id: "channel",
+        channelType: "solo",
+        visibility: "private" as const,
+        creator: "viewer",
+      },
+    ],
   };
   const absentList = { status: "ready", channels: [] };
   h.retarget({
@@ -21181,6 +21354,7 @@ function mountSavedSoloMention() {
   const saved = {
     id: "channel",
     channelType: "solo" as const,
+    visibility: "private" as const,
     members: [viewer, claude.pubkey],
   };
   const list = { status: "ready" as const, channels: [saved] };

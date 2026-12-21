@@ -102,6 +102,7 @@ function setup(
     added = () => [],
     read = async (_filters: { ids?: string[] }[]) => [] as RelayEvent[],
     solo = false,
+    newChatBy,
     dm = false,
     listing = false,
     canvas,
@@ -125,6 +126,8 @@ function setup(
     /** Where saved conversations and models are kept. */
     storage?: Storage;
     solo?: boolean;
+    /** Who started the channel as a New chat. */
+    newChatBy?: string;
     dm?: boolean;
     /** Its channel list is still loading, until `listed()`. */
     listing?: boolean;
@@ -163,6 +166,9 @@ function setup(
                 id: channel,
                 name: "general",
                 channelType: solo ? "solo" : dm ? "dm" : "stream",
+                ...(newChatBy
+                  ? { labels: ["buzz.chat"], creator: newChatBy }
+                  : {}),
                 members: [],
               },
             ],
@@ -497,6 +503,29 @@ describe("AcpRuntime", () => {
         expect(text).toContain("Use tokens.");
       } else expect(text).not.toContain("Use tokens.");
     }
+  });
+
+  it("answers the owner's New chat at its top level, with its Canvas", async () => {
+    const config = await confirmed();
+    const { fake, deliver, sync, published } = setup(
+      { hold: true },
+      { newChatBy: alice, canvas: "Use tokens." },
+    );
+    sync(config);
+    await deliver(message("1", "@Opal hello"), config, undefined, {
+      place: { channel, topLevel: true },
+      placement: { topLevel: true },
+    }).run;
+    await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+    const harness = fake.harnesses[0];
+    const turn = harness?.turns[0];
+    expect(turn?.text).toContain("Use tokens.");
+    await harness?.mcp(turn?.sessionId ?? "", "tools/call", {
+      name: "send",
+      arguments: { text: "answer", audience: "everyone" },
+    });
+    const answer = published.find((item) => item.content === "answer");
+    expect(answer?.tags.filter(([name]) => name === "e")).toEqual([]);
   });
 
   it("leads only a new session's first prompt with the instructions", async () => {

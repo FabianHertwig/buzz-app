@@ -160,6 +160,8 @@ function setup(
     title?: string;
     /** The channel's Canvas, as it reads now. */
     canvas?: { content: string; pubkey?: string };
+    /** A chat this person made through New chat. */
+    newChatBy?: string;
     repositories?: (scope: string | undefined) => string;
     nativeHistory?: readonly unknown[];
     /** Raw text after the history, as a line Claude is still writing. */
@@ -301,6 +303,9 @@ function setup(
             name: "general",
             channelType: options.solo?.has(channel) ? "solo" : "stream",
             members: [],
+            ...(options.newChatBy
+              ? { labels: ["buzz.chat"], creator: options.newChatBy }
+              : {}),
             ...(options.pending?.has(channel) ? { pending: true } : {}),
           },
         ],
@@ -3879,6 +3884,30 @@ it("a failed first Solo chat turn releases naming so a successful retry can offe
   await flush();
   expect(named).toHaveBeenCalledExactlyOnceWith("A useful title");
   f.runtime.dispose();
+});
+
+it("hands the owner's New chat Canvas to its turns, but no one else's", async () => {
+  for (const newChatBy of [alice, "b".repeat(64)]) {
+    const { deliver, claudes } = setup([], {
+      newChatBy,
+      canvas: { content: "Use the design system." },
+    });
+    await deliver({
+      type: "mention",
+      event: message("1", "@Claude go", {
+        tags: [
+          ["h", channel],
+          ["p", self],
+        ],
+      }),
+    });
+    await flush(10);
+    const prompt = claudes().find((process) => process.prompts.length)
+      ?.prompts[0];
+    expect(prompt?.includes("Use the design system.")).toBe(
+      newChatBy === alice,
+    );
+  }
 });
 
 it("hands a Solo chat's Canvas to each turn and lets its session stay in the workspace's folders", async () => {
