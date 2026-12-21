@@ -51,6 +51,15 @@ function canonical(value: unknown): string {
 // Keep the version-specific values here, at the lifecycle adapter boundary.
 const cordisState = { active: 2, failed: 3, disposed: 4 } as const;
 
+const grantsAgentEnv = (plugin: PluginInfo) =>
+  plugin.manifest.host?.processes?.some(
+    (process) => process.agentEnv === true,
+  ) === true;
+
+const sameRevisionAndAgentEnv = (left: PluginInfo, right: PluginInfo) =>
+  left.revision === right.revision &&
+  grantsAgentEnv(left) === grantsAgentEnv(right);
+
 // Internal Cordis adapter. The manager owns configuration; this owns execution.
 export class PluginRuntime {
   private readonly root: Context;
@@ -141,7 +150,8 @@ export class PluginRuntime {
     for (const [id, entry] of this.entries) {
       const next = wanted.get(id);
       if (
-        next?.revision === entry.plugin.revision &&
+        next &&
+        sameRevisionAndAgentEnv(next, entry.plugin) &&
         !entry.cancelled &&
         !(id === retryId && entry.failed)
       )
@@ -175,7 +185,7 @@ export class PluginRuntime {
       if (
         previous &&
         !previous.cancelled &&
-        previous.plugin.revision === plugin.revision
+        sameRevisionAndAgentEnv(previous.plugin, plugin)
       )
         continue;
       // A draining copy of the same revision (a quick roll back) shares its
@@ -263,6 +273,7 @@ export class PluginRuntime {
           ),
           agentInstructionReads:
             entry.plugin.manifest.host?.agentInstructionReads === true,
+          agentEnv: grantsAgentEnv(entry.plugin),
         }),
       );
       // The loader runs only the host's own module for a bundled source.

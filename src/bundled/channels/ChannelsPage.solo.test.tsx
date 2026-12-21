@@ -86,6 +86,7 @@ function fixture({
   unloaded = false,
   departed = false,
   ownedBy,
+  temporary,
   archived = false,
   viewerNamed = false,
   others = [],
@@ -122,6 +123,8 @@ function fixture({
   /** The viewer's own profile has loaded too. */
   viewerNamed?: boolean;
   /** Someone other than the viewer or its agent created the chat. */
+  /** A temporary chat whose last message was just now. */
+  temporary?: number;
   ownedBy?: string;
   archived?: boolean;
   /** Other people in the chat besides the viewer and its agent. */
@@ -186,6 +189,11 @@ function fixture({
       ...preview,
     }),
     ...(archived && { archived }),
+    ...(temporary !== undefined && {
+      ttlSeconds: temporary,
+      lastActivityAt: Math.floor(Date.now() / 1000),
+      activityKnown: true as const,
+    }),
     ...(restored && { cached: true as const, readOnly: true as const }),
   };
   const neighbors = others.map((other, index) => ({
@@ -1863,6 +1871,25 @@ it("names the owner in the header and marks the sidebar row Shared", async () =>
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(header).toHaveFocus();
+});
+
+it("keeps the owner in a temporary shared chat's header hint beside the time left", async () => {
+  const person = "e".repeat(64);
+  const f = fixture({
+    placed: false,
+    ownedBy: person,
+    people: [person],
+    temporary: 3 * 3600,
+  });
+  f.mountWithSidebar();
+  const user = userEvent.setup();
+  const header = await screen.findByRole("button", {
+    name: "Share access to Planning, Teammate’s chat. Archives in 2 hours",
+  });
+  await user.hover(header);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    "Teammate’s chat · Archives in 2 hours",
+  );
 });
 
 it("keeps Share access in the header when an agent started the chat for one person", async () => {

@@ -66,6 +66,10 @@ export type ChannelSummary = Readonly<{
   archived?: true;
   /** Signed metadata cleanup interval in seconds; absent means ongoing or unknown. */
   ttlSeconds?: number;
+  /** Relay-signed archive deadline in Unix seconds, as of its last metadata
+   * write (creation, lifetime change, unarchive). Activity since moves the
+   * real deadline later without republishing this. */
+  ttlDeadline?: number;
   /** Exact members from the relay-signed roster; absent means unknown. */
   members?: readonly string[];
   /** Members the signed roster marks as owners. Offers lifecycle actions;

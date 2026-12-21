@@ -854,8 +854,19 @@ it("purges atomically on access loss, fences late results and allows explicit re
   stale.respond([reply("late", 10), await threadWindowBounds(by, window)]);
   await loading;
   expect(h.view.snapshot().replies).toEqual([]);
+  // After the purge the first lookup must establish the root on its own.
+  const reopening = h.view.refresh();
+  (await h.sent()).respond([root]);
+  const replies = await h.sent();
+  expect(replies.filters[0]?.thread_window).toBe(true);
+  replies.fail(new Error("offline"));
+  await reopening;
+  expect(h.view.snapshot()).toMatchObject({
+    status: "error",
+    root: { id: root.id },
+    rootVerified: true,
+  });
   const fresh = h.view.refresh();
-  h.next().respond([root]);
   await respondThread(h, [reply("fresh", 13)]);
   await fresh;
   expect(h.view.snapshot().replies.map((row) => row.content)).toEqual([

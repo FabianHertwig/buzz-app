@@ -34,3 +34,20 @@ function readReference(tags: readonly (readonly string[])[]) {
   }
   return reply ? { rootId: root ?? reply, parentId: reply } : undefined;
 }
+
+/** The thread a channel copy of a reply was shared from, from its signed
+ * `buzz:sent-from-thread` tag, with the root's excerpt it carries. */
+export function sentFromThread(event: {
+  readonly tags: readonly (readonly string[])[];
+}) {
+  const tag = event.tags.find(
+    ([name, id]) =>
+      name === "buzz:sent-from-thread" && id && /^[0-9a-f]{64}$/.test(id),
+  );
+  return tag?.[1]
+    ? {
+        rootId: tag[1],
+        excerpt: tag[2] ? Array.from(tag[2]).slice(0, 64).join("") : undefined,
+      }
+    : undefined;
+}

@@ -401,6 +401,21 @@ test.describe("Inline", () => {
     await expect(sheet(page)).toHaveCount(0);
   });
 
+  test("a long thread never squeezes the sheet's reply box", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const [, long] = roots(app);
+    for (let index = 0; index < 40; index++) app.reply(long.id, false, false);
+    await clickRow(page, viewThread(page, long));
+    await expect(reply(sheet(page))).toBeFocused();
+    await expect(reply(sheet(page))).toBeInViewport({ ratio: 1 });
+    await expect(
+      sheet(page).getByRole("button", { name: "Send message" }),
+    ).toBeInViewport({ ratio: 1 });
+  });
+
   test("details in the channel expand in place under its composer", async ({
     page,
     app,

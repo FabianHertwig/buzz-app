@@ -195,6 +195,23 @@ export type HostSavedBytes = Readonly<{
   /** Native recorded process-local, same-human-owner consent; not a deletion receipt. */
   releaseAfterSend?: true;
 }>;
+export type HostRetrieveFileRequest = Readonly<{
+  /** An HTTPS URL on one of the plugin's exact `networkOrigins`. */
+  url: string;
+  /** Required integer byte cap, 1–52428800. */
+  maxBytes: number;
+  /** 1–120000 milliseconds from the call, queueing and saving included;
+   * defaults to 120000. */
+  timeoutMs?: number;
+}>;
+/** A 200's whole body saved as a managed file with its declared `type`, or
+ * any other status alone, with a redirect's `location` to check. */
+export type HostRetrievedFile = Readonly<{
+  status: number;
+  file?: HostSavedBytes;
+  type?: string;
+  location?: string;
+}>;
 /** Reusable NIP-OA proof for one agent key; preparing it does not submit it. */
 export type NipOaAuthorization = readonly [
   "auth",
@@ -243,12 +260,12 @@ export type HostProcessOptions = Readonly<{
   /** At the host's process limit a start fails with {@link PROCESS_LIMIT}.
    * With `makeRoom` it first asks the plugins that registered
    * `onProcessLimit` to stop one of their idle processes, and tries again
-   * while one does: only for a process someone is waiting on now, such as
-   * one a mention needs, never for one started ahead of need or in the
-   * background. Its `signal` says when that work is cancelled: once aborted,
-   * the start stops waiting, even on a plugin's answer, asks for no more and
-   * fails with the signal's reason, as it does when its plugin unloads. A
-   * process already started is not killed. */
+   * while one does. Use this only when someone is waiting for the process.
+   * The host relies on the caller to distinguish this from a background start.
+   * If `signal` is already aborted, the start fails with its reason before
+   * the first attempt, even below the limit. Aborting while waiting for room
+   * ends the wait with the signal's reason, even mid-request. Unloading the
+   * plugin also ends the wait. Aborting the signal does not kill a running process. */
   makeRoom?: Readonly<{ signal: AbortSignal }>;
   onStdout?(data: string): void;
   onStderr?(data: string): void;
@@ -602,6 +619,13 @@ export interface Host {
     bytes: Uint8Array,
     input: Readonly<{ sha256: string; releaseAfterSend?: boolean }>,
   ) => Promise<HostSavedBytes>;
+  /** One GET saved as a managed file, for a plugin whose manifest declares
+   * `host.managedFiles`. No cookies, caller headers, redirects followed or
+   * retries. A timeout, Stop or lost reply leaves the outcome unknown: the
+   * file may exist until it expires. Desktop only. */
+  readonly retrieveFile?:
+    | ((input: HostRetrieveFileRequest) => Promise<HostRetrievedFile>)
+    | undefined;
   /** Removes this plugin's own managed file. Await attachment sends first;
    * Conservatively refuses app-wide while any plugin's host.readFile call or
    * process named read/read-protected is active, regardless of program/path. */
@@ -745,6 +769,29 @@ export class HostService extends Service implements Host, HostFileWrites {
 
   writeClipboardText(text: string) {
     return writeClipboardText(text);
+  }
+
+  get retrieveFile():
+    | ((input: HostRetrieveFileRequest) => Promise<HostRetrievedFile>)
+    | undefined {
+    const ctx = this.ctx;
+    const owner = ctx.pluginOwner;
+    if (!owner || !isTauri()) return undefined;
+    return async (input) => {
+      if (!validFileRequest(input)) throw new Error("Invalid file request");
+      const lifetime = byteLifetime(ctx);
+      try {
+        const reply = await invoke<unknown>("plugin_host_retrieve_file", {
+          id: owner.id,
+          revision: owner.revision,
+          request: input,
+        }).catch(rethrow);
+        lifetime.active();
+        return retrievedFile(reply, input.maxBytes);
+      } finally {
+        lifetime.release();
+      }
+    };
   }
 
   get webhookGateway(): WebhookGatewayHost | undefined {
@@ -1776,6 +1823,73 @@ async function protectedCall<T>(
 
 const POST_BYTE_LIMIT = 1024 * 1024;
 const BYTE_LIMIT = 16 * 1024 * 1024;
+const FILE_LIMIT = 50 * 1024 * 1024;
+
+function validFileRequest(input: HostRetrieveFileRequest): boolean {
+  if (!input || typeof input !== "object") return false;
+  const { url, maxBytes, timeoutMs, ...rest } = input;
+  return (
+    Object.keys(rest).length === 0 &&
+    typeof url === "string" &&
+    Number.isInteger(maxBytes) &&
+    maxBytes >= 1 &&
+    maxBytes <= FILE_LIMIT &&
+    (timeoutMs === undefined ||
+      (Number.isInteger(timeoutMs) && timeoutMs >= 1 && timeoutMs <= 120_000))
+  );
+}
+
+/** A native reply in exactly one of its two shapes, or outcome unknown. */
+function retrievedFile(reply: unknown, maxBytes: number): HostRetrievedFile {
+  const invalid = () =>
+    new Error("Invalid file retrieval result; outcome unknown");
+  if (!reply || typeof reply !== "object") throw invalid();
+  const { status, file, type, location } = reply as Record<string, unknown>;
+  if (type !== undefined && (typeof type !== "string" || type.length > 255))
+    throw invalid();
+  if (status !== 200) {
+    if (
+      !Number.isInteger(status) ||
+      (status as number) < 100 ||
+      (status as number) > 599 ||
+      file !== undefined ||
+      type !== undefined ||
+      (location !== undefined &&
+        (typeof location !== "string" || location.length > 2048))
+    )
+      throw invalid();
+    return location === undefined
+      ? { status: status as number }
+      : { status: status as number, location };
+  }
+  const saved = file as Partial<HostSavedBytes> | undefined;
+  if (
+    location !== undefined ||
+    !saved ||
+    typeof saved !== "object" ||
+    typeof saved.path !== "string" ||
+    !saved.path ||
+    saved.path.includes("\0") ||
+    !Number.isSafeInteger(saved.size) ||
+    (saved.size as number) < 1 ||
+    (saved.size as number) > maxBytes ||
+    typeof saved.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(saved.sha256) ||
+    !Number.isSafeInteger(saved.expiresAt) ||
+    (saved.expiresAt as number) <= 0 ||
+    saved.releaseAfterSend !== undefined
+  )
+    throw invalid();
+  const result = {
+    path: saved.path,
+    size: saved.size as number,
+    sha256: saved.sha256,
+    expiresAt: saved.expiresAt as number,
+  };
+  return type === undefined
+    ? { status, file: result }
+    : { status, file: result, type };
+}
 
 /** Per-operation cooperative lifetime, deliberately independent of POST context. */
 function byteLifetime(ctx: Context) {

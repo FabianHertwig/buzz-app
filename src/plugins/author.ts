@@ -16,6 +16,8 @@ export type {
   HostBytePostRequest,
   HostBytePostResponse,
   HostSavedBytes,
+  HostRetrieveFileRequest,
+  HostRetrievedFile,
   HostMcpServer,
   HostSecretEntryButtonOptions,
   HostSecretEntryResult,
@@ -117,6 +119,7 @@ export type {
   SidebarRowContribution,
   SidebarRowMenuGroup,
   SidebarRowMenuItem,
+  SidebarRowSection,
   SidebarRows,
 } from "../features/channel-navigation/sidebar-rows-service";
 export type {

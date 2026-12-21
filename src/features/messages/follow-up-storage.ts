@@ -136,8 +136,16 @@ export function followUpStorage(scope: string) {
         throw new Error("Could not save queued message delivery. Try again.");
     },
     isSending(id: string) {
-      const saved = readView<SavedFollowUp | null>(scope, key(id), null);
-      return saved?.sending === true && saved.held !== true;
+      // An unreadable row may already be in the Outbox; never treat it as idle.
+      const revision = viewRevision(scope, key(id));
+      if (revision === undefined)
+        throw new Error("Queued message storage is unavailable. Try again.");
+      try {
+        const saved = JSON.parse(revision ?? "null");
+        return saved?.sending === true && saved.held !== true;
+      } catch {
+        return false;
+      }
     },
     save(value: SavedFollowUp) {
       const saved =
