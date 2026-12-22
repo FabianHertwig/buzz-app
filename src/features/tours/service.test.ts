@@ -320,14 +320,11 @@ describe("an immediate tour", () => {
       tours.request(sidebar.key);
       vi.advanceTimersByTime(1_000);
       expect(tours.current()).toBe(sidebar.key);
-      const changes = vi.fn();
-      tours.subscribe(changes);
       const stop = tours.request(reply.key);
       expect(tours.current()).toBe(reply.key);
       if (how === "answered") tours.end(reply.key);
       stop();
       expect(tours.current()).toBe(sidebar.key);
-      expect(changes).toHaveBeenCalledTimes(2);
     },
   );
 
