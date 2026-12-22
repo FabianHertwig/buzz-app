@@ -731,7 +731,7 @@ export function createOutbox(
   };
   const persist = (
     id: string,
-    action?: "acknowledge" | "dismiss" | "recover",
+    action?: "acknowledge" | "dismiss" | "recover" | "adopt",
     addition?: OutgoingEvent,
     retired?: ReadonlySet<string>,
   ) => {
@@ -791,7 +791,9 @@ export function createOutbox(
               });
             saveFailed = false;
           } catch (error) {
-            saveFailed = true;
+            // A refused move leaves its rows queued, and nothing of this
+            // journal's unsaved.
+            if (action !== "adopt") saveFailed = true;
             if (retired?.size) await forgetRemoved(retired).catch(() => {});
             throw error;
           }
@@ -1069,7 +1071,8 @@ export function createOutbox(
         // After a dispatched attempt the relay may hold it.
         delivery:
           op.state === "pending" || op.dispatched ? "unknown" : "failed",
-        ...(op.error ? { error: op.error } : {}),
+        // An expired row's error offers a retry only the queue can make.
+        ...(op.error && op.state !== "expired" ? { error: op.error } : {}),
         ...(op.refused ? { refused: true as const } : {}),
         ...(gates.recovery !== undefined
           ? { recovery: recoveryValue(gates.recovery) }
@@ -1166,7 +1169,7 @@ export function createOutbox(
       if (!fits([...snapshot, ...items])) return true;
       restore(items);
       // The journal's own write checks every window's records.
-      await persist("send-queue").catch(() => {
+      await persist("send-queue", "adopt").catch(() => {
         refused = true;
       });
     }

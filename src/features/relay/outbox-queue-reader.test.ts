@@ -14,6 +14,7 @@ import {
   type SendQueueStorage,
 } from "./send-queue-storage";
 import { keypair, signed } from "./testing";
+import fixture from "./send-queue-rows.v1.fixtures.json";
 
 const viewer = keypair();
 const owners: ReturnType<typeof createOutbox>[] = [];
@@ -173,7 +174,7 @@ it("moves the writes the send queue left unsent into the journal", async () => {
         error: "blocked",
         refused: true,
       }),
-      expect.objectContaining({ delivery: "failed", error: "Not sent." }),
+      expect.objectContaining({ event: expired, delivery: "failed" }),
       expect.objectContaining({ delivery: "unknown", error: "Guests" }),
       expect.objectContaining({ event: reaction, delivery: "failed" }),
     ]),
@@ -181,6 +182,51 @@ it("moves the writes the send queue left unsent into the journal", async () => {
   expect(storage.records().map((item) => item.event.id)).toEqual(
     expect.arrayContaining([pending.id, refused.id, expired.id, reaction.id]),
   );
+  expect(queue.rows()).toEqual([]);
+});
+
+it("reads the rows a version 1 send queue saved, kept here as it wrote them", async () => {
+  // Literal rows, never rebuilt from this code: a released build goes on
+  // reading exactly these, whatever a later one changes.
+  const { rows, viewer: author } = fixture;
+  const queue = memorySendQueueStorage();
+  await queue.write({ insert: Object.values(rows) });
+  const owner = createOutbox(
+    author,
+    { sign: async (event) => signed(viewer, event), publish: async () => {} },
+    journal(),
+    { queueStorage: queue },
+  );
+  owners.push(owner);
+  await owner.outbox.ready();
+  expect(
+    Object.fromEntries(
+      owner.outbox.snapshot().map((item) => [
+        item.event.id,
+        {
+          delivery: item.delivery,
+          signed: !!item.signed,
+          ...(item.error ? { error: item.error } : {}),
+          ...(item.refused ? { refused: true } : {}),
+        },
+      ]),
+    ),
+  ).toEqual({
+    // Sent once and out of time: the relay may hold it, and the queue's
+    // offer to retry it as a new message is not this build's to make.
+    [rows.lapsed.id]: { delivery: "unknown", signed: true },
+    [rows.refused.id]: {
+      delivery: "failed",
+      signed: true,
+      error: "blocked: you cannot post here",
+      refused: true,
+    },
+    [rows.uncertain.id]: { delivery: "unknown", signed: true },
+    [rows.stale.id]: { delivery: "failed", signed: false },
+    [rows.unsent.id]: { delivery: "unknown", signed: false },
+    [rows.edit.id]: { delivery: "unknown", signed: false },
+    [rows.removal.id]: { delivery: "unknown", signed: false },
+  });
   expect(queue.rows()).toEqual([]);
 });
 
@@ -637,6 +683,8 @@ it("a move the journal's last slot was taken from meanwhile stays queued", async
   expect(ids(mover)).toHaveLength(255);
   expect(storage.records()).toHaveLength(256);
   expect(queued(queue)).toEqual([moving.id]);
+  // Nothing of this journal's is unsaved, so a restart is not held up.
+  expect(mover.outbox.unsaved?.()).toBe(false);
   await expect(open(storage.view(), queue)).resolves.toBeDefined();
 });
 

@@ -71,9 +71,15 @@ const sameSet = (a: readonly string[], b: readonly string[]) =>
 
 const DATABASE = "buzz-outbox-v3";
 
-function openDatabase() {
+/** Opens the database at whatever version it has, so a released build keeps
+ * reading it after a later one raises the version. A later version may add
+ * stores and indexes; `ops` and its indexes stay as they are, or the change
+ * takes a new database name. `closed` runs when another build's upgrade
+ * closes this connection. */
+function openDatabase(closed?: () => void) {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DATABASE, 1);
+    const request = indexedDB.open(DATABASE);
+    // Without a version this runs only for a database that did not exist.
     request.onupgradeneeded = () => {
       const ops = request.result.createObjectStore("ops", {
         keyPath: ["scope", "id"],
@@ -85,12 +91,13 @@ function openDatabase() {
       ops.createIndex("lane", "lane");
     };
     request.onsuccess = () => {
-      request.result.onversionchange = () => request.result.close();
+      request.result.onversionchange = () => {
+        request.result.close();
+        closed?.();
+      };
       resolve(request.result);
     };
     request.onerror = () => reject(request.error);
-    request.onblocked = () =>
-      reject(new Error("Close other Buzz windows to upgrade the outbox"));
   });
 }
 
@@ -127,8 +134,12 @@ const revOf = (stored: Stored | undefined) =>
 export function browserSendQueueStorage(scope: string): SendQueueStorage {
   if (typeof indexedDB === "undefined") return memorySendQueueStorage();
   let database: Promise<IDBDatabase> | undefined;
-  // Reopens after `close`, so a later write still lands.
-  const open = () => (database ??= openDatabase());
+  // Reopens after `close` or another build's upgrade, so a later write still
+  // lands.
+  const open = () =>
+    (database ??= openDatabase(() => {
+      database = undefined;
+    }));
   const childKeys = (ops: IDBObjectStore, parent: string) =>
     ops.index("targets").getAllKeys(IDBKeyRange.only([scope, parent]));
   const childIds = (keys: IDBValidKey[]) =>
