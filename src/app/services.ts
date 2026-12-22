@@ -57,6 +57,7 @@ import {
 } from "../features/agents/service";
 import { deviceSettings, provideDeviceSettings } from "./device-settings";
 import { createShortcutBindings } from "../features/shortcuts/preferences";
+import { messagePreviewContent } from "../features/conversation/MessagePreviewContent";
 import { ConversationService } from "../features/conversation/service";
 import { createAppearance } from "../shared/theme/service";
 import { createCommunities } from "../features/communities/service";
@@ -339,7 +340,13 @@ export function createServices() {
     bind(notifications.subscribeGates(listener));
   pendingGateListeners.clear();
   ctx.effect(() =>
-    bindMessageNotifications(notifications, communities, localActivity.reader),
+    bindMessageNotifications(
+      notifications,
+      communities,
+      localActivity.reader,
+      (message) =>
+        messagePreviewContent(conversation.messages.snapshot(), message),
+    ),
   );
   const inviteIntent = createInviteIntent();
   // Every visit of one opening carries its token: the opening's in-memory

@@ -6302,10 +6302,10 @@ export function createRelaySession(
               authorId: event.pubkey,
               workflowOwnerId: workflowOwner(event, transport.archiveAuthority),
               // A notification shows no more of details than the chat does.
-              previewContent: (messageAudience(event) === "details"
-                ? detailsBrief(content)
-                : content
-              ).slice(0, 4096),
+              previewContent:
+                messageAudience(event) === "details"
+                  ? detailsBrief(content)
+                  : content,
               ...(agentAudience(event) ? { audience: "agents" as const } : {}),
               ...(() => {
                 const sent = sentEvent(event, threadRoot);

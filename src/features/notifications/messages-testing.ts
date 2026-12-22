@@ -315,6 +315,7 @@ export async function setup(
     ]);
   return {
     owner,
+    communities,
     activity,
     notifications,
     navigation,

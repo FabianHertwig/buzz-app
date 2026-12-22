@@ -11,6 +11,7 @@ import { relayPartition } from "../relay/partition";
 import type { RelaySession } from "../relay/session";
 import type { NotificationsService } from "./service";
 import { OWN_AGENT_MESSAGES } from "./preferences";
+import type { MessagePreviewSource } from "../conversation/contracts";
 import { messageNotificationText } from "./content";
 
 const labels = {
@@ -127,6 +128,8 @@ export function bindMessageNotifications(
   notifications: NotificationsService,
   communities: Communities,
   localActivity?: LocalAgentSource,
+  previewContent: (message: MessagePreviewSource) => string = (message) =>
+    message.content,
 ) {
   let closed = false;
   type Bound = { session: RelaySession; viewer: string; stop: () => void };
@@ -331,7 +334,15 @@ export function bindMessageNotifications(
           },
           () =>
             messageNotificationText(
-              message,
+              {
+                ...message,
+                previewContent: previewContent({
+                  messageId: message.messageId,
+                  channelId: message.channelId,
+                  authorId: message.authorId,
+                  content: message.previewContent,
+                }),
+              },
               category,
               owned.channels
                 .list()

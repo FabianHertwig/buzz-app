@@ -17,6 +17,7 @@ import {
 import type { InboxFeedSnapshot } from "../../features/relay/inbox-feed";
 import type { RelaySession } from "../../features/relay/session";
 import { workflowLabel } from "../../features/relay/workflow-attribution";
+import { useMessagePreviewContent } from "../../features/conversation/MessagePreviewContent";
 import { messagePreview } from "../../features/notifications/content";
 import { ByteLru } from "../../features/relay/budget";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -232,6 +233,7 @@ export const InboxRowButton = memo(function InboxRowButton({
   ComponentProps<typeof NavigationItem>,
   "icon" | "label" | "trailing" | "aria-label"
 >) {
+  const previewContent = useMessagePreviewContent();
   const unread = hasUnread(item);
   const summaryId = useId();
   return (
@@ -305,7 +307,14 @@ export const InboxRowButton = memo(function InboxRowButton({
           ...item.messageIds,
         ]) ?? (
           <PreviewText
-            text={rowPreview(item.preview)}
+            text={rowPreview(
+              previewContent({
+                messageId: item.previewMessageId ?? item.messageId,
+                channelId: item.channelId,
+                authorId: item.authorId,
+                content: item.preview,
+              }),
+            )}
             mentions={item.previewMentions}
             session={session}
             channelId={item.channelId}
@@ -367,7 +376,15 @@ function ReactionRow({
         ? channelText(channel)
         : "Conversation";
   const reactions = groupReactions(item.events);
-  const preview = rowPreview(item.message.content);
+  const previewContent = useMessagePreviewContent();
+  const preview = rowPreview(
+    previewContent({
+      messageId: item.message.id,
+      channelId: item.channelId,
+      authorId: item.message.authorId,
+      content: item.message.content,
+    }),
+  );
   const emojiNames = reactions
     .map((reaction) =>
       reaction.emoji

@@ -979,6 +979,46 @@ Read local state synchronously and return an unsubscribe function from
 `subscribe`. Notify listeners when the answer changes, for example when an
 invitation receives a reply.
 
+### Supply preview text for a rendered message
+
+Check `ctx.conversation.messagePreviews === true` before relying on this. Older
+hosts ignore `preview` and show the message's own text.
+
+A message renderer can supply the text Buzz shows where a message appears as a
+short preview: Activity, its sidebar card, the channel activity card and
+desktop notifications.
+
+```tsx
+ctx.conversation.registerMessage({
+  id: "invitation",
+  title: "Invitation",
+  matches: isInvitation,
+  component: Invitation,
+  preview: {
+    text: ({ content }) => {
+      const invitation = parseInvitation(content);
+      return invitation && `Invitation: ${invitation.name}`;
+    },
+    subscribe: listener => calendar.subscribe(listener),
+  },
+});
+```
+
+- `text` receives `{ messageId, channelId, authorId, content }`, not a full
+  message, and `matches` isn't called. Return `undefined` for messages that
+  aren't yours. In contribution-key order, the first non-blank string wins; a
+  throw counts as no answer.
+- Read local state synchronously. Buzz calls it for every preview it draws.
+- Buzz flattens the string as Markdown, hides spoilers and cuts it. Mentions
+  and links in it stay plain text.
+- Notify `subscribe` listeners when an answer changes. Lists redraw. A
+  notification keeps the text it was shown with, so return something suitable
+  when the real text isn't ready.
+- Notifications can show on a locked screen, so return text that is fine to
+  read there.
+- This is presentation only. Search, pins, forwards, Copy, Edit, saved
+  reminders and agents keep using the message's own text.
+
 ### Customize a thread-title gutter mark
 
 On hosts with `ctx.conversation.registerGutterMark`, a plugin can supply a kind

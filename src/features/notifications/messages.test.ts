@@ -20,6 +20,7 @@ import { RECOVERY_DELAYS_MS } from "../relay/recovery";
 import { createHash } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
+import { bindMessageNotifications } from "./messages";
 import { cleanups, setup } from "./messages-testing";
 import { createQuietAgentRegistry } from "../relay/quiet-agents";
 
@@ -1897,4 +1898,20 @@ it("drops a waiting alert once its sender's profile says another person's agent"
   await flush();
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(h.show).not.toHaveBeenCalled();
+});
+
+it("shows a renderer's preview text, read from the whole message", async () => {
+  const h = await setup();
+  h.stop();
+  cleanups.push(
+    bindMessageNotifications(
+      h.notifications,
+      h.communities,
+      undefined,
+      ({ content }) => `Poll: ${content.slice(-5)}`,
+    ),
+  );
+  h.emit([h.make(`${"x".repeat(5_000)}Lunch`)], "live");
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+  expect(h.show.mock.calls[0]?.[0].body).toBe("Poll: Lunch");
 });

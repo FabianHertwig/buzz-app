@@ -116,6 +116,8 @@ export type Conversation = {
   messages: ContributionReader<MessageRenderer>;
   registerMessage(renderer: MessageRenderer): void;
   readonly minimizedMessages?: true;
+  /** Message renderers can supply `preview` text. */
+  readonly messagePreviews?: true;
   minimizationPolicies?: ContributionReader<MinimizationPolicy>;
   registerMinimizationPolicy?(policy: MinimizationPolicy): void;
   gutterMarks?: ContributionReader<GutterMark>;
@@ -324,6 +326,7 @@ export class ConversationService extends Service implements Conversation {
   declare readonly messages: ContributionReader<MessageRenderer>;
   private readonly messageEntries;
   readonly minimizedMessages = true as const;
+  readonly messagePreviews = true as const;
   readonly minimizationPolicies;
   private readonly minimizationPolicyEntries;
   readonly gutterMarks;
@@ -752,6 +755,7 @@ export class ConversationService extends Service implements Conversation {
         ].some((field) => field !== undefined && typeof field !== "function"))
     )
       throw new Error("Invalid minimized message presentation");
+    validatePreview(value.preview);
     this.messageEntries.register(this.ctx, value);
   }
   registerMinimizationPolicy(value: MinimizationPolicy) {
@@ -916,6 +920,16 @@ export class ConversationService extends Service implements Conversation {
 }
 
 // Host icons are forwardRef components; plugins may also memoize their badge.
+function validatePreview(preview: MessageRenderer["preview"]) {
+  if (preview === undefined) return;
+  const subscribe = preview?.subscribe;
+  if (
+    typeof preview?.text !== "function" ||
+    (subscribe !== undefined && typeof subscribe !== "function")
+  )
+    throw new Error("Invalid message preview presentation");
+}
+
 function gutterComponent(value: unknown) {
   return (
     typeof value === "function" ||
