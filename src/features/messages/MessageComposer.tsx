@@ -5562,9 +5562,8 @@ function Composer({
   });
   // The toolbar keeps to one row. Short of room its controls leave for a
   // menu one at a time from the end of the row, the row's order being their
-  // priority; then a single agent's pill drops its name before the first
-  // tool leaves, and with four or more tagged people the faces go down to
-  // one and a count. It holds while a recording, schedule's picker or a popup
+  // priority; then, with four or more tagged people, the faces go down to one
+  // and a count. It holds while a recording, schedule's picker or a popup
   // opened from the menu is open.
   const toolbarRow = useRef<HTMLDivElement>(null);
   const [schedulePicker, setSchedulePicker] = useState(false);
