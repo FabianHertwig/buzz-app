@@ -1250,7 +1250,7 @@ it("links an owned agent whose type's plugin is off to Manage plugins", async ()
   }
 });
 
-it("shows historical verification time and issuer, discloses cache, and hides disabled marks", async () => {
+it("keeps verified profiles compact through retries and restores key access when verification ends", async () => {
   const { eventDto } = await import("../../features/relay/events");
   const person = keypair();
   const relayKey = keypair();
@@ -1368,21 +1368,17 @@ it("shows historical verification time and issuer, discloses cache, and hides di
       screen.getByRole("region", { name: "Profile details" }),
     ).toHaveFocus();
     expect(screen.queryByRole("button", { name: "Copy npub" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Identity details" }));
-    expect(screen.getByText("Alice Example")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Copy npub" })).toBeVisible();
-    expect(screen.getByText("Name verified by Example")).toBeVisible();
-    expect(screen.getByText(/Last verified/)).toHaveTextContent(/1970/);
-    expect(screen.getByText(/current issuer endorsement/)).toBeVisible();
+    const username = screen.getByRole("button", { name: "Copy username" });
+    expect(username).toBeVisible();
     act(() => live.state({ status: "connecting", routes: [] }));
-    expect(await screen.findByText(/Cached verification/)).toBeVisible();
-    expect(screen.getByText(/Cached evidence/)).toBeVisible();
-    await act(async () => live.state({ status: "connected", routes: [] }));
-    await waitFor(() =>
-      expect(screen.queryByText("Name verified by Example")).toBeNull(),
-    );
-    expect(screen.queryByText("Alice Example")).toBeNull();
+    expect(username).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy npub" })).toBeNull();
     expect(screen.queryByText(/Cached verification/)).toBeNull();
+    await act(async () => live.state({ status: "connected", routes: [] }));
+    expect(
+      await screen.findByRole("button", { name: "Copy npub" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Copy username" })).toBeNull();
   } finally {
     for (const read of profileReads) read.resolve();
     cleanup();
