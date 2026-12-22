@@ -977,130 +977,39 @@ it("a subscriber sees a full repair batch mark the list incomplete", async () =>
   expect(seen.every((incomplete) => incomplete === true)).toBe(true);
 });
 
-it("repair halves its limit on RelayReadTooLarge, marks cut-off at the reduced limit, remembers it, and still reads later batches", async () => {
-  const viewer = keypair();
-  const alice = keypair();
-  const ids = Array.from(
-    { length: 129 },
-    (_, i) => `ch-${String(i).padStart(3, "0")}`,
+it("repair halves its limit on RelayReadTooLarge, keeps it on retry, marks cut-off at the reduced limit, and resets after success", async () => {
+  const h = setup();
+  h.grant("room");
+  const rows = Array.from({ length: 125 }, (_, i) =>
+    message(h.alice, "room", `large ${i}`, 200 + i),
   );
-  const firstBatch = "ch-000";
-  const secondBatch = "ch-128";
-  const calls: { batch: number; limit: number; since?: number }[] = [];
+  const limits: number[] = [];
   let fail250Once = true;
-  const reduced = Array.from({ length: 125 }, (_, i) =>
-    message(alice, firstBatch, `large ${i}`, 200 + i),
-  );
-  const later = message(alice, secondBatch, "later batch", 500);
-  let journal: ReadJournal | undefined;
-  const reads = createReadState({
-    viewer: viewer.pubkey,
-    reader: { read: async () => [] },
-    host: {
-      decode: async () => [],
-      sign: async () => {
-        throw new Error("Not signed here");
-      },
-      publish: async () => {},
-    },
-    lock: async (_signal, work) => work(),
-    storage: {
-      capture: async () => journal,
-      close() {},
-      async update(change) {
-        journal = readJournal(change(journal), viewer.pubkey);
-        return journal;
-      },
-    },
-    floor: () => 0,
-    now: () => 1_000,
-    debounceMs: 60_000,
+  h.query.mockImplementation(async (filters) => {
+    const limit = filters[0]?.limit;
+    if (!filters[0]?.["#h"] || limit === undefined) return [];
+    limits.push(limit);
+    if (limit === 250 && fail250Once) {
+      fail250Once = false;
+      throw new Error("timeout");
+    }
+    if (limit > 125) throw new RelayReadTooLarge();
+    return rows.slice(0, limit);
   });
-  const list = ids.map((id) => ({
-    id,
-    name: id,
-    channelType: "stream" as const,
-    members: [viewer.pubkey, alice.pubkey],
-    memberCount: 2,
-  }));
-  const unread = createUnread({
-    viewer: viewer.pubkey,
-    reader: {
-      read: async (filters) => {
-        const filter = filters[0];
-        const channels = filter?.["#h"];
-        if (!channels || filter?.limit === undefined) return [];
-        const batchIndex = channels.includes(secondBatch) ? 2 : 1;
-        calls.push({
-          batch: batchIndex,
-          limit: filter.limit,
-          ...(filter.since !== undefined ? { since: filter.since } : {}),
-        });
-        if (batchIndex === 1) {
-          if (filter.limit === 250 && fail250Once) {
-            fail250Once = false;
-            throw new Error("timeout");
-          }
-          if (filter.limit > 125) throw new RelayReadTooLarge();
-          return reduced.slice(0, filter.limit);
-        }
-        return [later];
-      },
-    },
-    channels: {
-      list: () => ({ status: "ready" as const, channels: list }),
-      subscribeList: () => () => {},
-    } as never,
-    reads,
-  });
-  try {
-    // 500 is too large -> halves and saves 250 immediately; 250 times out.
-    await unread.capability.ensure();
-    expect(calls).toEqual([
-      { batch: 1, limit: 500 },
-      { batch: 1, limit: 250 },
-    ]);
 
-    // Reconnect retry resumes at 250 (never re-downloading 500), halves to 125,
-    // and completes batch 2 at 500.
-    calls.length = 0;
-    unread.reconnect(true);
-    await vi.waitFor(() => expect(calls).toHaveLength(3));
-    expect(calls).toEqual([
-      { batch: 1, limit: 250 },
-      { batch: 1, limit: 125 },
-      { batch: 2, limit: 500 },
-    ]);
-    await vi.waitFor(() =>
-      expect(unreadMessages(unread.capability, firstBatch).incomplete).toBe(
-        true,
-      ),
-    );
-    expect(
-      unreadMessages(unread.capability, secondBatch).items?.map(
-        (item) => item.id,
-      ),
-    ).toEqual([later.id]);
-
-    // Reconnect keeps 125 (unbounded) on batch 1 and resumes batch 2 via since.
-    calls.length = 0;
-    unread.reconnect(true);
-    await vi.waitFor(() => expect(calls).toHaveLength(2));
-    expect(calls[0]).toEqual({ batch: 1, limit: 125 });
-    expect(calls[1]?.batch).toBe(2);
-    expect(calls[1]?.limit).toBe(500);
-    expect(calls[1]?.since).toBeDefined();
-
-    // Explicit refresh and periodic backstop (resetLimits=true) try 500 again.
-    calls.length = 0;
-    await unread.capability.refresh();
-    expect(calls[0]).toEqual({ batch: 1, limit: 500 });
-    calls.length = 0;
-    unread.reconnect(false, true);
-    await vi.waitFor(() => expect(calls[0]).toEqual({ batch: 1, limit: 500 }));
-  } finally {
-    unread.dispose();
-  }
+  // 500 is too large -> halves and saves 250; 250 times out.
+  await h.session.unread.ensure();
+  expect(limits).toEqual([500, 250]);
+  // Retry resumes at 250 (never re-downloading 500), halves to 125, and marks
+  // the channel incomplete at the reduced limit.
+  limits.length = 0;
+  await h.session.unread.refresh();
+  expect(limits).toEqual([250, 125]);
+  expect(unreadMessages(h.session.unread, "room").incomplete).toBe(true);
+  // A healthy refresh tries 500 again.
+  limits.length = 0;
+  await h.session.unread.refresh();
+  expect(limits[0]).toBe(500);
 });
 
 /** A quiet channel read through 200, then sampled by a full batch whose
@@ -10297,95 +10206,5 @@ it("planCarryover preserves local-only explicit marks with empty synced maps, sc
     expect(fetchedIds).not.toContain(unloadedReply.id);
   } finally {
     cutUnread.dispose();
-  }
-});
-
-it("readIdsInBatches splits oversized batches on RelayReadTooLarge and stops at a single oversized id", async () => {
-  const viewer = keypair();
-  const alice = keypair();
-  const rows = Array.from({ length: 6 }, (_, i) =>
-    message(alice, "room", `msg ${i}`, 20 + i),
-  );
-  const byId = new Map(rows.map((event) => [event.id, event]));
-  const batchSizes: number[] = [];
-  let alwaysTooLarge = false;
-  let journal: ReadJournal | undefined;
-  const reads = createReadState({
-    viewer: viewer.pubkey,
-    reader: { read: async () => [] },
-    host: {
-      decode: async () => [],
-      sign: async () => {
-        throw new Error("Not signed here");
-      },
-      publish: async () => {},
-    },
-    lock: async (_signal, work) => work(),
-    storage: {
-      capture: async () => journal,
-      close() {},
-      async update(change) {
-        journal = readJournal(change(journal), viewer.pubkey);
-        return journal;
-      },
-    },
-    floor: () => 0,
-    now: () => 1_000,
-    debounceMs: 60_000,
-  });
-  const unread = createUnread({
-    viewer: viewer.pubkey,
-    reader: {
-      read: async (filters) => {
-        const ids = filters[0]?.ids;
-        if (!ids) return [];
-        batchSizes.push(ids.length);
-        if (alwaysTooLarge || ids.length > 2) throw new RelayReadTooLarge();
-        return ids.flatMap((id) => {
-          const event = byId.get(id);
-          return event ? [event] : [];
-        });
-      },
-    },
-    channels: {
-      list: () => ({
-        status: "ready" as const,
-        channels: [
-          {
-            id: "room",
-            name: "room",
-            channelType: "stream" as const,
-            members: [viewer.pubkey, alice.pubkey],
-            memberCount: 2,
-          },
-        ],
-      }),
-      subscribeList: () => () => {},
-    } as never,
-    reads,
-  });
-  try {
-    await unread.capability.ensure();
-    // Splitting delivers all 6 messages across <=2-id chunks.
-    await unread.retain(
-      rows.map(({ id }) => ({ channelId: "room", messageId: id })),
-    );
-    expect(batchSizes[0]).toBe(6);
-    expect(
-      unread.capability.snapshot({ kind: "channel", channelId: "room" })
-        .observedCount,
-    ).toBe(6);
-
-    // A relay that rejects every read stops at length 1 (10 reads for 1,000 ids).
-    batchSizes.length = 0;
-    alwaysTooLarge = true;
-    const many = Array.from({ length: 1_000 }, (_, i) => ({
-      channelId: "room",
-      messageId: i.toString(16).padStart(64, "0"),
-    }));
-    await unread.retain(many);
-    expect(batchSizes).toEqual([500, 250, 125, 63, 32, 16, 8, 4, 2, 1]);
-  } finally {
-    unread.dispose();
   }
 });

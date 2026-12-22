@@ -5895,10 +5895,10 @@ export function createRelaySession(
   /** When unread was last asked for a full repair: a connection's first
    * establishment, then the recovery tick's backstop. */
   let unreadRepairedAt = 0;
-  const repairUnread = (covered = false, resetLimits = false) => {
+  const repairUnread = (covered = false) => {
     // A covered resume reads no snapshot, so it cannot replace the backstop.
     if (!covered) unreadRepairedAt = Date.now();
-    unread.reconnect(covered, resetLimits);
+    unread.reconnect(covered);
   };
   /** Held profiles still need a full read: none has completed since the
    * session started or since the last one was asked for. */
@@ -6441,7 +6441,7 @@ export function createRelaySession(
         unread.owed() ||
         Date.now() - unreadRepairedAt >= UNREAD_BACKSTOP_INTERVAL
       )
-        repairUnread(false, !unread.owed());
+        repairUnread();
     },
     denied(channelId, reason) {
       if (!closed) channels.denyChannel(channelId, new Error(reason));

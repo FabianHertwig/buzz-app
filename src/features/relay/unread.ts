@@ -681,7 +681,6 @@ export function createUnread({
   let resets = 0;
   function forget() {
     repaired.clear();
-    repairLimits.clear();
     resets++;
   }
   const known = new Set<string>();
@@ -3179,6 +3178,7 @@ export function createUnread({
     // A revoke/regrant must not revive a transaction accepted under the old access epoch.
     epoch++;
     forget();
+    repairLimits.clear();
     for (const channelId of channelReadGenerations.keys())
       if (!allowed(channelId)) channelReadGenerations.delete(channelId);
     for (const [key, lookup] of lookups)
@@ -3670,6 +3670,8 @@ export function createUnread({
     if (refresh) return refresh;
     editPage?.abort();
     repairAgain = false;
+    // Only a retry keeps a reduced limit.
+    if (!owing) repairLimits.clear();
     inboxLoading = true;
     const generation = epoch;
     const reset = resets;
@@ -6353,8 +6355,7 @@ export function createUnread({
      * resumes from it instead of reading its snapshot again. */
     /** A repair is still owed: evidence (see `owing`) or read-state markers. */
     owed: () => requested && (owing || reads.owed()),
-    reconnect(covered = false, resetLimits = false) {
-      if (resetLimits) repairLimits.clear();
+    reconnect(covered = false) {
       if (requested)
         void (covered ? reads.resume() : reads.refresh()).then(() =>
           repair("background"),
@@ -6382,6 +6383,7 @@ export function createUnread({
       rootChannels.clear();
       inboxChannels.clear();
       forget();
+      repairLimits.clear();
       known.clear();
       capped.clear();
       narrowed.clear();
