@@ -7,7 +7,15 @@ import {
   resolveConfig,
 } from "vite";
 import { constants } from "node:fs";
-import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  access,
+  cp,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { diffHighlighterAliases } from "../../scripts/diff-highlighter-aliases.mjs";
@@ -200,22 +208,74 @@ export async function previewFixtures(pages, { production = false } = {}) {
   }
 }
 
-// Run once per test run, before any test: it scans and bundles the fixture
-// dependencies so no server does that work inside a navigation budget.
+async function hasPreparedDeps(seed) {
+  try {
+    await access(join(seed, "deps"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function optimizeFixtureDepsInto(cacheDir) {
+  await keepNodeEnv(async () => {
+    const config = await resolveConfig(
+      {
+        ...fixtureConfig({ configFile: false, envDir: false }),
+        cacheDir,
+        logLevel: "error",
+      },
+      "serve",
+    );
+    await optimizeDeps(config);
+  });
+}
+
+// Lazily populates `seed/deps` once per Playwright run when the first worker
+// calls createServer(). Uses an atomic POSIX lock directory + rename so parallel
+// workers never race or observe a partial dependency cache, while runs that
+// never use createServer() skip optimizeDeps completely.
+async function ensureFixtureDependencies(seed) {
+  if (await hasPreparedDeps(seed)) return;
+  const lockDir = join(seed, ".prepare-lock");
+  const deadline = Date.now() + 120_000;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      await mkdir(lockDir);
+      acquired = true;
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      if (await hasPreparedDeps(seed)) return;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `Timed out waiting for fixture dependency preparation in ${seed}`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  try {
+    if (await hasPreparedDeps(seed)) return;
+    const staging = join(seed, ".staging");
+    await rm(staging, { recursive: true, force: true });
+    await mkdir(staging, { recursive: true });
+    try {
+      await optimizeFixtureDepsInto(staging);
+      await rename(join(staging, "deps"), join(seed, "deps"));
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(lockDir, { recursive: true, force: true });
+  }
+}
+
+// Eagerly scans and bundles fixture dependencies into a fresh seed cache.
 export async function prepareFixtureDependencies() {
   const cacheDir = await mkdtemp(join(tmpdir(), "buzz-fixture-vite-deps-"));
   try {
-    await keepNodeEnv(async () => {
-      const config = await resolveConfig(
-        {
-          ...fixtureConfig({ configFile: false, envDir: false }),
-          cacheDir,
-          logLevel: "error",
-        },
-        "serve",
-      );
-      await optimizeDeps(config);
-    });
+    await optimizeFixtureDepsInto(cacheDir);
   } catch (error) {
     await rm(cacheDir, { recursive: true, force: true });
     throw error;
@@ -227,8 +287,16 @@ export async function prepareFixtureDependencies() {
   };
 }
 
-// Playwright's globalSetup.
-export default prepareFixtureDependencies;
+// Playwright's globalSetup: reserves the shared dependency root in <1ms and
+// defers optimizeDeps until a worker in this run actually calls createServer().
+export default async function setupFixtureDependencyRoot() {
+  const cacheDir = await mkdtemp(join(tmpdir(), "buzz-fixture-vite-deps-"));
+  process.env[seedVariable] = cacheDir;
+  return async () => {
+    delete process.env[seedVariable];
+    await rm(cacheDir, { recursive: true, force: true });
+  };
+}
 
 // A module script's `src`, with `type="module"` before or after it.
 const moduleScript = /<script\b(?=[^>]*\btype="module")[^>]*\bsrc="([^"]+)"/g;
@@ -280,11 +348,13 @@ export async function createServer(config) {
   const fixture = fixtureConfig(config);
   const cacheDir = await mkdtemp(join(tmpdir(), "buzz-fixture-vite-"));
   try {
-    if (seed)
-      await cp(seed, cacheDir, {
+    if (seed) {
+      await ensureFixtureDependencies(seed);
+      await cp(join(seed, "deps"), join(cacheDir, "deps"), {
         recursive: true,
         mode: constants.COPYFILE_FICLONE,
       });
+    }
     const server = await keepNodeEnv(() =>
       createViteServer({ ...fixture, cacheDir }),
     );

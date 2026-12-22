@@ -45,8 +45,8 @@ const BUILD_OPTION_KEYS = [
 const BUILD_OPTION_SET = new Set(BUILD_OPTION_KEYS);
 
 // Prebuilt in CI once per revision and shared read-only across browser shards.
-// Covers default and plugin-fixture journeys (~84% of built-app spec files);
-// any other option combination falls back to an on-demand worker build.
+// Covers the dominant compile-time flag combinations (~94% of built-app spec
+// files); any other option combination falls back to an on-demand worker build.
 export const PREBUILT_BUNDLE_PRESETS = [
   {
     name: "default",
@@ -60,6 +60,38 @@ export const PREBUILT_BUNDLE_PRESETS = [
     options: {
       diagnostics: true,
       pluginFixtures: true,
+      installOnlyRecommendations: [],
+    },
+  },
+  {
+    name: "development-react",
+    options: {
+      diagnostics: true,
+      developmentReact: true,
+      installOnlyRecommendations: [],
+    },
+  },
+  {
+    name: "local-agent-activity",
+    options: {
+      diagnostics: true,
+      localAgentActivity: true,
+      installOnlyRecommendations: [],
+    },
+  },
+  {
+    name: "local-agent-activity-resumable",
+    options: {
+      diagnostics: true,
+      localAgentActivity: "resumable",
+      installOnlyRecommendations: [],
+    },
+  },
+  {
+    name: "companion-fixture",
+    options: {
+      diagnostics: true,
+      companionFixture: true,
       installOnlyRecommendations: [],
     },
   },

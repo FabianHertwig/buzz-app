@@ -7,6 +7,9 @@ inputs:
   browser-engine:
     description: Browser engine to verify (all, chromium or webkit)
     default: "all"
+  pnpm:
+    description: Install locked pnpm dependencies and verify Node/pnpm pins
+    default: "true"
 runs:
   using: composite
   steps:
@@ -39,11 +42,13 @@ runs:
     - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
     # A cache miss downloads each tool here; bound and retry a stalled fetch.
     - name: Verify pinned tool entry points
+      if: inputs.pnpm == 'true'
       shell: bash
       run: |
         scripts/ci-retry.sh 3 120 ./bin/node --version
         scripts/ci-retry.sh 3 120 ./bin/pnpm --version
     - name: Resolve pnpm store
+      if: inputs.pnpm == 'true'
       id: pnpm
       shell: bash
       run: |
@@ -51,20 +56,21 @@ runs:
         test -n "$store"
         echo "path=$store" >> "$GITHUB_OUTPUT"
     - name: Cache pnpm store
-      if: github.ref == 'refs/heads/main'
+      if: inputs.pnpm == 'true' && github.ref == 'refs/heads/main'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm.outputs.path }}
         key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
     - name: Restore pnpm store
-      if: github.ref != 'refs/heads/main'
+      if: inputs.pnpm == 'true' && github.ref != 'refs/heads/main'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.pnpm.outputs.path }}
         key: pnpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.pins.outputs.pnpm }}-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: pnpm-${{ runner.os }}-${{ runner.arch }}-
     - name: Install locked dependencies
+      if: inputs.pnpm == 'true'
       shell: bash
       run: ./bin/pnpm install --frozen-lockfile
     - name: Verify pinned browser image

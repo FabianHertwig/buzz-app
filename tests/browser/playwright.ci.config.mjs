@@ -8,25 +8,48 @@ import config from "./playwright.config.mjs";
 // but skip the action-by-action trace screenshot filmstrip across passing tests.
 const ciFunctionalTrace = { mode: "retain-on-failure", screenshots: false };
 
+// Only these two specs execute the compiled native fixture binaries
+// (fixture-bridge / buzzodz). Separating them in CI lets the 29 sharded
+// browser jobs start as soon as prebuilt JS bundles finish, without waiting
+// for or downloading the Rust browser_fixture artifact.
+const nativeFixtureFiles = [
+  "conversation.spec.mjs",
+  "plugin-cli-reload.spec.mjs",
+];
+
+const webkitGrepInvert = /@classic-scrollbars|@media-recorder|@local-only/;
+const chromiumGrepInvert = /@classic-scrollbars|@local-only/;
+
+const baseProjects = config.projects.map((project) =>
+  project.name === "webkit-measurements"
+    ? { ...project, grepInvert: /@local-webkit/ }
+    : project.name === "webkit"
+      ? {
+          ...project,
+          use: { ...project.use, trace: ciFunctionalTrace },
+          testIgnore: [...(project.testIgnore ?? []), ...nativeFixtureFiles],
+          grepInvert: webkitGrepInvert,
+        }
+      : project.name === "chromium"
+        ? {
+            ...project,
+            use: { ...project.use, trace: ciFunctionalTrace },
+            testIgnore: [...(project.testIgnore ?? []), ...nativeFixtureFiles],
+            grepInvert: chromiumGrepInvert,
+          }
+        : project,
+);
+
+const nativeFixtureProjects = ["chromium", "webkit"].map((browserName) => ({
+  name: `${browserName}-native-fixture`,
+  use: { browserName, trace: ciFunctionalTrace },
+  testMatch: nativeFixtureFiles,
+  grepInvert: browserName === "webkit" ? webkitGrepInvert : chromiumGrepInvert,
+}));
+
 export default defineConfig({
   ...config,
   // Only the eight-core functional CI jobs opt into extra workers.
   workers: Number(process.env.BUZZ_BROWSER_WORKERS || config.workers),
-  projects: config.projects.map((project) =>
-    project.name === "webkit-measurements"
-      ? { ...project, grepInvert: /@local-webkit/ }
-      : project.name === "webkit"
-        ? {
-            ...project,
-            use: { ...project.use, trace: ciFunctionalTrace },
-            grepInvert: /@classic-scrollbars|@media-recorder|@local-only/,
-          }
-        : project.name === "chromium"
-          ? {
-              ...project,
-              use: { ...project.use, trace: ciFunctionalTrace },
-              grepInvert: /@classic-scrollbars|@local-only/,
-            }
-          : project,
-  ),
+  projects: [...baseProjects, ...nativeFixtureProjects],
 });
