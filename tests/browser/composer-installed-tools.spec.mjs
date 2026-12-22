@@ -1,0 +1,123 @@
+import { test, expect } from "./source-fixture.mjs";
+
+// Browser-only: what fits depends on real layout, and a dialog or popover's
+// focus on the browser.
+test("a narrow composer folds an installed plugin's buttons, and brings one back while it is in use", async ({
+  page,
+}) => {
+  await page.goto("/tests/fixtures/installed-tools.html");
+  const form = page.getByRole("form").first();
+  const button = (name) => form.getByRole("button", { name, exact: true });
+  const input = page.getByRole("textbox", { name: "Message #design" });
+  const more = button("More tools");
+  const menu = page.getByRole("menu");
+  const pick = async (name) => {
+    await more.click();
+    await menu.getByRole("menuitem", { name, exact: true }).click();
+  };
+  const width = (px) =>
+    form.evaluate((el, px) => {
+      el.style.width = `${px}px`;
+      return new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+    }, px);
+  const row = () =>
+    form
+      .locator("[data-composer-toolbar] button:visible")
+      .evaluateAll((all) => {
+        // A tool's own popup sits inside its part of the row.
+        const buttons = all.filter((item) => !item.closest("[role=dialog]"));
+        const boxes = buttons.map((item) => item.getBoundingClientRect());
+        return {
+          names: buttons.map(
+            (item) => item.getAttribute("aria-label") ?? item.textContent,
+          ),
+          lines: new Set(
+            boxes.map((box) => Math.round(box.top + box.height / 2)),
+          ).size,
+        };
+      });
+  await expect(button("Stamp")).toBeVisible();
+  await expect(more).toHaveCount(0);
+
+  // Narrow, each leaves; the tool that draws nothing gets no row.
+  await width(130);
+  await more.click();
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "Locked tool",
+    "Poll tool",
+    "Record tool",
+    "Snippet tool",
+    "Stamp tool",
+  ]);
+  // One whose only enabled button the plugin hides has nothing to press.
+  await expect(
+    menu.getByRole("menuitem", { name: "Locked tool" }),
+  ).toBeDisabled();
+  await page.keyboard.press("Escape");
+  const folded = await row();
+  expect(folded.lines).toBe(1);
+  expect(folded.names).not.toContain("Poll");
+
+  // A popup: its button is back, just before the menu's, until it closes. This
+  // one takes no focus, so the button does and the keyboard can go on into it.
+  await pick("Poll tool");
+  const poll = page.getByRole("dialog", { name: "New poll" });
+  await expect(poll).toBeVisible();
+  await expect(button("Poll")).toBeFocused();
+  const open = await row();
+  expect(open.lines).toBe(1);
+  expect(open.names.indexOf("Poll")).toBe(open.names.indexOf("More tools") - 1);
+  await page.keyboard.press("Escape");
+  await expect(poll).toBeHidden();
+  await expect(button("Poll")).toBeHidden();
+  await expect(more).toBeFocused();
+  expect(await row()).toEqual(folded);
+
+  // A toggle stays while it is on.
+  await pick("Record tool");
+  await expect(button("Record")).toHaveAttribute("aria-pressed", "true");
+  await input.click();
+  await expect(button("Record")).toBeVisible();
+  expect((await row()).lines).toBe(1);
+  await button("Record").click();
+  await input.click();
+  await expect(button("Record")).toBeHidden();
+
+  // A tool that opens nothing acts and is never painted.
+  await form.evaluate((el) => {
+    window.stampPainted = false;
+    const stamp = [...el.querySelectorAll("button")].find(
+      (item) => item.getAttribute("aria-label") === "Stamp",
+    );
+    const watch = () => {
+      if (getComputedStyle(stamp).visibility === "visible")
+        window.stampPainted = true;
+      window.stampWatch = requestAnimationFrame(watch);
+    };
+    watch();
+  });
+  await pick("Stamp tool");
+  await expect(input).toHaveText("Stamped");
+  await expect(button("Stamp")).toBeHidden();
+  expect(await page.evaluate(() => window.stampPainted)).toBe(false);
+
+  // Folded, a tool's own shortcut still works, dialog and focus included.
+  await input.click();
+  await page.keyboard.press("F9");
+  await expect(page.getByRole("dialog", { name: "New snippet" })).toBeVisible();
+  await expect(
+    page.getByRole("textbox", { name: "Snippet text" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(button("Snippet")).toBeHidden();
+  await expect(input).toBeFocused();
+  expect(await row()).toEqual(folded);
+
+  // With room again, all are on the row.
+  await width(700);
+  await expect(more).toHaveCount(0);
+  await expect(button("Poll")).toBeVisible();
+  await expect(button("Stamp")).toBeVisible();
+});

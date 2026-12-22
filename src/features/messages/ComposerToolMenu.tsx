@@ -14,6 +14,7 @@ import {
 import {
   DotsThreeIcon,
   PaperclipIcon,
+  PuzzleIcon,
   TextAaIcon,
 } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
@@ -38,6 +39,30 @@ export function AttachRow({
         <PaperclipIcon size={16} />
       </MenuIcon>
       Attach files
+    </MenuItem>
+  );
+}
+
+/** An installed plugin's tool as a row of the folded toolbar's menu: it only
+ * draws its own button, so the host names it and `press`es that for it. */
+export function InstalledToolRow({
+  title,
+  disabled,
+  press,
+}: Readonly<{ title: string; disabled: boolean; press(): void }>) {
+  return (
+    <MenuItem
+      label={title}
+      disabled={disabled}
+      onClick={() => {
+        // The menu hands focus back to its button first.
+        requestAnimationFrame(press);
+      }}
+    >
+      <MenuIcon>
+        <PuzzleIcon size={16} />
+      </MenuIcon>
+      {title}
     </MenuItem>
   );
 }

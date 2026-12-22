@@ -6,6 +6,7 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
+import { drawsButton } from "./useInstalledTools";
 
 /** Something a toolbar can fold, in the order it leaves: a control that moves
  * into the menu, or a step that redraws something on the row more compactly,
@@ -70,6 +71,8 @@ export type FoldRead = Readonly<{
   /** The row's text scale, such as its font size: every width learned at
    * another scale is wrong. */
   scale?: number | undefined;
+  /** A tool from the menu is in use on the row, so the menu keeps even one. */
+  kept?: boolean | undefined;
 }>;
 
 const same = (a: readonly string[], b: readonly string[]) =>
@@ -139,23 +142,27 @@ export function solveFold(
   const counts = (slot: FoldSlot) =>
     slot.kind === "step" ||
     (!stuck.has(slot.id) &&
-      (hidden.has(slot.id) || (widths[slot.id] ?? 0) > 0));
+      (widths[slot.id] ?? (hidden.has(slot.id) ? 1 : 0)) > 0);
+  // The menu's button takes the first control's place, so two leave together,
+  // unless it is there already for a tool in use.
+  const first = read.kept ? 1 : 2;
   const groups: (readonly string[])[] = [];
   const pair: string[] = [];
   const waiting: string[] = [];
   const kinds = new Map(slots.map((slot) => [slot.id, slot.kind]));
   for (const slot of slots) {
     if (!counts(slot)) continue;
-    if (pair.length === 2) groups.push([slot.id]);
+    if (pair.length === first) groups.push([slot.id]);
     else if (slot.kind === "step") waiting.push(slot.id);
-    else if (pair.push(slot.id) === 2) {
+    else if (pair.push(slot.id) === first) {
       groups.push(pair);
       for (const id of waiting) groups.push([id]);
     }
   }
-  // Fewer than two controls: they stay, and only the steps can be taken.
-  if (pair.length < 2) for (const id of waiting) groups.push([id]);
-  const menu = pair.length === 2 ? (more ?? 0) : 0;
+  // Too few controls: they stay, and only the steps can be taken.
+  const folds = pair.length === first;
+  if (!folds) for (const id of waiting) groups.push([id]);
+  const menu = folds ? (more ?? 0) : 0;
   const freed = (group: readonly string[]) =>
     group.reduce((sum, id) => sum + (widths[id] ?? 0), 0);
   // A control in the menu can lack one only while it's hidden, which the row
@@ -172,10 +179,12 @@ export function solveFold(
     groups[current]?.every((id) => hidden.has(id))
   )
     current += 1;
-  const menuAt = (count: number) => (count > 0 && pair.length === 2 ? menu : 0);
-  let full = natural - menuAt(current);
-  for (let index = 0; index < current; index += 1)
-    full += freed(groups[index] ?? []);
+  const menuAt = (count: number) => (count > 0 && folds ? menu : 0);
+  // Everything unfolded, from what is hidden now: a tool back from the menu,
+  // or on its way there again, leaves others hidden out of order.
+  let full = natural - (read.more ?? menuAt(current));
+  for (const slot of slots)
+    if (hidden.has(slot.id)) full += widths[slot.id] ?? 0;
   const cost = (count: number) => {
     let width = full + menuAt(count);
     for (let index = 0; index < count; index += 1)
@@ -339,7 +348,10 @@ function withGap(element: Element, width: number) {
  * The fold holds while `hold` is true, a control in the row has its popup
  * open (`aria-expanded="true"`) or an element in the row asks with
  * `data-fold-hold`, as open formatting does, so folding never closes a picker,
- * menu or mode someone is using; it settles once that ends.
+ * menu or mode someone is using; it settles once that ends. What `data-fold-out`
+ * marks doesn't hold it: that is an installed plugin's tool in use, which is
+ * not among `slots`, so the rest make room for it (`kept`; see
+ * `useInstalledTools`).
  *
  * A control whose width on the row follows what it shows says so on its menu
  * row, as `data-fold-shows`; when that changes, its last width is forgotten.
@@ -353,12 +365,14 @@ export function useToolbarFold(
   hold: boolean,
   refocus: (hidden: ReadonlySet<string>) => void,
   menu?: HTMLElement | null,
+  kept = false,
 ): Readonly<{ hidden: ReadonlySet<string>; wraps: boolean }> {
   const [fold, setFold] = useState(unfolded);
   const key = slots.map((slot) => `${slot.kind}:${slot.id}`).join("\n");
-  const state = useRef({ fold, hold, slots, menu, hadFocus: false });
+  const state = useRef({ fold, hold, slots, menu, kept, hadFocus: false });
   state.current.fold = fold;
   state.current.menu = menu;
+  state.current.kept = kept;
   state.current.hold = hold;
   state.current.slots = slots;
   const measure = useRef<(observed: boolean) => void>(() => {});
@@ -368,8 +382,10 @@ export function useToolbarFold(
     const element = row.current;
     const current = state.current;
     if (!element || current.hold || element.hidden) return;
-    if (element.querySelector('[aria-expanded="true"], [data-fold-hold]'))
-      return;
+    for (const open of element.querySelectorAll(
+      '[aria-expanded="true"], [data-fold-hold]',
+    ))
+      if (!open.closest("[data-fold-out]")) return;
     const available = element.clientWidth;
     if (!available) return;
     const before = current.fold;
@@ -377,9 +393,13 @@ export function useToolbarFold(
     element.setAttribute("data-measuring", "");
     const natural = element.scrollWidth;
     const found = new Map<string, number>();
+    // Installed tools with no button to press from the menu: not foldable.
+    const inert = new Set<string>();
     for (const slot of element.querySelectorAll("[data-fold-slot]")) {
       const id = slot.getAttribute("data-fold-slot");
-      if (id) found.set(id, (found.get(id) ?? 0) + slotWidth(slot));
+      if (id && slot.hasAttribute("data-installed-tool") && !drawsButton(slot))
+        inert.add(id);
+      else if (id) found.set(id, (found.get(id) ?? 0) + slotWidth(slot));
     }
     const button = element.querySelector<HTMLElement>(
       "[data-tool-menu]:not([hidden])",
@@ -393,6 +413,7 @@ export function useToolbarFold(
     for (const slot of current.slots)
       if (slot.kind === "control" && !hidden.has(slot.id))
         live[slot.id] = found.get(slot.id) ?? 0;
+    for (const id of inert) live[id] = 0;
     // A control in the menu whose row there draws nothing, or says what the
     // control shows.
     const empty: string[] = [];
@@ -413,6 +434,7 @@ export function useToolbarFold(
       ...(more ? { more } : {}),
       ...(empty.length ? { empty } : {}),
       shows,
+      kept: current.kept,
       scale: Number.parseFloat(getComputedStyle(element).fontSize) || 1,
     });
     if (next === before) return;

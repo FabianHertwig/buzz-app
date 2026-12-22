@@ -1,0 +1,215 @@
+import { Context } from "@deepseek-ai/cordis";
+import { useEffect, useId, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { ConversationService } from "../../src/features/conversation/service";
+import type { ComposerToolProps } from "../../src/features/conversation/contracts";
+import type { RelaySession } from "../../src/features/relay/session";
+import type { PluginModule } from "../../src/plugins/api";
+import { PluginRuntime } from "../../src/plugins/runtime";
+import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
+import { createAgentChoices } from "../../src/features/agents/choices";
+import { createAgentLibrary } from "../../src/features/agents/library";
+import "@fontsource-variable/inter/wght.css";
+import "../../src/shared/styles/globals.css";
+
+// The real composer with tools an installed plugin draws: they know nothing of
+// the menu a narrow toolbar folds them into. No relay, identity or writes.
+const size = { width: 32, height: 32, padding: 0 };
+function Poll() {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        aria-label="Poll"
+        style={size}
+        aria-expanded={open}
+        popoverTarget={id}
+      >
+        P
+      </button>
+      <div
+        id={id}
+        popover="auto"
+        role="dialog"
+        aria-label="New poll"
+        onToggle={(event) => setOpen(event.newState === "open")}
+      >
+        <button type="button" aria-pressed="true">
+          One day
+        </button>
+      </div>
+    </>
+  );
+}
+function Snippet({ focus }: ComposerToolProps) {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      // Only the composer on screen answers, as an installed plugin may check.
+      if (event.key === "F9" && button.current?.checkVisibility())
+        setOpen(true);
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
+  return (
+    <>
+      <button
+        type="button"
+        ref={button}
+        aria-label="Snippet"
+        style={size}
+        aria-expanded={open}
+        onClick={() => setOpen(true)}
+      >
+        S
+      </button>
+      {open && (
+        <SnippetDialog
+          close={() => {
+            setOpen(false);
+            focus();
+          }}
+        />
+      )}
+    </>
+  );
+}
+function SnippetDialog({ close }: { close(): void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const text = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+    text.current?.focus();
+  }, []);
+  return (
+    <dialog ref={dialog} aria-label="New snippet" onClose={close}>
+      <textarea ref={text} aria-label="Snippet text" />
+    </dialog>
+  );
+}
+function Record() {
+  const [on, setOn] = useState(false);
+  return (
+    <button
+      type="button"
+      aria-label="Record"
+      style={size}
+      aria-pressed={on}
+      onClick={() => setOn(!on)}
+    >
+      R
+    </button>
+  );
+}
+const Stamp = ({ insertText }: ComposerToolProps) => (
+  <button
+    type="button"
+    aria-label="Stamp"
+    style={size}
+    onClick={() => insertText("Stamped")}
+  >
+    S
+  </button>
+);
+/** What it could do is hidden, not disabled. */
+const Locked = () => (
+  <>
+    <button type="button" aria-label="Locked" style={size} disabled>
+      L
+    </button>
+    <button
+      type="button"
+      aria-label="Unlock"
+      style={{ ...size, visibility: "hidden" }}
+    >
+      U
+    </button>
+  </>
+);
+const installed: PluginModule = {
+  inject: ["conversation"],
+  apply(ctx) {
+    for (const [title, component] of Object.entries({
+      Poll,
+      Snippet,
+      Record,
+      Stamp,
+      Locked,
+      Quiet: () => null,
+    }))
+      ctx.conversation.registerTool({
+        id: title.toLowerCase(),
+        title: `${title} tool`,
+        component,
+      });
+  },
+};
+const root = new Context();
+const runtime = new PluginRuntime(root, async () => installed);
+const conversation = new ConversationService(root);
+runtime.reconcile([
+  {
+    manifest: { id: "example.tools", name: "Example tools", apiVersion: 1 },
+    enabled: true,
+    source: "external",
+    revision: "1",
+    previous: null,
+    reloadable: false,
+    error: null,
+  },
+]);
+const library = createAgentLibrary(async () => ({
+  definitions: [],
+  identities: [],
+}));
+await library.queries.refresh();
+const lifetime = new AbortController();
+const scope = "installed-tools-v1";
+const empty: readonly never[] = [];
+const none = new Map();
+const emoji = { status: "ready", entries: [] };
+const directory = {
+  status: "ready",
+  channels: [{ id: "design", name: "design" }],
+};
+const still = () => () => {};
+const session = {
+  presence: { status: () => "unknown", limited: () => false, subscribe: still },
+  outbox: { supports: () => true },
+  emoji: { snapshot: () => emoji, subscribe: still, ensure: async () => {} },
+  messages: { send: () => "sent" },
+  typing: { snapshot: () => empty, subscribe: still },
+  channels: { list: () => directory, subscribeList: still },
+  profiles: { snapshot: () => none, subscribe: still, ensure: async () => {} },
+  agentLibrary: library.queries,
+  agentChoices: createAgentChoices({
+    scope,
+    library: library.queries,
+    signal: lifetime.signal,
+  }),
+  media: () => undefined,
+} as unknown as RelaySession;
+const mount = document.getElementById("root");
+if (!mount) throw new Error("Missing root");
+createRoot(mount).render(
+  <ToastProvider>
+    <main style={{ paddingTop: 400 }}>
+      <conversation.ui.Composer
+        scope={scope}
+        session={session}
+        channelId="design"
+        channelName="design"
+      />
+    </main>
+  </ToastProvider>,
+);
+import.meta.hot?.dispose(() => {
+  lifetime.abort();
+  library.dispose();
+  void runtime.dispose();
+  void root.fiber.dispose();
+});
