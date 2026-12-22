@@ -4,6 +4,7 @@ import { createAgentDirectory } from "../identity-names/testing";
 import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { expect, vi } from "vitest";
+import type { ActivityStorage } from "../relay/activity-storage";
 import { createRelaySession } from "../relay/session";
 import type {
   SidebarDecoder,
@@ -56,6 +57,7 @@ export async function setup(
   readIntent = false,
   /** Conversations plugins made quiet for agents. */
   quietAgents?: QuietAgentRegistry,
+  relayActivity?: { response: Promise<Response>; storage: ActivityStorage },
 ) {
   const viewer = keypair(),
     peer = keypair(),
@@ -119,6 +121,13 @@ export async function setup(
       relayAuthor: relay.pubkey,
       ...(quietAgents ? { scope: origin } : {}),
       query,
+      ...(relayActivity
+        ? {
+            activityApi: {
+              request: async () => (await relayActivity.response).clone(),
+            },
+          }
+        : {}),
       ...(remote
         ? {
             readState: {
@@ -156,6 +165,12 @@ export async function setup(
     },
     {
       readStateFloor: () => 0,
+      ...(relayActivity
+        ? {
+            activityMode: "on" as const,
+            activityStorage: relayActivity.storage,
+          }
+        : {}),
       ...(quietAgents ? { quietAgents } : {}),
       identityNames,
       ...(readIntent

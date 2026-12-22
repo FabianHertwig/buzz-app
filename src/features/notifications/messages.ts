@@ -278,7 +278,10 @@ export function bindMessageNotifications(
             }
             // Other people's agents never alert; the viewer's own agents
             // alert unless "Messages from your agents" is off.
-            const from = sender();
+            // Pending thread replies can still be muted. Defer the profile
+            // read but keep checking mute and viewing cancellation below.
+            const from =
+              category === "thread" && attention.pending ? undefined : sender();
             if (from === "wait") return "wait";
             if (
               from === "other-agent" ||

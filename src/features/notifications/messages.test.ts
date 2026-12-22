@@ -1,3 +1,8 @@
+import {
+  memoryStorage,
+  threadRow,
+  totals,
+} from "../relay/activity-relay-fixture";
 import { huddleDescription } from "../huddle/lifecycle";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
@@ -1898,3 +1903,92 @@ it("drops a waiting alert once its sender's profile says another person's agent"
   await new Promise((resolve) => setTimeout(resolve, 50));
   expect(h.show).not.toHaveBeenCalled();
 });
+it.each([true, false])(
+  "waits for fresh thread mutes before reading a reply sender (muted=%s)",
+  async (muted) => {
+    const now = Math.floor(Date.now() / 1000);
+    const root = message(keypair(), "room", "root", now - 4);
+    const row = {
+      ...threadRow(root.id, "room", { unread: false }),
+      state: "muted",
+    };
+    let release!: (r: Response) => void;
+    const response = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const storage = memoryStorage(
+      { v: 1, marker: "100.5", rows: [row], totals: totals() },
+      { v: 1, carried: true, mutesMoved: true },
+    );
+    const h = await setup(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      undefined,
+      { response, storage },
+    );
+    const activity = h.owner.session.relayActivity;
+    expect(activity?.snapshot().rows.get(`thread:${root.id}`)?.muted).toBe(
+      true,
+    );
+    const ref = ["e", root.id, "", "reply"];
+    const tag = message(h.peer, "room", "tag", now - 3, [
+      ref,
+      ["p", h.viewer.pubkey],
+    ]);
+    const earlier = message(h.peer, "room", "earlier", now - 2, [ref]);
+    const fresh = keypair();
+    const later = message(fresh, "room", "later", now - 1, [ref]);
+    const base = h.query.getMockImplementation();
+    const reads = vi.fn();
+    h.query.mockImplementation(async (filters) => {
+      if (
+        filters.some(
+          (f) => f.kinds?.includes(0) && f.authors?.includes(fresh.pubkey),
+        )
+      ) {
+        reads();
+        return [profile(fresh, { name: "Lee" })];
+      }
+      return (await base?.(filters)) ?? [];
+    });
+    h.emit([profile(h.peer, { name: "Pat" }), root, tag, earlier], "replay");
+    const attention = () => h.owner.session.unread.attention("room", later.id);
+    // Let the empty viewer-replies query settle before the live reply.
+    h.owner.session.unread.attention("room", earlier.id);
+    await vi.waitFor(() =>
+      expect(
+        h.query.mock.calls.some(([filters]) =>
+          filters.some(
+            (f) =>
+              f.authors?.includes(h.viewer.pubkey) &&
+              f["#e"]?.includes(root.id),
+          ),
+        ),
+      ).toBe(true),
+    );
+    await flush();
+    h.emit([later], "live");
+    await flush();
+    expect(attention().pending).toBe(true);
+    expect(h.show).not.toHaveBeenCalled();
+    expect.soft(reads).not.toHaveBeenCalled();
+    release(
+      Response.json({
+        rows: [muted ? row : threadRow(root.id, "room", { preview: later.id })],
+        marker: "100.6",
+        totals: totals({ thread: muted ? 0 : 1 }),
+        next: null,
+      }),
+    );
+    await vi.waitFor(() => expect(attention().pending).toBeUndefined());
+    await flush();
+    if (!muted) await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+    expect(reads).toHaveBeenCalledTimes(muted ? 0 : 1);
+    expect(h.show.mock.calls.map((c) => c[0].body)).toEqual(
+      muted ? [] : ["later"],
+    );
+  },
+);
