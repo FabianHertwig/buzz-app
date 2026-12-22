@@ -3059,13 +3059,16 @@ describe("channels in To", () => {
     expect(call[5]).toEqual([second.pubkey]);
   });
 
-  it("only names someone tagged in a saved channel draft who has left the channel", async () => {
+  it.each([
+    ["has left the channel", false],
+    ["is unknown while its members load", true],
+  ])("a saved channel draft's tag for someone who %s", async (_, loading) => {
     const t = withChannels();
     const [first, second] = people;
     if (!first || !second) throw new Error("No people");
     t.channels.channels = t.channels.channels.map((item) =>
       item.id === "general"
-        ? { ...item, members: ["f".repeat(64), first.pubkey] }
+        ? { ...item, members: loading ? [] : ["f".repeat(64), first.pubkey] }
         : item,
     );
     const text = "@Person 1 meet @Person 2";
@@ -3086,8 +3089,10 @@ describe("channels in To", () => {
     await t.user.click(send());
     await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
     const call = t.messages.send.mock.calls[0] ?? [];
-    expect(call[2]).toEqual([first.pubkey]);
-    expect(call[5]).toEqual([second.pubkey]);
+    expect(call[2]).toEqual(
+      loading ? [first.pubkey, second.pubkey] : [first.pubkey],
+    );
+    expect(call[5]).toEqual(loading ? [] : [second.pubkey]);
   });
 
   it("makes the channel the single target, and posts there without creating a DM", async () => {

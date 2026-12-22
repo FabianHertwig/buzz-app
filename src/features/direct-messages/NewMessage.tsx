@@ -811,14 +811,17 @@ export function NewMessage({
         validateAgents();
         // Anyone named outside the destination is a reference, not a mention:
         // someone tagged in a saved draft may have left the channel since.
-        // Unknown channel members stay mentions, which delivery checks.
+        // A list without the viewer isn't loaded yet: everyone stays a mention,
+        // which delivery checks, so no notification is dropped on a guess.
         const channelMembers =
           channel &&
           session.channels
             .list()
             .channels.find((item) => item.id === channel.id)?.members;
         const members = channel
-          ? channelMembers && new Set(channelMembers)
+          ? channelMembers?.includes(session.viewer ?? "")
+            ? new Set(channelMembers)
+            : undefined
           : new Set([
               session.viewer,
               ...recipients.map((person) => person.pubkey),
