@@ -15,7 +15,7 @@ export type TourDeclaration = {
    * 0 by default. */
   priority?: number | undefined;
   /** The last day it can start showing, as a local `YYYY-MM-DD` date. One
-   * already given its turn stays until the person answers it. It isn't marked
+   * already showing stays until it's answered or withdrawn. It isn't marked
    * seen, so a later date brings it back. Without one it never expires. */
   lastDay?: string | undefined;
 };
@@ -217,9 +217,10 @@ export class ToursService extends Service implements Tours {
     return (
       !!tour &&
       this.seen.has(key) === false &&
-      // One that has the turn may be on screen, so it isn't taken away.
+      // One that has the turn and still asks may be on screen, so it isn't
+      // taken away. Once withdrawn, it's over.
       (!tour.lastDay ||
-        this.holder?.key === key ||
+        (this.holder?.key === key && this.requests.has(key)) ||
         !isPast(tour.lastDay, new Date())) &&
       (tour.kind !== "welcome" || this.seen.has(newToBuzzKey) === true)
     );

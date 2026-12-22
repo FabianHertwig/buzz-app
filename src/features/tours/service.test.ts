@@ -235,6 +235,19 @@ describe("a tour with a last day", () => {
     expect(tours.current()).toBeUndefined();
   });
 
+  it("doesn't come back once it's withdrawn after the day passes", () => {
+    day(9, 23);
+    const { tours } = launch(seenFor().seen);
+    tours.declare(ending);
+    const stop = tours.request(ending.key);
+    vi.advanceTimersByTime(6 * 3_600_000);
+    expect(tours.current()).toBe(ending.key);
+    stop();
+    tours.request(ending.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBeUndefined();
+  });
+
   it("goes if it was given a turn but isn't showing as the day passes", () => {
     day(9, 23);
     const { tours } = launch(seenFor().seen);
