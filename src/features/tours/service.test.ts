@@ -359,6 +359,27 @@ describe("an immediate tour", () => {
     expect(tours.current()).toBe(second.key);
   });
 
+  it("takes a turn like any other when it's from another plugin", async () => {
+    const root = new Context();
+    roots.push(root);
+    const tours = new ToursService(root, seenFor().seen);
+    tours.declare(sidebar);
+    await root
+      .extend({ pluginOwner: { id: "example.plugin", revision: "one" } })
+      .plugin((ctx) => void ctx.tours?.declare(reply))
+      .await();
+    tours.request(reply.key);
+    tours.request(sidebar.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBe(sidebar.key);
+    tours.end(sidebar.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBeUndefined();
+    day(2);
+    vi.advanceTimersByTime(24 * 3_600_000);
+    expect(tours.current()).toBe(reply.key);
+  });
+
   it("doesn't show after its last day, or for someone new to Buzz", () => {
     day(10);
     const late = start(undefined, { ...reply, lastDay: "2026-12-09" }).tours;

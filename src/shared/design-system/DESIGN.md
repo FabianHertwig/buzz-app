@@ -170,9 +170,10 @@ shipped. It never opens over a modal, so a tour is never a modal itself. Call
 the person asks for, such as from search, calls `end` too, and takes over an
 automatic copy that's already open rather than opening a second one.
 
-A card that explains what the person just did is declared `immediate`: it shows
-as that happens, without waiting for or using up the day's turn. A tour that's
-open steps aside for it and comes back after.
+A card that ships with Buzz and explains what the person just did is declared
+`immediate`: it shows as that happens, without waiting for or using up the
+day's turn. A tour that's open steps aside for it and comes back after. Other
+plugins' tours always take a turn.
 
 Hints that appear only when someone points at or focuses a control don't take
 a turn. Neither does anything the person opened, such as replaying a tour from

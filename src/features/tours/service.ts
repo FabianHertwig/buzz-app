@@ -22,14 +22,15 @@ export type TourDeclaration = {
   /** For one that explains what the person just did, so waiting would lose the
    * moment: it shows as soon as it asks, if it's due. It neither needs nor
    * uses up the day's turn, and another tour that's open steps aside for it.
-   * Ask only in answer to that action. */
+   * Ask only in answer to that action. Only for tours that ship with Buzz;
+   * another plugin's takes a turn like any other. */
   immediate?: boolean | undefined;
 };
 
 /**
  * Takes turns between introductions that open on their own, such as tours, so
  * a person gets at most one a day, the most important first. One that explains
- * what they just did is `immediate` and doesn't wait. Anything opened only
+ * what they just did can be `immediate` and not wait. Anything opened only
  * because the person asked for it doesn't need a turn.
  */
 export interface Tours {
@@ -237,7 +238,8 @@ export class ToursService extends Service implements Tours {
   }
 
   private immediate(key: string) {
-    return this.declared.get(key)?.immediate === true;
+    const tour = this.declared.get(key);
+    return tour?.immediate === true && tour.builtIn;
   }
 
   /** The requested tours that take turns and are due. */
