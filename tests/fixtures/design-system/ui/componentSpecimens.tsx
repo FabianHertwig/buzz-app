@@ -16,6 +16,7 @@ import {
 import { Tour } from "../../../../src/shared/design-system/ui/Tour";
 import { ExamplePreview } from "./ExamplePreview";
 import { Calendar } from "../../../../src/shared/design-system/ui/Calendar";
+import { DateTimePicker } from "../../../../src/shared/design-system/ui/DateTimePicker";
 import { FieldButton } from "../../../../src/shared/design-system/ui/FieldButton";
 import {
   MenuRoot,
@@ -137,6 +138,37 @@ function CalendarSpecimen() {
       code={`<Calendar mode="single" required selected={date} onSelect={setDate} />`}
     >
       <Calendar mode="single" required selected={date} onSelect={setDate} />
+    </SpecimenFrame>
+  );
+}
+
+function DateTimePickerSpecimen() {
+  const [start] = useState(() => {
+    const next = new Date();
+    next.setHours(next.getHours() + 1, 0, 0, 0);
+    return next;
+  });
+  const [value, setValue] = useState(start);
+  const [bounded, setBounded] = useState(start);
+  const latest = new Date(start);
+  latest.setDate(latest.getDate() + 7);
+  return (
+    <SpecimenFrame
+      code={`<DateTimePicker label="Send" value={value} onChange={setValue} />
+<DateTimePicker label="Remind" value={value} onChange={setValue}
+  min={new Date()} max={inAWeek} step={15} />
+<DateTimePicker label="Due" value={value} onChange={() => {}} disabled />`}
+    >
+      <DateTimePicker label="Send" value={value} onChange={setValue} />
+      <DateTimePicker
+        label="Remind"
+        value={bounded}
+        onChange={setBounded}
+        min={new Date()}
+        max={latest}
+        step={15}
+      />
+      <DateTimePicker label="Due" value={start} onChange={() => {}} disabled />
     </SpecimenFrame>
   );
 }
@@ -1897,6 +1929,35 @@ function InlineChipSpecimen() {
       </SpecimenGroup>
 
       <SpecimenGroup
+        label="Muted mention"
+        code={`<p className="text-body text-primary">
+  Thanks to{" "}
+  <InlineChip
+    address={CHIP_PERSON}
+    muted="won't be notified"
+    interactive={false}
+  />{" "}
+  for the draft.
+</p>`}
+      >
+        <div className="flex flex-col gap-3">
+          <p className="text-body text-primary">
+            Thanks to{" "}
+            <InlineChip
+              address={CHIP_PERSON}
+              muted="won't be notified"
+              interactive={false}
+            />{" "}
+            for the draft.
+          </p>
+          <p className="max-w-md text-body-sm text-tertiary">
+            A person or agent named without being notified. The dashed outline
+            replaces the fill, so the chip keeps its size.
+          </p>
+        </div>
+      </SpecimenGroup>
+
+      <SpecimenGroup
         label="Long label truncates"
         code={`<div className="flex flex-wrap items-center gap-4">
   <InlineChip address={CHIP_LONG} />
@@ -2595,6 +2656,7 @@ export const COMPONENT_SPECIMENS: Record<string, () => ReactNode> = {
     </SpecimenFrame>
   ),
   calendar: CalendarSpecimen,
+  "date-time-picker": DateTimePickerSpecimen,
   tour: TourSpecimen,
   schematic: SchematicSpecimen,
   "field-button": FieldButtonSpecimen,

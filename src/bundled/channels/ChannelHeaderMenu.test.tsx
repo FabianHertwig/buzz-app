@@ -405,3 +405,35 @@ it.each([true, false])(
     expect(h.run).not.toHaveBeenCalled();
   },
 );
+
+it("exposes Minimized messages in ChannelHeaderMenu and reports save errors", async () => {
+  localStorage.clear();
+  const h = harness();
+  (h.props.session as { scope: string }).scope = "community:viewer";
+  h.mount();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Channel actions" }));
+  expect(await screen.findByText("Minimized messages")).toBeVisible();
+  const compact = screen.getByRole("menuitemradio", { name: "Compact rows" });
+  const gutter = screen.getByRole("menuitemradio", { name: "Gutter marks" });
+  expect(gutter).toHaveAttribute("aria-checked", "true");
+  expect(compact).toHaveAttribute("aria-checked", "false");
+  await user.click(compact);
+  expect(compact).toHaveAttribute("aria-checked", "true");
+
+  // Simulate storage failure and confirm the inline alert renders and keeps the previous choice.
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  const setItem = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new Error("quota");
+    });
+  try {
+    await user.click(gutter);
+    expect(await screen.findByRole("alert")).toBeVisible();
+    expect(compact).toHaveAttribute("aria-checked", "true");
+  } finally {
+    setItem.mockRestore();
+    localStorage.clear();
+  }
+});

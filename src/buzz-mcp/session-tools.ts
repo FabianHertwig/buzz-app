@@ -21,11 +21,13 @@ import {
 import { BESTIE_TOOLS, callBestieTool, isBestieTool } from "./bestie";
 import type { BuzzClient, Context } from "./client";
 import {
+  callAddedTool,
   callToolOperation,
   type AgentToolOperation,
   type AgentToolProof,
 } from "../features/agents/tool-operation";
 import { callPluginTool, isPluginTool, PLUGIN_TOOLS } from "./plugins";
+import { SOLO_CHAT_HINT } from "./prompt";
 import { callSettingsTool, isSettingsTool, SETTINGS_TOOLS } from "./settings";
 import {
   callSoloWorkerTool,
@@ -49,6 +51,10 @@ export type AddedTool = Readonly<{
   inputSchema: Readonly<Record<string, unknown>>;
   /** A provider operation checked with these exact tool arguments. */
   operation?: AgentToolOperation;
+  /** Lets a hosted agent call it too, where its provider names it (see
+   * `RemoteAgentType.tools`). Its client then has no device-only parts, and
+   * `context.hosted` names the call and turn its provider reports. */
+  hosted?: true;
   /** Runs as the agent in `context`. Use `client.signal` to cancel waits and
    * check it before external writes. A throw is a tool error for the agent. */
   call(
@@ -148,7 +154,7 @@ export function sessionHint(added: readonly AddedTool[] = []) {
   const plugins = added.length
     ? " and tools from enabled plugins. Search by capability to discover specific plugin tools"
     : "";
-  return `Read and act in Buzz as this agent. Search for the rest when you need them: agents and teams (read, types, drafts), canvases, channel admin and members, workspaces, repos, tabs, pins, product help, your attention (Interests, event watches and timers; interest_set and watch_add say how they work), this device's plugins (plugin_list; install, update, enable and remove are requests your owner confirms)${plugins}. To answer from Buzz history, you can search again with a reformulated query or other filters when the results don't answer the question.`;
+  return `Read and act in Buzz as this agent. Search for the rest when you need them: agents and teams (read, types, drafts), canvases, channel admin and members (${SOLO_CHAT_HINT}), workspaces, repos, tabs, pins, product help, your attention (Interests, event watches and timers; interest_set and watch_add say how they work), this device's plugins (plugin_list; install, update, enable and remove are requests your owner confirms)${plugins}. To answer from Buzz history, you can search again with a reformulated query or other filters when the results don't answer the question.`;
 }
 
 /** Changes when the added tools change, so a session that keeps the list it
@@ -286,12 +292,7 @@ async function dispatchSessionTool(
   added: readonly AddedTool[],
 ): Promise<Reply> {
   const tool = added.find((tool) => tool.name === name);
-  if (tool) {
-    // A plugin's tool doesn't get the agent's device settings, Bestie or
-    // the owner's workspaces.
-    const { settings: _, bestie: __, workspaces: ___, ...plugin } = client;
-    return tool.call(plugin, context, args);
-  }
+  if (tool) return callAddedTool(client, context, tool, { args });
   if (isSoloWorkerTool(name)) return callSoloWorkerTool(client, name, args);
   if (isPluginTool(name)) return callPluginTool(client, context, name, args);
   if (isSettingsTool(name)) return callSettingsTool(client, name, args);
@@ -304,5 +305,5 @@ async function dispatchSessionTool(
     throw new Error(
       `Attention is off for you on this device, so these tools do nothing now.\n(classifier: ${attention.classifier()})`,
     );
-  return callAttentionTool(attention, name, args);
+  return callAttentionTool(attention, name, args, context);
 }

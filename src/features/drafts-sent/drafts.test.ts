@@ -305,6 +305,7 @@ it("clears one draft's text and files, and keeps both when storage can't forget 
   attach("draft:team");
   attach(`draft:team:thread:${root}`);
   writeView(scope, "draft:team:files", [{ name: "notes.txt" }]);
+  writeView(scope, "draft:team:agents", [{ pubkey: root, name: "Ada" }]);
 
   const remove = vi
     .spyOn(Storage.prototype, "removeItem")
@@ -318,6 +319,7 @@ it("clears one draft's text and files, and keeps both when storage can't forget 
   expect(count("draft:team")).toBe(0);
   expect(viewRevision(scope, "draft:team")).toBeNull();
   expect(viewRevision(scope, "draft:team:files")).toBeNull();
+  expect(viewRevision(scope, "draft:team:agents")).toBeNull();
   expect(count(`draft:team:thread:${root}`)).toBe(1);
   expect(viewRevision(scope, `draft:team:thread:${root}`)).not.toBeNull();
 });

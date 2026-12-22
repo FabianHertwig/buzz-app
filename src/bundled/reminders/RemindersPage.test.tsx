@@ -7,6 +7,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -22,8 +23,10 @@ import userEvent from "@testing-library/user-event";
 import { RemindersPage } from "./RemindersPage";
 import { apply } from "./index";
 import { mediaUrl } from "../../features/relay/transport";
+import { ToastProvider } from "../../shared/design-system/ui/Toast";
 
 afterEach(cleanup);
+afterEach(() => vi.useRealTimers());
 
 const viewer = "v";
 const now = 1_000_000;
@@ -86,7 +89,8 @@ it.each([
   expect(row).not.toHaveTextContent("Rosebud");
 });
 
-it("lists finished reminders newest first in a collapsed Done group", () => {
+it("lists done and dismissed items newest first under Completed", async () => {
+  const user = userEvent.setup();
   const state = {
     status: "ready" as const,
     reminders: [
@@ -119,9 +123,10 @@ it("lists finished reminders newest first in a collapsed Done group", () => {
       clock={{ subscribe: () => () => {}, read: () => now }}
     />,
   );
-  const overdue = screen.getByRole("region", { name: "Overdue" });
-  expect(within(overdue).queryByText("Ada")).toBeNull();
-  expect(within(overdue).queryByText("#general")).toBeNull();
+  const overdue = screen.getByRole("region", { name: "Due now" });
+  // Like Activity, the row names the author and the conversation.
+  expect(within(overdue).getByText("Ada")).toBeVisible();
+  expect(within(overdue).getByText("#general")).toBeVisible();
   expect(
     within(overdue).getByRole("button", { name: "More actions: Ada" }),
   ).toBeVisible();
@@ -137,47 +142,47 @@ it("lists finished reminders newest first in a collapsed Done group", () => {
   );
   // The row's open action still conveys what the reminder is and when.
   expect(
-    within(overdue).getByRole("button", { name: "Open message from Ada" }),
+    within(overdue).getByRole("button", {
+      name: "Open message from Ada in #general",
+    }),
   ).toHaveAccessibleDescription("overdue item Overdue · 1 minute ago");
-  const done = screen.getByRole("region", { name: "Done" });
-  // Done sits below the active sections, collapsed.
-  expect(
-    overdue.compareDocumentPosition(done) & Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  const toggle = within(done).getByRole("button", { name: "Done 2" });
-  expect(toggle).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByText("newer done")).toBeNull();
-  fireEvent.click(toggle);
-  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  fireEvent.click(screen.getByRole("tab", { name: "Completed" }));
+  expect(screen.queryByText("overdue item")).toBeNull();
+  const done = screen.getByRole("region", { name: "Completed" });
   const rows = within(done).getAllByRole("listitem");
   expect(rows.map((row) => row.textContent)).toEqual([
+    expect.stringContaining("Dismissed"),
     expect.stringContaining("newer done"),
     expect.stringContaining("older done"),
   ]);
-  // Finished reminders can be opened or brought back, never completed again.
+  // Finished items can be opened, relabeled or brought back, never completed again.
   expect(
-    within(rows[0] as HTMLElement)
+    within(rows[1] as HTMLElement)
       .getAllByRole("button")
       .map((button) => button.getAttribute("aria-label")),
   ).toEqual([
-    "Open message from Ada",
+    "Restore: Ada",
+    "Open message from Ada in #general",
+    "No label, change label: Ada",
     "Remind me again: Ada",
-    "Open conversation: #general",
     "More actions: Ada",
   ]);
-  expect(screen.queryByText("cancelled item")).toBeNull();
   fireEvent.click(
-    within(rows[0] as HTMLElement).getByRole("button", {
-      name: "Open message from Ada",
+    within(rows[1] as HTMLElement).getByRole("button", {
+      name: "Open message from Ada in #general",
     }),
   );
   expect(open).toHaveBeenCalledWith(
     expect.objectContaining({ messageId: "newer done-message" }),
   );
-  fireEvent.click(
-    within(rows[0] as HTMLElement).getByRole("button", {
-      name: "Open conversation: #general",
+  await user.click(
+    within(rows[1] as HTMLElement).getByRole("button", {
+      name: "More actions: Ada",
     }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Open conversation" }),
   );
   expect(open).toHaveBeenLastCalledWith({
     version: 1,
@@ -187,7 +192,7 @@ it("lists finished reminders newest first in a collapsed Done group", () => {
   });
 });
 
-it("marks done, snoozes and cancels a pending reminder from its row", async () => {
+it("marks done, snoozes, relabels and dismisses a pending item from its row", async () => {
   const user = userEvent.setup();
   const state = {
     status: "ready" as const,
@@ -198,25 +203,32 @@ it("marks done, snoozes and cancels a pending reminder from its row", async () =
     subscribe: () => () => {},
     complete: vi.fn(() => Promise.resolve()),
     snooze: vi.fn(() => Promise.resolve()),
+    relabel: vi.fn(() => Promise.resolve()),
     cancel: vi.fn(() => Promise.resolve()),
   } as unknown as Reminders;
   page(reminders);
   const row = screen.getByRole("listitem");
   expect(within(row).getByText("due soon")).toBeVisible();
   await user.click(
-    within(row).getByRole("checkbox", { name: "Mark done: Ada" }),
+    within(row).getByRole("button", { name: "No label, change label: Ada" }),
   );
+  await user.click(await screen.findByRole("menuitem", { name: "Keep" }));
+  expect(reminders.relabel).toHaveBeenCalledWith("due soon", "keep");
+  await user.click(within(row).getByRole("button", { name: "Mark done: Ada" }));
   expect(reminders.complete).toHaveBeenCalledWith("due soon");
   await user.click(within(row).getByRole("button", { name: "Snooze: Ada" }));
   await user.click(await screen.findByRole("menuitem", { name: /^In 1 hour/ }));
   expect(reminders.snooze).toHaveBeenCalledWith("due soon", expect.any(Number));
+  await user.click(within(row).getByRole("button", { name: "Snooze: Ada" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Remove due time" }),
+  );
+  expect(reminders.snooze).toHaveBeenLastCalledWith("due soon", undefined);
   await user.click(
     within(row).getByRole("button", { name: "More actions: Ada" }),
   );
   expect(await screen.findByText("Ada · #general")).toBeVisible();
-  await user.click(
-    await screen.findByRole("menuitem", { name: "Cancel reminder" }),
-  );
+  await user.click(await screen.findByRole("menuitem", { name: "Dismiss" }));
   expect(reminders.cancel).toHaveBeenCalledWith("due soon");
 });
 
@@ -246,16 +258,21 @@ it("shows a note-only reminder without an open action", () => {
   expect(
     within(row).queryByRole("button", { name: /^Open message/ }),
   ).toBeNull();
-  // A finished note has nothing to open or cancel, so no empty overflow menu.
-  fireEvent.click(screen.getByRole("button", { name: "Done 1" }));
-  const done = within(screen.getByRole("region", { name: "Done" })).getByRole(
-    "listitem",
-  );
+  // A finished note has nothing to open, but can still be restored.
+  fireEvent.click(screen.getByRole("tab", { name: "Completed" }));
+  const done = within(
+    screen.getByRole("region", { name: "Completed" }),
+  ).getByRole("listitem");
   expect(
     within(done)
       .getAllByRole("button")
       .map((button) => button.getAttribute("aria-label")),
-  ).toEqual(["Remind me again: Reminder"]);
+  ).toEqual([
+    "Restore: Reminder",
+    "No label, change label: Reminder",
+    "Remind me again: Reminder",
+    "More actions: Reminder",
+  ]);
 });
 
 it("recovers a failed first history read through Retry, then notifies", async () => {
@@ -316,17 +333,18 @@ it("recovers a failed first history read through Retry, then notifies", async ()
       },
       navigation: {},
       conversation: { registerMessageAction: vi.fn() },
+      inject: vi.fn(),
       effect: (body: () => void) => body(),
     } as unknown as Parameters<typeof apply>[0]);
     render(<Page />);
     await act(() => vi.advanceTimersByTimeAsync(0));
-    const retry = screen.getByRole("button", { name: "Retry reminders" });
+    const retry = screen.getByRole("button", { name: "Retry" });
     act(() => model.receive([live]));
     await act(() => vi.advanceTimersByTimeAsync(0));
     // The live arrival fills the list, but history is still incomplete.
     expect(screen.getByText("stand-up")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "Some reminders could not be loaded.",
+      "Some saved items could not be loaded.",
     );
     fireEvent.click(retry);
     await act(() => vi.advanceTimersByTimeAsync(0));
@@ -383,6 +401,7 @@ it("ages due labels while open, with no reminder or live events", async () => {
       },
       navigation: {},
       conversation: { registerMessageAction: vi.fn() },
+      inject: vi.fn(),
       effect: (body: () => void) => body(),
     } as unknown as Parameters<typeof apply>[0]);
     render(<Page />);
@@ -439,28 +458,96 @@ it("renders a reminder due past JavaScript's Date range without its due label", 
   const row = screen.getByRole("listitem");
   expect(within(row).getByText("far future")).toBeVisible();
   expect(
-    within(row).getByRole("button", { name: "Open message from Ada" }),
+    within(row).getByRole("button", {
+      name: "Open message from Ada in #general",
+    }),
   ).toHaveAccessibleDescription("far future");
 });
 
 const hint =
-  "Choose Remind me from any message's menu to bring it back here when it matters.";
+  "Save a message with the bookmark that appears when you hover it, or from its menu.";
 
-it("says the list is caught up when only Done reminders exist", () => {
+it("says the list is caught up when only completed items exist", () => {
   page([reminder("finished", "done", 1)]);
   expect(screen.getByText("You're all caught up")).toBeVisible();
-  expect(screen.getByRole("button", { name: "Done 1" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Completed" })).toBeVisible();
 });
 
-it("explains how to add a reminder on an empty page", () => {
-  page([reminder("cancelled", "cancelled", 1)]);
-  expect(screen.getByText("No reminders yet")).toBeVisible();
+it("filters by label, leaving unlabeled items under All", async () => {
+  const user = userEvent.setup();
+  page([
+    { ...reminder("to-do item", "pending", 3), label: "to-do" },
+    { ...reminder("keep item", "pending", 2), label: "keep" },
+    reminder("unlabeled item", "pending", 1),
+  ]);
+  expect(screen.getByRole("tab", { name: "All 3" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(
+    screen.getByRole("button", { name: "To-do, change label: Ada" }),
+  ).toBeVisible();
+  await user.click(screen.getByRole("tab", { name: "To-do 1" }));
+  expect(screen.getAllByRole("listitem").map((row) => row.textContent)).toEqual(
+    [expect.stringContaining("to-do item")],
+  );
+  // The filter already names the label, so rows don't repeat it.
+  expect(screen.queryByRole("button", { name: /change label/ })).toBeNull();
+  await user.click(screen.getByRole("tab", { name: "Keep 1" }));
+  expect(screen.getByText("keep item")).toBeVisible();
+  expect(screen.queryByText("unlabeled item")).toBeNull();
+});
+
+it("reads a label this build doesn't offer as no label", async () => {
+  const user = userEvent.setup();
+  page([{ ...reminder("old item", "pending", 1), label: "reply" }]);
+  const chip = screen.getByRole("button", {
+    name: "No label, change label: Ada",
+  });
+  expect(screen.getByRole("tab", { name: "All 1" })).toBeVisible();
+  await user.click(chip);
+  const keep = await screen.findByRole("menuitem", { name: "Keep" });
+  // The hint is the item's description, so the name stays the label's.
+  expect(keep).toHaveAccessibleDescription("Read or look up later");
+  expect(screen.queryByRole("menuitem", { name: "Remove label" })).toBeNull();
+});
+
+it("cuts a long note on screen and keeps it whole for screen readers", () => {
+  const note = `${"word ".repeat(50)}end`;
+  page([{ ...reminder("noted", "pending", 1), note }]);
+  const row = screen.getByRole("listitem");
+  expect(within(row).getByTitle(note)).toBeVisible();
+  expect(within(row).getByText(/…$/)).toHaveAttribute("aria-hidden", "true");
+  expect(within(row).getByText(note.trim())).toHaveClass("sr-only");
+});
+
+it("restores a dismissed item from Completed", async () => {
+  const user = userEvent.setup();
+  const restore = vi.fn(() => Promise.resolve());
+  const state = {
+    status: "ready" as const,
+    reminders: [reminder("dismissed", "cancelled", 1)],
+  };
+  page({
+    snapshot: () => state,
+    subscribe: () => () => {},
+    restore,
+  } as unknown as Reminders);
+  await user.click(screen.getByRole("tab", { name: "Completed" }));
+  // How it closed shows quietly beside the source.
+  expect(screen.getByText(/^Dismissed · /)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Restore: Ada" }));
+  expect(restore).toHaveBeenCalledWith("dismissed");
+});
+
+it("explains how to save a message on an empty page", () => {
+  page([]);
+  expect(screen.getByText("Nothing saved yet")).toBeVisible();
   expect(screen.getByText(hint)).toBeVisible();
-  expect(screen.queryByRole("region", { name: "Done" })).toBeNull();
 });
 
 it.each([
-  ["an empty", [] as RelayEvent[], "No reminders yet"],
+  ["an empty", [] as RelayEvent[], "Nothing saved yet"],
   [
     "a populated",
     [
@@ -550,10 +637,10 @@ it.each([
       await failing;
     });
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "Some reminders could not be loaded.",
+      "Some saved items could not be loaded.",
     );
     expect(screen.getByText(visible)).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Retry reminders" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await act(async () => {
       answer?.(history);
       await Promise.resolve();
@@ -599,7 +686,7 @@ it("keeps keyboard focus on Retry through a pending and failed read, then hands 
     />,
   );
   await act(async () => reads.shift()?.reject(new Error("offline")));
-  const retry = screen.getByRole("button", { name: "Retry reminders" });
+  const retry = screen.getByRole("button", { name: "Retry" });
   const user = userEvent.setup();
   retry.focus();
   await user.keyboard("{Enter}");
@@ -611,9 +698,9 @@ it("keeps keyboard focus on Retry through a pending and failed read, then hands 
   expect(retry).toHaveFocus();
   await user.keyboard("{Enter}");
   await act(async () => reads.shift()?.resolve([]));
-  expect(screen.queryByRole("button", { name: "Retry reminders" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   expect(
-    screen.getByRole("region", { name: "Reminders" }).firstElementChild,
+    screen.getByRole("region", { name: "Saved" }).firstElementChild,
   ).toHaveFocus();
 });
 
@@ -664,11 +751,12 @@ async function pendingRetry() {
   );
   await act(async () => first.reads.shift()?.reject(new Error("offline")));
   const user = userEvent.setup();
-  screen.getByRole("button", { name: "Retry reminders" }).focus();
+  screen.getByRole("button", { name: "Retry" }).focus();
   await user.keyboard("{Enter}");
-  expect(
-    screen.getByRole("button", { name: "Retry reminders" }),
-  ).toHaveAttribute("aria-busy", "true");
+  expect(screen.getByRole("button", { name: "Retry" })).toHaveAttribute(
+    "aria-busy",
+    "true",
+  );
   return {
     user,
     /** Settle the first store's pending Retry read. */
@@ -707,9 +795,7 @@ it("leaves focus where the user moved it when a pending Retry succeeds", async (
   try {
     other.focus();
     await app.settle("success");
-    expect(
-      screen.queryByRole("button", { name: "Retry reminders" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(other).toHaveFocus();
   } finally {
     other.remove();
@@ -720,13 +806,13 @@ it("shows no stale failure after a swap to a healthy replacement session", async
   const app = await pendingRetry();
   await app.swap("success");
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.queryByRole("button", { name: "Retry reminders" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
 });
 
 it("lets a failed replacement session retry while the retired Retry is pending", async () => {
   const app = await pendingRetry();
   const next = await app.swap("failure");
-  const retry = screen.getByRole("button", { name: "Retry reminders" });
+  const retry = screen.getByRole("button", { name: "Retry" });
   expect(retry).not.toHaveAttribute("aria-busy", "true");
   expect(retry).toBeEnabled();
   retry.focus();
@@ -739,7 +825,7 @@ it("lets a failed replacement session retry while the retired Retry is pending",
 it("does not let the retired session's Retry completion move focus or end a newer Retry", async () => {
   const app = await pendingRetry();
   await app.swap("failure");
-  const retry = screen.getByRole("button", { name: "Retry reminders" });
+  const retry = screen.getByRole("button", { name: "Retry" });
   retry.focus();
   await app.user.keyboard("{Enter}");
   await app.settle("success");
@@ -812,11 +898,11 @@ it("keeps focus on a control that claims it in the commit that removes Retry", (
   };
   const claim = withClaim(() => staticPage(() => connection));
   const app = render(claim.tree());
-  screen.getByRole("button", { name: "Retry reminders" }).focus();
+  screen.getByRole("button", { name: "Retry" }).focus();
   state = { status: "ready", hydrated: true, reminders: [] };
   claim.open();
   app.rerender(claim.tree());
-  expect(screen.queryByRole("button", { name: "Retry reminders" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   expect(
     screen.getByRole("button", { name: "Newly opened control" }),
   ).toHaveFocus();
@@ -835,7 +921,7 @@ it("keeps focus on a control that claims it as a healthy session replaces a keyb
   };
   const claim = withClaim(() => staticPage(() => connection));
   const app = render(claim.tree());
-  screen.getByRole("button", { name: "Retry reminders" }).focus();
+  screen.getByRole("button", { name: "Retry" }).focus();
   const user = userEvent.setup();
   await user.keyboard("{Enter}");
   connection = {
@@ -846,7 +932,7 @@ it("keeps focus on a control that claims it as a healthy session replaces a keyb
   await act(async () => {
     app.rerender(claim.tree());
   });
-  expect(screen.queryByRole("button", { name: "Retry reminders" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   expect(
     screen.getByRole("button", { name: "Newly opened control" }),
   ).toHaveFocus();
@@ -871,9 +957,9 @@ it("blocks competing row updates while saving and recovers after failure", async
     subscribe: () => () => {},
     complete,
   } as unknown as Reminders);
-  const checkbox = screen.getByRole("checkbox", { name: "Mark done: Ada" });
-  await user.click(checkbox);
-  expect(checkbox).toHaveAttribute("aria-disabled", "true");
+  const markDone = screen.getByRole("button", { name: "Mark done: Ada" });
+  await user.click(markDone);
+  expect(markDone).toBeDisabled();
   expect(screen.getByRole("button", { name: "Snooze: Ada" })).toBeDisabled();
   expect(
     screen.getByRole("button", { name: "More actions: Ada" }),
@@ -881,44 +967,240 @@ it("blocks competing row updates while saving and recovers after failure", async
   expect(complete).toHaveBeenCalledOnce();
   await act(async () => reject(new Error("offline")));
   expect(screen.getByRole("alert")).toHaveTextContent("could not be updated");
-  expect(checkbox).not.toHaveAttribute("aria-disabled", "true");
-  expect(checkbox).not.toBeChecked();
+  expect(markDone).toBeEnabled();
   complete.mockImplementationOnce(async () => {});
-  await user.click(checkbox);
+  await user.click(markDone);
   expect(complete).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("resets completion feedback when the settled write leaves the reminder pending", async () => {
-  const user = userEvent.setup();
-  let finish!: () => void;
-  const complete = vi.fn(
-    () =>
-      new Promise<void>((resolve) => {
-        finish = resolve;
-      }),
-  );
-  const state = {
+/** A saved message's record as the relay holds it. */
+const record = (
+  d: string,
+  status: Reminder["status"],
+  createdAt: number,
+  { message = d, notBefore }: { message?: string; notBefore?: number } = {},
+) =>
+  ({
+    id: `${d}@${createdAt}`,
+    pubkey: viewer,
+    kind: 30300,
+    created_at: createdAt,
+    tags: [
+      ["d", d],
+      ...(notBefore === undefined ? [] : [["not_before", String(notBefore)]]),
+    ],
+    content: JSON.stringify({
+      status,
+      target: {
+        eventId: `${message}-message`,
+        channelId: "c",
+        preview: message,
+        authorPubkey: "a",
+      },
+    }),
+    sig: "",
+  }) as unknown as RelayEvent;
+
+/** Saved on the real reminders store, with a relay that keeps the deletions
+ * it accepts. Undo's window runs on fake timers. */
+async function removable(history: RelayEvent[]) {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const deleted: string[] = [];
+  const refused = new Set<string>();
+  const model = createReminders({
+    viewer,
+    signal: new AbortController().signal,
+    host: {
+      decode: async (events) =>
+        events.map((e) => ({ eventId: e.id, content: JSON.parse(e.content) })),
+      sign: vi.fn(),
+      signDeletion: async ({ d, createdAt }) =>
+        ({
+          id: `delete ${d}`,
+          pubkey: viewer,
+          kind: 5,
+          created_at: createdAt,
+          tags: [
+            ["a", `30300:${viewer}:${d}`],
+            ["k", "30300"],
+          ],
+          content: "",
+          sig: "",
+        }) as unknown as RelayEvent,
+    },
+    query: async () => history,
+    publish: async (event) => {
+      const coordinate = event.tags.find(([name]) => name === "a")?.[1] ?? "";
+      const d = coordinate.slice(`30300:${viewer}:`.length);
+      if (refused.has(d)) throw new Error("refused");
+      deleted.push(d);
+    },
+  });
+  const connection = {
     status: "ready",
-    reminders: [reminder("follow up", "pending", 1, now + 600)],
+    scope: `https://community:${viewer}`,
+    viewer,
+    session: { reminders: model.capability, ...sessionParts },
   };
-  page({
-    snapshot: () => state,
-    subscribe: () => () => {},
-    complete,
-  } as unknown as Reminders);
-  const checkbox = screen.getByRole("checkbox", { name: "Mark done: Ada" });
-  await user.click(checkbox);
-  expect(checkbox).toBeChecked();
-  expect(checkbox).toHaveAttribute("aria-disabled", "true");
-  // A newer relay event can win without the completion promise rejecting.
-  await act(async () => finish());
-  expect(checkbox).not.toHaveAttribute("aria-disabled", "true");
-  expect(checkbox).not.toBeChecked();
-  expect(screen.queryByRole("alert")).toBeNull();
-  await user.click(checkbox);
-  expect(complete).toHaveBeenCalledTimes(2);
-  expect(checkbox).toBeChecked();
-  await act(async () => finish());
-  expect(checkbox).not.toBeChecked();
+  render(
+    <RemindersPage
+      relay={
+        {
+          snapshot: () => connection,
+          subscribe: () => () => {},
+        } as unknown as RelayData
+      }
+      navigator={{ open: vi.fn() } as unknown as Navigation}
+      clock={{ subscribe: () => () => {}, read: () => now }}
+    />,
+    { wrapper: ToastProvider },
+  );
+  await act(() => model.recover());
+  return {
+    /** Each item the relay deleted, in the order the deletions went out. */
+    deleted,
+    /** The relay turns down deleting these until `allow()`. */
+    refuse(...ids: string[]) {
+      for (const id of ids) refused.add(id);
+    },
+    allow: () => refused.clear(),
+    /** A later save from another device, delivered live. */
+    receive: (event: RelayEvent) =>
+      act(async () => {
+        model.receive([event]);
+        await vi.advanceTimersByTimeAsync(0);
+      }),
+  };
+}
+
+/** Lets Undo's window, and the paced deletions after it, run. */
+const elapse = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+const completedRows = () =>
+  within(screen.getByRole("region", { name: "Completed" })).getAllByRole(
+    "listitem",
+  );
+
+it("deletes every completed item, older copies too, and Undo brings them back", async () => {
+  const store = await removable([
+    record("open item", "pending", 1),
+    record("first", "done", 20),
+    // An older close of the same message: hidden behind the newer one.
+    record("first again", "cancelled", 10, { message: "first" }),
+    record("second", "cancelled", 30),
+  ]);
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  // Only Completed offers it.
+  expect(screen.queryByRole("button", { name: "Delete all" })).toBeNull();
+  await user.click(screen.getByRole("tab", { name: "Completed" }));
+  expect(completedRows()).toHaveLength(2);
+  await user.click(screen.getByRole("button", { name: "Delete all" }));
+  expect(screen.getByText("No completed items")).toBeVisible();
+  // The button leaves with the rows; the tab keeps focus.
+  expect(screen.getByRole("tab", { name: "Completed" })).toHaveFocus();
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Delete all" })).toBeNull(),
+  );
+  expect(await screen.findByText("Deleted 2 items")).toBeInTheDocument();
+  // Sonner's swipe handling needs pointer capture, which jsdom lacks.
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Undo", hidden: true }),
+  );
+  expect(completedRows()).toHaveLength(2);
+  expect(screen.getByRole("button", { name: "Delete all" })).toBeVisible();
+  // Undone, nothing is deleted when the window would have ended.
+  await elapse(60_000);
+  expect(store.deleted).toEqual([]);
+  // Left alone, the window's end deletes all three records.
+  await user.click(screen.getByRole("button", { name: "Delete all" }));
+  await elapse(30_000);
+  await waitFor(() =>
+    expect([...store.deleted].sort()).toEqual([
+      "first",
+      "first again",
+      "second",
+    ]),
+  );
+  expect(screen.getByText("No completed items")).toBeVisible();
+});
+
+it("deletes one completed row from its menu, and closes the toast when the window ends", async () => {
+  const store = await removable([
+    record("due", "pending", 1, { notBefore: now + 600 }),
+    record("first", "done", 20),
+    record("second", "done", 30),
+  ]);
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  // An open item has no Delete.
+  await user.click(screen.getByRole("button", { name: "More actions: Ada" }));
+  expect(
+    await screen.findByRole("menuitem", { name: "Dismiss" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+  await user.keyboard("{Escape}");
+  await user.click(screen.getByRole("tab", { name: "Completed" }));
+  const [newer] = completedRows();
+  if (!newer) throw new Error("Missing completed row");
+  await user.click(
+    within(newer).getByRole("button", { name: "More actions: Ada" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  expect(completedRows()).toHaveLength(1);
+  expect(await screen.findByText("Item deleted")).toBeInTheDocument();
+  // Within Undo's window, nothing has gone out.
+  await elapse(10_000);
+  expect(store.deleted).toEqual([]);
+  expect(screen.getByText("Item deleted")).toBeInTheDocument();
+  // The window's end, not the toast's own timer, sends it and closes the toast.
+  await elapse(5_000);
+  await waitFor(() => expect(store.deleted).toEqual(["second"]));
+  await waitFor(() =>
+    expect(screen.queryByText("Item deleted")).not.toBeInTheDocument(),
+  );
+  expect(completedRows()).toHaveLength(1);
+});
+
+it("sends the delete at once when its toast is closed", async () => {
+  const store = await removable([record("first", "done", 20)]);
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  await user.click(screen.getByRole("tab", { name: "Completed" }));
+  await user.click(screen.getByRole("button", { name: "Delete all" }));
+  expect(await screen.findByText("Deleted 1 item")).toBeInTheDocument();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Dismiss notification", hidden: true }),
+  );
+  // Sonner reports the close after it re-renders, well inside the window.
+  await elapse(1_000);
+  await waitFor(() => expect(store.deleted).toEqual(["first"]));
+});
+
+it("reports only the deletes that failed, and Try again skips items restored since", async () => {
+  const store = await removable([
+    record("first", "done", 20),
+    record("second", "done", 30),
+    record("third", "cancelled", 40),
+  ]);
+  const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+  store.refuse("first", "second");
+  await user.click(screen.getByRole("tab", { name: "Completed" }));
+  await user.click(screen.getByRole("button", { name: "Delete all" }));
+  // Another device restored one during the window, so it is kept.
+  await store.receive(record("third", "pending", 50));
+  await elapse(30_000);
+  expect(
+    await screen.findByText("Couldn't delete 2 items"),
+  ).toBeInTheDocument();
+  expect(store.deleted).toEqual([]);
+  expect(completedRows()).toHaveLength(2);
+  // Restored on another device before the retry.
+  await store.receive(record("second", "pending", 60));
+  store.allow();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Try again", hidden: true }),
+  );
+  // Without a new window, and only the item still completed.
+  await elapse(5_000);
+  await waitFor(() => expect(store.deleted).toEqual(["first"]));
+  expect(screen.getByText("No completed items")).toBeVisible();
 });

@@ -4,6 +4,7 @@ import {
   CircleNotchIcon,
   LinkIcon,
   RobotIcon,
+  XIcon,
 } from "../icons/index";
 import { useSyncExternalStore } from "react";
 
@@ -18,7 +19,7 @@ import { Avatar } from "./Avatar";
 import { PreviewCard } from "./PreviewCard";
 
 /**
- * A reference to a person, agent, channel, message, or link, shown inline in a
+ * A reference to a person, agent, group, channel, message, or link, shown inline in a
  * sentence. A resolved chip composes PreviewCard; `onActivate` is reserved for
  * a surface that owns an explicit persistent view.
  */
@@ -44,13 +45,14 @@ export function InlineChip({
   interactive = true,
   muted,
   onActivate,
+  onRemove,
 }: {
   address: ChipAddress;
   /** Scoped display data supplied by a host that already owns identity lookup. */
   face?: ChipFace;
   /** Optional host-owned distinction; never part of the address or authored name. */
   qualifier?:
-    | { text: string; accessibleLabel: string; reveal?: boolean }
+    | { text?: string; accessibleLabel: string; reveal?: boolean }
     | undefined;
   /**
    * An inert rendering for places where even a preview would compete with the
@@ -65,6 +67,12 @@ export function InlineChip({
   muted?: string | undefined;
   /** An explicit owner-provided action; previews never imply a deep-open. */
   onActivate?: (address: ChipAddress) => void;
+  /**
+   * An editable surface's remove action for a resolved, inert person, agent
+   * or group chip. Pointing at the chip swaps its leading artwork for an X; the X is
+   * pointer-only, since the surface's own keys (Backspace) already remove it.
+   */
+  onRemove?: ((address: ChipAddress) => void) | undefined;
 }) {
   const face = useChipFace(address, suppliedFace);
   const Icon = KIND_ICON[address.kind];
@@ -123,7 +131,7 @@ export function InlineChip({
         ) : null}
         {face.label}
       </span>
-      {qualifier ? (
+      {qualifier?.text ? (
         <span
           className="inline-chip-qualifier"
           data-reveal={qualifier.reveal || undefined}
@@ -149,7 +157,7 @@ export function InlineChip({
   // or open. A chip that invites an action and does nothing is worse than an
   // inert reference.
   if (!interactive || !face.resolved || face.loading) {
-    return (
+    const chip = (
       <span
         data-buzz-ui=""
         className="inline-chip"
@@ -161,6 +169,36 @@ export function InlineChip({
         role="img"
       >
         {content}
+      </span>
+    );
+    const removable =
+      !!onRemove &&
+      face.resolved &&
+      !face.loading &&
+      (address.kind === "person" ||
+        address.kind === "agent" ||
+        address.kind === "group");
+    if (!removable) return chip;
+    // The chip itself stays exactly as above: WebKit's native word motion
+    // stops at a chip with any other role. The X is its sibling, laid over
+    // the chip's leading artwork in a wrapper without a role of its own.
+    return (
+      <span className="inline-chip-removable">
+        {chip}
+        <button
+          type="button"
+          className="inline-chip-remove"
+          data-lead={avatar ? "avatar" : "sigil"}
+          // The avatar's own shape, so the fill reads as the avatar it replaces.
+          data-avatar-shape={address.kind === "person" ? "circle" : "squircle"}
+          tabIndex={-1}
+          aria-label={`Remove mention ${face.label}`}
+          // The editor keeps its focus, caret and selection.
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => onRemove(address)}
+        >
+          <XIcon aria-hidden="true" />
+        </button>
       </span>
     );
   }
@@ -200,5 +238,6 @@ function accessibleKind(kind: ChipKind): string {
   if (kind === "agent") return "Agent";
   if (kind === "message") return "Message";
   if (kind === "link") return "Link";
+  if (kind === "group") return "Team";
   return "Person";
 }

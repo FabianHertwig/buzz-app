@@ -7,10 +7,10 @@ import { detailsDisplaySetting } from "../features/messages/details-preference";
 import { followUpBehaviorSetting } from "../features/messages/follow-up-preference";
 import { rememberAgentsSetting } from "../features/messages/mention-preferences";
 import { smoothWheelSetting } from "../features/messages/smooth-wheel-preference";
+import { animateAvatarsSetting } from "../features/profiles/animate-avatars-preference";
 import { threadPlacementSetting } from "../features/messages/thread-preferences";
 import { messageSortSetting } from "../features/search/message-sort-preference";
 import { unreadFirstSetting } from "../features/search/unread-first-preference";
-import { workingPreviewSetting } from "../features/agents/working-preview-preference";
 import { namePreferenceSetting } from "../features/profiles/name-preference";
 import { clockSettings } from "../shared/clock-preference";
 import {
@@ -28,6 +28,7 @@ import { appearanceSettings } from "../shared/theme/settings";
 export const deviceSettings = (appearance: Appearance) =>
   createDeviceSettings([
     ...appearanceSettings(appearance),
+    animateAvatarsSetting,
     ...clockSettings,
     namePreferenceSetting,
     threadPlacementSetting,
@@ -40,7 +41,6 @@ export const deviceSettings = (appearance: Appearance) =>
     rememberAgentsSetting,
     unreadFirstSetting,
     messageSortSetting,
-    workingPreviewSetting,
   ]);
 
 /** The exact literal union of registered Buzz device setting keys. */

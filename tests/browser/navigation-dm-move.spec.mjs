@@ -14,7 +14,7 @@ test.use({
 // The browser boundary here is real menu focus/portal interaction plus signed,
 // encrypted sidebar preference persistence across a full page reload. Component
 // tests cover the placement state transitions without app startup.
-test("Move to… saves a DM in a workspace and restores it there after reload", async ({
+test("Move to saves a DM in a workspace and restores it there after reload", async ({
   page,
   app,
 }) => {
@@ -31,11 +31,8 @@ test("Move to… saves a DM in a workspace and restores it there after reload", 
   await expect(
     page.getByRole("menu", { name: "Actions for Alice Fixture" }),
   ).toBeVisible();
-  await page.screenshot({
-    path: test.info().outputPath("dm-move-row-menu.png"),
-  });
   const move = page.getByRole("menuitem", {
-    name: "Move to…",
+    name: "Move to",
     exact: true,
   });
   await move.focus();
@@ -45,13 +42,13 @@ test("Move to… saves a DM in a workspace and restores it there after reload", 
     exact: true,
   });
   await expect(destinations).toBeVisible();
+  // Its home section has no row, so nothing is filled yet.
   await expect(
-    destinations.getByRole("menuitemradio", {
-      name: "Direct messages",
-      exact: true,
-    }),
-  ).toHaveAttribute("aria-checked", "true");
-  await page.screenshot({ path: test.info().outputPath("dm-move-menu.png") });
+    destinations.getByRole("menuitemradio", { name: "Work", exact: true }),
+  ).toHaveAttribute("aria-checked", "false");
+  await expect(
+    destinations.getByRole("menuitemradio", { name: "Direct messages" }),
+  ).toHaveCount(0);
 
   const starSaved = page.waitForResponse((response) =>
     new URL(response.url()).pathname.endsWith("/sidebar-star"),
@@ -78,7 +75,7 @@ test("Move to… saves a DM in a workspace and restores it there after reload", 
   await expect(directMessages).toHaveCount(0);
 
   await work.click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…" }).focus();
+  await page.getByRole("menuitem", { name: "Move to" }).focus();
   await page.keyboard.press("ArrowRight");
   const returnDestinations = page.getByRole("menu", {
     name: "Move Alice Fixture to workspace",
@@ -92,7 +89,7 @@ test("Move to… saves a DM in a workspace and restores it there after reload", 
     new URL(response.url()).pathname.endsWith("/sidebar-assignment"),
   );
   await returnDestinations
-    .getByRole("menuitemradio", { name: "Direct messages", exact: true })
+    .getByRole("menuitem", { name: "Remove from Work", exact: true })
     .click();
   expect((await returnStarSaved).ok()).toBe(true);
   expect((await returnAssignmentSaved).ok()).toBe(true);

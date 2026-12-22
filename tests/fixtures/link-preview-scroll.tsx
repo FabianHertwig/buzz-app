@@ -106,7 +106,6 @@ const previews: PluginModule = {
       title: "Web page preview",
       matches: wantsCard,
       order: 100,
-      rail: true,
       component: (props) => <LinkPreview {...props} loader={loader} />,
     });
   },

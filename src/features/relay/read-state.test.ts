@@ -32,6 +32,7 @@ import {
 } from "./read-state-host";
 import { acceptReadStatePublish } from "./transport";
 import { PublishNotSent } from "./outbox";
+import { createTimingSamples } from "./timing-samples";
 import { ApiPaused } from "./http-admission";
 import vectors from "../../../tests/fixtures/read-state-vectors.json";
 
@@ -437,7 +438,8 @@ describe("durable read-state owner", () => {
         readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
       );
       now += elapsed;
-      const second = f.make({ now: () => now });
+      const publishTiming = createTimingSamples(true);
+      const second = f.make({ now: () => now, publishTiming });
       await second.ready;
       if (newerIntent) await second.read("room", 13, () => true);
       // Include marker refresh as well as explicit retry, like Retry sync.
@@ -464,6 +466,10 @@ describe("durable read-state owner", () => {
         revision,
         acceptedRevision: revision,
       });
+      // A refused retry that finds the original stored is no publish sample.
+      expect(publishTiming.samples()).toHaveLength(
+        originalStored && !newerIntent ? 0 : 1,
+      );
     },
   );
   it.each(["readback", "decode", "storage", "sign", "replacement-save"])(
@@ -4057,4 +4063,50 @@ it("replaying an admitted peer read after a restart keeps a local reminder", asy
   after.accept([peer]);
   await after.refresh();
   expect(f.journal()?.localUnread[key]).toBeDefined();
+});
+
+it("hasRemoteOnlyFrontier distinguishes peer-only frontiers from local reads", async () => {
+  const f = fixture(1000);
+  const peer = await signReadState(
+    {
+      slot: "a".repeat(32),
+      createdAt: 950,
+      blob: { v: 1, client_id: "peer", contexts: { room: 500 } },
+    },
+    f.key.secret,
+    950,
+  );
+  const reads = f.make();
+  await reads.ready;
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(false);
+
+  // Peer publishes a read frontier for "room": this install has no own read -> true.
+  reads.accept([peer]);
+  await reads.refresh();
+  expect(reads.state().frontiers.room).toBe(500);
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(true);
+
+  // Local install reads "room" at an equal or newer timestamp -> false.
+  await reads.readMessages(
+    [{ key: "room", timestamp: 500, channelId: "room" }],
+    undefined,
+    () => true,
+  );
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(false);
+
+  // Peer advances further ahead -> true again.
+  const newerPeer = await signReadState(
+    {
+      slot: "a".repeat(32),
+      createdAt: 960,
+      blob: { v: 1, client_id: "peer", contexts: { room: 600 } },
+    },
+    f.key.secret,
+    960,
+  );
+  reads.accept([newerPeer]);
+  await reads.refresh();
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(true);
+
+  reads.dispose();
 });

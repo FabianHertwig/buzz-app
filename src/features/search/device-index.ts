@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   SEARCH_KINDS,
   type SearchMessage,
+  searchChannelId,
   searchMessageFromEvent,
 } from "../../app/shell/useSearchMessages";
 import type { EventData } from "../relay/events";
@@ -149,10 +150,20 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
       for (const id of gone) indexed.delete(id);
       if (gone.size) corpus.remove((doc) => gone.has(doc.id));
       const added: FinderDoc[] = [];
+      // Access can change before the next notification.
+      const searchable = new Map<string, boolean>();
       for (const event of events) {
         if (indexed.has(event.id) || deleted(event)) continue;
+        const channelId = searchChannelId(event);
+        if (!channelId) continue;
+        let allowed = searchable.get(channelId);
+        if (allowed === undefined) {
+          allowed = deviceSearchable(session, channelId);
+          searchable.set(channelId, allowed);
+        }
+        if (!allowed) continue;
         const message = searchMessageFromEvent(session, event);
-        if (!message || !deviceSearchable(session, message.channelId)) continue;
+        if (!message) continue;
         indexed.set(message.id, { event, channelId: message.channelId });
         authors.set(message.authorId, authorOf(session, message.authorId));
         places.set(message.channelId, placeOf(session, message.channelId));
@@ -222,10 +233,13 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
       }, 1000);
     };
     const stopView = view.subscribe(observed);
-    const stopList = session.channels.subscribeList(() => {
-      evict();
-      relabel();
-    });
+    const stopList = session.channels.subscribeList(
+      () => {
+        evict();
+        relabel();
+      },
+      { traffic: false },
+    );
     const stopProfiles = session.profiles.subscribe(relabel);
     // Deletions made while the live connection was down may never arrive,
     // so a drop keeps only what the view still holds, as the session does.

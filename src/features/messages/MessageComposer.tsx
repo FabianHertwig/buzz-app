@@ -26,6 +26,7 @@ import {
 import { accentButtonStyle } from "../../shared/theme/accent";
 import { restoreChatLinks } from "./composer-chat-cards";
 import { pastedFiles } from "./composer-clipboard";
+import { readUnexposedClipboardImage } from "./native-clipboard-image";
 import { pastedMentionResolver } from "./pasted-mentions";
 import { chatLinkIds } from "./chat-cards";
 import { useConversationPresentation } from "../conversation/ConversationPresentation";
@@ -38,7 +39,11 @@ import { LayerAddressContext, layerInView } from "./view-layer";
 import { retireReplyTarget, threadDraftKey } from "./reply-target";
 import { useEffectEvent } from "react";
 import { useMessageEditScope } from "./MessageEditScope";
-import { selectNewestMessage } from "./message-selection";
+import {
+  messageListOf,
+  selectLastVisibleMessage,
+  selectNewestMessage,
+} from "./message-selection";
 import { useMessageDeletion } from "./MessageManagement";
 import { animate, useReducedMotion } from "motion/react";
 import {
@@ -48,6 +53,7 @@ import {
 import { writeClipboardText } from "../../shared/clipboard";
 import {
   AddressedAgentsContext,
+  ToolbarAgentsContext,
   SelectedMentionContext,
 } from "./selected-mention-context";
 import { DraftMentionRoster } from "./draft-mention-roster";
@@ -63,41 +69,58 @@ import {
 } from "./mention-admission";
 import { rememberMention } from "./mention-history";
 import {
+  MAX_QUIET,
+  QUIET_LIMIT,
+  quietPeople,
+  quietRefusal,
+} from "./quiet-mentions";
+import {
   composerChips,
   readComposerSnapshot,
   composerMarkdownContext,
   markdownRanges,
 } from "./composer-document";
 import { useMessageEdit, lastEditableMessage } from "./useMessageEdit";
-import { editMentionText, messageEditText } from "./message-edit";
+import {
+  editMentionText,
+  messageEditDraft,
+  messageEditText,
+} from "./message-edit";
 import { MEDIA_TARGET_TAG, type ChannelMessage } from "../relay/contracts";
 import { useListedChannel } from "../relay/listed-channel";
 import { FileDropOverlay } from "./FileDropOverlay";
 import { useFileDrop } from "./use-file-drop";
 import { Button } from "../../shared/design-system/ui/Button";
+import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { useBringAgents } from "./useBringAgents";
 import { useOutsideMentions } from "./useOutsideMentions";
 import { OutsideReferenceNotice } from "./OutsideReferenceNotice";
-import { ComposerRecoveryNotice } from "./ComposerRecoveryNotice";
+import {
+  ComposerRecoveryNotice,
+  HiddenConversationsNotice,
+} from "./ComposerRecoveryNotice";
 import { useOldAgentMentions } from "./useOldAgentMentions";
 import { useKnownAgentPubkeys } from "../agents/use-known";
 import { knownAgentPubkeys } from "../agents/known";
+import { latestOwnMessage } from "../relay/own-messages";
 import {
-  latestOwnMessage,
   rememberedMentions,
   seedAgents,
   seedEvidenceSettled,
   seedMentions,
 } from "./remembered-mentions";
-import { rememberAgentsPreference } from "./mention-preferences";
+import {
+  rememberAgentsPreference,
+  useRememberAgentsPreference,
+} from "./mention-preferences";
 import { useSendWithModEnterPreference } from "./send-key-preference";
 import { useEditWithUpArrowPreference } from "./edit-key-preference";
 import { matches } from "../shortcuts/bindings";
 import { isApplePlatform } from "../shortcuts/format";
-import { useChosenAgent } from "../solo/default-agent";
+import { firstAvailable, useStandingAgents } from "../solo/default-agent";
 import { soloAudience } from "../solo/recipients";
 import { agentUnavailable } from "../agents/choices";
 import { useAgentChoices } from "../agents/use-choices";
@@ -118,8 +141,13 @@ import {
 import { channelIcon } from "../channels/channel-icon";
 import { channelIconClass } from "../../shared/inline-reference";
 import { useVoiceCapture } from "./useVoiceCapture";
+import { registerPendingSave, useUnsavedEdits } from "./unsaved-edits";
 import { ComposerAttachments } from "./ComposerAttachments";
-import { ComposerLinkPreviews } from "./ComposerLinkPreviews";
+import {
+  ComposerLinkPreviews,
+  draftLinkSource,
+  useSettledLinks,
+} from "./ComposerLinkPreviews";
 import {
   attachmentDraft,
   MAX_ATTACHMENT_FILES,
@@ -134,6 +162,7 @@ import {
 } from "./background-upload";
 import { BackgroundUploadStatus } from "./BackgroundUploadStatus";
 import { splitPartition } from "../relay/partition";
+import { selectProfiles } from "../relay/profile-selection";
 import {
   attachmentMarkdown,
   imetaAttachments,
@@ -161,6 +190,8 @@ import {
   messageTokenTags,
   signMessageTokens,
 } from "./message-tokens";
+import { chipLabel } from "./composer-token";
+import { teamMentionTags } from "../relay/team-mentions";
 import type { RelaySession } from "../relay/session";
 import {
   conflictDraftKey,
@@ -180,11 +211,17 @@ import styles from "./Messages.module.css";
 import { messageViewKey } from "./view-key";
 import { isEmojiOnly, usesLargeEmojiPresentation } from "./emoji-size";
 import {
+  draftTeams,
+  withoutSpans,
   legacyFollowupDraft,
   MAX_DRAFT_GIFS,
   mentionBoundary,
   mentionDraft,
   editorMention,
+  draftAgentsKey,
+  authoredDraft,
+  draftRevision,
+  savedDraft,
   hasHumanMentionSelection,
   hostComposerProvenance,
   stageableGif,
@@ -200,10 +237,13 @@ import { ComposerLinkMenu } from "./ComposerLinkMenu";
 import { ComposerFormattingTools } from "./ComposerFormattingTools";
 import { useMarkdownAsTypedPreference } from "./markdown-input-preference";
 import { AgentsContext, useSessionState } from "../agents/react";
+import { currentTeam } from "../agents/current-team";
+import { visibleTeams } from "../agents/visible-teams";
 import { ComposerModels, type DraftPicks } from "./ComposerModels";
 import type { MentionPicks } from "../relay/messages";
 import type {
   ConversationExtensions,
+  ComposerRecipientSet,
   CompletionPending,
   CompletionQuery,
   CompletionResolution,
@@ -250,10 +290,11 @@ import {
 import {
   ComposerScheduledBar,
   requestScheduledEdit,
+  SchedulePopover,
   ScheduleSend,
+  sendTimePhrase,
   useScheduledEditRequest,
 } from "./ScheduleSend";
-import { formatDue } from "../../bundled/reminders/model";
 import { foldMessages } from "../relay/fold";
 import {
   ScheduleUnconfirmed,
@@ -302,6 +343,9 @@ type AcceptedDraft = {
   revision: string | null | undefined;
   retirementCursor: number | undefined;
   retiredByOwner?: boolean;
+  /** The accepted message, once published. A background send clears its
+   * draft first, so its cleanup may run before the id is known. */
+  sent?: string;
 };
 // Failed post-acceptance cleanup survives composer remounts within this session.
 // This is recovery evidence only, not another persistent draft inventory.
@@ -366,12 +410,33 @@ function wellFormedRecipient(
     !!name.trim()
   );
 }
+/** Toolbar agents without the suggested ones known to be outside the chat. */
+function presentAgents(
+  agents: readonly MentionRecipient[],
+  members: readonly string[] | undefined,
+) {
+  return members && agents.some((agent) => agent.automatic)
+    ? agents.filter(
+        (agent) => !agent.automatic || members.includes(agent.pubkey),
+      )
+    : agents;
+}
 /** Why a pending mention returned to prose, as the send it held tells it. */
 const pendingRefusals = {
   unresolved: "could not be confirmed as one person or agent",
   unavailable: "could not be tagged here",
   limit: "could not be tagged: a message can tag at most 32 recipients",
   length: "could not be tagged: the message would be too long",
+  quietLimit: `could not be named: ${QUIET_LIMIT.charAt(0).toLowerCase()}${QUIET_LIMIT.slice(1)}`,
+  // Several names joined in one sentence take the plural verb.
+  quietPartner: {
+    one: "already gets every message in this DM, so you can't name them without notifying them",
+    many: "already get every message in this DM, so you can't name them without notifying them",
+  },
+  quietNotified: {
+    one: "is already one of the agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first",
+    many: "are already agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first",
+  },
 } as const;
 type PendingRefusal = { name: string; reason: keyof typeof pendingRefusals };
 function subscribeRecovery(
@@ -435,8 +500,10 @@ export type MessageComposerProps = {
   onCommand?:
     | ((command: string, signal: AbortSignal) => boolean | Promise<boolean>)
     | undefined;
-  /** Inbox may retire only after saving the replacement or confirming no draft remains. */
-  onDraftSaved?: (() => void) | undefined;
+  /** Inbox may retire only after saving the replacement or confirming no
+   * draft remains. Receives the id of the send the cleanup followed, if it
+   * was published by then: a background send is cleaned up before it is. */
+  onDraftSaved?: ((sent: string | undefined) => void) | undefined;
   /** Before a focused form detaches, its host can hand focus to retained content. */
   onFocusedRemoval?: (() => void) | undefined;
   /** Threads supply their own retained rows; channels use the shared window. */
@@ -446,12 +513,16 @@ export type MessageComposerProps = {
     | undefined;
   canOpenLink?: ((target: string) => boolean) | undefined;
   threadRootId?: string;
+  allowChannelBroadcast?: boolean;
   /** Physical source thread when threadRootId is a task anchor. */
   sourceRootId?: string | undefined;
   /** The viewer's latest message in this thread, once the thread has loaded.
    * An empty thread composer starts with the agents it notified (see
-   * seedMentions); other composers read their own channel window. */
-  threadSeed?: Pick<ChannelMessage, "id" | "mentions"> | undefined;
+   * seedMentions); other composers read their own channel window. `standIn`
+   * marks a seed that isn't the viewer's message: the only agent writing here. */
+  threadSeed?:
+    | (Pick<ChannelMessage, "id" | "mentions"> & { standIn?: true })
+    | undefined;
   replyParentId?: string | undefined;
   /** Bind a timecoded reply to the selected gallery attachment. */
   mediaTargetUrl?: string | undefined;
@@ -486,6 +557,8 @@ export type MessageComposerProps = {
     sendButton?: false;
     /** Below the composer's own limit when the host's payload is smaller. */
     maxLength?: number;
+    /** Hears while a send prepares, before it submits. */
+    onPending?: (pending: boolean) => void;
     /** `addressed`: the toolbar's agents, when they are held apart from the text. */
     submit: (
       draft: MentionDraft,
@@ -565,6 +638,7 @@ function TargetComposer({
                 props.sourceRootId,
               )
             : `draft:${props.channelId}`,
+          mentionChannel(props.session, props.channelId)?.members,
         )
       )
         setCarried(release);
@@ -608,7 +682,7 @@ type OwnedComposerProps = MessageComposerProps & {
   /** The workspace's held slot, which only this editor may read. */
   heldSlot?: string | undefined;
   /** The workspace's `composerDefault`, when this is its main composer. */
-  workspaceDefault?: string | undefined;
+  workspaceDefault?: string | ComposerRecipientSet | undefined;
 };
 function PersonalComposer(props: OwnedComposerProps) {
   const { session, channelId, submission, agentFilter } = props;
@@ -682,8 +756,15 @@ function PersonalComposer(props: OwnedComposerProps) {
   );
 }
 
+/** Who a draft tags, in any order. */
+function taggedKey(recipients: readonly MentionRecipient[]) {
+  return [...new Set(recipients.map((person) => person.pubkey))]
+    .sort()
+    .join(",");
+}
+
 function routedKey(agents: readonly MentionRecipient[]) {
-  return agents.map((agent) => agent.pubkey).join(",");
+  return JSON.stringify(agents.map(({ pubkey, name }) => ({ pubkey, name })));
 }
 
 /** No text, mention, chat card or GIF: nothing the user has put in yet. */
@@ -691,6 +772,7 @@ function untouchedDraft(draft: MentionDraft) {
   return (
     !draft.text &&
     !draft.recipients.length &&
+    !draft.quiet?.length &&
     !draft.chatCards?.length &&
     !draft.gifs?.length &&
     !draft.forward
@@ -733,6 +815,7 @@ function Composer({
   onOpenLink,
   canOpenLink,
   threadRootId,
+  allowChannelBroadcast,
   sourceRootId,
   threadSeed: historySeed,
   replyParentId,
@@ -773,6 +856,7 @@ function Composer({
     soloConversation,
   );
   const disabled = requestedDisabled || readOnly;
+  const [alsoSendToChannel, setAlsoSendToChannel] = useState(false);
   // A held page still takes typing; nothing sends until it confirms where.
   const hold = useReplyHold();
   const replyHeld = hold.held;
@@ -780,6 +864,8 @@ function Composer({
   const sendHeld = useRef(replyHeld);
   sendHeld.current = replyHeld;
   const [sending, setSending] = useState(false);
+  const onPending = submission?.onPending;
+  useEffect(() => onPending?.(sending), [onPending, sending]);
   const sendAttempt = useRef<AbortController | null>(null);
   useLayoutEffect(() => () => sendAttempt.current?.abort(), []);
   useLayoutEffect(() => {
@@ -810,7 +896,8 @@ function Composer({
       live.current = false;
     };
   }, []);
-  const mentionRoster = useContext(DraftMentionRoster)?.recipients;
+  const draftRoster = useContext(DraftMentionRoster);
+  const mentionRoster = draftRoster?.recipients;
   const fixedDm = useContext(FixedDirectMessage);
   // A pending mention settles after later renders; admit it against the roster then.
   const currentRoster = useRef(mentionRoster);
@@ -850,7 +937,7 @@ function Composer({
     !pageDefaultMention &&
     (!!workspaceDefaults || !threadRootId) &&
     !submission;
-  const pluginDefault = usePluginComposerDefault(
+  const defaultSelection = usePluginComposerDefault(
     composerDefaults,
     session,
     channelId,
@@ -858,6 +945,14 @@ function Composer({
     agentChoices,
     mentionRoster,
   );
+  const recipientSet =
+    defaultSelection && defaultSelection.kind !== "single"
+      ? defaultSelection
+      : undefined;
+  const pluginDefault =
+    defaultSelection?.kind === "single"
+      ? defaultSelection.recipients[0]
+      : undefined;
   const defaultMention = pageDefaultMention ?? pluginDefault;
   // Once that default can be tagged, it stands in for the thread's history
   // seed, as it does for the channel window's.
@@ -950,7 +1045,7 @@ function Composer({
         pending.draft === draftAtRevision.current
           ? revision.current
           : undefined;
-      const raw = saved ?? JSON.stringify(pending.draft);
+      const raw = saved ?? draftRevision(pending.draft);
       const cursor =
         saved == null
           ? draftRetirementCursor(scope, draftKey)
@@ -978,7 +1073,7 @@ function Composer({
     operation: Parameters<typeof traceDraft>[2],
     expected: string | null | undefined,
     current: string | null | undefined,
-    next = JSON.stringify(valueRef.current),
+    next = draftRevision(valueRef.current),
   ) {
     traceDraft(scope, draftKey, operation, diagnosticEditor, {
       expected,
@@ -1014,7 +1109,7 @@ function Composer({
     if (
       !conflictDraft.current &&
       (viewRevision(scope, draftKey) !== null ||
-        JSON.stringify(draft) !== revision.current)
+        draftRevision(draft) !== revision.current)
     ) {
       conflictDraft.current = { draft };
       flushConflict();
@@ -1029,13 +1124,36 @@ function Composer({
   // thread's message; the other composers read their channel window. The
   // seed is this mount's initial draft, not an editor reset: a StrictMode
   // remount between effects would undo one.
-  const seedsFromWindow = !submission && !threadRootId && !defaultMention;
+  const seedsFromWindow =
+    !submission &&
+    !threadRootId &&
+    !defaultMention &&
+    (!recipientSet || recipientSet.kind === "latest-message");
+  // A plugin asked for the viewer's latest message: look it up when the loaded
+  // messages hold none of theirs. Buzz's own suggestion reads only those.
+  const rememberAgentHistory = useRememberAgentsPreference();
+  const looksUpLatest =
+    recipientSet?.kind === "latest-message" &&
+    rememberAgentHistory &&
+    !!session.channels.latestOwn;
   const windowSeed = () => {
+    if (looksUpLatest) {
+      const own = session.channels.latestOwn?.(channelId);
+      return typeof own === "object" ? own : undefined;
+    }
     const window = session.channels.window?.(channelId);
     return window?.status === "ready" && session.viewer
       ? latestOwnMessage(session.viewer, window.rows)
       : undefined;
   };
+  const subscribeSeed = useCallback(
+    (listener: () => void) =>
+      (looksUpLatest
+        ? session.channels.subscribeLatestOwn
+        : session.channels.subscribeWindow)?.(channelId, listener) ??
+      noSubscription(),
+    [looksUpLatest, session.channels, channelId],
+  );
   const seedKey = (source: Pick<ChannelMessage, "id">) =>
     `${draftKey}\n${source.id}`;
   const [initial] = useState(() => {
@@ -1057,7 +1175,7 @@ function Composer({
       (seedsFromWindow && !(ownSoloConversation && agentsOnly && !withPeople)
         ? windowSeed()
         : undefined);
-    if (!source || submission || !untouchedDraft(saved))
+    if (!source || submission || recipientSet || !untouchedDraft(saved))
       return { value: saved, applied: undefined, automatic: false };
     // A seed from settled evidence is final; one taken while agent evidence
     // is partial stays provisional, replaced as names resolve (see the seed
@@ -1120,16 +1238,13 @@ function Composer({
   const seeking =
     seedsFromWindow &&
     presented &&
-    ((!value.recipients.length && !value.text.trim()) ||
+    ((!value.recipients.length && !value.quiet?.length && !value.text.trim()) ||
       (automaticTag.current !== undefined &&
         automaticTag.current === JSON.stringify(value)));
   const subscribeRows = useCallback(
     (listener: () => void) =>
-      seeking
-        ? (session.channels.subscribeWindow?.(channelId, listener) ??
-          noSubscription())
-        : noSubscription(),
-    [seeking, session.channels, channelId],
+      seeking ? subscribeSeed(listener) : noSubscription(),
+    [seeking, subscribeSeed],
   );
   const windowSource = useSyncExternalStore(subscribeRows, () =>
     seeking ? windowSeed() : undefined,
@@ -1201,6 +1316,8 @@ function Composer({
     setPicksSnapshot(snapshot);
   }, []);
   const unsavedDraft = useRef(false);
+  /** Whether this submission composer's latest text failed to save. */
+  const [submissionUnsaved, setSubmissionUnsaved] = useState(false);
   const unsavedPicks = useRef(
     new Map<
       string,
@@ -1355,7 +1472,14 @@ function Composer({
   // Solo, alone with agents: the toolbar holds who hears the message unless
   // its text opens with a tag, and keeps at least one agent unless a tag
   // addresses the draft.
-  const [routed, setRouted] = useState<readonly MentionRecipient[]>([]);
+  const [route, setRouted] = useState<readonly MentionRecipient[]>([]);
+  // A set's suggestion (`automatic`) counts only while it is in the chat:
+  // sending adds an absent agent, which takes the viewer's own pick.
+  const chatMembers = mentionChannel(session, channelId)?.members;
+  const routed = useMemo(
+    () => presentAgents(route, chatMembers),
+    [route, chatMembers],
+  );
   // Removing the toolbar's last agent while tags address the draft sets the
   // remembered agents aside for it: the main agent stands in if the tags go.
   const [replacedKey, setReplacedKey] = useState<string>();
@@ -1403,14 +1527,14 @@ function Composer({
           ]),
         ]
       : pubkeys;
-  // Read at send time, as `addressed` is rendered. A reference addresses
-  // nobody, so it goes along with whoever the message is for.
-  const sendRecipients = () => {
-    const { text, recipients: typed } = valueRef.current;
-    return routing
+  /** Who a draft's send is for. A reference addresses nobody, so it goes
+   * along with whoever the message is for. */
+  const audienceOf = ({ text, recipients: typed }: MentionDraft) =>
+    routing
       ? soloAudience(text, typed, routed, (key) => !referenced(key)).recipients
       : typed;
-  };
+  // Read at send time, as `addressed` is rendered.
+  const sendRecipients = () => audienceOf(valueRef.current);
   const compactingNow = (
     recipients = sendRecipients().map((item) => item.pubkey),
   ) =>
@@ -1572,6 +1696,12 @@ function Composer({
   const [linkEdit, setLinkEdit] = useState<ComposerLinkEdit | null>(null);
   if (!active && linkEdit) setLinkEdit(null);
   const { enabled: markdownAsTyped } = useMarkdownAsTypedPreference();
+  // Editing reopens a message as typed: formatted, unless typed Markdown stays
+  // source text on this device.
+  const editDraft = (body: string) =>
+    markdownAsTyped
+      ? mentionDraft(body)
+      : messageEditDraft(body, submission?.maxLength ?? 16000);
   const [activeFormats, setActiveFormats] = useState<readonly ComposerFormat[]>(
     [],
   );
@@ -1599,6 +1729,10 @@ function Composer({
   }, [presented, flushDraft]);
   useLayoutEffect(() => {
     const unregister = registerDraftSave(recoveryKey, flushDraft);
+    const unregisterPending = registerPendingSave(() => {
+      const result = flushDraft();
+      return result === "failed" || result === "changed";
+    });
     const hide = () => {
       if (document.visibilityState === "hidden") flushDraft();
     };
@@ -1609,6 +1743,7 @@ function Composer({
       document.removeEventListener("visibilitychange", hide);
       window.removeEventListener("pagehide", unload);
       unregister();
+      unregisterPending();
       flushDraft();
     };
   }, [flushDraft, recoveryKey]);
@@ -1616,6 +1751,8 @@ function Composer({
   const saveDraft = (
     next: MentionDraft,
     source: "action" | "editor" | "prefill" = "action",
+    /** What to save when it isn't what shows. */
+    saved?: MentionDraft,
   ) => {
     const { chatCards, forward, gifs } = valueRef.current;
     if (chatCards || forward !== undefined || gifs)
@@ -1636,30 +1773,32 @@ function Composer({
     valueRef.current = next;
     updateDraft(next);
     if (source === "prefill" || editing.target || replacingRef.current) return;
+    const stored = saved ?? next;
 
     if (submission) {
       // Submission recovery checks the durable prompt before restoring a
       // rejected send. It must see newer edits made in another window.
-      unsavedDraft.current = !writeView(scope, draftKey, next);
+      unsavedDraft.current = !writeView(scope, draftKey, savedDraft(stored));
+      setSubmissionUnsaved(unsavedDraft.current);
       submission.unsaved?.(
         unsavedDraft.current || unsavedPicks.current.size > 0,
       );
-      submission.onDraftChange?.(next);
+      submission.onDraftChange?.(stored);
       return;
     }
     cancelDraftSave();
     dirty.current = true;
     edited.current = true;
-    if (conflictDraft.current) conflictDraft.current.draft = next;
-    else if (conflict && !accepted) reportConflict(next);
+    if (conflictDraft.current) conflictDraft.current.draft = stored;
+    else if (conflict && !accepted) reportConflict(stored);
     if (conflict || conflictDraft.current || accepted) return;
     if (source === "editor")
       pendingDraftSave.current = {
         timer: setTimeout(flushDraft, 300),
-        draft: next,
-        save: () => persist(next),
+        draft: stored,
+        save: () => persist(stored),
       };
-    else persist(next);
+    else persist(stored);
   };
   function persist(
     next: MentionDraft,
@@ -1669,7 +1808,7 @@ function Composer({
     const currentPurgeToken = viewScopePurgeToken(scope);
     if (currentPurgeToken !== undefined && currentPurgeToken !== purgeToken)
       return "changed";
-    const serialized = JSON.stringify(next);
+    const serialized = draftRevision(next);
     const current = viewRevision(scope, draftKey);
     diagnose("persist", expected, current, serialized);
     if (acceptedDraft?.retiredByOwner && current === undefined) {
@@ -1723,6 +1862,7 @@ function Composer({
   }
   const [error, setError] = useState<string>();
   const [pasteTooLong, setPasteTooLong] = useState(false);
+  const [pendingImagePastes, setPendingImagePastes] = useState(0);
   const [attachmentError, setAttachmentError] =
     useState<Readonly<{ title: string; description: string }>>();
   /** Nothing was attached, for this one reason. */
@@ -1758,6 +1898,9 @@ function Composer({
   }>();
   const replacingRef = useRef(replacing);
   replacingRef.current = replacing;
+  /** The banner's send time, which opens the picker to change it. */
+  const [replacingTime, setReplacingTime] = useState<HTMLElement | null>(null);
+  const [retiming, setRetiming] = useState(false);
   const closeScheduledEdit = () => {
     replacingRef.current = undefined;
     setReplacing(undefined);
@@ -1778,7 +1921,7 @@ function Composer({
     (threadRootId
       ? []
       : (session.channels.window?.(channelId).rows ?? [])
-    ).filter((row) => !row.threadRootId);
+    ).filter((row) => !row.threadRootId || row.channelBroadcast);
   // A member not yet known to be an agent (say, an unloaded profile) is a
   // person: routing stays off and mentions in the text decide.
   const routing =
@@ -1816,6 +1959,27 @@ function Composer({
       : value.recipients.filter((person) => referenced(person.pubkey));
   const outsidePlace =
     place?.channelType === "dm" ? "DM" : solo ? "chat" : "channel";
+  /** Recipients the draft sends as references, so it names them without
+   * notifying them. */
+  const mutedRecipients =
+    outsidePlace !== "channel"
+      ? [
+          ...namedOnly.map((person) => person.pubkey),
+          ...(editing.target || submission ? [] : outside.muted),
+        ]
+      : editing.target || submission
+        ? undefined
+        : outside.muted;
+  /** Who the message notifies, so the draft draws their names as the sent
+   * message will: an edit keeps the recipients it was sent with, and a draft
+   * notifies whoever its send is for but the muted ones. */
+  const notified = editing.target
+    ? "mentions" in editing.target
+      ? editing.target.mentions
+      : []
+    : audienceOf(value)
+        .map((person) => person.pubkey)
+        .filter((key) => !mutedRecipients?.includes(key));
   const named = routing
     ? recipients.filter((person) => !referenced(person.pubkey))
     : recipients;
@@ -1841,12 +2005,18 @@ function Composer({
   const compacting = sessionState === "compacting";
   // An explicit pick stays with its draft across remounts. Saved chats clear
   // it on send and then seed from history; SoloDraft consumes it when a new
-  // chat starts.
-  const pillKey = `${draftKey}:agents`;
+  // chat starts. Only a pick is saved: a set's agents are worked out again when
+  // the draft reopens, for the chat's members and the answer of that moment.
+  const pillKey = draftAgentsKey(draftKey);
   const keepPick = (people: readonly MentionRecipient[] | null) => {
     writeView(scope, pillKey, people?.length ? people : null);
   };
-  const choose = (people: readonly MentionRecipient[]) => {
+  const holdsContent = () =>
+    !untouchedDraft(valueRef.current) ||
+    attachments.store.snapshot().length > 0;
+  const choose = (picked: readonly MentionRecipient[]) => {
+    // Editing a suggestion makes what is left the viewer's own.
+    const people = picked.map(({ automatic: _automatic, ...person }) => person);
     seededRoute.current = undefined;
     setReplacedKey(undefined);
     setRouted(people);
@@ -2252,7 +2422,22 @@ function Composer({
       });
     }
   }
+  const attachCurrentFiles = useRef(attachFiles);
+  attachCurrentFiles.current = attachFiles;
   const outbox = session.outbox;
+  const canBroadcast =
+    allowChannelBroadcast &&
+    !replyParentId &&
+    !replyHeld &&
+    !disabled &&
+    !editing.target &&
+    !replacing &&
+    !value.forward &&
+    outbox?.supports(9);
+  const emptyDraft = untouchedDraft(value) && !sentFiles.length;
+  useLayoutEffect(() => {
+    if (!canBroadcast || !presented || emptyDraft) setAlsoSendToChannel(false);
+  }, [canBroadcast, presented, emptyDraft]);
   const emojiCatalog = useSyncExternalStore(
     session.emoji.subscribe,
     session.emoji.snapshot,
@@ -2286,9 +2471,12 @@ function Composer({
     savedCursor.current = draftRetirementCursor(scope, draftKey);
     dirty.current = false;
     edited.current = false;
+    // A replacement from storage is not this editor's automatic prefill.
+    automaticTag.current = undefined;
     valueRef.current = next;
     updateDraft(next);
     input.current?.reset(next);
+    setAlsoSendToChannel(false);
     // A replaced draft keeps none of the outside-mention switches.
     outside.reset();
     completion.invalidate();
@@ -2346,7 +2534,7 @@ function Composer({
         if (current !== undefined) {
           setAccepted(undefined);
           loadSaved(current);
-          if (!stickyPicks && restored && current === JSON.stringify(restored))
+          if (!stickyPicks && restored && current === draftRevision(restored))
             setPicks(recoveredPicks ?? {});
         }
         return;
@@ -2358,7 +2546,7 @@ function Composer({
         return;
       }
       diagnose("reconcile", revision.current, current);
-      const recovering = !!restored && current === JSON.stringify(restored);
+      const recovering = !!restored && current === draftRevision(restored);
       if (current === revision.current) {
         // The storage listener usually loads the recovered revision before
         // its notification arrives.
@@ -2392,7 +2580,7 @@ function Composer({
       ) {
         const pending = cancelDraftSave();
         // Two windows can independently arrive at the same draft before saving.
-        if (pending && current === JSON.stringify(pending.draft)) {
+        if (pending && current === draftRevision(pending.draft)) {
           revision.current = current;
           draftAtRevision.current = pending.draft;
           savedCursor.current = draftRetirementCursor(scope, draftKey);
@@ -2407,6 +2595,12 @@ function Composer({
     },
   );
   const editingDraft = !!editing.target || !!replacing;
+  // Only this editor holds an open edit of a sent or scheduled message (its
+  // text and new files skip the saved draft) until Save or Cancel, and the
+  // edits a failed save or a conflict keeps here.
+  useUnsavedEdits(
+    editingDraft || storageFailed || conflict || submissionUnsaved,
+  );
   const deferredRecovery = useRef<RecoveredSend | undefined>(undefined);
   const wasEditing = useRef(false);
   useEffect(() => {
@@ -2456,7 +2650,7 @@ function Composer({
     // to a replacement written while the composer was away.
     const missed = missedRecovery.get(session)?.get(recoveryKey);
     if (missed) {
-      if (viewRevision(scope, draftKey) === JSON.stringify(missed.draft))
+      if (viewRevision(scope, draftKey) === draftRevision(missed.draft))
         receiveRecovery(missed);
       else takeMissedRecovery(session, recoveryKey);
     }
@@ -2500,11 +2694,11 @@ function Composer({
     }
     dirty.current = false;
     edited.current = false;
-    onDraftSaved?.();
+    onDraftSaved?.(pending.sent);
   }
   useEffect(() => {
-    if (outbox?.supports(9)) void session.emoji.ensure();
-  }, [session, outbox]);
+    if (!replyHeld && outbox?.supports(9)) void session.emoji.ensure();
+  }, [session, outbox, replyHeld]);
   useLayoutEffect(() => {
     // Delivery closes while the input is still disabled. Focus only after React
     // has committed the restored, editable draft; preserve its saved selection.
@@ -2550,9 +2744,7 @@ function Composer({
       value: valueRef.current,
       restore: input.current.checkpoint(),
     };
-    const next = mentionDraft(
-      editing.start(current, (body) => composerMarkdown(mentionDraft(body))),
-    );
+    const next = editing.start(current, editDraft);
     valueRef.current = next;
     updateDraft(next);
     input.current.reset(next);
@@ -2594,7 +2786,7 @@ function Composer({
         saveDraft: lease.save,
         cancelDraft: lease.cancel,
       });
-      const next = mentionDraft(body);
+      const next = editDraft(body);
       valueRef.current = next;
       updateDraft(next);
       input.current.reset(next);
@@ -2665,7 +2857,7 @@ function Composer({
         : text.endsWith(`\n\n${links}`)
           ? text.slice(0, -links.length - 2)
           : undefined;
-    const next = mentionDraft(caption ?? text);
+    const next = editDraft(caption ?? text);
     const at = item.sendAt ?? Math.floor(Date.now() / 1000);
     const kept = (name: string, marker?: string) =>
       item.message?.tags.find(
@@ -2740,24 +2932,37 @@ function Composer({
       recipient = undefined;
       terminator = undefined;
     }
-    if (recipient && !admits()(recipient.pubkey)) {
+    // A quiet name is a reference: anyone may be named, no one is notified.
+    if (
+      recipient?.quiet &&
+      quietPeople([...(valueRef.current.quiet ?? []), recipient]) > MAX_QUIET
+    ) {
+      setError(QUIET_LIMIT);
+      return false;
+    }
+    if (recipient && !recipient.quiet && !admits()(recipient.pubkey)) {
       setError(
         "This recipient is no longer available. Remove it or refresh choices.",
       );
       return false;
     }
-    if (recipient && valueRef.current.recipients.length >= 32) {
+    if (
+      recipient &&
+      !recipient.quiet &&
+      valueRef.current.recipients.length >= 32
+    ) {
       setError("Choose at most 32 recipients");
       return false;
     }
     completion.invalidate();
-    const selected = recipient && editorMention(recipient);
+    const selected = recipient && draftMention(recipient);
     const inserted = field.insertText(text, selected, range, terminator, focus);
     if (!inserted) {
       setError("Message is too long to insert text");
       return false;
     }
-    if (recipient) rememberMention(session, channelId, recipient.pubkey);
+    if (recipient && !recipient.quiet)
+      rememberMention(session, channelId, recipient.pubkey);
     setError(undefined);
     return inserted;
   }
@@ -2840,12 +3045,20 @@ function Composer({
       {
         resolve: CompletionPending["resolve"];
         explicit?: true;
+        /** Typed `@.Name`: settles as a name given without notifying. */
+        quiet?: true;
         controller?: AbortController | undefined;
         /** Settles with the typed name and why when the chip returned to prose. */
         settled?: Promise<PendingRefusal | undefined> | undefined;
       }
     >(),
   );
+  // Whom the `@.` chooser leaves out besides you, since the send notifies
+  // them anyway: a one-to-one DM's other member and the toolbar's agents.
+  const quietExcluded = useRef<{
+    partner?: string | undefined;
+    toolbar: readonly string[];
+  }>({ toolbar: [] });
   function settlePendingMention(
     id: string,
     recipient: MentionRecipient | null,
@@ -2854,24 +3067,43 @@ function Composer({
     const entry = pendingMentions.current.get(id);
     if (!entry || signal.aborted) return;
     // Exactly what Tab would have inserted: well formed (the resolution is a
-    // provider's answer), admitted now, within the cap.
+    // provider's answer), admitted now, within the cap. A quiet name adds and
+    // notifies no one, so only its own cap applies, and never to you.
+    const quiet = valueRef.current.quiet ?? [];
     const reason: PendingRefusal["reason"] | undefined = !wellFormedRecipient(
       recipient,
     )
       ? "unresolved"
-      : !admits()(recipient.pubkey)
-        ? "unavailable"
-        : valueRef.current.recipients.length >= 32
-          ? "limit"
-          : undefined;
+      : entry.quiet
+        ? recipient.pubkey === session.viewer
+          ? "unresolved"
+          : recipient.pubkey === quietExcluded.current.partner
+            ? "quietPartner"
+            : quietExcluded.current.toolbar.includes(recipient.pubkey)
+              ? "quietNotified"
+              : !quiet.some((person) => person.pubkey === recipient.pubkey) &&
+                  quietPeople(quiet) >= MAX_QUIET
+                ? "quietLimit"
+                : undefined
+        : !admits()(recipient.pubkey)
+          ? "unavailable"
+          : valueRef.current.recipients.length >= 32
+            ? "limit"
+            : undefined;
     const accepted =
       recipient && !reason
-        ? {
-            pubkey: recipient.pubkey,
-            name: recipient.name,
-            ...(entry.explicit ? { explicit: true as const } : {}),
-            ...(recipient.agent === true ? { agent: true as const } : {}),
-          }
+        ? entry.quiet
+          ? {
+              pubkey: recipient.pubkey,
+              name: recipient.name,
+              quiet: true as const,
+            }
+          : {
+              pubkey: recipient.pubkey,
+              name: recipient.name,
+              ...(entry.explicit ? { explicit: true as const } : {}),
+              ...(recipient.agent === true ? { agent: true as const } : {}),
+            }
         : null;
     const name = valueRef.current.pending?.find((chip) => chip.id === id)?.name;
     // Held through an IME composition, the outcome is a promise: the chip is
@@ -2898,8 +3130,15 @@ function Composer({
       return;
     }
     pendingMentions.current.delete(id);
+    // Mention history never sees a quiet name.
+    if (
+      accepted?.quiet &&
+      valueRef.current.quiet?.some((p) => p.pubkey === accepted.pubkey)
+    )
+      return;
     if (
       accepted &&
+      !accepted.quiet &&
       valueRef.current.recipients.some((p) => p.pubkey === accepted.pubkey)
     ) {
       rememberMention(session, channelId, accepted.pubkey);
@@ -2910,7 +3149,13 @@ function Composer({
       name,
       reason:
         reason ??
-        (valueRef.current.recipients.length >= 32 ? "limit" : "length"),
+        (accepted?.quiet
+          ? quietPeople(valueRef.current.quiet) >= MAX_QUIET
+            ? "quietLimit"
+            : "length"
+          : valueRef.current.recipients.length >= 32
+            ? "limit"
+            : "length"),
     };
   }
   function resolvePendingMention(id: string) {
@@ -3049,6 +3294,8 @@ function Composer({
     for (const tag of [...before.recipients].sort(
       (a, b) => a.start - b.start,
     )) {
+      // A team's members share its span.
+      if (tag.end === start && tag.team !== undefined) continue;
       if (tag.start !== start || !/[ \t]/.test(before.text[tag.end] ?? ""))
         break;
       start = tag.end;
@@ -3068,6 +3315,8 @@ function Composer({
   function insertMentions(
     recipients: readonly MentionRecipient[],
     range?: CompletionQuery,
+    /** A saved team's name: the members go in as one chip for it. */
+    team?: string,
   ) {
     if (
       !Array.isArray(recipients) ||
@@ -3114,14 +3363,20 @@ function Composer({
       );
       return false;
     }
-    const text = unique.map((person) => `@${person.name} `).join("");
+    // A name no chip can hold leaves one chip per member.
+    const name = chipLabel(team) ? team : undefined;
+    const text =
+      name === undefined
+        ? unique.map((person) => `@${person.name} `).join("")
+        : `@${name} `;
+    const chips = name === undefined ? unique : { name, members: unique };
     if (
       !(solo && !range
         ? keepProseCaret(
             (at) =>
-              !!input.current?.insertText(text, unique, at, undefined, false),
+              !!input.current?.insertText(text, chips, at, undefined, false),
           )
-        : input.current.insertText(text, unique, range))
+        : input.current.insertText(text, chips, range))
     ) {
       setError(
         "The team would exceed the message length or 32-recipient limit. Nothing was added.",
@@ -3160,21 +3415,26 @@ function Composer({
     const admitted = admits();
     if (unique.length > 32 || unique.some((person) => !admitted(person.pubkey)))
       return false;
-    if (!input.current.replaceRecipients(unique.map(editorMention)))
+    if (!input.current.replaceRecipients(unique.map(draftMention)))
       return false;
     completion.invalidate();
     setError(undefined);
     return true;
   }
+  function draftMention(recipient: MentionRecipient): MentionRecipient {
+    return {
+      ...editorMention(recipient),
+      ...(recipientSet && seeding.current && !recipient.quiet
+        ? { automatic: true }
+        : {}),
+    };
+  }
   function replaceRecipientsIfEmpty(recipients: readonly MentionRecipient[]) {
     const current = valueRef.current;
-    const prose = [...current.recipients]
-      .sort((a, b) => b.start - a.start)
-      .reduce(
-        (text, tag) => text.slice(0, tag.start) + text.slice(tag.end),
-        current.text,
-      );
-    return !prose.trim() && replaceRecipients(recipients);
+    const prose = withoutSpans(current.text, current.recipients);
+    return (
+      !current.quiet?.length && !prose.trim() && replaceRecipients(recipients)
+    );
   }
   function insertResource(resource: ComposerResource): true | string {
     if (
@@ -3227,17 +3487,27 @@ function Composer({
       const field = input.current;
       if (editing.target || !editable() || !field) return false;
       completion.invalidate();
-      const id = field.insertPendingMention(edit.pending.name, query, typed);
+      const quiet = edit.pending.quiet === true;
+      const id = field.insertPendingMention(
+        edit.pending.name,
+        query,
+        typed,
+        quiet,
+      );
       if (!id) return false;
       pendingMentions.current.set(id, {
         resolve: edit.pending.resolve,
-        ...(hasHumanMentionSelection() ? { explicit: true } : {}),
+        ...(quiet
+          ? { quiet: true as const }
+          : hasHumanMentionSelection()
+            ? { explicit: true as const }
+            : {}),
       });
       setError(undefined);
       return true;
     }
     if ("mentions" in edit && edit.mentions)
-      return insertMentions(edit.mentions, query);
+      return insertMentions(edit.mentions, query, edit.team);
     if ("mention" in edit && edit.mention)
       return insert(`@${edit.mention.name} `, edit.mention, query, typed);
     if ("token" in edit && edit.token) {
@@ -3268,7 +3538,12 @@ function Composer({
   // Alone with agents, the toolbar holds every agent of the viewer's latest
   // message instead, keys joined so the snapshot keeps its identity.
   const seekingAgents =
-    routing && presented && !submission && !threadRootId && !routed.length;
+    routing &&
+    presented &&
+    !submission &&
+    !threadRootId &&
+    !routed.length &&
+    !recipientSet;
   const subscribeAgents = useCallback(
     (listener: () => void) => {
       if (!seekingAgents) return noSubscription();
@@ -3281,7 +3556,7 @@ function Composer({
     },
     [seekingAgents, session.channels, session.agentChoices, channelId],
   );
-  const chosenAgent = useChosenAgent(scope);
+  const standingAgents = useStandingAgents(session, scope);
   const lastAgents = useSyncExternalStore(subscribeAgents, () => {
     if (!seekingAgents || defaultMention) return undefined;
     const history = session.channels.window?.(channelId);
@@ -3304,11 +3579,8 @@ function Composer({
       channelId,
       replaced ? [] : (history?.rows ?? []),
       (key) => admitted(key) && !referenced(key),
-      session.agentChoices
-        .snapshot()
-        .selectable.some((choice) => choice.pubkey === chosenAgent)
-        ? chosenAgent
-        : undefined,
+      firstAvailable(standingAgents, session.agentChoices.snapshot())?.pubkey,
+      standingAgents.settled,
     ).join(",");
   });
   const seededAgents: readonly MentionRecipient[] = !routing
@@ -3352,6 +3624,154 @@ function Composer({
     return true;
   };
   const seededRoute = useRef<string | undefined>(undefined);
+  const recipientSetActive = useRef(false);
+  // A draft with text stops reading its window. A Solo toolbar that still holds
+  // no one needs the latest message all the same.
+  const awaitsLatest =
+    routing &&
+    presented &&
+    !threadRootId &&
+    !routed.length &&
+    recipientSet?.kind === "latest-message";
+  const subscribeLatest = useCallback(
+    (listener: () => void) =>
+      awaitsLatest ? subscribeSeed(listener) : noSubscription(),
+    [awaitsLatest, subscribeSeed],
+  );
+  const awaitedLatest = useSyncExternalStore(subscribeLatest, () =>
+    awaitsLatest ? windowSeed() : undefined,
+  );
+  // The message found may tag an agent no loaded message names.
+  const latestTags = looksUpLatest
+    ? (windowSource ?? awaitedLatest)?.mentions.join(":")
+    : undefined;
+  useEffect(() => {
+    if (latestTags)
+      void session.profiles
+        .ensure(latestTags.split(":"), "background")
+        .catch(() => {});
+  }, [session.profiles, latestTags]);
+  const recipientSetRecipients = (
+    latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
+    remember: boolean,
+  ) => {
+    if (!recipientSet) return [];
+    const members = mentionChannel(session, channelId)?.members ?? [];
+    const admitted = admits();
+    const candidates = (
+      recipientSet.kind === "latest-message"
+        ? latest && !latest.standIn && remember
+          ? seedMentions(session, latest).recipients
+          : []
+        : recipientSet.recipients
+    ).filter(({ pubkey }) => members.includes(pubkey) && admitted(pubkey));
+    return candidates.length <= 32 ? candidates : [];
+  };
+  useEffect(() => {
+    if (!recipientSet && !recipientSetActive.current) return;
+    if (
+      !presented ||
+      submission ||
+      conflict ||
+      sendPending ||
+      accepted ||
+      completion.composing.current ||
+      editing.target ||
+      replacingRef.current
+    )
+      return;
+    const showRoute = (agents: readonly MentionRecipient[]) => {
+      const key = routedKey(agents);
+      seededRoute.current = key;
+      if (routedKey(routed) !== key)
+        setRouted(agents.map((agent) => ({ ...agent, automatic: true })));
+    };
+    const suggested = () =>
+      recipientSetRecipients(seedSource ?? awaitedLatest, rememberAgentHistory);
+    /** The draft is the viewer's: leave it alone. A toolbar that holds no one
+     * still takes the set. Once nothing answers, the ordinary rules resume,
+     * but a box the viewer emptied stays empty while shown. */
+    const leave = () => {
+      const unpicked =
+        routing &&
+        !replaced &&
+        readView<unknown>(scope, pillKey, null) === null;
+      if (recipientSet) {
+        recipientSetActive.current = true;
+        if (unpicked && !routed.length) showRoute(suggested());
+        return;
+      }
+      recipientSetActive.current = false;
+      if (viewerEdited.current === draftKey) seedClosed.current = true;
+      if (
+        unpicked &&
+        !holdsContent() &&
+        seededRoute.current === routedKey(routed)
+      )
+        setRouted([]);
+    };
+    if (
+      attachments.store.snapshot().length ||
+      viewerEdited.current === draftKey ||
+      seedClosed.current
+    )
+      return leave();
+    const automatic =
+      automaticTag.current !== undefined &&
+      automaticTag.current === JSON.stringify(valueRef.current);
+    if (
+      !automatic &&
+      (!untouchedDraft(valueRef.current) ||
+        authoredDraft(readView<unknown>(scope, draftKey, null)))
+    )
+      return leave();
+    // Text tagged before the chat was known to be agents only: the toolbar
+    // holds them, and a saved pick must not lose to a leftover tag.
+    if (
+      recipientSet &&
+      routing &&
+      automatic &&
+      valueRef.current.recipients.length
+    ) {
+      const empty = mentionDraft("");
+      valueRef.current = empty;
+      updateDraft(empty);
+      input.current?.reset(empty);
+      automaticTag.current = undefined;
+    }
+    if (
+      routing &&
+      ((seededRoute.current !== routedKey(routed) && routed.length > 0) ||
+        readView<unknown>(scope, pillKey, null) !== null ||
+        replaced)
+    )
+      return leave();
+    if (!recipientSet) {
+      recipientSetActive.current = false;
+      seedApplied.current = undefined;
+      autoTagged.current = undefined;
+      pluginTag.current = undefined;
+      if (routing) {
+        seededRoute.current = undefined;
+        setRouted([]);
+      } else if (automatic && prefill(() => replaceRecipients([]))) {
+        automaticTag.current = undefined;
+      }
+      return;
+    }
+    recipientSetActive.current = true;
+    const recipients = suggested();
+    if (routing) showRoute(recipients);
+    else if (routedKey(valueRef.current.recipients) === routedKey(recipients)) {
+      // Seeded another way, as by the history: they are the set's now.
+      if (valueRef.current.recipients.some((person) => !person.automatic))
+        prefill(() => replaceRecipients(recipients));
+    } else {
+      // Rebuild our own tags through the editor's prefill path: its ordinary
+      // replacement keeps existing keys, including their old names and order.
+      prefill(() => replaceRecipients([]) && replaceRecipients(recipients));
+    }
+  });
   useEffect(() => {
     if (!presented) {
       autoTagged.current = undefined;
@@ -3384,6 +3804,7 @@ function Composer({
       // Reopened, it stays aside while they remain; once they are gone, the
       // main agent stands in.
       if (Array.isArray(chosen) && !chosen.length) {
+        if (recipientSet || recipientSetActive.current) return;
         if (!replaced) {
           setReplacedKey(draftKey);
           return;
@@ -3399,12 +3820,14 @@ function Composer({
         setRouted(kept);
         return;
       }
+      if (recipientSet || recipientSetActive.current) return;
       if (seededAgents.length) {
         setRouted(seededAgents.map(({ pubkey, name }) => ({ pubkey, name })));
         seededRoute.current = routedKey(seededAgents);
       }
       return;
     }
+    if (recipientSet || recipientSetActive.current) return;
     const automatic =
       automaticTag.current !== undefined &&
       automaticTag.current === JSON.stringify(valueRef.current);
@@ -3482,9 +3905,13 @@ function Composer({
       draft === submission.initialDraft;
     // A plugin's default, like the history seed, tags only a draft that holds
     // nothing the viewer put in or edited since it was shown.
+    // Read now, not from render: a set's tags may just have been withdrawn.
+    const current = valueRef.current;
     if (
-      value.recipients.length ||
-      (draft.trim() && !untouchedInitial && !(submission && requireMention)) ||
+      current.recipients.length ||
+      (current.text.trim() &&
+        !untouchedInitial &&
+        !(submission && requireMention)) ||
       (pluginSeeds &&
         (viewerEdited.current === draftKey ||
           seedClosed.current ||
@@ -3535,6 +3962,7 @@ function Composer({
       return;
     }
     if (conflict || editing.target || completion.composing.current) return;
+    if (recipientSet || recipientSetActive.current) return;
     // Content the user put in, unlike this effect's own prefill, closes the
     // seed until the composer is shown again, even once it is cleared.
     const automatic =
@@ -3591,6 +4019,53 @@ function Composer({
     // while unfocused: a retained editor keeps its caret when focused later.
     input.current?.setSelectionRange(seed.text.length, seed.text.length);
   });
+  /** Whom Buzz tags here itself, from the inputs the seed effects read: no
+   * one alone with agents; the active recipient set, plugin or workspace
+   * default if there is one; otherwise the latest message's agents, with
+   * Remember mentioned agents on. `latest` is that message, read from the
+   * window. */
+  const autoTags = (
+    latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
+  ) => {
+    if (routing) return;
+    if (recipientSet)
+      return taggedKey(
+        recipientSetRecipients(latest, rememberAgentsPreference()),
+      );
+    if (seedMention) return taggedKey([seedMention]);
+    if (!rememberAgentsPreference()) return;
+    return latest && taggedKey(seedMentions(session, latest).recipients);
+  };
+  // The message that seeds this composer. A typed draft stops reading its
+  // window, so this reads it now, not from render.
+  const latestSeed = () =>
+    threadSeed ?? (seedsFromWindow ? windowSeed() : undefined);
+  /** Makes the draft on screen this composer's own prefill, as after a send or
+   * a clear back to it: settled for the latest message like an edit, so only
+   * a newer one of the viewer's seeds over it. */
+  const adoptPrefill = (next: MentionDraft) => {
+    automaticTag.current = next.recipients.length
+      ? JSON.stringify(next)
+      : undefined;
+    seedClosed.current = false;
+    viewerEdited.current = undefined;
+    const latest = latestSeed();
+    if (latest) seedApplied.current = seedKey(latest);
+  };
+  /** Whether a clear left only agents Buzz tags here itself: nothing the
+   * viewer picked, and nothing else in the draft. */
+  const keptPrefill = (next: MentionDraft) => {
+    const { forward, chatCards, gifs } = valueRef.current;
+    return (
+      !forward &&
+      !chatCards?.length &&
+      !gifs?.length &&
+      !attachments.items.length &&
+      !next.quiet?.length &&
+      !next.recipients.some((person) => person.explicit) &&
+      taggedKey(next.recipients) === autoTags(latestSeed())
+    );
+  };
   // Alone in a Solo chat, a send addresses agents; with people it is a conversation.
   const needsRecipient = (requireMention || solo) && !withPeople;
   const recipientHint = routing
@@ -3605,10 +4080,15 @@ function Composer({
     !addressed.length &&
     !value.pending?.length;
   async function prepareRecipients(
-    explicit: readonly string[],
+    requested: readonly string[],
     fromPill = false,
+    suggested: readonly string[] = [],
   ) {
     const channel = await session.channelWrites.refreshMembership(channelId);
+    // A suggestion that left the chat since it was shown is not added back.
+    const explicit = requested.filter(
+      (key) => !suggested.includes(key) || channel.members?.includes(key),
+    );
     if (!currentAdmission())
       throw new Error("The session changed. Review its channel and retry.");
     // The pill stands in only while the chat is the viewer and agents; a
@@ -3687,6 +4167,7 @@ function Composer({
     return { recipients, references };
   }
   async function send(human = false, at?: number) {
+    const broadcast = canBroadcast && alsoSendToChannel;
     const replaced = replacingRef.current;
     if (replaced) at = replaced.at;
     if (
@@ -3737,6 +4218,7 @@ function Composer({
       submission?.disabled ||
       (!submission && (input.current?.readOnly || input.current?.disabled)) ||
       (replaced ? scheduledFiles : attachments).blocked ||
+      pendingImagePastes > 0 ||
       sendPending ||
       sendAttempt.current ||
       !outbox
@@ -3789,10 +4271,21 @@ function Composer({
       if (prose.length) {
         const why = Object.entries(pendingRefusals).flatMap(
           ([reason, says]) => {
-            const names = prose
-              .filter((chip) => chip.reason === reason)
-              .map((chip) => `@${chip.name}`);
-            return names.length ? [`${names.join(", ")} ${says}.`] : [];
+            // A name held twice is still one person.
+            const names = [
+              ...new Set(
+                prose
+                  .filter((chip) => chip.reason === reason)
+                  .map((chip) => `@${chip.name}`),
+              ),
+            ];
+            const verb =
+              typeof says === "string"
+                ? says
+                : names.length > 1
+                  ? says.many
+                  : says.one;
+            return names.length ? [`${names.join(", ")} ${verb}.`] : [];
           },
         );
         setError(
@@ -3899,6 +4392,7 @@ function Composer({
       valueRef.current = recovering.next;
       updateDraft(recovering.next);
       input.current?.reset(recovering.next);
+      setAlsoSendToChannel(false);
       return;
     }
     const flushed = flushDraft();
@@ -3947,6 +4441,7 @@ function Composer({
     const attempt = new AbortController();
     sendAttempt.current = attempt;
     const captured = valueRef.current;
+    if (broadcast) setAlsoSendToChannel(false);
     const explicit =
       human && ownerProvenance
         ? captured.recipients
@@ -3997,6 +4492,8 @@ function Composer({
     try {
       const tokens = draftTokens(captured);
       messageTokenTags(tokens);
+      const teams = draftTeams(captured);
+      teamMentionTags(teams);
       if (command && onCommand) {
         const handled = onCommand(command, attempt.signal);
         if (handled !== false) {
@@ -4053,7 +4550,106 @@ function Composer({
         throw new Error(
           "Only your available agents can be mentioned in Solo chats. Remove the unavailable recipient and retry.",
         );
+      // Names typed with `@.` go out as references, so none may be someone
+      // the message notifies whatever its tags say.
+      const quietNamed = captured.quiet ?? [];
+      const quietRefused = quietRefusal(quietNamed, {
+        // A DM's other member, or the one a new DM or forward would start.
+        partner:
+          dmMembers?.length === 2
+            ? dmMembers.find((key) => key !== session.viewer)
+            : draftRoster?.partner,
+        // A name also typed as `@name` is notified by that mention, as in
+        // any other conversation; only picker selections are refused.
+        ...(routing
+          ? {
+              toolbar: capturedRecipients
+                .map((person) => person.pubkey)
+                .filter(
+                  (key) =>
+                    !captured.recipients.some(
+                      (person) => person.pubkey === key,
+                    ),
+                ),
+            }
+          : {}),
+      });
+      if (quietRefused) throw new Error(quietRefused);
+      // An agent only an earlier Buzz runs would not answer; offer it here
+      // first. In Solo, a name outside the chat that isn't one of your agents
+      // is only a reference, so it is never offered. Other submissions hand
+      // off as before: a tag there only refers to someone.
+      const chat = solo ? mentionChannel(session, channelId) : undefined;
+      const member = (key: string) => !!chat?.members?.includes(key);
+      const known = () => [
+        ...session.agentChoices.snapshot().identities,
+        ...(pickedAgents(session.agentChoices) ?? []),
+      ];
+      // Admission reads agents again before adding anyone outside the chat; a
+      // new chat's start only for a name it doesn't know. Read as it will, so
+      // the offer and the delivery agree on which names are yours.
+      if (
+        solo &&
+        capturedRecipients.some(
+          (person) =>
+            !member(person.pubkey) &&
+            (!submission ||
+              !known().some((agent) => agent.pubkey === person.pubkey)),
+        )
+      ) {
+        setSending(true);
+        await session.agentChoices.refresh();
+        attempt.signal.throwIfAborted();
+      }
+      const yours = known();
+      const lookup = oldAgents.find(
+        submission && !solo
+          ? []
+          : solo
+            ? capturedRecipients.filter(
+                (person) =>
+                  member(person.pubkey) ||
+                  yours.some((agent) => agent.pubkey === person.pubkey),
+              )
+            : capturedRecipients,
+      );
+      // The draft and its agents stay locked while the lookup reads.
+      if (lookup instanceof Promise) setSending(true);
+      let old = lookup instanceof Promise ? await lookup : lookup;
+      const notYours = (key: string) =>
+        !yours.some((agent) => agent.pubkey === key);
+      if (solo && !submission && old.some((agent) => notYours(agent.pubkey))) {
+        // Only the cached roster made these candidates; a fresh one decides.
+        const fresh = await session.channelWrites.refreshMembership(channelId);
+        attempt.signal.throwIfAborted();
+        old = old.filter(
+          (agent) =>
+            !notYours(agent.pubkey) || fresh.members?.includes(agent.pubkey),
+        );
+      }
+      let declinedImports: readonly string[] = [];
+      if (old.length) {
+        setSending(true);
+        setError(undefined);
+        const decision = await oldAgents.ask(
+          old,
+          attempt.signal,
+          () =>
+            valueRef.current === captured &&
+            sameAttachmentSelection(sendingFiles(), capturedAttachments) &&
+            permitted.current,
+        );
+        if (decision === null) return;
+        declinedImports = decision;
+      }
       if (submission) {
+        // The lookup yielded; an edited or stopped draft is not this send.
+        attempt.signal.throwIfAborted();
+        if (
+          valueRef.current !== captured ||
+          !sameAttachmentSelection(sendingFiles(), capturedAttachments)
+        )
+          return;
         // SoloDraft filters the captured choices against its final recipient set.
         submission.submit(
           captured,
@@ -4070,35 +4666,33 @@ function Composer({
       // Undo for the agents this send added, offered once the message is out.
       let announceAdded = (_id: string, _root: string) => {};
       let recipients = capturedRecipients.map((item) => item.pubkey);
-      let declinedImports: readonly string[] = [];
+      // Whom only a set suggested, in the toolbar or a held reply's text. They
+      // are never brought into the chat; anyone the viewer named still is.
+      const suggestedKeys = [...(routing ? routed : []), ...captured.recipients]
+        .filter((agent) => agent.automatic)
+        .map((agent) => agent.pubkey)
+        .filter(
+          (key) =>
+            !captured.recipients.some(
+              (person) => person.pubkey === key && !person.automatic,
+            ),
+        );
       if (soloConversation || ownSoloConversation) {
         admission.current = true;
         setAdmitting(true);
         ({ recipients, references } = await prepareRecipients(
           recipients,
           fromPill,
+          suggestedKeys,
         ));
       } else if (recipients.length) {
-        // An agent only an earlier Buzz runs would not answer; offer it here first.
-        const lookup = oldAgents.find(captured.recipients);
-        const old = lookup instanceof Promise ? await lookup : lookup;
-        if (old.length) {
-          setSending(true);
-          setError(undefined);
-          const decision = await oldAgents.ask(
-            old,
-            attempt.signal,
-            () =>
-              valueRef.current === captured &&
-              sameAttachmentSelection(sendingFiles(), capturedAttachments) &&
-              permitted.current,
-          );
-          if (decision === null) return;
-          declinedImports = decision;
-        }
         const channel = session.channels
           .list()
           .channels.find((item) => item.id === channelId);
+        const absent = suggestedKeys.filter(
+          (key) => channel?.members && !channel.members.includes(key),
+        );
+        recipients = recipients.filter((key) => !absent.includes(key));
         if (channel?.members && allowsOutsideMentions(channel)) {
           const current = () =>
             valueRef.current === captured &&
@@ -4112,7 +4706,9 @@ function Composer({
           // One entry per person, however often the draft names them.
           const named = [
             ...new Map(
-              captured.recipients.map((person) => [person.pubkey, person]),
+              captured.recipients
+                .filter((person) => !absent.includes(person.pubkey))
+                .map((person) => [person.pubkey, person]),
             ).values(),
           ];
           const bring = named.flatMap((person) => {
@@ -4158,6 +4754,17 @@ function Composer({
           recipients = recipients.filter((key) => !references.includes(key));
         }
       }
+      // A quiet name is a reference, unless the message also tags them: a
+      // key in both lists is addressed (mentions README §8).
+      references = [
+        ...new Set([
+          ...references,
+          ...quietNamed
+            .map((person) => person.pubkey)
+            .filter((key) => !recipients.includes(key)),
+        ]),
+      ];
+      if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
       attempt.signal.throwIfAborted();
       if (sendingFiles().some((item) => item.status === "error")) return;
       if (
@@ -4190,7 +4797,11 @@ function Composer({
         ),
       );
       const tuned = Object.keys(sentPicks).length > 0;
-      const linkedChats = chatLinkIds(content, channels());
+      const linkedChats = chatLinkIds(
+        content,
+        channels(),
+        splitPartition(scope)?.communityOrigin,
+      );
       if (linkedChats.length) {
         setSending(true);
         setError(undefined);
@@ -4247,11 +4858,14 @@ function Composer({
               ? { anchorId: threadRootId, threadId: sourceRootId }
               : undefined,
           );
-        if (!tokens.length) return publish();
-        // A detached window's relay connection would drop the chips.
+        if (!tokens.length && !teams.length) return publish();
+        // A detached window's relay connection would drop the chips. A team
+        // sent there reads as its members' own mentions.
         const main = fullSession(sender);
-        if (!main) throw new Error("Send chips from the main window.");
-        return signMessageTokens(tokens, publish);
+        if (!main && tokens.length)
+          throw new Error("Send chips from the main window.");
+        if (!main) return publish();
+        return signMessageTokens(tokens, publish, teams);
       }
       function publishMessage(
         uploaded: readonly UploadedAttachment[],
@@ -4274,6 +4888,7 @@ function Composer({
                 references,
                 sentPicks,
                 replaced ? replaced.mediaTargetUrl : mediaTargetUrl,
+                ...(broadcast ? [true] : []),
               )
             : main.messages.sendTemplate(
                 channelId,
@@ -4302,7 +4917,7 @@ function Composer({
           // No row appears until it is sent, so there is no id to report.
           return main.scheduledSends.schedule(template, at).then(
             (id) => {
-              notify(`Message scheduled for ${formatDue(at)}`, "success", {
+              notify(`Message scheduled for ${sendTimePhrase(at)}`, "success", {
                 label: "Edit",
                 onClick: () => {
                   const scheduled = main.scheduledSends;
@@ -4401,14 +5016,19 @@ function Composer({
               content,
               recipients,
               uploaded,
-              ...(replyParentId || references.length || tuned || mediaTargetUrl
+              ...(replyParentId ||
+              references.length ||
+              tuned ||
+              mediaTargetUrl ||
+              broadcast
                 ? [replyParentId]
                 : []),
-              ...(references.length || tuned || mediaTargetUrl
+              ...(references.length || tuned || mediaTargetUrl || broadcast
                 ? [references]
                 : []),
-              ...(tuned || mediaTargetUrl ? [sentPicks] : []),
-              ...(mediaTargetUrl ? [mediaTargetUrl] : []),
+              ...(tuned || mediaTargetUrl || broadcast ? [sentPicks] : []),
+              ...(mediaTargetUrl || broadcast ? [mediaTargetUrl] : []),
+              ...(broadcast ? [true] : []),
             )
           : references.length || tuned
             ? sender.messages.send(
@@ -4422,6 +5042,11 @@ function Composer({
               )
             : sender.messages.send(channelId, content, recipients, uploaded);
       }
+      const pending: AcceptedDraft = {
+        next: mentionDraft(""),
+        revision: savedRevision,
+        retirementCursor,
+      };
       const publish = (
         uploaded: readonly UploadedAttachment[],
         validated = false,
@@ -4458,6 +5083,7 @@ function Composer({
                 ...(threadRootId && replyParentId
                   ? { parentId: replyParentId }
                   : {}),
+                ...(broadcast ? { broadcast: true } : {}),
                 text: content,
                 recipients,
                 references,
@@ -4467,6 +5093,7 @@ function Composer({
                   ? { mediaTarget: mediaTargetUrl }
                   : {}),
                 ...(tokens.length ? { tokens } : {}),
+                ...(teams.length ? { teams } : {}),
               },
               host,
             );
@@ -4484,6 +5111,7 @@ function Composer({
           picks: sentPicks,
           ...(explicitRecipientIds ? { explicitRecipientIds } : {}),
           ...(tokens.length ? { tokens } : {}),
+          ...(teams.length ? { teams } : {}),
         };
         const send = followUpMessage(
           host,
@@ -4507,6 +5135,9 @@ function Composer({
               return send.publish(recovery);
             },
             onSend: (id) => {
+              // A queued send publishes after its draft was cleared, so a
+              // retried cleanup must learn the id here.
+              pending.sent = id;
               answered(id);
               if (live.current) onSend?.(id);
             },
@@ -4550,7 +5181,10 @@ function Composer({
             // Report a synchronous publication before the new row can render.
             const result = publish(uploaded);
             const sent = typeof result === "string" ? result : await result;
-            if (sent) answered(sent);
+            if (sent) {
+              pending.sent = sent;
+              answered(sent);
+            }
             if (sent && live.current) onSend?.(sent);
           },
           (files, preparationError) => {
@@ -4558,7 +5192,7 @@ function Composer({
             // restored. A later edit belongs to its author, not this job.
             if (!flushPendingDraft(scope, draftKey)) return "conflict";
             const current = viewRevision(scope, draftKey);
-            const capturedRevision = JSON.stringify(captured);
+            const capturedRevision = draftRevision(captured);
             const cleared = (raw: string | null | undefined) => {
               if (!raw) return false;
               try {
@@ -4585,7 +5219,7 @@ function Composer({
                   JSON.stringify(next.forward) ||
                 JSON.stringify(valueRef.current.gifs ?? []) !==
                   JSON.stringify(next.gifs ?? [])) &&
-              JSON.stringify(valueRef.current) !== capturedRevision
+              draftRevision(valueRef.current) !== capturedRevision
             )
               return "conflict";
             if (
@@ -4598,7 +5232,7 @@ function Composer({
               ) &&
               !(
                 live.current &&
-                current === JSON.stringify(valueRef.current) &&
+                current === draftRevision(valueRef.current) &&
                 valueRef.current.text === next.text &&
                 JSON.stringify(valueRef.current.recipients) ===
                   JSON.stringify(next.recipients) &&
@@ -4621,7 +5255,8 @@ function Composer({
             if (target.snapshot().length) return "conflict";
             if (
               current !== capturedRevision &&
-              replaceView(scope, draftKey, current, captured) !== "saved"
+              replaceView(scope, draftKey, current, savedDraft(captured)) !==
+                "saved"
             )
               return false;
             if (!target.adopt(files)) return false;
@@ -4656,12 +5291,8 @@ function Composer({
       // in memory, and any composer here, on any device, seeds them from the
       // sent message once it lands (see seedMentions).
       const followUp = next;
-      const pending = {
-        next: mentionDraft(""),
-        revision: savedRevision,
-        retirementCursor,
-        retiredByOwner,
-      };
+      pending.retiredByOwner = retiredByOwner;
+      if (id) pending.sent = id;
       recoveryFor(session).set(recoveryKey, pending);
       setAccepted(pending);
       // A send answers the details read over this composer, as ✕ closes them.
@@ -4684,11 +5315,16 @@ function Composer({
       // The toolbar keeps whoever heard this message for the follow-up; a
       // reference named only this message.
       if (routing) {
-        setRouted(
-          capturedRecipients.filter((person) =>
-            recipients.includes(person.pubkey),
-          ),
+        const heard = capturedRecipients.filter((person) =>
+          recipients.includes(person.pubkey),
         );
+        setRouted(
+          recipientSet
+            ? heard.map((person) => ({ ...person, automatic: true as const }))
+            : heard,
+        );
+        // As in a channel, an active set decides who the next message is for.
+        if (recipientSet) seededRoute.current = routedKey(heard);
         setReplacedKey(undefined);
         keepPick(null);
       }
@@ -4708,17 +5344,7 @@ function Composer({
       // addresses no one is tagged for it again.
       autoTagged.current =
         pluginDefault && !followUp.recipients.length ? undefined : draftKey;
-      automaticTag.current = followUp.recipients.length
-        ? JSON.stringify(followUp)
-        : undefined;
-      // The typed draft that closed seeding is gone: the follow-up is this
-      // composer's own, settled for the message on screen like an edit, so a
-      // newer message of the viewer's seeds over it once it lands. The typed
-      // draft was not seeking, so the window is read here, not from render.
-      seedClosed.current = false;
-      viewerEdited.current = undefined;
-      const latest = threadSeed ?? (seedsFromWindow ? windowSeed() : undefined);
-      if (latest) seedApplied.current = seedKey(latest);
+      adoptPrefill(followUp);
       if (id) onSend?.(id);
       if (replaced) {
         // The edit never wrote the saved draft. The draft set aside for it
@@ -4754,12 +5380,15 @@ function Composer({
     !editing.target &&
     ((valueRef.current.text === "" &&
       !valueRef.current.recipients.length &&
+      !valueRef.current.quiet?.length &&
       composerMarkdown(valueRef.current) === "") ||
       automaticTag.current === JSON.stringify(valueRef.current)) &&
     !valueRef.current.chatCards?.length &&
     !valueRef.current.forward &&
     !valueRef.current.gifs?.length &&
     !attachments.items.length;
+  // A scheduled message being edited changes its time from the banner.
+  const retimeable = replacing && fullSession(session)?.scheduledSends;
   // Forum posts, forwards, edits and a Solo chat not yet started are not
   // scheduled.
   const schedulingSession =
@@ -4771,23 +5400,36 @@ function Composer({
       "forum"
       ? fullSession(session)
       : undefined;
+  const linkSource = useMemo(() => draftLinkSource(value), [value]);
+  const [settledLinks, settleLinks] = useSettledLinks(
+    editing.target ? undefined : linkSource.text,
+  );
+  const linked = !!extensions?.linkPreviews && !!settledLinks;
+  const [linksDrawn, setLinksDrawn] = useState(false);
   // The attachments section animates out over 150 ms; the form's gap and
   // padding (data-attachments) collapse when it has, not when the list empties.
-  // An edit unmounts the section at once, so no exit completes during one.
+  // Blank link cards alone keep the section mounted but hidden, which needs no
+  // exit. An edit unmounts the section at once, so no exit completes during one.
   const hasAttachments = sentFiles.length > 0 || (!replacing && !!gifs?.length);
+  const railMounted = hasAttachments || linked;
+  const railDrawn = hasAttachments || (linked && linksDrawn);
   const [attachmentsExiting, setAttachmentsExiting] = useState(false);
-  const [hadAttachments, setHadAttachments] = useState(hasAttachments);
-  if (hadAttachments !== hasAttachments) {
-    setHadAttachments(hasAttachments);
-    setAttachmentsExiting(!hasAttachments);
+  const [railWasDrawn, setRailWasDrawn] = useState(railDrawn);
+  if (railWasDrawn !== railDrawn) {
+    setRailWasDrawn(railDrawn);
+    setAttachmentsExiting(!railMounted);
   }
-  if (attachmentsExiting && editing.target) setAttachmentsExiting(false);
+  if (attachmentsExiting && (editing.target || railMounted))
+    setAttachmentsExiting(false);
   // Keystrokes re-render the composer; stable commands let contributed tools
   // and accessories skip those renders while still calling the latest code.
   const toolCommands = useLatestCallbacks({
     insertText: insertToolText,
     insertMention,
-    insertMentions,
+    insertMentions: (recipients: readonly MentionRecipient[]) =>
+      insertMentions(recipients),
+    insertTeam: (recipients: readonly MentionRecipient[], team: string) =>
+      insertMentions(recipients, undefined, team),
     replaceRecipients,
     replaceRecipientsIfEmpty,
     insertResource,
@@ -4796,15 +5438,30 @@ function Composer({
   const voiceCommands = useLatestCallbacks({ capture: voice.begin });
   const queuedCommands = useLatestCallbacks({ onEdit: startQueuedEdit });
   const leadingCommands = useLatestCallbacks({
-    removeAddressed: (pubkey: string) => {
-      const person = addressed.find((item) => item.pubkey === pubkey);
-      if (!person) return;
-      audience?.toggle(person);
+    /** Every remove X, a toolbar avatar's or a chip's own, removes one
+     * recipient the same way. In a routed Solo chat, an addressed agent with
+     * another agent left to address the draft, tagged or picked, is
+     * unchecked, which also drops its tag; anywhere else, or for a
+     * reference, the tag alone goes. */
+    removeMention: (pubkey: string) => {
+      const others = (person: MentionRecipient) => person.pubkey !== pubkey;
+      const person =
+        routing && (addressed.some(others) || routed.some(others))
+          ? addressed.find((item) => item.pubkey === pubkey)
+          : undefined;
+      if (person) audience?.toggle(person);
+      else input.current?.removeRecipient(pubkey);
       // The removed avatar took focus with it; typing resumes in the draft.
       input.current?.focus();
     },
-    removeRecipient: (pubkey: string) => {
-      input.current?.removeRecipient(pubkey);
+    removeQuiet: (start: number) => {
+      input.current?.removeQuiet(start);
+      input.current?.focus();
+    },
+    /** A team chip's X removes the whole team. */
+    removeTeam: (start: number) => {
+      input.current?.removeTeam(start);
+      input.current?.focus();
     },
     attach: (files: File[]) => {
       const ids = attachFiles(files);
@@ -4818,6 +5475,22 @@ function Composer({
     (a, b) => a.pubkey === b.pubkey && a.name === b.name,
   );
   const addressedAgents = useEqualList(addressedKeys, Object.is);
+  // The same agents a send refuses to name without notifying.
+  const toolbarAgents = useEqualList(
+    routedAudience && !routedAudience.opensWithTag
+      ? routed
+          .map((person) => person.pubkey)
+          .filter(
+            (key) => !value.recipients.some((person) => person.pubkey === key),
+          )
+      : [],
+    Object.is,
+  );
+  const quietPartner =
+    dmMembers?.length === 2
+      ? dmMembers.find((key) => key !== session.viewer)
+      : draftRoster?.partner;
+  quietExcluded.current = { partner: quietPartner, toolbar: toolbarAgents };
   // Availability is read during render, so it stays a prop that changes with
   // the host's panels; dispatch goes through the latest handler.
   const accessoryCommands = useLatestCallbacks({
@@ -4876,7 +5549,7 @@ function Composer({
               recipients={stableAddressed}
               mentions={stableNamedPubkeys}
               disabled={editingDisabled}
-              remove={leadingCommands.removeAddressed}
+              remove={leadingCommands.removeMention}
             />
           )}
           {tools}
@@ -4886,7 +5559,7 @@ function Composer({
               recipients={selectedRecipients}
               mentions
               disabled={editingDisabled}
-              remove={leadingCommands.removeRecipient}
+              remove={leadingCommands.removeMention}
             />
           )}
         </div>
@@ -4989,6 +5662,12 @@ function Composer({
           <OutsideReferenceNotice people={namedOnly} place={outsidePlace} />
         ) : null}
         {active && <ComposerRecoveryNotice recovery={session.recovery} />}
+        {active && !threadRootId && host && (
+          <HiddenConversationsNotice
+            lifecycle={host.channelLifecycle}
+            focusComposer={toolCommands.focus}
+          />
+        )}
         {active &&
           !editing.target &&
           !replacing &&
@@ -4996,13 +5675,11 @@ function Composer({
             <ComposerScheduledBar
               scheduled={schedulingSession.scheduledSends}
               session={schedulingSession}
-              scope={scope}
-              onOpenLink={(url) => onOpenLink?.(url) ?? false}
               channelId={channelId}
               {...(threadRootId
                 ? { rootId: sourceRootId ?? threadRootId }
                 : {})}
-              notify={(title) => notify(title, "success")}
+              notify={notify}
             />
           )}
         <form
@@ -5018,8 +5695,7 @@ function Composer({
             (active && !editing.target && !!trailingTool) || undefined
           }
           data-attachments={
-            (!editing.target && (hasAttachments || attachmentsExiting)) ||
-            undefined
+            (!editing.target && (railDrawn || attachmentsExiting)) || undefined
           }
           onKeyDown={(event) => {
             if (
@@ -5039,7 +5715,45 @@ function Composer({
           }}
           onPasteCapture={(event) => {
             const files = pastedFiles(event.clipboardData);
-            if (!files.length) return;
+            if (!files.length) {
+              if (
+                !canAttach ||
+                !permitted.current ||
+                editingDisabled ||
+                editing.target ||
+                voice.isCapturing()
+              )
+                return;
+              const read = readUnexposedClipboardImage(event.nativeEvent);
+              if (!read) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const owner = event.currentTarget;
+              const scheduledEdit = replacingRef.current;
+              setPendingImagePastes((count) => count + 1);
+              const stillHere = () =>
+                live.current &&
+                permitted.current &&
+                form.current === owner &&
+                replacingRef.current === scheduledEdit &&
+                !owner.hasAttribute("data-editing");
+              void read
+                .then((file) => {
+                  if (file && stillHere()) attachCurrentFiles.current([file]);
+                })
+                .catch((error: unknown) => {
+                  if (stillHere())
+                    refuseAttachment(
+                      typeof error === "string"
+                        ? error
+                        : "Could not read the clipboard image.",
+                    );
+                })
+                .finally(() => {
+                  if (live.current) setPendingImagePastes((count) => count - 1);
+                });
+              return;
+            }
             event.preventDefault();
             event.stopPropagation();
             attachFiles(files);
@@ -5066,19 +5780,23 @@ function Composer({
               <AddressedAgentsContext.Provider
                 value={editing.target ? noAgents : addressedAgents}
               >
-                <ComposerCompletions
-                  registry={extensions.completions}
-                  identityMarks={extensions.identityMarks}
-                  editor={completion}
-                  input={input}
-                  session={session}
-                  scope={scope}
-                  channelId={channelId}
-                  threadRootId={threadRootId}
-                  inviteAgents={agentChoices && !editing.target}
-                  replace={replaceCompletion}
-                  resolved={chips.length ? { ...value, tokens: chips } : value}
-                />
+                <ToolbarAgentsContext.Provider value={toolbarAgents}>
+                  <ComposerCompletions
+                    registry={extensions.completions}
+                    identityMarks={extensions.identityMarks}
+                    editor={completion}
+                    input={input}
+                    session={session}
+                    scope={scope}
+                    channelId={channelId}
+                    threadRootId={threadRootId}
+                    inviteAgents={agentChoices && !editing.target}
+                    replace={replaceCompletion}
+                    resolved={
+                      chips.length ? { ...value, tokens: chips } : value
+                    }
+                  />
+                </ToolbarAgentsContext.Provider>
               </AddressedAgentsContext.Provider>
             </WorkspaceCompletion.Provider>
           )}
@@ -5158,8 +5876,41 @@ function Composer({
               <div className={styles.replyContext}>
                 <PencilSimpleIcon size={18} aria-hidden="true" />
                 <div>
-                  Editing message scheduled for {formatDue(replacing.at)}
+                  Editing message scheduled for{" "}
+                  <Button
+                    ref={setReplacingTime}
+                    variant="link"
+                    size="inline"
+                    aria-label={`Change time, ${sendTimePhrase(replacing.at)}`}
+                    disabled={sending || !retimeable?.limits.accepting}
+                    onClick={() => setRetiming(true)}
+                  >
+                    {sendTimePhrase(replacing.at)}
+                  </Button>
                 </div>
+                {retimeable && (
+                  <SchedulePopover
+                    anchor={replacingTime}
+                    open={retiming}
+                    onOpenChange={setRetiming}
+                    title="Change time"
+                    confirmLabel="Save"
+                    initial={
+                      replacing.at > Date.now() / 1000
+                        ? replacing.at
+                        : undefined
+                    }
+                    maxAhead={retimeable.limits.maxAhead}
+                    confirm={async (at) => {
+                      // The new time saves now; the text saves with Save changes.
+                      await retimeable.reschedule(replacing.id, at);
+                      if (replacingRef.current?.id === replacing.id)
+                        setReplacing({ ...replacingRef.current, at });
+                      setRetiming(false);
+                      notify(`Scheduled for ${sendTimePhrase(at)}`, "success");
+                    }}
+                  />
+                )}
                 <IconButton
                   type="button"
                   size="sm"
@@ -5219,6 +5970,38 @@ function Composer({
                   input.current?.focus();
                 }}
                 disabled={editingDisabled}
+                links={
+                  linked && extensions?.linkPreviews ? (
+                    <ComposerLinkPreviews
+                      settled={settledLinks}
+                      settle={settleLinks}
+                      current={() => draftLinkSource(valueRef.current).text}
+                      registry={extensions.linkPreviews}
+                      settings={extensions.settings}
+                      communityOrigin={splitPartition(scope)?.communityOrigin}
+                      onOpenLink={(url) => onOpenLink?.(url) ?? false}
+                      onDrawn={setLinksDrawn}
+                      replace={(edit) => {
+                        const mapped = draftLinkSource(valueRef.current).edit(
+                          edit,
+                        );
+                        if (!mapped) return false;
+                        const { start, end, text } = mapped;
+                        const replaced = !!input.current?.insertText(
+                          text,
+                          undefined,
+                          { start, end },
+                          undefined,
+                          false,
+                        );
+                        // The removed card took focus with it.
+                        if (replaced) input.current?.focus();
+                        return replaced;
+                      }}
+                    />
+                  ) : undefined
+                }
+                linksDrawn={linksDrawn}
                 onExitComplete={() => setAttachmentsExiting(false)}
                 remove={(id) => {
                   const item = composerFiles.items.find(
@@ -5245,32 +6028,12 @@ function Composer({
                 }
               />
             )}
-            {!editing.target && (
-              <ComposerLinkPreviews
-                text={draft}
-                current={() => valueRef.current.text}
-                registry={extensions?.linkPreviews}
-                settings={extensions?.settings}
-                onOpenLink={(url) => onOpenLink?.(url) ?? false}
-                replace={({ start, end, text }) => {
-                  const replaced = !!input.current?.insertText(
-                    text,
-                    undefined,
-                    { start, end },
-                    undefined,
-                    false,
-                  );
-                  // The removed card took focus with it.
-                  if (replaced) input.current?.focus();
-                  return replaced;
-                }}
-              />
-            )}
             <ComposerLinkMenu
               active={presented}
               editor={input}
               className={styles.composerInput}
               panels={extensions?.linkPanels}
+              communityOrigin={splitPartition(scope)?.communityOrigin}
               canOpenLink={canOpenLink}
               onOpenLink={
                 onOpenLink && threadRootId
@@ -5296,17 +6059,14 @@ function Composer({
                 channelId={channelId}
                 extensions={extensions}
                 emoji={emojiCatalog.entries}
-                muted={
-                  outsidePlace !== "channel"
-                    ? [
-                        ...namedOnly.map((person) => person.pubkey),
-                        ...(editing.target || submission ? [] : outside.muted),
-                      ]
-                    : editing.target || submission
-                      ? undefined
-                      : outside.muted
-                }
+                muted={mutedRecipients}
                 mutedPlace={outsidePlace}
+                notified={notified}
+                onRemoveMention={leadingCommands.removeMention}
+                onRemoveQuiet={leadingCommands.removeQuiet}
+                onRemoveTeam={leadingCommands.removeTeam}
+                onQuietLimit={() => setError(QUIET_LIMIT)}
+                quietAsLinks={!!editing.target}
                 onSemanticPaste={(data) => {
                   const reference = pastedForward(data);
                   if (reference) {
@@ -5333,7 +6093,17 @@ function Composer({
                 aria-describedby={
                   pasteTooLong ? `${inputId}-paste-error` : undefined
                 }
-                onDraftChange={(next) => {
+                // An edit keeps its own text: a clear there keeps no agents.
+                keepsAgent={
+                  editing.target || replacing
+                    ? undefined
+                    : (pubkey) =>
+                        knownAgentPubkeys(
+                          session.profiles.snapshot(),
+                          session.agentChoices.snapshot(),
+                        ).has(pubkey)
+                }
+                onDraftChange={(next, keptAgents) => {
                   // Remounting the editor can replay our own prefill as a change.
                   if (
                     automaticTag.current !== undefined &&
@@ -5341,6 +6111,21 @@ function Composer({
                   )
                     return;
                   setPasteTooLong(false);
+                  // A clear back to the agents Buzz tags here is this
+                  // composer's own prefill again, as after a send: nothing is
+                  // saved, and they come back when it is shown again.
+                  if (keptAgents && keptPrefill(next)) {
+                    saveDraft(next, "editor", mentionDraft(""));
+                    adoptPrefill(valueRef.current);
+                    // A default's prefill keeps following its answers.
+                    if (recipientSet) recipientSetActive.current = true;
+                    if (seedMention && pluginSeeds) {
+                      pluginTag.current = automaticTag.current;
+                      workspaceTag.current = !!workspaceDefaults;
+                    }
+                    completion.observe(true);
+                    return;
+                  }
                   const textChanged = next.text !== valueRef.current.text;
                   // The default tag's prefill shows without being saved.
                   if (seeding.current) {
@@ -5379,6 +6164,18 @@ function Composer({
                         mentionRoster,
                       )
                 }
+                currentTeam={(name, members) =>
+                  !!agents &&
+                  !!currentTeam(
+                    name,
+                    members,
+                    visibleTeams(
+                      agents,
+                      (scope && splitPartition(scope)?.communityOrigin) ||
+                        undefined,
+                    ),
+                  )
+                }
                 onPastedMentions={
                   editing.target
                     ? undefined
@@ -5392,12 +6189,14 @@ function Composer({
                           chips.map((chip) => chip.name),
                           () => currentRoster.current,
                         );
-                        for (const { id, name } of chips)
+                        for (const { id, name, quiet } of chips)
                           pendingMentions.current.set(id, {
                             resolve: (signal) => resolve(name, signal),
-                            ...(hasHumanMentionSelection()
-                              ? { explicit: true as const }
-                              : {}),
+                            ...(quiet
+                              ? { quiet }
+                              : hasHumanMentionSelection()
+                                ? { explicit: true as const }
+                                : {}),
                           });
                       }
                 }
@@ -5470,13 +6269,21 @@ function Composer({
                   ) {
                     // The default selects the newest message; the preference
                     // and ⌘↑ edit using the same conversation-scoped lookup.
-                    if (
-                      !event.metaKey &&
-                      !editWithUpArrow &&
-                      selectNewestMessage(editScope?.list.current)
-                    ) {
-                      event.preventDefault();
-                      return;
+                    if (!event.metaKey && !editWithUpArrow) {
+                      const list = editScope?.list.current;
+                      if (selectNewestMessage(list)) {
+                        event.preventDefault();
+                        return;
+                      }
+                      if (
+                        threadRootId &&
+                        list?.isConnected &&
+                        messageListOf(list)
+                      ) {
+                        if (selectLastVisibleMessage(list))
+                          event.preventDefault();
+                        return;
+                      }
                     }
                     const target = lastEditableMessage(session, editableRows());
                     if (target) {
@@ -5588,6 +6395,7 @@ function Composer({
                               admitting ||
                               sending ||
                               attachments.blocked ||
+                              pendingImagePastes > 0 ||
                               (!draft.trim() &&
                                 !chatCards?.length &&
                                 !attachments.items.length &&
@@ -5659,81 +6467,115 @@ function Composer({
                     place={sessionPlace}
                   />
                 )}
-              {submission?.sendButton !== false && (
-                <IconButton
-                  variant={
-                    draft.trim() ||
-                    value.forward ||
-                    chatCards?.length ||
-                    gifs?.length ||
-                    sentFiles.length
-                      ? "primary"
-                      : "ghost"
-                  }
-                  size="toolbar"
-                  type="submit"
-                  onClick={(event) => {
-                    if (!event.nativeEvent.isTrusted) return;
-                    event.preventDefault();
-                    void send(true);
-                  }}
-                  style={editing.target ? undefined : accentButtonStyle}
-                  aria-label={
-                    editing.target || replacing
-                      ? "Save changes"
-                      : "Send message"
-                  }
-                  aria-describedby={
-                    !editing.target && forwarded.disclosure
-                      ? forwardDisclosureId
-                      : undefined
-                  }
-                  title={
-                    replyHeld
-                      ? "Checking where replies go…"
-                      : editing.target || replacing
-                        ? "Save changes"
-                        : compacting
-                          ? "Wait for compaction to finish, or interrupt it."
-                          : untagged
-                            ? recipientHint
-                            : "Send message"
-                  }
-                  focusableWhenDisabled={
-                    replyHeld ||
-                    untagged ||
-                    (!editing.target && compacting) ||
-                    undefined
-                  }
-                  disabled={
-                    disabled ||
-                    replyHeld ||
-                    (!editing.target &&
-                      stickyPicks &&
-                      (pickReadPending || pickReadFailed)) ||
-                    untagged ||
-                    (!editing.target && compacting) ||
-                    (!editing.target &&
-                      (!!accepted || conflict || sendPending)) ||
-                    (!!editing.target && (editing.locked || editDisabled)) ||
-                    admitting ||
-                    sending ||
-                    submission?.disabled ||
-                    (!editing.target && forwarded.blocked) ||
-                    (!editing.target && composerFiles.blocked) ||
-                    (!draft.trim() &&
-                      !value.forward &&
-                      !chatCards?.length &&
-                      ((!!submission && !submission.allowAttachmentOnly) ||
-                        (!sentFiles.length && !gifs?.length)) &&
-                      !(
-                        editing.target &&
-                        requestDeletion &&
-                        session.outbox?.supports(5)
-                      ))
-                  }
-                  icon={<ArrowUpIcon size={16} />}
+              {active && !editing.target && extensions && (
+                <ComposerTools
+                  registry={extensions.tools}
+                  placement="send"
+                  {...(canAttach && !replyHeld
+                    ? { capture: voiceCommands.capture }
+                    : {})}
+                  session={session}
+                  scope={scope}
+                  channelId={channelId}
+                  threadRootId={threadRootId}
+                  disabled={editingDisabled}
+                  inviteAgents={agentChoices && !editing.target}
+                  recipients={recipients}
+                  audience={audience}
+                  {...toolCommands}
                 />
+              )}
+              {submission?.sendButton !== false && (
+                <div
+                  className={styles.composerSendGroup}
+                  data-thread-broadcast={canBroadcast || undefined}
+                >
+                  {canBroadcast && (
+                    <Checkbox
+                      variant="toolbar"
+                      size="sm"
+                      label="Also send to channel"
+                      checked={alsoSendToChannel}
+                      disabled={editingDisabled || sendPending}
+                      onCheckedChange={setAlsoSendToChannel}
+                    />
+                  )}
+                  <IconButton
+                    variant={
+                      draft.trim() ||
+                      value.forward ||
+                      chatCards?.length ||
+                      gifs?.length ||
+                      sentFiles.length
+                        ? "primary"
+                        : "ghost"
+                    }
+                    size="toolbar"
+                    type="submit"
+                    onClick={(event) => {
+                      if (!event.nativeEvent.isTrusted) return;
+                      event.preventDefault();
+                      void send(true);
+                    }}
+                    style={editing.target ? undefined : accentButtonStyle}
+                    aria-label={
+                      editing.target || replacing
+                        ? "Save changes"
+                        : "Send message"
+                    }
+                    aria-describedby={
+                      !editing.target && forwarded.disclosure
+                        ? forwardDisclosureId
+                        : undefined
+                    }
+                    title={
+                      replyHeld
+                        ? "Checking where replies go…"
+                        : editing.target || replacing
+                          ? "Save changes"
+                          : compacting
+                            ? "Wait for compaction to finish, or interrupt it."
+                            : untagged
+                              ? recipientHint
+                              : "Send message"
+                    }
+                    focusableWhenDisabled={
+                      replyHeld ||
+                      untagged ||
+                      (!editing.target && compacting) ||
+                      undefined
+                    }
+                    disabled={
+                      disabled ||
+                      replyHeld ||
+                      (!editing.target &&
+                        stickyPicks &&
+                        (pickReadPending || pickReadFailed)) ||
+                      untagged ||
+                      (!editing.target && compacting) ||
+                      (!editing.target &&
+                        (!!accepted || conflict || sendPending)) ||
+                      (!!editing.target && (editing.locked || editDisabled)) ||
+                      admitting ||
+                      sending ||
+                      submission?.disabled ||
+                      (!editing.target && forwarded.blocked) ||
+                      (!editing.target &&
+                        (composerFiles.blocked || pendingImagePastes > 0)) ||
+                      (!draft.trim() &&
+                        !value.forward &&
+                        !chatCards?.length &&
+                        ((!!submission && !submission.allowAttachmentOnly) ||
+                          (!sentFiles.length && !gifs?.length)) &&
+                        !(
+                          editing.target &&
+                          requestDeletion &&
+                          session.outbox?.supports(5)
+                        ))
+                    }
+                    icon={<ArrowUpIcon size={16} />}
+                  />
+                </div>
               )}
             </div>
           </div>
@@ -5959,15 +6801,21 @@ function RecipientAvatars({
     },
     [reduceMotion],
   );
-  const profiles = useSyncExternalStore(
-    session.profiles.subscribe,
-    session.profiles.snapshot,
-    session.profiles.snapshot,
-  );
-  const agentPubkeys = useKnownAgentPubkeys(session, profiles);
   const unique = [
     ...new Map(recipients.map((item) => [item.pubkey, item])).values(),
   ];
+  // Only the chips' own profiles: others arriving must not redraw the bar.
+  const key = unique.map((item) => item.pubkey).join(":");
+  const selection = useMemo(
+    () => selectProfiles(session.profiles, key ? key.split(":") : []),
+    [session.profiles, key],
+  );
+  const profiles = useSyncExternalStore(
+    selection.subscribe,
+    selection.snapshot,
+    selection.snapshot,
+  );
+  const agentPubkeys = useKnownAgentPubkeys(session, profiles);
   const mentioned = (pubkey: string) =>
     typeof mentions === "boolean" ? mentions : mentions.includes(pubkey);
   return (

@@ -42,8 +42,15 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   color: var(--text-on-selection);
 }
 .input[data-selection-inside] .token[data-editor-selected] * {
-  background-color: transparent;
   color: inherit;
+}
+/* A chip's remove X keeps its own hover and pressed fill when selected. It
+   carries the design system's unhashed class, so match it by attribute, which
+   CSS Modules leaves alone. */
+.input[data-selection-inside]
+  .token[data-editor-selected]
+  *:not([class~="inline-chip-remove"]) {
+  background-color: transparent;
 }
 /* A token paints its own selected state above. Its native selection colour is
    transparent because WebKit fills a line's selection gap with the colour of the
@@ -108,9 +115,6 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   margin: 0;
   line-height: inherit;
 }
-.markdownTable {
-  margin-block: var(--space-2);
-}
 .input:focus .markdownTable[class~="ProseMirror-selectednode"] {
   outline: 2px solid var(--border-focus);
 }
@@ -141,12 +145,10 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
 }
 
 .input blockquote {
-  margin: 0;
   border-left: 3px solid var(--text-subtle);
   padding-left: var(--space-3);
 }
 .input pre {
-  margin: 0;
   border-radius: var(--radius-chip);
   background: var(--affordance-subtle);
   padding: var(--space-2) var(--space-3);
@@ -164,7 +166,6 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   background-color: transparent;
 }
 .input :is(ul, ol) {
-  margin: 0;
   padding-left: var(--space-6);
 }
 .input ul {
@@ -178,6 +179,31 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
 }
 .input ol ol ol {
   list-style: lower-roman;
+}
+/* Blocks are spaced the way the timeline draws them. A paragraph is one
+   composer line, so paragraphs stay together and a blank line between them is
+   an empty one. */
+.input :is(ul, ol, blockquote, pre),
+.input .markdownTable {
+  margin-block: var(--space-4);
+}
+.input p + :is(ul, ol) {
+  margin-top: var(--space-2);
+}
+.input li + li,
+.input li > :is(ul, ol) {
+  margin-top: var(--space-1);
+}
+.input li > :is(ul, ol) {
+  margin-bottom: var(--space-1);
+}
+.input > :first-child,
+.input blockquote > :first-child {
+  margin-top: 0;
+}
+.input > :last-child,
+.input blockquote > :last-child {
+  margin-bottom: 0;
 }
 .input .taskItem {
   position: relative;

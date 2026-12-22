@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { HostProcessOptions } from "../../features/host/service";
-import type { Wire } from "./rpc";
+import { Oversized, type Wire } from "./rpc";
 import { sessionTag } from "./prompt";
 import {
   codexTurns,
@@ -333,7 +333,10 @@ function server(
                       },
                     }
                   : { result: {} };
-        options?.onStdout?.(`${JSON.stringify({ id: wire.id, ...reply })}\n`);
+        // Simulate a smaller frame so pagination tests need no 128 MiB payloads.
+        const line = JSON.stringify({ id: wire.id, ...reply });
+        if (Buffer.byteLength(line) > 4 * 1024 * 1024) throw new Oversized();
+        options?.onStdout?.(`${line}\n`);
       },
       end: async () => exit(0),
       kill: async () => exit(1),
@@ -848,18 +851,21 @@ it("restores the same script text when the first tail byte splits a character", 
   expect(whole).toMatchObject([{ id: "dense", input }]);
 
   const block = Buffer.from(`${JSON.stringify("🎈".repeat(16_383))} \n`);
-  writeFileSync(file, "");
-  for (let i = 0; i < 320; i++) appendFileSync(file, block);
-  appendFileSync(file, `${turnStart("earlier")}\n`);
   const previous = scriptCall("earlier-script", "🎈".repeat(1_024));
   const cut = Buffer.from(previous).indexOf("🎈") + 3;
   const seam = `${previous}\n${records}`;
-  appendFileSync(file, seam);
   // File size puts the 32 MiB cut inside the balloon in the preceding line.
   const remaining = (32 << 20) + cut - Buffer.byteLength(seam);
-  for (let i = 0; i < Math.floor(remaining / block.length); i++)
-    appendFileSync(file, block);
-  appendFileSync(file, Buffer.alloc(remaining % block.length, 32));
+  // One write: hundreds of small appends dominate this test's run time.
+  writeFileSync(
+    file,
+    Buffer.concat([
+      ...Array(320).fill(block),
+      Buffer.from(`${turnStart("earlier")}\n${seam}`),
+      ...Array(Math.floor(remaining / block.length)).fill(block),
+      Buffer.alloc(remaining % block.length, 32),
+    ]),
+  );
   expect((await read())?.turns[0]?.items).toEqual(whole);
 });
 

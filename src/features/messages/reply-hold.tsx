@@ -5,8 +5,10 @@ import {
   useMemo,
   type ReactNode,
 } from "react";
+import { EditorState } from "prosemirror-state";
 import { clearView, readView, writeView } from "../../shared/view-state";
 import type { RelaySession } from "../relay/session";
+import type { ComposerRecipientSet } from "../conversation/contracts";
 import { followUpQueue } from "./follow-up-queue";
 import {
   composerSchema,
@@ -15,8 +17,12 @@ import {
 } from "./composer-document";
 import {
   MAX_DRAFT_GIFS,
+  draftAgentsKey,
+  authoredDraft,
   mentionDraft,
+  savedDraft,
   type MentionDraft,
+  type MentionRecipient,
 } from "./mention-draft";
 
 type ReplyHold = {
@@ -28,7 +34,7 @@ type ReplyHold = {
    * the held text when it mounts, however late its conversation loads. */
   release?: number | undefined;
   /** The workspace's `composerDefault`, for its main composer only. */
-  composerDefault?: string | undefined;
+  composerDefault?: string | ComposerRecipientSet | undefined;
 };
 
 type Draft = Omit<ReplyHold, "held">;
@@ -56,7 +62,7 @@ let releases = 0;
  * workspace `id`, not to the target it shows, until a release confirms one. */
 export function ReplyHold({
   id,
-  held,
+  held: requested,
   target,
   session,
   channelId,
@@ -66,7 +72,7 @@ export function ReplyHold({
   id: string;
   held: boolean;
   /** Who the main composer starts addressed to; see ConversationWorkspaceProps. */
-  composerDefault?: string | undefined;
+  composerDefault?: string | ComposerRecipientSet | undefined;
   /** Identifies the target shown; a release confirms only this one. */
   target: string;
   /** The target's chat, whose queued messages wait while held. */
@@ -74,6 +80,9 @@ export function ReplyHold({
   channelId: string;
   children: ReactNode;
 }) {
+  // A nested workspace inherits the send restriction, but owns its draft
+  // and releases it only once both destinations have been confirmed.
+  const held = useReplyHold().held || requested;
   const visit = `${id}\n${target}`;
   const last = workspaces.get(id);
   let release = last?.release;
@@ -92,15 +101,32 @@ export function ReplyHold({
   // Every message row reads the hold, so its value changes only with it.
   const hold = useMemo(() => ({ held }), [held]);
   const count = release?.count;
+  // By value: a page may pass a new, equal array on every render.
+  const defaultKey = defaultValueKey(composerDefault);
   const draft = useMemo(
-    () => ({ draftKey: `reply-hold:${id}`, release: count, composerDefault }),
-    [id, count, composerDefault],
+    () => ({
+      draftKey: `reply-hold:${id}`,
+      release: count,
+      composerDefault:
+        defaultKey === undefined ? undefined : JSON.parse(defaultKey),
+    }),
+    [id, count, defaultKey],
   );
   return (
     <ReplyHoldContext value={hold}>
       <WorkspaceDraft value={draft}>{children}</WorkspaceDraft>
     </ReplyHoldContext>
   );
+}
+
+/** A page's default as a stable key. Anything else a page passes is no default,
+ * so it never throws here or stands in the way of a plugin's. */
+function defaultValueKey(value: unknown): string | undefined {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value))
+    return JSON.stringify(value.filter((key) => typeof key === "string"));
+  if ((value as { source?: unknown } | null)?.source === "latest-message")
+    return JSON.stringify({ source: "latest-message" });
 }
 
 /** Ends a release once the target's composer has nothing left to take, so a
@@ -184,35 +210,98 @@ export function MainComposer({
 const untouched = (draft: MentionDraft) =>
   !draft.text.trim() &&
   !draft.recipients.length &&
+  !draft.quiet?.length &&
   !draft.chatCards?.length &&
   !draft.gifs?.length &&
   !draft.forward;
 
-/** Moves held text into the confirmed target's draft. A saved draft keeps its
- * content and formatting, and the held text follows it after an empty line.
- * The held text is removed only after the draft has it, so a repeated call
- * adds nothing and a failed write loses nothing. Returns whether the held
- * slot no longer needs a carry. */
-export function carryHeldDraft(scope: string, from: string, to: string) {
+/** Moves held text, and any agents picked for it, into the confirmed target's
+ * draft. Of the held composer's own suggestions, only `members` go along. A
+ * saved draft keeps its content and formatting, and the held text follows it
+ * after an empty line. The held text is removed only after the draft has it,
+ * so a repeated call adds nothing and a failed write loses nothing. Returns
+ * whether the held slot no longer needs a carry. */
+export function carryHeldDraft(
+  scope: string,
+  from: string,
+  to: string,
+  members?: readonly string[],
+) {
   const stored = readView<unknown>(scope, from, null);
   if (stored === null) return true;
   const held = mentionDraft(stored);
+  const savedValue = readView<unknown>(scope, to, null);
+  const saved = mentionDraft(savedValue);
+  // Even a draft emptied by hand owns its recipients. Only what a send left
+  // behind permits the held composer's automatic suggestions.
+  const authored = authoredDraft(savedValue);
+  // The target's own pick wins. An empty pick only set the held agents aside,
+  // which says nothing about a draft the target already has.
+  const agents = readView<unknown>(scope, draftAgentsKey(from), null);
+  const picked = Array.isArray(agents) && !!agents.length;
+  if (
+    agents !== null &&
+    readView<unknown>(scope, draftAgentsKey(to), null) === null &&
+    (!authored || picked) &&
+    !writeView(scope, draftAgentsKey(to), agents)
+  )
+    return false;
   if (!untouched(held)) {
-    const saved = mentionDraft(readView<unknown>(scope, to, ""));
-    if (!writeView(scope, to, untouched(saved) ? stored : append(saved, held)))
+    const previous = authored ? saved : mentionDraft("");
+    const incoming = withoutSuggestions(
+      held,
+      (key) => !authored && (!members || members.includes(key)),
+    );
+    if (
+      !untouched(incoming) &&
+      !writeView(
+        scope,
+        to,
+        savedDraft(untouched(previous) ? incoming : append(previous, incoming)),
+      )
+    )
       return false;
   }
   try {
-    clearView(scope, from);
+    clearView(scope, from, draftAgentsKey(from));
   } catch {
     // Storage that cannot clear keeps the held text; the draft already has it.
   }
   return true;
 }
 
+function withoutSuggestions(
+  held: MentionDraft,
+  keep: (pubkey: string) => boolean,
+): MentionDraft {
+  const doc = readComposerDocument(held, [
+    ...held.recipients,
+    ...(held.quiet ?? []),
+  ]);
+  const source = projectComposerDocument(doc);
+  const drop = (person: MentionRecipient) =>
+    !!person.automatic && !keep(person.pubkey);
+  if (!source.draft.recipients.some(drop)) return held;
+  const tr = EditorState.create({ doc }).tr;
+  for (const person of [...source.draft.recipients].reverse()) {
+    if (!drop(person)) continue;
+    const end = person.end + (source.draft.text[person.end] === " " ? 1 : 0);
+    tr.delete(source.position(person.start), source.position(end, -1));
+  }
+  const { pending: _pending, ...draft } = projectComposerDocument(tr.doc).draft;
+  const { quiet: _quiet, ...rest } = held;
+  return { ...rest, ...draft };
+}
+
 function append(saved: MentionDraft, held: MentionDraft): MentionDraft {
-  const first = readComposerDocument(saved, saved.recipients);
-  const second = readComposerDocument(held, held.recipients);
+  const first = readComposerDocument(saved, [
+    ...saved.recipients,
+    ...(saved.quiet ?? []),
+  ]);
+  const second = readComposerDocument(held, [
+    ...held.recipients,
+    ...(held.quiet ?? []),
+  ]);
   const doc = composerSchema.nodes.doc.create(
     null,
     first.content

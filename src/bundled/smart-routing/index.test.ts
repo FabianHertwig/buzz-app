@@ -6,11 +6,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DecisionRequest } from "../../features/decisions/service";
 import type { MentionPlacer } from "../../features/agents/mention-placement";
 import type { RelayEvent } from "../../features/relay/events";
+import { communityDestination } from "../../features/communities/destination";
+import { relayPartition } from "../../features/relay/partition";
 import { threadReference } from "../../features/relay/thread-reference";
 import { bundledPlugins } from "..";
 import * as plugin from ".";
 import manifest from "./manifest.json";
-import { ELSEWHERE_NOTE, WHERE_KEYS } from "./where";
+import { ELSEWHERE_NOTE, EXPECTS_KEY, pickWho, WHERE_KEYS } from "./where";
 
 const hex = (c: string) => c.repeat(64);
 const OWNER = hex("a");
@@ -213,7 +215,9 @@ function start() {
             {
               type: "yes_no",
               probability:
-                key in w ? w[key as keyof typeof w] : (state.who[key] ?? 0),
+                key in w
+                  ? w[key as keyof typeof w]
+                  : (state.who[key] ?? (key === EXPECTS_KEY ? 0.9 : 0)),
             },
           ];
         }),
@@ -374,6 +378,7 @@ function start() {
     },
     clientFor,
     agent,
+    agents,
     running,
     boundRelays,
     selectRelay(next: typeof selectedRelay) {
@@ -408,7 +413,8 @@ const top = (id: string, content: string, tags: string[][] = []) => ({
 });
 const whoKeys = (request: DecisionRequest | undefined) =>
   Object.keys(request?.questions ?? {}).filter(
-    (key) => !(WHERE_KEYS as readonly string[]).includes(key),
+    (key) =>
+      key !== EXPECTS_KEY && !(WHERE_KEYS as readonly string[]).includes(key),
   );
 
 beforeEach(() => localStorage.clear());
@@ -456,6 +462,35 @@ describe("smart routing", () => {
     // The host asks the hook, which answers from that decision: no second
     // Jev call.
     await expect(f.landed(0)).resolves.toEqual({ topLevel: true });
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("doesn't pick anyone for a message that names people but notifies none, while an untagged one still routes", async () => {
+    const f = await setup();
+    f.state.where = { place: "working" };
+    // `@.Art`: Art is named with a reference and no `p` tag.
+    f.live()?.({
+      events: [
+        {
+          kind: 9,
+          pubkey: OWNER,
+          created_at: Math.floor(Date.now() / 1000),
+          ...top("q", "@Art is it done?", [["mention", ART]]),
+        },
+      ],
+      channelId: CH,
+    });
+    await vi.waitFor(async () => {
+      const log = JSON.parse(await f.tool().call(f.clientFor(), {}, {}));
+      expect(log.entries[0]).toMatchObject({
+        status: "skipped",
+        reason: "it names people without notifying them",
+      });
+    });
+    expect(f.calls).toHaveLength(0);
+    expect(f.delivered).toHaveLength(0);
+    await f.send(top("u", "is it done?"));
+    await vi.waitFor(() => expect(f.delivered).toHaveLength(1));
     expect(f.calls).toHaveLength(1);
   });
 
@@ -558,6 +593,7 @@ describe("smart routing", () => {
             authorId: PAT,
             createdAt: 100,
             content: "cached timeline note",
+            mentions: [],
           },
         ],
       }) as never;
@@ -751,7 +787,7 @@ describe("smart routing", () => {
     expect(placed.container.firstChild).toBeNull();
     placed.unmount();
 
-    f.state.who = { ART: 0.2, mbot: 0.1 };
+    f.state.who = { ART: 0.2, mbot: 0.1, [EXPECTS_KEY]: 0.1 };
     await f.send(top("4", "just thinking aloud"));
     await vi.waitFor(() =>
       expect(action.matches({ id: hex("4") }, f.session)).toBe(true),
@@ -936,14 +972,470 @@ describe("smart routing", () => {
     await expect(pending).resolves.toBeUndefined();
   });
 
-  it("ranks only agents this app copy can actually deliver mentions to", async () => {
+  it("ranks the owner's agents that can't be woken here, and wakes no one when one of them wins", async () => {
     const f = await setup();
-    // ART has higher Jev score (0.84) than mbot (0.72), but this copy cannot deliver to ART.
     f.state.who = { ART: 0.84, mbot: 0.72 };
     f.state.deliverable.delete(ART);
     await f.send(top("7", "who can take this?"));
-    await vi.waitFor(() => expect(f.delivered).toHaveLength(1));
-    expect(whoKeys(f.calls[0])).toEqual(["mbot"]);
-    expect(f.delivered[0]?.key).toBe(MBOT);
+    await vi.waitFor(() => expect(f.calls).toHaveLength(1));
+    expect(whoKeys(f.calls[0]).sort()).toEqual(["ART", "mbot"]);
+    // The owner's agent elsewhere, at the top level with no hint.
+    f.state.who = { ART: 0.3, mbot: 0.9 };
+    f.state.deliverable.add(ART);
+    f.state.deliverable.delete(MBOT);
+    await f.send(top("8", "mbot, can you check staging?"));
+    await vi.waitFor(async () => {
+      const log = JSON.parse(await f.tool().call(f.clientFor(ART), {}, {}));
+      expect(log.entries.map((e: { status: string }) => e.status)).toEqual([
+        "none",
+        "none",
+      ]);
+    });
+    expect(f.delivered).toHaveLength(0);
+  });
+
+  it("wakes no lone agent on a weak yes", async () => {
+    const f = await setup();
+    for (const list of [f.agents, f.running])
+      list.splice(
+        list.findIndex((agent) => agent.pubkey === MBOT),
+        1,
+      );
+    f.state.who = { ART: 0.2, [EXPECTS_KEY]: 0.95 };
+    await f.send(top("8", "mbot, can you check staging?"));
+    await vi.waitFor(() => expect(f.calls).toHaveLength(1));
+    expect(whoKeys(f.calls[0])).toEqual(["ART"]);
+    await vi.waitFor(async () => {
+      const log = JSON.parse(await f.tool().call(f.clientFor(ART), {}, {}));
+      expect(log.entries[0]?.status).toBe("none");
+    });
+    expect(f.delivered).toHaveLength(0);
+  });
+
+  it("skips routing when the owner's agents don't all fit in one request", async () => {
+    const f = await setup();
+    const extra = Array.from({ length: 25 }, (_, n) =>
+      f.agent((n + 10).toString(16).padStart(2, "0").repeat(32), `bot${n}`),
+    );
+    f.running.push(...extra);
+    const members = [OWNER, MBOT, ART, ...extra.map((agent) => agent.pubkey)];
+    f.session.channels.list = () =>
+      ({
+        channels: [{ id: CH, name: "work", channelType: "stream", members }],
+      }) as never;
+    f.live()?.({
+      events: [
+        {
+          ...top("4", "who has this?"),
+          kind: 9,
+          pubkey: OWNER,
+          created_at: Math.floor(Date.now() / 1000),
+        },
+      ],
+      channelId: CH,
+    });
+    await vi.waitFor(async () => {
+      const log = JSON.parse(await f.tool().call(f.clientFor(ART), {}, {}));
+      expect(log.entries[0]?.status).toBe("skipped");
+    });
+    expect(f.calls).toHaveLength(0);
+    expect(f.delivered).toHaveLength(0);
+  });
+  describe("an untagged reply in a thread", () => {
+    const inThread = (id: string, content: string, tags: string[][] = []) =>
+      top(id, content, [
+        ["e", EARLIER, "", "root"],
+        ["e", EARLIER, "", "reply"],
+        ...tags,
+      ]);
+    const reply = (id: string, pubkey: string, s: number, p: string) => ({
+      ...inThread(id, `reply ${id}`, [["p", p]]),
+      kind: 9,
+      pubkey,
+      created_at: s,
+    });
+    /** Pat's thread root, then `replies` from the relay. */
+    const thread = async (replies: ReturnType<typeof reply>[]) => {
+      const f = await setup();
+      f.session.read.mockResolvedValue([
+        {
+          id: EARLIER,
+          kind: 9,
+          pubkey: PAT,
+          created_at: 100,
+          tags: [["h", CH]],
+          content: "please review the plan",
+        },
+        ...replies,
+      ] as never);
+      return f;
+    };
+    const entry = async (f: Awaited<ReturnType<typeof setup>>) => {
+      await vi.waitFor(async () => {
+        const log = JSON.parse(await f.tool().call(f.clientFor(ART), {}, {}));
+        expect(log.entries[0]?.wake ?? log.entries[0]?.status).toMatch(
+          /delivered|none/,
+        );
+      });
+      return JSON.parse(await f.tool().call(f.clientFor(ART), {}, {}))
+        .entries[0];
+    };
+    /** The agents the hint names: by name only, not its wording. */
+    const hint = (f: Awaited<ReturnType<typeof setup>>) => {
+      const text: string | undefined = JSON.parse(f.calls[0]?.state ?? "{}")
+        .new_message.replying_after;
+      return text === undefined
+        ? undefined
+        : ["ART", "mbot"].filter((name) => text.includes(name));
+    };
+
+    it("right after an agent's report to the owner goes to that agent", async () => {
+      const f = await thread([reply("2", ART, 101, OWNER)]);
+      f.state.who = { ART: 0.4, mbot: 0.12, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("3", "why not fix the second one too?"));
+      await vi.waitFor(() => expect(f.delivered).toHaveLength(1));
+      expect(f.delivered[0]?.key).toBe(ART);
+      expect(hint(f)).toEqual(["ART"]);
+      expect(await entry(f)).toMatchObject({ agent: "ART", expects: 0.9 });
+    });
+
+    it("finds a report outside the last ten messages, past agent-to-agent replies", async () => {
+      const f = await thread([
+        reply("2", ART, 101, OWNER),
+        ..."3456789bde".split("").map((id, n) => reply(id, MBOT, 102 + n, ART)),
+      ]);
+      f.state.who = { ART: 0.24, mbot: 0.12, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("f", "why not fix the second one too?"));
+      await vi.waitFor(() => expect(f.delivered).toHaveLength(1));
+      expect(f.delivered[0]?.key).toBe(ART);
+      expect(hint(f)).toEqual(["ART"]);
+      expect(
+        JSON.parse(f.calls[0]?.state ?? "{}").recent_messages,
+      ).toHaveLength(10);
+    });
+
+    it("reads the relay for a thread even when the channel window has ten of its replies", async () => {
+      const f = await thread([reply("2", ART, 101, OWNER)]);
+      f.session.channels.window = () =>
+        ({
+          status: "ready",
+          hasMore: false,
+          rows: "3456789bde".split("").map((id, n) => ({
+            id: hex(id),
+            authorId: MBOT,
+            createdAt: 102 + n,
+            content: `broadcast ${id}`,
+            threadRootId: EARLIER,
+            channelBroadcast: true,
+            mentions: [ART],
+          })),
+        }) as never;
+      await f.send(inThread("f", "why not fix the second one too?"));
+      await vi.waitFor(() => expect(f.calls).toHaveLength(1));
+      expect(f.session.read).toHaveBeenCalled();
+      expect(hint(f)).toEqual(["ART"]);
+    });
+
+    it.each([
+      ["a teammate", PAT],
+      ["someone else's agent", hex("7")],
+    ])(
+      "sends no hint when %s tagged the owner after the agent's report",
+      async (_name, pubkey) => {
+        const f = await thread([
+          reply("2", ART, 101, OWNER),
+          reply("6", pubkey, 102, OWNER),
+        ]);
+        f.running.push(f.agent(hex("7"), "zed", { owner: hex("8") }));
+        const list = f.session.channels.list;
+        f.session.channels.list = () => {
+          const listed = list();
+          for (const channel of listed.channels) channel.members.push(hex("7"));
+          return listed;
+        };
+        await f.send(inThread("3", "why?"));
+        await vi.waitFor(() => expect(f.calls).toHaveLength(1));
+        expect(hint(f)).toBeUndefined();
+      },
+    );
+
+    it.each([
+      ["send confirmation", "confirm"],
+      ["the history read", "read"],
+    ])("ranks an agent that shows up during %s", async (_name, when) => {
+      const f = await thread([
+        reply("2", ART, 101, OWNER),
+        reply("6", MBOT, 102, OWNER),
+      ]);
+      const remote = f.agent(MBOT, "mbot", { key: "remote-mbot" });
+      for (const list of [f.agents, f.running])
+        list.splice(
+          list.findIndex((agent) => agent.pubkey === MBOT),
+          1,
+        );
+      const arrive = () => void f.agents.push(remote);
+      if (when === "confirm") {
+        const confirm = f.session.ownerMentions.confirmedOwnerSends;
+        f.session.ownerMentions.confirmedOwnerSends = (place, ids) => {
+          arrive();
+          return confirm(place, ids);
+        };
+      } else {
+        const history = await f.session.read();
+        f.session.read.mockImplementation(async () => {
+          arrive();
+          return history;
+        });
+      }
+      f.state.who = { ART: 0.3, mbot: 0.85, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("3", "why?"));
+      expect(await entry(f)).toMatchObject({ status: "none", agent: "mbot" });
+      expect(hint(f)).toEqual(["mbot"]);
+      expect(f.delivered).toHaveLength(0);
+    });
+
+    it("neither ranks nor wakes a local agent removed during the history read", async () => {
+      const f = await thread([reply("2", MBOT, 101, OWNER)]);
+      f.session.profiles
+        .snapshot()
+        .set(MBOT, { name: "mbot", isAgent: true } as never);
+      const history = await f.session.read();
+      f.session.read.mockImplementation(async () => {
+        for (const list of [f.agents, f.running])
+          list.splice(
+            list.findIndex((agent) => agent.pubkey === MBOT),
+            1,
+          );
+        return history;
+      });
+      f.state.who = { ART: 0.3, mbot: 0.85, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("3", "why?"));
+      expect(await entry(f)).not.toMatchObject({ agent: "mbot" });
+      expect(Object.keys(f.calls[0]?.questions ?? {})).not.toContain("mbot");
+      expect(f.delivered).toHaveLength(0);
+    });
+
+    it("skips Jev when the only agent leaves during the history read", async () => {
+      const f = await thread([reply("2", ART, 101, OWNER)]);
+      for (const list of [f.agents, f.running])
+        list.splice(
+          list.findIndex((agent) => agent.pubkey === MBOT),
+          1,
+        );
+      const history = await f.session.read();
+      f.session.read.mockImplementation(async () => {
+        for (const list of [f.agents, f.running])
+          list.splice(
+            list.findIndex((agent) => agent.pubkey === ART),
+            1,
+          );
+        return history;
+      });
+      // Reads the log; not a channel member, so never ranked.
+      const reader = f.agent(hex("9"), "reader");
+      f.agents.push(reader);
+      f.live()?.({
+        events: [
+          {
+            ...inThread("3", "why?"),
+            kind: 9,
+            pubkey: OWNER,
+            created_at: Math.floor(Date.now() / 1000),
+          },
+        ],
+        channelId: CH,
+      });
+      await vi.waitFor(async () => {
+        const log = JSON.parse(
+          await f.tool().call(f.clientFor(reader.pubkey), {}, {}),
+        );
+        expect(log.entries[0]?.status).toBe("skipped");
+      });
+      expect(f.calls).toHaveLength(0);
+      expect(f.delivered).toHaveLength(0);
+    });
+
+    it("wakes no one when the winner stops running here during the history read", async () => {
+      const f = await thread([reply("2", MBOT, 101, OWNER)]);
+      const history = await f.session.read();
+      f.session.read.mockImplementation(async () => {
+        f.running.splice(
+          f.running.findIndex((agent) => agent.pubkey === MBOT),
+          1,
+        );
+        return history;
+      });
+      f.state.who = { ART: 0.3, mbot: 0.85, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("3", "why?"));
+      expect(await entry(f)).toMatchObject({
+        status: "none",
+        agent: "mbot",
+        reason: "the winner can't be woken here",
+      });
+      expect(f.delivered).toHaveLength(0);
+    });
+
+    it("lets only a sure pick win when an unranked agent addressed the owner last", async () => {
+      const f = await thread([
+        reply("2", ART, 101, OWNER),
+        reply("6", hex("7"), 102, OWNER),
+      ]);
+      f.session.profiles
+        .snapshot()
+        .set(hex("7"), { name: "ghost", isAgent: true } as never);
+      f.state.who = { ART: 0.3, mbot: 0.05, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("3", "why?"));
+      expect(await entry(f)).toMatchObject({ status: "none" });
+      expect(hint(f)).toBeUndefined();
+      expect(f.delivered).toHaveLength(0);
+    });
+
+    it("asks about up to 32 agents, with no placement questions to make room for", async () => {
+      const f = await thread([]);
+      const extra = Array.from({ length: 28 }, (_, n) =>
+        f.agent((n + 10).toString(16).padStart(2, "0").repeat(32), `bot${n}`),
+      );
+      f.running.push(...extra);
+      const members = [OWNER, MBOT, ART, ...extra.map((agent) => agent.pubkey)];
+      f.session.channels.list = () =>
+        ({
+          channels: [{ id: CH, name: "work", channelType: "stream", members }],
+        }) as never;
+      await f.send(inThread("3", "who has this?"));
+      expect(whoKeys(f.calls[0])).toHaveLength(30);
+      expect(f.calls[0]?.questions[EXPECTS_KEY]).toBeDefined();
+    });
+
+    it("names the owner's agent who addressed him last, even one this copy can't wake", async () => {
+      const f = await thread([
+        reply("2", ART, 101, OWNER),
+        reply("6", MBOT, 102, OWNER),
+      ]);
+      f.state.deliverable.delete(MBOT);
+      f.state.who = { ART: 0.3, mbot: 0.85, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("3", "why?"));
+      expect(await entry(f)).toMatchObject({
+        status: "none",
+        agent: "mbot",
+      });
+      expect(whoKeys(f.calls[0]).sort()).toEqual(["ART", "mbot"]);
+      expect(hint(f)).toEqual(["mbot"]);
+      expect(f.delivered).toHaveLength(0);
+    });
+
+    it("goes to another agent the owner names", async () => {
+      const f = await thread([
+        reply("2", ART, 101, OWNER),
+        reply("6", MBOT, 102, ART),
+      ]);
+      f.state.who = { ART: 0.3, mbot: 0.8, [EXPECTS_KEY]: 0.9 };
+      await f.send(inThread("3", "mbot, what did you agree with?"));
+      await vi.waitFor(() => expect(f.delivered).toHaveLength(1));
+      expect(f.delivered[0]?.key).toBe(MBOT);
+    });
+
+    it.each([
+      ["needs no answer", { ART: 0.4, mbot: 0.12, [EXPECTS_KEY]: 0.1 }],
+      ["is a near-tie", { ART: 0.24, mbot: 0.23, [EXPECTS_KEY]: 0.9 }],
+      // Live Jev's scores for "thanks" after ART's report.
+      [
+        "needs no answer, however sure the who",
+        { ART: 0.71, mbot: 0.07, [EXPECTS_KEY]: 0.11 },
+      ],
+    ])("wakes no one when it %s", async (_name, who) => {
+      const f = await thread([reply("2", ART, 101, OWNER)]);
+      f.state.who = who;
+      await f.send(inThread("3", "thanks"));
+      expect(await entry(f)).toMatchObject({
+        status: "none",
+        expects: who[EXPECTS_KEY],
+      });
+      expect(f.delivered).toHaveLength(0);
+    });
+  });
+
+  it("asks whether anyone should answer only when no agent's question has to go, and never under an agent's name", async () => {
+    const f = await setup();
+    const extra = Array.from({ length: 24 }, (_, n) => {
+      const pubkey = (n + 10).toString(16).padStart(2, "0").repeat(32);
+      f.state.deliverable.add(pubkey);
+      return f.agent(pubkey, n ? `bot${n}` : EXPECTS_KEY);
+    });
+    f.running.push(...extra);
+    const members = [OWNER, MBOT, ART, ...extra.map((agent) => agent.pubkey)];
+    f.session.channels.list = () =>
+      ({
+        channels: [{ id: CH, name: "work", channelType: "stream", members }],
+      }) as never;
+    // 26 agents and 6 where questions fill the 32.
+    await f.send(top("4", "who has this?"));
+    expect(whoKeys(f.calls[0])).toHaveLength(26);
+    expect(f.calls[0]?.questions[EXPECTS_KEY]).toBeUndefined();
+    expect(whoKeys(f.calls[0])).toContain(
+      `${EXPECTS_KEY} (${extra[0]?.pubkey.slice(0, 6)})`,
+    );
+    // In a thread there is room, and the agent keeps its own key.
+    await f.send(top("5", "and now?", [["e", EARLIER, "", "reply"]]));
+    await vi.waitFor(() => expect(f.calls).toHaveLength(2));
+    expect(Object.keys(f.calls[1]?.questions ?? {})).toEqual(
+      expect.arrayContaining([
+        EXPECTS_KEY,
+        `${EXPECTS_KEY} (${extra[0]?.pubkey.slice(0, 6)})`,
+      ]),
+    );
+  });
+
+  it.each([
+    ["a lead of exactly 0.10", [0.3, 0.2], 0.9, "A"],
+    ["a lead just under 0.10", [0.216, 0.12], 0.9, undefined],
+    ["a reply expected at exactly 0.50", [0.4, 0.12], 0.5, undefined],
+    ["a lone agent at 0.20", [0.2], 0.9, undefined],
+    ["a lone agent at 0.10", [0.1], 0.9, undefined],
+    ["a lead over near-zero scores", [0.12, 0.02], 0.9, undefined],
+    ["a top yes of exactly 0.50, unasked", [0.5, 0.45], undefined, undefined],
+    ["unasked, lead over margin", [0.4, 0.2], undefined, undefined],
+    ["a top yes over 0.50, unasked", [0.51, 0.45], undefined, "A"],
+    [
+      "a top yes over 0.50 with no reply expected",
+      [0.51, 0.45],
+      0.1,
+      undefined,
+    ],
+    ["a unique top yes over 0.50, reply expected", [0.51, 0.45], 0.9, "A"],
+  ])("picks by rule for %s", (_name, scores, expects, pick) => {
+    const ranked = scores.map((p, n) => ["AB"[n] ?? "", p] as const);
+    expect(pickWho(ranked, expects).pick).toBe(pick);
+  });
+
+  it("a lone agent at zero is not a tie", () => {
+    expect(pickWho([["A", 0]], 0.9)).toEqual({ tie: false });
+  });
+
+  it("shows and logs the reply-expected answer, and reads older entries without it", async () => {
+    const older = {
+      id: hex("4"),
+      at: 1,
+      channelId: CH,
+      snippet: "from before",
+      flow: "who",
+      status: "none",
+      yes: { ART: 0.3 },
+    };
+    localStorage.setItem(
+      `buzz.smart-routing.log.v2:${relayPartition(communityDestination("wss://relay.example").url, OWNER)}`,
+      JSON.stringify([older]),
+    );
+    const f = await setup();
+    const log = JSON.parse(await f.tool().call(f.clientFor(ART), {}, {}));
+    expect(log.thresholds.whoMargin).toBe(0.1);
+    expect(log.entries).toEqual([older]);
+    const without = plugin.details(log.entries[0]).split("\n");
+    const withIt = plugin
+      .details({ ...log.entries[0], expects: 0.95 })
+      .split("\n");
+    expect(withIt).toHaveLength(without.length + 1);
+    expect(withIt.filter((line) => !without.includes(line))).toEqual([
+      expect.stringContaining("95%"),
+    ]);
   });
 });

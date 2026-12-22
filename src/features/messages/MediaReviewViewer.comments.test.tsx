@@ -22,6 +22,7 @@ import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
 import type { LiveCallbacks } from "../relay/live";
 import type { ReadFilter, RelayEvent } from "../relay/events";
 import { createRelaySession } from "../relay/session";
+import { channelTyping } from "../relay/use-channel-typing";
 import {
   keypair,
   message,
@@ -632,6 +633,11 @@ it.each(["pointer", "keyboard"] as const)(
 
     expect(composer).toHaveFocus();
     expect(pause).toHaveBeenCalledOnce();
+
+    // The user can enter a comment before a slow clip has metadata.
+    const play = vi.spyOn(video, "play").mockClear();
+    fireEvent.loadedMetadata(video);
+    expect(play).not.toHaveBeenCalled();
   },
 );
 
@@ -1052,6 +1058,12 @@ it.each(["image", "video"] as const)(
     await owner.session.profiles.ensure([agent], "background");
     const typing = [{ pubkey: agent, channelId: "one", threadRootId: root.id }];
     vi.spyOn(owner.session.typing, "snapshot").mockReturnValue(typing);
+    vi.spyOn(owner.session.typing, "channel").mockImplementation((channelId) =>
+      channelTyping(
+        { snapshot: () => typing, subscribe: () => () => {} },
+        channelId,
+      ),
+    );
     // Closing and reopening the comments mounts the real host with the new signal.
     fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));

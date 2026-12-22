@@ -1,6 +1,21 @@
 // @vitest-environment jsdom
 import { type Context as CordisContext, Context } from "@deepseek-ai/cordis";
+import "@testing-library/jest-dom/vitest";
+import {
+  act,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { createElement } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import { newAvatarPlay } from "../features/profiles/avatar-play";
+import { stubAnimationPlays } from "../features/profiles/avatar-animation-testing";
+import { useAvatarAnimation } from "../features/profiles/use-avatar-preview";
+import { ToastProvider } from "../shared/design-system/ui/Toast";
+import { AppearanceSettings } from "./AppearanceSettings";
 import { PluginRuntime } from "../plugins/runtime";
 import type { PluginInfo } from "../plugins/types";
 import { createAppearance } from "../shared/theme/service";
@@ -12,6 +27,7 @@ import {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   localStorage.clear();
 });
 
@@ -36,6 +52,7 @@ it("offers appearance, clock, names and the message and agent preferences, and n
       value: "small",
       saved: true,
     },
+    { key: "appearance.animate_avatars", value: true, saved: true },
     { key: "clock.hour_cycle", value: "system", saved: true },
     { key: "clock.seconds", value: false, saved: true },
     { key: "clock.message_timestamps", value: "show", saved: true },
@@ -60,7 +77,6 @@ it("offers appearance, clock, names and the message and agent preferences, and n
     { key: "agents.remember_mentioned", value: true, saved: true },
     { key: "search.unread_first", value: true, saved: true },
     { key: "search.message_sort", value: "relevance", saved: true },
-    { key: "sidebar.working_agents_in_previews", value: true, saved: true },
   ] as const;
   type ExpectedKey = (typeof expected)[number]["key"];
   // Keep DeviceSettingKey narrowed to the exact literal union, never `string`.
@@ -320,7 +336,18 @@ it("lets every plugin read and subscribe, and only one that declares host.device
   });
   runtime.reconcile([
     plugin("example.reader", { deviceSettingWrites: false }),
-    plugin("example.writer", { deviceSettingWrites: true }),
+    plugin("example.writer", {
+      deviceSettingWrites: true,
+      secrets: [
+        {
+          id: "api",
+          label: "API key",
+          origins: ["https://api.example.com"],
+          header: "authorization",
+          scheme: "Bearer",
+        },
+      ],
+    }),
   ]);
   await vi.waitFor(() => expect(scopes.size).toBe(2));
   const reader = scopes.get("example.reader")?.reflect.get("deviceSettings");
@@ -335,6 +362,11 @@ it("lets every plugin read and subscribe, and only one that declares host.device
   expect(changed).not.toHaveBeenCalled();
 
   expect(writer.set("appearance.mode", "dark").value).toBe("dark");
+  // The owner that may write settings also carries its credential slots.
+  const writerOwner = scopes.get("example.writer")?.pluginOwner;
+  expect(writerOwner?.secretSlots).toEqual(["api"]);
+  expect(Object.isFrozen(writerOwner?.secretSlots)).toBe(true);
+  expect(() => writer.set("channels.new_private", false)).toThrow();
   expect(reader.get("appearance.mode").value).toBe("dark");
   expect(reader.list()[0]).toMatchObject({ value: "dark" });
   expect(changed).toHaveBeenCalledTimes(1);
@@ -372,5 +404,61 @@ it("lets every plugin read and subscribe, and only one that declares host.device
   expect(writer.set("appearance.mode", "light").value).toBe("light");
   await runtime.dispose();
   await root.fiber.dispose();
+  appearance.dispose();
+});
+
+it("lets an agent turn avatar animation off and on, and an open avatar and the Settings switch follow at once", async () => {
+  const appearance = createAppearance(window);
+  const settings = deviceSettings(appearance);
+  const entry = settings
+    .list()
+    .find(({ key }) => key === "appearance.animate_avatars");
+  expect(entry).toMatchObject({ value: true, saved: true });
+  // An agent can explain why nothing moves.
+  expect(`${entry?.description} ${entry?.applies}`).toMatch(/Reduce motion/);
+  const plays = stubAnimationPlays();
+  const apng = readFileSync("tests/fixtures/attachment-media/animated.png");
+  vi.stubGlobal("fetch", async (url: string) =>
+    url.includes("/media?") ? new Response(apng) : Response.json({}),
+  );
+  vi.stubGlobal(
+    "Image",
+    class {
+      src = "";
+      decode = () => Promise.resolve();
+      removeAttribute() {}
+    },
+  );
+  const origin = "https://current.example";
+  const picture = `${origin}/media/${"a".repeat(64)}.png#buzz-anim=${encodeURIComponent(`${origin}/media/${"c".repeat(64)}.png`)}`;
+  const play = newAvatarPlay();
+  const avatar = renderHook(() =>
+    useAvatarAnimation(picture, undefined, (url) => `/media?url=${url}`, play),
+  );
+  const page = render(createElement(AppearanceSettings, { appearance }), {
+    wrapper: ToastProvider,
+  });
+  const toggle = () => screen.getByRole("switch", { name: "Animate avatars" });
+  expect(toggle()).toBeChecked();
+  await waitFor(() =>
+    expect(avatar.result.current).toEqual({ src: plays[0], ending: false }),
+  );
+  act(() => {
+    expect(set(settings, "appearance.animate_avatars", false).value).toBe(
+      false,
+    );
+  });
+  expect(avatar.result.current).toBeUndefined();
+  expect(toggle()).not.toBeChecked();
+  expect(localStorage.getItem("buzz-animate-avatars.v1")).toBe("off");
+  expect(() => set(settings, "appearance.animate_avatars", "on")).toThrow(
+    "appearance.animate_avatars takes true or false",
+  );
+  act(() => {
+    set(settings, "appearance.animate_avatars", true);
+  });
+  expect(toggle()).toBeChecked();
+  page.unmount();
+  avatar.unmount();
   appearance.dispose();
 });

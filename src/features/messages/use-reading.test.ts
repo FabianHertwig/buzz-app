@@ -99,7 +99,7 @@ function setup({
     dispose: ReturnType<typeof vi.fn>;
     manual: number;
   }[] = [];
-  let observe = async () => {};
+  let observe = async (): Promise<undefined> => undefined;
   // The real lease fences on the manual-unread revision current at creation.
   let manual = 0;
   const leave = vi.fn();
@@ -108,7 +108,7 @@ function setup({
       manual,
       view: vi.fn(),
       observe: vi.fn(() => observe()),
-      catchUp: vi.fn(async () => {}),
+      catchUp: vi.fn(async () => undefined),
       dispose: vi.fn(),
     };
     leases.push(lease);
@@ -524,8 +524,8 @@ it("active content reflow cannot revoke dwell already queued for durability", as
   let release: (() => void) | undefined;
   h.setObserve(
     () =>
-      new Promise<void>((resolve) => {
-        release = resolve;
+      new Promise<undefined>((resolve) => {
+        release = () => resolve(undefined);
       }),
   );
   try {
@@ -606,6 +606,30 @@ it.each(["membership", "huddle"])(
     expect(h.dwelled()?.observe).toHaveBeenCalledExactlyOnceWith([
       "conversation",
     ]);
+  },
+);
+
+it.each(["message", "membership", "huddle", "held root"])(
+  "a tall %s row filling the view counts as viewed only if a person can see it",
+  (kind) => {
+    const h = setup();
+    const tall = row(kind === "held root" ? "root" : kind, -100, 900);
+    const held = document.createElement("div");
+    held.dataset.heldRoot = "";
+    held.append(tall);
+    h.setRows([kind === "held root" ? held : tall]);
+    const id = tall.dataset.messageId ?? "";
+    const seen = kind === "message";
+    h.mutation();
+    vi.advanceTimersToNextFrame(); // Row changes are measured in the next frame.
+    const reported = h.leases.flatMap((lease) =>
+      lease.view.mock.calls.flatMap(([ids]) => ids as string[]),
+    );
+    expect(reported.includes(id)).toBe(seen);
+    // While the next frame waits, a render asks the row itself.
+    h.mutation();
+    const viewing = h.leases.at(-1)?.view.mock.calls.at(-1)?.[1];
+    expect(viewing(id, false)).toBe(seen);
   },
 );
 

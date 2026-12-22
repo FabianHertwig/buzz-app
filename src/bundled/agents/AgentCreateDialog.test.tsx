@@ -15,6 +15,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
 import { useLayoutEffect } from "react";
 import {
   afterEach,
@@ -25,6 +26,7 @@ import {
   onTestFinished,
   vi,
 } from "vitest";
+import { stubAnimationPlays } from "../../features/profiles/avatar-animation-testing";
 import { type ReactNode, useEffect, useSyncExternalStore } from "react";
 import { CreateModelChoices } from "../../features/agents/CreateModelChoices";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
@@ -43,6 +45,9 @@ import {
   croppedAvatar,
   emojiAvatar,
   emojiAvatarScale,
+  readAnimatedAvatarImage,
+  prepareAvatarStill,
+  uploadAnimatedAvatar,
   uploadAvatar,
 } from "../../features/profiles/avatar-upload";
 import { CHECK_MS } from "../../features/agents/recommended";
@@ -56,6 +61,9 @@ import { Select } from "../../shared/design-system/ui/Select";
 vi.mock("../../features/profiles/avatar-upload", async (actual) => ({
   ...(await actual<typeof import("../../features/profiles/avatar-upload")>()),
   uploadAvatar: vi.fn(),
+  uploadAnimatedAvatar: vi.fn(),
+  readAnimatedAvatarImage: vi.fn(),
+  prepareAvatarStill: vi.fn(),
   emojiAvatar: vi.fn(),
   paintEmojiAvatar: vi.fn(),
   croppedAvatar: vi.fn(),
@@ -328,12 +336,14 @@ it("cancels an in-flight Gloopy swap before switching to Emoji", async () => {
     cancel: ReturnType<typeof vi.fn>;
     finished: Promise<void>;
   }[] = [];
-  Element.prototype.animate = vi.fn(() => {
+  Element.prototype.animate = vi.fn((keyframes) => {
     const animation = {
       cancel: vi.fn(),
       finished: new Promise<void>(() => {}),
     };
-    animations.push(animation);
+    // Motion v15 starts WAAPI opacity animations for the backdrop crossfade
+    // synchronously; track only the swap's keyframe-array animations.
+    if (Array.isArray(keyframes)) animations.push(animation);
     return animation as unknown as Animation;
   });
   const { dialog, user } = setup([echo]);
@@ -505,7 +515,13 @@ it("previews an upload in place with progress and cancel, keeping Name editable"
     target: { files: [file] },
   });
   await within(dialog).findByRole("img", { name: "Uploading avatar" });
-  expect(URL.createObjectURL).toHaveBeenCalledWith(file);
+  await waitFor(() =>
+    expect(
+      within(dialog)
+        .getByRole("img", { name: "Uploading avatar" })
+        .querySelector("img"),
+    ).toHaveAttribute("src", "blob:upload"),
+  );
   const ring = within(dialog).getByRole("progressbar", {
     name: "Uploading image",
   });
@@ -612,6 +628,159 @@ it("pans and zooms an uploaded image, then saves the framed crop", async () => {
     cropped,
     "https://a.example",
     expect.any(AbortSignal),
+  );
+});
+
+it.each(["webp"])(
+  "saves and previews an animated %s avatar",
+  async (format) => {
+    const plays = stubAnimationPlays();
+    const relay = "https://a.example";
+    const animation = `${relay}/media/${"b".repeat(64)}.${format}`;
+    const bytes = readFileSync(
+      `tests/fixtures/attachment-media/animated.${format}`,
+    );
+    // The broker registers the community before its media mounts, then
+    // serves the animation for its playback check.
+    vi.stubGlobal("fetch", async (url: string) =>
+      url.includes(encodeURIComponent(animation))
+        ? new Response(bytes)
+        : Response.json({}),
+    );
+    const descriptor = `${relay}/media/${"a".repeat(64)}.png#buzz-anim=${encodeURIComponent(animation)}`;
+    const file = new File(["animation"], `avatar.${format}`, {
+      type: `image/${format}`,
+    });
+    const parts = {
+      poster: new File(["poster"], "avatar.png", { type: "image/png" }),
+      animation: file,
+    };
+    vi.mocked(readAnimatedAvatarImage).mockResolvedValueOnce(parts);
+    vi.mocked(uploadAnimatedAvatar).mockResolvedValueOnce(descriptor);
+    const { agents, dialog, user } = setup([echo], undefined, relay);
+    await user.type(within(dialog).getByLabelText("Name"), "Nova");
+    fireEvent.change(within(dialog).getByLabelText("Upload an image"), {
+      target: {
+        files: [file],
+      },
+    });
+    await waitFor(() => expect(createButton()).toBeEnabled());
+    expect(
+      within(dialog).queryByRole("application", { name: "Image position" }),
+    ).toBeNull();
+    expect(within(dialog).queryByRole("slider", { name: "Zoom" })).toBeNull();
+    // The preview shows the still from the file, then, once checked and
+    // decoded, plays its own copy once over that still, as it will elsewhere.
+    await waitFor(() => expect(plays).toHaveLength(2));
+    const preview = within(dialog).getByRole("img", {
+      name: "Selected avatar",
+    });
+    await waitFor(() =>
+      expect(
+        preview.querySelector("img[data-avatar-animation]"),
+      ).toHaveAttribute("src", plays[1]),
+    );
+    expect(
+      preview.querySelector("img:not([data-avatar-animation])"),
+    ).toHaveAttribute("src", plays[0]);
+    await user.click(createButton());
+    await waitFor(() =>
+      expect(agents.create).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ picture: descriptor }),
+      ),
+    );
+  },
+);
+
+it("keeps an oversized animation as a still when the user chooses it", async () => {
+  vi.mocked(readAnimatedAvatarImage).mockResolvedValueOnce("still-only");
+  const still = new File(["poster"], "avatar.png", { type: "image/png" });
+  vi.mocked(prepareAvatarStill).mockResolvedValueOnce(still);
+  const picture = "https://a.example/still.png";
+  let uploaded!: () => void;
+  vi.mocked(uploadAvatar).mockReturnValueOnce(
+    new Promise((resolve) => {
+      uploaded = () => resolve(picture);
+    }),
+  );
+  const { agents, dialog, user } = setup(
+    [echo],
+    undefined,
+    "https://a.example",
+  );
+  await user.type(within(dialog).getByLabelText("Name"), "Nova");
+  fireEvent.change(within(dialog).getByLabelText("Upload an image"), {
+    target: {
+      files: [new File(["animation"], "wide.webp", { type: "image/webp" })],
+    },
+  });
+  const useStill = await within(dialog).findByRole("button", {
+    name: "Use still picture",
+  });
+  await user.click(useStill);
+  // The offer goes away once pressed; focus follows the upload, then returns
+  // to the upload control.
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel upload" }),
+    ).toHaveFocus(),
+  );
+  uploaded();
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("tab", { name: "Upload image" }),
+    ).toHaveFocus(),
+  );
+  await waitFor(() => expect(createButton()).toBeEnabled());
+  await user.click(createButton());
+  await waitFor(() =>
+    expect(agents.create).toHaveBeenCalledWith(
+      expect.objectContaining({ picture }),
+    ),
+  );
+  // Only the still is uploaded, never the oversized animation.
+  const uploads = vi.mocked(uploadAvatar).mock.calls;
+  expect(uploads).toHaveLength(1);
+  expect(uploads[0]?.[0]).toBe(still);
+});
+
+it("can cancel an avatar while its still preview is being prepared", async () => {
+  let finish!: (
+    value: Awaited<ReturnType<typeof readAnimatedAvatarImage>>,
+  ) => void;
+  vi.mocked(readAnimatedAvatarImage).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const { agents, dialog, user } = setup(
+    [echo],
+    undefined,
+    "https://a.example",
+  );
+  await user.type(within(dialog).getByLabelText("Name"), "Nova");
+  const animation = new File(["animation"], "avatar.webp", {
+    type: "image/webp",
+  });
+  fireEvent.change(within(dialog).getByLabelText("Upload an image"), {
+    target: { files: [animation] },
+  });
+  await act(async () => {});
+  await user.click(
+    within(dialog).getByRole("button", { name: "Cancel upload" }),
+  );
+  expect(createButton()).toBeEnabled();
+  await act(async () => {
+    finish({
+      poster: new File([], "avatar.png", { type: "image/png" }),
+      animation,
+    });
+  });
+  expect(within(dialog).queryByRole("progressbar")).toBeNull();
+  await user.click(createButton());
+  await waitFor(() => expect(agents.create).toHaveBeenCalledOnce());
+  expect(agentAvatars.map(({ url }) => url)).toContain(
+    agents.create.mock.calls[0]?.[0].picture,
   );
 });
 
@@ -2266,6 +2435,49 @@ it("preserves the existing avatar and requested name when saving a proposed upda
   );
   expect(agents.create).not.toHaveBeenCalled();
   expect(onCreated).not.toHaveBeenCalled();
+});
+
+it("saves an untouched animated avatar as it was, never repainting it to a still", async () => {
+  vi.stubGlobal("fetch", async () => Response.json({}));
+  vi.mocked(uploadAvatar).mockClear();
+  vi.mocked(croppedAvatar).mockClear();
+  const relay = "https://relay.example.test";
+  const picture = `${relay}/media/${"a".repeat(64)}.png#buzz-anim=${encodeURIComponent(
+    `${relay}/media/${"b".repeat(64)}.png`,
+  )}`;
+  const onSave = vi.fn().mockResolvedValue(undefined);
+  render(
+    <AgentCreateDialog
+      agents={{ ...noAvatarSources, create: vi.fn() } as unknown as Agents}
+      types={[echo]}
+      community={relay}
+      onClose={vi.fn()}
+      onCreated={vi.fn()}
+      update={{
+        agent: { ...made, picture },
+        onSave,
+        request: {
+          id: "request",
+          requester: "requester",
+          requesterName: "Ada",
+          owner: made.owner,
+          community: "here",
+          agent: made.pubkey,
+          agentName: made.name,
+          agentType: made.type,
+        },
+      }}
+    />,
+  );
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() =>
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ picture })),
+  );
+  expect(uploadAvatar).not.toHaveBeenCalled();
+  expect(uploadAnimatedAvatar).not.toHaveBeenCalled();
+  expect(croppedAvatar).not.toHaveBeenCalled();
 });
 
 it("starts from an agent card's name, picture and instructions, in each harness that takes them", async () => {

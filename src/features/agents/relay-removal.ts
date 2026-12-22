@@ -203,31 +203,45 @@ export async function deleteAgentRecord(
 }
 
 /** Base Buzz `removeAgentFromAllChannels` over the relay's rosters for this
- * agent plus the viewer's loaded channels, skipping archived ones. The relay
- * refuses an owner's removal from a channel the owner isn't in, so with
- * `leave`, which publishes the agent's own leave with its key, it leaves those
- * by itself. Resolves only once a fresh relay read lists the agent in none of
- * them; any refusal or unknown outcome throws, naming the channel, after every
- * channel operation has settled. */
+ * agent plus the viewer's loaded channels, skipping archived ones. The owner
+ * signs each removal, except where the relay would refuse it:
+ * - With `promote`, which has the agent make its own owner an owner, a channel
+ *   only the agent owns goes to its owner first, if they are a member or admin
+ *   there: nobody can remove a channel's last owner. A retry finds that done.
+ * - With `leave`, which publishes the agent's own leave with its key, it leaves
+ *   by itself a channel its owner isn't in, and one it owns along with someone
+ *   other than its owner, who can't remove an owner there.
+ * Resolves only once a fresh relay read lists the agent in none of them; any
+ * refusal or unknown outcome throws, naming the channel, after every channel
+ * operation has settled. `unchecked` names channels where only another key's
+ * list names the agent and the owner can't read the channel (a membership
+ * authority removed the owner): the owner can't act there, so they don't block
+ * it, and the caller can say they weren't checked. */
 export async function removeAgentFromChannels(
   session: Pick<RelaySession, "outbox" | "channels" | "channelWrites">,
   pubkey: string,
   signal: AbortSignal,
   leave?: (channelId: string) => Promise<unknown>,
+  promote?: { owner: string; publish(channelId: string): Promise<unknown> },
 ) {
-  const pending = await session.channelWrites.memberChannels(
-    pubkey,
-    signal,
-    session.channels
-      .list()
-      .channels.filter((channel) => channel.members?.includes(pubkey))
-      .map((channel) => channel.id),
-  );
-  if (!pending.length) return;
+  const { channels: pending, unchecked } =
+    await session.channelWrites.memberChannels(
+      pubkey,
+      signal,
+      session.channels
+        .list()
+        .channels.filter((channel) => channel.members?.includes(pubkey))
+        .map((channel) => channel.id),
+    );
+  if (!pending.length) return { unchecked };
   const label = (id: string) =>
     `#${pending.find((channel) => channel.id === id)?.name ?? session.channels.list().channels.find((channel) => channel.id === id)?.name ?? id}`;
   const selfLeaving = leave
-    ? pending.filter((channel) => !channel.viewerMember)
+    ? pending.filter(
+        ({ viewerMember, ownership }) =>
+          !viewerMember ||
+          (ownership && !ownership.sole && ownership.viewerRole !== "owner"),
+      )
     : [];
   const removing = pending.filter((channel) => !selfLeaving.includes(channel));
   const outbox = session.outbox;
@@ -237,6 +251,25 @@ export async function removeAgentFromChannels(
     await outbox.ready();
   }
   signal.throwIfAborted();
+  // Only once removals can be sent, so no role changes for nothing.
+  if (promote) {
+    const refused = await Promise.all(
+      pending
+        .filter(
+          ({ ownership }) =>
+            ownership?.sole &&
+            (ownership.viewerRole === "member" ||
+              ownership.viewerRole === "admin"),
+        )
+        .map(({ id }) => takeOver(session, id, promote, signal)),
+    );
+    signal.throwIfAborted();
+    const failed = refused.flatMap((failure) =>
+      failure ? [`${label(failure.id)}: ${failure.reason}`] : [],
+    );
+    if (failed.length)
+      throw new Error(`It couldn't make you the owner of ${failed.join("; ")}`);
+  }
   // Nothing new is signed or published for a cancelled Delete.
   const active = () => !signal.aborted;
   const removal = (id: string) => (event: EventData) =>
@@ -334,6 +367,35 @@ export async function removeAgentFromChannels(
       )
       .map(({ event }) => outbox?.dismiss(event.id)),
   ]);
+  return { unchecked };
+}
+
+/** Has the agent make `owner` an owner of the channel. The roster decides, not
+ * the publish: one whose answer was lost may still have applied. */
+async function takeOver(
+  session: Pick<RelaySession, "channelWrites">,
+  id: string,
+  { owner, publish }: { owner: string; publish(id: string): Promise<unknown> },
+  signal: AbortSignal,
+) {
+  let refusal: unknown;
+  try {
+    await publish(id);
+  } catch (error) {
+    refusal = error;
+  }
+  // Not thrown: the caller reports a cancel once every handover has settled.
+  if (signal.aborted) return undefined;
+  try {
+    if ((await session.channelWrites.memberRole(id, owner, signal)) === "owner")
+      return undefined;
+  } catch (error) {
+    refusal ??= error;
+  }
+  return {
+    id,
+    reason: reason(refusal ?? new Error("The relay did not confirm it")),
+  };
 }
 
 /** The relay's reason, without the agent publish's own wrapping. */

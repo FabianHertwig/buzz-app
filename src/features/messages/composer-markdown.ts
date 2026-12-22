@@ -24,6 +24,7 @@ import {
 import {
   composerSchema,
   readComposerDocument,
+  splitTeams,
   type SourceRange,
 } from "./composer-document";
 
@@ -37,7 +38,8 @@ export const EMPTY_TASK_LABEL = "&nbsp;";
 /** Plain portions are authored Markdown, not rich-editor literal text. Keeping
  * their source verbatim avoids normalizing formats this slice does not edit.
  * Marked content uses CommonMark/GFM delimiter escaping and flanking rules.
- * A chip is its label as literal text in place. Copy passes `authored` to keep
+ * A chip is its label as literal text in place, and a team's is the names of
+ * its members, each as its own mention. Copy passes `authored` to keep
  * the typed source without the namesake qualifiers a send adds. */
 export function composerMarkdown(
   draft: MentionDraft,
@@ -46,17 +48,64 @@ export function composerMarkdown(
     mode = "chat",
   }: { authored?: boolean; mode?: ComposerMarkdownMode } = {},
 ): string {
+  return serialize(draft, mode, authored, paragraphMarkdown);
+}
+
+/** Length checks run on each edit, including the preflight and transaction
+ * for the same paste. Keep one pass per editor, never a history of drafts.
+ * Compare paragraphs after restoration, chip projection and qualification:
+ * a namesake elsewhere can change even an untouched paragraph's wire text. */
+export function createChatDraftSerializer(maxLength: number) {
+  type Entry = { block: EditorNode; markdown: string };
+  let previous: (Entry | undefined)[] = [];
+  let last: { draft: MentionDraft; markdown: string } | undefined;
+  return (draft: MentionDraft) => {
+    if (draft === last?.draft) return last.markdown;
+    const next: typeof previous = [];
+    const markdown = serialize(draft, "chat", false, (block, literals) => {
+      const hit = previous[next.length];
+      if (hit?.block.eq(block)) {
+        next.push(hit);
+        return hit.markdown;
+      }
+      // Authored Markdown literals can span several paragraphs. Never reuse a
+      // result that consulted that context, even when the paragraph is equal.
+      let local = true;
+      const value = paragraphMarkdown(block, () => {
+        local = false;
+        return literals?.() ?? [];
+      });
+      next.push(local ? { block, markdown: value } : undefined);
+      return value;
+    });
+    // An oversized paste is rejected. Don't keep its clipboard content.
+    if (markdown.length <= maxLength) {
+      previous = next;
+      last = { draft, markdown };
+    }
+    return markdown;
+  };
+}
+
+function serialize(
+  draft: MentionDraft,
+  mode: ComposerMarkdownMode,
+  authored: boolean,
+  paragraph: typeof paragraphMarkdown,
+): string {
   const project = (node: EditorNode): EditorNode =>
     node.type.name === "token" && node.attrs.semantic
       ? node.mark(composerSchema.marks.literal.create().addToSet(node.marks))
       : node.isLeaf
         ? node
         : node.copy(Fragment.fromArray(node.content.content.map(project)));
-  const doc = project(readComposerDocument(draft, [], mode));
+  // A draft saved without a document still has its teams' spans.
+  const teams = draft.recipients.filter((item) => item.team !== undefined);
+  const doc = project(splitTeams(readComposerDocument(draft, teams, mode)));
   const wire = (body: EditorNode) =>
     [
       ...(draft.chatCards ?? []),
-      blocksMarkdown(body, mode, !authored && mode === "chat"),
+      blocksMarkdown(body, mode, !authored && mode === "chat", paragraph),
       ...(draft.gifs ?? []),
     ]
       .filter(Boolean)
@@ -69,20 +118,28 @@ export function composerMarkdown(
   return prepareMarkdown(sent).kind === "plain" ? wire(doc) : sent;
 }
 
-/** Unmarked chat paragraphs send their source with a newline between them. */
+/** Unmarked chat paragraphs send their source with a newline between them.
+ * Display tokens send their exact source too, not the single position they
+ * occupy in the editor. Teams expand to their members, and namesakes
+ * and semantic chips also need the serializer. */
 export function plainChatLength(doc: EditorNode): number | undefined {
   let length = doc.childCount - 1;
   for (const block of doc.content.content) {
-    if (
-      block.type !== composerSchema.nodes.paragraph ||
-      !block.content.content.every(
-        (node) =>
-          !node.marks.length &&
-          (node.isText || node.type === composerSchema.nodes.hard_break),
+    if (block.type !== composerSchema.nodes.paragraph) return undefined;
+    for (const node of block.content.content) {
+      if (node.marks.length) return undefined;
+      if (node.isText || node.type === composerSchema.nodes.hard_break)
+        length += node.nodeSize;
+      else if (
+        node.type === composerSchema.nodes.token &&
+        !node.attrs.recipient &&
+        !node.attrs.team &&
+        !node.attrs.reference &&
+        !node.attrs.semantic
       )
-    )
-      return undefined;
-    length += block.content.size;
+        length += node.attrs.source.length;
+      else return undefined;
+    }
   }
   return length;
 }
@@ -125,6 +182,7 @@ function qualifyNamesakes(
     node?: EditorNode,
   ): { pubkey: string; name: string } | undefined =>
     node?.attrs.recipient ??
+    node?.attrs.reference ??
     composerSchema.marks.recipient.isInSet(node?.marks ?? [])?.attrs;
   const keys = new Map<string, Set<string>>();
   doc.descendants((node) => {
@@ -200,6 +258,7 @@ function blocksMarkdown(
   container: EditorNode,
   mode: ComposerMarkdownMode,
   exits: boolean,
+  paragraph: typeof paragraphMarkdown,
 ): string {
   const doc = exits ? withoutCodeBlockExits(container) : container;
   const blocks: string[] = [];
@@ -250,7 +309,7 @@ function blocksMarkdown(
         { fences: true },
       ).slice(0, -1);
     } else if (block.type.name === "blockquote") {
-      output = blocksMarkdown(block, mode, exits)
+      output = blocksMarkdown(block, mode, exits, paragraph)
         .split("\n")
         .map((line) => (line ? `> ${line}` : ">"))
         .join("\n");
@@ -265,7 +324,7 @@ function blocksMarkdown(
             : alternate
               ? "* "
               : "- ";
-        const lines = blocksMarkdown(item, mode, exits).split("\n");
+        const lines = blocksMarkdown(item, mode, exits, paragraph).split("\n");
         const task =
           mode === "document" && item.attrs.checked !== null
             ? `[${item.attrs.checked ? "x" : " "}] `
@@ -284,7 +343,7 @@ function blocksMarkdown(
       output = items.join(
         mode === "document" && block.attrs.spread ? "\n\n" : "\n",
       );
-    } else output = paragraphMarkdown(block, authored.get(offset), mode);
+    } else output = paragraph(block, authored.get(offset), mode);
     const setextHeading =
       block.type.name === "heading" && /\n(?:=+|-+)$/.test(output);
     const previousType = previous?.type.name;
@@ -338,7 +397,7 @@ function authoredLiteralRanges(doc: EditorNode, mode: ComposerMarkdownMode) {
           ? "\n"
           : node.attrs.source;
       context.source +=
-        node.marks.length || node.attrs.recipient
+        node.marks.length || node.attrs.recipient || node.attrs.reference
           ? value.replace(/\S/g, "a")
           : value;
     });
@@ -435,6 +494,7 @@ function paragraphMarkdown(
       literals.push({ start, end: text.length });
     if (
       node.attrs.recipient ||
+      node.attrs.reference ||
       composerSchema.marks.recipient.isInSet(node.marks)
     )
       recipients.push({ start, end: text.length });
@@ -685,7 +745,7 @@ function paragraphMarkdown(
       const starBefore = info.before.endsWith("*");
       // Emphasis.peek advertises _ even when the handler later chooses *.
       const delimiterAfter = /^[*_]/.test(info.after);
-      if (starBefore || delimiterAfter) {
+      if ((starBefore || delimiterAfter) && /[\\*]/.test(value)) {
         const range = raw.get(node);
         // Raw prose includes authored Markdown and exact recipient names, not
         // just literal characters. Only text outside those spans may be escaped.

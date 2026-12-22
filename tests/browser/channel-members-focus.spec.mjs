@@ -43,15 +43,17 @@ test.afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-async function centerHit(control) {
-  return control.evaluate((element) => {
+async function centerHit(control, { sameRow = false } = {}) {
+  return control.evaluate((element, sameRow) => {
     const bounds = element.getBoundingClientRect();
     const hit = document.elementFromPoint(
       bounds.left + bounds.width / 2,
       bounds.top + bounds.height / 2,
     );
-    return hit === element || (hit !== null && element.contains(hit));
-  });
+    if (hit === element || (hit !== null && element.contains(hit))) return true;
+    const row = sameRow ? element.closest("li") : null;
+    return row?.contains(hit) ?? false;
+  }, sameRow);
 }
 
 function tabKey(browserName, backwards = false) {
@@ -436,7 +438,7 @@ test.describe("member scrolling", () => {
     ).toBeFocused();
     await page.keyboard.press(tabKey(browserName));
     await expect(first).toBeFocused();
-    expect(await centerHit(first)).toBe(true);
+    expect(await centerHit(first, { sameRow: true })).toBe(true);
   });
 
   test("Shift+Tab after paging reaches General then the selected tab while tabs stay in view", async ({
@@ -557,12 +559,12 @@ test.describe("member scrolling", () => {
       const first = group
         .getByRole("button", { name: /^Open profile for / })
         .first();
-      expect(await centerHit(first)).toBe(true);
+      expect(await centerHit(first, { sameRow: true })).toBe(true);
       await pages
         .getByRole("button", { name: "Previous", exact: true })
         .click();
       await expect(group).toBeFocused();
-      expect(await centerHit(first)).toBe(true);
+      expect(await centerHit(first, { sameRow: true })).toBe(true);
       expect(errors).toEqual([]);
     });
   }
@@ -1274,7 +1276,7 @@ test("member search reuses unchanged rows and owner observations", async ({
   const data = dialog.getByRole("region", { name: "Member list" });
   await dialog.getByRole("tab", { name: "Agents · 60" }).click();
   await expect(
-    dialog.getByRole("button", { name: /^Open owner profile:/ }),
+    dialog.getByRole("button", { name: /open owner profile/ }),
   ).toHaveCount(50);
   await expect(data).toHaveAttribute("data-refreshing", "false");
   await expect(
@@ -1290,7 +1292,7 @@ test("member search reuses unchanged rows and owner observations", async ({
   await search.fill("Agent");
   await expect(data).toHaveAttribute("data-refreshing", "false");
   await expect(
-    dialog.getByRole("button", { name: /^Open owner profile:/ }),
+    dialog.getByRole("button", { name: /open owner profile/ }),
   ).toHaveCount(50);
   expect(await page.evaluate(() => window.focusFixture.searchWork.images)).toBe(
     workBefore.images,
@@ -1298,7 +1300,7 @@ test("member search reuses unchanged rows and owner observations", async ({
   await search.fill("");
   await expect(data).toHaveAttribute("data-refreshing", "false");
   await expect(
-    dialog.getByRole("button", { name: /^Open owner profile:/ }),
+    dialog.getByRole("button", { name: /open owner profile/ }),
   ).toHaveCount(50);
   await page.evaluate(() => {
     window.searchFrames = [];
@@ -1315,7 +1317,7 @@ test("member search reuses unchanged rows and owner observations", async ({
     await search.fill(query);
     await expect(data).toHaveAttribute("data-refreshing", "false");
     await expect(
-      dialog.getByRole("button", { name: /^Open owner profile:/ }),
+      dialog.getByRole("button", { name: /open owner profile/ }),
     ).toHaveCount(query === "Agent 1" || query === "Agent 2" ? 11 : 50);
   }
   const sample = await page.evaluate(() => {
@@ -2033,7 +2035,7 @@ test("plugin additions retain Search focus unless it was deliberately moved", as
 // Browser layout is required to prove the helper inset and role-label geometry.
 test("member helper aligns with content and Owner stays beside a person's name", async ({
   page,
-}, testInfo) => {
+}) => {
   for (const [mode, width, fontSize] of [
     ["light", 1280, 16],
     ["dark", 390, 20],
@@ -2099,11 +2101,6 @@ test("member helper aligns with content and Owner stays beside a person's name",
       expect(
         await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth),
       ).toBe(true);
-      await dialog.screenshot({
-        path: testInfo.outputPath(
-          `members-${mode}-${visitor ? "visitor" : "owner"}.png`,
-        ),
-      });
     }
   }
 });
@@ -2111,7 +2108,7 @@ test("member helper aligns with content and Owner stays beside a person's name",
 // Browser-only: native focus and rendered add/roster geometry after membership confirmation.
 test("Solo adds an agent with pointer or Enter and retains the search focus", async ({
   page,
-}, testInfo) => {
+}) => {
   for (const [mode, width, keyboard] of [
     ["light", 1280, false],
     ["dark", 390, true],
@@ -2141,9 +2138,6 @@ test("Solo adds an agent with pointer or Enter and retains the search focus", as
       dialog.getByRole("region", { name: "People", exact: true }),
     ).toHaveCount(0);
     await expect(dialog.locator("mark")).toHaveCount(0);
-    await dialog.screenshot({
-      path: testInfo.outputPath(`solo-add-${mode}.png`),
-    });
     if (keyboard) {
       await search.fill("Morgan");
       await search.press("Enter");

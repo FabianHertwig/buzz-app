@@ -43,7 +43,11 @@ import {
   InfoIcon,
 } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
-import { parseBuzzLink } from "../../features/navigation/buzz-links";
+import {
+  canonicalBuzzLink,
+  parseBuzzLink,
+} from "../../features/navigation/buzz-links";
+import { splitPartition } from "../../features/relay/partition";
 import { useIdentityNames } from "../../features/identity-names/react";
 import {
   gfmPlainText,
@@ -346,7 +350,11 @@ export function useConversationTabs({
       fallbackFocus?.current?.focus({ preventScroll: true });
   }, [inlinePanelKey, fallbackFocus]);
   const mounted = useRef(false);
-  const visit = useMemo(() => ({ queries, currentId }), [queries, currentId]);
+  const { storeKey } = tabState;
+  const visit = useMemo(
+    () => ({ queries, currentId, storeKey }),
+    [queries, currentId, storeKey],
+  );
   const liveVisit = useRef(visit);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -378,12 +386,10 @@ export function useConversationTabs({
   );
   const entryList = useRef<Opening[]>(entries);
   const opening = useRef<Opening | undefined>(opened);
-  const renderedChannel = useRef({ currentId, queries });
-  if (
-    renderedChannel.current.currentId !== currentId ||
-    renderedChannel.current.queries !== queries
-  ) {
-    renderedChannel.current = { currentId, queries };
+  // Page workspaces can switch tab stores without changing channels.
+  const renderedVisit = useRef(visit);
+  if (renderedVisit.current !== visit) {
+    renderedVisit.current = visit;
     entryList.current = entries;
     opening.current = opened;
   }
@@ -426,11 +432,19 @@ export function useConversationTabs({
               ((entry.channelContext || entry.panel.keepOpen) &&
                 (!selected || panelTabId(entry) !== panelTabId(selected))),
           );
-      const updated = retarget
-        ? retained.map((entry) => (entry === existing ? retarget : entry))
-        : selected && !existing
-          ? [...retained, selected]
-          : retained;
+      // A version address and its bare profile share a tab. Reopening
+      // from a thread must preserve its position and unrelated tabs.
+      const replace = retarget
+        ? existing
+        : append && selected && !existing
+          ? retained.find((entry) => panelTabId(entry) === panelTabId(selected))
+          : undefined;
+      const updated =
+        replace && selected
+          ? retained.map((entry) => (entry === replace ? selected : entry))
+          : selected && !existing
+            ? [...retained, selected]
+            : retained;
       entryList.current = updated;
       if (selected && historyPanel(selected))
         panelHistory.current.onVisitPanel?.(selected);
@@ -557,9 +571,27 @@ export function useConversationTabs({
   );
   const mainThread = (channelId: string) =>
     mainPane && (anyMainThread || channelId === currentId);
-  const sideTabs = tabState.tabs.filter((tab) => tabPane(tab) === "side");
+  // A saved ref can wait out a cached or partial roster without being
+  // exposed by the strip (including a cached title) or discarded by omission.
+  const revoked = (tab: Tab) =>
+    tab.kind === "thread" &&
+    tab.fromLayout &&
+    queries.channels.revoked?.(tab.channelId);
+  const visibleTabs = tabState.tabs.filter(
+    (tab) =>
+      tab.kind !== "thread" ||
+      !tab.fromLayout ||
+      (!revoked(tab) && !!tabChannel(tab)),
+  );
+  useLayoutEffect(() => {
+    // Only the relay's explicit loss is conclusive here: a verified, current
+    // public preview may be readable even though it isn't in the joined list.
+    if (tabState.tabs.some(revoked))
+      tabState.setTabs((tabs) => tabs.filter((tab) => !revoked(tab)));
+  });
+  const sideTabs = visibleTabs.filter((tab) => tabPane(tab) === "side");
   const mainTabs = mainPane
-    ? tabState.tabs.filter((tab) => tabPane(tab) === "main")
+    ? visibleTabs.filter((tab) => tabPane(tab) === "main")
     : [];
   const rootTabIds = [
     ...leadingIds,
@@ -735,7 +767,16 @@ export function useConversationTabs({
   // the tab's element blurs it, and a frame-deferred refocus would take focus
   // back from wherever the user has since moved it.
   const placeTab = (id: string, pane: TabPane, index: number) => {
-    flushSync(() => tabState.moveTab(id, pane, index));
+    // The drop/key position counts visible tabs, not saved refs still waiting
+    // for access. Use its visible neighbour to place it in the full order.
+    const shown = pane === "main" ? mainTabs : sideTabs;
+    const before = shown.filter((tab) => tab.id !== id)[index];
+    const all = tabState.tabs.filter(
+      (tab) => tab.id !== id && tabPane(tab) === pane,
+    );
+    flushSync(() =>
+      tabState.moveTab(id, pane, before ? all.indexOf(before) : all.length),
+    );
     document
       .querySelector<HTMLElement>(
         `[role="tab"][data-tab-value="${CSS.escape(id)}"]`,
@@ -804,10 +845,8 @@ export function useConversationTabs({
         if (inMain(entry) !== (pane === "main")) placeEntry(id, pane);
         return;
       }
-      const moving = tabState.tabs.find((tab) => tab.id === id);
-      const order = tabState.tabs.filter((tab) => tabPane(tab) === pane);
-      if (moving && tabPane(moving) === pane && order.indexOf(moving) === index)
-        return;
+      const order = pane === "main" ? mainTabs : sideTabs;
+      if (order[index]?.id === id) return;
       placeTab(id, pane, index);
       setAnnouncement(`Moved to position ${index + 1} in the ${pane} pane.`);
     },
@@ -849,7 +888,8 @@ export function useConversationTabs({
       connection.session !== queries
     )
       return false;
-    const parsed = parseBuzzLink(url);
+    const communityOrigin = splitPartition(scope)?.communityOrigin;
+    const parsed = parseBuzzLink(url, communityOrigin);
     if (
       parsed?.format === "legacy" &&
       !parsed.messageId &&
@@ -860,7 +900,14 @@ export function useConversationTabs({
         )
     )
       return openLink(url);
-    const next = panelOpening(panels, channelId, url, origin?.rootId);
+    // Panels see an HTTPS `/open/` link as its `buzz://` form, so one that
+    // claims web pages can't take over a link Buzz shows as its own.
+    const next = panelOpening(
+      panels,
+      channelId,
+      canonicalBuzzLink(url, communityOrigin) ?? url,
+      origin?.rootId,
+    );
     if (
       next &&
       origin?.view &&
@@ -1292,7 +1339,7 @@ export function useConversationTabs({
     selectedMain:
       mainTabIds().find((id) => id === tabState.mainSelected) ?? "conversation",
     // Thread content renders here once and is attached to whichever pane holds it.
-    hosts: tabState.tabs.flatMap((tab) => {
+    hosts: visibleTabs.flatMap((tab) => {
       if (tab.kind !== "thread") return [];
       if (hostPanes && !hostPanes.includes(tabPane(tab))) return [];
       const node = nodes.get(tab.id);

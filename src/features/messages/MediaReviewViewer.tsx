@@ -15,6 +15,8 @@ import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
+  memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -35,6 +37,7 @@ import type { Attachment, ChannelMessage } from "../relay/contracts";
 import { safeMessageUrl } from "../relay/message-content";
 import type { RelaySession } from "../relay/session";
 import type { ThreadView } from "../relay/threads";
+import { openingFrame } from "../relay/media";
 import { compareMessages } from "../relay/message-order";
 import { useProfileGeneration, useRowProfiles } from "../relay/react";
 import { rowProfileIds } from "../relay/membership";
@@ -355,15 +358,20 @@ function ReviewShell({
   const videoCount = mediaAttachments.filter(
     (item) => item.kind === "video",
   ).length;
-  const timecodeApplies = (row: ChannelMessage) => {
-    if (row.mediaTargetUrl) return row.mediaTargetUrl === attachment.url;
-    if (videoCount === 1) return true;
-    // Older timed replies were always rooted at the thread, so their exact
-    // gallery target cannot be recovered. Preserve their previous broad
-    // visibility instead of hiding them from reply-owned videos.
-    if (row.replyParentId === rootId) return true;
-    return row.replyParentId === attachmentOwner?.id;
-  };
+  const ownerId = attachmentOwner?.id;
+  // Stable across playback ticks, so the comment list below can skip them.
+  const timecodeApplies = useCallback(
+    (row: ChannelMessage) => {
+      if (row.mediaTargetUrl) return row.mediaTargetUrl === attachment.url;
+      if (videoCount === 1) return true;
+      // Older timed replies were always rooted at the thread, so their exact
+      // gallery target cannot be recovered. Preserve their previous broad
+      // visibility instead of hiding them from reply-owned videos.
+      if (row.replyParentId === rootId) return true;
+      return row.replyParentId === ownerId;
+    },
+    [attachment.url, videoCount, rootId, ownerId],
+  );
   const markers = timecodesSeekable
     ? replies.flatMap((row) => {
         const parsed = parseMediaTimeReply(row.forward?.note ?? row.content);
@@ -442,7 +450,8 @@ function ReviewShell({
     else element.addEventListener("loadedmetadata", apply, { once: true });
     return () => element.removeEventListener("loadedmetadata", apply);
   }, [attachment.url, attachment.kind, initialTime, selectionRequest]);
-  const seek = (seconds: number) => {
+  // Stable: only refs and a state setter, so playback ticks don't reach the list.
+  const seek = useCallback((seconds: number) => {
     if (!video.current) return;
     const duration = video.current.duration;
     video.current.currentTime = Math.max(
@@ -452,7 +461,7 @@ function ReviewShell({
     setCurrentTime(video.current.currentTime);
     video.current.dispatchEvent(new Event("timeupdate"));
     void video.current.play().catch(() => {});
-  };
+  }, []);
   return (
     <MediaReviewFrame
       title={mediaTitle}
@@ -649,7 +658,7 @@ function ReviewShell({
             (selectionRequest === 0 ? origin?.poster : undefined) ??
             (attachment.previewUrl
               ? session.media(attachment.previewUrl, undefined, channelId)
-              : undefined)
+              : openingFrame(source)?.poster)
           }
           initialTime={initialTime}
           markers={markers}
@@ -695,7 +704,7 @@ function ReviewShell({
           }
           selectedUrl={mixedGallery ? attachment.url : selectedImageUrl}
           select={setSelectedImageUrl}
-          media={(url) => session.media(url, undefined, channelId)}
+          media={(url, size) => session.media(url, size, channelId)}
           onOpenLink={onOpenLink}
         />
       )}
@@ -703,7 +712,7 @@ function ReviewShell({
   );
 }
 
-function ReviewComments({
+const ReviewComments = memo(function ReviewComments({
   channelId,
   threadRootId,
   attachmentOwnerId,
@@ -1045,10 +1054,15 @@ function ReviewComments({
             (siblings[index - 1]?.createdAt ?? 0) * 1000,
           ).toDateString() !== new Date(row.createdAt * 1000).toDateString());
       return (
-        <li key={row.id} className={styles.replyItem}>
+        <li
+          key={row.id}
+          className={styles.replyItem}
+          data-reply-continuation={stacks(index) || undefined}
+        >
           <ReplyBranch
-            message={
+            message={(summary) => (
               <MessageRow
+                branchSummary={summary}
                 row={row}
                 recordedActivity={stableActivity.activity(
                   row.id,
@@ -1077,7 +1091,7 @@ function ReviewComments({
                 }
                 {...(seek && canSeekTimecode(row) ? { onMediaTime: seek } : {})}
               />
-            }
+            )}
             messageProps={{
               className: styles.mediaReviewComment,
               "data-review-comment": row.id,
@@ -1158,4 +1172,4 @@ function ReviewComments({
       </section>
     </LinkThreadTabContext>
   );
-}
+});

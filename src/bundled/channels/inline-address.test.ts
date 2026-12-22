@@ -55,6 +55,39 @@ describe("inline address", () => {
     expect(parseOpenTarget(closed?.fallback)).toEqual(conversation);
   });
 
+  it("closes a thread opened from a page back to that page", () => {
+    const opener: OpenTarget = {
+      version: 1,
+      kind: "page",
+      pluginId: "example.tasks",
+      pageId: "task",
+    };
+    const opened = { ...inline, inlineMessage: reply };
+    const closed = (visit: OpenTarget, current: OpenTarget = opened) =>
+      inlineDismissal(current, root, false, () => visit)?.fallback;
+    expect(closed(opener)).toBe(opener);
+    // Home and a Channels visit only open a conversation, as one a cold link
+    // was pushed over before it resolved: the thread's conversation stays.
+    // So it does beneath another conversation, or with a layer left over it.
+    for (const visit of [
+      { version: 1, kind: "home" },
+      {
+        version: 1,
+        kind: "page",
+        pluginId: "buzz.channels",
+        pageId: "channels",
+      },
+      { version: 1, kind: "plugin", pluginId: "buzz.channels" },
+      elsewhere,
+    ] satisfies OpenTarget[])
+      expect(parseOpenTarget(closed(visit))).toEqual(conversation);
+    const layered = { ...inline, layer: { messageId: reply } };
+    expect(closed(opener, layered)).toEqual({
+      ...conversation,
+      layer: { messageId: reply },
+    });
+  });
+
   it("keeps the visits of tabs opened beside the inline thread when it closes or moves", () => {
     const other = "d".repeat(64);
     const tab = {
@@ -111,6 +144,18 @@ describe("inline address", () => {
         root,
       ),
     ).toEqual(inline);
+    expect(
+      routedInline(
+        {
+          ...conversation,
+          messageId: root,
+          threadRootId: root,
+          messageLink: "thread",
+          revealReply: reply,
+        },
+        root,
+      ),
+    ).toEqual({ ...inline, inlineReveal: reply });
     // A link with no hint names its message until the reader reads it.
     expect(routedInline({ ...conversation, messageId: reply }, reply)).toEqual({
       ...conversation,

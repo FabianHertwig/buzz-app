@@ -74,11 +74,11 @@ it("matches the grouped invitation wording and keeps pronouns grammatical", () =
       wes,
     ).parts,
   ).toEqual([
-    { id: pinky, text: "Pinky" },
+    { id: pinky, eventId: "1", text: "Pinky" },
     { text: " added by " },
-    { id: wes, text: "you" },
+    { id: wes, eventId: "1", text: "you" },
     { text: ", along with " },
-    { id: brain, text: "Brain" },
+    { id: brain, eventId: "2", text: "Brain" },
   ]);
   expect(
     membershipDescription([row("1", removed(pinky, wes))], profiles, wes).text,
@@ -183,6 +183,22 @@ it("collapses high-volume mixed activity and deduplicates repeat arrivals withou
   expect(summary.title.match(/member-0 was added by adder/g)).toHaveLength(1);
   expect(grouped[1]?.id).toBe("message");
 });
+it("labels the others list by whether its members are agents or people", () => {
+  const scout = "d".repeat(64);
+  const members = [pinky, brain, scout, wes];
+  const label = (agents: Iterable<string>, change = joined) =>
+    membershipDescription(
+      members.map((id) => row(id, change("adder", id))),
+      profiles,
+      undefined,
+      undefined,
+      new Set(agents),
+    ).parts.find((part) => part.preview)?.preview?.label;
+  expect(label([])).toBe("People who were added");
+  expect(label(members)).toBe("Agents who were added");
+  expect(label([scout])).toBe("Members who were added");
+  expect(label(members, removed)).toBe("Agents who were removed");
+});
 it("describes each person by their latest visible change in the run", () => {
   const changes = [
     row("added", joined(wes, pinky)),
@@ -236,7 +252,7 @@ it("every grouped input remains represented for mixed three-event sequences", ()
         }
       }
 });
-it("keeps one visible name and a labelled overflow control with capped decorative avatars", () => {
+it("keeps one visible name and a labelled overflow control with capped decorative avatars", async () => {
   const rows = [pinky, brain, wes, "d".repeat(64)].map((id, i) =>
     row(String(i), joined("adder", id)),
   );
@@ -248,6 +264,7 @@ it("keeps one visible name and a labelled overflow control with capped decorativ
       profiles={profiles}
       media={() => undefined}
       viewer={wes}
+      agentPubkeys={new Set([pinky, brain, wes, "d".repeat(64)])}
       day={false}
     />,
   );
@@ -265,6 +282,10 @@ it("keeps one visible name and a labelled overflow control with capped decorativ
     "title",
     "Pinky was added by adder; Brain was added by adder; You were added by adder; dddddddddd was added by adder",
   );
+  fireEvent.click(screen.getByRole("button", { name: "3 others" }));
+  expect(
+    await screen.findByRole("dialog", { name: "Agents who were added (4)" }),
+  ).toBeVisible();
   view.unmount();
 });
 it.each([false, true])(

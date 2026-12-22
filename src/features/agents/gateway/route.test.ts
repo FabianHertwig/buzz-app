@@ -569,6 +569,59 @@ describe("GatewayRoutes", () => {
     });
   });
 
+  it("keeps an eligible route through a reload in place, unless the reload ends or brings another community", async () => {
+    const { routes, answer, request } = setup();
+    routes.setMembership(member("b1", {}));
+    await answer('{"harnesses":["goose"]}');
+    const ready = routes.routeFor(key("b1"));
+    const listener = vi.fn();
+    routes.subscribeRoute(key("b1"), listener);
+    const reload = () =>
+      routes.setMembership(member("b1", undefined, { reloading: true }));
+    reload();
+    expect(routes.routeFor(key("b1"))).toEqual(ready);
+    routes.setMembership(member("b1", {}));
+    expect(routes.routeFor(key("b1"))).toEqual(ready);
+    expect(listener).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    // The reload is over: another replaced session is checked again.
+    routes.setMembership(member("b1", {}));
+    expect(routes.routeFor(key("b1"))).toMatchObject({
+      reason: "readiness_pending",
+    });
+    await answer('{"harnesses":["goose"]}');
+
+    // The relay refused the reload, so no session is coming.
+    reload();
+    routes.setMembership(member("b1", undefined));
+    expect(routes.routeFor(key("b1"))).toMatchObject({
+      reason: "readiness_pending",
+    });
+    routes.setMembership(member("b1", {}));
+    await answer('{"harnesses":["goose"]}');
+    expect(routes.routeFor(key("b1")).kind).toBe("eligible");
+    reload();
+    routes.setMembership(
+      member("b1", undefined, { community: { id: OTHER.id, session: {} } }),
+    );
+    expect(routes.routeFor(key("b1"))).toMatchObject({
+      reason: "community_id_mismatch",
+    });
+  });
+
+  it("checks a refused route again after a reload in place", async () => {
+    const { routes, answer, pending } = setup();
+    routes.setMembership(member("b1", {}));
+    await answer("", 403);
+    expect(routes.routeFor(key("b1"))).toMatchObject({ reason: "auth" });
+    routes.setMembership(member("b1", undefined, { reloading: true }));
+    routes.setMembership(member("b1", {}));
+    expect(pending).toHaveLength(1);
+    await answer('{"harnesses":["goose"]}');
+    expect(routes.routeFor(key("b1")).kind).toBe("eligible");
+  });
+
   it("discards a probe that settles after the revision moved", async () => {
     const { routes, answer } = setup();
     routes.setMembership(member("b1", {}));

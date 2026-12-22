@@ -1,27 +1,35 @@
 import { apply as applyReminders } from "../../src/bundled/reminders";
 import { PageNavigation } from "../../src/app/shell/PageNavigation";
 import type { Page, RegisteredPage } from "../../src/features/pages/service";
-import { useState } from "react";
-import { RemindDialog } from "../../src/bundled/reminders/RemindDialog";
+import { useState, useSyncExternalStore } from "react";
+import { RemindMenu } from "../../src/bundled/reminders/RemindMenu";
 import type { ChannelMessage } from "../../src/features/relay/contracts";
 import type { RelaySession } from "../../src/features/relay/session";
 import { Button } from "../../src/shared/design-system/ui/Button";
 import { Dialog } from "../../src/shared/design-system/ui/Dialog";
+import {
+  MenuPopup,
+  MenuRoot,
+  MenuTrigger,
+} from "../../src/shared/design-system/ui/Menu";
+import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { createRoot } from "react-dom/client";
 import { RemindersPage } from "../../src/bundled/reminders/RemindersPage";
-import type {
-  Reminder,
-  Reminders,
-  RemindersState,
-  ReminderTarget,
+import {
+  createReminders,
+  type Reminder,
+  type RemindersState,
+  type ReminderTarget,
 } from "../../src/features/relay/reminders";
+import type { RelayEvent } from "../../src/features/relay/events";
 import type { RelayData } from "../../src/features/relay/service";
 import type { Navigation } from "../../src/features/navigation/controller";
 import "@fontsource-variable/inter/wght.css";
 import "../../src/shared/styles/globals.css";
 
 // The real Reminders page in a content region of `?width=` pixels, with one
-// ordinary reminder and one whose note is a single unbroken word.
+// ordinary reminder and one whose note is a single unbroken word. `?completed`
+// adds done and dismissed items to delete or clear.
 const params = new URLSearchParams(location.search);
 const width = Number(params.get("width")) || 900;
 const demo = params.has("demo");
@@ -56,6 +64,7 @@ const initialState: RemindersState = Object.freeze({
       notBefore: now - (demo ? 60 : 400 * 86400),
       status: "pending" as const,
       target: target("b"),
+      label: "to-do",
     },
     {
       id: "unbroken",
@@ -85,6 +94,48 @@ const initialState: RemindersState = Object.freeze({
             notBefore: now + 10800,
             status: "pending" as const,
             target: { ...target("e"), preview: "Share the final designs" },
+            label: "to-do",
+          },
+          {
+            id: "runbook",
+            eventId: "e5",
+            createdAt: now - 60,
+            status: "pending" as const,
+            target: {
+              ...target("f"),
+              preview: "Rollback runbook for the relay deploy window",
+            },
+            label: "keep",
+          },
+        ]
+      : []),
+    ...(params.has("completed")
+      ? [
+          {
+            id: "notes",
+            eventId: "e6",
+            createdAt: now - 600,
+            status: "done" as const,
+            target: { ...target("1"), preview: "Send the meeting notes" },
+            label: "to-do",
+          },
+          {
+            id: "budget",
+            eventId: "e7",
+            createdAt: now - 3600,
+            status: "cancelled" as const,
+            target: {
+              ...target("2"),
+              preview: "Budget review moved to Friday",
+            },
+          },
+          {
+            id: "access",
+            eventId: "e8",
+            createdAt: now - 86400,
+            status: "done" as const,
+            target: { ...target("3"), preview: "Request staging access" },
+            label: "follow-up",
           },
         ]
       : []),
@@ -95,61 +146,108 @@ const channelList = Object.freeze({
   channels: [{ id: "c", name: "release-planning", channelType: "stream" }],
 });
 const profiles = new Map([[viewer, { name: "Ada Lovelace" }]]);
-let state = initialState;
-if (dock) {
-  state = {
-    ...state,
-    reminders: Array.from(
-      { length: Number(params.get("count") ?? 1) },
-      (_, i) => ({
-        ...initialState.reminders[0],
-        id: `due-${i}`,
-      }),
-    ),
+// The page runs on the real reminders store. This stands in for the relay, with
+// plaintext content in place of encryption, and the demo bar counts the
+// deletions that reach it.
+const seed: readonly Reminder[] = dock
+  ? Array.from({ length: Number(params.get("count") ?? 1) }, (_, i) => ({
+      ...(initialState.reminders[0] as Reminder),
+      id: `due-${i}`,
+      eventId: `due-${i}`,
+    }))
+  : initialState.reminders;
+const savedEvent = (item: Reminder) =>
+  ({
+    id: item.eventId,
+    pubkey: viewer,
+    kind: 30300,
+    created_at: item.createdAt,
+    tags: [
+      ["d", item.id],
+      ...(item.notBefore === undefined
+        ? []
+        : [["not_before", String(item.notBefore)]]),
+    ],
+    content: JSON.stringify({
+      status: item.status,
+      target: item.target,
+      note: item.note,
+      label: item.label,
+    }),
+    sig: "",
+  }) as unknown as RelayEvent;
+const savedId = (event: RelayEvent) =>
+  event.tags.find(([name]) => name === "d")?.[1];
+let stored = seed.map(savedEvent);
+let signed = 0;
+let deletesSent = 0;
+const sentListeners = new Set<() => void>();
+const store = createReminders({
+  viewer,
+  signal: new AbortController().signal,
+  host: {
+    decode: async (events) =>
+      events.map((event) => ({
+        eventId: event.id,
+        content: JSON.parse(event.content),
+      })),
+    sign: async ({ d, createdAt, notBefore, expiration, content }) =>
+      ({
+        id: `signed-${++signed}`,
+        pubkey: viewer,
+        kind: 30300,
+        created_at: createdAt,
+        tags: [
+          ["d", d],
+          ...(notBefore === undefined
+            ? []
+            : [["not_before", String(notBefore)]]),
+          ...(expiration === undefined
+            ? []
+            : [["expiration", String(expiration)]]),
+        ],
+        content: JSON.stringify(content),
+        sig: "",
+      }) as unknown as RelayEvent,
+    signDeletion: async ({ d, createdAt }) =>
+      ({
+        id: `deletion-${++signed}`,
+        pubkey: viewer,
+        kind: 5,
+        created_at: createdAt,
+        tags: [
+          ["a", `30300:${viewer}:${d}`],
+          ["k", "30300"],
+        ],
+        content: "",
+        sig: "",
+      }) as unknown as RelayEvent,
+  },
+  query: async () => stored,
+  publish: async (event) => {
+    if (event.kind === 5) {
+      const coordinate = event.tags.find(([name]) => name === "a")?.[1];
+      stored = stored.filter(
+        (saved) => `30300:${viewer}:${savedId(saved)}` !== coordinate,
+      );
+      deletesSent += 1;
+      for (const listener of sentListeners) listener();
+    } else {
+      // Addressable: a newer version replaces the one before.
+      stored = [
+        ...stored.filter((saved) => savedId(saved) !== savedId(event)),
+        event,
+      ];
+    }
+  },
+});
+void store.recover();
+const reminders = store.capability;
+const subscribeSent = (listener: () => void) => {
+  sentListeners.add(listener);
+  return () => {
+    sentListeners.delete(listener);
   };
-}
-const listeners = new Set<() => void>();
-function publish(items: readonly Reminder[]) {
-  state = { ...state, reminders: items };
-  for (const listener of listeners) listener();
-}
-function update(id: string, patch: Partial<Reminder>) {
-  publish(
-    state.reminders.map((item) =>
-      item.id === id
-        ? { ...item, ...patch, createdAt: Math.floor(Date.now() / 1000) }
-        : item,
-    ),
-  );
-}
-const reminders: Reminders = {
-  snapshot: () => state,
-  subscribe: (listener) => {
-    listeners.add(listener);
-    return () => {
-      listeners.delete(listener);
-    };
-  },
-  refresh: async () => {},
-  create: async (target, notBefore, note) => {
-    const id = crypto.randomUUID();
-    publish([
-      ...state.reminders,
-      {
-        id,
-        eventId: id,
-        createdAt: Math.floor(Date.now() / 1000),
-        target,
-        notBefore,
-        note,
-        status: "pending",
-      },
-    ]);
-  },
-  complete: async (id) => update(id, { status: "done", notBefore: undefined }),
-  snooze: async (id, notBefore) => update(id, { status: "pending", notBefore }),
-  cancel: async (id) =>
-    update(id, { status: "cancelled", notBefore: undefined }),
 };
 const connection = {
   status: "ready",
@@ -193,6 +291,8 @@ if (dock) {
     },
     notifications: { register: () => ({ submit: async () => {} }) },
     conversation: { registerMessageAction() {} },
+    // No decisions provider here, so new saves stay unlabeled.
+    inject() {},
     effect() {},
   } as unknown as Parameters<typeof applyReminders>[0]);
 }
@@ -228,42 +328,51 @@ function DockPreview() {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
+/** The message menu's Remind me submenu, on a demo button. */
+function RemindButton({
+  message,
+  children,
+}: {
+  message: ReminderTarget;
+  children: string;
+}) {
+  return (
+    <MenuRoot>
+      <MenuTrigger render={<Button size="sm">{children}</Button>} />
+      <MenuPopup>
+        <RemindMenu
+          message={
+            {
+              id: message.eventId,
+              channelId: message.channelId,
+              authorId: message.authorPubkey,
+              content: message.preview,
+            } as ChannelMessage
+          }
+          session={connection.session as unknown as RelaySession}
+        />
+      </MenuPopup>
+    </MenuRoot>
+  );
+}
+
 function Preview() {
-  const [dialog, setDialog] = useState<ReminderTarget>();
   const [source, setSource] = useState<ReminderTarget>();
   const [conversation, setConversation] = useState(false);
+  const sent = useSyncExternalStore(subscribeSent, () => deletesSent);
   return (
     <div className="flex flex-col" style={{ width, height: "100vh" }}>
       {demo && (
         <div className="flex flex-wrap items-center gap-2 p-4">
-          <Button size="sm" onClick={() => setDialog(target("b"))}>
-            Set a reminder
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => publish(initialState.reminders)}
-          >
+          <RemindButton message={target("b")}>Set a reminder</RemindButton>
+          <Button size="sm" variant="ghost" onClick={() => location.reload()}>
             Reset demo
           </Button>
           <span className="text-caption text-subtle">
             Interactive demo · resets on reload
           </span>
+          <span className="text-caption text-subtle">Deletes sent: {sent}</span>
         </div>
-      )}
-      {dialog && (
-        <RemindDialog
-          message={
-            {
-              id: dialog.eventId,
-              channelId: dialog.channelId,
-              authorId: dialog.authorPubkey,
-              content: dialog.preview,
-            } as ChannelMessage
-          }
-          session={connection.session as unknown as RelaySession}
-          close={() => setDialog(undefined)}
-        />
       )}
       {source && (
         <Dialog
@@ -273,16 +382,7 @@ function Preview() {
           description={
             conversation ? "Demo conversation" : "Demo source message"
           }
-          actions={
-            <Button
-              onClick={() => {
-                setDialog(source);
-                setSource(undefined);
-              }}
-            >
-              Remind me
-            </Button>
-          }
+          actions={<RemindButton message={source}>Remind me</RemindButton>}
         >
           <div className="flex flex-col gap-4">
             {(conversation
@@ -307,11 +407,13 @@ function Preview() {
               open: async (link) => {
                 const message =
                   link.kind === "conversation"
-                    ? state.reminders.find((item) =>
-                        link.messageId
-                          ? item.target?.eventId === link.messageId
-                          : item.target?.channelId === link.channelId,
-                      )?.target
+                    ? reminders
+                        .snapshot()
+                        .reminders.find((item) =>
+                          link.messageId
+                            ? item.target?.eventId === link.messageId
+                            : item.target?.channelId === link.channelId,
+                        )?.target
                     : undefined;
                 if (!message) return { status: "failed", reason: "not-found" };
                 setConversation(
@@ -328,4 +430,6 @@ function Preview() {
     </div>
   );
 }
-createRoot(root).render(dock ? <DockPreview /> : <Preview />);
+createRoot(root).render(
+  <ToastProvider>{dock ? <DockPreview /> : <Preview />}</ToastProvider>,
+);

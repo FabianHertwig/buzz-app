@@ -48,13 +48,12 @@ const NOTCH_DOWN = 6554 * 31 * (40 / 65536); // about 124px
 /**
  * Dispatches wheels at `target`. Reports whether they were prevented, and a
  * message in view: its paragraph's viewport Y before, at once and after the
- * glide's first frame. That frame runs 16ms on, however slow the runner's real
- * frames are, so it is always partway. Later frames run normally. The timeline
- * corrects scrollTop as rows above it measure, so movement is read against
- * content, as timeline.mjs anchors are, not scrollTop.
+ * glide's first frame.
+ * The timeline corrects scrollTop as rows above it measure, so read movement
+ * against content, as timeline.mjs anchors do.
  */
 const dispatch = (target, ...deltas) =>
-  target.evaluate((node, deltas) => {
+  target.evaluate(async (node, deltas) => {
     const scroller = node.closest("[data-message-scroller]");
     const bounds = scroller.getBoundingClientRect();
     const inView = [...scroller.querySelectorAll("[data-message-id] p")].filter(
@@ -71,9 +70,6 @@ const dispatch = (target, ...deltas) =>
         .getBoundingClientRect().top - bounds.top;
     const start = top();
     const timeStamp = window.__wheelGesture();
-    const held = [];
-    const raf = window.requestAnimationFrame;
-    window.requestAnimationFrame = (callback) => held.push(callback);
     const events = deltas.map((deltaY) => {
       const event = new WheelEvent("wheel", {
         bubbles: true,
@@ -84,16 +80,18 @@ const dispatch = (target, ...deltas) =>
       node.dispatchEvent(event);
       return event;
     });
-    window.requestAnimationFrame = raf;
     const immediate = top();
-    const now = performance.now();
-    for (const callback of held.splice(0)) callback(now + 16);
+    // Sample after the glide's first callback in the same frame. Advancing
+    // its timestamp by hand can put it ahead of the next browser frame.
+    const frame = await new Promise((resolve) =>
+      requestAnimationFrame(() => resolve(top())),
+    );
     return {
       prevented: events.every((event) => event.defaultPrevented),
       id,
       start,
       immediate,
-      frame: top(),
+      frame,
     };
   }, deltas);
 /**
@@ -276,6 +274,9 @@ test.describe("thread panel", () => {
 
     const trackpad = await dispatch(text, -3);
     expect(trackpad.prevented).toBe(false);
+    // Let WebKit finish any native scroll from the unprevented trackpad delta
+    // before sampling `notch.start`.
+    await settle(page, thread);
 
     const notch = await dispatch(text, NOTCH_UP);
     expect(notch.prevented).toBe(true);
@@ -383,8 +384,12 @@ test.describe("thread panel", () => {
     expect(moved, "partway, within bottom follow").toBeGreaterThan(0);
     expect(moved).toBeLessThan(80);
 
-    await expect(reply("Live reply during the glide")).toBeAttached();
+    const live = reply("Live reply during the glide");
+    await expect(
+      thread.getByRole("button", { name: "1 new message", exact: true }),
+    ).toBeVisible();
     await thread.evaluate(() => window.__releaseFrames());
+    await expect(live).toBeAttached();
     await settle(page, thread);
     // The notch lands in full, as a native one would, and follow is released.
     const landed = async () => Math.abs((await y(anchor)) - (start - NOTCH_UP));

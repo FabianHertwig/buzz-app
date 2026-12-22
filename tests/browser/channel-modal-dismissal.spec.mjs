@@ -16,7 +16,7 @@ test.use({
 test("Canvas confirmation backdrop dismisses only the top layer and retains the draft", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(
     ({ viewer, relay }) => {
       localStorage.setItem(
@@ -88,9 +88,6 @@ test("Canvas confirmation backdrop dismisses only the top layer and retains the 
   await page.mouse.move(8, 8);
   await page.mouse.up();
   await expect(confirmation).toBeVisible();
-  await confirmation.screenshot({
-    path: testInfo.outputPath("canvas-reload-confirmation.png"),
-  });
   await page.mouse.click(8, 8);
   await expect(confirmation).toHaveCount(0);
   await expect(editor).toBeVisible();

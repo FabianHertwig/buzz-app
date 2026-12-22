@@ -87,6 +87,23 @@ it("shares profile ownership between a standalone feature and the channel timeli
   expect(queries.profiles.snapshot()).toBe(before);
   expect(pending).toHaveLength(0);
 });
+it("reads profiles only for public keys, and nothing when none remain", async () => {
+  const { queries, next, pending } = setup();
+  // The relay refuses a whole page for one author it cannot parse.
+  const invalid = ["", "abc123", alice.pubkey.toUpperCase(), "Alice"];
+  const read = queries.profiles.ensure([...invalid, alice.pubkey]);
+  const profiles = next();
+  expect(profiles.filters).toEqual([
+    { authors: [alice.pubkey], kinds: [0], limit: 500 },
+  ]);
+  profiles.respond([profile(alice, { name: "Alice" })]);
+  await read;
+  expect(queries.profiles.snapshot().get(alice.pubkey)?.name).toBe("Alice");
+  await queries.profiles.ensure(invalid);
+  await queries.profiles.ensure(invalid, "background", { live: true });
+  await flush();
+  expect(pending).toHaveLength(0);
+});
 it("does not turn missing or failed profile reads into permanently cached placeholder profiles", async () => {
   const { queries, next, pending } = setup();
   const missing = queries.profiles.ensure([alice.pubkey]);

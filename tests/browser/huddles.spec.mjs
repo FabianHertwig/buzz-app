@@ -1,24 +1,12 @@
 import { pauseClock } from "./clock.mjs";
 import { chromium } from "@playwright/test";
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
-import { fileURLToPath } from "node:url";
+import { test, expect } from "./source-fixture.mjs";
 import { readFile } from "node:fs/promises";
 import { animationsSettled } from "./animations.mjs";
 
-let server, origin;
-test.beforeAll(async () => {
-  server = await createServer({
-    configFile: false,
-    envDir: false,
-    root: fileURLToPath(new URL("../../", import.meta.url)),
-    server: { host: "127.0.0.1", port: 0 },
-  });
-  await server.listen();
-  origin = `http://127.0.0.1:${server.httpServer.address().port}`;
-});
-test.afterAll(async () => {
-  await server?.close();
+let origin;
+test.beforeEach(({ sourceOrigin }) => {
+  origin = sourceOrigin;
 });
 
 test("the header cancels a pending Huddle and ignores late connection events", async ({
@@ -611,7 +599,9 @@ test("active chat has a split Huddle menu for members and a join-path link", asy
   ).toBeVisible();
   expect(
     await page.evaluate(() => document.documentElement.dataset.copiedLink),
-  ).toBe("buzz://channel/00000000-0000-4000-8000-000000000001");
+  ).toBe(
+    "https://fixture.example/open/channel/00000000-0000-4000-8000-000000000001",
+  );
   await page.getByRole("menuitem", { name: "Add someone" }).click();
   await expect(
     page.getByRole("dialog", { name: "Huddle members" }),

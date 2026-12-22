@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -16,6 +17,7 @@ import {
 import { CaretLeftIcon } from "../../shared/design-system/icons";
 import { NavigationSectionHeading } from "../../shared/design-system/ui/NavigationSection";
 import { useScrollEdges } from "../../shared/design-system/ui/useScrollEdges";
+import { ChannelActivityPopoverHost } from "./ChannelActivityPopover";
 import styles from "./Channels.module.css";
 
 type SidebarSubnav = {
@@ -78,22 +80,32 @@ export function SidebarSubnavScope({
       setOpened((current) => (current?.card === gone ? undefined : current)),
     [],
   );
-  const value: SidebarSubnav = {
-    card,
-    host,
-    setHost,
-    show: (card, opener) => {
-      if (!opened && host)
-        slide("forward", () => {
-          if (opener.isConnected) setOpened({ card, opener });
-        });
-    },
-    back: () => {
-      if (opened) slide("back", () => setOpened(undefined));
-    },
-    forget,
-  };
-  return <SidebarSubnavContext value={value}>{children}</SidebarSubnavContext>;
+  // Every card reads this; a new value on each render would redraw them all.
+  const slideTo = useRef(slide);
+  slideTo.current = slide;
+  const value = useMemo<SidebarSubnav>(
+    () => ({
+      card,
+      host,
+      setHost,
+      show: (card, opener) => {
+        if (!opened && host)
+          slideTo.current("forward", () => {
+            if (opener.isConnected) setOpened({ card, opener });
+          });
+      },
+      back: () => {
+        if (opened) slideTo.current("back", () => setOpened(undefined));
+      },
+      forget,
+    }),
+    [card, host, opened, forget],
+  );
+  return (
+    <SidebarSubnavContext value={value}>
+      <ChannelActivityPopoverHost>{children}</ChannelActivityPopoverHost>
+    </SidebarSubnavContext>
+  );
 }
 
 export function SidebarSubnavHost() {

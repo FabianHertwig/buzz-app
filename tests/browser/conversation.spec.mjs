@@ -191,9 +191,6 @@ test("independent packed author consumer and native-installed contribution survi
       await expect(
         page.getByText("Consumer message panel", { exact: true }),
       ).toBeVisible();
-      await page.screenshot({
-        path: test.info().outputPath(`plugin-panel-${mode}.png`),
-      });
       await page.keyboard.press("Escape");
       await expect(
         page.getByText("Consumer message panel", { exact: true }),

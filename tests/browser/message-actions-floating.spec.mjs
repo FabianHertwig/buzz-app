@@ -176,10 +176,6 @@ for (const own of [true, false]) {
             path,
           ),
         ).toBe(false);
-        if (direction === "ltr")
-          await page.screenshot({
-            path: test.info().outputPath(`message-actions-above-${mode}.png`),
-          });
       }
     }
     await row.evaluate((node) => {
@@ -207,9 +203,6 @@ for (const own of [true, false]) {
     await expect(page.getByRole("menu")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(menu).toBeFocused();
-    await page.screenshot({
-      path: test.info().outputPath("message-actions-raised-enlarged.png"),
-    });
     await page.locator("html").evaluate((node) => {
       node.style.removeProperty("--buzz-text-scale");
     });
@@ -635,9 +628,6 @@ test("thread actions and growing reactions paint beyond the scroller without mov
     Math.min(quickBox.y + quickBox.height - 1, bounds.y + bounds.height + 1),
   );
   await shown(actions);
-  await page.screenshot({
-    path: test.info().outputPath("thread-floating-actions.png"),
-  });
   // Native top-layer controls must retain the owning history's wheel behavior.
   const beforeWheel = await scroller.evaluate((node) => node.scrollTop);
   await wheel(page, -100, scroller);
@@ -651,146 +641,186 @@ test("thread actions and growing reactions paint beyond the scroller without mov
 });
 
 // Browser-only: the sticky thread header, native top-layer toolbar and emoji
-// picker share viewport geometry that a DOM test cannot exercise. Before this
-// regression, the first thread message hid its actions above that header.
-test("thread-root actions nest from the message top edge", async ({
-  page,
-  app,
-}) => {
-  const root = app.histories
-    .get("primary/alpha")
-    .find((event) => event.content === "Thread root 0");
-  app.append(
-    "primary",
-    "alpha",
-    `First visible reply\n\n${"More reply content.\n\n".repeat(30)}`,
-    false,
-    false,
-    root.id,
-  );
-  await open(page, app);
-  await page
-    .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
-    .getByRole("button", { name: /^View thread:/ })
-    .click();
-  const panel = page.getByRole("complementary", {
-    name: "Thread",
-    exact: true,
-  });
-  const scroller = panel.getByRole("region", { name: "Thread messages" });
-  const row = panel.locator(`[data-message-id="${root.id}"]`);
-  const actions = actionsFor(row);
-  await expect(row).toBeVisible();
-  await settle(page, scroller);
-  for (const density of ["default", "compact"]) {
-    await page.evaluate((density) => {
-      document.documentElement.dataset.messageDensity = density;
-    }, density);
+// picker share viewport geometry that a DOM test cannot exercise. The original
+// leaves room for its actions above it, so they cover neither its name nor its
+// text; they nest inside it only once that placement would slip under the header.
+for (const density of ["default", "compact"])
+  test(`thread-root actions sit above the original and nest once scrolled (${density})`, async ({
+    page,
+    app,
+  }) => {
+    if (density === "compact")
+      await page.addInitScript(() =>
+        localStorage.setItem("buzz-message-density.v1", "compact"),
+      );
+    // A peer's wrapping original fills the width the bar floats over.
+    const root = app.append(
+      "primary",
+      "alpha",
+      "Wrapping original ".repeat(40),
+      false,
+      false,
+    );
+    app.append(
+      "primary",
+      "alpha",
+      `First visible reply\n\n${"More reply content.\n\n".repeat(30)}`,
+      false,
+      false,
+      root.id,
+    );
+    await open(page, app);
+    const original = page.locator(
+      `[data-channel-timeline] [data-message-id="${root.id}"]`,
+    );
+    await hoverMessage(original);
+    await original.getByRole("button", { name: "Reply", exact: true }).click();
+    const panel = page.getByRole("complementary", {
+      name: "Thread",
+      exact: true,
+    });
+    const scroller = panel.getByRole("region", { name: "Thread messages" });
+    const row = panel.locator(`[data-message-id="${root.id}"]`);
+    const actions = actionsFor(row);
+    await expect(row).toBeVisible();
+    await settle(page, scroller);
+    const placement = () =>
+      actions.evaluate((bar) => {
+        const row = bar.closest("[data-layout]");
+        const toolbar = bar.getBoundingClientRect();
+        const viewport = bar
+          .closest("[data-message-scroller]")
+          .getBoundingClientRect();
+        const covers = (element) => {
+          const rect = element.getBoundingClientRect();
+          return (
+            toolbar.bottom > rect.top + 1 &&
+            toolbar.top < rect.bottom - 1 &&
+            toolbar.right > rect.left + 1 &&
+            toolbar.left < rect.right - 1
+          );
+        };
+        const top = Math.max(row.getBoundingClientRect().top, viewport.top);
+        return {
+          clear: ![
+            row.querySelector("[data-message-author]"),
+            row.querySelector("[data-message-action-anchor] p"),
+          ].some(covers),
+          nested: Math.abs(toolbar.top - top - 8) < 1,
+          visible:
+            toolbar.top >= viewport.top && toolbar.bottom <= viewport.bottom,
+        };
+      });
+    // At rest the bar has headroom: it covers neither the name nor the text.
     await hoverMessage(row);
     await shown(actions);
-    const overlap = await actions.evaluate((bar) =>
-      Number.parseFloat(getComputedStyle(bar).scrollMarginBlockStart),
-    );
+    await animationsSettled(actions);
+    await expect
+      .poll(placement)
+      .toEqual({ clear: true, nested: false, visible: true });
+    await page.mouse.move(0, 0);
+    await hidden(actions);
+    // Scrolled under the header, the bar nests inside the original.
+    await row.evaluate((node) => {
+      node.closest("[data-message-scroller]").scrollTop += 24;
+    });
+    await settle(page, scroller);
+    await hoverMessage(row);
+    await shown(actions);
+    await animationsSettled(actions);
     await expect
       .poll(() =>
-        actions.evaluate((bar, overlap) => {
-          const row = bar.closest("[data-layout]");
-          const toolbar = bar.getBoundingClientRect();
-          const viewport = bar
-            .closest("[data-message-scroller]")
-            .getBoundingClientRect();
-          return {
-            nested:
-              Math.abs(
-                toolbar.top - row.getBoundingClientRect().top - overlap,
-              ) < 1,
-            visible:
-              toolbar.top >= viewport.top && toolbar.bottom <= viewport.bottom,
-          };
-        }, overlap),
+        placement().then(({ nested, visible }) => ({ nested, visible })),
       )
       .toEqual({ nested: true, visible: true });
-    if (density !== "compact") continue;
+    if (density === "compact") {
+      // A Compact byline can scroll away while its payload stays visible, so
+      // the bar tracks the clipping threshold in both directions.
+      await actions.getByRole("button").first().focus();
+      await page.mouse.move(0, 0);
+      await page.keyboard.press("Tab");
+      const { height, overlap } = await actions.evaluate((bar) => ({
+        height: bar.offsetHeight,
+        overlap: Number.parseFloat(
+          getComputedStyle(bar).scrollMarginBlockStart,
+        ),
+      }));
+      // Leave room above the root to scroll across the placement threshold.
+      await row.evaluate((node) => {
+        node.style.marginBlockStart = "80px";
+      });
+      for (const offset of [
+        height - overlap - 1,
+        height - overlap + 1,
+        height - overlap - 1,
+        -10,
+      ]) {
+        await row.evaluate((node, offset) => {
+          const row = node.querySelector("[data-layout]");
+          const scroller = node.closest("[data-message-scroller]");
+          scroller.scrollTop +=
+            row.getBoundingClientRect().top -
+            scroller.getBoundingClientRect().top -
+            offset;
+        }, offset);
+        await settle(page, scroller);
+        await shown(actions);
+        await expect
+          .poll(() =>
+            row.evaluate((node) => {
+              const row = node
+                .querySelector("[data-layout]")
+                .getBoundingClientRect();
+              const viewport = node
+                .closest("[data-message-scroller]")
+                .getBoundingClientRect();
+              return Math.round(row.top - viewport.top);
+            }),
+          )
+          .toBe(offset);
+        // Above the row while that fits below the header, else nested inside it.
+        await expect
+          .poll(() =>
+            actions.evaluate((bar, overlap) => {
+              const row = bar.closest("[data-layout]").getBoundingClientRect();
+              const viewport = bar
+                .closest("[data-message-scroller]")
+                .getBoundingClientRect();
+              const above = row.top + overlap - bar.offsetHeight;
+              const expected =
+                above < viewport.top
+                  ? Math.max(row.top, viewport.top) + overlap
+                  : above;
+              return Math.abs(bar.getBoundingClientRect().top - expected) < 1;
+            }, overlap),
+          )
+          .toBe(true);
+      }
+    }
+    await actions.getByRole("button", { name: "Add reaction" }).click();
+    await expect(page.locator("em-emoji-picker")).toBeVisible();
+    await page.keyboard.press("Escape");
     await actions.getByRole("button").first().focus();
     await page.mouse.move(0, 0);
-    await page.keyboard.press("Tab");
-    const height = await actions.evaluate((bar) => bar.offsetHeight);
-    // Leave room above the root to scroll across the placement threshold.
     await row.evaluate((node) => {
-      node.style.marginBlockStart = "80px";
+      const scroller = node.closest("[data-message-scroller]");
+      scroller.scrollTop +=
+        node.getBoundingClientRect().bottom -
+        scroller.getBoundingClientRect().top +
+        8;
     });
-    // Cross the clipping threshold in both directions while the root stays visible.
-    for (const offset of [
-      height - overlap - 1,
-      height - overlap + 1,
-      height - overlap - 1,
-      -10,
-    ]) {
-      await row.evaluate((node, offset) => {
-        const row = node.querySelector("[data-layout]");
-        const scroller = node.closest("[data-message-scroller]");
-        scroller.scrollTop +=
-          row.getBoundingClientRect().top -
-          scroller.getBoundingClientRect().top -
-          offset;
-      }, offset);
-      await settle(page, scroller);
-      await shown(actions);
-      await expect
-        .poll(() =>
-          row.evaluate((node) => {
-            const row = node
-              .querySelector("[data-layout]")
-              .getBoundingClientRect();
-            const viewport = node
-              .closest("[data-message-scroller]")
-              .getBoundingClientRect();
-            return Math.round(row.top - viewport.top);
-          }),
-        )
-        .toBe(offset);
-      await expect
-        .poll(() =>
-          actions.evaluate((bar, overlap) => {
-            const row = bar.closest("[data-layout]").getBoundingClientRect();
-            const viewport = bar
-              .closest("[data-message-scroller]")
-              .getBoundingClientRect();
-            return (
-              Math.abs(
-                bar.getBoundingClientRect().top -
-                  Math.max(row.top + overlap, viewport.top + overlap),
-              ) < 1
-            );
-          }, overlap),
-        )
-        .toBe(true);
-    }
-  }
-  await actions.getByRole("button", { name: "Add reaction" }).click();
-  await expect(page.locator("em-emoji-picker")).toBeVisible();
-  await page.keyboard.press("Escape");
-  await actions.getByRole("button").first().focus();
-  await page.mouse.move(0, 0);
-  await row.evaluate((node) => {
-    const scroller = node.closest("[data-message-scroller]");
-    scroller.scrollTop +=
-      node.getBoundingClientRect().bottom -
-      scroller.getBoundingClientRect().top +
-      8;
+    await settle(page, scroller);
+    await expect
+      .poll(() =>
+        row.evaluate(
+          (node) =>
+            node.getBoundingClientRect().bottom <=
+            node.closest("[data-message-scroller]").getBoundingClientRect().top,
+        ),
+      )
+      .toBe(true);
+    await hidden(actions);
   });
-  await settle(page, scroller);
-  await expect
-    .poll(() =>
-      row.evaluate(
-        (node) =>
-          node.getBoundingClientRect().bottom <=
-          node.closest("[data-message-scroller]").getBoundingClientRect().top,
-      ),
-    )
-    .toBe(true);
-  await hidden(actions);
-});
 
 test("compact timeline actions slide under the top edge, track scrolling and preserve keyboard order", async ({
   page,
@@ -847,6 +877,8 @@ test("compact timeline actions slide under the top edge, track scrolling and pre
     await expect(actions.getByRole("button").first()).toBeFocused();
     await page.keyboard.press("Shift+Tab");
     await expect(avatar).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(preview).toBeHidden();
   }
   await actions.evaluate((bar) => {
     const scroller = bar.closest("[data-message-scroller]");

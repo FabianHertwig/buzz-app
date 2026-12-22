@@ -10,6 +10,7 @@ import {
   checkCodex,
   CodexSetup,
   explainTurn,
+  managedReleases,
 } from "./setup";
 import manifest from "./manifest.json";
 
@@ -133,6 +134,22 @@ it("reports the version and whether it is signed in", async () => {
   });
   // Stored sign-in is enough; the app server is not asked.
   expect(ready.calls.map((call) => call.id)).toEqual(["codex", "codex"]);
+});
+
+it("reports the process limit, not a missing sign-in, when it can't start Codex", async () => {
+  const { spawn } = scripted({
+    "codex --version": { stdout: "codex-cli 0.163.0\n" },
+    "codex login status": { stderr: "Not logged in\n", code: 1 },
+  });
+  const full: Spawn = async (id, options) => {
+    if (id === "app-server") throw "Too many processes are running";
+    return spawn(id, options);
+  };
+  await expect(checkCodex(full)).resolves.toEqual({
+    state: "error",
+    message: "Too many processes are running",
+    version: "0.163.0",
+  });
 });
 
 it("is ready without an OpenAI sign-in when its model provider needs none", async () => {
@@ -444,7 +461,12 @@ it("keeps the previous release active while a candidate waits for sign-in", asyn
     current: "0.168.0",
     authError: REFRESH_ERROR,
   });
-  const setup = new CodexSetup(spawn, request, store, signIn);
+  // The host refuses the copy in use's sign-in check at its process limit.
+  const full: Spawn = async (id, options) => {
+    if (options?.args?.[0] === "login") throw "Too many processes are running";
+    return spawn(id, options);
+  };
+  const setup = new CodexSetup(full, request, store, signIn);
   await setup.run("install");
   expect(state.current).toBe("0.168.0");
   expect(state.used).toEqual([]);
@@ -784,4 +806,24 @@ it("asks for no agent environment variables to install or use a release", async 
   await new CodexSetup(watched(spawn), request, store).run("install");
   expect(state.used).toEqual(["0.163.0"]);
   expect(asked).toEqual([]);
+});
+
+it("keeps the releases Codex servers still run from when it switches", async () => {
+  const use = vi.fn(async () => ({ previous: null, pruned: [], skipped: [] }));
+  const running = ["0.176.0"];
+  const releases = managedReleases(
+    async () => ({ os: "macos", arch: "aarch64" }),
+    {
+      install: async () => "installed",
+      current: async () => null,
+      use,
+      lock: async () => async () => {},
+    },
+    () => running,
+  );
+  await releases.use("0.177.1");
+  expect(use).toHaveBeenCalledWith("codex", "0.177.1", {
+    keep: ["0.176.0"],
+    lock: ".lock",
+  });
 });

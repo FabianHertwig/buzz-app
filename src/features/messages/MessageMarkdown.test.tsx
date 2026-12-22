@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { stubAvatarBrowserApis } from "../agents/avatar-testing";
+stubAvatarBrowserApis();
 import {
   act,
   cleanup,
   fireEvent,
   render as renderDom,
   screen,
+  within,
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -35,7 +38,11 @@ import {
 } from "./MessageMarkdown";
 import { plainText } from "../markdown/plain-text";
 import { detailsBrief } from "../relay/audience";
-import { serializeSelection } from "./selection-copy";
+import {
+  copyDocument,
+  serializeNode,
+  serializeSelection,
+} from "./selection-copy";
 import { messageCopyText } from "./message-copy";
 import { messageEditText } from "./message-edit";
 import { buzzCopyDocument } from "./composer-clipboard";
@@ -1382,12 +1389,12 @@ describe("Markdown profile mentions", () => {
   it("preserves authored punctuation markers without creating extra profile controls", () => {
     const literal = "\uFFFC0\uE0010\uFFFC";
     const encoded = "&#65532;1&#57345;0&#65532;";
-    const html = render(literal + " " + encoded + " then @Mic");
+    const html = render(`${literal} ${encoded} then @Mic`);
     expect(html.match(/<button/g)).toHaveLength(1);
     expect(html).toContain(
       "\uFFFC0\uE0010\uFFFC \uFFFC1\uE0010\uFFFC then <button",
     );
-    expect(render(literal + " " + encoded)).not.toContain("<button");
+    expect(render(`${literal} ${encoded}`)).not.toContain("<button");
   });
 
   it("cannot fabricate profile controls with literal, entity-encoded or legacy markers", () => {
@@ -1418,7 +1425,9 @@ describe("Markdown inline extensions", () => {
         media: () => "https://media.test/emoji.png",
       });
       expect(html.match(/<button/g)).toHaveLength(3);
-      expect(html.match(/<img/g)).toHaveLength(name === "Agent2" ? 2 : 3);
+      expect(html.match(/data-copy-emoji/g)).toHaveLength(
+        name === "Agent2" ? 2 : 3,
+      );
     },
   );
 
@@ -1428,9 +1437,7 @@ describe("Markdown inline extensions", () => {
       extensions,
       media: () => "https://media.test/emoji.png",
     });
-    expect(html).toContain("<strong><img");
-    expect(html).toContain('src="https://media.test/emoji.png"');
-    expect(html).toContain('alt=":party_parrot:"');
+    expect(html).toMatch(/<strong><[^>]*data-copy-emoji=":party_parrot:"/);
     expect(html).toContain("<mark>PLUGIN</mark>");
     expect(html).toContain('aria-label="View Mic profile"');
   });
@@ -1539,8 +1546,8 @@ describe("Markdown inline extensions", () => {
       ...options,
       media: () => "https://media.test/emoji.png",
     });
-    expect(html).toContain(
-      `class="${styles.text}" data-single-emoji="true"><img`,
+    expect(html).toMatch(
+      /data-single-emoji="true"><[^>]*data-copy-emoji=":party_parrot:"/,
     );
     expect(html).not.toContain("<div");
     expect(render(":party_parrot:", options)).toContain(
@@ -1665,6 +1672,139 @@ it("renders tagged agent library names and profile names with the same agent ico
     }),
   ).not.toContain("data-mention-kind=");
 });
+
+it("shows a run of exactly a tagged team's members as one agent chip, which copies as their names", () => {
+  const names = new Map([
+    [mic, { name: "Mic" }],
+    [other, { name: "Fizz" }],
+  ]);
+  const options = {
+    participantProfiles: names,
+    patch: {
+      mentions: [mic, other],
+      teamMentions: [{ name: "Crew", members: [mic, other] }],
+    },
+  };
+  const view = renderDom(
+    <MessageMarkdown
+      {...props(
+        `Hi **@Mic @Fizz** and @Fizz (${other}) \`@Mic @Fizz\``,
+        options,
+      )}
+    />,
+  );
+  const team = view.container.querySelector("[data-buzz-team]");
+  expect(team).toHaveAttribute("data-mention-kind", "agent");
+  expect(team?.textContent).toBe("Crew");
+  expect(team?.closest("strong")).not.toBeNull();
+  expect(view.container.querySelectorAll("[data-profile-target]")).toHaveLength(
+    1,
+  );
+  expect(view.container.querySelector("code")).toHaveTextContent("@Mic @Fizz");
+  const copied = view.container.querySelector("p");
+  if (!copied) throw new Error("No message text");
+  expect(serializeNode(copied, "text")).toContain("Hi @Mic @Fizz and @Fizz");
+  const pasted = copyDocument(copied);
+  const chips: unknown[] = [];
+  pasted?.descendants((node) => {
+    if (node.attrs.team) chips.push(node.attrs.team);
+  });
+  expect(chips).toEqual([
+    {
+      name: "Crew",
+      members: [
+        { pubkey: mic, name: "Mic" },
+        { pubkey: other, name: "Fizz" },
+      ],
+    },
+  ]);
+  // An edited body binds no one, so its team is text too.
+  expect(
+    render("@Mic @Fizz", {
+      ...options,
+      patch: { ...options.patch, edited: true },
+    }),
+  ).not.toContain("data-buzz-team");
+});
+
+it.each([
+  { mentions: [], text: "@.Mic @.Fizz", chips: ["quiet", "quiet"] },
+  { mentions: [mic], text: "@Mic @.Fizz", chips: ["tagged", "quiet"] },
+  { mentions: [mic, other], text: "@Mic @Fizz", chips: ["team"] },
+])(
+  "copies a team as $text, so a paste notifies only those it did",
+  ({ mentions, text, chips }) => {
+    const members = [mic, other];
+    const { container } = renderDom(
+      <MessageMarkdown
+        {...props("@Mic @Fizz", {
+          participantProfiles: new Map([
+            [mic, { name: "Mic" }],
+            [other, { name: "Fizz" }],
+          ]),
+          patch: {
+            mentions,
+            mentionReferences: members.filter((key) => !mentions.includes(key)),
+            teamMentions: [{ name: "Crew", members }],
+          },
+        })}
+      />,
+    );
+    const copied = container.querySelector("p");
+    if (!copied) throw new Error("No message text");
+    expect(serializeNode(copied, "text")).toBe(text);
+    const pasted: string[] = [];
+    copyDocument(copied)?.descendants(({ attrs, type }) => {
+      if (type.name === "token")
+        pasted.push(attrs.team ? "team" : attrs.reference ? "quiet" : "tagged");
+    });
+    expect(pasted).toEqual(chips);
+  },
+);
+
+it.each([
+  { notified: "none", mentions: [], rows: ["not notified", "not notified"] },
+  { notified: "some", mentions: [mic], rows: ["notified", "not notified"] },
+  { notified: "all", mentions: [mic, other], rows: ["notified", "notified"] },
+])(
+  "says a sent team wasn't notified when $notified of its members were",
+  async ({ notified, mentions, rows }) => {
+    HTMLElement.prototype.showPopover ??= () => {};
+    const members = [mic, other];
+    renderDom(
+      <MessageMarkdown
+        {...props("Hi @Mic @Fizz", {
+          participantProfiles: new Map([
+            [mic, { name: "Mic" }],
+            [other, { name: "Fizz" }],
+          ]),
+          patch: {
+            mentions,
+            mentionReferences: members.filter((key) => !mentions.includes(key)),
+            teamMentions: [{ name: "Crew", members }],
+          },
+        })}
+      />,
+    );
+    const chip = screen.getByRole("button", { name: "Team Crew" });
+    expect(chip.hasAttribute("data-mention-reference")).toBe(
+      notified === "none",
+    );
+    if (notified === "none")
+      expect(chip).toHaveAccessibleDescription("Crew wasn't notified");
+    fireEvent.click(chip);
+    const preview = await screen.findByRole("dialog", { hidden: true });
+    expect(
+      within(preview)
+        .getAllByRole("button", { name: /profile/, hidden: true })
+        .map((row) =>
+          row.getAttribute("aria-label")?.endsWith(", not notified")
+            ? "not notified"
+            : "notified",
+        ),
+    ).toEqual(rows);
+  },
+);
 
 it.each(["@Mic", `[@Mic](${profileTarget(mic)})`])(
   "keeps the %s chip icon on the line with the first character",
@@ -2394,6 +2534,46 @@ it("marks a mention the message named only as a reference, since it notified nob
   });
   expect(copy).toContain("data-mention-kind");
   expect(copy).not.toContain("data-mention-reference");
+  // A profile link is a name, not a recipient: it notified someone only
+  // when the message also tagged them, so it reads as the draft did.
+  const link = `[@Sam](${profileTarget(other)}) can you look`;
+  const linked = render(link, {
+    participantProfiles: profiles,
+    patch: { mentions: [] },
+  });
+  expect(linked).toContain("Sam wasn&#x27;t notified");
+  expect(
+    render(link, {
+      participantProfiles: profiles,
+      patch: { mentions: [other] },
+    }),
+  ).not.toContain("wasn&#x27;t notified");
+  // An edit carries no tags, so the original recipients stay notified.
+  const edited = (mentions: string[]) =>
+    render(link, {
+      participantProfiles: profiles,
+      patch: { mentions, edited: true },
+    });
+  expect(edited([other])).not.toContain("wasn&#x27;t notified");
+  expect(edited([])).toContain("Sam wasn&#x27;t notified");
+});
+
+it("tells the viewer a name of theirs the message didn't tag wasn't notified", () => {
+  const session = { ...createRelaySession(null).session, viewer: smith };
+  const view = renderDom(
+    <MessageMarkdown
+      {...props("@Mic Smith and @Mic", {
+        session,
+        patch: { mentions: [mic], mentionReferences: [smith] },
+      })}
+    />,
+  );
+  expect(
+    view.getByRole("button", { name: "View Mic Smith profile" }),
+  ).toHaveAccessibleDescription("Mic Smith wasn't notified");
+  expect(
+    view.getByRole("button", { name: "View Mic profile" }),
+  ).not.toHaveAccessibleDescription();
 });
 
 it("renders frozen forwarded mention labels without source profiles or notifications", () => {

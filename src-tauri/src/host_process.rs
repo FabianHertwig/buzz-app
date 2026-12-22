@@ -61,6 +61,12 @@ const MAX_WRITE_BYTES: usize = 1024 * 1024;
 const READ_BYTES: usize = 64 * 1024;
 /// How long a process asked to stop has before it is killed outright.
 const STOP_GRACE: Duration = Duration::from_secs(3);
+/// How long Quit lets processes end on SIGTERM before it kills them. Claude
+/// Code runs each tool command in a process group of its own and stops those
+/// commands when asked to end, in well under a second; killed at once, it
+/// leaves them running after Buzz is gone.
+#[cfg(unix)]
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -112,6 +118,15 @@ impl ToolCredentials {
     }
 }
 
+/// What a running process holds until it has exited; each releases on drop.
+#[derive(Default)]
+struct Leases {
+    /// Holds managed deletion back while an attachment read runs.
+    _read: Option<crate::host_files::FileReadLease>,
+    /// Keeps the managed version it runs from installed.
+    _version: Option<crate::managed_lease::VersionLease>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct HostProcesses {
     inner: Arc<Mutex<Registry>>,
@@ -159,7 +174,15 @@ impl HostProcesses {
         on_event: Channel<ProcessEvent>,
     ) -> Result<u64, String> {
         self.start_guarded(
-            page, plugin, program, command, credential, on_event, None, false, None,
+            page,
+            plugin,
+            program,
+            command,
+            credential,
+            on_event,
+            Leases::default(),
+            false,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -171,7 +194,7 @@ impl HostProcesses {
         mut command: Command,
         credential: Option<Issued>,
         on_event: Channel<ProcessEvent>,
-        read_lease: Option<crate::host_files::FileReadLease>,
+        leases: Leases,
         claude_hooks: bool,
         launch: Option<ProtectedLaunch>,
     ) -> Result<u64, String> {
@@ -310,7 +333,7 @@ impl HostProcesses {
             drop(registry);
             // The child and all output readers have actually settled. Release before
             // Exit so a caller awaiting its complete byte snapshot can then delete.
-            drop(read_lease);
+            drop(leases);
             if !reloaded {
                 let _ = on_event.send(ProcessEvent::Exit {
                     code: status.and_then(|status| status.code()),
@@ -376,19 +399,41 @@ impl HostProcesses {
             }
         }
     }
-    /// Kills every process group at once: the app is exiting, and its async
-    /// tasks will not run again to stop them. On Windows each process's job
-    /// kills it when the app's handle to the job closes.
+    /// Asks every process group to end, waits briefly for them, and kills
+    /// what is left: the app is exiting, and its async tasks may not run again
+    /// to stop them. On Windows each process's job kills it when the app's
+    /// handle to the job closes.
     pub(crate) fn shutdown(&self) {
-        self.stop_all();
         #[cfg(unix)]
-        for group in self
+        self.shutdown_within(SHUTDOWN_GRACE);
+        #[cfg(not(unix))]
+        self.stop_all();
+    }
+    #[cfg(unix)]
+    fn shutdown_within(&self, grace: Duration) {
+        self.stop_all();
+        let groups: Vec<i32> = self
             .registry()
             .entries
             .values()
             .filter_map(|entry| entry.group)
+            .map(|group| group as i32)
+            .collect();
+        for &group in &groups {
+            unsafe { libc::kill(-group, libc::SIGTERM) };
+        }
+        // A group is gone once kill finds nobody in it. Each leader's task
+        // reaps it meanwhile; macOS already refuses a group of zombies.
+        let until = std::time::Instant::now() + grace;
+        while std::time::Instant::now() < until
+            && groups
+                .iter()
+                .any(|&group| unsafe { libc::kill(-group, 0) } == 0)
         {
-            unsafe { libc::kill(-(group as i32), libc::SIGKILL) };
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for &group in &groups {
+            unsafe { libc::kill(-group, libc::SIGKILL) };
         }
     }
 }
@@ -438,11 +483,11 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
     let page = processes.page();
     let plugin = id.clone();
     let grants_revision = revision.clone();
-    let (declared, registry, policies) = with_manager(manager, move |manager| {
+    let (declared, registry, policies, manager) = with_manager(manager, move |manager| {
         let registry = manager.storage_root().to_path_buf();
         let policies = manager.managed_policy_paths();
         declared_process(&manager, &id, &grants_revision, &process_id)
-            .map(|declared| (declared, registry, policies))
+            .map(|declared| (declared, registry, policies, manager))
     })
     .await?;
     if args.len() > 256 || args.iter().any(|arg| arg.contains('\0')) {
@@ -485,12 +530,25 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
     };
     let store = controls.as_ref().map(|root| root.join("artifacts"));
     // Native engines can be hundreds of MB; read/hash/copy off the async runtime.
-    let program = tauri::async_runtime::spawn_blocking(move || {
+    let (program, version_lease) = tauri::async_runtime::spawn_blocking(move || {
         if let Some(store) = store {
-            protected_program_path(&descriptor, || resources, &store)
-        } else {
-            program_path(&descriptor, || resources, &launch_path, version.as_deref())
+            return protected_program_path(&descriptor, || resources, &store)
+                .map(|program| (program, None));
         }
+        if let Some(managed) = &descriptor.managed {
+            let version = version
+                .as_deref()
+                .ok_or("A managed process needs a version")?;
+            let root = crate::managed::root(&managed.dir)?;
+            return crate::managed_lease::VersionLease::program(
+                &root,
+                &descriptor,
+                version,
+                manager,
+            )
+            .map(|(program, lease)| (program, Some(lease)));
+        }
+        program_path(&descriptor, || resources, &launch_path).map(|program| (program, None))
     })
     .await
     .map_err(|_| "Artifact preparation failed")??;
@@ -555,6 +613,7 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
             env_agent.as_deref(),
             mcp_slots.as_deref().unwrap_or_default(),
             &declared,
+            &plugin,
             &revision,
             protected,
         )
@@ -637,6 +696,18 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
     #[cfg(unix)]
     command.as_std_mut().process_group(0);
 
+    // Authoritative ownership and eligibility check under the cross-process
+    // agent identity lock, held synchronously across command.spawn().
+    let _agent_lock = if secrets.iter().any(|s| s == crate::agent_env::SECRET) {
+        if let Some(agent) = env_agent.as_deref() {
+            Some(crate::agent_env::lock_eligible_owner(&app.state(), agent, &plugin).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     processes.start_guarded(
         page,
         plugin,
@@ -644,7 +715,10 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
         command,
         credential,
         on_event,
-        read_lease,
+        Leases {
+            _read: read_lease,
+            _version: version_lease,
+        },
         claude_hooks,
         launch,
     )
@@ -1145,6 +1219,7 @@ pub(crate) async fn plugin_host_env_present<R: tauri::Runtime>(
     name: String,
     env_agent: Option<String>,
 ) -> Result<bool, String> {
+    let plugin = id.clone();
     let lookup = revision.clone();
     let declared = with_manager(manager, move |manager| {
         declared_process(&manager, &id, &lookup, &process_id)
@@ -1157,7 +1232,8 @@ pub(crate) async fn plugin_host_env_present<R: tauri::Runtime>(
     {
         return Err("The variable is not declared".into());
     }
-    let command = spawn_environment(&app, &declared, &revision, env_agent.as_deref()).await?;
+    let command =
+        spawn_environment(&app, &declared, &plugin, &revision, env_agent.as_deref()).await?;
     Ok(env_present(&command, &name))
 }
 
@@ -1178,6 +1254,7 @@ pub(crate) async fn plugin_host_env_folder<R: tauri::Runtime>(
     process_id: String,
     name: String,
 ) -> Result<Option<String>, String> {
+    let plugin = id.clone();
     let lookup = revision.clone();
     let declared = with_manager(manager, move |manager| {
         declared_process(&manager, &id, &lookup, &process_id)
@@ -1186,7 +1263,7 @@ pub(crate) async fn plugin_host_env_folder<R: tauri::Runtime>(
     if !folder_declared(&declared, &name) {
         return Err("The variable is not declared".into());
     }
-    let command = spawn_environment(&app, &declared, &revision, None).await?;
+    let command = spawn_environment(&app, &declared, &plugin, &revision, None).await?;
     Ok(inherited(&command, &name)
         .and_then(|value| value.into_string().ok())
         .filter(|value| std::path::Path::new(value).is_absolute()))
@@ -1212,12 +1289,14 @@ pub(crate) async fn plugin_host_proxy_environment<R: tauri::Runtime>(
     process_id: String,
     env_agent: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    let plugin = id.clone();
     let lookup = revision.clone();
     let declared = with_manager(manager, move |manager| {
         declared_process(&manager, &id, &lookup, &process_id)
     })
     .await?;
-    let command = spawn_environment(&app, &declared, &revision, env_agent.as_deref()).await?;
+    let command =
+        spawn_environment(&app, &declared, &plugin, &revision, env_agent.as_deref()).await?;
     Ok(proxy_environment(&command))
 }
 
@@ -1267,15 +1346,15 @@ fn inherited(command: &Command, name: &str) -> Option<std::ffi::OsString> {
 pub(crate) async fn spawn_environment<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     declared: &HostProcess,
+    plugin: &str,
     revision: &str,
     env_agent: Option<&str>,
 ) -> Result<Command, String> {
     load_login_shell_environment().await;
-    // Only a bundled process that gets the agent lists checks them, as a
-    // spawn passes them to no other.
+    // Checking saved agent variables (envPresence, proxyEnvironment) remains bundled-only.
     let secrets = [crate::agent_env::SECRET.to_owned()];
     let agent_env = if declared.agent_env && revision == "bundled" {
-        crate::agent_env::for_spawn(
+        let lists = crate::agent_env::for_spawn(
             &app.state(),
             &app.state(),
             &secrets,
@@ -1283,10 +1362,15 @@ pub(crate) async fn spawn_environment<R: tauri::Runtime>(
             // Its MCP values are named only for the harness that starts the servers.
             &[],
             declared,
+            plugin,
             revision,
             false,
         )
-        .await?
+        .await?;
+        if let Some(agent) = env_agent {
+            let _lock = crate::agent_env::lock_eligible_owner(&app.state(), agent, plugin).await?;
+        }
+        lists
     } else {
         Default::default()
     };
@@ -1349,15 +1433,9 @@ fn program_path(
     declared: &HostProcess,
     resources: impl FnOnce() -> Option<PathBuf>,
     path: &OsStr,
-    version: Option<&str>,
 ) -> Result<PathBuf, String> {
     if let Some(artifact) = &declared.artifact {
         return verify_artifact(artifact);
-    }
-    if let Some(managed) = &declared.managed {
-        let version = version.ok_or("A managed process needs a version")?;
-        let root = crate::managed::root(&managed.dir)?;
-        return crate::managed::program(&root, managed, &declared.program, version);
     }
     if declared.chosen {
         return resolve_chosen(&declared.program, path).ok_or_else(|| {
@@ -1386,7 +1464,7 @@ fn protected_program_path(
     if !declared.bundled {
         return Err("Protected processes require a declared artifact or bundled executable".into());
     }
-    program_path(declared, resources, OsStr::new(""), None)
+    program_path(declared, resources, OsStr::new(""))
 }
 
 /// The rest of a path written `~/…`, or on Windows also `~\…`.
@@ -1403,7 +1481,12 @@ pub(crate) fn expand_home(directory: &str) -> Result<PathBuf, String> {
     } else {
         PathBuf::from(directory)
     };
+    if directory.is_empty() {
+        return Err("No process directory was given".into());
+    }
     if !path.is_absolute() {
+        // Agents post this error in the conversation, so the path stays local.
+        eprintln!("Rejected process directory {directory:?}");
         return Err("The process directory must be absolute".into());
     }
     Ok(path)

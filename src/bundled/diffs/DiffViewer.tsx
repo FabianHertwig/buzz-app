@@ -17,6 +17,7 @@ import {
   parsePatchFiles,
   preloadHighlighter,
   type FileDiffMetadata,
+  type SelectedLineRange,
 } from "@pierre/diffs";
 import {
   FileDiff as PierreFileDiff,
@@ -28,7 +29,7 @@ import { useColorMode } from "../../shared/color-mode";
 import { gitPatch, type FileData } from "./parse";
 import styles from "./Diffs.module.css";
 
-const theme = { light: "pierre-light", dark: "pierre-dark" } as const;
+export const theme = { light: "pierre-light", dark: "pierre-dark" } as const;
 
 /** The grammar that highlights a file: "text" keeps the diff view without
  * tokens. @pierre/diffs stores partial patches compactly, so absolute line
@@ -84,9 +85,9 @@ function useNearView(element: RefObject<HTMLElement | null>, active: boolean) {
   return near;
 }
 
-/** A collision-resistant cache key for a patch's text, so the shared worker's
+/** A collision-resistant cache key for text, so the shared worker's
  * cache never serves one file's highlighting under another file's header. */
-function textKey(text: string) {
+export function textKey(text: string) {
   return bytesToHex(sha256(utf8ToBytes(text)));
 }
 
@@ -115,6 +116,8 @@ export function DiffViewer({
   visible = true,
   hideFileHeader = false,
   splitLabels,
+  selectedLines,
+  scrollToSelected = false,
 }: {
   content: string;
   files: FileData[] | undefined;
@@ -123,6 +126,9 @@ export function DiffViewer({
   visible?: boolean | undefined;
   hideFileHeader?: boolean;
   splitLabels?: Readonly<{ old: string; new: string }> | undefined;
+  selectedLines?: SelectedLineRange | undefined;
+  /** Scroll the first selected line into view once the diff renders. */
+  scrollToSelected?: boolean;
 }) {
   if (!files) return <RawDiff content={content} />;
   if (!files.length) return <p className="text-body-sm">No diff content</p>;
@@ -138,6 +144,8 @@ export function DiffViewer({
       visible={visible}
       hideFileHeader={hideFileHeader}
       splitLabels={splitLabels}
+      selectedLines={selectedLines}
+      scrollToSelected={scrollToSelected}
     />
   );
 }
@@ -150,6 +158,8 @@ function ParsedDiff({
   visible,
   hideFileHeader,
   splitLabels,
+  selectedLines,
+  scrollToSelected,
 }: {
   content: string;
   files: FileData[];
@@ -158,6 +168,8 @@ function ParsedDiff({
   visible: boolean;
   hideFileHeader: boolean;
   splitLabels: Readonly<{ old: string; new: string }> | undefined;
+  selectedLines?: SelectedLineRange | undefined;
+  scrollToSelected: boolean;
 }) {
   const parsed = useMemo(() => {
     try {
@@ -233,6 +245,8 @@ function ParsedDiff({
           viewType={viewType}
           splitLabels={splitLabels}
           visible={visible}
+          selectedLines={selectedLines}
+          scrollToSelected={scrollToSelected}
         />
       ))}
     </div>
@@ -249,6 +263,8 @@ function PierreFile({
   viewType,
   splitLabels,
   visible,
+  selectedLines,
+  scrollToSelected,
 }: {
   file: FileDiffMetadata;
   /** The same file as parsed for the strict gate, to size its placeholder. */
@@ -260,15 +276,58 @@ function PierreFile({
   viewType: "unified" | "split";
   splitLabels: Readonly<{ old: string; new: string }> | undefined;
   visible: boolean;
+  selectedLines?: SelectedLineRange | undefined;
+  scrollToSelected: boolean;
 }) {
   // A long diff draws only the files near view; the rest hold their place
   // until the first render completes so WebKit never clamps scrollTop on a
   // transient 0-px collapse between placeholder unmount and hydration.
   const section = useRef<HTMLElement>(null);
-  const near = useNearView(section, visible);
+  const near =
+    useNearView(section, visible) ||
+    (visible && scrollToSelected && !!selectedLines);
   const rendered = useRef(false);
+  const scrolledSelection = useRef<SelectedLineRange | undefined>(undefined);
+  const selectionRef = useRef({
+    visible,
+    selectedLines,
+    scrollToSelected,
+  });
+  selectionRef.current = {
+    visible,
+    selectedLines,
+    scrollToSelected,
+  };
   const onFailureRef = useRef(onFailure);
   onFailureRef.current = onFailure;
+  const scrollSelected = useCallback((root: ShadowRoot | null | undefined) => {
+    const {
+      visible: isVisible,
+      selectedLines: active,
+      scrollToSelected: shouldScroll,
+    } = selectionRef.current;
+    if (
+      !isVisible ||
+      !shouldScroll ||
+      !active ||
+      scrolledSelection.current === active
+    )
+      return;
+    // The number, not the line: a long line would scroll the code sideways.
+    const line = root?.querySelector(
+      "[data-column-number][data-selected-line]",
+    );
+    if (line) {
+      scrolledSelection.current = active;
+      line.scrollIntoView?.({ block: "center" });
+    }
+  }, []);
+  useEffect(() => {
+    if (!near || !visible || !scrollToSelected || !selectedLines) return;
+    scrollSelected(
+      section.current?.querySelector("diffs-container")?.shadowRoot,
+    );
+  }, [near, visible, scrollToSelected, selectedLines, scrollSelected]);
   // Keep onPostRender referentially stable: @pierre/diffs compares options
   // shallowly and force-rerenders the shadow DOM if callbacks change.
   const onPostRender = useCallback(
@@ -297,8 +356,9 @@ function PierreFile({
           if (section.current) section.current.style.minHeight = "";
         });
       }
+      scrollSelected(node.shadowRoot);
     },
-    [file.lang, file.name, viewType, splitLabels],
+    [file.lang, file.name, viewType, splitLabels, scrollSelected],
   );
   return (
     <section
@@ -316,6 +376,7 @@ function PierreFile({
       {near && (
         <ReactFileDiff
           fileDiff={file}
+          selectedLines={selectedLines ?? null}
           options={{
             theme,
             themeType,

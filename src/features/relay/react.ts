@@ -14,6 +14,7 @@ import type {
   Profile,
 } from "./contracts";
 import type { ProfileQueries } from "./profile-directory";
+import { channelAt } from "./list-index";
 import { selectProfiles } from "./profile-selection";
 
 export function useChannelList(queries: ChannelQueries) {
@@ -33,20 +34,32 @@ export function useChannelList(queries: ChannelQueries) {
  * their order by rank, or which of them tie, since callers break ties by keys
  * this hook cannot see. `preview` keeps `preview` changes. Rows
  * can read their own preview with useLiveChannelSummary.
+ *
+ * Each discovery commit stamps `asOf` and a complete roster read `rosterAsOf`,
+ * even when no channel changed. A roster reader keeps the previous snapshot
+ * then, so its `asOf` and `rosterAsOf` can be stale. `asOf` keeps those stamps
+ * current for a reader that retries work on every discovery revision; one that
+ * only needs a revision can subscribe to the list itself.
  */
 export function useChannelRoster(
   queries: ChannelQueries,
   {
     activity = false,
     preview = false,
+    asOf = false,
     rank,
+    ensure = true,
   }: {
     activity?: boolean | ((channel: ChannelSummary) => boolean);
     preview?: boolean;
+    asOf?: boolean;
     rank?: Rank;
+    ensure?: boolean;
   } = {},
 ) {
-  useEffect(() => queries.ensureList(), [queries]);
+  useEffect(() => {
+    if (ensure) return queries.ensureList();
+  }, [queries, ensure]);
   const ignoredWithActivity = preview ? noFields : previewField;
   const ignoredWithoutActivity = preview ? activityTimes : activityFields;
   const ignored =
@@ -56,6 +69,7 @@ export function useChannelRoster(
     queries: ChannelQueries;
     ignored: ReadonlySet<string>;
     activityFilter: typeof activityFilter;
+    asOf: boolean;
     rank: typeof rank;
     list: ChannelList;
   }>(undefined);
@@ -66,32 +80,53 @@ export function useChannelRoster(
       previous?.queries === queries &&
       previous.ignored === ignored &&
       previous.activityFilter === activityFilter &&
+      previous.asOf === asOf &&
       previous.rank === rank &&
       previous.list.activityStatus === next.activityStatus &&
       previous.list.activityTransient === next.activityTransient &&
       previous.list.error === next.error &&
-      (sameRoster(previous.list, next, (channel) =>
-        activityFilter?.(channel) ? ignoredWithActivity : ignored,
+      (sameRoster(
+        previous.list,
+        next,
+        (channel) =>
+          activityFilter?.(channel) ? ignoredWithActivity : ignored,
+        asOf,
       ) ||
         (rank !== undefined &&
           activity !== false &&
-          sameRoster(previous.list, next, () => ignoredWithoutActivity) &&
+          sameRoster(previous.list, next, () => ignoredWithoutActivity, asOf) &&
           rankingOf(previous.list, activityFilter, rank) ===
             rankingOf(next, activityFilter, rank)))
     )
       return previous.list;
-    last.current = { queries, ignored, activityFilter, rank, list: next };
+    last.current = {
+      queries,
+      ignored,
+      activityFilter,
+      asOf,
+      rank,
+      list: next,
+    };
     return next;
   }, [
     queries,
     ignored,
     activityFilter,
+    asOf,
     rank,
     activity,
     ignoredWithActivity,
     ignoredWithoutActivity,
   ]);
-  return useSyncExternalStore(queries.subscribeList, snapshot, snapshot);
+  const quiet = !preview && activity === false;
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      quiet
+        ? queries.subscribeList(listener, { traffic: false })
+        : queries.subscribeList(listener),
+    [queries, quiet],
+  );
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
 type Rank = (channel: ChannelSummary) => number | undefined;
 type Select = ((channel: ChannelSummary) => boolean) | undefined;
@@ -126,15 +161,6 @@ function rankingOf(list: ChannelList, select: Select, rank: Rank) {
   }
   return key;
 }
-const listIndexes = new WeakMap<ChannelList, Map<string, ChannelSummary>>();
-function listEntry(list: ChannelList, id: string) {
-  let index = listIndexes.get(list);
-  if (!index) {
-    index = new Map(list.channels.map((channel) => [channel.id, channel]));
-    listIndexes.set(list, index);
-  }
-  return index.get(id);
-}
 /**
  * One row's live preview and activity, so a message re-renders that row only.
  * Everything else, including the host's resolved DM name, stays `channel`'s.
@@ -144,7 +170,7 @@ export function useLiveChannelSummary(
   channel: ChannelSummary,
 ) {
   const snapshot = useCallback(
-    () => listEntry(queries.list(), channel.id),
+    () => channelAt(queries.list().channels, channel.id),
     [queries, channel.id],
   );
   const live = useSyncExternalStore(queries.subscribeList, snapshot, snapshot);
@@ -178,13 +204,13 @@ function sameRoster(
   a: ChannelList,
   b: ChannelList,
   ignoredFields: (channel: ChannelSummary) => ReadonlySet<string>,
+  asOf: boolean,
 ) {
   return (
     a.status === "ready" &&
     b.status === "ready" &&
     a.coverage === b.coverage &&
-    a.asOf === b.asOf &&
-    a.rosterAsOf === b.rosterAsOf &&
+    (!asOf || (a.asOf === b.asOf && a.rosterAsOf === b.rosterAsOf)) &&
     a.channels.length === b.channels.length &&
     a.channels.every(
       (channel, index) =>
@@ -192,6 +218,13 @@ function sameRoster(
         sameRosterEntry(channel, b.channels[index], ignoredFields(channel)),
     )
   );
+}
+/** Whether two summaries have identical non-activity roster fields. */
+export function sameRosterChannel(
+  a: ChannelSummary,
+  b: ChannelSummary | undefined,
+) {
+  return sameRosterEntry(a, b, activityFields);
 }
 function sameRosterEntry(
   a: ChannelSummary,

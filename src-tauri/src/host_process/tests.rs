@@ -1,4 +1,7 @@
 use super::*;
+
+#[cfg(unix)]
+mod managed;
 #[cfg(unix)]
 use tauri::ipc::InvokeResponseBody;
 #[cfg(unix)]
@@ -393,7 +396,7 @@ async fn a_process_may_close_its_output_and_carry_on() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shutdown_kills_every_group_without_waiting() {
+async fn shutdown_kills_a_group_that_ignores_the_request_to_end() {
     let processes = HostProcesses::default();
     let (channel, mut events) = channel();
     processes
@@ -412,8 +415,42 @@ async fn shutdown_kills_every_group_without_waiting() {
             break event["data"].as_str().unwrap().trim().parse().unwrap();
         }
     };
-    processes.shutdown();
+    processes.shutdown_within(Duration::from_millis(100));
     assert_dead(child).await;
+}
+
+/// Like Claude Code, which runs each tool command in a process group of its
+/// own and, asked to end, takes a moment to stop those commands.
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_lets_a_process_stop_what_it_runs_in_other_groups() {
+    let processes = HostProcesses::default();
+    let (channel, mut events) = channel();
+    processes
+        .start(
+            0,
+            "a.plugin".into(),
+            "bash",
+            command(
+                "bash",
+                &[
+                    "-c",
+                    "set -m; sleep 30 & tool=$!; trap 'sleep 0.3; kill -TERM -$tool; exit' TERM; echo $tool; wait",
+                ],
+            ),
+            None,
+            channel,
+        )
+        .unwrap();
+    let tool: i32 = loop {
+        let event = events.recv().await.unwrap();
+        if event["type"] == "stdout" {
+            break event["data"].as_str().unwrap().trim().parse().unwrap();
+        }
+    };
+    assert_eq!(unsafe { libc::getpgid(tool) }, tool, "not in its own group");
+    processes.shutdown();
+    assert_dead(tool).await;
 }
 
 #[test]
@@ -433,7 +470,11 @@ fn directories_are_absolute_or_under_home() {
     let home = home().unwrap();
     assert_eq!(expand_home("~").unwrap(), home);
     assert_eq!(expand_home("~/.buzz").unwrap(), home.join(".buzz"));
-    assert!(expand_home("relative/dir").is_err());
+    let relative = expand_home("relative/dir").unwrap_err();
+    let empty = expand_home("").unwrap_err();
+    assert!(!relative.is_empty() && !empty.is_empty());
+    assert_ne!(relative, empty);
+    assert!(!relative.contains("relative/dir"));
     assert!(expand_home("~other/dir").is_err());
 }
 
@@ -474,14 +515,13 @@ fn a_bundled_program_runs_from_the_app_bin_never_path() {
             &process(true),
             || Some(PathBuf::from("/app/resources")),
             path,
-            None
         )
         .unwrap(),
         PathBuf::from("/app/resources/bin/goose-acp")
     );
-    assert!(program_path(&process(true), || None, path, None).is_err());
+    assert!(program_path(&process(true), || None, path).is_err());
     // Only a bundled program asks for the resources.
-    assert!(program_path(&process(false), || unreachable!(), path, None).is_ok());
+    assert!(program_path(&process(false), || unreachable!(), path).is_ok());
 }
 
 #[cfg(target_os = "linux")]
@@ -498,7 +538,7 @@ async fn on_linux_the_plugins_path_picks_a_path_program() {
     let declared: HostProcess =
         serde_json::from_value(serde_json::json!({ "id": "tool", "program": "tool" })).unwrap();
     let path = composed.path().as_os_str();
-    let mut command = Command::new(program_path(&declared, || unreachable!(), path, None).unwrap());
+    let mut command = Command::new(program_path(&declared, || unreachable!(), path).unwrap());
     set_environment(
         &mut command,
         &[],
@@ -551,7 +591,7 @@ async fn the_hook_guard_says_why_it_stopped_a_worker() {
             command("/bin/sh", &["-c", script]),
             None,
             sender,
-            None,
+            Leases::default(),
             true,
             None,
         )
@@ -606,7 +646,7 @@ async fn a_guarded_worker_s_last_frame_reaches_the_page_after_it_exits() {
             command("/bin/sh", &["-c", script, "sh", &path]),
             None,
             channel,
-            None,
+            Leases::default(),
             true,
             None,
         )
@@ -691,20 +731,20 @@ fn artifact_program_requires_exact_executable_and_sibling_bytes() {
     }))
     .unwrap();
     assert_eq!(
-        program_path(&process, || unreachable!(), OsStr::new(""), None),
+        program_path(&process, || unreachable!(), OsStr::new("")),
         Ok(executable.clone())
     );
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(program_path(&process, || unreachable!(), OsStr::new(""), None).is_err());
+    assert!(program_path(&process, || unreachable!(), OsStr::new("")).is_err());
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(&sibling, "changed").unwrap();
-    assert!(program_path(&process, || unreachable!(), OsStr::new(""), None).is_err());
+    assert!(program_path(&process, || unreachable!(), OsStr::new("")).is_err());
     std::fs::write(&sibling, "original").unwrap();
     std::fs::remove_file(&executable).unwrap();
     let target = root.join("actual");
     std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
     symlink(&target, &executable).unwrap();
-    assert!(program_path(&process, || unreachable!(), OsStr::new(""), None).is_err());
+    assert!(program_path(&process, || unreachable!(), OsStr::new("")).is_err());
 }
 
 #[test]
@@ -1112,7 +1152,7 @@ async fn a_protected_hosts_tool_credential_is_only_its_launched_agents() {
                 command("sh", &["-c", "read line"]),
                 None,
                 channel,
-                None,
+                Leases::default(),
                 false,
                 launch,
             )
@@ -1187,7 +1227,7 @@ async fn a_protection_change_revokes_a_protected_hosts_tool_credential() {
             command("sh", &["-c", "read line"]),
             None,
             channel,
-            None,
+            Leases::default(),
             false,
             Some(launch),
         )
@@ -1289,7 +1329,10 @@ async fn claude_child_key(
         .map(|key| set("ANTHROPIC_API_KEY", key))
         .into_iter()
         .collect();
-    lists.set(ADA, rows, || Ok(true)).await.unwrap();
+    lists
+        .set(ADA, rows, || Ok(Some("buzz.claude-code".into())))
+        .await
+        .unwrap();
     let store = Arc::new(FakeStore::default());
     *store.text.lock().unwrap() = shared.map(str::to_owned);
     let shared = crate::claude_key::ClaudeKey::with(Box::new(store));
@@ -1297,7 +1340,9 @@ async fn claude_child_key(
     if !own_setup {
         secrets.push(crate::claude_key::SECRET.to_owned());
     }
-    let agent_env = lists.for_process(Some(ADA), &[]).await;
+    let agent_env = lists
+        .for_process(Some((ADA, "buzz.claude-code")), &[])
+        .await;
     let removed = HashMap::from([("ANTHROPIC_API_KEY".to_owned(), None)]);
     let inherited = [("ANTHROPIC_API_KEY".into(), "sk-ant-inherited".into())];
     let mut command = Command::new("/usr/bin/printenv");
@@ -1672,12 +1717,7 @@ fn on_windows_a_chosen_name_is_found_only_on_the_childs_path() {
     let cwd = std::env::current_dir().unwrap().join("chosen-probe.exe");
     std::fs::write(&cwd, "").unwrap();
     let path = |program: &str, path: &std::path::Path| {
-        program_path(
-            &declared(program),
-            || unreachable!(),
-            path.as_os_str(),
-            None,
-        )
+        program_path(&declared(program), || unreachable!(), path.as_os_str())
     };
     let found = [
         path("chosen-probe", bin.path()),

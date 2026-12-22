@@ -11,7 +11,10 @@ import {
 } from "react";
 import { MagnifyingGlassIcon } from "../../shared/design-system/icons/index";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
-import { activeModal } from "../../shared/design-system/overlayLayer";
+import {
+  activeModal,
+  modalState,
+} from "../../shared/design-system/overlayLayer";
 import { Button } from "../../shared/design-system/ui/Button";
 import type {
   RegisteredPage,
@@ -33,7 +36,7 @@ import type { ShortcutBindingsSnapshot } from "../../features/shortcuts/preferen
 import type { AppServices } from "../services";
 import { HOST_SHORTCUT_ORDER } from "../shortcuts";
 import { conversationFocusTarget } from "../focus-navigation";
-import { orderPages, shellPresentation } from "./presentation";
+import { orderSearchablePages, shellPresentation } from "./presentation";
 import { matchName } from "../../features/search/match";
 import {
   DEFAULT_SEARCH_STEPS,
@@ -76,6 +79,7 @@ export type SearchServices = Pick<
       | "adminAccess"
       | "settingsCards"
       | "decisions"
+      | "commands"
       | "pages"
     >
   >;
@@ -126,9 +130,13 @@ export function PageSearch({
   const selectKept = useRef(false);
   const latest = useRef({ query, scopedChannelId });
   latest.current = { query, scopedChannelId };
-  const currentTarget = useSyncExternalStore(
+  const searchScope = useSyncExternalStore(
     services?.navigation?.subscribe ?? noSubscribe,
-    () => services?.navigation?.snapshot().entry.target ?? null,
+    () => {
+      const target = services?.navigation?.snapshot().entry.target;
+      if (target?.kind === "conversation") return `channel:${target.channelId}`;
+      return isBestiePage(target) ? "bestie" : undefined;
+    },
   );
   const relaySession = useSyncExternalStore(
     services?.communities?.relay.subscribe ?? noSubscribe,
@@ -137,10 +145,10 @@ export function PageSearch({
   const bestieChannelId = useBestieConversation(relaySession);
   // The Bestie page presents its promoted DM, so it searches like that DM.
   const currentChannelId =
-    currentTarget?.kind === "conversation"
-      ? currentTarget.channelId
-      : isBestiePage(currentTarget)
-        ? bestieChannelId
+    searchScope === "bestie"
+      ? bestieChannelId
+      : searchScope?.startsWith("channel:")
+        ? searchScope.slice("channel:".length)
         : undefined;
   const input = useRef<HTMLElement>(null);
   const returnFocus = useRef<HTMLElement>(null);
@@ -211,34 +219,60 @@ export function PageSearch({
     setScopedChannelId(currentChannelId);
     setSearchOpen(true);
   }, [currentChannelId, setSearchOpen]);
-  useEffect(
-    () =>
-      services?.shortcuts.registerHost({
-        id: SEARCH_ID,
-        title: "Search Buzz",
-        binding: SEARCH_BINDINGS,
-        order: HOST_SHORTCUT_ORDER.search,
-        allowInEditable: true,
-        run: begin,
-      }),
-    [services, begin],
-  );
-  useEffect(
-    () =>
-      services?.shortcuts.registerHost({
-        id: CONVERSATION_SEARCH_ID,
-        title: "Search this conversation",
-        binding: CONVERSATION_SEARCH_BINDING,
-        order: HOST_SHORTCUT_ORDER.search + 1,
-        allowInEditable: true,
-        // Search's own dialog, but no other.
-        allowInModal: true,
-        when: () =>
-          !!currentChannelId && (openRef.current || !activeModal(document)),
-        run: beginScoped,
-      }),
-    [services, currentChannelId, beginScoped],
-  );
+  useEffect(() => {
+    const removeShortcut = services?.shortcuts.registerHost({
+      id: SEARCH_ID,
+      title: "Search Buzz",
+      binding: SEARCH_BINDINGS,
+      order: HOST_SHORTCUT_ORDER.search,
+      allowInEditable: true,
+      run: begin,
+    });
+    const removeCommand = services?.commands?.registerHost({
+      id: "search.global",
+      title: "Search Buzz",
+      forPlugins: true,
+      run: begin,
+    });
+    return () => {
+      removeShortcut?.();
+      removeCommand?.();
+    };
+  }, [services, begin]);
+  useEffect(() => {
+    // Search's own dialog, but no other: closed, under the shared modal gate
+    // (a dialog animating closed still counts); open, only while Search is
+    // the topmost modal.
+    const canSearchConversation = () => {
+      if (!currentChannelId) return false;
+      if (!openRef.current) return !modalState(document);
+      const field = input.current;
+      return !!field && !!activeModal(document)?.contains(field);
+    };
+    const removeShortcut = services?.shortcuts.registerHost({
+      id: CONVERSATION_SEARCH_ID,
+      title: "Search this conversation",
+      binding: CONVERSATION_SEARCH_BINDING,
+      order: HOST_SHORTCUT_ORDER.search + 1,
+      allowInEditable: true,
+      // Search's own dialog, but no other.
+      allowInModal: true,
+      when: canSearchConversation,
+      run: beginScoped,
+    });
+    const removeCommand = services?.commands?.registerHost({
+      id: "search.conversation",
+      title: "Search this conversation",
+      forPlugins: true,
+      allowInModal: true,
+      when: canSearchConversation,
+      run: beginScoped,
+    });
+    return () => {
+      removeShortcut?.();
+      removeCommand?.();
+    };
+  }, [services, currentChannelId, beginScoped]);
   // The search field matches these itself: Base UI dialogs stop Up and Down
   // before they reach the window dispatcher. Registering them lists them in
   // Settings and saves rebinds; as local rows they never reserve or run.
@@ -287,7 +321,7 @@ export function PageSearch({
   const needle = query.trim().toLowerCase();
   const searchPages: (Omit<SearchDestination, "run"> & { open: () => void })[] =
     [
-      ...orderPages(pages).map((page) => ({
+      ...orderSearchablePages(pages).map((page) => ({
         key: page.key,
         ...pagePresentation(page),
         open: () => onSelect(page.key),
@@ -623,14 +657,19 @@ function CommunitySearch({
   ) => {
     if (!current() || !connection.session.channels.get?.(channelId)) return;
     close(messageId ? undefined : channelId);
-    void services.navigation.open({
+    const target = {
       version: 1,
       kind: "conversation",
       scope,
       channelId,
       ...(messageId ? { messageId } : {}),
-      ...(threadRootId ? { threadRootId } : {}),
-    });
+      // A page may claim the thread, as it may a link to it.
+      ...(messageId && threadRootId
+        ? { threadRootId, messageLink: "thread" as const }
+        : {}),
+    } as const;
+    if (messageId) void services.navigation.open(target, { focus: "composer" });
+    else void services.navigation.open(target);
   };
   const views =
     !scopedChannelId && !saved && connection.session.channels.readDirectory

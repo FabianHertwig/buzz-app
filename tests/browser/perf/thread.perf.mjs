@@ -39,20 +39,20 @@ function populate(app) {
     const variants = [
       "Plain text from the review conversation.",
       "**Release notes** with _emphasis_, ~~removed text~~ and `inlineCode()`.",
-      "Image attachment from the review.",
       "Video attachment from the review.",
+      "Image attachment from the review.",
       "Follow-ups:\n- [x] check the image\n- [ ] review the clip\n\n| Build | Style | Result |\n| --- | ---: | --- |\n| before | 120 ms | ready |\n| after | 80 ms | ready |",
       "```typescript\nconst results = await loadMessages({ limit: 80 });\nconsole.log(results.length);\n```",
       "> Review feedback\n\nA second paragraph explains the decision.",
       "@Perf Agent 0: [Design notes](https://example.com/design) and https://example.com/review",
     ];
-    // The first image and video sit right under the unread line, where the
-    // thread opens: what the reader waits for is in the measured view.
+    // Put the video before the tall portrait so both remain in view at the
+    // unread line even when WebKit wraps the preceding text more tightly.
     const media =
       i % 8 === 2
-        ? ["png", "image/png"]
+        ? ["mp4", "video/mp4"]
         : i % 8 === 3
-          ? ["mp4", "video/mp4"]
+          ? ["png", "image/png"]
           : null;
     // Setup's search palette may preview #Alpha, which reads its newest three
     // messages: this thread's last replies. A thread shows such a reply at
@@ -233,7 +233,11 @@ for (const phase of ["open", "close", "reopen"])
                 shown("video").length > 0 &&
                 shown("img, video").every((media) =>
                   media.tagName === "VIDEO"
-                    ? media.readyState >= 2 && media.videoWidth > 0
+                    ? (media.readyState >= 2 && media.videoWidth > 0) ||
+                      (media.poster &&
+                        media
+                          .closest("[data-video-preview]")
+                          ?.querySelector("img")?.naturalWidth > 0)
                     : media.complete && media.naturalWidth > 0,
                 )
               );

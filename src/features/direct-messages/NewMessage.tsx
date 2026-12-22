@@ -1,3 +1,4 @@
+import { MAX_QUIET, QUIET_LIMIT } from "../messages/quiet-mentions";
 import { hostComposerProvenance } from "../messages/mention-draft";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
@@ -5,7 +6,7 @@ import { agentUnavailable } from "../agents/choices";
 import { avatarMedia } from "../../shared/avatar-source";
 import { useChannelWindow } from "../relay/react";
 import { useListedChannel } from "../relay/listed-channel";
-import type { ChannelSummary } from "../relay/contracts";
+import type { ChannelSummary, Profile } from "../relay/contracts";
 import { sameDirectMessage } from "../relay/direct-message-policy";
 import {
   ConversationChannel,
@@ -37,7 +38,9 @@ import {
   type AttachmentDraft,
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
+import { signMessageTokens } from "../messages/message-tokens";
 import {
+  draftTeams,
   hasDraftContent,
   mentionDraft,
   type MentionDraft,
@@ -137,6 +140,24 @@ function savedRecipients(scope: string, viewer?: string) {
 function untaken(scope: string, intent: MessageIntent | undefined) {
   const taken = readView<unknown>(scope, "direct-message:addressed-at", 0);
   return !!intent && !(typeof taken === "number" && intent.at <= taken);
+}
+/** A recipient as their loaded profile describes them. A verified name can
+ * arrive before the kind 0 that says whether they have a picture; until then,
+ * the picture they were chosen with stays. */
+function profiled(
+  person: Recipient,
+  current: Profile | undefined,
+  queries: Pick<RelaySession["profiles"], "event">,
+): Recipient {
+  if (!current) return person;
+  const described = !current.verified || !!queries.event?.(person.pubkey);
+  const { picture: chosenPicture, ...chosen } = person;
+  const picture = described ? current.picture : chosenPicture;
+  return {
+    ...chosen,
+    ...(picture ? { picture } : {}),
+    ...(current.verified ? {} : { name: current.name }),
+  };
 }
 function validRecipients(saved: unknown, viewer?: string) {
   if (!Array.isArray(saved)) return [];
@@ -312,26 +333,29 @@ export function NewMessage({
     { held: holds },
   );
   // Recipients keep the facts they were chosen with; their labels follow the
-  // current verification and otherwise the current profile name, falling back
-  // to those facts.
+  // current verification and otherwise the current profile name, and their
+  // pictures the current profile, falling back to those facts.
   const verified = useVerifiedNames(session, recipients);
   const profiles = useSyncExternalStore(
     session.profiles.subscribe,
     session.profiles.snapshot,
   );
+  // Saved recipients lost their pictures with the rest of the directory's
+  // metadata, so read their profiles again.
+  const [restored] = useState(() => recipients.map((person) => person.pubkey));
+  useEffect(() => {
+    if (restored.length) void session.profiles.ensure(restored).catch(() => {});
+  }, [session, restored]);
   const named = useMemo(
     () =>
       withVerifiedNames(
-        recipients.map((person) => {
-          const current = profiles.get(person.pubkey);
-          return current && !current.verified
-            ? { ...person, name: current.name }
-            : person;
-        }),
+        recipients.map((person) =>
+          profiled(person, profiles.get(person.pubkey), session.profiles),
+        ),
         verified,
         profiles,
       ),
-    [recipients, verified, profiles],
+    [recipients, verified, profiles, session.profiles],
   );
   const recipientNames = channel
     ? `#${channel.name}`
@@ -355,6 +379,9 @@ export function NewMessage({
       .slice(0, 100);
     if (unknown.length) void session.profiles.ensure(unknown).catch(() => {});
   }, [session, channelMembers]);
+  // One person in To starts a one-to-one DM with them.
+  const partner =
+    !channel && recipients.length === 1 ? recipients[0]?.pubkey : undefined;
   const roster = useMemo(
     () => ({
       recipients: channel
@@ -366,8 +393,9 @@ export function NewMessage({
             return name ? [{ pubkey, name }] : [];
           })
         : recipients,
+      ...(partner ? { partner } : {}),
     }),
-    [channel, channelMembers, recipients, profiles, session.viewer],
+    [channel, channelMembers, recipients, partner, profiles, session.viewer],
   );
   // Text still in the To field may be a recipient not chosen yet, so Send
   // waits for it to become one or be cleared.
@@ -781,10 +809,30 @@ export function NewMessage({
       }
       if (!current) {
         validateAgents();
-        let id: string;
         // A DM's members: anyone named outside them is a reference, as in a
-        // DM. A channel's own composer rules apply to a channel target.
-        let members: Set<string | undefined> | undefined;
+        // DM. Everyone tagged in a channel message is mentioned.
+        const members = channel
+          ? undefined
+          : new Set([
+              session.viewer,
+              ...recipients.map((person) => person.pubkey),
+            ]);
+        const tagged = draft.recipients.map((person) => person.pubkey);
+        const mentions = members
+          ? tagged.filter((key) => members.has(key))
+          : tagged;
+        // Names typed with `@.` are references too, unless also tagged.
+        const references = [
+          ...new Set([
+            ...tagged.filter((key) => !mentions.includes(key)),
+            ...(draft.quiet ?? [])
+              .map((person) => person.pubkey)
+              .filter((key) => !mentions.includes(key)),
+          ]),
+        ];
+        // Before a DM is opened, so a refused send leaves nothing behind.
+        if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
+        let id: string;
         if (channel) {
           // The channel can change while the page is open.
           if (
@@ -811,41 +859,35 @@ export function NewMessage({
           );
           controller.signal.throwIfAborted();
           validateAgents();
-          members = new Set([
-            session.viewer,
-            ...recipients.map((person) => person.pubkey),
-          ]);
         }
-        const tagged = draft.recipients.map((person) => person.pubkey);
-        const mentions = members
-          ? tagged.filter((key) => members.has(key))
-          : tagged;
         const messageId = sendWithOwnerMentions(
           session,
           members
             ? explicitRecipientIds?.filter((key) => members.has(key))
             : explicitRecipientIds,
           () =>
-            session.messages.send(
-              id,
-              content,
-              mentions,
-              uploaded,
-              {
-                key: recoveryKey,
-                value: JSON.stringify({
-                  people: recipients.map(recipientView),
-                  draft,
-                  // Placement files a DM this page starts, never a channel.
-                  ...(channel ? { channel } : {}),
-                  ...(workspace && !channel ? { workspace } : {}),
-                  ...(starred && !channel ? { starred } : {}),
-                }),
-              },
-              // A DM names others as references; a channel has none.
-              ...(members
-                ? ([tagged.filter((key) => !members.has(key))] as const)
-                : []),
+            signMessageTokens(
+              [],
+              () =>
+                session.messages.send(
+                  id,
+                  content,
+                  mentions,
+                  uploaded,
+                  {
+                    key: recoveryKey,
+                    value: JSON.stringify({
+                      people: recipients.map(recipientView),
+                      draft,
+                      // Placement files a DM this page starts, never a channel.
+                      ...(channel ? { channel } : {}),
+                      ...(workspace && !channel ? { workspace } : {}),
+                      ...(starred && !channel ? { starred } : {}),
+                    }),
+                  },
+                  references,
+                ),
+              draftTeams(draft),
             ),
         );
         current = {

@@ -7,12 +7,14 @@ import {
   FOLLOW_SLOTS,
   hydrate,
   journal as journalPacket,
+  mergeEntries,
   mergeFollows,
   observe,
   outranks,
   ownChoices,
   parseFollowPayload,
   plaintext,
+  relayChoices,
   slotPayload,
   tap,
   type FollowEdit,
@@ -21,6 +23,7 @@ import {
   type FollowHead,
   type FollowPayload,
   type FollowSyncState,
+  type RelayFollows,
 } from "./follow-sync";
 import {
   followCoordinate,
@@ -217,6 +220,7 @@ export function createThreadFollowSync({
   notify = (listener) => listener(),
   capacity,
   broadcastName,
+  showRelay = true,
 }: {
   viewer: string;
   reader: RelayReader;
@@ -241,6 +245,9 @@ export function createThreadFollowSync({
   /** The read-state journal's cross-window channel: follow commits are
    * announced on it so other owners reload the shared journal. */
   broadcastName?: string | undefined;
+  /** Whether the relay's own choices show. In shadow mode they only date a
+   * new choice, so its comparison sees NIP-RS alone. */
+  showRelay?: boolean;
 }) {
   const synced =
     !!host?.decodeFollows && !!host.signFollows && !!host.publishFollows;
@@ -257,6 +264,10 @@ export function createThreadFollowSync({
   // choices still display.
   let ready = false;
   let merged: ThreadFollows | undefined;
+  /** The relay's own copy of the choices (`/buzz/v1`), when it keeps one. */
+  let relay: RelayFollows | undefined;
+  /** The choices made in this window, which the relay sync sends at once. */
+  const tapped = new Map<string, FollowEntry>();
   let snapshot: FollowSyncSnapshot = { status: "loading", complete: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let sending: Promise<void> | undefined;
@@ -429,18 +440,16 @@ export function createThreadFollowSync({
   const NOT_READY = "Follow choices are not ready. Connect and try again.";
   const INCOMPLETE =
     "Follow choices can't sync without a complete read of this account";
-  /** Merged choices of every coordinate (rules: greater `at`, unfollow ties). */
-  function choices(): ThreadFollows {
-    if (merged) return merged;
-    // Each owned slot is its own source, so slots merge by the protocol
-    // rule, never by iteration order.
-    const sources: ReadonlyMap<string, FollowEntry>[] = stored.slots.map(
+  /** Every coordinate's choices. Each owned slot is its own source, so slots
+   * merge by the protocol rule, never by iteration order. */
+  function coordinates(current: StoredFollows = stored) {
+    const sources: ReadonlyMap<string, FollowEntry>[] = current.slots.map(
       (slot) =>
         new Map(
-          Object.entries(slotPayload(stored.state, slot, clientId).threads),
-        ) as ReadonlyMap<string, FollowEntry>,
+          Object.entries(slotPayload(current.state, slot, clientId).threads),
+        ),
     );
-    for (const head of peers())
+    for (const head of Object.values(current.peers ?? {}))
       if (head.payload)
         sources.push(
           new Map(Object.entries(head.payload.threads)) as ReadonlyMap<
@@ -448,11 +457,22 @@ export function createThreadFollowSync({
             FollowEntry
           >,
         );
-    const out = mergeFollows(sources);
-    // Before the first complete load, device-local choices still apply.
+    return sources;
+  }
+  /** Merged choices of every coordinate (rules: greater `at`, unfollow ties),
+   * and the relay's when shown. */
+  function choices(): ThreadFollows {
+    if (merged) return merged;
+    const out =
+      showRelay && relay
+        ? relayChoices(relay, mergeEntries(coordinates()))
+        : mergeFollows(coordinates());
+    // Before the first complete load, device-local choices still apply, except
+    // where the relay has an answer: a reset leaves its key out of `out`.
     if (!stored.imported)
       for (const [key, follow] of legacy.read())
-        if (!out.has(key)) out.set(key, follow);
+        if (!out.has(key) && !(showRelay && relay?.has(key)))
+          out.set(key, follow);
     merged = out;
     return out;
   }
@@ -792,6 +812,24 @@ export function createThreadFollowSync({
     };
   return {
     read: choices,
+    /** The synced choices with their times, for the relay's copy. */
+    entries: () => mergeEntries(coordinates()),
+    /** The ones made in this window. */
+    own: (): ReadonlyMap<string, FollowEntry> => tapped,
+    /** Replaces what is known of the relay's copy. Unshown, it only dates a
+     * new choice. Listeners hear only of a choice that shows differently. */
+    setRelay(next: RelayFollows) {
+      const before = showRelay ? choices() : undefined;
+      relay = next;
+      if (!before) return;
+      merged = undefined;
+      const after = choices();
+      if (
+        after.size !== before.size ||
+        [...after].some(([key, follow]) => before.get(key) !== follow)
+      )
+        emit();
+    },
     /** Legacy whole-map write: unsupported once synced. */
     write(next: ThreadFollows) {
       if (synced) throw new Error("Use set for synced follow choices");
@@ -814,14 +852,32 @@ export function createThreadFollowSync({
         // gap: a later full recovery can retire it if the bounded read missed
         // a newer own head.
         if (!ready && snapshotted()) throw new Error(NOT_READY);
-        await save((current, journal) => {
+        const saved = await save((current, journal) => {
           if (ownUnreadable(current)) throw new Error(UNREADABLE);
           const placed = place(shared(current, journal), key, follow);
+          // Later than the choice it replaces, even one from a faster clock
+          // or this same second, so it wins the merge everywhere.
+          const replaced = Math.max(
+            mergeEntries(coordinates(current)).get(key)?.at ?? -1,
+            relay?.get(key)?.at ?? -1,
+          );
+          const at = now();
           return {
             ...placed.current,
-            state: tap(placed.current.state, placed.slot, key, follow, now()),
+            state: tap(
+              placed.current.state,
+              placed.slot,
+              key,
+              follow,
+              at,
+              "explicit",
+              undefined,
+              Math.min(MAX_AT, Math.max(at, replaced + 1)),
+            ),
           };
         });
+        const edit = saved.follows?.state.edits[key];
+        if (edit) tapped.set(key, edit.entry);
         settled();
         schedule();
       })();

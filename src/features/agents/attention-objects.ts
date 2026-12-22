@@ -1,4 +1,5 @@
 import { sourceCompleted } from "./attention";
+import type { RemovalSource } from "./attention-spend";
 // One-object reads and writes of an agent's attention, with Janet's scoped
 // object contract: a show returns the object and its expected-state token, and
 // every write must present the token of the object it replaces. A token is a
@@ -12,6 +13,7 @@ import {
   timerState,
   validateObject,
   watchSlug,
+  zoneProblem,
   type AttentionValue,
   type EventWatch,
   type Interest,
@@ -289,6 +291,8 @@ export function watchSummaries(
 }
 
 export type WriteOptions = Readonly<{
+  /** Conversation and stated reason, supplied by the host tool dispatcher. */
+  removal?: Omit<RemovalSource, "actor">;
   /** The token from the latest show of this object; ABSENT to create. */
   expected: string;
   /** The Interest the caller works for. A watch of another, or another
@@ -317,9 +321,17 @@ export async function checkedWrite(
       "invalid-operation",
       "Every write needs the expected_state of a show",
     );
-  const problem = value && validateObject(slug, value);
-  if (problem) throw new AttentionError("invalid", problem);
   const was = record.attention[slug]?.value;
+  // A zone Stable stored locally stays editable; the agent cannot set a new one.
+  const zone = (v: unknown) =>
+    (v as TimerWatch | undefined)?.schedule?.time_zone;
+  const problem =
+    value &&
+    (validateObject(slug, value) ??
+      (zone(value) !== undefined && zone(value) === zone(was)
+        ? undefined
+        : zoneProblem(value)));
+  if (problem) throw new AttentionError("invalid", problem);
   // An interval the owner set stays editable; the agent cannot set a new one.
   if (
     value?.type === "timer" &&

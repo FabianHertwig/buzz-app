@@ -18,8 +18,9 @@ test("the Scheduled row reorders and hides like other plugin rows", async ({
       .filter((text) => text && text !== "All plugins");
 
   const scheduled = pages.getByRole("button", { name: /^Scheduled/ });
+  // Waiting messages need nothing from you, so they carry no count.
   await expect(scheduled).toBeVisible();
-  await expect(scheduled).toContainText("3");
+  await expect(scheduled).not.toContainText("3");
   await scheduled.click();
   await expect(page.getByText("Scheduled fixture message 1")).toBeVisible();
   const before = await rowNames();
@@ -41,6 +42,8 @@ test("the Scheduled row reorders and hides like other plugin rows", async ({
   await page.mouse.down();
   await page.mouse.move(to.x + to.width / 2, to.y + 2, { steps: 12 });
   await page.mouse.up();
+  // dnd-kit swallows every click, Enter's too, for 50 ms after a drop.
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 50)));
   await expect.poll(rowNames).toEqual(["Scheduled", ...others]);
   console.log("ROWS after drag", (await rowNames()).join(", "));
   await page.keyboard.press("Escape");
@@ -86,5 +89,55 @@ test.describe("with nothing scheduled", () => {
     await expect(pages.getByRole("button", { name: /^Scheduled/ })).toHaveCount(
       0,
     );
+  });
+});
+
+test.describe("with one message scheduled", () => {
+  test.use({ scheduledSends: 1 });
+  test("cancelling it from Scheduled keeps the way back", async ({
+    page,
+    app,
+  }) => {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    const pages = page.getByRole("navigation", { name: "Pages" });
+    await pages.getByRole("button", { name: /^Scheduled/ }).click();
+    await expect(page.getByText("Scheduled fixture message 1")).toBeVisible();
+    await page.getByRole("button", { name: "Message actions" }).click();
+    await page.getByRole("menuitem", { name: /^Cancel/ }).click();
+    await expect(page.getByText("No scheduled messages")).toBeVisible();
+    // The sidebar stays, and so does its row until you leave.
+    await expect(
+      pages.getByRole("button", { name: /^Scheduled/ }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Alpha", exact: true }).click();
+    await expect(page.getByRole("textbox", { name: /Alpha/ })).toBeVisible();
+    await expect(pages.getByRole("button", { name: /^Scheduled/ })).toHaveCount(
+      0,
+    );
+  });
+});
+
+test.describe("with a reply scheduled in a thread", () => {
+  test.use({ scheduledSends: 1, scheduledThreadReply: true });
+
+  test("opening it from Scheduled opens its thread", async ({ page, app }) => {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    await page
+      .getByRole("navigation", { name: "Pages" })
+      .getByRole("button", { name: /^Scheduled/ })
+      .click();
+    await page
+      .getByRole("button", {
+        name: /^Open .*: Scheduled thread reply/,
+      })
+      .click();
+    const thread = page.getByRole("complementary", {
+      name: "Thread",
+      exact: true,
+    });
+    await expect(thread).toBeVisible();
+    await expect(thread).toContainText("primary alpha message 0");
   });
 });
