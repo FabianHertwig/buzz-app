@@ -211,9 +211,7 @@ function ProfilePeekContent({
                 name
               )}
             </div>
-            {session && (
-              <ProfileHeaderTime showZone session={session} pubkey={pubkey} />
-            )}
+            {session && <ProfileHeaderTime session={session} pubkey={pubkey} />}
           </div>
         </SurfaceButton>
       </div>
