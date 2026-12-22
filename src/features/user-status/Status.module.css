@@ -167,6 +167,8 @@
   }
   .ticker {
     overflow: visible;
+    /* Wrapped copy lines up with the text around it. */
+    text-align: inherit;
   }
   .ticker .tickerTrack,
   .ticker[data-overflow] .tickerTrack {
