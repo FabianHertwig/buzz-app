@@ -1,5 +1,9 @@
 import type { MentionRecipient } from "../messages/mention-draft";
-import { composerToken, type ComposerToken } from "../messages/composer-token";
+import {
+  chipLabel,
+  composerToken,
+  type ComposerToken,
+} from "../messages/composer-token";
 import type { Contribution } from "../../plugins/contributions";
 import { isBundledContribution } from "../../plugins/provenance";
 import type {
@@ -13,10 +17,13 @@ import type {
 } from "./contracts";
 import { chosenWorkspace } from "./workspace-completion";
 
-/** Host-internal edits, outside the plugin contract: a semantic chip is
- * accepted only from a provider a bundled plugin registered. */
+type MentionsEdit = Extract<CompletionEdit, { mentions: readonly unknown[] }>;
+/** Host-internal edits, outside the plugin contract: a semantic chip, or the
+ * saved team `mentions` are, which go in as one `@team` chip notifying each,
+ * is accepted only from a provider a bundled plugin registered. */
 export type HostCompletionEdit =
-  | CompletionEdit
+  | Exclude<CompletionEdit, MentionsEdit>
+  | (MentionsEdit & Readonly<{ team?: string }>)
   | Readonly<{
       token: ComposerToken;
       text?: never;
@@ -238,6 +245,12 @@ export function completionResult(
                           }),
                         ),
                       ),
+                      // A saved team's chip is the bundled picker's alone.
+                      ...(chipLabel(edit.team) &&
+                      provider &&
+                      isBundledContribution(provider)
+                        ? { team: edit.team }
+                        : {}),
                     }
                   : "mention" in edit
                     ? { mention: Object.freeze(mentionEdit(edit.mention)) }

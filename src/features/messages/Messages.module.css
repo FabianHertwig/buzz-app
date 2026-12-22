@@ -34,6 +34,23 @@
   box-shadow: none;
   background: transparent;
 }
+.feed[aria-busy="true"] {
+  visibility: hidden;
+}
+/* Anchor the overlay to the chat column even in a split workspace. Keep it
+   outside the scroller and leave its entire height for measurement. */
+.openingFrame {
+  position: relative;
+  flex: none;
+  height: 0;
+}
+.openingMessages {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  padding: var(--space-8) var(--space-4);
+  pointer-events: none;
+}
 .feed {
   --message-hover-inset: var(--space-panel-inset);
   --timeline-measure: var(--buzz-message-width, 52rem);
@@ -1565,6 +1582,18 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   margin: 0;
   padding: 0;
 }
+.threadList[data-total-top-level] {
+  position: relative;
+}
+.threadList[data-total-top-level] > [data-owner] {
+  position: absolute;
+  inset-inline: 0;
+}
+/* Absolute owners establish a formatting context. The first unread line's
+   leading margin used to collapse against the header in normal flow. */
+[data-first-owner] > .newMessages:first-child {
+  margin-block-start: 0;
+}
 /* A thread notice keeps its recovery aligned beneath its text. */
 .threadNotice {
   flex-shrink: 0;
@@ -2271,7 +2300,7 @@ button.mediaPreview {
   border-radius: var(--radius-control);
   background: var(--affordance-subtle);
 }
-.text[data-single-emoji] img {
+.text[data-single-emoji] :is(img, [data-copy-emoji]) {
   vertical-align: top;
 }
 .text[data-single-emoji] {

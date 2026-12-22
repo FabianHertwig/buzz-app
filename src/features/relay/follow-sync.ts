@@ -1,3 +1,4 @@
+import type { RelayFollow } from "./activity-api";
 import { READ_STATE_MAX, record, uint32 } from "./read-state-model.ts";
 
 /** NIP-RS "Buzz Thread Follow Choices": one installation's own-slot recovery
@@ -105,6 +106,8 @@ export function tap(
   /** One reservation shared by a batch of distinct keys saved together
    * (legacy import), so a large import doesn't run the clock ahead. */
   shared?: number,
+  /** When the choice was made. Past `now` when the choice it replaces is. */
+  chosen = now,
 ): FollowSyncState {
   const head = state.heads[slot];
   if (head && !head.payload)
@@ -115,7 +118,7 @@ export function tap(
       : head?.payload?.threads[key];
   const [next, r] =
     shared === undefined ? reserve(state, now) : [state, shared];
-  const at = origin === "legacy-import" ? 0 : now;
+  const at = origin === "legacy-import" ? 0 : chosen;
   if (!uint32(at)) throw new Error("Invalid follow choice time");
   return {
     ...next,
@@ -321,9 +324,9 @@ export function ownChoices(
 }
 
 /** Cross-slot merge (unchanged NIP-RS rule): greater `at`, unfollow on ties. */
-export function mergeFollows(
+export function mergeEntries(
   slots: Iterable<ReadonlyMap<string, FollowEntry>>,
-): Map<string, boolean> {
+): Map<string, FollowEntry> {
   const best = new Map<string, FollowEntry>();
   for (const slot of slots)
     for (const [key, entry] of slot) {
@@ -335,8 +338,32 @@ export function mergeFollows(
       )
         best.set(key, entry);
     }
-  return new Map([...best].map(([key, entry]) => [key, entry.follow]));
+  return best;
 }
+/** The relay's own copy of the choices, by `channel:root`. */
+export type RelayFollows = ReadonlyMap<string, RelayFollow>;
+/** Whether a choice is newer than the relay's: unfollow on ties. */
+export const outdates = (entry: FollowEntry, relay: RelayFollow | undefined) =>
+  !relay ||
+  entry.at > relay.at ||
+  (entry.at === relay.at && !entry.follow && relay.follow !== "unfollowed");
+/** The newest choice of each thread, from the relay or synced. */
+export function relayChoices(
+  follows: RelayFollows,
+  synced: ReadonlyMap<string, FollowEntry>,
+): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  // `auto` is no choice, but outdates the ones before it.
+  for (const [key, { follow }] of follows)
+    if (follow !== "auto") out.set(key, follow === "followed");
+  for (const [key, entry] of synced)
+    if (outdates(entry, follows.get(key))) out.set(key, entry.follow);
+  return out;
+}
+export const mergeFollows = (
+  slots: Iterable<ReadonlyMap<string, FollowEntry>>,
+): Map<string, boolean> =>
+  new Map([...mergeEntries(slots)].map(([key, entry]) => [key, entry.follow]));
 
 const FOLLOW_KEY = /^[a-zA-Z0-9_-]{1,128}:[0-9a-f]{64}$/;
 /** Parses a decrypted plaintext; throws when the coordinate is unreadable. */

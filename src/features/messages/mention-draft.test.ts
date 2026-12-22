@@ -5,6 +5,7 @@ import {
   legacyFollowupDraft,
   mentionDraft,
   followupDraft,
+  draftTeams,
 } from "./mention-draft";
 import { typedDraft } from "./composer-testing";
 import { composerMarkdown } from "./composer-markdown";
@@ -251,4 +252,54 @@ it("sends chips of different keys sharing a name as `@Name (<hex>)`, others bare
       projectComposerDocument(schema.nodes.doc.create(null, coded)).draft,
     ),
   ).toBe(`@Honey (${"a".repeat(64)}) \`@Honey\``);
+});
+
+it("a team chip saves each member once, restores as one chip, and an older build reads member chips", () => {
+  const members = Array.from({ length: 32 }, (_, i) => ({
+    pubkey: i.toString(16).padStart(2, "0").repeat(32),
+    name: `Agent ${i}`,
+    explicit: true as const,
+  }));
+  const saved = mentionDraft(
+    JSON.parse(
+      JSON.stringify(
+        typedDraft({
+          text: "@Agent 0 Crew hi",
+          recipients: members.map((person) => ({
+            ...person,
+            team: "Agent 0 Crew",
+            start: 0,
+            end: 13,
+          })),
+        }),
+      ),
+    ),
+  );
+  expect(saved.text).toBe("@Agent 0 Crew hi");
+  expect(saved.recipients).toEqual(
+    members.map((person) => ({
+      ...person,
+      team: "Agent 0 Crew",
+      start: 0,
+      end: 13,
+    })),
+  );
+  expect(draftTeams(saved)).toEqual([
+    { name: "Agent 0 Crew", members: members.map((m) => m.pubkey) },
+  ]);
+  // The saved document names each member once, not the list per member.
+  const stored = JSON.stringify(saved.document);
+  for (const { pubkey } of members)
+    expect(stored.split(pubkey).length - 1).toBe(1);
+  // A build without team chips drops the attribute it doesn't know and
+  // reads each member's own chip, each still picked.
+  const older = schema.nodeFromJSON(
+    JSON.parse(stored, (key, value) => (key === "team" ? undefined : value))
+      .content,
+  );
+  const read = projectComposerDocument(older).draft;
+  expect(read.recipients.map(({ pubkey, name }) => [pubkey, name])).toEqual(
+    members.map(({ pubkey, name }) => [pubkey, name]),
+  );
+  expect(read.recipients.every((person) => person.explicit)).toBe(true);
 });

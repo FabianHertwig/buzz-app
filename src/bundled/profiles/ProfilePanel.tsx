@@ -891,6 +891,7 @@ function ProfileDetails({
                     </ProfileCopyField>
                     {knownAgent && verifiedOwner && (
                       <ProfileAgentIdentity
+                        key={verifiedOwner}
                         session={session}
                         owner={verifiedOwner}
                         viewer={viewer}

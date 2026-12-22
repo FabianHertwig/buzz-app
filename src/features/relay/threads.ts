@@ -70,7 +70,7 @@ export type ThreadResume = Readonly<{
   limited: boolean;
 }>;
 /** Every ID a deletion among these events names, valid or not. */
-function deletionTargets(events: Iterable<EventData>) {
+export function deletionTargets(events: Iterable<EventData>) {
   const ids = new Set<string>();
   for (const event of events)
     if (event.kind === 5 || event.kind === 9005)
@@ -157,6 +157,8 @@ export function createThreadView({
   reader: sourceReader,
   targetReader: sourceTargetReader = sourceReader,
   admitTarget,
+  admitDiscovery = (events) => events,
+  discoveryResolved,
   seed,
   resume,
   localHistory,
@@ -184,6 +186,8 @@ export function createThreadView({
   agentOwner?: ((pubkey: string) => string | undefined) | undefined;
   reader: RelayReader;
   targetReader?: RelayReader;
+  admitDiscovery?: (events: readonly RelayEvent[]) => readonly RelayEvent[];
+  discoveryResolved?: (id: string) => void;
   admitTarget?: (events: readonly RelayEvent[]) => readonly RelayEvent[];
   seed: RelayEvent | undefined;
   /** Ignored by exact views and by a view of a reply. */
@@ -245,6 +249,7 @@ export function createThreadView({
   let branchOpening: Parameters<ThreadView["refresh"]>[0];
   let disposed = false;
   let rootId: string | undefined;
+  let discoveryRevision = 0;
   let verifiedRootId: string | undefined;
   let rootProofAtDrop: string | undefined;
   let rootProofEpoch = 0;
@@ -1021,8 +1026,13 @@ export function createThreadView({
         // page.
         readKind: replace && !(background && older) ? "refresh" : "older",
       });
-    const readRoot = (id: string, fresh = false) =>
-      reader.read([{ ids: [id], "#h": [channelId], limit: 1 }], {
+    const readRoot = (
+      id: string,
+      fresh = false,
+      source = reader,
+      route: { consistency?: "strong" } = {},
+    ) =>
+      source.read([{ ids: [id], "#h": [channelId], limit: 1, ...route }], {
         signal: owned.signal,
         fresh,
         ...yielding,
@@ -1113,11 +1123,29 @@ export function createThreadView({
           }
         }
       }
+      let discoveredRoot: readonly RelayEvent[] | undefined;
       if (!rootId) {
-        const selected = await reader.read(
-          [{ ids: [messageId], "#h": [channelId], limit: 1 }],
-          { signal: owned.signal },
-        );
+        // A fresh request avoids older preview reads, but a replica may
+        // still lag a live deletion. Stay on the writer until discovery
+        // succeeds, including queued refreshes and retries after errors.
+        const discover = () =>
+          readRoot(
+            messageId,
+            true,
+            targetReader,
+            discoveryRevision ? { consistency: "strong" } : undefined,
+          );
+        let revision = discoveryRevision;
+        let selected = await discover();
+        if (!active()) return;
+        if (revision !== discoveryRevision && selected.length) {
+          revision = discoveryRevision;
+          selected = await discover();
+          if (!active()) return;
+          if (revision !== discoveryRevision && selected.length)
+            throw new Error("The selected message changed during lookup.");
+        }
+        if (!unadmitted) selected = admitDiscovery(selected);
         if (!active()) return;
         const event = selected.find(
           (event) =>
@@ -1129,7 +1157,12 @@ export function createThreadView({
           missing = true;
           throw new Error("The selected message is unavailable.");
         }
-        rootId = threadReference(event)?.rootId ?? event.id;
+        if (discoveryRevision) discoveryResolved?.(messageId);
+        discoveryRevision = 0;
+        const reference = threadReference(event);
+        rootId = reference?.rootId ?? event.id;
+        // The selection lookup already read the root for this run.
+        if (!exact && !reference) discoveredRoot = selected;
       }
       const threadRoot = rootId;
       const requireRoot = (events: readonly RelayEvent[]) => {
@@ -1158,7 +1191,8 @@ export function createThreadView({
       // the first window's rows are read only after it.
       // Revalidate once per run, not once per page of a retained-range repair.
       const confirmed = early?.root === threadRoot ? early : undefined;
-      const rootRead = confirmed?.rootRead ?? readRoot(threadRoot, !!early);
+      const rootRead =
+        confirmed?.rootRead ?? discoveredRoot ?? readRoot(threadRoot, !!early);
       let firstWindow = confirmed?.window;
       // An admitting reader would drop root aux from a window answered
       // before the root; only an unadmitting one overlaps the window.
@@ -1166,15 +1200,20 @@ export function createThreadView({
         firstWindow = readWindow(threadRoot, !!early);
         firstWindow.catch(() => undefined);
       }
-      const rootResponse = await rootRead;
+      // Retain a discovered root synchronously so live overlays can find it.
+      const rootResponse = discoveredRoot ?? (await rootRead);
       if (!active()) return;
       const root = admit(rootResponse);
       if (!active()) return;
       requireRoot(root);
       if (!retain(union(remote, related(root)))) return;
-      // An exact link can use proof for a root the reader already displays.
-      // The ordinary window still controls when a newly read root is shown.
-      if (
+      // The first lookup reached receive() before we knew the root ID.
+      // Show the verified root even if the reply window stalls or fails.
+      if (discoveredRoot) {
+        publish();
+        if (!active()) return;
+      } else if (
+        // An exact link can use proof for a root the reader already displays.
         snapshot.root?.id === threadRoot &&
         verifiedRootId === threadRoot &&
         !snapshot.rootVerified
@@ -1376,6 +1415,13 @@ export function createThreadView({
         revisionCount++;
       }
       return revisionCount;
+    },
+    // An unknown target gives no authority to admit the deletion itself.
+    get discoveryTarget() {
+      return !rootId && !exact ? messageId : undefined;
+    },
+    invalidateDiscovery() {
+      discoveryRevision++;
     },
     receive,
     purge,

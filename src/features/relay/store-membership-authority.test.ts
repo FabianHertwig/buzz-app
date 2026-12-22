@@ -1,12 +1,13 @@
 import { assert, expect, it, vi } from "vitest";
 import type { LiveCallbacks } from "./live";
 import type { RelayEvent } from "./events";
-import type { HeadPersistence } from "./persistence";
+import type { HeadPersistence, SavedHead } from "./persistence";
 import { mergeEvents } from "./channel-roster-persistence";
 import type { OutgoingEvent } from "./outbox";
 import { matchesEvent } from "./projection";
 import { createRelaySession } from "./session";
 import {
+  bounds,
   cachedRoster,
   flush,
   keypair,
@@ -1450,6 +1451,136 @@ it("keeps a channel's saved signer through a scan that can't decide it, across t
     second.dispose();
   }
 });
+
+it.each([
+  ["an empty scan can't decide", "lists the viewer", false, true],
+  ["an empty scan can't decide", "removed the viewer", false, false],
+  ["that starts while the head is verified", "lists the viewer", true, true],
+])(
+  "holds a days-old saved head through a handoff %s, until the next authority's list %s",
+  async (_handoff, _list, verifying, member) => {
+    const next = keypair();
+    let live!: LiveCallbacks;
+    let reached = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let heads: SavedHead[] = [
+      {
+        channelId: channel,
+        savedAt: Date.now() - 3 * 24 * 60 * 60 * 1000,
+        events: [
+          message(authority, channel, "saved", 10),
+          bounds(relay, channel, "head", {
+            has_more: false,
+            next_cursor: null,
+          }),
+        ],
+        profiles: [],
+      },
+    ];
+    let served: RelayEvent[] = verifying ? [list, decided] : [];
+    let publish!: () => void;
+    let published: Promise<void> | undefined;
+    const answer = readerOf(
+      () => served,
+      () => published,
+    );
+    const owner = createRelaySession(
+      {
+        viewer: viewer.pubkey,
+        relayAuthor: relay.pubkey,
+        membershipAuthority: true,
+        media: () => undefined,
+        // The channel's own read never answers: only saved rows can show.
+        query: async (filters) =>
+          filters.some((filter) => filter["#h"])
+            ? new Promise<RelayEvent[]>(() => {})
+            : answer(filters),
+        verifyStored: async (events) => {
+          if (events.some((event) => (event as RelayEvent).kind === 9)) {
+            reached = true;
+            if (verifying) await gate;
+          }
+          // No host verifier: the store verifies in JavaScript.
+          throw new Error("unavailable");
+        },
+        subscribe(callbacks) {
+          live = callbacks;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      {
+        persistence: {
+          read: async () => [...heads],
+          roster: writableRoster(relay.pubkey, [
+            list,
+            verifying ? decided : naming(next, 1_700_000_300),
+          ]),
+          writeStartup: async () => {},
+          write: async () => {},
+          remove: async (id) => {
+            heads = heads.filter((head) => head.channelId !== id);
+          },
+          retain: async () => {},
+          clear: async () => {},
+          close: () => {},
+        },
+        prepared: true,
+      },
+    );
+    const channels = owner.session.channels;
+    const scanned = () =>
+      vi.waitFor(() =>
+        expect(owner.session.live.snapshot().roster.state).toBe("verified"),
+      );
+    try {
+      await owner.restore();
+      channels.ensureList();
+      await scanned();
+      channels.ensure(channel);
+      if (verifying) {
+        await vi.waitFor(() => expect(reached).toBe(true));
+        // The relay names the next authority but hasn't answered the read that
+        // follows it.
+        published = new Promise<void>((resolve) => {
+          publish = resolve;
+        });
+        live.receive([naming(next, 1_700_000_300)]);
+        await flush();
+        release();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Kept through the handoff, but no list has settled the viewer.
+      expect(channels.get?.(channel)).toBeDefined();
+      expect(channels.window(channel).rows).toEqual([]);
+      served = [
+        naming(next, 1_700_000_300),
+        stepped(authority, 1_700_000_200, {
+          extra: [["membership_authority", next.pubkey]],
+        }),
+        stepped(next, 1_700_000_400, member ? {} : { members: [] }),
+      ];
+      // That read alone settles the channel: no later scan restores its head.
+      if (verifying) publish();
+      else channels.refreshList?.();
+      if (member) {
+        await vi.waitFor(() =>
+          expect(channels.window(channel)).toMatchObject({
+            freshness: "cached",
+            rows: [{ content: "saved" }],
+          }),
+        );
+        return;
+      }
+      await vi.waitFor(() => expect(heads).toEqual([]));
+      expect(channels.window(channel).rows).toEqual([]);
+    } finally {
+      owner.dispose();
+    }
+  },
+);
 
 it("follows an omitted channel's failed catch-up again on the next scan", async () => {
   const next = keypair();

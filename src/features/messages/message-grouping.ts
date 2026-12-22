@@ -7,6 +7,7 @@ import { calendarDay } from "../../shared/datetime";
 export function continuesMessageGroup(
   previous: ChannelMessage | undefined,
   current: ChannelMessage,
+  minimized?: ReadonlyMap<string, unknown>,
 ): boolean {
   return (
     !!previous &&
@@ -23,6 +24,8 @@ export function continuesMessageGroup(
     // A thread title is its own line, the way its thread is its own topic.
     !previous.threadTitle &&
     !current.threadTitle &&
+    !minimized?.has(previous.id) &&
+    !minimized?.has(current.id) &&
     previous.channelId === current.channelId &&
     previous.authorId === current.authorId &&
     // Agent activity stacks under anything; details are for people too, so

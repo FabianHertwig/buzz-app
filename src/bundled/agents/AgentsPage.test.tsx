@@ -37,6 +37,7 @@ import {
   type ReactNode,
 } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentAvatars } from "../../features/agents/avatar-packs";
 import type {
   Agent,
   AgentCreateProps,
@@ -4842,6 +4843,45 @@ it("shows the archive notice for your agent that runs on another device", async 
   } finally {
     view.unmount();
     archive.dispose();
+  }
+});
+
+it("plays an agent's animated picture once when its preview opens, and again when pointed at", () => {
+  const load = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const pause = vi
+    .spyOn(HTMLMediaElement.prototype, "pause")
+    .mockImplementation(() => {});
+  vi.useFakeTimers();
+  try {
+    setup([
+      {
+        ...agent("Ada", 1),
+        place: "elsewhere",
+        picture: agentAvatars[0]?.url ?? "",
+      },
+    ]);
+    const grid = screen.getByRole("grid", { name: "Agents" });
+    fireEvent.click(within(grid).getByText("Ada"));
+    const preview = screen.getByRole("region", { name: "Agent profile" });
+    const opening = preview.querySelector("video");
+    const portrait = opening?.closest("span");
+    if (!opening || !portrait) throw new Error("Missing opening play");
+    Object.defineProperty(opening, "duration", { value: 10 });
+    fireEvent.playing(opening);
+    // Pointing at it meanwhile, then leaving, changes nothing.
+    fireEvent.pointerEnter(portrait);
+    fireEvent.pointerLeave(portrait);
+    act(() => vi.advanceTimersByTime(4_999));
+    expect(preview.querySelectorAll("video")).toHaveLength(1);
+    expect(opening).toHaveAttribute("data-phase", "playing");
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(preview.querySelector("video")).toBeNull();
+    fireEvent.pointerEnter(portrait);
+    expect(preview.querySelectorAll("video")).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    load.mockRestore();
+    pause.mockRestore();
   }
 });
 

@@ -2922,6 +2922,140 @@ it.each(["button", "menu"] as const)(
   },
 );
 
+it("follows and unfollows a row's thread from its menu", async () => {
+  const h = fixture({ withDm: true });
+  render(h.view, { wrapper: ToastProvider });
+  await waitFor(() => expect(rows()).toHaveLength(3));
+  const row = (preview: string) => {
+    const item = rows().find((entry) => entry.textContent?.includes(preview));
+    if (!item) throw new Error(`Missing ${preview} row`);
+    return within(item).getByRole("button", { name: /^Open / });
+  };
+  const choose = async (preview: string, action: string) => {
+    fireEvent.contextMenu(row(preview));
+    fireEvent.click(await screen.findByRole("menuitem", { name: action }));
+    await waitFor(() =>
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+    );
+  };
+  // Replying in a thread follows it; leaving drops its replies from Activity,
+  // and focus moves to the next row.
+  const next =
+    rows()[
+      rows().findIndex((item) =>
+        item.textContent?.includes("A thread update"),
+      ) + 1
+    ];
+  row("A thread update").focus();
+  await choose("A thread update", "Unfollow thread");
+  await waitFor(() => expect(rows()).toHaveLength(2));
+  if (!next) throw new Error("Missing the row after A thread update");
+  await waitFor(() =>
+    expect(within(next).getByRole("button", { name: /^Open / })).toHaveFocus(),
+  );
+  // A channel message offers to follow the thread it would start.
+  await choose("Please review", "Follow thread");
+  await waitFor(() =>
+    expect(h.session.unread.following("room", h.mention.id)).toBe(true),
+  );
+  fireEvent.contextMenu(row("Please review"));
+  expect(
+    await screen.findByRole("menuitem", { name: "Unfollow thread" }),
+  ).toBeInTheDocument();
+  fireEvent.keyDown(document.activeElement ?? document.body, {
+    key: "Escape",
+  });
+  await waitFor(() =>
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+  );
+  // A DM has no threads to follow, as in its messages' own menu.
+  fireEvent.contextMenu(row("A direct reply"));
+  await screen.findByRole("menuitem", { name: /^Mark as/ });
+  expect(screen.queryByRole("menuitem", { name: /follow thread/i })).toBeNull();
+});
+
+it("a slow Unfollow keeps focus on the row the user moved to", async () => {
+  const h = fixture({ withDm: true });
+  render(h.view, { wrapper: ToastProvider });
+  await waitFor(() => expect(rows()).toHaveLength(3));
+  const row = (preview: string) => {
+    const item = rows().find((entry) => entry.textContent?.includes(preview));
+    if (!item) throw new Error(`Missing ${preview} row`);
+    return within(item).getByRole("button", { name: /^Open / });
+  };
+  let save!: () => Promise<void>;
+  const follow = h.session.unread.follow.bind(h.session.unread);
+  vi.spyOn(h.session.unread, "follow").mockImplementation(
+    (...args) =>
+      new Promise((resolve, reject) => {
+        save = () => follow(...args).then(resolve, reject);
+      }),
+  );
+  row("A thread update").focus();
+  fireEvent.contextMenu(row("A thread update"));
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Unfollow thread" }),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+  );
+  row("A direct reply").focus();
+  await act(save);
+  await waitFor(() => expect(rows()).toHaveLength(2));
+  // Let every layout pass and focus handoff settle before checking.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(row("A direct reply")).toHaveFocus();
+});
+
+it("a Solo chat's timeline row offers no follow, while its threads do", async () => {
+  const h = fixture({ soloChannel: true });
+  render(h.view, { wrapper: ToastProvider });
+  await screen.findByText("Please review this");
+  const menuFor = async (preview: string) => {
+    const item = rows().find((entry) => entry.textContent?.includes(preview));
+    if (!item) throw new Error(`Missing ${preview} row`);
+    fireEvent.contextMenu(within(item).getByRole("button", { name: /^Open / }));
+    await screen.findByRole("menuitem", { name: /^Mark as/ });
+  };
+  const close = async () => {
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key: "Escape",
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+    );
+  };
+  // The timeline groups unrelated top-level messages, so no one root fits.
+  await menuFor("Please review");
+  expect(screen.queryByRole("menuitem", { name: /follow thread/i })).toBeNull();
+  await close();
+  await menuFor("A thread update");
+  expect(
+    screen.getByRole("menuitem", { name: "Unfollow thread" }),
+  ).toBeInTheDocument();
+});
+
+it("a stale Follow thread does nothing when the thread is already followed", async () => {
+  const h = fixture();
+  render(h.view, { wrapper: ToastProvider });
+  await screen.findByText("Please review this");
+  const item = rows().find((entry) =>
+    entry.textContent?.includes("Please review"),
+  );
+  if (!item) throw new Error("Missing mention row");
+  fireEvent.contextMenu(within(item).getByRole("button", { name: /^Open / }));
+  const follow = await screen.findByRole("menuitem", { name: "Follow thread" });
+  // Another window follows it while this menu is open.
+  await h.session.unread.follow("room", h.mention.id, true);
+  const save = vi.spyOn(h.session.unread, "follow");
+  fireEvent.click(follow);
+  await waitFor(() =>
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+  );
+  expect(save).not.toHaveBeenCalled();
+  expect(h.session.unread.following("room", h.mention.id)).toBe(true);
+});
+
 it("with Unread off, Mark as read offers no Undo and keeps focus on its row", async () => {
   const h = fixture();
   render(h.view, { wrapper: ToastProvider });
@@ -3020,7 +3154,7 @@ it("Mark as read under Unread moves focus to the next row as its row leaves", as
   );
 });
 
-it("a saving read leaves an unread row's one action in its menu, disabled", async () => {
+it("a saving read leaves an unread row's read action in its menu, disabled", async () => {
   const h = fixture();
   render(h.view);
   await waitFor(() => expect(rows()).toHaveLength(2));
@@ -3037,13 +3171,15 @@ it("a saving read leaves an unread row's one action in its menu, disabled", asyn
     ).toBeInTheDocument();
     const action = await openRowMenu("context", "Mark as read");
     expect(action).toHaveAttribute("aria-disabled", "true");
-    expect(screen.getAllByRole("menuitem")).toEqual([action]);
+    expect(screen.getAllByRole("menuitem", { name: /^Mark as/ })).toEqual([
+      action,
+    ]);
   } finally {
     await act(async () => release());
   }
 });
 
-// The menu's action is the one that applied when it opened. A row that changes
+// The menu's read action is the one that applied when it opened. A row that changes
 // state under the open menu keeps that item, disabled, rather than reversing
 // it under the pointer.
 it.each(["context", "keyboard"] as const)(
@@ -3075,7 +3211,9 @@ it.each(["context", "keyboard"] as const)(
     // The open menu hides the page from role queries, so read the row's state.
     await waitFor(() => expect(row).toHaveAttribute("data-unread"));
     expect(row).toBeInTheDocument();
-    expect(screen.getAllByRole("menuitem")).toEqual([action]);
+    expect(screen.getAllByRole("menuitem", { name: /^Mark as/ })).toEqual([
+      action,
+    ]);
     expect(action).toHaveTextContent("Mark as unread");
     expect(action).toHaveAttribute("aria-disabled", "true");
     const before = h.journal();
@@ -3098,7 +3236,9 @@ it("a row read elsewhere under its open menu leaves Mark as read in place, disab
   await markRead(h, "room");
   await waitFor(() => expect(row).not.toHaveAttribute("data-unread"));
   expect(row).toBeInTheDocument();
-  expect(screen.getAllByRole("menuitem")).toEqual([action]);
+  expect(screen.getAllByRole("menuitem", { name: /^Mark as/ })).toEqual([
+    action,
+  ]);
   expect(action).toHaveTextContent("Mark as read");
   expect(action).toHaveAttribute("aria-disabled", "true");
   const before = h.journal();

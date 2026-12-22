@@ -1,9 +1,11 @@
 import { test, expect } from "./fixture.mjs";
 import { end, open } from "./timeline.mjs";
+import { channelUnread } from "./unread-state.mjs";
 
 // The viewer's own agent: only its latest details message opens on its own.
 test.use({
   productionBroker: true,
+  pluginFixtures: true,
   readState: true,
   historyCounts: { alpha: 20, beta: 1 },
   agentMessageDeletion: true,
@@ -26,11 +28,12 @@ const timeline = (page) => page.locator("[data-channel-timeline]");
 const row = (page, event) =>
   timeline(page).locator(`[data-message-id="${event.id}"]`);
 
-test("your agent's latest details message opens in place; a taller one shows from its start", async ({
+test("your agent's latest details message opens in place; a taller one shows from its start and is read there", async ({
   page,
   app,
 }) => {
   await open(page, app);
+  await page.getByRole("textbox", { name: "Message #Alpha" }).focus();
   const short = post(app, `Short brief\n\n${filler}`);
   const less = row(page, short).getByRole("button", {
     name: "Show less",
@@ -49,6 +52,9 @@ test("your agent's latest details message opens in place; a taller one shows fro
   const brief = row(page, tall).getByText("Tall brief", { exact: true });
   await expect(brief).toBeInViewport();
   await expect(row(page, tall).getByText("Tall ending")).not.toBeInViewport();
+  await expect
+    .poll(async () => (await channelUnread(page, "alpha")).observedCount)
+    .toBe(0);
   const top = await brief.evaluate(
     (element) => element.getBoundingClientRect().top,
   );

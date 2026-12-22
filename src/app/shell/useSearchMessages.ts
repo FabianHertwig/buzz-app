@@ -17,6 +17,7 @@ import {
 import { imetaAttachmentUrls } from "../../features/relay/fold";
 import { projectMarkdownAttachments } from "../../features/relay/message-content";
 import type { PreviewMentions } from "../../features/messages/PreviewText";
+import { readTeamMentions } from "../../features/relay/team-mentions";
 import type { RelaySession } from "../../features/relay/session";
 import type { EventData, ReadFilter } from "../../features/relay/events";
 import { ReadError } from "../../features/relay/errors";
@@ -101,7 +102,7 @@ export function searchText(event: { kind: number; content: string }) {
 }
 
 /** An indexed event's body and signed mentions, read from its tags as a
- * message reads them: `p` recipients, two-field `mention` references and
+ * message reads them: `p` recipients, two-field `mention` references, teams and
  * the thread a channel copy came from. A patch shows as raw text, so it
  * binds no one. */
 export function eventMentions(event: IndexedEvent): PreviewMentions {
@@ -121,10 +122,12 @@ export function eventMentions(event: IndexedEvent): PreviewMentions {
     return { content: eventText(event), mentions };
   const { content, seams } = eventBody(event);
   const copy = sentFromThread(event);
+  const teams = readTeamMentions(event.tags);
   return {
     content,
     mentions,
     mentionReferences,
+    ...(teams.length ? { teamMentions: teams } : {}),
     ...(seams.length ? { attachmentSeams: seams } : {}),
     ...(copy ? { sentFromThread: copy } : {}),
   };

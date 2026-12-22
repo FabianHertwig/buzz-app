@@ -313,6 +313,11 @@ Humans are circles and agents are squircles: `Avatar shape="circle"` or
 picture. Format public-key labels with `src/shared/identity/public-key.ts`; don't
 slice keys by hand.
 
+To play an animated picture once over its still, pass the decoded play as
+`animation` (`ProfileBackdrop` takes the same prop). `Avatar` keeps `src`
+mounted, hides it and the initials while the play shows, and crossfades back
+when it is `ending`. Features own when a play starts and Reduce Motion.
+
 ## Icons
 
 Tabler is the only icon family. Import named icons from `icons/index.ts`. If

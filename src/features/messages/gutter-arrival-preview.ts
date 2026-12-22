@@ -74,10 +74,13 @@ function compactAttachmentLabel(attachments: readonly Attachment[]): string {
  * extracts its display title, optional body excerpt, and attachment label. */
 export function describeArrivalPreview(
   row: ChannelMessage,
+  rendererTitle?: string,
 ): ArrivalPreviewContent {
-  const content = row.relayedFrom?.verified
-    ? withoutRelayNotice(row.content, row.relayedFrom.notice)
-    : row.content;
+  const content =
+    rendererTitle ??
+    (row.relayedFrom?.verified
+      ? withoutRelayNotice(row.content, row.relayedFrom.notice)
+      : row.content);
   const trimmed = content.trim();
   const hasNewline = /[\r\n]/.test(trimmed);
   // Splitting Markdown before spoiler redaction can break a `||...||` pair
@@ -91,10 +94,12 @@ export function describeArrivalPreview(
           .filter(Boolean)
       : [];
   const multiline = lines.length >= 2;
-  const title = multiline
-    ? plainText(lines[0] ?? "", { limit: TITLE_LIMIT }) ||
-      threadTitleText(content, row.attachments)
-    : threadTitleText(content, row.attachments);
+  const title =
+    rendererTitle ??
+    (multiline
+      ? plainText(lines[0] ?? "", { limit: TITLE_LIMIT }) ||
+        threadTitleText(content, row.attachments)
+      : threadTitleText(content, row.attachments));
   const excerpt = multiline
     ? plainText(lines.slice(1).join(" "), { limit: TITLE_LIMIT })
     : "";

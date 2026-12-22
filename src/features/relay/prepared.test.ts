@@ -364,6 +364,39 @@ it("restores the newest saved heads that fit and evicts the oldest first", async
     store.dispose();
   }
 });
+it("restores a head saved days ago, but not one past a week", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const saved = (id: string, age: number): SavedHead => ({
+    channelId: id,
+    savedAt: Date.now() - age,
+    events: head(id, `cached ${id}`),
+    profiles: [],
+  });
+  const disk = memoryDisk([
+    saved("recent", 3 * day),
+    saved("expired", 8 * day),
+  ]);
+  const { queries, next, store } = setup({ persistence: disk });
+  try {
+    queries.ensureList();
+    next().respond(discovery(["recent", "expired"]));
+    await vi.waitFor(() => expect(store.diagnostics().heads.entries).toBe(1));
+    // Let the restore finish, so the expired head is absent, not just pending.
+    await flush();
+    queries.ensure("recent");
+    expect(queries.window("recent")).toMatchObject({
+      freshness: "cached",
+      rows: [{ content: "cached recent" }],
+    });
+    queries.ensure("expired");
+    expect(queries.window("expired")).toMatchObject({
+      status: "loading",
+      rows: [],
+    });
+  } finally {
+    store.dispose();
+  }
+});
 it("shows restored heads' previews in the list without opening their channels", async () => {
   const ids = ["a", "b"];
   const disk = memoryDisk(
