@@ -375,6 +375,9 @@ it("agent mentions stay quiet unless an overlapping list counts them, then count
 
 it("reclassifying a tagging agent as quiet drops its automatic thread follow", async () => {
   const h = setup({ relayActivity: true });
+  await vi.waitFor(() =>
+    expect(h.session.relayActivity?.snapshot().status).toBe("ready"),
+  );
   const root = message(h.person, "room", "thread root", 10);
   const tag = message(h.agent, "room", "@you from an agent", 11, [
     ["e", root.id, "", "root"],

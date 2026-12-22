@@ -772,6 +772,7 @@ it("follows threads on non-quiet reply tags when enabled, while saving an explic
   const { owner, unread, settled } = await setup(follows, undefined, {
     followTaggedThreads: true,
   });
+  owner.setMutedThreads([]);
   const root = event(peer, 10, []);
   const tag = reply(peer, 11, root, root, [["p", viewer]]);
   const later = reply(peer, 12, root);
@@ -810,4 +811,24 @@ it("follows threads on non-quiet reply tags when enabled, while saving an explic
 
   await unread.follow("c0", root.id, false);
   expect(unread.following("c0", root.id)).toBe(false);
+});
+
+it("keeps participation and explicit choices live while tag follows wait for mutes", async () => {
+  const { owner, unread } = await setup(memoryThreadFollows(), undefined, {
+    followTaggedThreads: true,
+  });
+  const root = event(peer, 10, []);
+  const tag = reply(peer, 11, root, root, [["p", viewer]]);
+  const mine = reply(viewer, 12, root);
+  const later = reply(peer, 13, root);
+  owner.accept([root, tag, mine, later]);
+  const attention = () => unread.attention("c0", later.id);
+  expect(attention().category).toBe("thread");
+  await unread.follow("c0", root.id, false);
+  expect(attention().status).toBe("ineligible");
+  expect(attention().pending).toBeUndefined();
+  await unread.follow("c0", root.id, true);
+  expect(attention().category).toBe("thread");
+  owner.setMutedThreads([{ channelId: "c0", id: root.id }]);
+  expect(attention().category).toBe("thread");
 });

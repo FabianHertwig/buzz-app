@@ -2321,6 +2321,8 @@ export function createRelaySession(
       | ReturnType<typeof relayActivity.snapshot>["rows"]
       | undefined;
     const syncMutedThreads = () => {
+      // A saved list can be ready before this device learns a remote mute.
+      if (!relayActivity.isRefreshed) return;
       const { rows } = relayActivity.snapshot();
       if (rows === mutedRows) return;
       mutedRows = rows;

@@ -1278,6 +1278,7 @@ it("missed messages are read one pass at a time, and only new ones until the nex
 it("counts untagged replies after a local tag when relay Activity is on, while respecting relay-muted threads and explicit unfollow", async () => {
   const peer = keypair();
   const viewer = keypair();
+  vi.useFakeTimers();
   const activeRoot = message(peer, CHANNEL, "active thread", 10);
   const activeTag = message(peer, CHANNEL, "hi @viewer", 11, [
     ["e", activeRoot.id, "", "root"],
@@ -1326,6 +1327,10 @@ it("counts untagged replies after a local tag when relay Activity is on, while r
     peer,
     viewer,
     {
+      activityApi: {
+        request: async () =>
+          Response.json({ rows: [], totals: null, marker: "100.6" }),
+      },
       query: async (filters) => {
         for (const filter of filters)
           if (filter.authors && filter["#e"]) lookups.push(filter);
@@ -1337,6 +1342,8 @@ it("counts untagged replies after a local tag when relay Activity is on, while r
     metadata(h.relayKey, CHANNEL, "general"),
     roster(h.relayKey, CHANNEL, [viewer.pubkey, peer.pubkey]),
   ]);
+  // The first successful delta confirms the saved mute before live delivery.
+  await vi.advanceTimersByTimeAsync(0);
   h.receive(
     [activeRoot, activeTag, activeLater, mutedRoot, mutedTag, mutedLater],
     {
@@ -1386,3 +1393,82 @@ it("counts untagged replies after a local tag when relay Activity is on, while r
     unread: false,
   });
 });
+
+it.each([
+  { savedList: false, muted: true },
+  { savedList: true, muted: true },
+  { savedList: false, muted: false },
+  { savedList: true, muted: false },
+])(
+  "holds tag-only replies until the first Activity read (saved $savedList, muted $muted)",
+  async ({ savedList, muted }) => {
+    vi.useFakeTimers();
+    const peer = keypair();
+    const viewer = keypair();
+    const root = message(peer, CHANNEL, "root", 10);
+    const reply = ["e", root.id, "", "reply"];
+    const tag = message(peer, CHANNEL, "tag", 11, [
+      reply,
+      ["p", viewer.pubkey],
+    ]);
+    const later = message(peer, CHANNEL, "later", 12, [reply]);
+    const row = threadRow(root.id, CHANNEL, {
+      preview: later.id,
+      unread: false,
+    });
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const h = setup(
+      memoryStorage(
+        savedList ? { ...saved(false), rows: [row] } : undefined,
+        CARRIED_FLAGS,
+      ),
+      "on",
+      peer,
+      viewer,
+      {
+        activityApi: {
+          async request() {
+            await held;
+            return Response.json({
+              rows: [
+                { ...row, state: muted ? "muted" : "default", unread: !muted },
+              ],
+              totals: totals({ thread: muted ? 0 : 1 }),
+              marker: "100.6",
+              next: null,
+            });
+          },
+        },
+      },
+    );
+    const { unread } = h.session;
+    h.receive([root, tag, later], { phase: "live", channelId: CHANNEL });
+    const attention = () => unread.attention(CHANNEL, later.id);
+    attention();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(unread.attention(CHANNEL, tag.id).category).toBe("mention");
+    expect(attention()).toMatchObject({
+      status: "unknown",
+      pending: true,
+      unread: false,
+    });
+    expect(unread.following(CHANNEL, root.id)).toBe(false);
+    expect(unread.activity(CHANNEL).items?.[0]?.unreadCount).toBe(1);
+    const settled: string[] = [];
+    const stop = unread.subscribeSync(() => {
+      if (!attention().pending) settled.push(attention().status);
+    });
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    stop();
+    expect(settled).toContain(muted ? "ineligible" : "eligible");
+    expect(unread.following(CHANNEL, root.id)).toBe(!muted);
+    expect(attention().unread).toBe(!muted);
+    expect(unread.activity(CHANNEL).items?.[0]?.unreadCount).toBe(
+      muted ? 1 : 2,
+    );
+  },
+);

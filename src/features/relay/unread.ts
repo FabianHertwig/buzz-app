@@ -180,8 +180,8 @@ export type MessageAttention = Readonly<{
   rootId?: string;
   /** The event is a thread reply, even while its root is unknown. */
   reply?: true;
-  /** The reply's conversation is still being looked up; it may become thread
-   * attention when the lookup finishes. Or, with `category: "mention"`, the
+  /** A conversation lookup or the first Activity mute check may still
+   * grant thread attention. Or, with `category: "mention"`, the
    * viewer relayed it for an agent whose attestation may still verify, which
    * would make it that agent's counted mention. */
   pending?: boolean;
@@ -1093,11 +1093,12 @@ export function createUnread({
   // `ownThreads` so relay mutes override it and Mark as unread still saves an
   // explicit follow.
   const taggedThreads = new Set<string>();
-  /** Threads the relay lists as muted, by `channel:root`. Suppresses tag-only
-   * automatic follows while keeping direct mentions and own participation. */
-  let mutedThreads: ReadonlySet<string> = new Set();
+  /** Undefined until the first successful Activity read. A saved list can
+   * predate a mute on another device. Only tag-based follows wait for it. */
+  let mutedThreads: ReadonlySet<string> | undefined;
   const autoFollows = (key: string) =>
-    ownThreads.has(key) || (taggedThreads.has(key) && !mutedThreads.has(key));
+    ownThreads.has(key) ||
+    (taggedThreads.has(key) && mutedThreads?.has(key) === false);
   // Relay lookups for parents the sampled window cannot decide. They are kept
   // apart from counted evidence: fetched events never count, never fill the
   // window and survive its overflow reset, because whether the viewer wrote or
@@ -1783,10 +1784,21 @@ export function createUnread({
     // ineligible to thread attention, but its unread state never waits.
     const open = undecided(entry, dm);
     if (open) want(entry, dm);
+    // A negative parent lookup cannot settle a retained tag until the
+    // first Activity read tells us whether its thread is muted.
+    const waitingForMute =
+      !kind &&
+      followTaggedThreads &&
+      !mutedThreads &&
+      !entry.agentQuiet &&
+      entry.threadRootId !== undefined &&
+      chosen(entry) === undefined &&
+      taggedThreads.has(conversationKey(channelId, entry.threadRootId));
     const pending =
-      open &&
-      lookups.get(conversationKey(channelId, entry.parentId ?? ""))?.done ===
-        false;
+      waitingForMute ||
+      (open &&
+        lookups.get(conversationKey(channelId, entry.parentId ?? ""))?.done ===
+          false);
     const viewing = [...views.values()].some(
       (view) =>
         view.channelId === channelId &&
@@ -1804,7 +1816,7 @@ export function createUnread({
     return Object.freeze({
       status: kind
         ? "eligible"
-        : open || (threadReference(event) && !entry.rootId)
+        : waitingForMute || open || (threadReference(event) && !entry.rootId)
           ? "unknown"
           : "ineligible",
       ...(kind ? { category: kind } : {}),
@@ -5387,10 +5399,16 @@ export function createUnread({
     for (const { channelId, id } of threads)
       next.add(conversationKey(channelId, id.toLowerCase()));
     const changed = new Set<string>();
-    for (const key of next)
-      if (!mutedThreads.has(key)) changed.add(key.slice(0, key.indexOf(":")));
-    for (const key of mutedThreads)
-      if (!next.has(key)) changed.add(key.slice(0, key.indexOf(":")));
+    // Even an empty first result releases replies waiting on a tag.
+    if (!mutedThreads) {
+      for (const key of taggedThreads)
+        changed.add(key.slice(0, key.indexOf(":")));
+    } else {
+      for (const key of next)
+        if (!mutedThreads.has(key)) changed.add(key.slice(0, key.indexOf(":")));
+      for (const key of mutedThreads)
+        if (!next.has(key)) changed.add(key.slice(0, key.indexOf(":")));
+    }
     mutedThreads = next;
     if (changed.size) followsChanged(changed);
   }
@@ -6265,7 +6283,7 @@ export function createUnread({
       indexed = false;
       events.clear();
       taggedThreads.clear();
-      mutedThreads = new Set();
+      mutedThreads = undefined;
       verifiedRoots.clear();
       rootChannels.clear();
       inboxChannels.clear();
@@ -6320,7 +6338,7 @@ export function createUnread({
       receiptChannels.reset();
       events.clear();
       taggedThreads.clear();
-      mutedThreads = new Set();
+      mutedThreads = undefined;
       verifiedRoots.clear();
       rootChannels.clear();
       clearInboxTimer();
