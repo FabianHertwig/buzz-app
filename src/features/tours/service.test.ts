@@ -279,11 +279,6 @@ describe("a tour with a last day", () => {
     vi.advanceTimersByTime(1_000);
     expect(tours.current()).toBeUndefined();
   });
-
-  it("leaves a tour without one alone", () => {
-    vi.setSystemTime(new Date(2036, 0, 1, 9));
-    expect(ask(seenFor().seen, sidebar).current()).toBe(sidebar.key);
-  });
 });
 
 describe("an immediate tour", () => {

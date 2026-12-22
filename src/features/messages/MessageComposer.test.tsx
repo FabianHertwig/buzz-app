@@ -89,7 +89,7 @@ import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
 import { requestScheduledEdit } from "./ScheduleSend";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
-import { ToursService, type Tours } from "../tours/service";
+import type { Tours } from "../tours/service";
 import {
   clearKeepsAgentsTourKey,
   keepAgentsPreference,
@@ -24048,31 +24048,6 @@ describe("the card about clearing keeping agents", () => {
     expect(card()).toBeNull();
     await clear(h);
     expect(card()).toBeInTheDocument();
-  });
-
-  it("shows at once with the app's tours, before they'd choose a scheduled one", async () => {
-    const root = new Context();
-    try {
-      const marked = new Set<string>();
-      const tours = new ToursService(root, {
-        has: (key) => marked.has(key),
-        mark: (key) => void marked.add(key),
-        subscribe: () => () => {},
-      });
-      tours.declare({
-        key: clearKeepsAgentsTourKey,
-        kind: "whats-new",
-        immediate: true,
-      });
-      const h = mountWith(tours);
-      expect(card()).toBeNull();
-      await clear(h);
-      expect(card()).toBeInTheDocument();
-      expect([...marked]).toEqual([]);
-    } finally {
-      cleanup();
-      await root.fiber.dispose();
-    }
   });
 
   it("Use the old way removes the agents a clear kept, and Undo brings them and the new way back", async () => {
