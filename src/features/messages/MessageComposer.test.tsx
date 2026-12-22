@@ -587,8 +587,11 @@ function mount(
   let known = true;
   // A page workspace's composerDefault, once a test sets it.
   let workspaceDefault: string | ComposerRecipientSet | undefined;
+  // Once shown in a workspace it stays there, so clearing the default does not
+  // remount the composer.
+  let inWorkspace = false;
   const holding = (node: ReactNode) =>
-    held === undefined && workspaceDefault === undefined ? (
+    held === undefined && !inWorkspace ? (
       node
     ) : (
       <ReplyHold
@@ -689,6 +692,7 @@ function mount(
      * `composerDefault` is `pubkey`. */
     setWorkspaceDefault(pubkey: string | ComposerRecipientSet | undefined) {
       workspaceDefault = pubkey;
+      inWorkspace = true;
       view.rerender(tree());
     },
     /** A fresh composer for the same chat, as after navigating away and back.
@@ -11088,18 +11092,169 @@ it("refreshes latest-message recipients as names, archives and membership settle
   expect(h.input()).toHaveValue("@Renamed ");
 });
 
-it("returns a Solo draft typed under an empty set to the last tagged agents once nothing answers", () => {
+it.each([
+  ["while shown", false],
+  ["after reopening", true],
+])(
+  "returns a Solo draft typed under an empty set to the last tagged agents once nothing answers (%s)",
+  (_when, reopen) => {
+    const viewer = "e".repeat(64);
+    const { h } = mountSoloChat([first.pubkey, second.pubkey], { viewer });
+    setDefaultAgent("scope", first.pubkey);
+    h.setRows([
+      editableMessage({ authorId: viewer, mentions: [second.pubkey] }),
+    ]);
+    h.setWorkspaceDefault([]);
+    h.fill("Unsent");
+    if (reopen) h.remount();
+    expect(pillNamed("")).toBeInTheDocument();
+    h.setWorkspaceDefault(undefined);
+    expect(h.input()).toHaveValue("Unsent");
+    expect(pillNamed("Bea")).toBeInTheDocument();
+  },
+);
+
+it("keeps a box the viewer cleared empty while shown once a set stops answering", () => {
+  const viewer = "e".repeat(64);
+  const h = mount({}, undefined, viewer);
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Ada", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  h.setRows([editableMessage({ authorId: viewer, mentions: [first.pubkey] })]);
+  h.setWorkspaceDefault([second.pubkey]);
+  act(() => h.input().removeRecipient(second.pubkey));
+  h.setWorkspaceDefault(undefined);
+  expect(h.input()).toHaveValue("");
+  h.remount();
+  expect(h.input()).toHaveValue("@Ada ");
+});
+
+it("keeps a Solo set's agents with a draft that holds only a file, until the file goes", async () => {
+  const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+  const upload = vi.fn(() => new Promise<never>(() => {}));
+  h.retarget({
+    session: {
+      ...h.session,
+      attachments: { upload },
+    } as unknown as RelaySession,
+  });
+  h.setWorkspaceDefault([first.pubkey]);
+  attachByPaste(h.input());
+  await screen.findByText("notes.txt");
+  h.setWorkspaceDefault([second.pubkey]);
+  expect(pillNamed("Ada")).toBeInTheDocument();
+  h.remount();
+  expect(await screen.findByText("notes.txt")).toBeInTheDocument();
+  expect(pillNamed("Ada")).toBeInTheDocument();
+  await h.user.click(screen.getByRole("button", { name: /Remove notes.txt/ }));
+  expect(pillNamed("Bea")).toBeInTheDocument();
+});
+
+it("drops a Solo set's agents with the text they were kept for", () => {
   const viewer = "e".repeat(64);
   const { h } = mountSoloChat([first.pubkey, second.pubkey], { viewer });
-  setDefaultAgent("scope", first.pubkey);
   h.setRows([editableMessage({ authorId: viewer, mentions: [second.pubkey] })]);
-  h.setWorkspaceDefault([]);
-  expect(pillNamed("")).toBeInTheDocument();
-  h.fill("Unsent");
-  h.remount();
-  expect(pillNamed("")).toBeInTheDocument();
+  h.setWorkspaceDefault([first.pubkey]);
+  h.fill("x");
+  h.fill("");
+  expect(pillNamed("Ada")).toBeInTheDocument();
   h.setWorkspaceDefault(undefined);
-  expect(h.input()).toHaveValue("Unsent");
+  expect(pillNamed("Bea")).toBeInTheDocument();
+});
+
+it("gives a Solo draft typed before a set answered that set when it reopens", () => {
+  const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+  h.setWorkspaceDefault([]);
+  h.fill("Early words");
+  h.setWorkspaceDefault([second.pubkey]);
+  expect(pillNamed("Bea")).toBeInTheDocument();
+  h.remount();
+  expect(h.input()).toHaveValue("Early words");
+  expect(pillNamed("Bea")).toBeInTheDocument();
+});
+
+it.each(["workspace channel", "workspace thread", "plugin"])(
+  "tags the single default an untouched set yields to (%s)",
+  (place) => {
+    const defaults = pluginDefault([first.pubkey]);
+    const fallback = pluginDefault(second.pubkey);
+    const entries = [
+      { ...defaults.entry, key: "a/contacts" },
+      { ...fallback.entry, key: "b/owner" },
+    ];
+    const h = mount({
+      ...(place === "workspace thread" ? { threadRootId: "channel-id" } : {}),
+      ...(place === "plugin"
+        ? {
+            extensions: {
+              ...defaults.extensions,
+              composerDefaults: {
+                snapshot: () => entries,
+                subscribe: () => () => {},
+              },
+            },
+          }
+        : {}),
+    });
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Ada", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    if (place !== "plugin") h.setWorkspaceDefault([first.pubkey]);
+    expect(h.input()).toHaveValue("@Ada ");
+    if (place === "plugin") defaults.answer(undefined);
+    else h.setWorkspaceDefault(second.pubkey);
+    expect(h.input()).toHaveValue("@Bea ");
+  },
+);
+
+it("keeps a held reply's single default over a draft the viewer once emptied", () => {
+  const h = mount({ threadRootId: "channel-id" });
+  h.setProfiles(new Map([[first.pubkey, { name: "Ada", isAgent: true }]]));
+  h.fill("Typed");
+  h.fill("");
+  h.setWorkspaceDefault(first.pubkey);
+  h.holdReplies(true);
+  expect(h.input()).toHaveValue("@Ada ");
+  act(() => {
+    h.input().setSelectionRange(5, 5);
+    h.commands().insertText("please look");
+  });
+  h.holdReplies(false);
+  expect(h.input()).toHaveValue("@Ada please look");
+  expect(h.commands().recipients.map(({ pubkey }) => pubkey)).toEqual([
+    first.pubkey,
+  ]);
+});
+
+it("fills a set over the follow-up an earlier release saved", () => {
+  writeView(
+    "scope",
+    "draft:channel",
+    followupDraft([{ pubkey: second.pubkey, name: "Bea" }]),
+  );
+  const h = mount();
+  h.setProfiles(new Map([[first.pubkey, { name: "Ada", isAgent: true }]]));
+  h.setWorkspaceDefault([first.pubkey]);
+  expect(h.input()).toHaveValue("@Ada ");
+});
+
+it("carries a Solo set's agents with the text of a released hold", () => {
+  const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+  h.setWorkspaceDefault([first.pubkey]);
+  h.holdReplies(true);
+  expect(pillNamed("Ada")).toBeInTheDocument();
+  h.fill("Held words");
+  h.setWorkspaceDefault([second.pubkey]);
+  h.holdReplies(false);
+  expect(h.input()).toHaveValue("Held words");
+  expect(pillNamed("Ada")).toBeInTheDocument();
+  h.holdReplies(true);
   expect(pillNamed("Bea")).toBeInTheDocument();
 });
 
@@ -11184,6 +11339,8 @@ it("preserves manual Solo choices and requires a choice before an empty opt-in s
     }).toMatchObject({ sent: 1 }),
   );
   expect(h.messages.send.mock.calls.at(-1)?.[2]).toEqual([second.pubkey]);
+  // The pick was for that message; the set decides the next one.
+  await waitFor(() => expect(pillNamed("Ada")).toBeInTheDocument());
 });
 
 it("keeps a manually cleared recipient set empty across mode changes and remounts", () => {
@@ -11406,47 +11563,56 @@ it("prefers a workspace's composerDefault to a plugin's in its channel composer"
   expect(h.input()).toHaveValue("@Bea ");
 });
 
-it("keeps a plugin's later answers out of a scheduled message being edited", () => {
-  const defaults = pluginDefault(second.pubkey);
-  const h = mount({ extensions: defaults.extensions });
-  h.setProfiles(
-    new Map([
-      [first.pubkey, { name: "Honey", isAgent: true }],
-      [second.pubkey, { name: "Bea", isAgent: true }],
-    ]),
-  );
-  expect(h.input()).toHaveValue("@Bea ");
-  // The scheduled message reads exactly as the plugin's prefill did.
-  const at = Math.floor(Date.now() / 1000) + 3600;
-  act(() =>
-    requestScheduledEdit({
-      id: "a".repeat(32),
-      eventId: "e",
-      createdAt: at - 3600,
-      generation: 1,
-      state: "pending",
-      sendAt: at,
-      channelId: "channel",
-      message: {
-        id: "m",
-        pubkey: "p",
-        created_at: at,
-        kind: 9,
-        tags: [
-          ["h", "channel"],
-          ["p", second.pubkey],
-        ],
-        content: "@Bea ",
-      },
-    }),
-  );
-  expect(screen.getByText(/Editing message scheduled for/)).toBeInTheDocument();
-  const scheduled = h.input().value;
-  defaults.answer(first.pubkey);
-  expect(h.input()).toHaveValue(scheduled);
-  defaults.answer(undefined);
-  expect(h.input()).toHaveValue(scheduled);
-});
+it.each([
+  ["a default", "@Bea ", () => second.pubkey],
+  ["a recipient set and an empty caption", "", () => [second.pubkey]],
+])(
+  "keeps %s out of a scheduled message being edited",
+  (_kind, content, answer) => {
+    const defaults = pluginDefault(answer());
+    const h = mount({ extensions: defaults.extensions });
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    expect(h.input()).toHaveValue("@Bea ");
+    // The default's message reads exactly as the plugin's prefill did.
+    const at = Math.floor(Date.now() / 1000) + 3600;
+    act(() =>
+      requestScheduledEdit({
+        id: "a".repeat(32),
+        eventId: "e",
+        createdAt: at - 3600,
+        generation: 1,
+        state: "pending",
+        sendAt: at,
+        channelId: "channel",
+        message: {
+          id: "m",
+          pubkey: "p",
+          created_at: at,
+          kind: 9,
+          tags: [
+            ["h", "channel"],
+            ["p", second.pubkey],
+          ],
+          content,
+        },
+      }),
+    );
+    expect(
+      screen.getByText(/Editing message scheduled for/),
+    ).toBeInTheDocument();
+    const scheduled = h.input().value;
+    if (!content) expect(scheduled).toBe("");
+    defaults.answer(first.pubkey);
+    expect(h.input()).toHaveValue(scheduled);
+    defaults.answer(undefined);
+    expect(h.input()).toHaveValue(scheduled);
+  },
+);
 
 it.each([
   ["the default first", [first.pubkey, second.pubkey]],

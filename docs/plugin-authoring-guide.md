@@ -1897,22 +1897,26 @@ The first contribution in key order wins; throws and unrecognized answers yield.
 
 The latest-message source uses only the eligible agents tagged by the viewer's
 latest message in that conversation, respecting **Remember mentioned agents**.
-It never searches earlier messages or uses a Solo chat's member or main-agent
-fallback. No message, no eligible tags, or history still loading means empty.
+It never searches earlier messages, uses another person's or agent's message, or
+uses a Solo chat's member or main-agent fallback. No message, no eligible tags,
+or history still loading means empty.
+
 Later history, membership and name evidence may update an untouched prefill,
 including the Solo toolbar. A follow-up left after sending can seed again when
-reopened. Typing, clearing, attachments, manual picks and saved
-drafts keep their own recipients. New chats and message edits are unaffected;
-normal admission and send checks still apply. A set over the 32-recipient limit
-leaves the automatic audience empty. In an agent-only
-Solo chat an empty set requires the viewer to choose an agent before sending.
+reopened. Typing, clearing, attachments, manual picks and saved drafts keep
+their own recipients; a Solo toolbar that still holds no one takes the set.
+New chats and message edits are unaffected; normal admission and send checks
+still apply. An array over the 32-recipient limit leaves the automatic audience
+empty. In an agent-only Solo chat an empty set requires the viewer to choose an
+agent before sending.
 
 For example, a contacts integration can answer `[contactKey]`, and `undefined`
 while no contact is selected. Answer `[]` only to address no one on purpose: it
-also stops every later contribution and Buzz's own suggestions. An unrelated handoff integration can answer
-`{ source: "latest-message" }` to keep the last message's agent audience. Each
-decides when to contribute and owns its wording. Check the marker first: an older
-host ignores either form and asks the next contribution.
+also stops every later contribution and Buzz's own suggestions. An unrelated
+handoff integration can answer `{ source: "latest-message" }` to keep the last
+message's agent audience. Each decides when to contribute and owns its wording.
+Check the marker first: an older host ignores either form and asks the next
+contribution.
 
 Once no contribution answers, Buzz's ordinary rules apply again. A message box
 the viewer cleared can then start with the agents of their latest message the

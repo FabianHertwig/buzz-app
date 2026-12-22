@@ -219,12 +219,24 @@ export function hasDraftContent(value: MentionDraft, files = 0): boolean {
 export function legacyFollowupDraft(value: MentionDraft): boolean {
   return !value.document && addressingOnly(value);
 }
-const followupStub = JSON.stringify(mentionDraft(""));
-/** The empty draft a send, or a clear back to Buzz's own tags, leaves behind.
- * Emptying the editor by hand saves its document snapshot too, so that clear
- * stays the viewer's. */
-export function followupRevision(revision: string | null | undefined) {
-  return revision === followupStub;
+/** Where a draft keeps the agents its Solo toolbar addresses. */
+export const draftAgentsKey = (draftKey: string) => `${draftKey}:agents`;
+/** Whether saved toolbar agents are a plugin's suggestion the draft took on,
+ * not the viewer's own pick. An empty pick is the viewer's. */
+export function automaticAgents(saved: unknown): boolean {
+  return (
+    Array.isArray(saved) &&
+    saved.length > 0 &&
+    saved.every((agent) => agent?.automatic === true)
+  );
+}
+/** Whether a saved draft is the viewer's, even emptied by hand: the editor
+ * saves its document snapshot. What a send leaves behind has none, and nor
+ * does a follow-up an earlier release saved. Pass null for nothing saved. */
+export function authoredDraft(saved: unknown): boolean {
+  if (saved === null) return false;
+  const draft = mentionDraft(saved);
+  return !!draft.document || !!draft.quiet?.length || hasDraftContent(draft);
 }
 /** Selected recipients and nothing else: no prose outside their spans and no
  * attached chat or GIF. */

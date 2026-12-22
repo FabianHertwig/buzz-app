@@ -17,8 +17,9 @@ import {
 } from "./composer-document";
 import {
   MAX_DRAFT_GIFS,
-  followupRevision,
-  legacyFollowupDraft,
+  automaticAgents,
+  draftAgentsKey,
+  authoredDraft,
   mentionDraft,
   type MentionDraft,
 } from "./mention-draft";
@@ -100,7 +101,7 @@ export function ReplyHold({
   const hold = useMemo(() => ({ held }), [held]);
   const count = release?.count;
   // By value: a page may pass a new, equal array on every render.
-  const defaultKey = JSON.stringify(composerDefault);
+  const defaultKey = defaultValueKey(composerDefault);
   const draft = useMemo(
     () => ({
       draftKey: `reply-hold:${id}`,
@@ -115,6 +116,16 @@ export function ReplyHold({
       <WorkspaceDraft value={draft}>{children}</WorkspaceDraft>
     </ReplyHoldContext>
   );
+}
+
+/** A page's default as a stable key. Anything else a page passes is no default,
+ * so it never throws here or stands in the way of a plugin's. */
+function defaultValueKey(value: unknown): string | undefined {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value))
+    return JSON.stringify(value.filter((key) => typeof key === "string"));
+  if ((value as { source?: unknown } | null)?.source === "latest-message")
+    return JSON.stringify({ source: "latest-message" });
 }
 
 /** Ends a release once the target's composer has nothing left to take, so a
@@ -212,15 +223,23 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
   const stored = readView<unknown>(scope, from, null);
   if (stored === null) return true;
   const held = mentionDraft(stored);
+  const savedValue = readView<unknown>(scope, to, null);
+  const saved = mentionDraft(savedValue);
+  // Even a draft emptied by hand owns its recipients. Only what a send left
+  // behind permits the held composer's automatic suggestions.
+  const authored = authoredDraft(savedValue);
+  // The toolbar's agents move with the text. The target's own pick wins, and
+  // an authored draft takes only agents the viewer picked while held.
+  const agents = readView<unknown>(scope, draftAgentsKey(from), null);
+  const picked = Array.isArray(agents) && !!agents.length;
+  if (
+    agents !== null &&
+    readView<unknown>(scope, draftAgentsKey(to), null) === null &&
+    (!authored || (picked && !automaticAgents(agents))) &&
+    !writeView(scope, draftAgentsKey(to), agents)
+  )
+    return false;
   if (!untouched(held)) {
-    const savedValue = readView<unknown>(scope, to, null);
-    const saved = mentionDraft(savedValue);
-    // Even a draft emptied by hand owns its recipients. Only what a send left
-    // behind permits the held composer's automatic suggestions.
-    const authored =
-      savedValue !== null &&
-      !followupRevision(JSON.stringify(savedValue)) &&
-      !legacyFollowupDraft(saved);
     const previous = authored ? saved : mentionDraft("");
     const incoming = authored ? withoutAutomaticRecipients(held) : held;
     if (
@@ -234,7 +253,7 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
       return false;
   }
   try {
-    clearView(scope, from);
+    clearView(scope, from, draftAgentsKey(from));
   } catch {
     // Storage that cannot clear keeps the held text; the draft already has it.
   }
@@ -247,6 +266,7 @@ function withoutAutomaticRecipients(held: MentionDraft): MentionDraft {
     ...(held.quiet ?? []),
   ]);
   const source = projectComposerDocument(doc);
+  if (!source.draft.recipients.some((person) => person.automatic)) return held;
   const tr = EditorState.create({ doc }).tr;
   for (const person of [...source.draft.recipients].reverse()) {
     if (!person.automatic) continue;

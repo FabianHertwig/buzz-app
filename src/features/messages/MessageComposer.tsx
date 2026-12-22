@@ -214,7 +214,9 @@ import {
   mentionBoundary,
   mentionDraft,
   editorMention,
-  followupRevision,
+  automaticAgents,
+  draftAgentsKey,
+  authoredDraft,
   hasHumanMentionSelection,
   hostComposerProvenance,
   stageableGif,
@@ -1116,18 +1118,6 @@ function Composer({
   };
   const seedKey = (source: Pick<ChannelMessage, "id">) =>
     `${draftKey}\n${source.id}`;
-  const prefilledHistory = (source: Pick<ChannelMessage, "mentions">) => {
-    const seed = seedMentions(session, source);
-    return heldDraftKey
-      ? {
-          ...seed,
-          recipients: seed.recipients.map((person) => ({
-            ...person,
-            automatic: true as const,
-          })),
-        }
-      : seed;
-  };
   const [initial] = useState(() => {
     if (reopenedConflict)
       return { value: reopenedConflict, applied: undefined, automatic: false };
@@ -1155,7 +1145,7 @@ function Composer({
     const applied = seedEvidenceSettled(session, source)
       ? seedKey(source)
       : undefined;
-    const seed = prefilledHistory(source);
+    const seed = seedMentions(session, source);
     return seed.recipients.length
       ? { value: seed, applied, automatic: true }
       : { value: saved, applied, automatic: false };
@@ -1742,15 +1732,7 @@ function Composer({
     updateDraft(next);
     if (source === "prefill" || editing.target || replacingRef.current) return;
     const stored = saved ?? next;
-    // Once edited, an opt-in toolbar's automatic audience belongs to the
-    // saved draft too. An empty one is not saved: an empty pick means the
-    // viewer set the agents aside.
-    if (recipientSet && routing && routed.length && !submission)
-      writeView(
-        scope,
-        `${draftKey}:agents`,
-        routed.map(({ pubkey, name }) => ({ pubkey, name })),
-      );
+    keepAutomaticAgents();
 
     if (submission) {
       // Submission recovery checks the durable prompt before restoring a
@@ -1983,10 +1965,31 @@ function Composer({
   // An explicit pick stays with its draft across remounts. Saved chats clear
   // it on send and then seed from history; SoloDraft consumes it when a new
   // chat starts.
-  const pillKey = `${draftKey}:agents`;
+  const pillKey = draftAgentsKey(draftKey);
   const keepPick = (people: readonly MentionRecipient[] | null) => {
     writeView(scope, pillKey, people?.length ? people : null);
   };
+  const holdsContent = () =>
+    !untouchedDraft(valueRef.current) ||
+    attachments.store.snapshot().length > 0;
+  /** Once the viewer types or attaches, a set's agents belong to the draft. An
+   * empty set is not saved: an empty pick means the viewer set agents aside. */
+  function keepAutomaticAgents() {
+    if (!recipientSet || !routing || !routed.length || submission) return;
+    const saved = readView<unknown>(scope, pillKey, null);
+    if (saved !== null && !automaticAgents(saved)) return;
+    if (!holdsContent()) {
+      if (saved !== null) writeView(scope, pillKey, null);
+      return;
+    }
+    const next = routed.map(({ pubkey, name }) => ({
+      pubkey,
+      name,
+      automatic: true,
+    }));
+    if (JSON.stringify(saved) !== JSON.stringify(next))
+      writeView(scope, pillKey, next);
+  }
   const choose = (people: readonly MentionRecipient[]) => {
     seededRoute.current = undefined;
     setReplacedKey(undefined);
@@ -3385,7 +3388,7 @@ function Composer({
   function draftMention(recipient: MentionRecipient): MentionRecipient {
     return {
       ...editorMention(recipient),
-      ...(heldDraftKey && seeding.current && !recipient.quiet
+      ...(recipientSet && heldDraftKey && seeding.current && !recipient.quiet
         ? { automatic: true }
         : {}),
     };
@@ -3618,28 +3621,62 @@ function Composer({
       accepted ||
       completion.composing.current ||
       editing.target ||
-      viewerEdited.current === draftKey ||
-      seedClosed.current ||
-      attachments.store.snapshot().length
+      replacingRef.current
     )
       return;
+    const showRoute = (agents: readonly MentionRecipient[]) => {
+      const key = routedKey(agents);
+      seededRoute.current = key;
+      if (routedKey(routed) !== key) setRouted(agents);
+    };
+    const suggested = () =>
+      recipientSetRecipients(seedSource, rememberAgentHistory);
+    /** The draft is the viewer's: leave it alone. A toolbar that holds no one
+     * still takes the set. Once nothing answers, the ordinary rules resume,
+     * but a box the viewer emptied stays empty while shown. */
+    const leave = () => {
+      const unpicked =
+        routing &&
+        !replaced &&
+        readView<unknown>(scope, pillKey, null) === null;
+      if (recipientSet) {
+        recipientSetActive.current = true;
+        if (unpicked && !routed.length) showRoute(suggested());
+        return;
+      }
+      recipientSetActive.current = false;
+      if (viewerEdited.current === draftKey) seedClosed.current = true;
+      if (
+        unpicked &&
+        !holdsContent() &&
+        seededRoute.current === routedKey(routed)
+      )
+        setRouted([]);
+    };
+    if (attachments.store.snapshot().length) {
+      keepAutomaticAgents();
+      return leave();
+    }
+    if (viewerEdited.current === draftKey || seedClosed.current) return leave();
     const automatic =
       automaticTag.current !== undefined &&
       automaticTag.current === JSON.stringify(valueRef.current);
-    const savedRevision = viewRevision(scope, draftKey);
     if (
       !automatic &&
       (!untouchedDraft(valueRef.current) ||
-        (savedRevision !== null && !followupRevision(savedRevision)))
+        authoredDraft(readView<unknown>(scope, draftKey, null)))
     )
-      return;
+      return leave();
+    // Agents kept for a file that is gone: nothing of the viewer's is left.
+    if (routing && automaticAgents(readView<unknown>(scope, pillKey, null)))
+      writeView(scope, pillKey, null);
     if (
       routing &&
       ((seededRoute.current !== routedKey(routed) && routed.length > 0) ||
         readView<unknown>(scope, pillKey, null) !== null ||
         replaced)
     )
-      return;
+      return leave();
     if (!recipientSet) {
       recipientSetActive.current = false;
       seedApplied.current = undefined;
@@ -3661,14 +3698,9 @@ function Composer({
       input.current?.reset(empty);
       automaticTag.current = undefined;
     }
-    const recipients = recipientSetRecipients(seedSource, rememberAgentHistory);
-    if (routing) {
-      const key = routedKey(recipients);
-      seededRoute.current = key;
-      if (routedKey(routed) !== key) setRouted(recipients);
-    } else if (
-      routedKey(valueRef.current.recipients) !== routedKey(recipients)
-    ) {
+    const recipients = suggested();
+    if (routing) showRoute(recipients);
+    else if (routedKey(valueRef.current.recipients) !== routedKey(recipients)) {
       // Rebuild our own tags through the editor's prefill path: its ordinary
       // replacement keeps existing keys, including their old names and order.
       prefill(() => replaceRecipients([]) && replaceRecipients(recipients));
@@ -3720,6 +3752,7 @@ function Composer({
         : [];
       if (kept.length) {
         setRouted(kept);
+        if (automaticAgents(chosen)) seededRoute.current = routedKey(kept);
         return;
       }
       if (recipientSet || recipientSetActive.current) return;
@@ -3807,9 +3840,13 @@ function Composer({
       draft === submission.initialDraft;
     // A plugin's default, like the history seed, tags only a draft that holds
     // nothing the viewer put in or edited since it was shown.
+    // Read now, not from render: a set's tags may just have been withdrawn.
+    const current = valueRef.current;
     if (
-      value.recipients.length ||
-      (draft.trim() && !untouchedInitial && !(submission && requireMention)) ||
+      current.recipients.length ||
+      (current.text.trim() &&
+        !untouchedInitial &&
+        !(submission && requireMention)) ||
       (pluginSeeds &&
         (viewerEdited.current === draftKey ||
           seedClosed.current ||
@@ -3902,7 +3939,7 @@ function Composer({
     // now and is replaced as names resolve, final once the evidence settles.
     // An empty seed waits for settled evidence before ending a prefilled
     // chain; settled, it ends one whether the message tagged people or no one.
-    const seed = prefilledHistory(seedSource);
+    const seed = seedMentions(session, seedSource);
     const settled = seedEvidenceSettled(session, seedSource);
     if (settled) seedApplied.current = key;
     if (!seed.recipients.length && !settled) return;
@@ -5177,11 +5214,12 @@ function Composer({
       // The toolbar keeps whoever heard this message for the follow-up; a
       // reference named only this message.
       if (routing) {
-        setRouted(
-          capturedRecipients.filter((person) =>
-            recipients.includes(person.pubkey),
-          ),
+        const heard = capturedRecipients.filter((person) =>
+          recipients.includes(person.pubkey),
         );
+        setRouted(heard);
+        // As in a channel, an active set decides who the next message is for.
+        if (recipientSet) seededRoute.current = routedKey(heard);
         setReplacedKey(undefined);
         keepPick(null);
       }

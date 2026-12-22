@@ -52,7 +52,7 @@ function pluginDefaultKey(
   if (!entries.length) return undefined;
   const admits = mentionAdmission(session, channelId, inviteAgents, roster);
   // Only a member: a tag must notify, not name an outside reference.
-  const members = mentionChannel(session, channelId)?.members ?? [];
+  const members = new Set(mentionChannel(session, channelId)?.members);
   for (const entry of entries) {
     let pubkey: unknown;
     try {
@@ -78,14 +78,10 @@ function pluginDefaultKey(
           session.agentChoices.snapshot(),
         )
       : undefined;
-    const keys = latest ? members : Array.isArray(pubkey) ? pubkey : [pubkey];
+    // Runs on every render: walk the known agents, not a large membership.
+    const keys = agents ?? (Array.isArray(pubkey) ? pubkey : [pubkey]);
     const recipients = [...new Set(keys)].flatMap((key) => {
-      if (
-        typeof key !== "string" ||
-        !members.includes(key) ||
-        !admits(key) ||
-        (agents && !agents.has(key))
-      )
+      if (typeof key !== "string" || !members.has(key) || !admits(key))
         return [];
       const name =
         session.profiles.snapshot().get(key)?.name ||

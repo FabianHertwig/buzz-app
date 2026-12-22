@@ -170,3 +170,27 @@ it("carries held drafts with mixed automatic, explicit and quiet mentions withou
   expect(kept.quiet).toEqual([{ ...dan, start: 9, end: 13 }]);
   clearView(scope, to);
 });
+
+it.each([
+  ["an empty target takes suggested agents", null, "", true, "held"],
+  ["an authored target refuses suggested agents", null, "Saved", true, null],
+  ["an authored target takes picked agents", null, "Saved", false, "held"],
+  ["a target keeps its own pick", "own", "Saved", false, "own"],
+])(
+  "moves held toolbar agents with the text: %s",
+  (_name, own, text, automatic, kept) => {
+    const scope = "reply-hold-agents";
+    const agent = (name: string, flag = false) => [
+      { pubkey: "a".repeat(64), name, ...(flag ? { automatic: true } : {}) },
+    ];
+    writeView(scope, "to", text ? typedDraft(mentionDraft(text)) : null);
+    writeView(scope, "to:agents", own && agent(own));
+    writeView(scope, "from", typedDraft(mentionDraft("Held")));
+    writeView(scope, "from:agents", agent("held", automatic));
+    expect(carryHeldDraft(scope, "from", "to")).toBe(true);
+    expect(readView(scope, "to:agents", null)).toEqual(
+      kept && agent(kept, kept === "held" && automatic),
+    );
+    expect(readView(scope, "from:agents", null)).toBeNull();
+  },
+);
