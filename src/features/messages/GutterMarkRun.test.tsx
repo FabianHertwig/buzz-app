@@ -312,6 +312,11 @@ it("groups threads by author, previews unread replies and opens rows and titles 
     const preview = await hoverRow("Review: Thread a by Avery");
     expect(screen.getAllByText("Casey joined")).toHaveLength(1);
     expect(preview).toHaveAccessibleDescription(/2\+ unread/i);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    await user.hover(preview);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/2\+ unread/i);
+    await user.unhover(preview);
+    expect(screen.queryByRole("tooltip")).toBeNull();
     await user.tab();
     expect(preview).toHaveFocus();
     expect(await screen.findByRole("tooltip")).toHaveTextContent(/2\+ unread/i);
@@ -321,7 +326,7 @@ it("groups threads by author, previews unread replies and opens rows and titles 
     });
     expect(preview).not.toHaveAccessibleDescription();
     expect(preview).toHaveFocus();
-    await user.click(preview);
+    await user.keyboard("{Enter}");
     expect(open).toHaveBeenLastCalledWith(rows[0]);
     expect(fallback).not.toHaveBeenCalled();
     for (const refuse of [

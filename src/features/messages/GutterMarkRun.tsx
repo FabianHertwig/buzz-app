@@ -1131,6 +1131,14 @@ export function GutterMarkRun({
       return;
     const mark =
       activeArrivalSide === "left" ? leftMarkRef.current : rightMarkRef.current;
+    // A live arrival replaces this preview. Hand keyboard focus back to
+    // the mark before its row disappears so Tab can enter the arrival.
+    const firstRow =
+      activeArrivalSide === "left"
+        ? leftPreviewRef.current
+        : rightPreviewRef.current;
+    if (firstRow?.parentElement?.contains(document.activeElement))
+      mark?.focus({ preventScroll: true });
     const markFocused =
       !!mark &&
       (document.activeElement === mark ||
@@ -1227,12 +1235,19 @@ export function GutterMarkRun({
             onOpenChange={(open, details) => {
               if (
                 open &&
-                (expanded || dismissedHover.current || activeArrival)
+                (expanded ||
+                  activeArrival ||
+                  (details.reason === "trigger-focus"
+                    ? focusAfterCollapse.current
+                    : dismissedHover.current))
               ) {
                 details.cancel();
                 return;
               }
-              setPreview(open ? side : undefined);
+              // Blur can close the old side after Tab has opened the other.
+              setPreview((current) =>
+                open ? side : current === side ? undefined : current,
+              );
             }}
             trigger={
               <SurfaceButton

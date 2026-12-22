@@ -134,7 +134,31 @@ for (const density of ["default", "compact"]) {
         await expect(previewRows).toHaveCount(0);
       }
     }
+    const tab =
+      browserName === "webkit" && process.platform === "darwin"
+        ? "Alt+Tab"
+        : "Tab";
     if (density === "default") {
+      // After collapse, returning by keyboard works without moving the mouse.
+      // Crossing from one preview to the next must keep the new one open.
+      await page.keyboard.press(`Shift+${tab}`);
+      await page.keyboard.press(tab);
+      const left = page.getByRole("button", {
+        name: /^Open thread: Third title/,
+      });
+      await expect(left).toBeVisible();
+      await page.keyboard.press(tab);
+      await expect(left).toBeFocused();
+      await page.keyboard.press(tab);
+      await expect(marks.last()).toBeFocused();
+      await expect(left).toHaveCount(0);
+      await page.keyboard.press(tab);
+      await expect(
+        page.getByRole("button", {
+          name: /^Open thread: Thread title fixture/,
+        }),
+      ).toBeFocused();
+      await page.keyboard.press("Escape");
       await marks.first().click({ modifiers: ["Meta"] });
       await expect(page.getByText("Opened thread activity-3")).toBeVisible();
     }
@@ -164,10 +188,6 @@ for (const density of ["default", "compact"]) {
     const firstTitle = history.getByRole("button", {
       name: /^Thread by .*: Thread title fixture\./,
     });
-    const tab =
-      browserName === "webkit" && process.platform === "darwin"
-        ? "Alt+Tab"
-        : "Tab";
     if (density === "default") await page.keyboard.press(tab);
     await page.keyboard.press(tab);
     await expect(firstTitle).toBeFocused();
