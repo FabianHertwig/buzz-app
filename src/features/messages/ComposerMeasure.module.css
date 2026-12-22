@@ -10,6 +10,7 @@
   composes: composerMeasure;
   --composer-measure-aside: var(--timeline-aside-width, 0px);
 }
+/* The composer spans the same full width as a compact list. */
 :where(html[data-message-density="compact"]) .composerMeasure {
   width: calc(100% - var(--composer-measure-aside) - 2 * var(--space-4));
 }

@@ -52,7 +52,7 @@ export const newToBuzzKey = "buzz.tours/new-to-buzz";
 
 /** How long to wait after the first tour asks before choosing one, so every
  * tour due as the app opens gets a say. */
-const SETTLE_MS = 1000;
+export const SETTLE_MS = 1000;
 
 /** A day starts at 4am local time, so someone working past midnight doesn't
  * get a new tour as their day winds down. */

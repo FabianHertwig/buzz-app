@@ -89,7 +89,11 @@ import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
 import { requestScheduledEdit } from "./ScheduleSend";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
-import type { Tours } from "../tours/service";
+import {
+  SETTLE_MS as TOUR_SETTLE_MS,
+  ToursService,
+  type Tours,
+} from "../tours/service";
 import {
   clearKeepsAgentsTourKey,
   keepAgentsPreference,
@@ -24041,12 +24045,36 @@ describe("the card about clearing keeping agents", () => {
     const h = mountWith(t.tours);
     await clear(h);
     expect(t.asking()).toBe(true);
-    act(() => h.commands().insertText("next"));
-    expect(t.asking()).toBe(false);
+    await waitFor(() => expect(t.asking()).toBe(false), { timeout: 2500 });
     t.setOpen(true);
+    act(() => h.commands().insertText("next"));
     expect(card()).toBeNull();
     await clear(h);
     expect(card()).toBeInTheDocument();
+  });
+
+  it("still shows for someone who types again before the tours choose", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const root = new Context();
+    try {
+      const marked = new Set<string>();
+      const tours = new ToursService(root, {
+        has: (key) => marked.has(key),
+        mark: (key) => void marked.add(key),
+        subscribe: () => () => {},
+      });
+      tours.declare({ key: clearKeepsAgentsTourKey, kind: "whats-new" });
+      const h = mountWith(tours);
+      await clear(h);
+      act(() => h.commands().insertText("again"));
+      expect(card()).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(TOUR_SETTLE_MS));
+      expect(card()).toBeInTheDocument();
+    } finally {
+      cleanup();
+      await root.fiber.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("Use the old way removes the agents a clear kept, and Undo brings them and the new way back", async () => {

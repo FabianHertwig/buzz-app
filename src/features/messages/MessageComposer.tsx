@@ -1619,9 +1619,9 @@ function Composer({
   });
   const notice = useComposerToast({ presented: active && !submission });
   const keepAgents = useKeepAgentsPreference();
-  // A clear just kept agents and they're all the message holds: the card
-  // that explains it may ask for its turn.
-  const [clearAsks, setClearAsks] = useState(false);
+  // Clears that kept agents: each lets the card that explains it ask for its
+  // turn.
+  const [keptClears, setKeptClears] = useState(0);
   const clearedTo = useRef<string | undefined>(undefined);
   const outside = useOutsideMentions({
     session,
@@ -3263,7 +3263,6 @@ function Composer({
    * the person has typed since. Undo brings both back without touching what
    * they typed. */
   function answerClearTour(answer: "keep" | "old") {
-    setClearAsks(false);
     if (answer === "keep") return;
     setKeepAgentsPreference(false);
     const now = valueRef.current;
@@ -5112,6 +5111,7 @@ function Composer({
       // addresses no one is tagged for it again.
       autoTagged.current =
         pluginDefault && !followUp.recipients.length ? undefined : draftKey;
+      clearedTo.current = undefined;
       adoptPrefill(followUp);
       if (id) onSend?.(id);
       if (replaced) {
@@ -5459,7 +5459,7 @@ function Composer({
         {active && !editing.target && !submission && keepAgents && (
           <ClearKeepsAgentsTour
             tours={extensions?.tours}
-            asking={clearAsks}
+            clears={keptClears}
             anchorRef={form}
             onAnswer={answerClearTour}
           />
@@ -5893,8 +5893,10 @@ function Composer({
                   )
                     return;
                   setPasteTooLong(false);
-                  if (keptAgents) clearedTo.current = JSON.stringify(next);
-                  setClearAsks(!!keptAgents);
+                  if (keptAgents) {
+                    clearedTo.current = JSON.stringify(next);
+                    setKeptClears((count) => count + 1);
+                  }
                   // A clear back to the agents Buzz tags here is this
                   // composer's own prefill again, as after a send: nothing is
                   // saved, and they come back when it is shown again.

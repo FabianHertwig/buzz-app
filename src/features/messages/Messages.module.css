@@ -1022,7 +1022,6 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .composer[data-chat-presentation] {
   margin-bottom: var(--space-3);
 }
-/* The composer spans the same full width as a compact list. */
 .empty {
   padding: var(--space-8) var(--space-4);
   color: var(--text-subtle);
