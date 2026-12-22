@@ -74,7 +74,7 @@ export function ProfileCopyField({
           <KeyIcon size={24} />
         </span>
         <div className={styles.content}>
-          <span className="text-body">{label}</span>
+          <span className="sr-only">{label}</span>
           {children}
         </div>
         {action}

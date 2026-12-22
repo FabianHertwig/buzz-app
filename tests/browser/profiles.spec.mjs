@@ -840,10 +840,11 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   await expect(threadMention).toBeVisible();
   await threadMention.click();
   await expect(key).toHaveAttribute("title", npubs.pinky);
-  await expect(panel.locator("[data-avatar-shape]")).toHaveAttribute(
-    "data-avatar-shape",
-    "squircle",
-  );
+  await expect(
+    panel
+      .getByRole("img", { name: "Pinky avatar" })
+      .locator("[data-avatar-shape]"),
+  ).toHaveAttribute("data-avatar-shape", "squircle");
   await expect(
     panel.getByRole("img", { name: "Pinky avatar" }),
   ).toHaveAttribute("data-size", "fill");
@@ -854,10 +855,10 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   const agentKey = panel.getByRole("button", { name: "Copy npub" });
   await expect(agentKey).toBeVisible();
   const identity = panel.getByRole("region", { name: "Agent identity" });
-  await expect(identity).toContainText("You");
+  await expect(identity).toContainText("Your agent");
   await expect(
     identity.getByRole("button", {
-      name: "Owner You, open owner profile: Viewer (you)",
+      name: "Your agent, open owner profile: Viewer (you)",
     }),
   ).toBeVisible();
   // Existing navigation journey also proves keyboard copy in the host.

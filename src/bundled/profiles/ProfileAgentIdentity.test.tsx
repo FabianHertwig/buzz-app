@@ -165,15 +165,15 @@ it("names a verified owner’s agent with profile ingress", async () => {
         : [],
   );
   const ownerLink = await screen.findByRole("button", {
-    name: "Owner Owner Olivia, open owner profile",
+    name: "Owner Olivia’s agent, open owner profile",
   });
-  expect(identityRegion()).toHaveTextContent("Owner Olivia");
+  expect(identityRegion()).toHaveTextContent("Owner Olivia’s agent");
   expect(identityRegion()).not.toHaveTextContent("(you)");
   await userEvent.setup().click(ownerLink);
   expect(open).toHaveBeenCalledWith(profileTarget(owner.pubkey));
 });
 
-it("says You when the viewer owns the agent", async () => {
+it("says Your agent when the viewer owns the agent", async () => {
   const agent = keypair();
   const owner = keypair();
   mount(
@@ -187,12 +187,12 @@ it("says You when the viewer owns the agent", async () => {
     { viewer: owner.pubkey },
   );
   await screen.findByRole("button", {
-    name: "Owner You, open owner profile: Owner Olivia (you)",
+    name: "Your agent, open owner profile: Owner Olivia (you)",
   });
-  expect(identityRegion()).toHaveTextContent("You");
+  expect(identityRegion()).toHaveTextContent("Your agent");
 });
 
-it("waits for another owner's real name but says You at once", async () => {
+it("waits for another owner's real name but says Your agent at once", async () => {
   const agent = keypair();
   const owner = keypair();
   const attested = agentProfile(agent, [auth(agent, owner)]);
@@ -201,7 +201,7 @@ it("waits for another owner's real name but says You at once", async () => {
   );
   await verifiedFor(attested);
   expect(identityRegion()).toBeNull();
-  expect(identityRegion()).toBeNull();
+  expect(screen.queryByText(/’s agent/)).toBeNull();
   cleanup();
   mount(
     agent,
@@ -212,9 +212,9 @@ it("waits for another owner's real name but says You at once", async () => {
   // Until the viewer's own name loads, the button never names a key.
   expect(
     await screen.findByRole("button", {
-      name: "Owner You, open owner profile",
+      name: "Your agent, open owner profile",
     }),
-  ).toHaveTextContent("You");
+  ).toHaveTextContent("Your agent");
   cleanup();
   mount(agent, (filter) =>
     kind0(filter) && filter.authors?.includes(agent.pubkey)
@@ -225,9 +225,9 @@ it("waits for another owner's real name but says You at once", async () => {
   );
   expect(
     await screen.findByRole("button", {
-      name: "Owner Owen, open owner profile",
+      name: "Owen’s agent, open owner profile",
     }),
-  ).toHaveTextContent("Owen");
+  ).toHaveTextContent("Owen’s agent");
 });
 
 it("does not trust a well-formed attestation with an invalid signature", async () => {
@@ -357,7 +357,7 @@ function live(agent: Key, first: RelayEvent) {
   };
 }
 const ownerButton = (owner: Key) => ({
-  name: `Owner ${ownerName(owner)}, open owner profile`,
+  name: `${ownerName(owner)}’s agent, open owner profile`,
 });
 const agentReads = (query: ReturnType<typeof live>["query"]) =>
   query.mock.calls.filter(([filters]) =>

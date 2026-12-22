@@ -1,12 +1,14 @@
 import type { PanelProps } from "../../features/panels/service";
 import { profileTarget } from "../../features/profiles/target";
 import {
+  agentOwnerLabel,
   ownerProfileButtonLabel,
   useArrivesLate,
 } from "../../features/profiles/owner-label";
 import type { RelaySession } from "../../features/relay/session";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
-import { UserIcon } from "../../shared/design-system/icons";
+import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { avatarMedia } from "../../shared/avatar-source";
 import styles from "./ProfileInfoBento.module.css";
 import { useProfileNames } from "./useProfileName";
 
@@ -21,19 +23,25 @@ export function ProfileAgentIdentity({
   viewer: string | undefined;
   context: PanelProps["context"];
 }) {
-  const { known } = useProfileNames(session, owner);
+  const { known, profile } = useProfileNames(session, owner);
+  const ownerName =
+    profile?.verified?.fullName ?? profile?.verified?.displayName ?? known;
   const self = owner === viewer;
-  const late = useArrivesLate(self || !!known);
-  if (!self && !known) return null;
-  const name = self ? "You" : (known ?? "");
+  const late = useArrivesLate(self || !!ownerName);
+  if (!self && !ownerName) return null;
+  const name = agentOwnerLabel(owner, viewer, ownerName ?? "");
   const target = profileTarget(owner);
   const row = (
     <>
       <span className={styles.icon}>
-        <UserIcon size={24} />
+        <Avatar
+          src={avatarMedia(profile?.picture, session.media)}
+          size="small"
+          alt=""
+          fallback={ownerName ?? name}
+        />
       </span>
       <span className={styles.content}>
-        <span className="text-body">Owner</span>
         <span className={`text-body-sm ${styles.value}`}>{name}</span>
       </span>
     </>
@@ -47,11 +55,7 @@ export function ProfileAgentIdentity({
         <SurfaceButton
           type="button"
           className={`${styles.tile} ${styles.copyTile}`}
-          aria-label={ownerProfileButtonLabel(
-            `Owner ${name}`,
-            known ?? "",
-            self,
-          )}
+          aria-label={ownerProfileButtonLabel(name, ownerName ?? "", self)}
           onClick={() => (context.push ?? context.open)(target)}
         >
           {row}

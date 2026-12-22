@@ -41,6 +41,7 @@ export function useProfileNames(
   const profile = profiles.get(pubkey);
   const known = knownOwnerName(profile);
   return {
+    profile,
     shown: identityName(
       pubkey,
       profile?.name ?? formatPublicKey(pubkey) ?? pubkey,
