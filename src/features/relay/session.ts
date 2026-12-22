@@ -2253,6 +2253,9 @@ export function createRelaySession(
       : {}),
     notify,
     follows: threadFollows,
+    followTaggedThreads: Boolean(
+      transport?.activityApi && activityMode === "on",
+    ),
     foldTiming,
   });
   threadRoot = unread.threadRoot;
@@ -2312,23 +2315,25 @@ export function createRelaySession(
       })
     : unread.capability;
   if (relayActivity && activityMode === "on") {
-    // Sync unmuted relay-listed threads into automatic follows so threads where
-    // the viewer was only tagged count without per-channel follow lookups.
-    let listedRows:
+    // Sync relay-muted thread rows so a local tag never overrides a muted
+    // thread's later untagged replies.
+    let mutedRows:
       | ReturnType<typeof relayActivity.snapshot>["rows"]
       | undefined;
-    const syncListedThreads = () => {
+    const syncMutedThreads = () => {
       const { rows } = relayActivity.snapshot();
-      if (rows === listedRows) return;
-      listedRows = rows;
-      const threads: { channelId: string; id: string }[] = [];
-      for (const row of rows.values())
-        if (row.kind === "thread" && !row.muted) threads.push(row);
-      unread.listThreads(threads);
+      if (rows === mutedRows) return;
+      mutedRows = rows;
+      unread.setMutedThreads(
+        (function* () {
+          for (const row of rows.values())
+            if (row.kind === "thread" && row.muted) yield row;
+        })(),
+      );
     };
-    syncListedThreads();
-    const stopListedThreads = relayActivity.subscribe(syncListedThreads);
-    lifetime.signal.addEventListener("abort", stopListedThreads, {
+    syncMutedThreads();
+    const stopMutedThreads = relayActivity.subscribe(syncMutedThreads);
+    lifetime.signal.addEventListener("abort", stopMutedThreads, {
       once: true,
     });
     // Activity lists conversations from their messages, and a repair reads only

@@ -59,6 +59,7 @@ afterEach(() => {
 async function setup(
   follows: ThreadFollowStorage = memoryThreadFollows(),
   initial?: ReadJournal,
+  extra?: { followTaggedThreads?: boolean },
 ) {
   let journal: ReadJournal | undefined = initial;
   // Nothing beyond the retained window: every parent lookup answers "not yours".
@@ -104,7 +105,14 @@ async function setup(
     ensure() {},
     loadOlder() {},
   };
-  const owner = createUnread({ reads, channels, reader, viewer, follows });
+  const owner = createUnread({
+    reads,
+    channels,
+    reader,
+    viewer,
+    follows,
+    ...extra,
+  });
   owners.push(owner);
   const unread = owner.capability;
   /** Settles the parent lookups that undecided replies queue. */
@@ -247,7 +255,7 @@ it("a reply also sent to the channel earns attention only in the viewer's thread
   const inFollowed = broadcast(22, followed);
   const inStranger = broadcast(23, stranger);
   const inUnfollowed = broadcast(24, unfollowed);
-  const mention = broadcast(25, unfollowed, [["p", viewer]]);
+  const mention = broadcast(25, stranger, [["p", viewer]]);
   owner.accept([
     inAuthored,
     inRepliedIn,
@@ -280,10 +288,10 @@ it("a reply also sent to the channel earns attention only in the viewer's thread
       .activity("c0")
       .items?.map((item) => item.rootId)
       .sort(),
-  ).toEqual([authored.id, repliedIn.id, followed.id, unfollowed.id].sort());
-  // Unfollowed thread is listed only for the mention, not the untagged broadcast.
+  ).toEqual([authored.id, repliedIn.id, followed.id, stranger.id].sort());
+  // Stranger's thread is listed only for the mention, not the broadcast.
   expect(
-    unread.activity("c0").items?.find((item) => item.rootId === unfollowed.id),
+    unread.activity("c0").items?.find((item) => item.rootId === stranger.id),
   ).toMatchObject({ latestMessageId: mention.id, unreadCount: 1 });
 });
 
@@ -354,16 +362,10 @@ it("alerts on every reply under a root the label shows as followed", async () =>
   // Wrote the root; peers then talk to each other under it.
   const authored = event(viewer, 13, []);
   const peerParent = reply(peer, 14, authored);
-  // Explicitly tagged in a reply: automatically follows the thread; a quiet
-  // agents-only tag does not.
+  // Mentioned once; the mention alone is not a follow.
   const mentionedRoot = event(peer, 15, []);
   const mention = reply(peer, 16, mentionedRoot, mentionedRoot, [
     ["p", viewer],
-  ]);
-  const quietRoot = event(peer, 17, []);
-  const quietMention = reply(peer, 18, quietRoot, quietRoot, [
-    ["p", viewer],
-    ["audience", "agents"],
   ]);
   owner.accept([
     root,
@@ -373,16 +375,13 @@ it("alerts on every reply under a root the label shows as followed", async () =>
     peerParent,
     mentionedRoot,
     mention,
-    quietRoot,
-    quietMention,
   ]);
   const direct = reply(peer, 20, root);
   const sibling = reply(peer, 21, root, direct);
   const peerToPeer = reply(peer, 22, authored, peerParent);
   const afterMention = reply(peer, 23, mentionedRoot);
-  const afterQuietMention = reply(peer, 24, quietRoot);
-  owner.accept([direct, sibling, peerToPeer, afterMention, afterQuietMention]);
-  await settled(afterQuietMention);
+  owner.accept([direct, sibling, peerToPeer, afterMention]);
+  await settled(afterMention);
   const label = (rootId: string) => unread.following("c0", rootId);
   const category = (item: RelayEvent) =>
     unread.attention("c0", item.id).category;
@@ -392,25 +391,12 @@ it("alerts on every reply under a root the label shows as followed", async () =>
   expect(category(sibling)).toBe("thread");
   expect(label(authored.id)).toBe(true);
   expect(category(peerToPeer)).toBe("thread");
-  expect(label(mentionedRoot.id)).toBe(true);
-  expect(unread.attention("c0", afterMention.id)).toMatchObject({
-    status: "eligible",
-    category: "thread",
-    unread: true,
-  });
-  expect(category(mention)).toBe("mention");
-  expect(label(quietRoot.id)).toBe(false);
-  expect(unread.attention("c0", afterQuietMention.id)).toMatchObject({
-    status: "ineligible",
-    unread: false,
-  });
-
-  unread.follow("c0", mentionedRoot.id, false);
   expect(label(mentionedRoot.id)).toBe(false);
   expect(unread.attention("c0", afterMention.id)).toMatchObject({
     status: "ineligible",
     unread: false,
   });
+  expect(category(mention)).toBe("mention");
 
   unread.follow("c0", root.id, false);
   const again = reply(viewer, 30, root, direct);
@@ -779,4 +765,49 @@ it("warns when a peer's follow choices can't be read, without failing read sync"
   const { unread } = await setup(follows);
   expect(unread.sync().status).not.toBe("error");
   expect(unread.sync().error).toMatch("can't be read here");
+});
+
+it("follows threads on non-quiet reply tags when enabled, while saving an explicit follow on markUnreadLocal", async () => {
+  const follows = memoryThreadFollows();
+  const { owner, unread, settled } = await setup(follows, undefined, {
+    followTaggedThreads: true,
+  });
+  const root = event(peer, 10, []);
+  const tag = reply(peer, 11, root, root, [["p", viewer]]);
+  const later = reply(peer, 12, root);
+  const quietRoot = event(peer, 13, []);
+  const quietTag = reply(peer, 14, quietRoot, quietRoot, [
+    ["p", viewer],
+    ["audience", "agents"],
+  ]);
+  const afterQuiet = reply(peer, 15, quietRoot);
+  owner.accept([root, tag, later, quietRoot, quietTag, afterQuiet]);
+  await settled(afterQuiet);
+
+  expect(unread.following("c0", root.id)).toBe(true);
+  expect(unread.attention("c0", later.id)).toMatchObject({
+    status: "eligible",
+    category: "thread",
+    unread: true,
+  });
+  expect(unread.following("c0", quietRoot.id)).toBe(false);
+  expect(unread.attention("c0", afterQuiet.id)).toMatchObject({
+    status: "ineligible",
+    unread: false,
+  });
+
+  // Marking a reply unread in a tag-only thread saves an explicit follow so
+  // deleting the tagging reply keeps the thread followed.
+  await unread.markUnreadLocal({
+    kind: "message",
+    channelId: "c0",
+    messageId: later.id,
+  });
+  const del: RelayEvent = { ...event(peer, 20, [["e", tag.id]]), kind: 5 };
+  owner.accept([del]);
+  expect(follows.read().get(`c0:${root.id}`)).toBe(true);
+  expect(unread.following("c0", root.id)).toBe(true);
+
+  await unread.follow("c0", root.id, false);
+  expect(unread.following("c0", root.id)).toBe(false);
 });

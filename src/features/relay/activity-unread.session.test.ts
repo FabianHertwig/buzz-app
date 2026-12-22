@@ -1275,15 +1275,27 @@ it("missed messages are read one pass at a time, and only new ones until the nex
   expect(h.byId.slice(3)).toEqual([[gone]]);
 });
 
-it("counts untagged replies in relay-listed threads without follow lookups, while respecting mutes and explicit unfollow", async () => {
+it("counts untagged replies after a local tag when relay Activity is on, while respecting relay-muted threads and explicit unfollow", async () => {
   const peer = keypair();
   const viewer = keypair();
-  const listedRoot = message(peer, CHANNEL, "tagged earlier", 10);
-  const listedReply = message(peer, CHANNEL, "follow-up", 20, [
-    ["e", listedRoot.id, "", "reply"],
+  const activeRoot = message(peer, CHANNEL, "active thread", 10);
+  const activeTag = message(peer, CHANNEL, "hi @viewer", 11, [
+    ["e", activeRoot.id, "", "root"],
+    ["e", activeRoot.id, "", "reply"],
+    ["p", viewer.pubkey],
   ]);
-  const mutedRoot = message(peer, CHANNEL, "muted thread", 11);
-  const mutedReply = message(peer, CHANNEL, "muted follow-up", 21, [
+  const activeLater = message(peer, CHANNEL, "follow-up", 12, [
+    ["e", activeRoot.id, "", "root"],
+    ["e", activeRoot.id, "", "reply"],
+  ]);
+  const mutedRoot = message(peer, CHANNEL, "muted thread", 13);
+  const mutedTag = message(peer, CHANNEL, "muted @viewer", 14, [
+    ["e", mutedRoot.id, "", "root"],
+    ["e", mutedRoot.id, "", "reply"],
+    ["p", viewer.pubkey],
+  ]);
+  const mutedLater = message(peer, CHANNEL, "after mute", 15, [
+    ["e", mutedRoot.id, "", "root"],
     ["e", mutedRoot.id, "", "reply"],
   ]);
   const lookups: ReadFilter[] = [];
@@ -1293,15 +1305,15 @@ it("counts untagged replies in relay-listed threads without follow lookups, whil
         v: 1,
         marker: "100.5",
         rows: [
-          conversationRow(CHANNEL, { unread: false, preview: listedRoot.id }),
-          threadRow(listedRoot.id, CHANNEL, {
+          conversationRow(CHANNEL, { unread: false, preview: activeRoot.id }),
+          threadRow(activeRoot.id, CHANNEL, {
             unread: true,
-            preview: listedReply.id,
+            preview: activeLater.id,
           }),
           {
             ...threadRow(mutedRoot.id, CHANNEL, {
               unread: false,
-              preview: mutedReply.id,
+              preview: mutedLater.id,
             }),
             state: "muted" as const,
           },
@@ -1325,33 +1337,52 @@ it("counts untagged replies in relay-listed threads without follow lookups, whil
     metadata(h.relayKey, CHANNEL, "general"),
     roster(h.relayKey, CHANNEL, [viewer.pubkey, peer.pubkey]),
   ]);
-  h.receive([listedRoot, listedReply, mutedRoot, mutedReply], {
-    phase: "live",
-    channelId: CHANNEL,
-  });
+  h.receive(
+    [activeRoot, activeTag, activeLater, mutedRoot, mutedTag, mutedLater],
+    {
+      phase: "live",
+      channelId: CHANNEL,
+    },
+  );
 
-  const target = {
+  const activeTarget = {
     kind: "thread" as const,
     channelId: CHANNEL,
-    rootId: listedRoot.id,
+    rootId: activeRoot.id,
   };
-  expect(h.session.unread.following(CHANNEL, listedRoot.id)).toBe(true);
+  const mutedTarget = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: mutedRoot.id,
+  };
+  expect(h.session.unread.following(CHANNEL, activeRoot.id)).toBe(true);
   expect(h.session.unread.following(CHANNEL, mutedRoot.id)).toBe(false);
+  expect(h.session.unread.attention(CHANNEL, mutedTag.id)).toMatchObject({
+    category: "mention",
+    unread: true,
+  });
+  await vi.waitFor(() =>
+    expect(h.session.unread.attention(CHANNEL, mutedLater.id)).toMatchObject({
+      status: "ineligible",
+      unread: false,
+    }),
+  );
   await vi.waitFor(() =>
     expect(h.session.unread.inbox().items.filter(hasUnread)).toMatchObject([
-      { target, preview: "follow-up" },
+      { target: mutedTarget, preview: "muted @viewer" },
+      { target: activeTarget, preview: "follow-up" },
     ]),
   );
-  // Let any queued follow lookup microtask run, then assert listedRoot needed none.
   await Promise.resolve();
-  expect(lookups.some((filter) => filter["#e"]?.includes(listedRoot.id))).toBe(
+  expect(lookups.some((filter) => filter["#e"]?.includes(activeRoot.id))).toBe(
     false,
   );
 
-  // Explicit unfollow overrides the relay's thread listing.
-  await h.session.unread.follow(CHANNEL, listedRoot.id, false);
-  expect(h.session.unread.following(CHANNEL, listedRoot.id)).toBe(false);
-  await vi.waitFor(() =>
-    expect(h.session.unread.inbox().items.filter(hasUnread)).toEqual([]),
-  );
+  // Explicit unfollow overrides a local tag (only the mention itself remains).
+  await h.session.unread.follow(CHANNEL, activeRoot.id, false);
+  expect(h.session.unread.following(CHANNEL, activeRoot.id)).toBe(false);
+  expect(h.session.unread.attention(CHANNEL, activeLater.id)).toMatchObject({
+    status: "ineligible",
+    unread: false,
+  });
 });
