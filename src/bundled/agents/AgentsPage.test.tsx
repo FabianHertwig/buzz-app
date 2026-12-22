@@ -3241,6 +3241,32 @@ it("offers an open new team hosted agents once its community is known to sync te
   expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Crew");
 });
 
+it("lists a team's members missing from the owner's agents, so each can be removed", async () => {
+  const user = userEvent.setup();
+  const ada = agent("Ada", 1);
+  const bo: Agent = { ...agent("Bo", 2), place: "elsewhere" };
+  const deleted = "3".repeat(64);
+  const team = {
+    id: "crew",
+    name: "Crew",
+    instructions: "",
+    members: [ada.pubkey, bo.pubkey, deleted],
+    revision: "1",
+  };
+  const { agents } = setup([ada, bo], { teams: [team] });
+  await user.click(screen.getByRole("tab", { name: "Your teams" }));
+  await user.click(screen.getByRole("button", { name: "Crew" }));
+  expect(screen.getByRole("checkbox", { name: "Bo" })).toBeChecked();
+  const gone = screen.getByRole("checkbox", { name: /^npub/ });
+  expect(gone).toBeChecked();
+  expect(gone).toHaveAccessibleDescription("Not in your agents list");
+  await user.click(gone);
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(agents.saveTeam).toHaveBeenLastCalledWith(
+    expect.objectContaining({ opened: team, members: [ada.pubkey, bo.pubkey] }),
+  );
+});
+
 it("closes the team editor when leaving Your teams", async () => {
   const user = userEvent.setup();
   const { agents } = setup([agent("Ada", 1)]);

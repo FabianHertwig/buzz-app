@@ -23,6 +23,7 @@ import { ConfigHistoryRow } from "../../features/agents/AgentConfigHistoryRow";
 import { usePanelSplit } from "../../features/panels/usePanelSplit";
 import { AgentDetails, useSyncLine } from "./AgentDetails";
 import { ProfileArchiveNotice } from "../profiles/ProfileArchiveNotice";
+import { useProfileName } from "../profiles/useProfileName";
 import { communityDestination } from "../../features/communities/destination";
 import { communityIcon } from "../../features/communities/community-icon";
 import { communityName } from "../../features/communities/names";
@@ -947,6 +948,9 @@ export function AgentsPage({
           ) : (
             <Teams
               agents={agents}
+              session={
+                connection.status === "ready" ? connection.session : undefined
+              }
               saved={snapshot.agents.filter(
                 (agent) => agent.place !== "elsewhere" && !agent.unfinished,
               )}
@@ -2699,6 +2703,7 @@ function FileImport({
  * member's prompt with a roster. Agents record nothing about their teams. */
 function Teams({
   agents,
+  session,
   saved,
   teams,
   editing,
@@ -2712,6 +2717,7 @@ function Teams({
   newTeam,
 }: {
   agents: Agents;
+  session: RelaySession | undefined;
   saved: readonly Agent[];
   teams: readonly Team[];
   /** A team's id while it is edited, or "new" for one being made. */
@@ -2735,6 +2741,7 @@ function Teams({
       <TeamEditor
         key={editing}
         agents={agents}
+        session={session}
         saved={saved}
         {...(team ? { team } : {})}
         onRemove={onRemove}
@@ -2776,8 +2783,20 @@ function Teams({
 const sameMembers = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((pubkey) => b.includes(pubkey));
 
+/** The name on the profile of a member the owner's agents don't list. */
+function UnlistedName({
+  session,
+  pubkey,
+}: {
+  session: RelaySession;
+  pubkey: string;
+}) {
+  return useProfileName(session, pubkey);
+}
+
 function TeamEditor({
   agents,
+  session,
   saved,
   team,
   onRemove,
@@ -2787,6 +2806,7 @@ function TeamEditor({
   onDone,
 }: {
   agents: Agents;
+  session: RelaySession | undefined;
   saved: readonly Agent[];
   team?: Team;
   /** Deletes the team, keeping this editor open until that ends. */
@@ -2900,13 +2920,48 @@ function TeamEditor({
         !listed.some((item) => item.pubkey === agent.pubkey),
     ),
   ];
+  // Members the team has here that aren't choices, as a deleted agent or one
+  // on another device: listed so each can be unchecked.
+  const unlisted =
+    opened && agents.teamHere(which)
+      ? opened.members.filter(
+          (pubkey) =>
+            !choices.some((agent) => agent.pubkey === pubkey) &&
+            !agents.memberships(pubkey).length,
+        )
+      : [];
+  const labels = publicKeyLabels(unlisted);
+  const known = agents.snapshot().agents;
+  const rows = [
+    ...choices.map((agent) => ({
+      pubkey: agent.pubkey,
+      name: agent.name,
+      agent,
+      note: undefined,
+    })),
+    ...unlisted.map((pubkey) => {
+      const agent = known.find((item) => item.pubkey === pubkey);
+      return {
+        pubkey,
+        agent: undefined,
+        name:
+          agent?.name ??
+          (session ? (
+            <UnlistedName session={session} pubkey={pubkey} />
+          ) : (
+            labels.get(pubkey)
+          )),
+        note: agent ? undefined : "Not in your agents list",
+      };
+    }),
+  ];
   // Members when the editor opened, or a revert last applied, list first;
   // checking one moves no row.
   const membersAtOpen = new Set(
     useCheckedAtOpen(members, String(opened?.revision ?? "")),
   );
   const ordered = splitChecked(
-    choices,
+    rows,
     membersAtOpen,
     (agent) => agent.pubkey,
   ).flat();
@@ -3024,21 +3079,22 @@ function TeamEditor({
         />
       )}
       <Section title="Members">
-        {choices.length ? (
+        {rows.length ? (
           <div className="grid gap-2">
-            {ordered.map((agent) => (
+            {ordered.map(({ pubkey, name, note, agent }) => (
               <Checkbox
-                key={agent.pubkey}
-                label={agent.name}
-                checked={members.includes(agent.pubkey)}
+                key={pubkey}
+                label={name}
+                description={note}
+                checked={members.includes(pubkey)}
                 disabled={pending}
                 onCheckedChange={(checked) => {
-                  if (agent.place === "hosted")
-                    setPicked((last) => new Map(last).set(agent.pubkey, agent));
+                  if (agent?.place === "hosted")
+                    setPicked((last) => new Map(last).set(pubkey, agent));
                   setMembers((last) =>
                     checked
-                      ? [...last, agent.pubkey]
-                      : last.filter((pubkey) => pubkey !== agent.pubkey),
+                      ? [...last, pubkey]
+                      : last.filter((member) => member !== pubkey),
                   );
                 }}
               />
