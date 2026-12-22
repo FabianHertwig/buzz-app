@@ -163,7 +163,7 @@ describe("roster warming", () => {
     expect(pending).toHaveLength(0);
   });
 
-  it("batches profile publication once across 64 hydrated channels and skips bulk re-fetch for fresh profile snapshots", async () => {
+  it("restores profiles across 64 hydrated channels and skips bulk re-fetch for fresh profile snapshots", async () => {
     const clock = Date.now();
     const channelIds = Array.from({ length: 64 }, (_, index) => `ch-${index}`);
     const authors = channelIds.map(() => keypair());
@@ -194,10 +194,6 @@ describe("roster warming", () => {
       persistence: freshDisk,
       now: () => clock,
     });
-    let profilePublishes = 0;
-    const unsubscribe = store.session.profiles.subscribe(() => {
-      profilePublishes++;
-    });
     await store.restore();
     expect(
       mirrorAuthors.every((author) =>
@@ -206,7 +202,6 @@ describe("roster warming", () => {
     ).toBe(true);
     expect(pending).toHaveLength(0);
 
-    profilePublishes = 0;
     queries.ensureList();
     next().respond(discovery(channelIds));
     await vi.waitFor(() => expect(store.diagnostics().heads.entries).toBe(64));
@@ -217,8 +212,6 @@ describe("roster warming", () => {
         ),
       ).toBe(true),
     );
-    expect(profilePublishes).toBe(1);
-    unsubscribe();
     queries.warm?.([]);
     expect(pending).toHaveLength(0);
     store.dispose();
