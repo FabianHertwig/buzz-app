@@ -228,9 +228,10 @@ export function useSearchSettings({
       },
     ];
   });
+  // By words only: letters scattered through a label this long match too much.
   const keepAgentsRank = Math.min(
-    matchRank(keepAgents.label, needle) ?? Infinity,
-    (wordRank(keepAgents.keywords + " settings", needle) ?? Infinity) + 1,
+    wordRank(keepAgents.label, needle) ?? Infinity,
+    (wordRank(keepAgents.keywords, needle) ?? Infinity) + 1,
   );
   if (Number.isFinite(keepAgentsRank))
     controls.push(
