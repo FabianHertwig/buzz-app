@@ -24086,7 +24086,7 @@ describe("the card about clearing keeping agents", () => {
     expect(keepAgentsPreference()).toBe(false);
     expect(h.input().value.trim()).toBe("");
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await screen.findByText("Clearing a message keeps your agents again.");
+    await screen.findByText("Your agents stay tagged again.");
     expect(keepAgentsPreference()).toBe(true);
     expect(h.input()).toHaveValue("@Honey ");
   });
@@ -24099,7 +24099,7 @@ describe("the card about clearing keeping agents", () => {
     fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
     expect(h.input()).toHaveValue("@Honey new words");
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await screen.findByText("Clearing a message keeps your agents again.");
+    await screen.findByText("Your agents stay tagged again.");
     expect(h.input()).toHaveValue("@Honey new words");
   });
 
@@ -24113,7 +24113,7 @@ describe("the card about clearing keeping agents", () => {
       h.commands().insertText("typed since");
     });
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await screen.findByText("Clearing a message keeps your agents again.");
+    await screen.findByText("Your agents stay tagged again.");
     expect(h.input().value.replace(/\s+/g, " ")).toBe("@Honey typed since");
   });
 

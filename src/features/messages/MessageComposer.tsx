@@ -3269,9 +3269,9 @@ function Composer({
     const removed =
       clearedTo.current === JSON.stringify(now) ? now.recipients : [];
     if (removed.length) input.current?.replaceRecipients([]);
-    notice.show("Clearing a message removes your agents again.", "info", {
+    notice.show("Back to the old way.", "info", {
       label: "Undo",
-      done: "Clearing a message keeps your agents again.",
+      done: "Your agents stay tagged again.",
       onClick: () => {
         setKeepAgentsPreference(true);
         for (const { pubkey, name, explicit, agent } of removed) {
