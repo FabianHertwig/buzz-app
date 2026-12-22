@@ -832,7 +832,8 @@ html[data-keyboard-navigation]
 }
 .buzz-composer-toaster[data-sonner-toaster]
   [data-sonner-toast][data-removed="true"][data-swipe-out="false"] {
-  /* Outranks Sonner's own exit, which hides the toast at once. */
+  /* Outranks Sonner's own exit, which hides the toast at once.
+     The slide must finish before Sonner removes the item at 200ms. */
   opacity: 1;
   pointer-events: none;
   transition: transform var(--motion-leaving-small);

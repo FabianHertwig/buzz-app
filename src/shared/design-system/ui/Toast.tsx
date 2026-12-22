@@ -707,8 +707,9 @@ export function useComposerToast({ presented }: { presented: boolean }) {
       const speak = () =>
         setSpoken({
           id: crypto.randomUUID(),
-          title: content.title,
-          action: content.action?.label,
+          text: content.action
+            ? `${content.title} ${content.action.label}`
+            : content.title,
         });
       const dismiss = () => {
         close();
@@ -816,13 +817,8 @@ export function useComposerToast({ presented }: { presented: boolean }) {
   );
   const element = (
     <>
-      <div className="sr-only" role="status">
-        {spoken && (
-          <div key={spoken.id}>
-            <p>{spoken.title}</p>
-            {spoken.action && <p>{spoken.action}</p>}
-          </div>
-        )}
+      <div className="sr-only" role="status" aria-atomic="true">
+        {spoken && <span key={spoken.id}>{spoken.text}</span>}
       </div>
       {open && (
         // biome-ignore lint/a11y/noStaticElementInteractions: it only notes where focus came from, which Sonner forgets when focus lands on a toast that can't be swiped.
@@ -845,7 +841,7 @@ export function useComposerToast({ presented }: { presented: boolean }) {
 }
 
 /** What the composer's status says; a new id says the same words again. */
-type Spoken = { id: string; title: string; action: string | undefined };
+type Spoken = { id: string; text: string };
 
 /** The composer's status speaks for its toasts, so Sonner's region doesn't. */
 const unspoken = (region: HTMLElement | null) =>

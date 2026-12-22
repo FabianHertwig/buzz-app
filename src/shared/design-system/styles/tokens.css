@@ -1687,7 +1687,7 @@
   /* Motion presets, listed in tokens/motion.ts: a `transition` duration and
      easing, as in `transition: transform var(--motion-edge-small)`. */
   --motion-edge-small: var(--time-glide) var(--ease-enter);
-  --motion-leaving-small: var(--time-settle) var(--ease-settle);
+  --motion-leaving-small: var(--time-state) var(--ease-settle);
 
   /* `text-on-inverse` was `var(--neutral-1)` in both modes and went with
      `bg-inverse`; its two call sites pair `bg-neutral-11` with

@@ -17,7 +17,7 @@ export const MOTION_PRESETS = {
   },
   leavingSmall: {
     variable: "--motion-leaving-small",
-    transition: { duration: 0.22, ease: [0.645, 0.045, 0.355, 1] },
+    transition: { duration: 0.15, ease: [0.645, 0.045, 0.355, 1] },
     bounces: false,
     use: "A note, row or menu going away. Quicker than its entrance, but eased at both ends so the exit is seen rather than a blink.",
   },
