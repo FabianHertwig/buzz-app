@@ -267,11 +267,12 @@
 .previewDot + .previewTime {
   min-inline-size: 9ch;
 }
-.previewTime > span {
+.previewClock,
+.previewUnread {
   grid-area: 1 / 1;
 }
-.previewRow:not(:hover, :focus) .previewTime > :last-child:not(:only-child),
-.previewRow:is(:hover, :focus) .previewTime > :first-child:not(:only-child) {
+.previewRow:not(:hover, :focus) .previewUnread,
+.previewRow:is(:hover, :focus) .previewClock:not(:only-child) {
   visibility: hidden;
 }
 

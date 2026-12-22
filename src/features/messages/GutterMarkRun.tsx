@@ -379,7 +379,7 @@ function combinedNotice(memberships: readonly TimelineRow[]) {
   };
 }
 
-function previewUnread(thread: UnreadSnapshot | undefined) {
+function previewUnreadHint(thread: UnreadSnapshot | undefined) {
   // Even fresh thread evidence can be partial.
   if (thread?.observedCount) {
     const label = `${thread.observedCount}+ unread`;
@@ -423,7 +423,7 @@ function PreviewRow({
     row.channelId,
     row.id,
   );
-  const hint = previewUnread(thread);
+  const hint = previewUnreadHint(thread);
   return (
     <SurfaceButton
       {...props}
@@ -440,8 +440,8 @@ function PreviewRow({
         />
       )}
       <span className={styles.previewTime}>
-        <span>{formatTime(row.createdAt)}</span>
-        {hint && <span>{hint.label}</span>}
+        <span className={styles.previewClock}>{formatTime(row.createdAt)}</span>
+        {hint && <span className={styles.previewUnread}>{hint.label}</span>}
       </span>
     </SurfaceButton>
   );
