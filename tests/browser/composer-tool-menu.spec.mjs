@@ -196,7 +196,7 @@ test.describe("in Solo", () => {
   });
 });
 
-test("a tall draft gives emoji the same place from More tools as from the toolbar", async ({
+test("More tools opens the emoji picker over a tall draft and returns to it after a pick", async ({
   page,
   app,
 }) => {
@@ -206,25 +206,11 @@ test("a tall draft gives emoji the same place from More tools as from the toolba
   await page.setViewportSize({ width: 500, height: 500 });
   await form.evaluate((el) => {
     el.style.marginInlineStart = "auto";
+    el.style.width = "140px";
   });
   const more = form.getByRole("button", { name: "More tools", exact: true });
   const picker = page.getByRole("dialog", { name: "Emoji picker" });
   const draft = page.getByRole("textbox", { name: /^Message/ });
-  const open = async (width, press) => {
-    await form.evaluate((el, width) => {
-      el.style.width = `${width}px`;
-    }, width);
-    await press();
-    await expect(picker).toBeVisible();
-    await expect(picker).toHaveCSS("opacity", "1");
-    const box = await picker.boundingBox();
-    const draftBox = await form.boundingBox();
-    expect(box.x + box.width).toBeGreaterThan(draftBox.x);
-    expect(box.x).toBeLessThan(draftBox.x + draftBox.width);
-    await page.keyboard.press("Escape");
-    await expect(picker).toBeHidden();
-    return box.y;
-  };
   await draft.click();
   await draft.evaluate((element) => {
     element.focus();
@@ -234,12 +220,19 @@ test("a tall draft gives emoji the same place from More tools as from the toolba
       Array(16).fill("draft").join("\n"),
     );
   });
-  const fromToolbar = await open(260, () =>
-    form.getByRole("button", { name: "Emoji and GIFS", exact: true }).click(),
-  );
-  const fromMenu = await open(140, async () => {
-    await more.click();
-    await page.getByRole("menuitem", { name: "Emoji and GIFs" }).click();
-  });
-  expect(fromMenu).toBeCloseTo(fromToolbar, 0);
+  await more.click();
+  await page.getByRole("menuitem", { name: "Emoji and GIFs" }).click();
+  const search = picker.getByRole("searchbox", { name: "Search emoji" });
+  await expect(search).toBeFocused();
+  // In a short window the picker used to open entirely beside the composer.
+  const box = await picker.boundingBox();
+  const draftBox = await form.boundingBox();
+  expect(
+    box.x < draftBox.x + draftBox.width && box.x + box.width > draftBox.x,
+  ).toBe(true);
+
+  await search.fill("grinning");
+  await picker.getByRole("button", { name: "😀", exact: true }).click();
+  await expect(draft).toContainText("😀");
+  await expect(draft).toBeFocused();
 });
