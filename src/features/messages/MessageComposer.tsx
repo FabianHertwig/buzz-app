@@ -402,17 +402,16 @@ function wellFormedRecipient(
     !!name.trim()
   );
 }
-/** Toolbar agents without the suggested ones known to be outside the chat. */
-function presentAgents(
-  agents: readonly MentionRecipient[],
-  members: readonly string[] | undefined,
-) {
-  return members && agents.some((agent) => agent.automatic)
-    ? agents.filter(
-        (agent) => !agent.automatic || members.includes(agent.pubkey),
-      )
-    : agents;
-}
+/** A Solo toolbar's agent and what put it there. Send adds an absent agent only
+ * for the viewer's pick or, while no recipient set answers, the ordinary seed.
+ * With no `via` it must already be in the chat, so a missing mark never adds. */
+type RoutedAgent = Pick<MentionRecipient, "pubkey" | "name"> &
+  Readonly<{ via?: "pick" | "seed" }>;
+const routedVia = (
+  people: readonly MentionRecipient[],
+  via?: RoutedAgent["via"],
+): readonly RoutedAgent[] =>
+  people.map(({ pubkey, name }) => ({ pubkey, name, ...(via ? { via } : {}) }));
 /** Why a pending mention returned to prose, as the send it held tells it. */
 const pendingRefusals = {
   unresolved: "could not be confirmed as one person or agent",
@@ -1448,14 +1447,17 @@ function Composer({
   // Solo, alone with agents: the toolbar holds who hears the message unless
   // its text opens with a tag, and keeps at least one agent unless a tag
   // addresses the draft.
-  const [route, setRouted] = useState<readonly MentionRecipient[]>([]);
-  // A set's suggestion (`automatic`) counts only while it is in the chat:
-  // sending adds an absent agent, which takes the viewer's own pick.
+  const [route, setRouted] = useState<readonly RoutedAgent[]>([]);
+  const mayJoin = (agent: RoutedAgent) =>
+    agent.via === "pick" || (agent.via === "seed" && !recipientSet);
   const chatMembers = mentionChannel(session, channelId)?.members;
-  const routed = useMemo(
-    () => presentAgents(route, chatMembers),
-    [route, chatMembers],
-  );
+  // Whoever may not join counts only while in the chat.
+  const routed =
+    chatMembers && !route.every(mayJoin)
+      ? route.filter(
+          (agent) => mayJoin(agent) || chatMembers.includes(agent.pubkey),
+        )
+      : route;
   // Removing the toolbar's last agent while tags address the draft sets the
   // remembered agents aside for it: the main agent stands in if the tags go.
   const [replacedKey, setReplacedKey] = useState<string>();
@@ -1992,10 +1994,10 @@ function Composer({
     attachments.store.snapshot().length > 0;
   const choose = (picked: readonly MentionRecipient[]) => {
     // Editing a suggestion makes what is left the viewer's own.
-    const people = picked.map(({ automatic: _automatic, ...person }) => person);
+    const people = picked.map(({ pubkey, name }) => ({ pubkey, name }));
     seededRoute.current = undefined;
     setReplacedKey(undefined);
-    setRouted(people);
+    setRouted(routedVia(people, "pick"));
     keepPick(people);
   };
   // The viewer emptied the toolbar while other tags address the draft. Saved
@@ -3648,8 +3650,7 @@ function Composer({
     const showRoute = (agents: readonly MentionRecipient[]) => {
       const key = routedKey(agents);
       seededRoute.current = key;
-      if (routedKey(routed) !== key)
-        setRouted(agents.map((agent) => ({ ...agent, automatic: true })));
+      if (routedKey(routed) !== key) setRouted(routedVia(agents));
     };
     const suggested = () =>
       recipientSetRecipients(seedSource ?? awaitedLatest, rememberAgentHistory);
@@ -3782,12 +3783,12 @@ function Composer({
             .map(({ pubkey, name }) => ({ pubkey, name }))
         : [];
       if (kept.length) {
-        setRouted(kept);
+        setRouted(routedVia(kept, "pick"));
         return;
       }
       if (recipientSet || recipientSetActive.current) return;
       if (seededAgents.length) {
-        setRouted(seededAgents.map(({ pubkey, name }) => ({ pubkey, name })));
+        setRouted(routedVia(seededAgents, "seed"));
         seededRoute.current = routedKey(seededAgents);
       }
       return;
@@ -4626,8 +4627,10 @@ function Composer({
       let recipients = capturedRecipients.map((item) => item.pubkey);
       // Whom only a set suggested, in the toolbar or a held reply's text. They
       // are never brought into the chat; anyone the viewer named still is.
-      const suggestedKeys = [...(routing ? routed : []), ...captured.recipients]
-        .filter((agent) => agent.automatic)
+      const suggestedKeys = [
+        ...(routing ? routed.filter((agent) => !mayJoin(agent)) : []),
+        ...captured.recipients.filter((person) => person.automatic),
+      ]
         .map((agent) => agent.pubkey)
         .filter(
           (key) =>
@@ -5270,11 +5273,7 @@ function Composer({
         const heard = capturedRecipients.filter((person) =>
           recipients.includes(person.pubkey),
         );
-        setRouted(
-          recipientSet
-            ? heard.map((person) => ({ ...person, automatic: true as const }))
-            : heard,
-        );
+        setRouted(routedVia(heard, recipientSet ? undefined : "seed"));
         // As in a channel, an active set decides who the next message is for.
         if (recipientSet) seededRoute.current = routedKey(heard);
         setReplacedKey(undefined);

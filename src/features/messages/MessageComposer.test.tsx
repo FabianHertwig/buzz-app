@@ -11391,6 +11391,86 @@ it.each(["reopened", "left open"])(
   },
 );
 
+const bea = { pubkey: second.pubkey, name: "Bea" };
+it.each([
+  ["a set, over the same agent the history had shown", false],
+  ["the history, with no set", true],
+  ["a menu pick", true],
+  ["a menu pick reopened from the draft", true],
+  ["unchecking another agent", true],
+  ["a tag inserted in the text", true],
+  ["a tag typed in the text", true],
+])(
+  "at Send, adds an agent that left a Solo chat only if the viewer chose it or no set answers: %s",
+  async (how, joins) => {
+    const viewer = "e".repeat(64);
+    const { h } = mountSoloChat([first.pubkey, second.pubkey], { viewer });
+    const addAgents = vi.fn();
+    let members = [first.pubkey, second.pubkey];
+    const list = {
+      status: "ready" as const,
+      channels: [
+        { id: "channel", channelType: "solo" as const, members: [...members] },
+      ],
+    };
+    h.retarget({
+      session: {
+        ...h.session,
+        channels: { ...h.session.channels, list: () => list },
+        channelWrites: {
+          refreshMembership: async () => ({ id: "channel", members }),
+          addAgents,
+        },
+      } as unknown as RelaySession,
+    });
+    const both = how === "unchecking another agent";
+    h.setRows([
+      editableMessage({
+        authorId: viewer,
+        mentions: both ? [first.pubkey, second.pubkey] : [second.pubkey],
+      }),
+    ]);
+    if (how.startsWith("a set")) {
+      expect(pillNamed("Bea")).toBeInTheDocument();
+      h.setWorkspaceDefault({ source: "latest-message" });
+    } else if (how !== "the history, with no set")
+      h.setWorkspaceDefault(
+        both ? { source: "latest-message" } : [first.pubkey],
+      );
+    if (how.startsWith("a menu pick"))
+      act(() => h.commands().audience?.only([bea]));
+    if (both)
+      act(() =>
+        h.commands().audience?.toggle({ pubkey: first.pubkey, name: "Ada" }),
+      );
+    if (how === "a tag inserted in the text")
+      act(() => h.commands().insertMention(bea));
+    if (how === "a tag typed in the text") {
+      act(() => h.input().focus());
+      await h.user.keyboard("@Bea ");
+    }
+    act(() => h.commands().insertText("please look"));
+    if (how.endsWith("reopened from the draft")) h.remount();
+    // Bea leaves; the chat list has not caught up.
+    members = [first.pubkey];
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeEnabled(),
+    );
+    h.submit();
+    if (joins) {
+      await waitFor(() => expect(addAgents).toHaveBeenCalledOnce());
+      expect(addAgents.mock.calls[0]?.[1]).toEqual([second.pubkey]);
+    } else {
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Tag an agent to send.",
+      );
+      expect(addAgents).not.toHaveBeenCalled();
+    }
+  },
+);
+
 it.each([
   ["a set suggested", true],
   ["the viewer named", false],
