@@ -725,7 +725,8 @@ if that desktop app is up and running.
   interrupted agents automatically** (off by default, this device) resumes them
   without asking and shows which did. It still asks about a request older than
   a day, one from someone who can no longer direct the agent, and one it
-  already resumed this way that was interrupted again. Turning it on does not
+  already resumed this way that was interrupted again; the agent's other
+  requests still resume. Turning it on does not
   answer a question Buzz is already asking.
 - When a Claude Code agent's request fails because Claude is signed out,
   Buzz keeps it and asks whether to resume it, the same way, once Claude
