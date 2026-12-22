@@ -10,21 +10,15 @@ import {
   SchematicScene,
 } from "../../shared/design-system/ui/Schematic";
 import { Tour } from "../../shared/design-system/ui/Tour";
-import { hasOpenSuggestion } from "../../shared/design-system/overlayLayer";
 import { useTourTurn } from "../tours/react";
 import { unwrapService, useSteadyService } from "../../plugins/steady-service";
-import { SETTLE_MS, type Tours } from "../tours/service";
+import type { Tours } from "../tours/service";
 import { clearKeepsAgentsTourKey } from "./keep-agents-preference";
 
 /** Below these, the picture would cover the conversation, so the card shows
  * its words alone. */
 const PICTURE_MIN_COMPOSER_WIDTH = 480;
 const PICTURE_MIN_WINDOW_HEIGHT = 640;
-
-/** How long a clear asks for a turn: past the tours' own wait before they
- * choose, so typing again at once doesn't lose it, and no longer, so the card
- * never opens long after the clear it explains. */
-const ASK_MS = SETTLE_MS + 500;
 
 /** The composer whose clear asked, for each host's tours. A turn is the
  * card's, not a composer's, so with several on screen only this one asks for
@@ -37,8 +31,7 @@ const description =
 
 /**
  * Explains, once, that clearing a message keeps its agents, just above the
- * composer that just did it. Each clear asks for a tour turn briefly; without
- * one, the card waits for a later clear. Once shown it stays until the person
+ * composer that just did it, as soon as it does. It stays until the person
  * answers, even as they type on.
  */
 export function ClearKeepsAgentsTour({
@@ -56,7 +49,7 @@ export function ClearKeepsAgentsTour({
   onAnswer(answer: "keep" | "old"): void;
 }) {
   const tours = useSteadyService(given);
-  const [state, setState] = useState<"idle" | "asking" | "shown">("idle");
+  const [owns, setOwns] = useState(false);
   const [self] = useState(() => ({}));
   const answered = useRef(clears);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -64,7 +57,6 @@ export function ClearKeepsAgentsTour({
   useLayoutEffect(() => {
     setAnchor(anchorRef.current);
   });
-  const owns = state !== "idle";
   useEffect(() => {
     if (!tours || clears === answered.current) return;
     answered.current = clears;
@@ -72,7 +64,7 @@ export function ClearKeepsAgentsTour({
     const owner = owners.get(service);
     if (owner && owner !== self) return;
     owners.set(service, self);
-    setState((now) => (now === "shown" ? now : "asking"));
+    setOwns(true);
   }, [tours, clears, self]);
   useEffect(() => {
     if (!tours || !owns) return;
@@ -89,21 +81,14 @@ export function ClearKeepsAgentsTour({
       if (owners.get(service) === self) owners.delete(service);
     };
   }, [tours, self]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: another clear starts the wait over.
-  useEffect(() => {
-    if (state !== "asking") return;
-    const timer = setTimeout(() => setState("idle"), ASK_MS);
-    return () => clearTimeout(timer);
-  }, [state, clears]);
   const turn = useTourTurn(tours, clearKeepsAgentsTourKey, owns) && owns;
-  const asked = turn && state === "asking";
-  // Never over a list being picked from, such as mentions: that clear's turn
-  // is let go, and a later clear asks again.
-  useLayoutEffect(() => {
-    if (asked) setState(hasOpenSuggestion(document) ? "idle" : "shown");
-  }, [asked]);
+  // Asked just above. A clear it can't show for, such as once it's been
+  // answered, is let go, so it never opens by itself later.
+  useEffect(() => {
+    if (owns && tours?.current() !== clearKeepsAgentsTourKey) setOwns(false);
+  }, [owns, tours]);
   const roomy = useRoomForPicture(anchor, turn);
-  if (!turn || state !== "shown" || !anchor) return null;
+  if (!turn || !anchor) return null;
   return (
     <Tour
       open
@@ -128,7 +113,7 @@ export function ClearKeepsAgentsTour({
       finishLabel="Keep it"
       declineLabel="Use the old way"
       onDismiss={(reason) => {
-        setState("idle");
+        setOwns(false);
         tours?.end(clearKeepsAgentsTourKey);
         onAnswer(reason === "declined" ? "old" : "keep");
       }}

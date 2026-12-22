@@ -89,11 +89,7 @@ import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
 import { requestScheduledEdit } from "./ScheduleSend";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
-import {
-  SETTLE_MS as TOUR_SETTLE_MS,
-  ToursService,
-  type Tours,
-} from "../tours/service";
+import { ToursService, type Tours } from "../tours/service";
 import {
   clearKeepsAgentsTourKey,
   keepAgentsPreference,
@@ -24041,13 +24037,12 @@ describe("the card about clearing keeping agents", () => {
     expect(keepAgentsPreference()).toBe(true);
   });
 
-  it("waits for a later clear when it isn't its turn, without opening in between", async () => {
+  it("doesn't open by itself later when a clear couldn't show it", async () => {
     const t = fakeTours();
     t.setOpen(false);
     const h = mountWith(t.tours);
     await clear(h);
-    expect(t.asking()).toBe(true);
-    await waitFor(() => expect(t.asking()).toBe(false), { timeout: 2500 });
+    expect(t.asking()).toBe(false);
     t.setOpen(true);
     act(() => h.commands().insertText("next"));
     expect(card()).toBeNull();
@@ -24055,8 +24050,7 @@ describe("the card about clearing keeping agents", () => {
     expect(card()).toBeInTheDocument();
   });
 
-  it("still shows for someone who types again before the tours choose", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  it("shows at once with the app's tours, before they'd choose a scheduled one", async () => {
     const root = new Context();
     try {
       const marked = new Set<string>();
@@ -24065,17 +24059,19 @@ describe("the card about clearing keeping agents", () => {
         mark: (key) => void marked.add(key),
         subscribe: () => () => {},
       });
-      tours.declare({ key: clearKeepsAgentsTourKey, kind: "whats-new" });
+      tours.declare({
+        key: clearKeepsAgentsTourKey,
+        kind: "whats-new",
+        immediate: true,
+      });
       const h = mountWith(tours);
-      await clear(h);
-      act(() => h.commands().insertText("again"));
       expect(card()).toBeNull();
-      await act(() => vi.advanceTimersByTimeAsync(TOUR_SETTLE_MS));
+      await clear(h);
       expect(card()).toBeInTheDocument();
+      expect([...marked]).toEqual([]);
     } finally {
       cleanup();
       await root.fiber.dispose();
-      vi.useRealTimers();
     }
   });
 

@@ -245,6 +245,7 @@ export function createServices() {
     kind: "whats-new",
     // Remove the card's code after this; the setting stays.
     lastDay: "2027-02-20",
+    immediate: true,
   });
   ctx.provide("communityReader", {
     snapshot: communities.snapshot,

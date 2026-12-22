@@ -1,7 +1,13 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { Context } from "@deepseek-ai/cordis";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SETTLE_MS, ToursService } from "../tours/service";
@@ -19,7 +25,11 @@ beforeEach(() => {
     mark: (key) => void marked.add(key),
     subscribe: () => () => {},
   });
-  tours.declare({ key: clearKeepsAgentsTourKey, kind: "whats-new" });
+  tours.declare({
+    key: clearKeepsAgentsTourKey,
+    kind: "whats-new",
+    immediate: true,
+  });
 });
 afterEach(async () => {
   cleanup();
@@ -55,51 +65,54 @@ const cards = () =>
 it("shows on one composer at a time, and a clear in another doesn't move or hide it", async () => {
   const view = render(both(0, 0));
   view.rerender(both(1, 0));
-  await pass(SETTLE_MS);
+  await pass(0);
   expect(cards()).toBe(1);
   view.rerender(both(1, 1));
-  expect(cards()).toBe(1);
-  // The other composer's own wait runs out, and it closes nothing.
   await pass(SETTLE_MS * 3);
   expect(cards()).toBe(1);
   // Once the first composer goes, a clear in the other can show it.
   view.rerender(both(null, 1));
+  await pass(SETTLE_MS * 3);
   expect(cards()).toBe(0);
   view.rerender(both(null, 2));
   await pass(0);
   expect(cards()).toBe(1);
 });
 
-it("never opens over an open mention list, and waits for a later clear", async () => {
-  const view = render(both(0, 0));
-  const list = document.createElement("div");
-  list.setAttribute("role", "listbox");
-  list.setAttribute("aria-label", "Mention suggestions");
-  document.body.append(list);
-  view.rerender(both(1, 0));
-  await pass(SETTLE_MS * 2);
-  expect(cards()).toBe(0);
-  list.remove();
-  await pass(SETTLE_MS * 2);
-  expect(cards()).toBe(0);
-  view.rerender(both(2, 0));
+it("shows at once over a tour that's open, which comes back once it's answered", async () => {
+  const other = "buzz.test/other";
+  tours.declare({ key: other, kind: "whats-new" });
+  tours.request(other);
   await pass(SETTLE_MS);
+  expect(tours.current()).toBe(other);
+  const view = render(both(0, 0));
+  view.rerender(both(1, 0));
+  await pass(0);
   expect(cards()).toBe(1);
+  fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
+  expect(cards()).toBe(0);
+  expect(tours.current()).toBe(other);
 });
 
-it("stops asking soon after a clear that got no turn, and asks again on the next", async () => {
-  const other = "buzz.test/other";
-  tours.declare({ key: other, kind: "whats-new", priority: 1 });
-  const withdraw = tours.request(other);
+it("never shows again once it's answered", async () => {
   const view = render(both(0, 0));
   view.rerender(both(1, 0));
-  await pass(SETTLE_MS * 2);
-  expect(tours.current()).toBe(other);
-  withdraw();
-  // The next day, with the message still cleared, it doesn't open by itself.
+  await pass(0);
+  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  view.rerender(both(2, 1));
   await pass(24 * 60 * 60 * 1000);
   expect(cards()).toBe(0);
-  view.rerender(both(2, 0));
-  await pass(SETTLE_MS);
+});
+
+it("waits behind a modal that's open, then shows", async () => {
+  const modal = document.createElement("div");
+  modal.setAttribute("aria-modal", "true");
+  document.body.append(modal);
+  const view = render(both(0, 0));
+  view.rerender(both(1, 0));
+  await pass(0);
+  expect(cards()).toBe(0);
+  modal.remove();
+  await pass(0);
   expect(cards()).toBe(1);
 });

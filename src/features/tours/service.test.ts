@@ -286,6 +286,90 @@ describe("a tour with a last day", () => {
   });
 });
 
+describe("an immediate tour", () => {
+  const reply: TourDeclaration = {
+    key: "buzz.composer/reply",
+    kind: "whats-new",
+    immediate: true,
+  };
+  const start = (seen = seenFor(), tour = reply, created?: string) => {
+    const { tours } = launch(seen.seen, created);
+    tours.declare(tour);
+    return { tours, marked: seen.marked };
+  };
+
+  it("shows as it asks, even once another has had the day's turn", () => {
+    const { tours } = start();
+    tours.request(sidebar.key);
+    vi.advanceTimersByTime(1_000);
+    tours.end(sidebar.key);
+    tours.request(reply.key);
+    expect(tours.current()).toBe(reply.key);
+  });
+
+  it("leaves the day's turn for a tour that takes one", () => {
+    const { tours, marked } = start();
+    tours.request(reply.key);
+    vi.advanceTimersByTime(60_000);
+    expect([...marked]).toEqual([]);
+    tours.end(reply.key);
+    tours.request(sidebar.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBe(sidebar.key);
+  });
+
+  it.each(["answered", "withdrawn"])(
+    "puts an open tour aside until it's %s",
+    (how) => {
+      const { tours } = start();
+      tours.request(sidebar.key);
+      vi.advanceTimersByTime(1_000);
+      expect(tours.current()).toBe(sidebar.key);
+      const changes = vi.fn();
+      tours.subscribe(changes);
+      const stop = tours.request(reply.key);
+      expect(tours.current()).toBe(reply.key);
+      if (how === "answered") tours.end(reply.key);
+      stop();
+      expect(tours.current()).toBe(sidebar.key);
+      expect(changes).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("brings back an open tour whose last day passed while it was aside", () => {
+    day(9, 23);
+    const { tours } = start();
+    const ending = { ...sidebar, key: "buzz.test/end", lastDay: "2026-12-09" };
+    tours.declare(ending);
+    tours.request(ending.key);
+    vi.advanceTimersByTime(1_000);
+    tours.request(reply.key);
+    vi.advanceTimersByTime(24 * 3_600_000);
+    expect(tours.current()).toBe(reply.key);
+    tours.end(reply.key);
+    expect(tours.current()).toBe(ending.key);
+  });
+
+  it("isn't moved by another immediate tour", () => {
+    const { tours } = start();
+    const second = { ...reply, key: "buzz.composer/second" };
+    tours.declare(second);
+    tours.request(second.key);
+    tours.request(reply.key);
+    expect(tours.current()).toBe(second.key);
+  });
+
+  it("doesn't show after its last day, or for someone new to Buzz", () => {
+    day(10);
+    const late = start(undefined, { ...reply, lastDay: "2026-12-09" }).tours;
+    late.request(reply.key);
+    expect(late.current()).toBeUndefined();
+    const fresh = start(undefined, reply, "alice").tours;
+    fresh.request(reply.key);
+    expect(fresh.current()).toBeUndefined();
+  });
+});
+
 it("turns the day over at 4:00 on the clock when clocks spring forward", () => {
   // 2026-03-08 is spring-forward day in New York.
   vi.stubEnv("TZ", "America/New_York");
