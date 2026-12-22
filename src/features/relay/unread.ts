@@ -420,6 +420,8 @@ const REPAIR_OVERLAP = LIVE_RESUME_LAG;
 const REPAIR_LIMIT = 500;
 const MESSAGES_LIMIT = 200;
 const MESSAGES_MAX = 500;
+const DELETION_EVENTS = 1024;
+const DELETION_BYTES = 1024 * 1024;
 /** Retained evidence bounds. A full window drops its oldest rows down to the
  * low-water marks, so eviction runs once per quarter-window of arrivals. */
 const EVIDENCE_EVENTS = 4096;
@@ -3836,13 +3838,41 @@ export function createUnread({
    * target it does not hold, but a read sent before the deletion, or answered
    * by a lagging replica, can still return that target. */
   const sentDeletions = new Map<string, RelayEvent>();
+  const deletionsByTarget = new Map<string, Set<string>>();
+  let deletionBytes = 0;
   function rememberDeletions(sent: readonly RelayEvent[]) {
-    for (const event of sent)
-      if (event.kind === 5 || event.kind === 9005)
-        sentDeletions.set(event.id, event);
-    for (const id of sentDeletions.keys()) {
-      if (sentDeletions.size <= 1024) break;
-      sentDeletions.delete(id);
+    for (const event of sent) {
+      if (event.kind !== 5 && event.kind !== 9005) continue;
+      if (sentDeletions.has(event.id)) continue;
+      if (!event.tags.some(([name, id]) => name === "e" && id)) continue;
+      const size = eventBytes(event);
+      if (size > DELETION_BYTES) continue;
+      sentDeletions.set(event.id, event);
+      deletionBytes += size;
+      for (const [name, id] of event.tags) {
+        if (name !== "e" || !id) continue;
+        let ids = deletionsByTarget.get(id);
+        if (!ids) {
+          ids = new Set();
+          deletionsByTarget.set(id, ids);
+        }
+        ids.add(event.id);
+      }
+      for (const oldest of sentDeletions.values()) {
+        if (
+          sentDeletions.size <= DELETION_EVENTS &&
+          deletionBytes <= DELETION_BYTES
+        )
+          break;
+        sentDeletions.delete(oldest.id);
+        deletionBytes -= eventBytes(oldest);
+        for (const [name, id] of oldest.tags) {
+          if (name !== "e" || !id) continue;
+          const ids = deletionsByTarget.get(id);
+          ids?.delete(oldest.id);
+          if (!ids?.size) deletionsByTarget.delete(id);
+        }
+      }
     }
   }
   function accept(received: readonly RelayEvent[]) {
@@ -3852,17 +3882,18 @@ export function createUnread({
       allowed,
       (id) => incoming.get(id) ?? events.get(id),
     );
-    const batch = [
-      ...received,
-      ...[...sentDeletions.values()].filter(
-        (event) =>
-          !incoming.has(event.id) &&
-          event.tags.some(
-            ([name, id]) => name === "e" && id && incoming.has(id),
-          ) &&
-          visible(event),
-      ),
-    ];
+    const batch = [...received];
+    const seen = new Set<string>();
+    for (const target of incoming.keys()) {
+      const ids = deletionsByTarget.get(target);
+      if (!ids) continue;
+      for (const id of ids) {
+        if (incoming.has(id) || events.has(id) || seen.has(id)) continue;
+        seen.add(id);
+        const deletion = sentDeletions.get(id);
+        if (deletion && visible(deletion)) batch.push(deletion);
+      }
+    }
     retract(batch);
     const changed = new Set<string>();
     const owners = channelOwnership((id) => incoming.get(id) ?? events.get(id));

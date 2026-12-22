@@ -441,7 +441,9 @@ it.each([5, 9005])(
       });
     h.query.mockImplementation(async (filters) => {
       if (!filters[0]?.kinds?.includes(9)) return [];
-      h.emit([deletion(h.alice, [deletedMidRead.id])]);
+      const valid = deletion(h.alice, [deletedMidRead.id]);
+      const invalid = deletion(h.viewer, [deletedMidRead.id]);
+      h.emit(kind === 5 ? [valid, invalid] : [invalid, valid]);
       return [row, deletedMidRead];
     });
     await h.session.unread.ensure();
