@@ -1623,6 +1623,13 @@ function Composer({
   // turn.
   const [keptClears, setKeptClears] = useState(0);
   const clearedTo = useRef<string | undefined>(undefined);
+  // Which new message this composer holds, counted as each is sent or another
+  // draft takes its place. Editing sets it aside and brings back the same one.
+  const messageNumber = useRef(0);
+  const startNextMessage = () => {
+    messageNumber.current++;
+    clearedTo.current = undefined;
+  };
   const outside = useOutsideMentions({
     session,
     channelId,
@@ -2419,6 +2426,7 @@ function Composer({
     savedCursor.current = draftRetirementCursor(scope, draftKey);
     dirty.current = false;
     edited.current = false;
+    startNextMessage();
     valueRef.current = next;
     updateDraft(next);
     input.current?.reset(next);
@@ -3261,19 +3269,25 @@ function Composer({
   /** The card's answer. The old way clears agents with the text again, and
    * takes the agents of the clear that asked off this message too, unless
    * the person has typed since. Undo brings both back without touching what
-   * they typed. */
+   * they typed; once that message is sent, or while another is being edited,
+   * it brings back only the setting. */
   function answerClearTour(answer: "keep" | "old") {
     if (answer === "keep") return;
     setKeepAgentsPreference(false);
     const now = valueRef.current;
+    const from = messageNumber.current;
     const removed =
-      clearedTo.current === JSON.stringify(now) ? now.recipients : [];
+      !beforeEdit.current && clearedTo.current === JSON.stringify(now)
+        ? now.recipients
+        : [];
     if (removed.length) input.current?.replaceRecipients([]);
     notice.show("Back to the old way.", "info", {
       label: "Undo",
       done: "Your agents stay tagged again.",
       onClick: () => {
         setKeepAgentsPreference(true);
+        // Read live: the toast outlives the render it was shown from.
+        if (beforeEdit.current || messageNumber.current !== from) return;
         for (const { pubkey, name, explicit, agent } of removed) {
           if (valueRef.current.recipients.some((tag) => tag.pubkey === pubkey))
             continue;
@@ -4180,6 +4194,7 @@ function Composer({
     const recovering = !submission && recoveryFor(session).get(recoveryKey);
     if (recovering) {
       setAccepted(recovering);
+      startNextMessage();
       valueRef.current = recovering.next;
       updateDraft(recovering.next);
       input.current?.reset(recovering.next);
@@ -4299,6 +4314,7 @@ function Composer({
               return;
             }
             const next = mentionDraft("");
+            startNextMessage();
             saveDraft(next);
             completion.invalidate();
             caret.current = undefined;
@@ -5111,7 +5127,8 @@ function Composer({
       // addresses no one is tagged for it again.
       autoTagged.current =
         pluginDefault && !followUp.recipients.length ? undefined : draftKey;
-      clearedTo.current = undefined;
+      // Sending a scheduled edit brings back the message set aside for it.
+      if (!replaced) startNextMessage();
       adoptPrefill(followUp);
       if (id) onSend?.(id);
       if (replaced) {

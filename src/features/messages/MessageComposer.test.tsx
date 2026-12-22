@@ -24117,6 +24117,89 @@ describe("the card about clearing keeping agents", () => {
     expect(h.input().value.replace(/\s+/g, " ")).toBe("@Honey typed since");
   });
 
+  const undo = async () => {
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    await screen.findByText("Your agents stay tagged again.");
+    expect(keepAgentsPreference()).toBe(true);
+  };
+
+  it("Undo leaves a sent message being edited alone", async () => {
+    harnessTours = fakeTours().tours;
+    const h = mount({}, undefined, second.pubkey);
+    h.setProfiles(honeyAgent);
+    h.setRows([editableMessage({ authorId: second.pubkey })]);
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("hello");
+    });
+    await clear(h);
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+    expect(h.input()).toHaveValue("Original message");
+    await undo();
+    expect(h.input()).toHaveValue("Original message");
+  });
+
+  it("Undo leaves a scheduled message being edited alone", async () => {
+    const h = mountWith(fakeTours().tours);
+    await clear(h);
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    const at = Math.floor(Date.now() / 1000) + 3600;
+    act(() =>
+      requestScheduledEdit({
+        id: "a".repeat(32),
+        eventId: "e",
+        createdAt: at - 3600,
+        generation: 1,
+        state: "pending",
+        sendAt: at,
+        channelId: "channel",
+        message: {
+          id: "m",
+          pubkey: "p",
+          created_at: at,
+          kind: 9,
+          tags: [["h", "channel"]],
+          content: "Later",
+        },
+      }),
+    );
+    expect(h.input()).toHaveValue("Later");
+    await undo();
+    expect(h.input()).toHaveValue("Later");
+  });
+
+  it("Undo after canceling an edit still tags the message the agents left", async () => {
+    harnessTours = fakeTours().tours;
+    const h = mount({}, undefined, second.pubkey);
+    h.setProfiles(honeyAgent);
+    h.setRows([editableMessage({ authorId: second.pubkey })]);
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("hello");
+    });
+    await clear(h);
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+    expect(h.input()).toHaveValue("Original message");
+    fireEvent.keyDown(h.input(), { key: "Escape" });
+    await undo();
+    expect(h.input()).toHaveValue("@Honey ");
+  });
+
+  it("Undo after sending leaves the next message alone", async () => {
+    const h = mountWith(fakeTours().tours);
+    await clear(h);
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    act(() => h.commands().insertText("sent without agents"));
+    h.submit();
+    expect(h.messages.send).toHaveBeenCalledOnce();
+    act(() => h.commands().insertText("next message"));
+    expect(h.input()).toHaveValue("next message");
+    await undo();
+    expect(h.input()).toHaveValue("next message");
+  });
+
   it("with the setting off, a clear takes the agents too and the card never asks", async () => {
     setKeepAgentsPreference(false);
     const t = fakeTours();
