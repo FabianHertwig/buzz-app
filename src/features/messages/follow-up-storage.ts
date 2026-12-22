@@ -12,6 +12,7 @@ import {
 import type { MentionPicks } from "../relay/messages";
 import type { ComposerToken } from "./composer-token";
 import { savedTokens, tokensTextDigest } from "./message-tokens";
+import { teamMentionTags, type TeamMention } from "../relay/team-mentions";
 
 export type FollowUpMessage = {
   channelId: string;

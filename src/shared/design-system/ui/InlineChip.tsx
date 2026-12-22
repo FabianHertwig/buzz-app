@@ -90,7 +90,7 @@ export function InlineChipFrame({
 }
 
 /**
- * A reference to a person, agent, channel, message, or link, shown inline in a
+ * A reference to a person, agent, group, channel, message, or link, shown inline in a
  * sentence. A resolved chip composes PreviewCard; `onActivate` is reserved for
  * a surface that owns an explicit persistent view.
  */
@@ -201,7 +201,7 @@ export function InlineChip({
       {face.label}
     </>
   );
-  const trailing = qualifier ? (
+  const trailing = qualifier?.text ? (
     <span
       className="inline-chip-qualifier"
       data-reveal={qualifier.reveal || undefined}

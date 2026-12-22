@@ -13,6 +13,8 @@ import {
   tokensTextDigest,
 } from "./message-tokens";
 import { pluginChip } from "./ComposerPluginChip";
+import { TEAM_MENTION_TAG } from "../relay/team-mentions";
+import type { HostCompletionResult } from "../conversation/completion";
 import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "../conversation/service";
@@ -369,7 +371,7 @@ it("a team pick is one chip even when a member's name starts it, and the sent me
   ).toHaveTextContent(/^@Honey Crew$/);
   let signed: string[][] = [];
   h.messages.send.mockImplementation(() => {
-    signed = signedMessageTokenTags();
+    signed = signedMessageTokenTags("");
     return "channel-id";
   });
   h.submit();

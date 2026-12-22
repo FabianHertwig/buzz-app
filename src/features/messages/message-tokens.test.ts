@@ -14,6 +14,7 @@ import {
   tokensTextDigest,
 } from "./message-tokens";
 import { scanMarkdown } from "../relay/message-content";
+import { teamMentionTags } from "../relay/team-mentions";
 import {
   composerChips,
   composerSchema,
@@ -346,4 +347,19 @@ it("signs a draft's text chips, then its row's plugin chips, each once", () => {
   // Two owners may use the same id.
   const other = { ...plan, owner: "example/other" };
   expect(distinctTokens([plan, other])).toEqual([plan, other]);
+});
+
+it("signs a send's chips, bound to its text, beside its team tags, and a team alone without a binding", () => {
+  const crew = { name: "Crew", members: ["a".repeat(64)] };
+  const content = "Use /notes @Crew";
+  expect(
+    signMessageTokens([folder], () => signedMessageTokenTags(content), [crew]),
+  ).toEqual([
+    ...messageTokenTags([folder]),
+    [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)],
+    ...teamMentionTags([crew]),
+  ]);
+  expect(
+    signMessageTokens([], () => signedMessageTokenTags(content), [crew]),
+  ).toEqual(teamMentionTags([crew]));
 });

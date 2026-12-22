@@ -38,8 +38,6 @@ import {
   type AttachmentDraft,
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
-import { TOO_OLD_TO_RETRY, tooOldToRetry } from "../messages/delivery";
-import { signMessageTokens } from "../messages/message-tokens";
 import {
   draftTeams,
   hasDraftContent,
@@ -734,28 +732,31 @@ export function NewMessage({
         );
         controller.signal.throwIfAborted();
         validateAgents();
-        const messageId = signMessageTokens(draftTokens(draft), () =>
-          sendWithOwnerMentions(
-            session,
-            explicitRecipientIds?.filter((key) => members.has(key)),
-            () =>
-              session.messages.send(
-                id,
-                content,
-                mentions,
-                uploaded,
-                {
-                  key: recoveryKey,
-                  value: JSON.stringify({
-                    people: recipients.map(recipientView),
-                    draft,
-                    ...(workspace ? { workspace } : {}),
-                    ...(starred ? { starred } : {}),
-                  }),
-                },
-                references,
-              ),
-          ),
+        const messageId = sendWithOwnerMentions(
+          session,
+          explicitRecipientIds?.filter((key) => members.has(key)),
+          () =>
+            signMessageTokens(
+              draftTokens(draft),
+              () =>
+                session.messages.send(
+                  id,
+                  content,
+                  mentions,
+                  uploaded,
+                  {
+                    key: recoveryKey,
+                    value: JSON.stringify({
+                      people: recipients.map(recipientView),
+                      draft,
+                      ...(workspace ? { workspace } : {}),
+                      ...(starred ? { starred } : {}),
+                    }),
+                  },
+                  references,
+                ),
+              draftTeams(draft),
+            ),
         );
         current = {
           id: messageId,

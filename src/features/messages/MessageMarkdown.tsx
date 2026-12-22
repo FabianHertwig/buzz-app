@@ -107,11 +107,7 @@ type MarkdownNode = {
   };
 };
 
-type InlinePart = {
-  text: string;
-  target?: string | undefined;
-  literal?: boolean;
-};
+type InlinePart = TeamPart & { literal?: boolean };
 export type ProtectedContent = {
   content: string;
   prefix: string;
@@ -190,11 +186,14 @@ export function protectInlineContent(
     return `${start}${parts.length - 1}${end}`;
   };
   let offset = 0;
-  const content = renderedProfileMentionParts(row, profiles, agents, prepared)
+  const content = collapseTeams(
+    renderedProfileMentionParts(row, profiles, agents, prepared),
+    row,
+  )
     .map((segment) => {
       const start = offset;
       offset += segment.text.length;
-      if (segment.target) return token(segment);
+      if (segment.target || segment.team) return token(segment);
       let partOffset = start;
       return messageParts(segment.text)
         .map((part) => {
@@ -489,7 +488,7 @@ function remarkInlineContent(protectedContent: ProtectedContent) {
         )) {
           plain += child.value.slice(end, match.index);
           const part = protectedContent.parts[Number(match[1])];
-          if (part?.target || part?.literal) {
+          if (part?.target || part?.team || part?.literal) {
             if (plain) parts.push({ text: plain });
             parts.push(part);
             plain = "";
@@ -508,6 +507,18 @@ function remarkInlineContent(protectedContent: ProtectedContent) {
               "data-inline-text": part.text,
               ...(part.literal ? { "data-literal-text": "true" } : {}),
               ...(part.target ? { "data-profile-target": part.target } : {}),
+              ...(part.team
+                ? {
+                    "data-team-mention": part.team.name,
+                    "data-buzz-team": copiedTeam(
+                      part.team.members.map((pubkey) => ({
+                        pubkey,
+                        name: part.names?.[pubkey] ?? "",
+                      })),
+                      part.team.name,
+                    ),
+                  }
+                : {}),
             },
           },
         }));
@@ -882,6 +893,47 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
           "data-buzz-team"?: unknown;
           "data-literal-text"?: unknown;
         };
+        const team =
+          typeof teamName === "string"
+            ? row.teamMentions?.find((item) => item.name === teamName)
+            : undefined;
+        if (team && typeof copied === "string") {
+          const unnotified = team.members.filter((key) =>
+            namedWithoutNotifying(row, key),
+          );
+          const reference = unnotified.length === team.members.length;
+          return interactive && !previewLink ? (
+            <TeamPeek
+              key={`${scope}:${session?.viewer}`}
+              trigger={
+                <TeamMentionChip
+                  name={team.name}
+                  copied={copied}
+                  unnotified={unnotified}
+                  reference={reference}
+                />
+              }
+              name={team.name}
+              members={team.members}
+              unnotified={unnotified}
+              session={session && fullSession(session)}
+              channelId={row.channelId}
+              resolveName={(pubkey, fallback) => {
+                const name = profiles?.get(pubkey)?.name ?? fallback;
+                return resolveName?.(pubkey, name) ?? name;
+              }}
+              onOpen={onOpenLink}
+            />
+          ) : (
+            <TeamMentionChip
+              name={team.name}
+              copied={copied}
+              unnotified={unnotified}
+              reference={reference}
+              interactive={false}
+            />
+          );
+        }
         const profile = renderProfile(text, target, true);
         if (profile) return profile;
         return typeof text === "string" ? (

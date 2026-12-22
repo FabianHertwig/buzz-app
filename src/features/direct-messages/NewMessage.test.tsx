@@ -49,7 +49,6 @@ import { keypair, profile, signed } from "../relay/testing";
 import { eventDto } from "../relay/events";
 import { NewMessage } from "./NewMessage";
 import { readView, writeView } from "../../shared/view-state";
-import { signedMessageTokenTags } from "../messages/message-tokens";
 import { QUIET_LIMIT } from "../messages/quiet-mentions";
 import { mentionDraft } from "../messages/mention-draft";
 import {
@@ -1341,7 +1340,7 @@ it("sends a team picked in New message as its members' names and one tag", async
   let signed: string[][] = [];
   const deliver = t.messages.send.getMockImplementation();
   t.messages.send.mockImplementation((...args) => {
-    signed = signedMessageTokenTags();
+    signed = signedMessageTokenTags("");
     return deliver?.(...args) ?? "";
   });
   t.mount(undefined, first.pubkey);

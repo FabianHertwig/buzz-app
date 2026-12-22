@@ -8,6 +8,7 @@ import {
 } from "./composer-token";
 import type { MentionDraft } from "./mention-draft";
 import { byteSize, OUTBOX_INPUT_MAX_BYTES } from "../relay/budget";
+import { teamMentionTags, type TeamMention } from "../relay/team-mentions";
 
 /** A message's chips, signed by the author's own composer. Readers trust them
  * only as far as they trust that author. */
@@ -120,9 +121,15 @@ export function withoutChipContext(
   });
 }
 
+const unsigned = { tokens: [], teams: [] } as const;
 // Undefined outside `signMessageTokens`: an edit made then keeps the
 // message's current chips.
-let signing: readonly ComposerToken[] | undefined;
+let signing:
+  | Readonly<{
+      tokens: readonly ComposerToken[];
+      teams: readonly TeamMention[];
+    }>
+  | undefined;
 /** Host composers and `ctx.conversation.publish` only: the first message
  * `send` or `reply` that `publish` makes synchronously carries these chips,
  * and a tag for each of `teams`. A send made while it is queued, such as by
@@ -140,15 +147,20 @@ export function signMessageTokens<T>(
     signing = previous;
   }
 }
-/** The tags for the chips `signMessageTokens` is publishing, if any, bound to
- * the message's final text. The first caller takes them. */
+/** The tags for the chips and teams `signMessageTokens` is publishing, if
+ * any, the chips bound to the message's final text. The first caller takes
+ * them. */
 export function signedMessageTokenTags(content: string) {
-  const tokens = signing ?? [];
-  if (signing) signing = [];
+  const { tokens, teams } = signing ?? unsigned;
+  if (signing) signing = unsigned;
   const tags = messageTokenTags(tokens);
-  return tags.length
-    ? [...tags, [MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)]]
-    : tags;
+  return [
+    ...tags,
+    ...(tags.length
+      ? [[MESSAGE_TOKENS_TEXT_TAG, tokensTextDigest(content)]]
+      : []),
+    ...teamMentionTags(teams),
+  ];
 }
 
 /** Whether a message's chips still describe its text: no binding, from

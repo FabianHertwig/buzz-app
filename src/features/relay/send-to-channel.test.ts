@@ -670,6 +670,23 @@ it("an edit keeps each linked copy's own chips, and gives the composer's only to
     [copy.id]: bound([notes], "Just text"),
     [reply.id]: [],
   });
+  // An edit carries no team tags, even when the composer signs teams.
+  before = outbox.snapshot().length;
+  signMessageTokens(
+    [notes],
+    () => messages.edit(copy.id, "See the Notes @Crew", copy.id),
+    [{ name: "Crew", members: ["a".repeat(64)] }],
+  );
+  expect(
+    outbox
+      .snapshot()
+      .slice(before)
+      .flatMap((entry) => entry.event.tags)
+      .filter(([name]) => name === "buzz:team"),
+  ).toEqual([]);
+  expect(chipsOf(before)[copy.id]).toEqual(
+    bound([notes], "See the Notes @Crew"),
+  );
 });
 it("keeps the chips the message shows, never those of an edit its author deleted", async () => {
   const { messages, outbox, events } = linkedSetup();

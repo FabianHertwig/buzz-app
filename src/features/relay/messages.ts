@@ -36,7 +36,7 @@ import { canClaimThreadTitle } from "../messages/thread-title-line";
 import type { AgentInvocationIntent } from "../agents/session-admission";
 import { PIN_KIND, UNPIN_KIND } from "./pins";
 import type { RelaySession } from "./session";
-import { teamMentionTags } from "./team-mentions";
+import { TEAM_MENTION_TAG, teamMentionTags } from "./team-mentions";
 
 /** The agent service binds its active matcher to each live relay session. */
 export const replyInvocationIntents = new WeakMap<
@@ -345,8 +345,11 @@ export function createMessages(
       throw new Error("Reload the message before editing its attachments.");
     // The chips the composer signs go on the edited message; taken now, so
     // no later send takes them.
+    // An edit carries no team tags: an edited row shows its names as text.
     const composed = composerSigning()
-      ? signedMessageTokenTags(text(content))
+      ? signedMessageTokenTags(text(content)).filter(
+          ([name]) => name !== TEAM_MENTION_TAG,
+        )
       : undefined;
     // Every other edit keeps each target's current chips, as its row shows
     // them, bound to the new text: a sent-to-channel copy keeps its own.

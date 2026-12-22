@@ -17,7 +17,7 @@ const held = (teams: readonly unknown[]): OutgoingMessage => ({
 it("publishes a held message's teams, and refuses one it can't read rather than drop it", async () => {
   let signed: string[][] = [];
   const send = vi.fn(() => {
-    signed = signedMessageTokenTags();
+    signed = signedMessageTokenTags("");
     return "id";
   });
   const session = { messages: { send } } as unknown as RelaySession;

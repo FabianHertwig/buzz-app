@@ -1,6 +1,8 @@
 import { forwardReference, type ForwardReference } from "./forward-clipboard";
 import { canonicalChatCard } from "./chat-cards";
 import { composerToken, type ComposerToken } from "./composer-token";
+import { chipLabel } from "./composer-token";
+import type { TeamMention } from "../relay/team-mentions";
 import {
   projectComposerDocument,
   readComposerDocument,
