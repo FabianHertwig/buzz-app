@@ -3,7 +3,7 @@ use wry::{WebView, WebViewBuilder};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{cell::RefCell, ffi::c_void};
+    use std::{cell::RefCell, ffi::c_void, sync::OnceLock};
 
     use block2::Block;
     use objc2::{
@@ -13,13 +13,13 @@ mod macos {
         sel, DefinedClass, MainThreadOnly,
     };
     use objc2_foundation::{
-        MainThreadMarker, NSError, NSObject, NSObjectProtocol, NSString, NSURLErrorCancelled,
-        NSURLErrorDomain, NSURLRequest, NSURL,
+        ns_string, MainThreadMarker, NSBundle, NSError, NSObject, NSObjectProtocol, NSProcessInfo,
+        NSString, NSURLErrorCancelled, NSURLErrorDomain, NSURLRequest, NSURL, NSUUID,
     };
     use objc2_web_kit::{
         WKFrameInfo, WKMediaCaptureType, WKNavigation, WKNavigationAction, WKNavigationDelegate,
         WKPermissionDecision, WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration,
-        WKWindowFeatures,
+        WKWebsiteDataStore, WKWindowFeatures,
     };
     use wry::{WebView, WebViewExtMacOS};
 
@@ -234,11 +234,50 @@ mod macos {
 
     /// Named website data stores exist from macOS 14. Earlier, Wry falls
     /// back to the default store, which the app's own webview also uses.
-    pub fn named_stores() -> bool {
-        objc2_foundation::NSProcessInfo::processInfo()
+    fn named_stores() -> bool {
+        NSProcessInfo::processInfo()
             .operatingSystemVersion()
             .majorVersion
             >= 14
+    }
+
+    /// Safari's desktop user-agent application name (`Version/<ver> Safari/605.1.15`)
+    /// for the host macOS, so websites recognize the guest's WebKit engine as Safari.
+    fn safari_user_agent() -> &'static str {
+        static APPLICATION_NAME: OnceLock<String> = OnceLock::new();
+        APPLICATION_NAME.get_or_init(|| {
+            let installed = NSBundle::bundleWithPath(ns_string!("/Applications/Safari.app"))
+                .and_then(|bundle| {
+                    bundle.objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString"))
+                })
+                .and_then(|value| value.downcast::<NSString>().ok())
+                .map(|value| value.to_string());
+            let os = NSProcessInfo::processInfo().operatingSystemVersion();
+            super::safari_application_name(installed.as_deref(), (os.majorVersion, os.minorVersion))
+        })
+    }
+
+    /// Builds the guest's `WKWebViewConfiguration` with an isolated website
+    /// data store and Safari's user-agent application name.
+    pub fn guest_configuration(
+        storage: Option<[u8; 16]>,
+    ) -> Result<Retained<WKWebViewConfiguration>, String> {
+        let marker = MainThreadMarker::new()
+            .ok_or("Browser configuration must be created on the UI thread")?;
+        let configuration = unsafe { WKWebViewConfiguration::new(marker) };
+        let store = match storage {
+            Some(identifier) if named_stores() => {
+                let identifier = NSUUID::from_bytes(identifier);
+                unsafe { WKWebsiteDataStore::dataStoreForIdentifier(&identifier, marker) }
+            }
+            _ => unsafe { WKWebsiteDataStore::nonPersistentDataStore(marker) },
+        };
+        unsafe {
+            configuration.setWebsiteDataStore(&store);
+            configuration
+                .setApplicationNameForUserAgent(Some(&NSString::from_str(safari_user_agent())));
+        }
+        Ok(configuration)
     }
 
     fn builderlab_viewer_cookie(
@@ -615,6 +654,69 @@ mod macos {
                 expiry as f64
             );
         }
+
+        #[test]
+        fn host_safari_user_agent_matches_desktop_safari_token() {
+            let token = safari_user_agent();
+            let version = token
+                .strip_prefix("Version/")
+                .and_then(|rest| rest.strip_suffix(" Safari/605.1.15"))
+                .expect("expected Version/<version> Safari/605.1.15");
+            let mut parts = version.split('.');
+            let major: u32 = parts
+                .next()
+                .and_then(|part| part.parse().ok())
+                .expect("expected numeric Safari major version");
+            assert!(major >= 14, "unexpected Safari major version: {token}");
+            assert!(
+                parts.next().is_some_and(
+                    |part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+                ),
+                "expected numeric Safari minor version: {token}"
+            );
+        }
+    }
+}
+
+/// Formats `WKWebViewConfiguration.applicationNameForUserAgent` (`Version/<ver> Safari/605.1.15`)
+/// from the installed Safari marketing version, falling back to the Safari release bundled
+/// with the host macOS version.
+#[cfg(any(target_os = "macos", test))]
+fn safari_application_name(installed: Option<&str>, os_version: (isize, isize)) -> String {
+    let version = installed
+        .and_then(normalize_safari_version)
+        .unwrap_or_else(|| fallback_safari_version(os_version));
+    format!("Version/{version} Safari/605.1.15")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn normalize_safari_version(raw: &str) -> Option<String> {
+    fn is_digits(part: &str) -> bool {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }
+
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split('.');
+    let major = parts
+        .next()
+        .filter(|&part| is_digits(part) && part.parse::<u32>().is_ok_and(|value| value > 0))?;
+    match (parts.next(), parts.next(), parts.next()) {
+        (None, None, None) => Some(format!("{major}.0")),
+        (Some(minor), None, None) if is_digits(minor) => Some(trimmed.to_owned()),
+        (Some(minor), Some(patch), None) if is_digits(minor) && is_digits(patch) => {
+            Some(trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn fallback_safari_version((major, minor): (isize, isize)) -> String {
+    let minor = minor.max(0);
+    match major {
+        26.. => format!("{major}.{minor}"),
+        11..=15 => format!("{}.{minor}", major + 3),
+        _ => "18.0".to_owned(),
     }
 }
 
@@ -798,26 +900,23 @@ pub(super) fn current_url(guest: &WebView) -> Result<Option<String>, String> {
 
 /// Keeps the guest's website storage under `storage` between sessions where
 /// the platform can hold it apart from the app's; otherwise it stays private.
+/// On macOS this also sets Safari's user-agent application name on the
+/// `WKWebViewConfiguration` before the webview is initialized.
 #[cfg(target_os = "macos")]
-pub(super) fn with_storage(
+pub(super) fn configure_guest(
     builder: WebViewBuilder<'_>,
     storage: Option<[u8; 16]>,
-) -> WebViewBuilder<'_> {
-    use wry::WebViewBuilderExtDarwin;
-    match storage {
-        Some(identifier) if macos::named_stores() => builder
-            .with_incognito(false)
-            .with_data_store_identifier(identifier),
-        _ => builder.with_incognito(true),
-    }
+) -> Result<WebViewBuilder<'_>, String> {
+    use wry::WebViewBuilderExtMacos;
+    Ok(builder.with_webview_configuration(macos::guest_configuration(storage)?))
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn with_storage(
+pub(super) fn configure_guest(
     builder: WebViewBuilder<'_>,
     _storage: Option<[u8; 16]>,
-) -> WebViewBuilder<'_> {
-    builder.with_incognito(true)
+) -> Result<WebViewBuilder<'_>, String> {
+    Ok(builder.with_incognito(true))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -937,4 +1036,64 @@ pub(super) fn install_builderlab_cookie(
     _bootstrap: &super::builderlab::Bootstrap,
 ) -> Result<tokio::sync::mpsc::Receiver<()>, String> {
     Err("Builderlab viewer sign-in is supported only on macOS".into())
+}
+
+#[cfg(test)]
+mod user_agent_tests {
+    use super::safari_application_name;
+
+    #[test]
+    fn installed_safari_version_formats_desktop_safari_application_name() {
+        for (installed, expected) in [
+            ("27.3", "Version/27.3 Safari/605.1.15"),
+            ("18.3.1", "Version/18.3.1 Safari/605.1.15"),
+            (" 26.0 \n", "Version/26.0 Safari/605.1.15"),
+            ("26", "Version/26.0 Safari/605.1.15"),
+        ] {
+            assert_eq!(
+                safari_application_name(Some(installed), (15, 0)),
+                expected,
+                "{installed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_malformed_safari_version_falls_back_to_host_macos_release() {
+        for installed in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0.0"),
+            Some("27."),
+            Some(".3"),
+            Some("27..3"),
+            Some("27.3.1.4"),
+            Some("27.3 beta"),
+            Some("27.3\r\nX-Injected: 1"),
+        ] {
+            assert_eq!(
+                safari_application_name(installed, (27, 3)),
+                "Version/27.3 Safari/605.1.15",
+                "{installed:?}"
+            );
+        }
+
+        for (os_version, expected) in [
+            ((26, 0), "Version/26.0 Safari/605.1.15"),
+            ((27, 3), "Version/27.3 Safari/605.1.15"),
+            ((15, 4), "Version/18.4 Safari/605.1.15"),
+            ((14, 6), "Version/17.6 Safari/605.1.15"),
+            ((11, 0), "Version/14.0 Safari/605.1.15"),
+            ((27, -1), "Version/27.0 Safari/605.1.15"),
+            ((10, 15), "Version/18.0 Safari/605.1.15"),
+            ((0, 0), "Version/18.0 Safari/605.1.15"),
+        ] {
+            assert_eq!(
+                safari_application_name(None, os_version),
+                expected,
+                "{os_version:?}"
+            );
+        }
+    }
 }
