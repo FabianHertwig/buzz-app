@@ -108,6 +108,7 @@ vi.mock("./MessageComposer", () => ({
       data-root={threadRootId}
       data-seed={threadSeed?.mentions.join(",")}
       data-seed-id={threadSeed?.id}
+      data-seed-stand-in={threadSeed?.standIn}
       data-channel={channelId}
       data-scope={scope}
       data-own-solo={ownSoloConversation}
@@ -2333,6 +2334,7 @@ it("seeds with the viewer's own agent in a thread only that agent wrote in, keye
   const composer = screen.getByRole("region", { name: "Composer" });
   expect(composerSeed()).toBe(agent);
   expect(composer).toHaveAttribute("data-seed-id", row.id);
+  expect(composer).toHaveAttribute("data-seed-stand-in", "true");
   // The agent's next reply must not reseed a tag the viewer removed.
   h.snapshot.replies = [
     ...h.snapshot.replies,
@@ -2340,6 +2342,14 @@ it("seeds with the viewer's own agent in a thread only that agent wrote in, keye
   ];
   h.render();
   expect(composer).toHaveAttribute("data-seed-id", row.id);
+  // The viewer's own message is a real seed.
+  h.snapshot.replies = [
+    ...h.snapshot.replies,
+    { ...row, id: "r3", authorId: viewer, createdAt: 4 },
+  ];
+  h.render();
+  expect(composer).toHaveAttribute("data-seed-id", "r3");
+  expect(composer).not.toHaveAttribute("data-seed-stand-in");
 });
 it.each([
   { case: "another author", author: "e".repeat(64) },

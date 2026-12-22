@@ -498,8 +498,11 @@ export type MessageComposerProps = {
   sourceRootId?: string | undefined;
   /** The viewer's latest message in this thread, once the thread has loaded.
    * An empty thread composer starts with the agents it notified (see
-   * seedMentions); other composers read their own channel window. */
-  threadSeed?: Pick<ChannelMessage, "id" | "mentions"> | undefined;
+   * seedMentions); other composers read their own channel window. `standIn`
+   * marks a seed that isn't the viewer's message: the only agent writing here. */
+  threadSeed?:
+    | (Pick<ChannelMessage, "id" | "mentions"> & { standIn?: true })
+    | undefined;
   replyParentId?: string | undefined;
   /** Bind a timecoded reply to the selected gallery attachment. */
   mediaTargetUrl?: string | undefined;
@@ -3590,7 +3593,7 @@ function Composer({
   const recipientSetActive = useRef(false);
   const rememberAgentHistory = useRememberAgentsPreference();
   const recipientSetRecipients = (
-    latest: Pick<ChannelMessage, "mentions"> | undefined,
+    latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
     remember: boolean,
   ) => {
     if (!recipientSet) return [];
@@ -3598,7 +3601,7 @@ function Composer({
     const admitted = admits();
     const candidates = (
       recipientSet.kind === "latest-message"
-        ? latest && remember
+        ? latest && !latest.standIn && remember
           ? seedMentions(session, latest).recipients
           : []
         : recipientSet.recipients
@@ -3919,7 +3922,9 @@ function Composer({
    * default if there is one; otherwise the latest message's agents, with
    * Remember mentioned agents on. `latest` is that message, read from the
    * window. */
-  const autoTags = (latest: Pick<ChannelMessage, "mentions"> | undefined) => {
+  const autoTags = (
+    latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
+  ) => {
     if (routing) return;
     if (recipientSet)
       return taggedKey(

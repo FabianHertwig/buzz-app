@@ -1125,7 +1125,7 @@ function ThreadMessages({
       agentChoices.identities.some(
         (choice) => choice.pubkey === root.authorId && !choice.deleting,
       )
-      ? { id: root.id, mentions: [root.authorId] }
+      ? { id: root.id, mentions: [root.authorId], standIn: true as const }
       : undefined;
   }, [
     snapshot.status,

@@ -11103,6 +11103,19 @@ it("returns a Solo draft typed under an empty set to the last tagged agents once
   expect(pillNamed("Bea")).toBeInTheDocument();
 });
 
+it("leaves a latest-message set empty in a thread only an agent wrote in, where the ordinary seed tags it", () => {
+  const h = mount({
+    threadRootId: "channel-id",
+    threadSeed: { id: "channel-id", mentions: [first.pubkey], standIn: true },
+  });
+  h.setProfiles(new Map([[first.pubkey, { name: "Ada", isAgent: true }]]));
+  expect(h.input()).toHaveValue("@Ada ");
+  h.setWorkspaceDefault({ source: "latest-message" });
+  expect(h.input()).toHaveValue("");
+  h.setWorkspaceDefault(undefined);
+  expect(h.input()).toHaveValue("@Ada ");
+});
+
 it("edits the last message with Up from an untouched recipient set, then follows later answers", () => {
   const viewer = "e".repeat(64);
   const own = editableMessage({
