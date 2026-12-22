@@ -15,8 +15,9 @@ export function draftBaseline(
   session: LabelSupport,
   chat: ChannelSummary | undefined,
 ) {
-  if (!chat || chat.channelType === "dm" || unmarkedChannel(session, chat))
-    return;
+  if (!chat || chat.channelType === "dm") return;
+  // Public here too, so text saved without readers still asks before it is sent.
+  if (unmarkedChannel(session, chat)) return "public" as const;
   if (chat.visibility === "private") return chat.readers ?? chat.members ?? [];
   // Empty means unknown, which needs confirmation before it is sent.
   return chat.visibility === "public" ? ("public" as const) : [];

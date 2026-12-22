@@ -1112,6 +1112,29 @@ it("sends in a public channel whose relay leaves it unmarked", async () => {
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
 });
 
+it("asks before sending an older draft in a channel its relay leaves unmarked", async () => {
+  writeView("scope", "draft:channel", "Older draft");
+  const h = mount();
+  const chat = { id: "channel", name: "General", channelType: "stream" };
+  const list = { status: "ready" as const, channels: [chat] };
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: {
+        ...h.session.channels,
+        list: () => list,
+        channelIdentity: () => false,
+      } as unknown as typeof h.session.channels,
+    },
+  });
+  h.remount();
+  h.submit();
+  const confirm = await screen.findByRole("button", { name: "Send anyway" });
+  expect(h.messages.send).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
 it("sends what was written for a public channel while the channel reloads", async () => {
   const h = mount();
   const chat: ChannelSummary = {
@@ -1313,6 +1336,7 @@ it("holds a private message while the chat's membership authority changes", asyn
   };
   const list = { status: "ready" as const, channels: [chat] };
   let status: "settled" | "transition" = "transition";
+  let refreshed = () => {};
   h.retarget({
     session: {
       ...h.session,
@@ -1323,7 +1347,10 @@ it("holds a private message while the chat's membership authority changes", asyn
       },
       channelWrites: {
         ...h.session.channelWrites,
-        refreshMembership: async () => chat,
+        refreshMembership: async () => {
+          refreshed();
+          return chat;
+        },
       },
     },
   });
@@ -1333,8 +1360,15 @@ it("holds a private message while the chat's membership authority changes", asyn
     await screen.findAllByText(/Can’t verify who can read this message/),
   ).not.toEqual([]);
   expect(h.messages.send).not.toHaveBeenCalled();
-  status = "settled";
+  // The new authority also lists someone else.
+  refreshed = () => {
+    status = "settled";
+    chat.members = [first.pubkey, second.pubkey];
+  };
   h.submit();
+  const confirm = await screen.findByRole("button", { name: "Send anyway" });
+  expect(h.messages.send).not.toHaveBeenCalled();
+  fireEvent.click(confirm);
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
 });
 
@@ -17287,7 +17321,9 @@ it.each([false, true])(
     expect(h.messages.send).toHaveBeenCalledOnce();
     expect(h.onSend).toHaveBeenCalledExactlyOnceWith("accepted");
     expect(retired).not.toHaveBeenCalled();
-    expect(readView("scope", "draft:channel", "")).toBe("Newer saved work");
+    expect(mentionDraft(readView("scope", "draft:channel", "")).text).toBe(
+      "Newer saved work",
+    );
     expect(h.input()).toHaveValue("Newer saved work");
   },
 );
@@ -18754,7 +18790,11 @@ it("drops the attachments mark while a row-requested edit holds pending items, a
 it("keeps chat links inline with their caption, persists them, and sends them in place", async () => {
   const link = "[Session: PR 45 fixes](buzz://channel/session-id)";
   const text = `before ${link} after`;
-  writeView("scope", "draft:channel", text);
+  writeView("scope", "draft:channel", {
+    text,
+    recipients: [],
+    privateReaders: "public",
+  });
   const h = mount();
   expect(h.input()).toHaveValue(text);
   expect(screen.queryByRole("region", { name: "Chat attachments" })).toBeNull();
@@ -18793,6 +18833,7 @@ it("restores and sends an older chat-link draft with its selected mention intact
   writeView("scope", "draft:channel", {
     text: `@Honey ${link}`,
     recipients: [{ ...first, start: 0, end: 6 }],
+    privateReaders: "public",
   });
   const h = mount();
   expect(h.input()).toHaveValue(`@Honey ${link}`);

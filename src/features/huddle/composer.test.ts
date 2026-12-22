@@ -15,7 +15,11 @@ import {
 import { createElement } from "react";
 import { MessageComposer } from "../messages/MessageComposer";
 import { composerDOMFixture, typedDraft } from "../messages/composer-testing";
-import { followupDraft, mentionDraft } from "../messages/mention-draft";
+import {
+  followupDraft,
+  mentionDraft,
+  type MentionDraft,
+} from "../messages/mention-draft";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   communityFromScope,
@@ -38,6 +42,11 @@ import { isStableArray } from "../../shared/freeze-array";
 
 composerDOMFixture();
 const cleanup: (() => void)[] = [];
+/** A saved draft that needs no confirmation in a public channel. */
+const writtenForAll = (draft: MentionDraft): MentionDraft => ({
+  ...draft,
+  privateReaders: "public",
+});
 afterEach(() => {
   cleanupReact();
   for (const fn of cleanup.splice(0).reverse()) fn();
@@ -347,14 +356,15 @@ it.each(["unchanged", "different", "re-entered"] as const)(
     ]);
     h.session.profiles = { ...h.session.profiles, snapshot: () => profiles };
     h.session.channels.get().members.push(agent.pubkey);
-    const draft = typedDraft(followupDraft([agent]));
+    const draft = writtenForAll(typedDraft(followupDraft([agent])));
     writeView(h.scope, "draft:room", draft);
     const { remote } = await h.connect();
     const sent = vi.fn();
-    const newer =
+    const newer = writtenForAll(
       peer === "re-entered"
         ? draft
-        : { text: "New work from another editor", recipients: [] };
+        : { text: "New work from another editor", recipients: [] },
+    );
     if (peer === "different")
       h.send.mockImplementationOnce(() => {
         writeView(h.scope, "draft:room", newer);
@@ -421,8 +431,8 @@ it.each(["unchanged", "different", "re-entered"] as const)(
 it("recovers a peer draft when saved storage is unreadable at Huddle acknowledgement", async () => {
   const h = harness();
   const { remote } = await h.connect();
-  writeView(h.scope, "draft:room", mentionDraft("Send this"));
-  const peerDraft = mentionDraft("Unsent peer edit");
+  writeView(h.scope, "draft:room", writtenForAll(mentionDraft("Send this")));
+  const peerDraft = writtenForAll(mentionDraft("Unsent peer edit"));
   const getItem = Storage.prototype.getItem;
   let readBlocked = false;
   const reads = vi
@@ -490,7 +500,7 @@ it("keeps a peer draft saved while a detached send prepares its files", async ()
     .spyOn(remote.attachments, "upload")
     .mockReturnValue(upload);
   const publish = vi.spyOn(remote, "sendDraft");
-  const caption = { text: "Original caption", recipients: [] };
+  const caption = writtenForAll(mentionDraft("Original caption"));
   writeView(h.scope, "draft:room", caption);
   const files = attachmentDraft(remote, `${h.scope}:draft:room`, "room");
   const prepare = vi.spyOn(files, "prepareForSend");
@@ -769,7 +779,11 @@ it("shows and refreshes model defaults in the standalone companion composer", as
     snapshot: () => new Map([[pubkey, { ...agent, isAgent: true as const }]]),
   };
   h.session.channels.get().members.push(pubkey);
-  writeView(h.scope, "draft:room", typedDraft(followupDraft([agent])));
+  writeView(
+    h.scope,
+    "draft:room",
+    writtenForAll(typedDraft(followupDraft([agent]))),
+  );
   function Companion() {
     return useHuddleComposer(h.owner.token);
   }

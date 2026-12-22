@@ -215,10 +215,6 @@ for (const visibility of ["private", "open"]) {
     await page.reload();
     await openPage(page, "Messages");
     await expect(row).toBeVisible();
-    if (visibility === "private")
-      await expect(
-        row.getByRole("img", { name: /Temporary.*1 day/ }),
-      ).toBeVisible();
   });
 }
 

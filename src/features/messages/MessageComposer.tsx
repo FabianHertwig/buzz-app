@@ -2276,8 +2276,15 @@ function Composer({
       !replacingRef.current &&
       !accepted &&
       !conflict
-    )
+    ) {
+      // Another composer's newer save is loaded instead of written over.
+      const current = viewRevision(scope, draftKey);
+      if (current !== undefined && current !== revision.current) return;
+      // Recording readers is not the user's edit.
+      const typed = edited.current;
       saveDraft(valueRef.current);
+      edited.current = typed;
+    }
   });
   const hasFiles = attachments.items.length > 0;
   // Files already here on mount belong to the restored draft.
