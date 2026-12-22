@@ -834,6 +834,35 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
     });
   });
 
+  it("keeps a scheduled message's tagged team and its members through an edit", async () => {
+    const h = makeHarness();
+    const id = "e".repeat(32);
+    const members = ["1".repeat(64), "2".repeat(64)];
+    const tagged = [
+      ...members.map((pubkey) => ["p", pubkey]),
+      ["buzz:team", "Crew", ...members],
+    ];
+    const inner = signAs(authorSk, {
+      kind: 9,
+      created_at: nowSec() + 3600,
+      content: "@Mic @Ada helo",
+      tags: [["h", "c1"], ...tagged],
+    });
+    h.storedInstructions.set(id, makeInstruction(authorSk, id, 1, inner));
+    await h.client.refresh();
+
+    await h.client.edit(id, {
+      kind: 9,
+      content: "@Mic @Ada hello",
+      tags: [["h", "c1"]],
+    });
+    const edited = h.published.at(-1);
+    if (!edited) throw new Error("Expected edited instruction");
+    const message = openScheduledInstruction(edited, authorPk)?.message;
+    expect(message?.content).toBe("@Mic @Ada hello");
+    expect(message?.tags).toEqual(expect.arrayContaining(tagged));
+  });
+
   it("keeps a scheduled message's attachments and reply parent through an edit", async () => {
     const h = makeHarness();
     const id = "f".repeat(32);

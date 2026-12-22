@@ -4,13 +4,12 @@ import { Avatar as BaseAvatar } from "@base-ui/react/avatar";
 import {
   createContext,
   useContext,
-  useEffect,
-  useState,
   type ReactNode,
   type ComponentProps,
 } from "react";
 import { useReadyImage } from "../useReadyImage";
 import { oneOf, pluginProps, str } from "../plugin-props";
+import { StillFrame, useFallbackDue, useStillFrame } from "./StillFrame";
 
 /** The host may supply artwork for recognized sources; unknown images keep normal loading. */
 export const AvatarArtworkContext = createContext<
@@ -36,12 +35,7 @@ function AvatarArtwork({
   loading: "eager" | "lazy" | undefined;
 }) {
   const { status, failing, image } = useReadyImage(src, loading);
-  const [late, setLate] = useState(false);
-  useEffect(() => {
-    if (status !== "loading") return;
-    const timer = window.setTimeout(() => setLate(true), 150);
-    return () => window.clearTimeout(timer);
-  }, [status]);
+  const fallbackDue = useFallbackDue(status, failing);
   // data-avatar-fallback: see `.buzz-avatar:has(> [data-avatar-fallback])`.
   const initial = (
     <span aria-hidden="true" data-avatar-fallback="">
@@ -57,7 +51,7 @@ function AvatarArtwork({
         alt=""
         referrerPolicy="no-referrer"
       />
-      {status === "loading" && (failing || late) ? initial : null}
+      {fallbackDue && initial}
     </>
   );
 }
@@ -74,6 +68,7 @@ export function Avatar({
   statusBadge,
   statusBadgeSize = "default",
   loading,
+  animation,
 }: {
   src?: string | null | undefined;
   alt: string;
@@ -98,9 +93,13 @@ export function Avatar({
   statusBadgeSize?: "default" | "small";
   /** Immediate visible editors may bypass lazy scheduling, never image readiness. */
   loading?: "eager" | "lazy";
+  /** One decoded play of an animated picture, shown in place of `src`, which
+   * stays mounted and returns if it fails; `ending` crossfades back to `src`. */
+  animation?: { src: string; ending: boolean } | undefined;
 }) {
   const renderArtwork = useContext(AvatarArtworkContext);
   const artwork = src ? renderArtwork?.(src) : undefined;
+  const stillFrame = useStillFrame(src);
   const initial = Array.from(fallback.trim())[0]?.toUpperCase() || "?";
   const content = fallbackContent ?? initial;
   return (
@@ -129,7 +128,18 @@ export function Avatar({
         aria-hidden={!alt || undefined}
       >
         {artwork ??
-          (src ? (
+          (src && stillFrame ? (
+            <StillFrame
+              key={src}
+              src={src}
+              loading={loading}
+              fallback={
+                <span aria-hidden="true" data-avatar-fallback="">
+                  {content}
+                </span>
+              }
+            />
+          ) : src ? (
             <AvatarArtwork
               key={src}
               src={src}
@@ -142,6 +152,15 @@ export function Avatar({
               {content}
             </span>
           ))}
+        {animation && (
+          <img
+            key={animation.src}
+            src={animation.src}
+            data-avatar-animation=""
+            data-ending={animation.ending || undefined}
+            alt=""
+          />
+        )}
       </BaseAvatar.Root>
       {statusBadge && (
         <span className="buzz-avatar-status-dot" aria-hidden="true" />

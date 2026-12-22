@@ -288,7 +288,21 @@ test("hosts accept only exact version 2 intents, without extra fields", () => {
   };
   const carriedMute = parseIntentWire(carryMute);
   expect(carriedMute && intentWire(carriedMute)).toEqual(carryMute);
+  const thread = { channel_id: channel, root_id: root };
+  const follow = {
+    type: "set_follow",
+    target: thread,
+    follow: "unfollowed",
+    at: 1796742805,
+  };
+  const followed = parseIntentWire(follow);
+  expect(followed && intentWire(followed)).toEqual(follow);
   for (const rejected of [
+    { ...follow, target },
+    { ...follow, follow: "auto" },
+    { ...follow, at: undefined },
+    { ...follow, at: 2 ** 32 },
+    { ...follow, state: "muted" },
     { type: "mark_read", target },
     { type: "mark_through", target, message_id: "short" },
     { type: "set_state", target, state: "loud" },

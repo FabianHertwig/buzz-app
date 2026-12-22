@@ -36,6 +36,7 @@ import {
 } from "../../features/messages/selected-mention-context";
 import { DraftMentionRoster } from "../../features/messages/draft-mention-roster";
 import { mentionTerminator } from "../../features/messages/mention-draft";
+import { chipLabel } from "../../features/messages/composer-token";
 import { AgentsContext } from "../../features/agents/react";
 import { avatarMedia } from "../../shared/avatar-source";
 import {
@@ -360,9 +361,12 @@ export function MentionCompletion({
         preview: (
           <TeamMentionAvatars session={session} recipients={team.recipients} />
         ),
+        // One chip for the team; a name no chip can hold stays one per agent.
         edit: team.disabled
           ? { text: `@${team.name}` }
-          : { mentions: team.recipients },
+          : chipLabel(team.name)
+            ? { mentions: team.recipients, team: team.name }
+            : { mentions: team.recipients },
       })),
     ];
     const key = JSON.stringify([

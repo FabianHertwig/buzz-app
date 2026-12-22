@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { queueTouchUp } from "./image-queue";
 import type { ReadyImage } from "./useReadyImage";
 import { watchDensity } from "./watch-density";
 
@@ -102,7 +103,11 @@ function copyOf(src: string, side: number) {
 
 /** Hosts without these keep drawing the original. */
 function canSharpen(src: string) {
-  if (typeof ResizeObserver === "undefined" || !window.createImageBitmap)
+  if (
+    typeof ResizeObserver === "undefined" ||
+    typeof IntersectionObserver === "undefined" ||
+    !window.createImageBitmap
+  )
     return false;
   return readable(src);
 }
@@ -157,9 +162,17 @@ export function useSharpImage(ready: ReadyImage) {
     const element = ref.current;
     if (status !== "loaded" || !element) return;
     if (!canSharpen(src)) return;
-    return sharpenWhileShown(element, src, (url) =>
-      setCopy(url ? { src, url } : undefined),
-    );
+    let stop: (() => void) | undefined;
+    // Most images a scroll mounts are never seen at rest; shrink only those.
+    const cancel = queueTouchUp(element, () => {
+      stop = sharpenWhileShown(element, src, (url) =>
+        setCopy(url ? { src, url } : undefined),
+      );
+    });
+    return () => {
+      cancel();
+      stop?.();
+    };
   }, [status, src, ref]);
   if (copy?.src !== src) return image;
   // Paint the copy over the original instead of loading it as the source:

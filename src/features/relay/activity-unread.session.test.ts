@@ -1,6 +1,6 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ActivityApiHost } from "./activity-api";
-import type { RelayEvent } from "./events";
+import type { ReadFilter, RelayEvent } from "./events";
 import type { LiveCallbacks, LiveProvenance } from "./live";
 import { readJournal, type ReadJournal } from "./read-state-storage";
 import { createRelaySession } from "./session";
@@ -49,7 +49,7 @@ function setup(
   viewer = keypair(),
   relayHost: {
     activityApi?: ActivityApiHost;
-    query?: () => Promise<RelayEvent[]>;
+    query?: (filters: readonly ReadFilter[]) => Promise<RelayEvent[]>;
   } = {},
   preferredMutes?: string[],
 ) {
@@ -1066,3 +1066,304 @@ it.each(["after a reconnect", "on the same connection"] as const)(
     expect(h.relayUnread()).toBe(false);
   },
 );
+
+/** A relay that lists unread conversations whose messages only a read by id
+ * returns, as when busier channels fill the newest sample. */
+/** `heldList` holds the Activity list until it resolves. */
+function behindBusyChannels(flags?: unknown, heldList?: Promise<void>) {
+  const peer = keypair();
+  const viewer = keypair();
+  const root = message(peer, CHANNEL, "a question", 10);
+  const own = message(viewer, CHANNEL, "my answer", 11, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const reply = message(peer, CHANNEL, "quiet answer", 12, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const dm = message(peer, DM, "quiet helo", 13);
+  const edit = signed(peer, {
+    kind: 40003,
+    content: "quiet hello",
+    tags: [
+      ["h", DM],
+      ["e", dm.id],
+    ],
+  });
+  const solo = message(peer, "chat", "quiet result", 14);
+  const read = message(peer, "read-dm", "already read", 15);
+  let channels: RelayEvent[] = [];
+  const byId: string[][] = [];
+  const edited: string[][] = [];
+  const relay = {
+    /** What the repair's read returns, once `heldSample` resolves. */
+    sample: [] as RelayEvent[],
+    heldSample: undefined as Promise<void> | undefined,
+    samples: 0,
+    /** Holds each read of edits until it resolves. */
+    heldEdits: undefined as Promise<void> | undefined,
+    fails: false,
+    /** Holds each read by id until it resolves. */
+    held: undefined as Promise<void> | undefined,
+    rows: [
+      conversationRow(DM, { kind: "dm", preview: dm.id }),
+      conversationRow("chat", { kind: "solo", preview: solo.id }),
+      conversationRow("read-dm", {
+        kind: "dm",
+        unread: false,
+        preview: read.id,
+      }),
+      threadRow(root.id, CHANNEL, { preview: reply.id }),
+    ],
+  };
+  const marks: unknown[] = [];
+  const host = {
+    query: async (filters: readonly ReadFilter[]) => {
+      const named = filters.flatMap((filter) =>
+        filter.ids ? [[...filter.ids]] : [],
+      );
+      byId.push(...named);
+      if (named.length) await relay.held;
+      if (filters.some((filter) => filter["#h"] && filter.include_aux)) {
+        relay.samples++;
+        await relay.heldSample;
+      }
+      const edits = filters.find((filter) => filter.kinds?.includes(40003));
+      if (edits?.["#e"]) {
+        edited.push([...edits["#e"]]);
+        await relay.heldEdits;
+        return edits["#e"].includes(dm.id) ? [edit] : [];
+      }
+      return filters.flatMap((filter) => {
+        if (filter.authors?.includes(viewer.pubkey) && filter["#e"])
+          return [own];
+        if (filter["#h"] && filter.include_aux) return relay.sample;
+        if (filter.kinds?.some((kind) => kind === 39000 || kind === 39002))
+          return channels;
+        if (!filter.ids) return [];
+        if (relay.fails) throw new Error("unavailable");
+        return [root, reply, dm, solo, read].filter((event) =>
+          filter.ids?.includes(event.id),
+        );
+      });
+    },
+    activityApi: {
+      async request(_path: string, body?: unknown) {
+        if (body !== undefined) {
+          const { intents } = body as { intents: unknown[] };
+          marks.push(...intents);
+          return Response.json(applied(intents.length));
+        }
+        await heldList;
+        return Response.json({
+          rows: relay.rows,
+          totals: totals({ dm: 1, solo: 1, thread: 1 }),
+          marker: "100.6",
+        });
+      },
+    },
+  };
+  const storage = memoryStorage(undefined, flags);
+  const h = setup(storage, "on", peer, viewer, host, []);
+  channels = Object.entries<string[]>({
+    [CHANNEL]: [],
+    [DM]: ["dm"],
+    "read-dm": ["dm"],
+    chat: ["stream", "buzz.solo"],
+  }).flatMap(([id, types]) => [
+    roster(h.relayKey, id, [viewer.pubkey], 10),
+    metadata(
+      h.relayKey,
+      id,
+      id,
+      10,
+      types.map((type) => ["t", type]),
+    ),
+  ]);
+  h.receive(channels);
+  return {
+    ...h,
+    ...{ root, reply, dm, solo, byId, edited, marks, upstream: relay },
+    unread: () => h.session.unread.inbox().items.filter(hasUnread),
+  };
+}
+
+it("Activity lists unread conversations whose messages the newest sample missed, and reads them", async () => {
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  const thread = { kind: "thread", channelId: CHANNEL, rootId: h.root.id };
+  await h.session.unread.ensure();
+  await vi.waitFor(() =>
+    expect(h.unread()).toMatchObject([
+      { channelId: "chat", preview: "quiet result" },
+      { channelId: DM, preview: "quiet hello" },
+      { target: thread, preview: "quiet answer" },
+    ]),
+  );
+  // One read, and nothing for the row the relay lists read.
+  const missed = [h.root, h.reply, h.dm, h.solo].map(({ id }) => id).sort();
+  expect(h.byId.map((ids) => [...ids].sort())).toEqual([missed]);
+
+  const [chat, , reply] = h.unread();
+  if (!chat || !reply) throw new Error("not listed");
+  await h.session.unread.markReadThrough(reply.readThrough);
+  await h.session.unread.markTimelineRead("chat", chat.messageIds);
+  await h.session.unread.prepareChannelRead(DM)();
+  expect(h.unread()).toEqual([]);
+  await vi.waitFor(() =>
+    expect(h.marks).toEqual(
+      expect.arrayContaining(
+        [
+          [{ channel_id: CHANNEL, root_id: h.root.id }, h.reply.id],
+          [{ channel_id: "chat" }, h.solo.id],
+          [{ channel_id: DM }, h.dm.id],
+        ].map(([target, message_id]) => ({
+          type: "mark_through",
+          target,
+          message_id,
+        })),
+      ),
+    ),
+  );
+});
+
+it("missed messages are read once carryover finishes, and again only after a list read or repair", async () => {
+  vi.useFakeTimers();
+  const h = behindBusyChannels();
+  h.upstream.fails = true;
+  await h.session.unread.ensure();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.byId).toHaveLength(0);
+  // Carryover waits for these, and has nothing to carry.
+  h.session.channels.ensureList();
+  await h.session.sidebarPreferences.ensure();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.byId).toHaveLength(1);
+
+  h.upstream.fails = false;
+  // A reply's thread lookup is evidence too, but not a repair.
+  h.receive([
+    message(h.peer, CHANNEL, "live", 20, [["e", hex("d"), "", "reply"]]),
+  ]);
+  h.unread();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.byId.filter((ids) => ids.includes(h.dm.id))).toHaveLength(1);
+  expect(h.unread()).toEqual([]);
+
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(15_000);
+  await vi.waitFor(() => expect(h.unread()).toHaveLength(3));
+});
+
+it("missed messages are read one pass at a time, and only new ones until the next repair", async () => {
+  vi.useFakeTimers();
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  // Your message from another device, in an unread conversation, has the list
+  // read again.
+  const listRead = async (at: number) => {
+    h.receive([message(h.viewer, "chat", "sent elsewhere", at)], {
+      phase: "live",
+      channelId: "chat",
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+  };
+  let release = () => {};
+  const hold = () => {
+    h.upstream.held = new Promise((resolve) => {
+      release = resolve;
+    });
+  };
+  hold();
+  await h.session.unread.ensure();
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.byId).toHaveLength(1);
+
+  // The relay lists a thread whose root it no longer has.
+  const gone = hex("e");
+  h.upstream.rows.push(threadRow(gone, CHANNEL, { preview: h.reply.id }));
+  await listRead(20);
+  expect(h.byId).toHaveLength(1);
+  release();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId.slice(1)).toEqual([[gone]]);
+  await listRead(21);
+  expect(h.byId).toHaveLength(2);
+
+  hold();
+  await h.session.unread.refresh();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId.slice(2)).toEqual([[gone]]);
+  // A repair during a read asks again after it.
+  await h.session.unread.refresh();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId).toHaveLength(3);
+  release();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId.slice(3)).toEqual([[gone]]);
+});
+
+it("edits give way to message reads, and are not read after a repair that evicts", async () => {
+  let releaseList = () => {};
+  const list = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+  const h = behindBusyChannels(CARRIED_FLAGS, list);
+  const found = message(h.peer, CHANNEL, "in the sample", 16);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+  let releaseIds = () => {};
+  let releaseSample = () => {};
+  h.upstream.sample = [found];
+  h.upstream.heldEdits = new Promise(() => {});
+  h.upstream.held = new Promise((resolve) => {
+    releaseIds = resolve;
+  });
+  h.state({ status: "connected", routes: [] });
+  await h.session.unread.ensure();
+  await vi.waitFor(() => expect(h.edited).toEqual([[found.id]]));
+
+  // The list names messages the sample missed, whose read takes that slot.
+  releaseList();
+  await vi.waitFor(() => expect(h.byId).toHaveLength(1));
+  await settle();
+  expect(h.edited).toHaveLength(1);
+  releaseIds();
+  await vi.waitFor(() => expect(h.edited).toHaveLength(2));
+  expect(h.edited[1]).toEqual(expect.arrayContaining([found.id, h.dm.id]));
+
+  // A dropped connection cancels that read; its edits wait for the next repair.
+  h.state({ status: "retrying", routes: [] });
+  await settle();
+  expect(h.edited).toHaveLength(2);
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.waitFor(() => expect(h.edited).toHaveLength(3));
+  expect(h.edited[2]).toEqual(expect.arrayContaining([found.id, h.dm.id]));
+
+  // A repair takes the slot too.
+  h.upstream.heldSample = new Promise((resolve) => {
+    releaseSample = resolve;
+  });
+  const { samples } = h.upstream;
+  const repair = h.session.unread.refresh();
+  await vi.waitFor(() => expect(h.upstream.samples).toBe(samples + 1));
+  await settle();
+  expect(h.edited).toHaveLength(3);
+  h.upstream.heldEdits = undefined;
+  releaseSample();
+  await repair;
+  await vi.waitFor(() =>
+    expect(h.unread()).toContainEqual(
+      expect.objectContaining({ channelId: DM, preview: "quiet hello" }),
+    ),
+  );
+  expect(h.edited).toHaveLength(4);
+
+  // Eight of these fit in the 8 MiB window; twelve arrive.
+  const large = Array.from({ length: 12 }, (_, i) =>
+    message(h.peer, CHANNEL, "x".repeat(1_000_000), 20 + i),
+  );
+  h.receive(large.slice(0, 4));
+  h.upstream.sample = large.slice(4);
+  await h.session.unread.refresh();
+  await settle();
+  expect(h.edited).toHaveLength(4);
+});

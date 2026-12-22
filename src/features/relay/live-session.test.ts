@@ -491,6 +491,10 @@ it.each([1, 130])(
         await flush();
       }
       await repair;
+      // Edits wait for every message batch.
+      const edits = wire.next();
+      expect(edits.filters[0]?.kinds).toEqual([40003]);
+      edits.respond([]);
       expect(wire.pending).toHaveLength(0);
       for (const channelId of ids) {
         const snapshot = owner.session.unread.snapshot({

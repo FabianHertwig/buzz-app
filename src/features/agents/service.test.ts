@@ -92,7 +92,7 @@ import { createRelayReader } from "../relay/reader";
 import type { LiveBatch } from "../relay/incoming";
 import type { RelaySession } from "../relay/session";
 import { huddleDescription } from "../huddle/lifecycle";
-import type { AgentIdentity } from "./native";
+import type { AgentIdentity, AgentsNative } from "./native";
 import {
   type Agent,
   type AgentAvatarSource,
@@ -7097,6 +7097,64 @@ describe("an agent in several communities", () => {
     const { agent } = await service.join(bot);
     return { ...ready, agent };
   }
+
+  it.each([
+    ["GIF", "gif", 0],
+    ["WebP", "webp", 0],
+    ["PNG after one retry", "png", 1],
+    ["PNG never", "png", 2],
+  ] as const)(
+    "copies an animated avatar's poster, and its animation when that comes (%s)",
+    async (_when, format, failures) => {
+      let failing: number = failures;
+      const comes = failures < 2;
+      const media = (origin: string, hex: string, ext = "png") =>
+        `${origin}/media/${hex.repeat(64)}.${ext}`;
+      const poster = media("https://relay.example.test", "a");
+      const animation = media("https://relay.example.test", "b", format);
+      const copied = {
+        poster: media("https://other.example.test", "c"),
+        animation: media("https://other.example.test", "d", format),
+      };
+      const { service, native, select, second } = await setup();
+      await service.create({
+        type: "example/echo",
+        name: "Echo",
+        picture: `${poster}#buzz-anim=${encodeURIComponent(animation)}`,
+      });
+      select(second.origin);
+      await vi.waitFor(() =>
+        expect(service.joinable().map((agent) => agent.key)).toEqual([bot]),
+      );
+      vi.mocked<AgentsNative["media"]>(native.media).mockImplementation(
+        async (_member, url) => {
+          if (url === animation && failing-- > 0) throw new Error("Not found");
+          return {
+            path: "",
+            type: url === animation ? `image/${format}` : "image/png",
+            size: 1,
+            data: btoa(url),
+          };
+        },
+      );
+      vi.mocked<AgentsNative["upload"]>(native.upload).mockImplementation(
+        async (_member, data, type) => ({
+          url: atob(data) === poster ? copied.poster : copied.animation,
+          sha256: "",
+          size: 1,
+          type,
+        }),
+      );
+      const { notes } = await service.join(bot);
+      expect(notes).toHaveLength(comes ? 0 : 1);
+      expect(native.setPicture).toHaveBeenLastCalledWith(
+        expect.objectContaining({ relay: "wss://other.example.test" }),
+        comes
+          ? `${copied.poster}#buzz-anim=${encodeURIComponent(copied.animation)}`
+          : copied.poster,
+      );
+    },
+  );
 
   it("joins with the same key, shares its settings, and keeps its own attention and runs", async () => {
     const { service, native, run, emit, second, select, agent } =
@@ -34209,6 +34267,53 @@ describe("gateway routing", () => {
     // Dropping the connection outright feeds none either.
     f.connect(false);
     await vi.waitFor(() => expect(fed().at(-1)?.community).toBeUndefined());
+  });
+
+  it("keeps an eligible route through a reload in place, and drops it once the reload is refused", async () => {
+    // The singleton read this build's descriptor, which has no gateway.
+    const { descriptor, profile } = gatewayRoutes as unknown as {
+      descriptor: unknown;
+      profile: unknown;
+    };
+    Object.assign(gatewayRoutes, {
+      descriptor: {
+        version: 2,
+        gateway: "https://gateway.example.test",
+        communities: [{ id: COMMUNITY, origin: "https://relay.example.test" }],
+        access_path: "/access",
+        ...VECTOR_PROFILE,
+        upstreams: {},
+      },
+      profile: VECTOR_PROFILE,
+    });
+    const unbind = gatewayRoutes.bindRequest(async () => ({
+      status: 200,
+      headers: {},
+      body: '{"harnesses":["goose"]}',
+    }));
+    try {
+      const f = await setup();
+      f.readsCommunity(COMMUNITY);
+      f.connect(true);
+      await f.service.create({ type: "example/echo", name: "Echo" });
+      await vi.waitFor(() => expect(route(bot).kind).toBe("eligible"));
+      const before = route(bot);
+      f.reload();
+      await settle();
+      expect(route(bot)).toEqual(before);
+      f.reload({ retrying: true });
+      f.connect(true);
+      await settle();
+      expect(route(bot)).toEqual(before);
+      f.reload();
+      f.reload({ denied: true });
+      await settle();
+      expect(route(bot)).toMatchObject({ reason: "readiness_pending" });
+    } finally {
+      unbind();
+      gatewayRoutes.removeMembership(bot as never);
+      Object.assign(gatewayRoutes, { descriptor, profile });
+    }
   });
 
   it("feeds no ID when the replaced session has none, never the old one", async () => {

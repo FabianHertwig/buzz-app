@@ -12,9 +12,11 @@ import {
   ACTIVITY_PAGE_LIMIT,
   activityQuery,
   activityRowWire,
+  followsQuery,
   intentWire,
   isActivityChannelUuid,
   parseActivityPage,
+  parseFollowPage,
   parseIntentResponse,
   type ActivityApiHost,
   type ActivityPage,
@@ -95,7 +97,7 @@ const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 export const activityRowKey = (row: Pick<ActivityRow, "kind" | "id">) =>
   `${row.kind}:${row.id}`;
 
-class ActivityReadError extends Error {
+export class ActivityReadError extends Error {
   constructor(
     readonly status: number,
     readonly retryAfterMs: number,
@@ -707,6 +709,18 @@ export class ActivityStore {
     return this.host.carryState === true;
   }
 
+  get supportsFollowSync() {
+    return this.host.followSync === true;
+  }
+
+  /** The viewer's thread follows that changed after `after`. */
+  readFollows = async (after: number) =>
+    parseFollowPage(await this.request(followsQuery(after)));
+
+  /** Sends follows beside the mark queue, so neither waits for the other. The
+   * rows they change are left to the caller's next `refresh()`. */
+  sendFollows = (intents: readonly ReadIntent[]) => this.write(intents);
+
   /** Whether a `carry_state` import was already saved, here or by another
    * window; if so, the carried mutes still pending in shared storage become the
    * only import list, so a restart or stale window resumes just those. */
@@ -824,6 +838,12 @@ export class ActivityStore {
         ? { firstReadyKind: this.firstReadyKind }
         : {}),
     });
+  }
+
+  /** List reads that succeeded. Unlike `healthVersion`, writes and failed reads
+   * leave it alone. */
+  get listReads() {
+    return this.readCounts.since + this.readCounts.fill;
   }
 
   get sinceReadStarted() {
@@ -1263,6 +1283,14 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => this.startSync(false);
 
+  /** Reads the rows a carry or a follow changed. That covers the read a mark
+   * scheduled too, but not a check still settling. */
+  refresh = () => {
+    this.checkDueOnWriteFailure = false;
+    if (this.checkSettleAt <= this.now()) this.clearPendingSyncTimer();
+    void this.sync();
+  };
+
   /** Runs `sync()` immediately when no successful read landed within
    * `minAgeMs`; otherwise schedules one trailing read at floor expiry so
    * changes made on another device during the window still arrive without
@@ -1465,6 +1493,7 @@ export class ActivityStore {
           invalid ? ("invalid" as const) : ("unknown" as const),
         ),
         rows: [],
+        follows: [],
         retryAfterMs: terminal ? 0 : Math.min(RETRY_AFTER_MAX_MS, asked),
         failed: true,
         terminal,
@@ -1770,11 +1799,7 @@ export class ActivityStore {
     const settled = await result;
     if (!settled.failed) {
       const refresh = () => {
-        if (!this.closed && epoch === this.epoch) {
-          this.checkDueOnWriteFailure = false;
-          if (this.checkSettleAt <= this.now()) this.clearPendingSyncTimer();
-          void this.sync();
-        }
+        if (!this.closed && epoch === this.epoch) this.refresh();
       };
       if (deferred) deferred.refresh = refresh;
       else refresh();

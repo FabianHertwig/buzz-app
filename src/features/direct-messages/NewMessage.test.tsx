@@ -49,6 +49,7 @@ import { keypair, profile, signed } from "../relay/testing";
 import { eventDto } from "../relay/events";
 import { NewMessage } from "./NewMessage";
 import { readView, writeView } from "../../shared/view-state";
+import { signedMessageTokenTags } from "../messages/message-tokens";
 import { QUIET_LIMIT } from "../messages/quiet-mentions";
 import { mentionDraft } from "../messages/mention-draft";
 import { createAgentChoices } from "../agents/choices";
@@ -1273,6 +1274,40 @@ it("sends someone named outside the new DM, or after @., as a reference", async 
   const [, , mentions, , , references] = t.messages.send.mock.calls[0] ?? [];
   expect(mentions).toEqual([first.pubkey]);
   expect(references).toEqual([third.pubkey, fifth.pubkey]);
+});
+
+it("sends a team picked in New message as its members' names and one tag", async () => {
+  const t = setup();
+  const [first, , third] = people;
+  if (!first || !third) throw new Error("No people");
+  for (const person of [first, third])
+    t.profiles.set(person.pubkey, { name: person.name });
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text: "@Crew hello",
+    recipients: [first, third].map(({ pubkey, name }) => ({
+      pubkey,
+      name,
+      team: "Crew",
+      start: 0,
+      end: 5,
+    })),
+  });
+  let signed: string[][] = [];
+  const deliver = t.messages.send.getMockImplementation();
+  t.messages.send.mockImplementation((...args) => {
+    signed = signedMessageTokenTags();
+    return deliver?.(...args) ?? "";
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("@Crew hello"),
+  );
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  expect(t.messages.send.mock.calls[0]?.[1]).toBe(
+    `@${first.name} @${third.name} hello`,
+  );
+  expect(signed).toEqual([["buzz:team", "Crew", first.pubkey, third.pubkey]]);
 });
 
 it("refuses to name the one person in To without notifying them, since the DM it starts notifies them", async () => {

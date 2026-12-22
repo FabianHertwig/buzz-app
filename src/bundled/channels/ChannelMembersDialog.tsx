@@ -26,6 +26,14 @@ import {
   type RefObject,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
+import {
+  agentOwnerLabel,
+  knownOwnerName,
+  OWNER_SUFFIX,
+  ownerProfileButtonLabel,
+  useArrivesLate,
+  YOUR_AGENT,
+} from "../../features/profiles/owner-label";
 import type { Navigation } from "../../features/navigation/controller";
 import type { Agents, Team } from "../../features/agents/service";
 import { useAgentChoices } from "../../features/agents/use-choices";
@@ -282,6 +290,10 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
   highlighted?: boolean | undefined;
   onHighlightMove?: ((key: string, event: PointerEvent) => void) | undefined;
 }) {
+  const ownAgent = !!verifiedOwner && verifiedOwner === session.viewer;
+  const lateOwner = useArrivesLate(
+    !!verifiedOwner && (ownAgent || !!ownerName),
+  );
   const addButtonProps = {
     variant: "prominent",
     size: "xs",
@@ -356,20 +368,28 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
               </span>
             )}
           </span>
-          {ownerName && (
-            <span className={styles.manager}>
-              {"Managed by "}
+          {verifiedOwner && (ownAgent || ownerName) && (
+            <span
+              className={`${styles.manager}${lateOwner && !ownAgent ? " buzz-arrive" : ""}`}
+            >
               {ownerClickable ? (
                 <BaseButton
                   className={referenceStyles.link}
-                  aria-label={`Open owner profile: ${ownerName}`}
+                  aria-label={ownerProfileButtonLabel(
+                    agentOwnerLabel(verifiedOwner, session.viewer, ownerName),
+                    ownerName,
+                    ownAgent,
+                  )}
                   onClick={() => openProfile(ownerTarget)}
                 >
-                  {ownerName}
+                  {ownAgent ? YOUR_AGENT : ownerName}
                 </BaseButton>
+              ) : ownAgent ? (
+                YOUR_AGENT
               ) : (
                 ownerName
               )}
+              {!ownAgent && OWNER_SUFFIX}
             </span>
           )}
         </span>
@@ -1203,6 +1223,16 @@ export function ChannelMembersDialog({
         formatPublicKey(key) ??
         "Unknown member",
     );
+  // An owner line names a real name, never a key.
+  const ownerLabel = (owner: string) => {
+    const verified = pageLabel(pageVerified(owner));
+    if (verified) return verified;
+    const name =
+      knownOwnerName(profiles.get(owner)) ??
+      knownOwnerName(searchProfiles.get(owner)) ??
+      knownOwnerName(known.get(owner));
+    return name ? resolveName(owner, name) : "";
+  };
   // A whole key or npub, with or without `nostr:`, finds its owner.
   const typedKey = typedPublicKey(text);
   const lowerText = text.toLowerCase();
@@ -2215,11 +2245,7 @@ export function ChannelMembersDialog({
         }
         verifiedOwner={owner}
         onChange={chooseChange}
-        ownerName={
-          owner
-            ? `${label(owner)}${owner === session.viewer ? " (you)" : ""}`
-            : ""
-        }
+        ownerName={owner ? ownerLabel(owner) : ""}
         target={target}
         clickable={!!target && !!onOpenLink && !!canOpenLink?.(target)}
         ownerTarget={ownerTarget}

@@ -24,6 +24,7 @@ import {
 import {
   composerSchema,
   readComposerDocument,
+  splitTeams,
   type SourceRange,
 } from "./composer-document";
 
@@ -37,7 +38,8 @@ export const EMPTY_TASK_LABEL = "&nbsp;";
 /** Plain portions are authored Markdown, not rich-editor literal text. Keeping
  * their source verbatim avoids normalizing formats this slice does not edit.
  * Marked content uses CommonMark/GFM delimiter escaping and flanking rules.
- * A chip is its label as literal text in place. Copy passes `authored` to keep
+ * A chip is its label as literal text in place, and a team's is the names of
+ * its members, each as its own mention. Copy passes `authored` to keep
  * the typed source without the namesake qualifiers a send adds. */
 export function composerMarkdown(
   draft: MentionDraft,
@@ -52,7 +54,9 @@ export function composerMarkdown(
       : node.isLeaf
         ? node
         : node.copy(Fragment.fromArray(node.content.content.map(project)));
-  const doc = project(readComposerDocument(draft, [], mode));
+  // A draft saved without a document still has its teams' spans.
+  const teams = draft.recipients.filter((item) => item.team !== undefined);
+  const doc = project(splitTeams(readComposerDocument(draft, teams, mode)));
   const wire = (body: EditorNode) =>
     [
       ...(draft.chatCards ?? []),
