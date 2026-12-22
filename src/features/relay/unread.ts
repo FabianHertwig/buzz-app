@@ -3670,8 +3670,8 @@ export function createUnread({
     if (refresh) return refresh;
     editPage?.abort();
     repairAgain = false;
-    // Only a retry keeps a reduced limit.
-    if (!owing) repairLimits.clear();
+    // Only a retry (see `owed`) keeps a reduced limit.
+    if (!owing && !reads.owed()) repairLimits.clear();
     inboxLoading = true;
     const generation = epoch;
     const reset = resets;

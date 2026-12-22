@@ -985,7 +985,10 @@ it("repair halves its limit on RelayReadTooLarge, keeps it on retry, marks cut-o
   );
   const limits: number[] = [];
   let fail250Once = true;
+  let readStateFails = false;
   h.query.mockImplementation(async (filters) => {
+    if (readStateFails && filters[0]?.kinds?.includes(30078))
+      throw new Error("unavailable");
     const limit = filters[0]?.limit;
     if (!filters[0]?.["#h"] || limit === undefined) return [];
     limits.push(limit);
@@ -1007,6 +1010,15 @@ it("repair halves its limit on RelayReadTooLarge, keeps it on retry, marks cut-o
   expect(limits).toEqual([250, 125]);
   expect(unreadMessages(h.session.unread, "room").incomplete).toBe(true);
   // A healthy refresh tries 500 again.
+  limits.length = 0;
+  await h.session.unread.refresh();
+  expect(limits[0]).toBe(500);
+  // Read state still owed is a retry too, until it loads.
+  readStateFails = true;
+  limits.length = 0;
+  await h.session.unread.refresh();
+  expect(limits).toEqual([125]);
+  readStateFails = false;
   limits.length = 0;
   await h.session.unread.refresh();
   expect(limits[0]).toBe(500);
