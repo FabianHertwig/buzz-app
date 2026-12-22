@@ -1023,8 +1023,7 @@ On hosts with `minimizedMessages`, `badge` also receives the matching
 
 Ship your own artwork for `badge`, such as an inline `svg` drawn in
 `currentColor` at `1em`, as you do for other icons. The host doesn't supply
-badge icons. `ctx.conversation.ui.SubtaskIcon` is deprecated: it remains only
-so plugins that already use it keep their badge, and may be absent.
+badge icons.
 
 ### Route a message link to your page
 
@@ -1749,10 +1748,8 @@ the Team row, and narrow rows hide it. The Team row's native menu has no item
 for the action, so offer another way in, such as an item in your own content,
 if the action must stay reachable there.
 
-Older hosts lack the flag and take only `onNewTask()`, which they show as
-"New task". Pass `onNewTask` there if you need the action on those hosts. It
-is deprecated: newer hosts still accept it, but ignore it when
-`headerCreateAction` is set.
+Hosts without the flag ignore `headerCreateAction` and show no create action
+for it.
 
 ## Solo workspace content labels
 
@@ -1760,9 +1757,9 @@ Check `ui.workspaceContentLabel === true` before passing `contentLabel` to
 `ui.Workspace`. It is a short plural noun in lower case for what your content
 holds, such as "docs". The host names the workspace's disclosure "Show docs in
 <name>" or "Hide docs in <name>", and "Show docs and chats in <name>" when it
-composes the workspace with its chats. Older hosts lack the flag and call the
-content "tasks", and so does this host when `contentLabel` is missing; that
-fallback is deprecated.
+composes the workspace with its chats. Without `contentLabel`, it says
+"content", as in "Show content in <name>". Hosts without the flag ignore the
+prop and say "tasks".
 
 ## Sidebar row menu items
 

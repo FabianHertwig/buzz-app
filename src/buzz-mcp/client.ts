@@ -169,8 +169,6 @@ export interface BuzzClient {
   threadsApart?(channel: string): boolean | undefined;
   /** An exact, saved routed-subthread anchor for this agent. */
   isRoutedSubthread?(channel: string, root: string): boolean;
-  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
-  isTaskThread?(channel: string, root: string): boolean;
   /** Whether a mention of the agent's owner in this conversation (`root`
    * names its thread as the message's own tags do, or the message itself; a
    * top-level post has none; the host resolves it further through the

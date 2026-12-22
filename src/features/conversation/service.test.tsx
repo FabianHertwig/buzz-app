@@ -1,4 +1,3 @@
-import { SubtaskIcon } from "../../shared/design-system/icons";
 import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, it, vi } from "vitest";
 import { PluginRuntime } from "../../plugins/runtime";
@@ -61,7 +60,6 @@ it("registers both surfaces under the injecting plugin scope, removes and replac
       expect(conversation.ui.MembersDialog).toBe(ChannelMembersDialog);
       expect(conversation.ui.GeneralAccess).toBe(ChannelGeneralAccess);
       expect(conversation.ui.DocumentEditor).toBe(DocumentEditor);
-      expect(conversation.ui.SubtaskIcon).toBe(SubtaskIcon);
       expect(conversation.ui.Composer).toBe(conversation.ui.Composer);
       expect(conversation.ui.Message).toBe(conversation.ui.Message);
       expect(conversation.ui.Message.supportsActionHeaderRef).toBe(true);

@@ -623,8 +623,6 @@ export function createRunnerHandle(
           return host.threadsApart?.(agent, channelId);
         },
         isRoutedSubthread,
-        // Deprecated name, kept for plugins written against older hosts.
-        isTaskThread: isRoutedSubthread,
         quietOwnerMentions: (channelId: string, root?: string) => {
           lifetime.throwIfAborted();
           return host.quietOwnerMentions?.(agent, channelId, root);
