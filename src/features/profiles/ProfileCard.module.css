@@ -1,0 +1,59 @@
+.lockup {
+  text-align: center;
+  overflow-wrap: anywhere;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: var(--floating-inner-radius);
+  background: var(--surface-popover);
+}
+.backdrop {
+  --profile-backdrop-blur: 40px;
+  --profile-backdrop-saturation: 4;
+  --profile-backdrop-opacity: 0.64;
+  --profile-backdrop-scale: 2;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  mask-image: linear-gradient(black, transparent);
+}
+.artwork {
+  display: grid;
+  place-items: center;
+  padding: var(--space-4) var(--space-4) var(--space-1);
+}
+.portrait {
+  width: calc(var(--space-6) * 4);
+  height: calc(var(--space-6) * 4);
+}
+.identity {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-half);
+  min-width: 0;
+  padding: var(--space-1) 0 var(--space-4);
+}
+.name {
+  padding-inline: var(--space-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+}
+.name > svg {
+  flex: none;
+}
+
+.lockup[data-no-picture] {
+  background: color-mix(
+    in srgb,
+    var(--surface-panel) 40%,
+    var(--surface-inset)
+  );
+}
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules must reference the host theme class. */
+:global(.dark) .lockup[data-no-picture] {
+  background: var(--surface-panel);
+}

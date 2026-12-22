@@ -3492,7 +3492,7 @@ it("stacks onto its author's work shown under it, and is whole again when that w
     channels: { list: () => channels, subscribeList: subscribe },
     messages: {},
     emoji: { snapshot: () => catalog, subscribe },
-    profiles: { snapshot: () => profiles, subscribe },
+    profiles: { snapshot: () => profiles, subscribe, ensure: async () => {} },
     agentChoices: { snapshot: () => library, subscribe },
     typing: { snapshot: () => noTyping, subscribe },
     // A focused avatar opens its profile preview, which reads this.

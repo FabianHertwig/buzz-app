@@ -7,10 +7,18 @@ import {
   render,
   screen,
 } from "@testing-library/react";
+import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, test, vi } from "vitest";
 import { PanelDock } from "../../features/panels/PanelDock";
 import { PanelCard } from "../../features/panels/PanelCard";
-import type { Panels, RegisteredPanel } from "../../features/panels/service";
+import {
+  PanelsService,
+  type Panels,
+  type RegisteredPanel,
+} from "../../features/panels/service";
+import { profilePanelKey } from "../../features/profiles/target";
+import { useProfileOpener } from "../../features/profiles/useProfileOpener";
+import { bundledOwner } from "../../plugins/provenance";
 import { usePanelLauncher } from "./usePanelLauncher";
 
 afterEach(cleanup);
@@ -99,5 +107,86 @@ test("a fresh opening retires a closed plugin draft even before its exit finishe
     finish();
     if (original) HTMLElement.prototype.getAnimations = original;
     else Reflect.deleteProperty(HTMLElement.prototype, "getAnimations");
+  }
+});
+
+test("opens a profile beside a page with no conversation, one at a time, and returns focus on close", async () => {
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const panels = new PanelsService(root);
+  const people = { Ada: "a".repeat(64), Bo: "b".repeat(64) };
+  function Host() {
+    const launcher = usePanelLauncher(panels, true);
+    const profile = useProfileOpener(panels);
+    return (
+      <>
+        {Object.entries(people).map(([name, pubkey]) => {
+          const open = profile(pubkey, false);
+          return open ? (
+            <button
+              key={name}
+              type="button"
+              onClick={(event) => open(event.currentTarget)}
+            >
+              {name}
+            </button>
+          ) : (
+            <p key={name}>{name}</p>
+          );
+        })}
+        {launcher.selected && (
+          <PanelCard
+            key={launcher.openingId}
+            ref={launcher.panelRef}
+            panel={launcher.selected}
+            target={launcher.target ?? ""}
+            close={launcher.close}
+          />
+        )}
+      </>
+    );
+  }
+  try {
+    render(<Host />);
+    // Nothing shows a profile yet, so nobody is offered one.
+    expect(screen.queryByRole("button")).toBeNull();
+    act(() =>
+      root
+        .extend({
+          pluginOwner: bundledOwner({ id: "profiles", revision: "bundled" }),
+        })
+        .panels.register({
+          id: "profile",
+          title: "Profile",
+          matches: (target) => !!profilePanelKey(target),
+          component: ({ target }) => <p>{profilePanelKey(target)}</p>,
+        }),
+    );
+    const ada = screen.getByRole("button", { name: "Ada" });
+    const bo = screen.getByRole("button", { name: "Bo" });
+    // fireEvent leaves the button unfocused, as WebKit does.
+    fireEvent.click(ada);
+    expect(screen.getByText(people.Ada)).toBeInTheDocument();
+    fireEvent.click(bo);
+    expect(screen.queryByText(people.Ada)).toBeNull();
+    expect(screen.getByText(people.Bo)).toBeInTheDocument();
+    const pane = screen.getByRole("complementary", { name: "Profile" });
+    expect(pane).toHaveFocus();
+    fireEvent.keyDown(pane, { key: "Escape" });
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(bo).toHaveFocus();
+    // A request for a conversation no page shows opens nothing here.
+    expect(
+      panels.requestOpen({
+        target: `buzz:agent-profile:${people.Ada}`,
+        channelId: "elsewhere",
+      }),
+    ).toBe(false);
+  } finally {
+    cleanup();
+    await root.fiber.dispose();
   }
 });

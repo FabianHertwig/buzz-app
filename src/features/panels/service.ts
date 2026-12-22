@@ -174,6 +174,8 @@ export const panelSide = (
  * to it there. */
 export type PanelOpenRequest = Readonly<{
   target: string;
+  /** Empty when it is opened from no conversation: the target then opens
+   * beside whichever page is shown. */
   channelId: string;
   /** The thread it is opened from, absent at the channel's top level. */
   rootId?: string;
@@ -190,7 +192,8 @@ export type Panels = {
   snapshot(): readonly RegisteredPanel[];
   subscribe(listener: () => void): () => void;
   /** Opens `request.target` beside its conversation if a page shows that
-   * channel now; false when none does or no panel handles the target. */
+   * channel now, or beside the current page when it names none; false when
+   * neither can or no panel handles the target. */
   requestOpen(request: PanelOpenRequest): boolean;
   /** A page showing conversations answers open requests while it does. */
   handleOpenRequests(

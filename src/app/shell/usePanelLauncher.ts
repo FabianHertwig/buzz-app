@@ -12,7 +12,7 @@ type Opened = {
   id: string;
   panel: RegisteredPanel;
   target: string;
-  trigger: HTMLButtonElement;
+  trigger?: HTMLElement | undefined;
 };
 export function usePanelLauncher(panels: Panels, ready: boolean) {
   const available = useSyncExternalStore(
@@ -28,6 +28,32 @@ export function usePanelLauncher(panels: Panels, ready: boolean) {
   useEffect(() => {
     if (opened && !selected) setOpened(undefined);
   }, [opened, selected]);
+  // A request naming no conversation opens beside whichever page is shown.
+  useEffect(() => {
+    if (!ready) return;
+    return panels.handleOpenRequests(({ target, channelId }) => {
+      const panel = channelId === "" ? panels.resolve(target) : undefined;
+      if (!panel) return false;
+      const focused = document.activeElement;
+      const trigger =
+        focused instanceof HTMLElement && focused !== document.body
+          ? focused
+          : undefined;
+      setOpened((current) => ({
+        // The same target again keeps what is open, and its state.
+        id:
+          current?.panel === panel && current.target === target
+            ? current.id
+            : crypto.randomUUID(),
+        panel,
+        target,
+        trigger: panelRef.current?.contains(focused)
+          ? current?.trigger
+          : trigger,
+      }));
+      return true;
+    });
+  }, [panels, ready]);
   const previous = useRef<Opened>(undefined);
   useEffect(() => {
     const before = previous.current;
@@ -46,7 +72,7 @@ export function usePanelLauncher(panels: Panels, ready: boolean) {
       before &&
       !opened &&
       panels.snapshot().includes(before.panel) &&
-      before.trigger.isConnected
+      before.trigger?.isConnected
     )
       before.trigger.focus();
   }, [opened, panels]);

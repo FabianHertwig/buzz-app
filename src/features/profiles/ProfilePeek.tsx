@@ -7,7 +7,6 @@ import {
 import { useProfileMessage } from "./useProfileMessage";
 import {
   useState,
-  useSyncExternalStore,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -18,27 +17,10 @@ import {
   type RefObject,
 } from "react";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
-import { AgentAvatar } from "../agents/AgentAvatar";
-import { agentAvatars } from "../agents/avatar-packs";
-import {
-  PackedAgentAvatar,
-  PackedAvatarsTogether,
-} from "../agents/PackedAgentAvatar";
-import { AvatarArtworkContext } from "../../shared/design-system/ui/Avatar";
-import { usePlayWhilePointedAt } from "./use-pointed-play";
-import { usePresenceStatus } from "../presence/react";
 import { useMessageDensity } from "../../shared/theme/message-density";
 import type { RelaySession } from "../relay/session";
-import { UserStatusDisplay } from "../user-status/StatusDisplay";
-import { ProfileBackdrop } from "./ProfileBackdrop";
-import { ProfileLocalTime } from "./ProfileLocalTime";
-import { useAvatarAnimation } from "./use-avatar-preview";
+import { ProfileCard } from "./ProfileCard";
 import styles from "./ProfilePeek.module.css";
-import {
-  otherVerifiedName,
-  useNamePreference,
-  verifiedLabel,
-} from "./name-preference";
 
 type ProfilePeekProps = {
   trigger: ReactElement;
@@ -57,48 +39,6 @@ type ProfilePeekProps = {
   onOpen(target: string): boolean;
   onFocusChange?(focused: boolean): void;
 };
-
-/** The verified name this reader does not go by. Mounted only in an open
- * preview, so closed rows never subscribe to the directory. */
-function OtherName({
-  session,
-  pubkey,
-}: {
-  session: RelaySession;
-  pubkey: string;
-}) {
-  const verified = useSyncExternalStore(
-    session.profiles.subscribe,
-    () => session.profiles.snapshot().get(pubkey)?.verified,
-  );
-  const preference = useNamePreference();
-  const otherName =
-    verified &&
-    otherVerifiedName(verifiedLabel(verified, preference), verified);
-  return otherName ? (
-    <div className="text-caption text-secondary">{otherName}</div>
-  ) : null;
-}
-
-/** Their shared local time, read only while the preview is open. */
-function LocalTime({
-  session,
-  pubkey,
-}: {
-  session: RelaySession;
-  pubkey: string;
-}) {
-  const timeZone = useSyncExternalStore(
-    session.profiles.subscribe,
-    () => session.profiles.snapshot().get(pubkey)?.tz,
-  );
-  return (
-    <ProfileLocalTime
-      timeZone={timeZone}
-      className="text-caption text-secondary"
-    />
-  );
-}
 
 /** Mounted only while the preview portal is open so closed timeline rows never
  * subscribe to presence or DM message-open state. */
@@ -138,32 +78,12 @@ function ProfilePeekContent({
   onClose: () => void;
   openingRef: RefObject<boolean>;
 }) {
-  // The avatar beside the message stays still; an agent's preview plays it once
-  // each time it opens, and again when the portrait there is pointed at.
-  const [play, point] = usePlayWhilePointedAt(
-    {},
-    open ? (avatarSource ?? "") : undefined,
-  );
-  const pack = agent
-    ? agentAvatars.find((avatar) => avatar.url === avatarSource)
-    : undefined;
-  const animation = useAvatarAnimation(
-    agent ? avatarSource : undefined,
-    undefined,
-    session?.media,
-    play,
-  );
   const [hoveredAction, setHoveredAction] = useState<"profile" | "message">();
   const [wasOpen, setWasOpen] = useState(open);
   if (open !== wasOpen) {
     setWasOpen(open);
     if (open) setHoveredAction(undefined);
   }
-  const presence = usePresenceStatus(
-    open ? session?.presence : undefined,
-    pubkey,
-    true,
-  );
   const message = useProfileMessage({
     session,
     pubkey,
@@ -183,62 +103,18 @@ function ProfilePeekContent({
     },
     [openingRef],
   );
-  const portrait = (
-    <AgentAvatar
-      session={session}
-      agentPubkey={pubkey}
-      channelId={channelId}
-      src={picture}
-      animation={animation}
-      alt=""
-      fallback={name}
-      size="fill"
-      shape={agent ? "squircle" : "circle"}
-      artworkSurface={agent ? "transparent" : "subtle"}
-      statusBadge={presence === "unknown" ? undefined : presence}
-    />
-  );
   return (
     <div className={styles.content} {...focusRegion}>
-      <div className={styles.lockup} data-no-picture={!picture || undefined}>
-        <PackedAvatarsTogether>
-          <div className={styles.backdrop}>
-            <ProfileBackdrop src={picture} animation={animation}>
-              {pack && (
-                <PackedAgentAvatar avatar={pack} fit="cover" play={play} />
-              )}
-            </ProfileBackdrop>
-          </div>
-          <div className={styles.artwork}>
-            <div className={styles.portrait} {...point}>
-              {pack ? (
-                <AvatarArtworkContext
-                  value={() => <PackedAgentAvatar avatar={pack} play={play} />}
-                >
-                  {portrait}
-                </AvatarArtworkContext>
-              ) : (
-                portrait
-              )}
-            </div>
-          </div>
-        </PackedAvatarsTogether>
-        <div className={styles.identity}>
-          <div className={`${styles.name} text-label-sm`}>
-            {agent && <RobotIcon aria-label="Agent" size={14} />}
-            {name}
-          </div>
-          {session && <OtherName session={session} pubkey={pubkey} />}
-          {session && <LocalTime session={session} pubkey={pubkey} />}
-          {session && (
-            <UserStatusDisplay
-              session={session}
-              userId={pubkey}
-              size="caption"
-            />
-          )}
-        </div>
-      </div>
+      <ProfileCard
+        name={name}
+        picture={picture}
+        avatarSource={avatarSource}
+        pubkey={pubkey}
+        agent={agent}
+        session={session}
+        channelId={channelId}
+        active={open}
+      />
       <div
         className={styles.actions}
         data-hovered-action={hoveredAction}
