@@ -526,7 +526,8 @@ function ComposerHarness(props: { hosted?: boolean; presented?: boolean }) {
 }
 const appToasts = () =>
   screen.getByRole("region", { name: "App notifications" });
-const sendUpdates = () => screen.getByRole("region", { name: "Send updates" });
+const boxUpdates = () =>
+  screen.getByRole("region", { name: "Message box updates" });
 function pendingScout() {
   let refuse: (reason: unknown) => void = () => {};
   let settle = () => {};
@@ -626,7 +627,7 @@ it("a composer toast's failure replaces its words, announced, without the action
     screen
       .getByText("Couldn't remove Scout. Offline.")
       .closest("[aria-live='polite']"),
-  ).toHaveAccessibleName("Send updates");
+  ).toHaveAccessibleName("Message box updates");
 });
 
 it("a composer toast leaves on Escape or its X, and isn't swiped", async () => {
@@ -677,7 +678,7 @@ it("leaving the composer while Remove runs sends its failure to the app toast", 
   view.rerender(<ComposerHarness />);
   const second = pendingScout();
   fireEvent.click(
-    await within(sendUpdates()).findByRole("button", { name: "Remove" }),
+    await within(boxUpdates()).findByRole("button", { name: "Remove" }),
   );
   await act(async () => {});
   view.rerender(<ComposerHarness hosted={false} />);
@@ -713,7 +714,7 @@ it("a failure while its composer is hidden comes as an app toast", async () => {
     await within(appToasts()).findByText("Couldn't remove Scout. Offline."),
   ).toBeInTheDocument();
   expect(
-    within(sendUpdates()).queryByText("Couldn't remove Scout. Offline."),
+    within(boxUpdates()).queryByText("Couldn't remove Scout. Offline."),
   ).toBeNull();
 });
 
@@ -721,7 +722,7 @@ it("the composer edge holds one toast: a newer one replaces it, and a failure it
   render(<ComposerHarness />);
   addedScout(() => Promise.reject("Offline."));
   fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
-  await within(sendUpdates()).findByText("Couldn't remove Scout. Offline.");
+  await within(boxUpdates()).findByText("Couldn't remove Scout. Offline.");
   act(() =>
     composerShow("Added Ivy to #design", "success", {
       label: "Remove",
@@ -745,7 +746,7 @@ it("the composer edge holds one toast: a newer one replaces it, and a failure it
   // Only Ivy's toast is left on the edge.
   await waitFor(() =>
     expect(
-      within(sendUpdates()).queryByText("Couldn't remove Scout. Offline."),
+      within(boxUpdates()).queryByText("Couldn't remove Scout. Offline."),
     ).toBeNull(),
   );
 });
@@ -758,19 +759,23 @@ it("a composer toast shows under StrictMode's repeated effects", async () => {
   );
   addedScout(() => undefined);
   expect(
-    await within(sendUpdates()).findByText("Added Scout to #design"),
+    await within(boxUpdates()).findByText("Added Scout to #design"),
   ).toBeInTheDocument();
 });
 
 it("an idle composer adds no toaster to the page", async () => {
   render(<ComposerHarness />);
-  expect(screen.queryByRole("region", { name: "Send updates" })).toBeNull();
+  expect(
+    screen.queryByRole("region", { name: "Message box updates" }),
+  ).toBeNull();
   addedScout(() => undefined);
   const title = await screen.findByText("Added Scout to #design");
   fireEvent.keyDown(title, { key: "Escape" });
   await waitFor(
     () =>
-      expect(screen.queryByRole("region", { name: "Send updates" })).toBeNull(),
+      expect(
+        screen.queryByRole("region", { name: "Message box updates" }),
+      ).toBeNull(),
     { timeout: 2000 },
   );
 });
