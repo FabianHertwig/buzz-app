@@ -1907,12 +1907,16 @@ normal admission and send checks still apply. A set over the 32-recipient limit
 leaves the automatic audience empty. In an agent-only
 Solo chat an empty set requires the viewer to choose an agent before sending.
 
-For example, a contacts integration can answer `[contactKey]`, or `[]` while no
-contact is selected. An unrelated handoff integration can answer
+For example, a contacts integration can answer `[contactKey]`, and `undefined`
+while no contact is selected. Answer `[]` only to address no one on purpose: it
+also stops every later contribution and Buzz's own suggestions. An unrelated handoff integration can answer
 `{ source: "latest-message" }` to keep the last message's agent audience. Each
-decides when to contribute and owns its wording. Check the marker first: older
-hosts do not implement either form and must receive only their supported strings
-or `undefined`.
+decides when to contribute and owns its wording. Check the marker first: an older
+host ignores either form and asks the next contribution.
+
+Once no contribution answers, Buzz's ordinary rules apply again. A message box
+the viewer cleared can then start with the agents of their latest message the
+next time it is shown.
 
 The bundled Workspace provider exposes the same forms through its
 `composerDefault` prop when

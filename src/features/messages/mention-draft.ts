@@ -78,11 +78,6 @@ export type MentionDraft = {
   pending?: readonly PendingMention[];
   document?: ComposerSnapshot;
 };
-/** Persisted after send acceptance, unlike a deliberately saved empty draft.
- * `mentionDraft()` drops the marker, so subsequent editor writes own the draft. */
-export function emptySentDraft(): MentionDraft & { afterSend: true } {
-  return { text: "", recipients: [], afterSend: true };
-}
 // A name ends at the next character that is not a letter, mark, digit or
 // underscore. The timeline also ends a signed name at punctuation, quotes and
 // the inline Markdown delimiters *, ~ and `, so typing `’s` or a closing
@@ -223,6 +218,13 @@ export function hasDraftContent(value: MentionDraft, files = 0): boolean {
  * snapshot every typed draft carries. Relay history seeds it now. */
 export function legacyFollowupDraft(value: MentionDraft): boolean {
   return !value.document && addressingOnly(value);
+}
+const followupStub = JSON.stringify(mentionDraft(""));
+/** The empty draft a send, or a clear back to Buzz's own tags, leaves behind.
+ * Emptying the editor by hand saves its document snapshot too, so that clear
+ * stays the viewer's. */
+export function followupRevision(revision: string | null | undefined) {
+  return revision === followupStub;
 }
 /** Selected recipients and nothing else: no prose outside their spans and no
  * attached chat or GIF. */

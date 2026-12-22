@@ -214,7 +214,7 @@ import {
   mentionBoundary,
   mentionDraft,
   editorMention,
-  emptySentDraft,
+  followupRevision,
   hasHumanMentionSelection,
   hostComposerProvenance,
   stageableGif,
@@ -1740,8 +1740,9 @@ function Composer({
     if (source === "prefill" || editing.target || replacingRef.current) return;
     const stored = saved ?? next;
     // Once edited, an opt-in toolbar's automatic audience belongs to the
-    // saved draft too, including a deliberately empty audience.
-    if (recipientSet && routing && !submission)
+    // saved draft too. An empty one is not saved: an empty pick means the
+    // viewer set the agents aside.
+    if (recipientSet && routing && routed.length && !submission)
       writeView(
         scope,
         `${draftKey}:agents`,
@@ -3626,8 +3627,7 @@ function Composer({
     if (
       !automatic &&
       (!untouchedDraft(valueRef.current) ||
-        (savedRevision !== null &&
-          savedRevision !== JSON.stringify(emptySentDraft())))
+        (savedRevision !== null && !followupRevision(savedRevision)))
     )
       return;
     if (
@@ -3747,7 +3747,6 @@ function Composer({
       automaticTag.current = undefined;
       pluginTag.current = undefined;
       autoTagged.current = undefined;
-      seedApplied.current = undefined;
       return;
     }
     // A plugin's untouched prefill follows its later answers while shown, and
@@ -3763,7 +3762,6 @@ function Composer({
         automaticTag.current = undefined;
         pluginTag.current = undefined;
         autoTagged.current = undefined;
-        seedApplied.current = undefined;
         return;
       }
       const kept =
@@ -4905,7 +4903,7 @@ function Composer({
             : sender.messages.send(channelId, content, recipients, uploaded);
       }
       const pending: AcceptedDraft = {
-        next: emptySentDraft(),
+        next: mentionDraft(""),
         revision: savedRevision,
         retirementCursor,
       };
@@ -5020,7 +5018,7 @@ function Composer({
         id = await publish(uploaded);
       } else if (!replaced && capturedAttachments.length) {
         // The revision acceptance saves; remembered agents are not a draft.
-        const followup = JSON.stringify(emptySentDraft());
+        const followup = JSON.stringify(mentionDraft(""));
         // Name it as the sidebar does; a thread link opens the thread.
         const listed = channels().find((channel) => channel.id === channelId);
         const name = channelText({ ...listed, name: channelName });
@@ -5960,11 +5958,7 @@ function Composer({
                   // composer's own prefill again, as after a send: nothing is
                   // saved, and they come back when it is shown again.
                   if (keptAgents && keptPrefill(next)) {
-                    saveDraft(
-                      next,
-                      "editor",
-                      submission ? mentionDraft("") : emptySentDraft(),
-                    );
+                    saveDraft(next, "editor", mentionDraft(""));
                     adoptPrefill(valueRef.current);
                     // A default's prefill keeps following its answers.
                     if (recipientSet) recipientSetActive.current = true;

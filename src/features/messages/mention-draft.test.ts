@@ -5,7 +5,6 @@ import {
   legacyFollowupDraft,
   mentionDraft,
   followupDraft,
-  emptySentDraft,
 } from "./mention-draft";
 import { typedDraft } from "./composer-testing";
 import { composerMarkdown } from "./composer-markdown";
@@ -54,7 +53,6 @@ it("punctuation, quotes and inline Markdown delimiters end a mention as the time
 
 it("legacy prose and malformed persisted metadata never infer recipients", () => {
   expect(mentionDraft("@Honey").recipients).toEqual([]);
-  expect(mentionDraft(emptySentDraft())).toEqual({ text: "", recipients: [] });
   for (const recipient of [
     { ...first, start: -1 },
     { ...first, pubkey: "invalid" },

@@ -211,9 +211,8 @@ const soloList = {
     },
   ],
 };
-/** Deliberate clears and peer writes remain distinct from accepted sends. */
+/** What every send saves for its key; remembered agents are not a draft. */
 const emptied = { text: "", recipients: [] };
-const sentEmpty = { ...emptied, afterSend: true };
 /** The message the fixture send ("channel-id") started, as ThreadPanel supplies
  * the viewer's latest message in that thread. */
 const startedSeed = (mentions: readonly string[]) =>
@@ -10551,7 +10550,7 @@ it("remembers agents in memory at the root and in the thread the send started, s
   expect(h.messages.send.mock.calls[0]?.[2]).toEqual([first.pubkey]);
   // The root keeps the follow-up in memory; the send saves only the empty stub.
   expect(h.input()).toHaveValue("@Honey ");
-  expect(readView("scope", "draft:channel", "")).toEqual(sentEmpty);
+  expect(readView("scope", "draft:channel", "")).toEqual(emptied);
   // The thread has no draft until the user acts there.
   expect(viewRevision("scope", "draft:channel:thread:channel-id")).toBeNull();
   h.retarget({
@@ -10571,7 +10570,7 @@ it("remembers agents in memory at the root and in the thread the send started, s
   expect(h.messages.reply.mock.calls[0]?.[3]).toEqual([first.pubkey]);
   expect(h.input()).toHaveValue("@Honey ");
   expect(readView("scope", "draft:channel:thread:channel-id", "")).toEqual(
-    sentEmpty,
+    emptied,
   );
 });
 
@@ -10849,11 +10848,6 @@ it("starts a workspace's thread composer addressed to its composerDefault, whoev
   expect(h.input()).toHaveValue("@Honey ");
   h.setWorkspaceDefault(second.pubkey);
   expect(h.input()).toHaveValue("@Bea ");
-  // Withdrawing a default restores the same history seed without a remount.
-  h.setWorkspaceDefault(undefined);
-  expect(h.input()).toHaveValue("@Honey ");
-  h.setWorkspaceDefault(second.pubkey);
-  expect(h.input()).toHaveValue("@Bea ");
   expect(viewRevision("scope", "draft:channel:thread:channel-id")).toBeNull();
   // The viewer's latest reply tagged no one: the default stays.
   h.retarget({ threadSeed: startedSeed([]) });
@@ -11094,6 +11088,49 @@ it("refreshes latest-message recipients as names, archives and membership settle
   expect(h.input()).toHaveValue("@Renamed ");
 });
 
+it("returns a Solo draft typed under an empty set to the last tagged agents once nothing answers", () => {
+  const viewer = "e".repeat(64);
+  const { h } = mountSoloChat([first.pubkey, second.pubkey], { viewer });
+  setDefaultAgent("scope", first.pubkey);
+  h.setRows([editableMessage({ authorId: viewer, mentions: [second.pubkey] })]);
+  h.setWorkspaceDefault([]);
+  expect(pillNamed("")).toBeInTheDocument();
+  h.fill("Unsent");
+  h.remount();
+  expect(pillNamed("")).toBeInTheDocument();
+  h.setWorkspaceDefault(undefined);
+  expect(h.input()).toHaveValue("Unsent");
+  expect(pillNamed("Bea")).toBeInTheDocument();
+});
+
+it("edits the last message with Up from an untouched recipient set, then follows later answers", () => {
+  const viewer = "e".repeat(64);
+  const own = editableMessage({
+    authorId: viewer,
+    threadRootId: "channel-id",
+    mentions: [first.pubkey],
+  });
+  const h = mount(
+    { threadRootId: "channel-id", threadSeed: own, editMessages: [own] },
+    undefined,
+    viewer,
+  );
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Ada", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  h.setWorkspaceDefault({ source: "latest-message" });
+  expect(h.input()).toHaveValue("@Ada ");
+  fireEvent.keyDown(h.input(), { key: "ArrowUp" });
+  expect(h.input()).toHaveValue("Original message");
+  h.setWorkspaceDefault([second.pubkey]);
+  expect(h.input()).toHaveValue("Original message");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
+  expect(h.input()).toHaveValue("@Bea ");
+});
+
 it("preserves manual Solo choices and requires a choice before an empty opt-in set sends", async () => {
   const { h } = mountSoloChat([first.pubkey, second.pubkey]);
   h.retarget({
@@ -11199,7 +11236,7 @@ it.each(
     const key = thread ? "draft:channel:thread:channel-id" : "draft:channel";
     const sentRevision = viewRevision("scope", key);
     expect(sentRevision).not.toBeNull();
-    expect(readView("scope", key, null)).toEqual(sentEmpty);
+    expect(readView("scope", key, null)).toEqual(emptied);
     const sent = editableMessage({
       id,
       authorId: viewer,
@@ -11214,12 +11251,12 @@ it.each(
     expect(viewRevision("scope", key)).toBe(sentRevision);
 
     if (kind === "manual clear") h.fill("");
-    else act(() => writeView("scope", key, emptied));
+    else act(() => writeView("scope", key, typedDraft(emptied)));
     h.remount();
     expect(h.input()).toHaveValue("");
     expect(viewRevision("scope", key)).not.toBeNull();
     expect(viewRevision("scope", key)).not.toBe(sentRevision);
-    expect(readView("scope", key, null)).not.toHaveProperty("afterSend");
+    expect(readView("scope", key, null)).toHaveProperty("document");
     h.setWorkspaceDefault([second.pubkey]);
     h.remount();
     expect(h.input()).toHaveValue("");
@@ -11546,7 +11583,7 @@ it("seeds over the follow-up a send leaves once a newer message of the viewer's 
     own("4", [second.pubkey]),
   ]);
   expect(h.input()).toHaveValue("@Bea ");
-  expect(readView("scope", "draft:channel", "")).toEqual(sentEmpty);
+  expect(readView("scope", "draft:channel", "")).toEqual(emptied);
 });
 
 it("seeds from history over a follow-up an earlier release saved as the draft, until the first save replaces it", () => {
@@ -11698,7 +11735,7 @@ it("clearing a draft back to the agent Buzz tagged saves nothing, and undo saves
   await h.user.keyboard("{Control>}a{/Control}{Backspace}");
   expect(h.input()).toHaveValue("@Honey ");
   act(() => editor.blur());
-  expect(readView("scope", "draft:channel:thread:root", "")).toEqual(sentEmpty);
+  expect(readView("scope", "draft:channel:thread:root", "")).toEqual(emptied);
   act(() => {
     editor.focus();
     h.input().undo(false);
@@ -11732,7 +11769,7 @@ it("clearing a draft back to a workspace's default agent saves nothing", async (
   expect(h.input()).toHaveValue("@Bea ");
   act(() => h.input().blur());
   expect(readView("scope", "draft:channel:thread:channel-id", emptied)).toEqual(
-    sentEmpty,
+    emptied,
   );
 });
 
@@ -17227,7 +17264,7 @@ it("locks the composer until the sent draft's cleanup succeeds, keeping the reme
   await h.user.click(
     screen.getByRole("button", { name: "Retry draft cleanup" }),
   );
-  expect(readView("scope", "draft:channel", "")).toEqual(sentEmpty);
+  expect(readView("scope", "draft:channel", "")).toEqual(emptied);
   expect(h.input()).toHaveValue("@Honey ");
   expect(retired).toHaveBeenCalledOnce();
   expect(h.messages.send).toHaveBeenCalledOnce();
@@ -24223,7 +24260,7 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
       if (kind === "saves nothing") {
         act(() => h.input().blur());
         expect(readView("scope", "draft:channel:thread:root", "")).toEqual(
-          sentEmpty,
+          emptied,
         );
       } else {
         await h.user.keyboard("{Backspace}");
@@ -24337,7 +24374,7 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     await h.user.keyboard("{Control>}a{/Control}{Backspace}");
     expect(h.input()).toHaveValue("@Honey @Bea ");
     act(() => h.input().blur());
-    expect(readView("scope", key, "")).toEqual(sentEmpty);
+    expect(readView("scope", key, "")).toEqual(emptied);
 
     // Clearing back to the active recipient set stays automatic: provider
     // changes refresh it and remounting re-seeds it.
@@ -24360,7 +24397,7 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     await h.user.keyboard("{Control>}a{/Control}{Backspace}");
     expect(h.input()).toHaveValue("@Bea ");
     act(() => h.input().blur());
-    expect(readView("scope", key, "")).toEqual(sentEmpty);
+    expect(readView("scope", key, "")).toEqual(emptied);
     // Undoing restores the saved draft and blocks subsequent provider changes.
     act(() => {
       h.input().focus();
@@ -24380,7 +24417,7 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     act(() => h.input().blur());
     const manualEmpty = readView("scope", key, null);
     expect(manualEmpty).toMatchObject(emptied);
-    expect(manualEmpty).not.toHaveProperty("afterSend");
+    expect(manualEmpty).toHaveProperty("document");
     h.setWorkspaceDefault([first.pubkey]);
     expect(h.input()).toHaveValue("");
     h.remount();
@@ -24500,7 +24537,7 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     // with the prose and saves post-send empty; undo restores both.
     h.fill("");
     act(() => h.input().blur());
-    writeView("scope", key, sentEmpty);
+    writeView("scope", key, emptied);
     h.remount();
     h.setWorkspaceDefault([first.pubkey]);
     expect(h.input()).toHaveValue("@Honey ");
@@ -24521,7 +24558,7 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     await h.user.keyboard("{Control>}a{/Control}{Backspace}");
     expect(h.input()).toHaveValue("@Honey ");
     act(() => h.input().blur());
-    expect(readView("scope", key, "")).toEqual(sentEmpty);
+    expect(readView("scope", key, "")).toEqual(emptied);
     act(() => {
       h.input().focus();
       h.input().undo(false);

@@ -70,11 +70,8 @@ test("switches contact and latest-message defaults and preserves the edited repl
 
 for (const [saved, edit] of [
   ["chosen", "typing"],
-  ["chosen", "untouched"],
   ["chosen", "picked"],
-  ["chosen", "cleared"],
   ["blank", "typing"],
-  ["same", "typing"],
   ["absent", "typing"],
 ]) {
   test(`a confirmed reply preserves ${saved} recipients after held ${edit}`, async ({
@@ -89,12 +86,8 @@ for (const [saved, edit] of [
     if (saved !== "absent") {
       await input.fill("");
       if (saved !== "blank") {
-        await input.pressSequentially(saved === "same" ? "@Other" : "@Honey");
-        await page
-          .getByRole("option", {
-            name: saved === "same" ? /^Other Honey\b/ : /^Honey\b/,
-          })
-          .click();
+        await input.pressSequentially("@Honey");
+        await page.getByRole("option", { name: /^Honey\b/ }).click();
         await input.pressSequentially("Saved words");
       }
     }
@@ -104,11 +97,9 @@ for (const [saved, edit] of [
       await input.fill("");
       await input.pressSequentially("@Other");
       await page.getByRole("option", { name: /^Other Honey\b/ }).click();
-    } else if (edit === "cleared") await input.fill("");
-    if (edit !== "untouched") {
-      await input.press("End");
-      await input.pressSequentially("Held words");
     }
+    await input.press("End");
+    await input.pressSequentially("Held words");
     const send = page.getByRole("button", {
       name: "Send message",
       exact: true,
@@ -126,9 +117,8 @@ for (const [saved, edit] of [
     await page
       .getByRole("button", { name: "Confirm reply", exact: true })
       .click();
-    if (saved === "chosen" || saved === "same")
-      await expect(input).toContainText("Saved words");
-    if (edit !== "untouched") await expect(input).toContainText("Held words");
+    if (saved === "chosen") await expect(input).toContainText("Saved words");
+    await expect(input).toContainText("Held words");
     // Carrying twice or reopening must neither restore the automatic tag nor resend.
     await page
       .getByRole("button", { name: "Reopen composer", exact: true })
@@ -154,7 +144,7 @@ for (const [saved, edit] of [
     expect(event.tags.filter(([tag]) => tag === "p")).toEqual(
       (saved === "blank"
         ? []
-        : saved === "same" || saved === "absent"
+        : saved === "absent"
           ? [sent.second]
           : edit === "picked"
             ? [sent.first, sent.second]
@@ -173,9 +163,8 @@ for (const [saved, edit] of [
       "",
       "reply",
     ]);
-    if (saved === "chosen" || saved === "same")
-      expect(event.content).toContain("Saved words");
-    if (edit !== "untouched") expect(event.content).toContain("Held words");
+    if (saved === "chosen") expect(event.content).toContain("Saved words");
+    expect(event.content).toContain("Held words");
     await page
       .getByRole("button", { name: "Reopen composer", exact: true })
       .click();
@@ -282,7 +271,7 @@ test("clearing a draft keeps recipient-set agents across reload, restores manual
         ),
       ),
     )
-    .toEqual({ text: "", recipients: [], afterSend: true });
+    .toEqual({ text: "", recipients: [] });
   await page
     .getByRole("button", { name: "Reopen composer", exact: true })
     .click();
@@ -339,16 +328,6 @@ test("clearing a draft keeps recipient-set agents across reload, restores manual
       ),
     )
     .toMatchObject({ text: "", recipients: [] });
-  expect(
-    await page.evaluate(
-      () =>
-        "afterSend" in
-        JSON.parse(
-          localStorage.getItem('buzz-view.v1:["mentions-fixture","draft:c"]') ??
-            "{}",
-        ),
-    ),
-  ).toBe(false);
   await page.reload();
   await expect(input).toHaveJSProperty("value", "");
   await page.getByRole("button", { name: "Load history", exact: true }).click();
@@ -515,7 +494,7 @@ test("a reload with the same people keeps a saved draft's recipients, and refres
         ),
       ),
     )
-    .toEqual({ text: "", recipients: [], afterSend: true });
+    .toEqual({ text: "", recipients: [] });
   await page.reload();
   await expect(input).toHaveJSProperty("value", "");
   await press("Use contact");

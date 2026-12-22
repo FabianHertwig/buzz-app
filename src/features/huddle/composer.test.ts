@@ -36,7 +36,6 @@ import { createHuddleComposerClient } from "./composer-client";
 import type { ComposerCommand, ComposerResponse } from "./composer-contract";
 import { isStableArray } from "../../shared/freeze-array";
 
-const sentEmpty = { text: "", recipients: [], afterSend: true };
 composerDOMFixture();
 const cleanup: (() => void)[] = [];
 afterEach(() => {
@@ -161,7 +160,10 @@ it("keeps drafts on rejection, clears persisted accepted intent in main, and ref
   await expect(remote.messages.send("room", "Hello")).resolves.toBe(
     "accepted-id",
   );
-  expect(readView(h.scope, "draft:room", null)).toEqual(sentEmpty);
+  expect(readView(h.scope, "draft:room", null)).toEqual({
+    text: "",
+    recipients: [],
+  });
   expect(changed).toHaveBeenCalledExactlyOnceWith("draft:room", [
     { key: "draft:room", revision },
   ]);
@@ -225,9 +227,15 @@ it("clears admitted drafts even when the child closes before acknowledgment and 
     args: { ...command.args, text: next.text, draft: JSON.stringify(next) },
   });
   await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(2));
-  expect(readView(h.scope, "draft:room", null)).toEqual(sentEmpty);
+  expect(readView(h.scope, "draft:room", null)).toEqual({
+    text: "",
+    recipients: [],
+  });
   const { remote } = await h.connect();
-  expect(readView(h.scope, "draft:room", null)).toEqual(sentEmpty);
+  expect(readView(h.scope, "draft:room", null)).toEqual({
+    text: "",
+    recipients: [],
+  });
   await expect(remote.messages.send("other", "Wrong room")).rejects.toThrow(
     "destination changed",
   );
@@ -391,7 +399,7 @@ it.each(["unchanged", "different", "re-entered"] as const)(
     await waitFor(() => expect(sent).toHaveBeenCalledWith("accepted-id"));
     await act(async () => {});
     expect(readView(h.scope, "draft:room", null)).toEqual(
-      peer === "unchanged" ? sentEmpty : newer,
+      peer === "unchanged" ? mentionDraft("") : newer,
     );
     expect(editor).toHaveTextContent(
       peer === "different" ? newer.text : "Helper",

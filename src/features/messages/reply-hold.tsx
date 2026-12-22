@@ -17,7 +17,7 @@ import {
 } from "./composer-document";
 import {
   MAX_DRAFT_GIFS,
-  emptySentDraft,
+  followupRevision,
   legacyFollowupDraft,
   mentionDraft,
   type MentionDraft,
@@ -99,9 +99,16 @@ export function ReplyHold({
   // Every message row reads the hold, so its value changes only with it.
   const hold = useMemo(() => ({ held }), [held]);
   const count = release?.count;
+  // By value: a page may pass a new, equal array on every render.
+  const defaultKey = JSON.stringify(composerDefault);
   const draft = useMemo(
-    () => ({ draftKey: `reply-hold:${id}`, release: count, composerDefault }),
-    [id, count, composerDefault],
+    () => ({
+      draftKey: `reply-hold:${id}`,
+      release: count,
+      composerDefault:
+        defaultKey === undefined ? undefined : JSON.parse(defaultKey),
+    }),
+    [id, count, defaultKey],
   );
   return (
     <ReplyHoldContext value={hold}>
@@ -208,11 +215,11 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
   if (!untouched(held)) {
     const savedValue = readView<unknown>(scope, to, null);
     const saved = mentionDraft(savedValue);
-    // Even an empty manual draft owns its recipients. Only a post-send or
-    // legacy follow-up permits the held composer's automatic suggestions.
+    // Even a draft emptied by hand owns its recipients. Only what a send left
+    // behind permits the held composer's automatic suggestions.
     const authored =
       savedValue !== null &&
-      JSON.stringify(savedValue) !== JSON.stringify(emptySentDraft()) &&
+      !followupRevision(JSON.stringify(savedValue)) &&
       !legacyFollowupDraft(saved);
     const previous = authored ? saved : mentionDraft("");
     const incoming = authored ? withoutAutomaticRecipients(held) : held;

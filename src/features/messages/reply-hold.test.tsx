@@ -7,8 +7,9 @@ import {
   composerSchema as schema,
   projectComposerDocument,
 } from "./composer-document";
+import { typedDraft } from "./composer-testing";
 import { followUpQueue } from "./follow-up-queue";
-import { emptySentDraft, mentionDraft } from "./mention-draft";
+import { mentionDraft } from "./mention-draft";
 import { carryHeldDraft, ReplyHold } from "./reply-hold";
 
 afterEach(cleanup);
@@ -104,7 +105,7 @@ it("carries held drafts with mixed automatic, explicit and quiet mentions withou
       recipients: [],
       quiet: [{ ...cam, start: 0, end: 4 }],
     }),
-    mentionDraft({ text: "", recipients: [] }),
+    typedDraft({ text: "", recipients: [] }),
   ]) {
     writeView(scope, to, saved);
     writeView(
@@ -160,7 +161,7 @@ it("carries held drafts with mixed automatic, explicit and quiet mentions withou
 
   // 3. When the target is post-send empty, the held draft keeps both its
   // automatic recipient and quiet mention intact.
-  writeView(scope, to, emptySentDraft());
+  writeView(scope, to, mentionDraft(""));
   writeView(scope, from, heldDoc);
   expect(carryHeldDraft(scope, from, to)).toBe(true);
   const kept = mentionDraft(readView(scope, to, null));
