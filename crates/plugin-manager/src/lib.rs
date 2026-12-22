@@ -654,6 +654,8 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "v3/beekeeper/list-agent-sessions",
     "v3/beekeeper/get-agent-session-messages",
     "v3/beekeeper/get-agent-attention",
+    "v3/beekeeper/get-remote-agent-settings",
+    "v3/beekeeper/save-remote-agent-settings",
     "GET v1/auth/me",
     "v1/buzz/nostr-identities/current",
     "v1/buzz/nostr-identities/delete",
@@ -4606,6 +4608,12 @@ mod tests {
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/list-agent-sessions")));
             assert!(operations.contains(&format!(
                 "POST {base}v3/beekeeper/get-agent-session-messages"
+            )));
+            assert!(operations.contains(&format!(
+                "POST {base}v3/beekeeper/get-remote-agent-settings"
+            )));
+            assert!(operations.contains(&format!(
+                "POST {base}v3/beekeeper/save-remote-agent-settings"
             )));
             assert!(operations.contains(&format!("POST {base}v1/buzz/nsec-backups/status")));
             // Plugins act with the native session, so community deletion stays on the web.

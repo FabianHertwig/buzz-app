@@ -20,6 +20,8 @@ import {
 import { useToastNotification } from "../../../shared/design-system/ui/Toast";
 import { EmptyState } from "../../../shared/design-system/ui/EmptyState";
 import { InlineHeader } from "../../../shared/design-system/ui/Header";
+import { Tabs } from "../../../shared/design-system/ui/Tabs";
+import { GlobalInstructions } from "./GlobalInstructions";
 import { writeClipboardText } from "../../../shared/clipboard";
 import { ManagementRow } from "../ManagementRow";
 import { ManagementSection } from "../ManagementSection";
@@ -126,6 +128,9 @@ function AgentList({
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [retrying, setRetrying] = useState(false);
+  const [view, setView] = useState<"agents" | "instructions">("agents");
+  // Mounted on first visit, then kept so an unsaved draft survives a tab switch.
+  const [visited, setVisited] = useState(false);
   const activeRef = useRef(active);
   activeRef.current = active;
   const refresh = useRef(() => {});
@@ -213,66 +218,89 @@ function AgentList({
       aria-label="Remote agents"
     >
       {showHeading && <InlineHeader title="Remote agents" />}
-      <AgentSection>
-        {loading && (
-          <p role="status" className="text-body-sm text-secondary">
-            Loading agents…
-          </p>
-        )}
-        {error && (
-          <div role="alert">
+      <Tabs
+        label="Remote agents view"
+        variant="segmented"
+        size="sm"
+        value={view}
+        items={[
+          { value: "agents", label: "Agents" },
+          { value: "instructions", label: "Instructions" },
+        ]}
+        onValueChange={(next) => {
+          setView(next);
+          if (next === "instructions") setVisited(true);
+        }}
+      />
+      {visited && (
+        <div hidden={view !== "instructions"}>
+          <AgentSection>
+            <GlobalInstructions client={client} />
+          </AgentSection>
+        </div>
+      )}
+      <div hidden={view !== "agents"}>
+        <AgentSection>
+          {loading && (
+            <p role="status" className="text-body-sm text-secondary">
+              Loading agents…
+            </p>
+          )}
+          {error && (
+            <div role="alert">
+              <EmptyState
+                icon={<RobotIcon />}
+                title="Couldn’t load agents"
+                description={error}
+                action={
+                  <Button
+                    variant="subtle"
+                    loading={retrying}
+                    onClick={() => refresh.current()}
+                  >
+                    Try again
+                  </Button>
+                }
+              />
+            </div>
+          )}
+          {agents?.length === 0 && (
             <EmptyState
               icon={<RobotIcon />}
-              title="Couldn’t load agents"
-              description={error}
+              title="No agents yet"
+              description="Create agents in the Agents tab. They’ll show up here."
               action={
-                <Button
-                  variant="subtle"
-                  loading={retrying}
-                  onClick={() => refresh.current()}
-                >
-                  Try again
-                </Button>
+                openAgents && (
+                  <Button
+                    variant="prominent"
+                    onClick={() => {
+                      if (active()) openAgents();
+                    }}
+                  >
+                    Open Agents
+                  </Button>
+                )
               }
+              level={4}
             />
-          </div>
-        )}
-        {agents?.length === 0 && (
-          <EmptyState
-            icon={<RobotIcon />}
-            title="No agents yet"
-            description="Create agents in the Agents tab. They’ll show up here."
-            action={
-              openAgents && (
-                <Button
-                  variant="prominent"
-                  onClick={() => {
-                    if (active()) openAgents();
-                  }}
-                >
-                  Open Agents
-                </Button>
-              )
-            }
-            level={4}
-          />
-        )}
-        {agents && agents.length > 0 && (
-          <ul className="m-0 list-none p-0" aria-label="Your remote agents">
-            {agents.map((agent) => (
-              <AgentRow
-                key={agent.id}
-                agent={agent}
-                active={active}
-                saved={savedAgents.find(
-                  ({ pubkey }) => pubkey === agent.pubkey,
-                )}
-                openAgent={openAgent}
-              />
-            ))}
-          </ul>
-        )}
-      </AgentSection>
+          )}
+          {agents && agents.length > 0 && (
+            <ul className="m-0 list-none p-0" aria-label="Your remote agents">
+              {agents.map((agent) => (
+                <AgentRow
+                  key={agent.id}
+                  agent={agent}
+                  active={active}
+                  saved={savedAgents.find(
+                    ({ pubkey }) => pubkey === agent.pubkey,
+                  )}
+                  openAgent={openAgent}
+                />
+              ))}
+            </ul>
+          )}
+        </AgentSection>
+      </div>
     </section>
   );
 }

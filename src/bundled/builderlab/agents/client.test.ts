@@ -459,6 +459,39 @@ it.each([
     );
   },
 );
+it("reads and saves global instructions through the beekeeper routes", async () => {
+  const h = await fixture();
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({ settings: { global_instructions: "Be brief." } }),
+  );
+  expect(await h.client.getRemoteAgentSettings(h.signal)).toEqual({
+    globalInstructions: "Be brief.",
+  });
+  const read = vi.mocked(h.host.request).mock.calls[0]?.[0];
+  expect(read?.url).toMatch(/v3\/beekeeper\/get-remote-agent-settings$/);
+  expect(read?.body).toBe("{}");
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({ settings: { global_instructions: "" } }),
+  );
+  expect(await h.client.saveRemoteAgentSettings("", h.signal)).toEqual({
+    globalInstructions: "",
+  });
+  const save = vi.mocked(h.host.request).mock.calls[1]?.[0];
+  expect(save?.url).toMatch(/v3\/beekeeper\/save-remote-agent-settings$/);
+  expect(JSON.parse(save?.body ?? "")).toEqual({
+    settings: { global_instructions: "" },
+  });
+});
+it.each(["   ", "x".repeat(20_001)])(
+  "refuses to save invalid global instructions before sending",
+  async (value) => {
+    const h = await fixture();
+    await expect(
+      h.client.saveRemoteAgentSettings(value, h.signal),
+    ).rejects.toThrow("Global instructions must be");
+    expect(h.host.request).not.toHaveBeenCalled();
+  },
+);
 it.each([
   null,
   [null],

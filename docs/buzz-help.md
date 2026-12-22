@@ -207,6 +207,10 @@ if that desktop app is up and running.
     **Delete on the web**.
     Builderlab's **Connections** lists the apps your agents use for you, tells
     you when one expires and reconnects it in your browser.
+    Builderlab's **Remote agents** has **Agents** and **Instructions** tabs.
+    Instructions are added to every remote agent's own and apply on each
+    agent's next turn; edit them, or **Import from file** (`.md` or `.txt`),
+    then **Save**.
 - **Profiles**: Hover over a chat avatar to see the person’s status and
   shared local time. Click the portrait to open their profile. In **About**,
   click a verified username to copy it. Use **Copy npub** to copy the full public key.

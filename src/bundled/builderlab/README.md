@@ -231,6 +231,14 @@ agents are not migrated into this type.
   name. Retry the same name after an uncertain failure within the server's
   seven-day replay window. Instructions are limited to 20,000 characters,
   affect newly accepted tasks and are never published to the relay.
+  Settings → Builderlab → Remote agents has Agents and Instructions tabs. The
+  Instructions tab reads and saves the account's global instructions, shared by
+  all its remote agents, through `get-remote-agent-settings` and
+  `save-remote-agent-settings` (`GlobalInstructions.tsx`). The same 20,000
+  character limit applies; empty clears them, whitespace-only is refused, a
+  failed save keeps the draft, and **Import from file** loads a local `.md` or
+  `.txt` into the editor with no extra host grant. Changes apply on each agent's
+  next turn.
 - `known-communities/` keeps the account's community list in step with this
   device through the `knownCommunities` capability while signed in, in native
   builds with a configured service. The list is an account-scoped set behind

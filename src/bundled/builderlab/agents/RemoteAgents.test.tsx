@@ -390,3 +390,110 @@ it("uses saved avatars and opens saved rows independently of their action menus"
     view.container.querySelector("img[src='https://example.com/helper.png']"),
   ).toBeNull();
 });
+const settingsBody = (global_instructions: string) => ({
+  status: 200,
+  headers: {},
+  body: JSON.stringify({ settings: { global_instructions } }),
+});
+async function instructionsTab(
+  handle: (input: HostRequest) => Promise<HostResponse>,
+) {
+  const h = await fixture();
+  h.request.mockImplementation(async (input) =>
+    input.url.includes("remote-agent-settings")
+      ? handle(input)
+      : response([row]),
+  );
+  render(<RemoteAgents {...h} active={() => true} />);
+  await userEvent.click(screen.getByRole("tab", { name: "Instructions" }));
+  return h;
+}
+it("loads, edits and saves global instructions", async () => {
+  const h = await instructionsTab(async (input) =>
+    input.url.endsWith("get-remote-agent-settings")
+      ? settingsBody("Be brief.")
+      : settingsBody(
+          JSON.parse(input.body ?? "{}").settings.global_instructions,
+        ),
+  );
+  const box = await screen.findByRole("textbox", {
+    name: "Global instructions",
+  });
+  expect(box).toHaveValue("Be brief.");
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  await userEvent.type(box, " Cite sources.");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull(),
+  );
+  const save = h.request.mock.calls.find(([input]) =>
+    input.url.endsWith("save-remote-agent-settings"),
+  )?.[0];
+  expect(JSON.parse(save?.body ?? "{}")).toEqual({
+    settings: { global_instructions: "Be brief. Cite sources." },
+  });
+  expect(box).toHaveValue("Be brief. Cite sources.");
+});
+it("retries a failed load of global instructions", async () => {
+  let fail = true;
+  await instructionsTab(async () => {
+    if (fail) return { status: 403, headers: {}, body: "{}" };
+    return settingsBody("Loaded.");
+  });
+  const alert = await screen.findByText("Couldn’t load instructions");
+  expect(alert).toBeVisible();
+  fail = false;
+  await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(
+    await screen.findByRole("textbox", { name: "Global instructions" }),
+  ).toHaveValue("Loaded.");
+});
+it("keeps the draft when saving fails and discards back to the saved text", async () => {
+  await instructionsTab(async (input) =>
+    input.url.endsWith("get-remote-agent-settings")
+      ? settingsBody("Saved.")
+      : { status: 500, headers: {}, body: "{}" },
+  );
+  const box = await screen.findByRole("textbox", {
+    name: "Global instructions",
+  });
+  await userEvent.type(box, " More.");
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 500");
+  expect(box).toHaveValue("Saved. More.");
+  await userEvent.click(screen.getByRole("button", { name: "Discard" }));
+  expect(box).toHaveValue("Saved.");
+});
+it("blocks whitespace-only global instructions but lets them be cleared", async () => {
+  await instructionsTab(async () => settingsBody("Saved."));
+  const box = await screen.findByRole("textbox", {
+    name: "Global instructions",
+  });
+  await userEvent.clear(box);
+  await userEvent.type(box, "   ");
+  expect(await screen.findByRole("alert")).toHaveTextContent("Add some text");
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  await userEvent.clear(box);
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+});
+it("imports a markdown file into the editor and refuses text over the limit", async () => {
+  await instructionsTab(async () => settingsBody(""));
+  const box = await screen.findByRole("textbox", {
+    name: "Global instructions",
+  });
+  const input = screen.getByLabelText("Instructions file", {
+    selector: "input",
+  });
+  await userEvent.upload(
+    input,
+    new File(["# Rules\nBe kind."], "AGENTS.md", { type: "text/markdown" }),
+  );
+  await waitFor(() => expect(box).toHaveValue("# Rules\nBe kind."));
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+  await userEvent.upload(
+    input,
+    new File(["x".repeat(20_001)], "big.txt", { type: "text/plain" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("at most 20,000");
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+});

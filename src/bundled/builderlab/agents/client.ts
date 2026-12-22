@@ -111,6 +111,20 @@ export function validInstructions(value: unknown): value is string {
   );
 }
 
+export type RemoteAgentSettings = Readonly<{ globalInstructions: string }>;
+
+/** Reads the settings from `{ settings: {...} }` or the bare object; an omitted
+ * (empty) field means no instructions. */
+function globalInstructionsOf(
+  result: Record<string, unknown>,
+): RemoteAgentSettings {
+  const settings = (result.settings ?? result) as Record<string, unknown>;
+  const value = settings?.global_instructions ?? "";
+  if (!validInstructions(value))
+    throw new Error("Builderlab returned invalid global instructions.");
+  return { globalInstructions: value };
+}
+
 function resultStatus(value: unknown) {
   return typeof value === "string"
     ? (value.split("_").at(-1) ?? "")
@@ -242,6 +256,7 @@ export function createAgentClient(
   function readRequest(
     path:
       | "get-model-catalog"
+      | "get-remote-agent-settings"
       | "list-agents"
       | "get-agent-turn-status"
       | "list-agent-sessions"
@@ -559,6 +574,30 @@ export function createAgentClient(
           ? { recommended: { modelId: recommended.id, reasoningEffort } }
           : {}),
       };
+    },
+    /** Account-wide instructions added to every remote agent's own. */
+    async getRemoteAgentSettings(
+      signal: AbortSignal,
+    ): Promise<RemoteAgentSettings> {
+      return globalInstructionsOf(
+        await readRequest("get-remote-agent-settings", {}, signal),
+      );
+    },
+    async saveRemoteAgentSettings(
+      globalInstructions: string,
+      signal: AbortSignal,
+    ): Promise<RemoteAgentSettings> {
+      if (!validInstructions(globalInstructions))
+        throw new Error(
+          `Global instructions must be empty or contain up to ${MAX_INSTRUCTIONS_LENGTH} characters of nonblank text.`,
+        );
+      return globalInstructionsOf(
+        await request(
+          "save-remote-agent-settings",
+          { settings: { global_instructions: globalInstructions } },
+          signal,
+        ),
+      );
     },
     async updateModel(
       agent: RemoteAgent,
