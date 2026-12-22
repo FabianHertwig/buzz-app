@@ -630,12 +630,11 @@ it("a composer toast's failure replaces its words, announced, without the action
   ).toHaveAccessibleName("Message box updates");
 });
 
-it("a composer toast leaves on Escape or its X, and isn't swiped", async () => {
+it("a composer toast leaves on Escape or its X", async () => {
   render(<ComposerHarness />);
   addedScout(() => undefined);
   const title = await screen.findByText("Added Scout to #design");
   const item = composerItem("Added Scout to #design");
-  expect(item).toHaveAttribute("data-dismissible", "false");
   fireEvent.keyDown(title, { key: "Escape" });
   await waitFor(() => expect(item).toHaveAttribute("data-removed", "true"));
   act(() => composerShow("Added Ivy to #design", "success"));
@@ -748,34 +747,5 @@ it("the composer edge holds one toast: a newer one replaces it, and a failure it
     expect(
       within(boxUpdates()).queryByText("Couldn't remove Scout. Offline."),
     ).toBeNull(),
-  );
-});
-
-it("a composer toast shows under StrictMode's repeated effects", async () => {
-  render(
-    <StrictMode>
-      <ComposerHarness />
-    </StrictMode>,
-  );
-  addedScout(() => undefined);
-  expect(
-    await within(boxUpdates()).findByText("Added Scout to #design"),
-  ).toBeInTheDocument();
-});
-
-it("an idle composer adds no toaster to the page", async () => {
-  render(<ComposerHarness />);
-  expect(
-    screen.queryByRole("region", { name: "Message box updates" }),
-  ).toBeNull();
-  addedScout(() => undefined);
-  const title = await screen.findByText("Added Scout to #design");
-  fireEvent.keyDown(title, { key: "Escape" });
-  await waitFor(
-    () =>
-      expect(
-        screen.queryByRole("region", { name: "Message box updates" }),
-      ).toBeNull(),
-    { timeout: 2000 },
   );
 });

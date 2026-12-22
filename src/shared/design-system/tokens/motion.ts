@@ -33,13 +33,3 @@ export const MOTION_PRESETS = {
     use: string;
   }
 >;
-
-export type MotionPreset = keyof typeof MOTION_PRESETS;
-
-/** Milliseconds a preset runs for here and now, for a fallback timer or a
- * measured wait: 0 with reduced motion, as the CSS variables are. */
-export function motionMs(preset: MotionPreset) {
-  if (globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
-    return 0;
-  return MOTION_PRESETS[preset].transition.duration * 1000;
-}
