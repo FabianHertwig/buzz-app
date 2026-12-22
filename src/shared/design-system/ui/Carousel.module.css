@@ -17,7 +17,8 @@
 }
 /* A softened edge, not a hard cut, on the outer items. The mask is sized to
    the items shown (front, a neighbour and an edge item each side) and
-   centered, so it lands on the outer items at any width. */
+   centered, and never wider than the track, so a narrow track fades the
+   items it cuts into instead of clipping them. */
 .track[data-many] {
   perspective: 60rem;
   mask-image: linear-gradient(
@@ -27,7 +28,7 @@
     black 92%,
     transparent
   );
-  mask-size: calc(var(--carousel-slot-width) * 4.1) 100%;
+  mask-size: min(100%, calc(var(--carousel-slot-width) * 4.1)) 100%;
   mask-position: center;
   mask-repeat: no-repeat;
 }
