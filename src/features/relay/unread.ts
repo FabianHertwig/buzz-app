@@ -34,6 +34,7 @@ import type { ReadJournal } from "./read-state-storage";
 import { markMessage } from "./read-state-retention";
 import { LIVE_RESUME_LAG } from "./live";
 import type { Priority, RelayReader } from "./reader";
+import { eventVisibility } from "./event-access";
 import { foldMessages, deletionApplies, messageAuthor } from "./fold";
 import { reactionTarget } from "./reaction-target";
 import { compareIds, eventMs } from "./message-order";
@@ -3831,11 +3832,39 @@ export function createUnread({
         bytes -= eventBytes(event);
       }
   }
-  function accept(batch: readonly RelayEvent[]) {
+  /** Deletions as the relay sent them, by id. The session drops one whose
+   * target it does not hold, but a read sent before the deletion, or answered
+   * by a lagging replica, can still return that target. */
+  const sentDeletions = new Map<string, RelayEvent>();
+  function rememberDeletions(sent: readonly RelayEvent[]) {
+    for (const event of sent)
+      if (event.kind === 5 || event.kind === 9005)
+        sentDeletions.set(event.id, event);
+    for (const id of sentDeletions.keys()) {
+      if (sentDeletions.size <= 1024) break;
+      sentDeletions.delete(id);
+    }
+  }
+  function accept(received: readonly RelayEvent[]) {
     if (closed) return false;
+    const incoming = new Map(received.map((event) => [event.id, event]));
+    const visible = eventVisibility(
+      allowed,
+      (id) => incoming.get(id) ?? events.get(id),
+    );
+    const batch = [
+      ...received,
+      ...[...sentDeletions.values()].filter(
+        (event) =>
+          !incoming.has(event.id) &&
+          event.tags.some(
+            ([name, id]) => name === "e" && id && incoming.has(id),
+          ) &&
+          visible(event),
+      ),
+    ];
     retract(batch);
     const changed = new Set<string>();
-    const incoming = new Map(batch.map((event) => [event.id, event]));
     const owners = channelOwnership((id) => incoming.get(id) ?? events.get(id));
     let evicted = false;
     // Roots of this batch's replies, resolved before an eviction can drop
@@ -6057,6 +6086,7 @@ export function createUnread({
       });
     },
     accept,
+    rememberDeletions,
     purge,
     /** `covered`: the membership route's replay was continuous, so read state
      * resumes from it instead of reading its snapshot again. */

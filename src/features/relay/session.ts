@@ -1428,6 +1428,7 @@ export function createRelaySession(
               "events.reconcile.acceptors.unread",
             );
             try {
+              unread.rememberDeletions(events);
               unread.accept(visible);
             } finally {
               runtimePerformance.end(unreadFrame);

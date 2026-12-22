@@ -427,24 +427,27 @@ it("owner deletion reconciles agent message unread evidence but keeps agent reac
 });
 
 it.each([5, 9005])(
-  "later kind-%s deletions resolve repair-only evidence without seeding a window",
+  "kind-%s deletions during or after a repair resolve its evidence without seeding a window",
   async (kind) => {
     const h = setup();
     h.grant("room");
     const row = message(h.alice, "room", "repair only", 11);
-    h.query.mockImplementation(async (filters) =>
-      filters[0]?.kinds?.includes(9) ? [row] : [],
-    );
-    await h.session.unread.ensure();
-    expect(h.snapshot().observedCount).toBe(1);
-    const window = h.session.channels.window("room");
-    expect(window.rows).toHaveLength(0);
+    const deletedMidRead = message(h.alice, "room", "deleted mid-read", 12);
     const deletion = (author: typeof h.alice, ids = [row.id]) =>
       signed(author, {
         kind,
         content: "",
         tags: [["h", "room"], ...ids.map((id) => ["e", id])],
       });
+    h.query.mockImplementation(async (filters) => {
+      if (!filters[0]?.kinds?.includes(9)) return [];
+      h.emit([deletion(h.alice, [deletedMidRead.id])]);
+      return [row, deletedMidRead];
+    });
+    await h.session.unread.ensure();
+    expect(h.snapshot().observedCount).toBe(1);
+    const window = h.session.channels.window("room");
+    expect(window.rows).toHaveLength(0);
     h.emit([deletion(h.viewer)]);
     expect(h.snapshot().observedCount).toBe(1);
     h.emit([deletion(h.alice, [row.id, "f".repeat(64)])]);
