@@ -1,3 +1,4 @@
+import type { MinimizedMessages } from "./minimized-messages";
 import {
   useCallback,
   useEffect,
@@ -135,6 +136,7 @@ function snapshot(state: MutableArrival): GutterArrivalState {
 export function useGutterArrivalPreview({
   enabled,
   runs,
+  minimized,
   rows,
   windowStatus,
   awaitingHead,
@@ -148,6 +150,7 @@ export function useGutterArrivalPreview({
 }: {
   enabled: boolean;
   runs: readonly GutterRunEntry[];
+  minimized?: MinimizedMessages;
   rows: readonly ChannelMessage[];
   windowStatus: ChannelWindow["status"];
   awaitingHead: boolean;
@@ -321,7 +324,10 @@ export function useGutterArrivalPreview({
     ) => {
       if (!arrivedRows.length) return;
       const baseHold = Math.max(
-        ...arrivedRows.map((row) => describeArrivalPreview(row).holdMs),
+        ...arrivedRows.map(
+          (row) =>
+            describeArrivalPreview(row, minimized?.get(row.id)?.title).holdMs,
+        ),
       );
       const current = activeRef.current;
       const now = performance.now();
@@ -410,7 +416,7 @@ export function useGutterArrivalPreview({
       }, enterMs);
       startLoop();
     },
-    [clearActiveTimers, emitProgress, startLoop],
+    [clearActiveTimers, emitProgress, startLoop, minimized],
   );
 
   const setPaused = useCallback(

@@ -406,7 +406,9 @@ it("keeps an agent-avatar hint without granting ownership or native controls", a
         name: /^(Start|Stop|Restart|Delete agent)$/,
       }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByText("Managed by")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Agent identity" }),
+    ).not.toBeInTheDocument();
     expect(f.session.agentChoices.snapshot().identities).toEqual([]);
 
     view.rerender(show(false));

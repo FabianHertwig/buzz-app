@@ -17,6 +17,10 @@ import type { Attachment } from "../../features/relay/contracts";
 import { useRelayConnection } from "../../features/relay/react";
 import type { RelayData } from "../../features/relay/service";
 import { Button } from "../../shared/design-system/ui/Button";
+import {
+  StillFrame,
+  useStillFrame,
+} from "../../shared/design-system/ui/StillFrame";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { SharedImportDialog } from "./AgentBrowse";
 import {
@@ -134,6 +138,8 @@ export function AgentCardAttachment({
     connection.status === "ready" ? connection.origin : undefined;
   const shown = shared ?? { name, model: "" };
   const portrait = useAgentPortraitSource(shown, community);
+  const picture = portrait.pack?.preview ?? portrait.src;
+  const still = useStillFrame(picture);
   // Not a card after all: show the picture it is.
   if (shared === null)
     return <img className={styles.picture} src={source} alt={name} />;
@@ -146,6 +152,7 @@ export function AgentCardAttachment({
     setAttempt((value) => value + 1);
   };
   const small = size === "small";
+  const icon = <RobotIcon size={20} aria-hidden="true" />;
   const action = (
     <Button
       ref={trigger}
@@ -174,8 +181,16 @@ export function AgentCardAttachment({
           }}
           title={shown.name}
           caption={shown.model || undefined}
-          image={portrait.pack?.preview ?? portrait.src}
-          icon={<RobotIcon size={20} aria-hidden="true" />}
+          image={still ? undefined : picture}
+          icon={
+            still && picture ? (
+              <span className={styles.still}>
+                <StillFrame key={picture} src={picture} fallback={icon} />
+              </span>
+            ) : (
+              icon
+            )
+          }
           status={failed ? "Couldn’t load" : undefined}
           statusTone="danger"
           loading={waiting}

@@ -59,6 +59,7 @@ afterEach(() => {
 async function setup(
   follows: ThreadFollowStorage = memoryThreadFollows(),
   initial?: ReadJournal,
+  extra?: { followTaggedThreads?: boolean },
 ) {
   let journal: ReadJournal | undefined = initial;
   // Nothing beyond the retained window: every parent lookup answers "not yours".
@@ -104,7 +105,14 @@ async function setup(
     ensure() {},
     loadOlder() {},
   };
-  const owner = createUnread({ reads, channels, reader, viewer, follows });
+  const owner = createUnread({
+    reads,
+    channels,
+    reader,
+    viewer,
+    follows,
+    ...extra,
+  });
   owners.push(owner);
   const unread = owner.capability;
   /** Settles the parent lookups that undecided replies queue. */
@@ -757,4 +765,50 @@ it("warns when a peer's follow choices can't be read, without failing read sync"
   const { unread } = await setup(follows);
   expect(unread.sync().status).not.toBe("error");
   expect(unread.sync().error).toMatch("can't be read here");
+});
+
+it("follows threads on non-quiet reply tags when enabled, while saving an explicit follow on markUnreadLocal", async () => {
+  const follows = memoryThreadFollows();
+  const { owner, unread, settled } = await setup(follows, undefined, {
+    followTaggedThreads: true,
+  });
+  owner.setMutedThreads([]);
+  const root = event(peer, 10, []);
+  const tag = reply(peer, 11, root, root, [["p", viewer]]);
+  const later = reply(peer, 12, root);
+  const quietRoot = event(peer, 13, []);
+  const quietTag = reply(peer, 14, quietRoot, quietRoot, [
+    ["p", viewer],
+    ["audience", "agents"],
+  ]);
+  const afterQuiet = reply(peer, 15, quietRoot);
+  owner.accept([root, tag, later, quietRoot, quietTag, afterQuiet]);
+  await settled(afterQuiet);
+
+  expect(unread.following("c0", root.id)).toBe(true);
+  expect(unread.attention("c0", later.id)).toMatchObject({
+    status: "eligible",
+    category: "thread",
+    unread: true,
+  });
+  expect(unread.following("c0", quietRoot.id)).toBe(false);
+  expect(unread.attention("c0", afterQuiet.id)).toMatchObject({
+    status: "ineligible",
+    unread: false,
+  });
+
+  // Marking a reply unread in a tag-only thread saves an explicit follow so
+  // deleting the tagging reply keeps the thread followed.
+  await unread.markUnreadLocal({
+    kind: "message",
+    channelId: "c0",
+    messageId: later.id,
+  });
+  const del: RelayEvent = { ...event(peer, 20, [["e", tag.id]]), kind: 5 };
+  owner.accept([del]);
+  expect(follows.read().get(`c0:${root.id}`)).toBe(true);
+  expect(unread.following("c0", root.id)).toBe(true);
+
+  await unread.follow("c0", root.id, false);
+  expect(unread.following("c0", root.id)).toBe(false);
 });

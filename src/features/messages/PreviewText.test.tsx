@@ -163,6 +163,34 @@ it("binds a verified handle written in another case, as messages do", () => {
   expect(targets(view)).toEqual([profileTarget(ash)]);
 });
 
+it("shows a team's members as its one chip, whole or cut, as messages do", () => {
+  const body = "ask @tomb @Mic to look";
+  const event = {
+    kind: 9,
+    content: body,
+    tags: [
+      ["p", tomb],
+      ["p", mic],
+      ["buzz:team", "Spy Kids", tomb, mic],
+    ],
+  } as unknown as Parameters<typeof eventMentions>[0];
+  const signed = eventMentions(event);
+  const whole = preview(body, signed);
+  expect(chips(whole)).toEqual(["Spy Kids"]);
+  expect(whole).toHaveTextContent("ask Spy Kids to look");
+  expect(whole.querySelector("button")).toBeNull();
+  const cut = preview(body, signed, { text: "ask @tomb @M…", full: body });
+  expect(cut).toHaveTextContent("ask Spy Kids…");
+  const quiet = preview(body, {
+    mentions: [],
+    mentionReferences: [tomb, mic],
+    teamMentions: signed.teamMentions,
+  } as Signed);
+  expect(quiet.querySelector("[data-mention-reference]")).toHaveTextContent(
+    "Spy Kids",
+  );
+});
+
 it("does not chip a name the message does not mention, or an edited body", () => {
   expect(chips(preview("ugh @tomb", { mentions: [] }))).toEqual([]);
   const edited = preview("hey @tomb", { mentions: [tomb], edited: true });
@@ -376,6 +404,31 @@ it("keeps chips beside a repaired wrapped link", () => {
   expect(chips(view)).toEqual(["tomb", "Wes"]);
   expect(view).toHaveTextContent(
     text.replace("@tomb", "tomb").replace("@Wes", "Wes"),
+  );
+});
+
+it("draws the message's custom emoji as its conversation does and leaves other shortcodes as text", () => {
+  const body =
+    ":party: https://example.org/pull/1 `:party:` :unknown: and @tomb";
+  const view = render(
+    <PreviewText
+      text={messagePreview(body)}
+      mentions={{
+        content: body,
+        mentions: [tomb],
+        emoji: [{ shortcode: "party", url: "https://example.org/party.png" }],
+      }}
+      session={{ ...session, media: (url: string) => url } as RelaySession}
+      channelId="room"
+    />,
+  );
+  expect(view.getByRole("img", { name: ":party:" })).toHaveAttribute(
+    "src",
+    "https://example.org/party.png",
+  );
+  expect(chips(view.container)).toEqual(["tomb"]);
+  expect(view.container).toHaveTextContent(
+    "https://example.org/pull/1 :party: :unknown: and tomb",
   );
 });
 

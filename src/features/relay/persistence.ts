@@ -1,3 +1,4 @@
+import { HEAD_MAX_AGE } from "./head-age";
 import { createCacheDatabase, type CacheThen } from "./cache-idb";
 import { byteSize, cachedByteSize } from "./budget";
 import {
@@ -71,7 +72,6 @@ const mirror = (row: { key: string }) => Number(row.key.endsWith(MIRROR));
 /** The largest row saved; a larger one is not written at all. */
 export const MAX_BYTES = 8 * 1024 * 1024;
 const MAX_HEADS = 64;
-const MAX_AGE = 24 * 60 * 60 * 1000;
 type HeadMeta = { key: string; bytes: number; savedAt: number };
 type Record = SavedHead & HeadMeta & { scope: string };
 type ScopedRow = Pick<Record, "scope" | "channelId"> & { key: IDBValidKey };
@@ -385,7 +385,8 @@ export function createHeadPersistence(
             rows
               .filter(
                 (row) =>
-                  row.scope === scope && Date.now() - row.savedAt < MAX_AGE,
+                  row.scope === scope &&
+                  Date.now() - row.savedAt < HEAD_MAX_AGE,
               )
               .sort((a, b) => b.savedAt - a.savedAt)
               .slice(0, MAX_HEADS),
@@ -418,7 +419,7 @@ export function createHeadPersistence(
             if (
               total > MAX_BYTES ||
               count > MAX_HEADS ||
-              Date.now() - entry.savedAt >= MAX_AGE
+              Date.now() - entry.savedAt >= HEAD_MAX_AGE
             )
               deleteHead(store, entry.key);
           }

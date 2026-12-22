@@ -61,6 +61,7 @@ type Job = {
   timer: ReturnType<typeof setTimeout>;
   deadlineMs: number;
   running: boolean;
+  windowStarted?: number;
   snapshot: boolean;
   library: boolean;
   /** Set for a name-only profile search; `filters` then hold the equivalent
@@ -114,6 +115,7 @@ export function createRelayReader(
   )
     throw new Error("Invalid relay read budget");
   let sequence = 0;
+  let windowLatencyMs: number | undefined;
   const jobs = new Map<string, Job>();
   let closed = false;
   let recovering = false;
@@ -163,6 +165,15 @@ export function createRelayReader(
   }
   function finish(job: Job, events?: ReadValue, error?: unknown) {
     if (jobs.get(job.key) !== job) return;
+    // A hover and a click can share a single window read. Sample it once,
+    // weighting the latest response as much as all previous ones together.
+    if (events && job.windowStarted !== undefined) {
+      const elapsed = performance.now() - job.windowStarted;
+      windowLatencyMs =
+        windowLatencyMs === undefined
+          ? elapsed
+          : (windowLatencyMs + elapsed) / 2;
+    }
     job.queued(error ? "error" : "ok");
     job.fetched?.(error ? "error" : "ok");
     jobs.delete(job.key);
@@ -197,6 +208,14 @@ export function createRelayReader(
       job.timer = setTimeout(() => timedOut(job), job.deadlineMs);
       job.queued();
       job.fetched = profiling.start("read.fetch", job.id);
+      // Measure history pages at dispatch, excluding queueing, retry backoff
+      // and the separate auxiliary reads that enrich already-shown rows.
+      if (
+        job.filters.some(
+          (filter) => filter.top_level && filter.include_summaries,
+        )
+      )
+        job.windowStarted = performance.now();
       // Catch synchronous adapter failures as well as rejected promises.
       try {
         if (job.library) {
@@ -438,6 +457,7 @@ export function createRelayReader(
   });
   return {
     reader,
+    windowLatencyMs: () => windowLatencyMs,
     /** A send must check current access even when regular reads fill admission. */
     readMentionRoster: (
       filter: ReadFilter,

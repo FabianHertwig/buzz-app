@@ -14,6 +14,7 @@ import {
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { InboxItem } from "../../features/relay/inbox";
+import type { ChannelSummary } from "../../features/relay/contracts";
 import type {
   PageTabsProps,
   PageTabTarget,
@@ -62,6 +63,8 @@ import {
 } from "../../shared/design-system/ui/PanelHeader";
 import {
   BellIcon,
+  BellMinusIcon,
+  BellPlusIcon,
   CheckIcon,
   EnvelopeIcon,
   EnvelopeOpenIcon,
@@ -146,6 +149,35 @@ const targetOf = (item: InboxItem) => ({
 // A press on one of these, or one of these keys, chooses something else.
 const CHOICES =
   'a[href], button, input, select, textarea, summary, [contenteditable="true"], [contenteditable=""], [role="button"], [role="tab"], [role="link"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"], [role="checkbox"], [role="radio"], [role="switch"]';
+/** A row whose menu is opening or open, with the state its actions show. */
+type MenuTarget = {
+  id: string;
+  unread: boolean;
+  follow?: { rootId: string; following: boolean };
+};
+
+/** The thread a row's menu follows: its thread, or the one its top-level
+ * message would start. None in a DM, for a reply whose root is unknown, for a
+ * session's top-level timeline (several unrelated messages), or
+ * where a message's own menu offers none (a channel not joined or not
+ * current). */
+function followRoot(item: InboxItem, channel: ChannelSummary | undefined) {
+  if (
+    !channel ||
+    channel.channelType === "dm" ||
+    channel.cached ||
+    (channel.readOnly && channel.viewerRole !== "guest") ||
+    item.rootUnknown ||
+    // A session's top-level timeline, including its mention-only projection.
+    item.timeline ||
+    (channel.channelType === "solo" && !item.thread)
+  )
+    return;
+  if (item.target.kind === "thread") return item.target.rootId;
+  if (item.target.kind === "message")
+    return item.rootId ?? item.target.messageId;
+}
+
 const CHOICE_KEYS = new Set(["Enter", " ", "Escape", "ContextMenu"]);
 const MODIFIER_KEYS = new Set([
   "Shift",
@@ -600,17 +632,14 @@ function InboxList({
   const [pending, setPending] = useState(false);
   const [refreshAfterRoster, setRefreshAfterRoster] = useState(false);
   const [error, setError] = useState<string>();
-  /** `unread` is the row's read state when its menu opened, which fixes the
-   * menu's one read action for as long as it stays open. */
-  const [menu, setMenu] = useState<{
-    id: string;
-    unread: boolean;
-    anchor?: HTMLElement;
-  }>();
+  /** `unread` is the row's read state when its menu opened, and `follow` its
+   * thread's follow state then, which fix the menu's actions for as long as
+   * it stays open. */
+  const [menu, setMenu] = useState<MenuTarget & { anchor?: HTMLElement }>();
   /** The menu that is closing, whose action stays while it animates out. */
   const [closing, setClosing] = useState<typeof menu>();
   /** The row a context gesture pressed, until Base UI decides to open. */
-  const pressed = useRef<{ id: string; unread: boolean }>(undefined);
+  const pressed = useRef<MenuTarget>(undefined);
   const active = useRef(false);
   const busy = useRef(false);
   const failedMutation = useRef<
@@ -918,10 +947,7 @@ function InboxList({
     if (profileIds.length && list.status === "ready")
       void session.profiles.ensure(profileIds, "background").catch(() => {});
   }, [session, profileIds, list.status, list.asOf, profileGeneration]);
-  useLayoutEffect(() => {
-    const id = focusRow.current;
-    if (id === undefined || pending) return;
-    focusRow.current = undefined;
+  function moveFocus(id: string) {
     const row = [
       ...(workspace.current?.querySelectorAll<HTMLElement>(
         "li[data-inbox-row]",
@@ -932,6 +958,12 @@ function InboxList({
     )?.focus({
       preventScroll: true,
     });
+  }
+  useLayoutEffect(() => {
+    const id = focusRow.current;
+    if (id === undefined || pending) return;
+    focusRow.current = undefined;
+    moveFocus(id);
   });
   async function run(
     work: () => Promise<unknown>,
@@ -1022,6 +1054,16 @@ function InboxList({
     const focused = document.activeElement;
     if (!focused || focused === document.body) return true;
     return !!listRef.current?.contains(focused);
+  }
+  /** Whether focus is still on row [id] (or was dropped with it), so a slow
+   * Unfollow save never pulls focus off a row the user has moved to. */
+  function rowOwnsFocus(id: string) {
+    const focused = document.activeElement;
+    if (!focused || focused === document.body) return true;
+    return (
+      focused.closest<HTMLElement>("li[data-inbox-row]")?.dataset.inboxRow ===
+      id
+    );
   }
   function markRead(item: InboxItem) {
     // Captured at click: the successor, if this row held focus.
@@ -1252,19 +1294,64 @@ function InboxList({
       />
     </header>
   );
-  // The message row under a press or key, with its read state then.
-  const menuTarget = (element: Element) => {
+  // The message row under a press or key, with its read and follow state then.
+  const menuTarget = (element: Element): MenuTarget | undefined => {
     const id = element.closest<HTMLElement>("li[data-inbox-menu]")?.dataset
       .inboxRow;
     const item = id ? visible.find((entry) => entry.id === id) : undefined;
-    return item && { id: item.id, unread: hasUnread(item) };
+    if (!item) return;
+    const rootId = followRoot(item, channelById.get(item.channelId));
+    return {
+      id: item.id,
+      unread: hasUnread(item),
+      ...(rootId && {
+        follow: {
+          rootId,
+          following: session.unread.following(item.channelId, rootId),
+        },
+      }),
+    };
   };
+  /** Saves a thread follow from a row's menu, unless another window already
+   * made it. There is no undo: writing the opposite choice back can't restore
+   * an automatic follow (from replying), and an explicit choice would then
+   * outlast it. Unfollowing can drop the row, so focus moves on first. */
+  function saveFollow(shownId: string, rootId: string, following: boolean) {
+    // The menu shows its snapshot; act only if the row still follows that
+    // root and the choice isn't already saved.
+    const item = listView.current.find((entry) => entry.id === shownId);
+    if (!item) return;
+    const { channelId } = item;
+    if (
+      followRoot(item, channelById.get(channelId)) !== rootId ||
+      session.unread.following(channelId, rootId) === following
+    )
+      return;
+    // Captured at click: the successor, if this row held focus.
+    const held = following ? null : focusAfter(item);
+    session.unread.follow(channelId, rootId, following).then(
+      () => {
+        // Like Mark as read, a saved choice shows no toast: the menu's label
+        // already says what it does. Follow publishes the new inbox before it
+        // resolves, so the list has already re-rendered; a row still listed
+        // (a mention keeps it) keeps focus.
+        if (
+          held != null &&
+          !listView.current.some((entry) => entry.id === item.id) &&
+          rowOwnsFocus(item.id)
+        )
+          moveFocus(held);
+      },
+      () => notify("Couldn't save thread follow", "error"),
+    );
+  }
   const press = (element: Element) => {
     pressed.current = menuTarget(element);
     return pressed.current;
   };
   const shown = menu ?? closing;
   const shownItem = shown && visible.find((item) => item.id === shown.id);
+  const shownFollow = shown?.follow;
   const shownIdentity =
     shownItem &&
     rowIdentity(
@@ -1591,11 +1678,12 @@ function InboxList({
                 }
                 anchor={menu?.anchor}
               >
-                {/* One action, for the row's read state when the menu
+                {/* The read action, for the row's read state when the menu
                     opened. It stays, disabled, when it cannot run, so
                     the menu is never empty. That includes the row's
                     state changing under the open menu: the item keeps
-                    its label rather than reversing under the pointer. */}
+                    its label rather than reversing under the pointer, as
+                    the follow action does. */}
                 {shown && shownItem && (
                   <MenuItem
                     disabled={
@@ -1617,6 +1705,28 @@ function InboxList({
                       )}
                     </MenuIcon>
                     {shown.unread ? "Mark as read" : "Mark as unread"}
+                  </MenuItem>
+                )}
+                {shownFollow && shownItem && (
+                  <MenuItem
+                    onClick={() =>
+                      saveFollow(
+                        shownItem.id,
+                        shownFollow.rootId,
+                        !shownFollow.following,
+                      )
+                    }
+                  >
+                    <MenuIcon>
+                      {shownFollow.following ? (
+                        <BellMinusIcon size={14} />
+                      ) : (
+                        <BellPlusIcon size={14} />
+                      )}
+                    </MenuIcon>
+                    {shownFollow.following
+                      ? "Unfollow thread"
+                      : "Follow thread"}
                   </MenuItem>
                 )}
               </MenuPopup>

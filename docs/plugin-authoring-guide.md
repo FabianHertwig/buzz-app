@@ -916,6 +916,67 @@ model ID (up to 200 characters). Buzz attaches the model-unavailable tag so the
 owner can switch models inline from the reply; older hosts ignore
 `modelUnavailable` and post `text` without the tag.
 
+### Minimize a rendered message
+
+Check `ctx.conversation.minimizedMessages === true` before relying on minimized
+renderers, per-message gutter badges or viewer exemptions. Older hosts ignore
+`minimized`, keep rendering the full component, and may omit both the policy
+method and the message passed to a gutter badge.
+
+The first matching message renderer can supply a single-line presentation for
+**Compact rows** and **Gutter marks**. A multiline plain-text fallback is fine.
+For example, a calendar renderer can use the loaded root's title flag for replies.
+
+```tsx
+ctx.conversation.registerMessage({
+  id: "invitation",
+  title: "Invitation",
+  matches: isInvitation,
+  component: Invitation,
+  minimized: {
+    eligible: (message, { layout, threadRoot }) =>
+      layout === "thread" ? !!threadRoot?.threadTitle : !!message.threadTitle,
+    title: message => invitationName(message),
+    badge: ({ message }) => <CalendarBadge date={inviteDate(message)} />,
+    subscribe: listener => calendar.subscribe(listener),
+  },
+});
+
+ctx.conversation.registerMinimizationPolicy?.({
+  id: "invitees",
+  keepExpanded: ({ viewer, message }) =>
+    !!viewer && isInvitation(message) && awaitingReply(message, viewer),
+  subscribe: listener => calendar.subscribe(listener),
+});
+```
+
+`eligible` defaults to `!!message.threadTitle`. A throw leaves the card full
+size. Buzz considers timeline messages (including Solo) and first-level thread
+replies without replies of their own. The root itself stays visible. The host
+keeps delivery failures and special rows such as forwards and details in their
+usual presentation. This changes only the local view and writes no tags.
+
+`title` supplies plain text for the line, previews and accessible name. Missing,
+blank or failed titles use the host's text or attachment summary. A missing or
+failed badge falls back to the matching gutter badge, then the thread icon.
+Activating the line or preview opens the card inline unless the renderer's
+`open(message)` returns exactly `true`, even if a gutter mark has its own
+destination. Notify `subscribe` listeners when the title or eligibility changes.
+
+Plain Solo titles without replies also expand inline, including response controls.
+A matching gutter mark can handle activation by returning `true` from `open`.
+This doesn't enable starting threads in Solo. Titles with replies still open
+their existing threads.
+
+Policies can keep a card or ordinary title full size with its response controls.
+`keepExpanded` receives the message, viewer public key (possibly undefined),
+layout and optional thread root. Buzz checks policies in ascending
+`pluginId/id` order until one returns exactly `true`. An exception is logged
+and counts as false. Policies cannot force minimization or grant access.
+Read local state synchronously and return an unsubscribe function from
+`subscribe`. Notify listeners when the answer changes, for example when an
+invitation receives a reply.
+
 ### Customize a thread-title gutter mark
 
 On hosts with `ctx.conversation.registerGutterMark`, a plugin can supply a kind
@@ -933,16 +994,22 @@ ctx.conversation.registerGutterMark?.({
 ```
 
 Among active matching contributions, the lowest contribution key
-(`pluginId/id`) wins, regardless of activation order. The viewer must choose
-**Gutter marks** in the channel menu; contributions do not make other messages eligible.
-Single marks, each hover row and the message's thread-title line (in the
-expanded tray and in the Rows presentation) show the kind badge. A plain click or Enter
-on any mark, single or not, expands it. `open` runs when the viewer clicks a
-hover row, clicks a title line in the expanded tray, or Command/Control-clicks
-a single mark. Return `true` after opening the destination. Other results, or
-a thrown error, open the host thread. Reply and the reply count always open
-the host thread. Without a matching contribution, the host uses its thread
-badge and thread destination.
+(`pluginId/id`) wins, regardless of activation order. Contributions do not
+make other messages eligible. Thread-title lines show the badge and use the
+kind title in their accessible label in both **Compact rows** and the expanded gutter tray.
+
+When **Minimized messages** is set to **Gutter marks** (the default) in the
+channel menu, single marks and each hover row also show the kind badge.
+A plain click or Enter expands any mark. `open` runs when the viewer clicks
+a hover row or a title line in the expanded tray, or Command/Control-clicks
+a single mark. In **Compact rows**, it runs only for plain Solo titles
+without replies. Return `true` after opening the destination. Other results, or
+a thrown error, open the host thread or expand a plain Solo title without
+replies inline. The same fallback applies without a matching contribution.
+Reply and the reply count still open the thread where available.
+
+On hosts with `minimizedMessages`, `badge` also receives the matching
+`message`. Handle an absent message for compatibility with older hosts.
 
 Ship your own artwork for `badge`, such as an inline `svg` drawn in
 `currentColor` at `1em`, as you do for other icons. The host doesn't supply

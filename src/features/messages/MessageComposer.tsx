@@ -39,7 +39,11 @@ import { LayerAddressContext, layerInView } from "./view-layer";
 import { retireReplyTarget, threadDraftKey } from "./reply-target";
 import { useEffectEvent } from "react";
 import { useMessageEditScope } from "./MessageEditScope";
-import { selectNewestMessage } from "./message-selection";
+import {
+  messageListOf,
+  selectLastVisibleMessage,
+  selectNewestMessage,
+} from "./message-selection";
 import { useMessageDeletion } from "./MessageManagement";
 import { animate, useReducedMotion } from "motion/react";
 import {
@@ -94,7 +98,10 @@ import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { useBringAgents } from "./useBringAgents";
 import { useOutsideMentions } from "./useOutsideMentions";
 import { OutsideReferenceNotice } from "./OutsideReferenceNotice";
-import { ComposerRecoveryNotice } from "./ComposerRecoveryNotice";
+import {
+  ComposerRecoveryNotice,
+  HiddenConversationsNotice,
+} from "./ComposerRecoveryNotice";
 import { useOldAgentMentions } from "./useOldAgentMentions";
 import { useKnownAgentPubkeys } from "../agents/use-known";
 import { knownAgentPubkeys } from "../agents/known";
@@ -180,6 +187,8 @@ import {
   messageTokenTags,
   signMessageTokens,
 } from "./message-tokens";
+import { chipLabel } from "./composer-token";
+import { teamMentionTags } from "../relay/team-mentions";
 import type { RelaySession } from "../relay/session";
 import {
   conflictDraftKey,
@@ -199,6 +208,8 @@ import styles from "./Messages.module.css";
 import { messageViewKey } from "./view-key";
 import { isEmojiOnly, usesLargeEmojiPresentation } from "./emoji-size";
 import {
+  draftTeams,
+  withoutSpans,
   legacyFollowupDraft,
   MAX_DRAFT_GIFS,
   mentionBoundary,
@@ -219,6 +230,8 @@ import { ComposerLinkMenu } from "./ComposerLinkMenu";
 import { ComposerFormattingTools } from "./ComposerFormattingTools";
 import { useMarkdownAsTypedPreference } from "./markdown-input-preference";
 import { AgentsContext, useSessionState } from "../agents/react";
+import { currentTeam } from "../agents/current-team";
+import { visibleTeams } from "../agents/visible-teams";
 import { ComposerModels, type DraftPicks } from "./ComposerModels";
 import type { MentionPicks } from "../relay/messages";
 import type {
@@ -3214,6 +3227,8 @@ function Composer({
     for (const tag of [...before.recipients].sort(
       (a, b) => a.start - b.start,
     )) {
+      // A team's members share its span.
+      if (tag.end === start && tag.team !== undefined) continue;
       if (tag.start !== start || !/[ \t]/.test(before.text[tag.end] ?? ""))
         break;
       start = tag.end;
@@ -3233,6 +3248,8 @@ function Composer({
   function insertMentions(
     recipients: readonly MentionRecipient[],
     range?: CompletionQuery,
+    /** A saved team's name: the members go in as one chip for it. */
+    team?: string,
   ) {
     if (
       !Array.isArray(recipients) ||
@@ -3279,14 +3296,20 @@ function Composer({
       );
       return false;
     }
-    const text = unique.map((person) => `@${person.name} `).join("");
+    // A name no chip can hold leaves one chip per member.
+    const name = chipLabel(team) ? team : undefined;
+    const text =
+      name === undefined
+        ? unique.map((person) => `@${person.name} `).join("")
+        : `@${name} `;
+    const chips = name === undefined ? unique : { name, members: unique };
     if (
       !(solo && !range
         ? keepProseCaret(
             (at) =>
-              !!input.current?.insertText(text, unique, at, undefined, false),
+              !!input.current?.insertText(text, chips, at, undefined, false),
           )
-        : input.current.insertText(text, unique, range))
+        : input.current.insertText(text, chips, range))
     ) {
       setError(
         "The team would exceed the message length or 32-recipient limit. Nothing was added.",
@@ -3333,12 +3356,7 @@ function Composer({
   }
   function replaceRecipientsIfEmpty(recipients: readonly MentionRecipient[]) {
     const current = valueRef.current;
-    const prose = [...current.recipients]
-      .sort((a, b) => b.start - a.start)
-      .reduce(
-        (text, tag) => text.slice(0, tag.start) + text.slice(tag.end),
-        current.text,
-      );
+    const prose = withoutSpans(current.text, current.recipients);
     return !prose.trim() && replaceRecipients(recipients);
   }
   function insertResource(resource: ComposerResource): true | string {
@@ -3412,7 +3430,7 @@ function Composer({
       return true;
     }
     if ("mentions" in edit && edit.mentions)
-      return insertMentions(edit.mentions, query);
+      return insertMentions(edit.mentions, query, edit.team);
     if ("mention" in edit && edit.mention)
       return insert(`@${edit.mention.name} `, edit.mention, query, typed);
     if ("token" in edit && edit.token) {
@@ -4218,6 +4236,8 @@ function Composer({
     try {
       const tokens = draftTokens(captured);
       messageTokenTags(tokens);
+      const teams = draftTeams(captured);
+      teamMentionTags(teams);
       if (command && onCommand) {
         const handled = onCommand(command, attempt.signal);
         if (handled !== false) {
@@ -4564,11 +4584,14 @@ function Composer({
               ? { anchorId: threadRootId, threadId: sourceRootId }
               : undefined,
           );
-        if (!tokens.length) return publish();
-        // A detached window's relay connection would drop the chips.
+        if (!tokens.length && !teams.length) return publish();
+        // A detached window's relay connection would drop the chips. A team
+        // sent there reads as its members' own mentions.
         const main = fullSession(sender);
-        if (!main) throw new Error("Send chips from the main window.");
-        return signMessageTokens(tokens, publish);
+        if (!main && tokens.length)
+          throw new Error("Send chips from the main window.");
+        if (!main) return publish();
+        return signMessageTokens(tokens, publish, teams);
       }
       function publishMessage(
         uploaded: readonly UploadedAttachment[],
@@ -4796,6 +4819,7 @@ function Composer({
                   ? { mediaTarget: mediaTargetUrl }
                   : {}),
                 ...(tokens.length ? { tokens } : {}),
+                ...(teams.length ? { teams } : {}),
               },
               host,
             );
@@ -4813,6 +4837,7 @@ function Composer({
           picks: sentPicks,
           ...(explicitRecipientIds ? { explicitRecipientIds } : {}),
           ...(tokens.length ? { tokens } : {}),
+          ...(teams.length ? { teams } : {}),
         };
         const send = followUpMessage(
           host,
@@ -5120,7 +5145,10 @@ function Composer({
   const toolCommands = useLatestCallbacks({
     insertText: insertToolText,
     insertMention,
-    insertMentions,
+    insertMentions: (recipients: readonly MentionRecipient[]) =>
+      insertMentions(recipients),
+    insertTeam: (recipients: readonly MentionRecipient[], team: string) =>
+      insertMentions(recipients, undefined, team),
     replaceRecipients,
     replaceRecipientsIfEmpty,
     insertResource,
@@ -5147,6 +5175,11 @@ function Composer({
     },
     removeQuiet: (start: number) => {
       input.current?.removeQuiet(start);
+      input.current?.focus();
+    },
+    /** A team chip's X removes the whole team. */
+    removeTeam: (start: number) => {
+      input.current?.removeTeam(start);
       input.current?.focus();
     },
     attach: (files: File[]) => {
@@ -5348,6 +5381,12 @@ function Composer({
           <OutsideReferenceNotice people={namedOnly} place={outsidePlace} />
         ) : null}
         {active && <ComposerRecoveryNotice recovery={session.recovery} />}
+        {active && !threadRootId && host && (
+          <HiddenConversationsNotice
+            lifecycle={host.channelLifecycle}
+            focusComposer={toolCommands.focus}
+          />
+        )}
         {active &&
           !editing.target &&
           !replacing &&
@@ -5744,6 +5783,7 @@ function Composer({
                 notified={notified}
                 onRemoveMention={leadingCommands.removeMention}
                 onRemoveQuiet={leadingCommands.removeQuiet}
+                onRemoveTeam={leadingCommands.removeTeam}
                 onQuietLimit={() => setError(QUIET_LIMIT)}
                 quietAsLinks={!!editing.target}
                 onSemanticPaste={(data) => {
@@ -5842,6 +5882,18 @@ function Composer({
                         mentionRoster,
                       )
                 }
+                currentTeam={(name, members) =>
+                  !!agents &&
+                  !!currentTeam(
+                    name,
+                    members,
+                    visibleTeams(
+                      agents,
+                      (scope && splitPartition(scope)?.communityOrigin) ||
+                        undefined,
+                    ),
+                  )
+                }
                 onPastedMentions={
                   editing.target
                     ? undefined
@@ -5935,13 +5987,21 @@ function Composer({
                   ) {
                     // The default selects the newest message; the preference
                     // and ⌘↑ edit using the same conversation-scoped lookup.
-                    if (
-                      !event.metaKey &&
-                      !editWithUpArrow &&
-                      selectNewestMessage(editScope?.list.current)
-                    ) {
-                      event.preventDefault();
-                      return;
+                    if (!event.metaKey && !editWithUpArrow) {
+                      const list = editScope?.list.current;
+                      if (selectNewestMessage(list)) {
+                        event.preventDefault();
+                        return;
+                      }
+                      if (
+                        threadRootId &&
+                        list?.isConnected &&
+                        messageListOf(list)
+                      ) {
+                        if (selectLastVisibleMessage(list))
+                          event.preventDefault();
+                        return;
+                      }
                     }
                     const target = lastEditableMessage(session, editableRows());
                     if (target) {

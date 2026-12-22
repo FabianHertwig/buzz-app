@@ -36,7 +36,7 @@ export function copyEmoji(event: ClipboardEvent) {
 function copiesEmoji(range: Range): boolean {
   const root = range.commonAncestorContainer;
   const scope = root instanceof Element ? root : root.parentElement;
-  return [...(scope?.querySelectorAll("img[data-copy-emoji]") ?? [])].some(
+  return [...(scope?.querySelectorAll("[data-copy-emoji]") ?? [])].some(
     (emoji) => {
       if (!range.intersectsNode(emoji)) return false;
       for (let node: Element | null = emoji; node; node = node.parentElement)

@@ -9,7 +9,11 @@ import { formatItemTimestamp } from "../../shared/datetime";
 import { parseBuzzLink } from "../navigation/buzz-links";
 import { profileKey, profileTarget } from "../profiles/target";
 import { safeLinkUrl } from "../relay/message-content";
-import { composerSchema, projectComposerDocument } from "./composer-document";
+import {
+  composerSchema,
+  readCopiedTeam,
+  projectComposerDocument,
+} from "./composer-document";
 import {
   composerMarkdown,
   type ComposerMarkdownMode,
@@ -25,7 +29,7 @@ export type CopyFormat = "text" | "markdown" | "html";
  * consumers, marked so `copyDocument` drops it and authored pipes stay. */
 export const spoilerDelimiter = '<span data-spoiler-delimiter="">||</span>';
 
-const wrappers = "[data-profile-target], a, [data-spoiler]";
+const wrappers = "[data-profile-target], [data-buzz-team], a, [data-spoiler]";
 
 /** Serialize every range of a live selection; ranges join like lines. */
 export function serializeSelection(
@@ -145,7 +149,8 @@ function serialize(
       ? sourceTokenHtml(tokenSource)
       : text(tokenSource, format);
   if (tag === "BR") return format === "html" ? "<br>" : "\n";
-  if (tag === "IMG")
+  // A custom emoji that has not loaded yet is an empty box, not an image.
+  if (tag === "IMG" || node.hasAttribute("data-copy-emoji"))
     return text(node.getAttribute("data-copy-emoji") ?? "", format);
   // Blocks the composer has no node for stay semantic HTML for other
   // consumers; `copyDocument` reads them as Markdown source. A rule and a
@@ -190,6 +195,31 @@ function serialize(
     return format === "html"
       ? `<span data-spoiler="">${spoilerDelimiter}${inner}${spoilerDelimiter}</span>`
       : `||${inner}||`;
+  // A team chip copies as its members' names, and keeps who they are for this
+  // app's paste. One that didn't notify everyone copies as separate names, so
+  // a paste keeps those it didn't notify quiet.
+  const copied = node.getAttribute("data-buzz-team");
+  const team = readCopiedTeam(copied);
+  if (copied !== null && team) {
+    if (!whole(node, range)) return inner;
+    const quiet = node.getAttribute("data-team-unnotified")?.split(" ");
+    if (quiet)
+      return team.members
+        .map(({ pubkey, name }) =>
+          link(
+            format,
+            profileTarget(pubkey) ?? "",
+            `@${name}`,
+            undefined,
+            quiet.includes(pubkey),
+          ),
+        )
+        .join(" ");
+    const names = team.members.map(({ name }) => `@${name}`).join(" ");
+    return format === "html"
+      ? `<span data-buzz-team="${escapeHtml(copied)}">${escapeHtml(names)}</span>`
+      : text(names, format);
+  }
   const target = node.getAttribute("data-profile-target");
   if (target !== null)
     return whole(node, range) && profileKey(target)
@@ -489,6 +519,15 @@ export function copyDocument(
       : [];
   const parser = new EditorDOMParser(composerSchema, [
     ...listRules,
+    {
+      // The composer's own team chip: its members, vetted again on paste.
+      tag: "span[data-buzz-team]",
+      node: "token",
+      getAttrs: (element) => {
+        const team = readCopiedTeam(element.getAttribute("data-buzz-team"));
+        return team ? { source: `@${team.name}`, team } : false;
+      },
+    },
     {
       tag: "a",
       node: "token",

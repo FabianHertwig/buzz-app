@@ -9,6 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import type { ChannelMessage, Profile } from "../relay/contracts";
@@ -32,6 +33,12 @@ import {
 } from "../conversation/ConversationHost";
 import { PanelsService } from "../panels/service";
 import { PluginMarkdown } from "./PluginMarkdown";
+import type { Contribution } from "../../plugins/contributions";
+import type {
+  MessageRenderer,
+  MinimizationPolicy,
+} from "../conversation/contracts";
+import { row, threadSession } from "./thread-panel-testing";
 import { ThreadPanel } from "./ThreadPanel";
 import { setThreadTitlePresentation } from "./thread-title-preference";
 import type { PageNavigation } from "../navigation/service";
@@ -476,6 +483,201 @@ it("opens matching PluginMarkdown links from a thread's trailing slot with the t
     await runtime.dispose();
     await ctx.fiber.dispose();
     owner.dispose();
+  }
+});
+
+it("minimizes only direct leaf replies of a titled root and opens them inline", async () => {
+  const scope = "reply-cards";
+  setThreadTitlePresentation(scope, "c", "gutter");
+  const relay = createRelaySession(null);
+  const leaf = row("leaf", "root");
+  const thread = threadSession([
+    leaf,
+    row("parent", "root"),
+    row("nested", "parent"),
+    row("other", "missing"),
+  ]);
+  const session = {
+    ...relay.session,
+    thread: thread.session.thread,
+    unread: thread.session.unread,
+    viewer: "reader",
+  };
+  const messages: Contribution<MessageRenderer>[] = [
+    {
+      id: "poll",
+      key: "example/poll",
+      pluginId: "example",
+      revision: "one",
+      title: "Poll",
+      matches: (message) => message.id !== "root",
+      component: ({ message }) => (
+        <>
+          <div>Poll body {message.id}</div>
+          {message.id === "leaf" && (
+            <button
+              type="button"
+              onClick={() => {
+                active = false;
+                refresh();
+              }}
+            >
+              Vote
+            </button>
+          )}
+        </>
+      ),
+      minimized: {
+        eligible: (_, { layout, threadRoot }) =>
+          layout === "thread" && !!threadRoot?.threadTitle,
+        title: (message) => `Results for ${message.id}`,
+      },
+    },
+  ];
+  let refresh = () => {};
+  let active = false;
+  const policies: Contribution<MinimizationPolicy>[] = [
+    {
+      id: "active",
+      key: "example/active",
+      pluginId: "example",
+      revision: "one",
+      keepExpanded: ({ viewer, layout, threadRoot }) =>
+        active &&
+        layout === "thread" &&
+        viewer === "reader" &&
+        !!threadRoot?.threadTitle,
+      subscribe: (listener) => {
+        refresh = listener;
+        return () => {};
+      },
+    },
+  ];
+  const none = [] as const;
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const scroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    const panel = (target: string) => (
+      <ThreadPanel
+        session={session}
+        scope={scope}
+        channelId="c"
+        channelName="Example"
+        messageId={target}
+        onOpenLink={() => false}
+        extensions={{
+          tools: empty,
+          inline: empty,
+          messages: { ...empty, snapshot: () => messages },
+          minimizationPolicies: { ...empty, snapshot: () => policies },
+        }}
+      />
+    );
+    const view = render(panel("root"));
+    expect(screen.getByText("Poll body leaf")).toBeVisible();
+    thread.setRoot({ ...row("root"), threadTitle: true });
+    expect(
+      screen.getByRole("button", { name: /Results for leaf/ }),
+    ).toBeVisible();
+    expect(screen.getByText("Poll body parent")).toBeVisible();
+    expect(screen.getByText("Poll body other")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "View 1 reply" }));
+    expect(screen.getByText("Poll body nested")).toBeVisible();
+    act(() => setThreadTitlePresentation(scope, "c", "rows"));
+    const line = () =>
+      screen.getByRole("button", { name: /Poll by .*Results for leaf/ });
+    fireEvent.click(line());
+    expect(screen.getByText("Poll body leaf")).toBeVisible();
+    fireEvent.click(line());
+    expect(line()).toHaveAttribute("aria-expanded", "false");
+    thread.setRoot(row("root"));
+    view.rerender(panel("leaf"));
+    thread.setRoot({ ...row("root"), threadTitle: true });
+    expect(line()).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Poll body leaf")).toBeVisible();
+    const user = userEvent.setup();
+    for (const mode of ["rows", "gutter"] as const) {
+      active = true;
+      act(refresh);
+      act(() => setThreadTitlePresentation(scope, "c", mode));
+      expect(
+        screen.queryByRole("button", { name: /Results for leaf/ }),
+      ).toBeNull();
+      screen.getByRole("button", { name: "Vote" }).focus();
+      await user.keyboard("{Enter}");
+      const trigger =
+        mode === "gutter"
+          ? screen.getByRole("button", { name: /Poll: Results for leaf/ })
+          : line();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(trigger).toHaveFocus();
+    }
+  } finally {
+    HTMLElement.prototype.scrollIntoView = scroll;
+    relay.dispose();
+    localStorage.clear();
+  }
+});
+
+it("keeps adjacent relay groups folded when linking to a minimized reply", () => {
+  const scope = "relay-groups";
+  setThreadTitlePresentation(scope, "c", "rows");
+  const relay = createRelaySession(null);
+  const thread = threadSession(
+    ["one", "two", "target", "four", "five"].map((id) => ({
+      ...row(id, "root"),
+      relayedFrom: {
+        agent: "sender",
+        verified: true,
+        notice: "Relayed for Sender",
+      },
+    })),
+  );
+  const entries: Contribution<MessageRenderer>[] = [
+    {
+      id: "forecast",
+      key: "example/forecast",
+      pluginId: "example",
+      revision: "one",
+      title: "Forecast",
+      matches: (message) => message.id === "target",
+      component: () => <div>Sunny today</div>,
+      minimized: { eligible: () => true },
+    },
+  ];
+  const none = [] as const;
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const scroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  try {
+    render(
+      <ThreadPanel
+        scope={scope}
+        channelId="c"
+        channelName="Example"
+        messageId="target"
+        session={{
+          ...relay.session,
+          thread: thread.session.thread,
+          unread: thread.session.unread,
+        }}
+        onOpenLink={() => false}
+        extensions={{
+          tools: empty,
+          inline: empty,
+          messages: { ...empty, snapshot: () => entries },
+        }}
+      />,
+    );
+    expect(screen.getByText("Sunny today")).toBeVisible();
+    expect(
+      screen.getAllByRole("button", { name: /Show 2 messages/ }),
+    ).toHaveLength(2);
+  } finally {
+    HTMLElement.prototype.scrollIntoView = scroll;
+    relay.dispose();
+    localStorage.clear();
   }
 });
 

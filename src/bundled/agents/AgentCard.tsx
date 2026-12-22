@@ -1,10 +1,17 @@
 // An agent as a card: its portrait large, its name, and one line about it.
-// Pack avatars play their animation; any other picture shows still.
+// An animated picture, built-in or uploaded, plays once in the large portrait
+// while the card is pointed at; any other shows still.
 import type { ComponentProps, ReactNode } from "react";
 import { agentAvatars } from "../../features/agents/avatar-packs";
 import { StarFilledIcon } from "../../shared/design-system/icons";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
-import { useAvatarPreview } from "../../features/profiles/use-avatar-preview";
+import {
+  type AvatarAnimationPlay,
+  useAvatarAnimation,
+  useAvatarPreview,
+} from "../../features/profiles/use-avatar-preview";
+import type { AvatarPlayRequest } from "../../features/profiles/avatar-play";
+import { usePlayWhilePointedAt } from "../../features/profiles/use-pointed-play";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import styles from "./AgentCard.module.css";
@@ -23,20 +30,36 @@ export function useAgentPortraitSource(agent: Portrayed, community?: string) {
   return { pack, src: pack?.preview ?? src };
 }
 
-/** An agent's picture: a pack avatar animates, any other shows through its
- * community's media access. */
+/** An agent's picture, through its community's media access. An animated one,
+ * built-in or uploaded, plays once for each `play` (large portraits, not lists
+ * or icons, since it is fetched full size), and never while avatars stay
+ * still. */
 export function AgentPortrait({
   agent,
   community,
+  play,
+  animation: shared,
 }: {
   agent: Portrayed;
   community?: string | undefined;
+  play?: AvatarPlayRequest | undefined;
+  /** An uploaded picture's play its parent already runs, so the portrait and a backdrop behind
+   * it share one copy and start and fade together. */
+  animation?: AvatarAnimationPlay | undefined;
 }) {
   const { pack, src } = useAgentPortraitSource(agent, community);
-  if (pack) return <PackedAgentAvatar avatar={pack} />;
+  const own = useAvatarAnimation(
+    pack ? undefined : agent.picture,
+    community,
+    undefined,
+    play,
+  );
+  const animation = shared ?? own;
+  if (pack) return <PackedAgentAvatar avatar={pack} play={play} />;
   return (
     <Avatar
       src={src}
+      animation={animation}
       alt=""
       fallback={agent.name}
       artworkSurface="transparent"
@@ -95,8 +118,9 @@ export function AgentCard({
   children?: ReactNode;
   menu?: ReactNode;
 }) {
+  const [play, point] = usePlayWhilePointedAt(props);
   return (
-    <div {...props} className={`${styles.card} ${styles.agentCard}`}>
+    <div {...props} {...point} className={`${styles.card} ${styles.agentCard}`}>
       <AgentCardBackdrop agent={agent} community={community} />
       {isBestie && (
         <span
@@ -160,7 +184,7 @@ export function AgentCard({
       )}
       {menu && <div className={styles.menu}>{menu}</div>}
       <span className={styles.portrait} aria-hidden="true">
-        <AgentPortrait agent={agent} community={community} />
+        <AgentPortrait agent={agent} community={community} play={play} />
       </span>
       <span className={styles.identity}>
         <span className={`${styles.name} text-label`}>{agent.name}</span>

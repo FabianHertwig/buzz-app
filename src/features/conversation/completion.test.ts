@@ -412,3 +412,22 @@ it("every bundled completion provider declares the style it is drawn in", () => 
     "buzz.channels/channel-typeahead": "channel",
   });
 });
+
+it("keeps a team chip's name only from a bundled provider, and only when it can be a chip", () => {
+  const mentions = [{ pubkey: "a".repeat(64), name: "Carl" }];
+  const team = (entry: Contribution<ComposerCompletion>, name: string) =>
+    completionResult(
+      {
+        items: [{ id: "crew", label: "Crew", edit: { mentions, team: name } }],
+      },
+      entry,
+    ).items[0]?.edit;
+  const people = provider("teams", 0, 3);
+  bundledContribution(people);
+  expect(team(people, "Crew")).toEqual({ mentions, team: "Crew" });
+  // A name that can't be one chip tags the members one by one.
+  for (const name of ["", " ", "crew\n\n# Title", "\u202ecrew"])
+    expect(team(people, name)).toEqual({ mentions });
+  // A plugin could otherwise claim a team the person never picked.
+  expect(team(provider("plugin", 0, 3), "Crew")).toEqual({ mentions });
+});

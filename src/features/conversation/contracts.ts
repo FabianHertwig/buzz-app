@@ -460,6 +460,43 @@ export type ComposerAccessory = Readonly<{
   order?: number;
   component: ComponentType<ComposerAccessoryProps>;
 }>;
+/** Where the host is drawing a message. A thread supplies its loaded root
+ * for first-level replies only. This conveys no change to the signed message. */
+export type MinimizedMessageContext = Readonly<{
+  layout: "timeline" | "thread";
+  threadRoot?: ChannelMessage | undefined;
+}>;
+
+/** Optional single-line presentation of the first matching renderer.
+ * The host controls placement, grouping and inline disclosure. */
+export type MinimizedMessagePresentation = Readonly<{
+  /** Pure, synchronous. Defaults to !!message.threadTitle. A throw declines. */
+  eligible?(message: ChannelMessage, context: MinimizedMessageContext): boolean;
+  /** Plain text. Missing, blank or throwing uses the host's message title. */
+  title?(message: ChannelMessage): string;
+  /** Missing or failed badges fall back to the matching gutter mark, then the host. */
+  badge?: ComponentType<{ message: ChannelMessage; className?: string }>;
+  /** Only true consumes activation. Otherwise the host opens the card inline. */
+  open?(message: ChannelMessage): boolean;
+  /** Notify when eligibility or title may have changed. */
+  subscribe?(listener: () => void): () => void;
+}>;
+
+/** Synchronous, local presentation only. In contribution-key order, the first
+ * true keeps the message full size. Throws are logged and count as false.
+ * Cannot make a message eligible or grant access to it. */
+export type MinimizationPolicy = Readonly<{
+  id: string;
+  keepExpanded(
+    context: MinimizedMessageContext &
+      Readonly<{
+        message: ChannelMessage;
+        viewer: string | undefined;
+      }>,
+  ): boolean;
+  subscribe(listener: () => void): () => void;
+}>;
+
 /** A whole message body, not an inline Markdown segment. No data or delivery ownership. */
 export type MessageRenderer = Readonly<{
   id: string;
@@ -478,6 +515,7 @@ export type MessageRenderer = Readonly<{
    * the host leaves out the message bubble's padding and fill, as it does for
    * a diff. The bubble returns if the component fails and the text shows. */
   ownsSurface?: boolean;
+  minimized?: MinimizedMessagePresentation;
 }>;
 /** The message menu groups a message action can join. */
 export type MessageActionGroup = "primary" | "share" | "more";
@@ -596,12 +634,12 @@ export type GutterMark = Readonly<{
   matches(message: ChannelMessage): boolean;
   /** The host draws the kind badge on single marks, in hover rows and on the
    * message's thread-title line. */
-  badge: ComponentType<{ className?: string }>;
+  badge: ComponentType<{ message?: ChannelMessage; className?: string }>;
   /** Opens a matching thread from a hover-card row, a title line in the
    * expanded tray, or a Command/Control-click on a single mark. A plain click
    * or Enter on any mark expands it. Return true after opening the
-   * destination; other results open the host thread. Reply and the reply
-   * count still open the host thread. */
+   * destination. Otherwise a plain Solo title without replies opens inline,
+   * and ordinary thread titles open their thread. */
   open?(message: ChannelMessage): boolean;
 }>;
 
@@ -631,6 +669,7 @@ export type ThreadBroadcastPolicy = Readonly<{
 }>;
 
 export type ConversationExtensions = Readonly<{
+  minimizationPolicies?: ContributionReader<MinimizationPolicy>;
   gutterMarks?: ContributionReader<GutterMark>;
   attachments?: ContributionReader<AttachmentRenderer>;
   messages?: ContributionReader<MessageRenderer>;

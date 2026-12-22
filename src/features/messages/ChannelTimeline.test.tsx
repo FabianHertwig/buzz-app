@@ -253,7 +253,7 @@ function setup({
     scrollOffset: 3038,
     scrollSize: 3649.5,
     viewportSize: 668,
-    cache: [],
+    cache: [[], 40],
     findItemIndex: () => 0,
     getItemOffset: () => 0,
     scrollTo: vi.fn(),
@@ -356,11 +356,10 @@ function setup({
       });
     }
     key = scoped.key;
-    // The feed renders inside the list's message context menu host, before
-    // the trailing sheet.
-    const [menus] = (
+    // The menu host sits between the optional loading overlay and sheet.
+    const [, menus] = (
       scoped.type as (props: typeof scoped.props) => ReactElement<{
-        children: [ReactElement<{ children: Section }>, unknown];
+        children: [unknown, ReactElement<{ children: Section }>, unknown];
       }>
     )(scoped.props).props.children;
     section = menus.props.children;

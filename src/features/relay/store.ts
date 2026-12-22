@@ -68,6 +68,7 @@ import {
   type WindowCursor,
 } from "./window";
 import { ByteLru, byteSize, listByteSize, PROFILE_CACHE_BASE } from "./budget";
+import { HEAD_MAX_AGE, UNCONFIRMED_HEAD_MAX_AGE } from "./head-age";
 import type { HeadPersistence, SavedHead } from "./persistence";
 import type {
   CompleteRoster,
@@ -134,6 +135,9 @@ type WindowState = {
   /** Rows came from IndexedDB and no relay read has replaced them. Freshness
    * cannot say this: a dropped socket also marks relay rows `cached`. */
   restored?: boolean;
+  /** The window still holds IndexedDB rows no relay head has replaced. An
+   * older page landing below them clears `restored`, not this. */
+  disk?: boolean;
   /** Channel rows held when the stream dropped, or read while it was down,
    * until a catch-up verifies or settles the window. The re-established stream
    * replays its last minutes before catch-up; those rows are newer than any
@@ -689,6 +693,9 @@ export function createChannelStore(
   let current: string | undefined;
   const mediaIntents: string[] = [];
   let hydration: Promise<void> | undefined;
+  /** Channels whose saved head a restore skipped until the relay confirms
+   * the channel (see `accessConfirmed`). */
+  const heldHeads = new Set<string>();
   let revealHydration: (() => void) | undefined;
   let initialHydration = new Promise<void>((resolve) => {
     revealHydration = resolve;
@@ -1183,6 +1190,7 @@ export function createChannelStore(
     moveCursor(state, head.cursor);
     state.atHead = true;
     state.restored = head.restored === true;
+    state.disk = state.restored;
     state.readAt = head.readAt;
     if (dropped) {
       state.kept = rowIds(state);
@@ -1836,6 +1844,8 @@ export function createChannelStore(
         if (
           !state.atHead &&
           besideHead &&
+          // Saved rows are replaced, never merged into: deleted ones go.
+          !state.disk &&
           (!head.hasMore ||
             head.events.some(
               (event) => ids.has(event.id) && !state.traffic.has(event.id),
@@ -2068,6 +2078,7 @@ export function createChannelStore(
     state.kept = undefined;
     state.grantKept = undefined;
     state.restored = false;
+    state.disk = false;
     moveCursor(state, page.cursor);
     setWindow(state, {
       status: "ready",
@@ -2161,6 +2172,30 @@ export function createChannelStore(
     }
     return retained;
   }
+  /** Whether the relay itself, this session, let the viewer read the channel,
+   * by its settled signer's list or, unjoined, by its metadata. A complete
+   * scan is no proof of each channel: it keeps one whose membership is
+   * between signers, though it left the channel out. Metadata only saved can
+   * miss a change of signer, so it settles nothing. */
+  function accessConfirmed(id: string) {
+    return (
+      discovery?.membership(id).status === "settled" &&
+      !!allowed?.has(id) &&
+      !discovery.get(id)?.cached &&
+      !pendingMetadata.has(id)
+    );
+  }
+  /** Restore the heads a pass held, once the relay confirms their channel. */
+  function restoreHeld() {
+    if (!hydration) return;
+    const ready = [...heldHeads].filter(accessConfirmed);
+    if (!ready.length) return;
+    for (const id of ready) heldHeads.delete(id);
+    const generation = epoch;
+    hydration = hydration.then(() => {
+      if (!disposed && generation === epoch) return hydrate();
+    });
+  }
   async function hydrate() {
     const reveal = revealHydration;
     if (!persistence || !transport) return;
@@ -2191,12 +2226,25 @@ export function createChannelStore(
       const accessVersion = accessVersions.get(record.channelId) ?? 0;
       if (disposed || generation !== epoch) return;
       if (
-        !allowed?.has(record.channelId) ||
         heads.peek(record.channelId) ||
         !Number.isFinite(record.savedAt) ||
         record.savedAt > now() ||
-        now() - record.savedAt > 86_400_000
+        now() - record.savedAt >= HEAD_MAX_AGE
       ) {
+        if (initial) reveal?.();
+        continue;
+      }
+      // The saved roster can miss a channel, and, a day old, may not show
+      // messages older than itself.
+      const held = () => {
+        const hold =
+          !allowed?.has(record.channelId) ||
+          (now() - record.savedAt >= UNCONFIRMED_HEAD_MAX_AGE &&
+            !accessConfirmed(record.channelId));
+        if (hold) heldHeads.add(record.channelId);
+        return hold;
+      };
+      if (held()) {
         if (initial) reveal?.();
         continue;
       }
@@ -2317,10 +2365,13 @@ export function createChannelStore(
         // Profile subscribers can synchronously revoke/regrant or clear the
         // session. That callback is a boundary just like an awaited read.
         if (disposed || generation !== epoch) return;
+        // A change of signer meanwhile leaves the channel unconfirmed again.
+        if (held()) continue;
         transport.restored?.(accessibleEvents);
         // Evidence subscribers can synchronously revoke access or clear caches too.
         if (disposed || generation !== epoch || !authorized(record.channelId))
           return;
+        if (held()) continue;
         // Records arrive newest first, so each is less recent than every head
         // already held. Stopping at the first that does not fit keeps the
         // newest, and skips verifying records that would be evicted.
@@ -2879,6 +2930,9 @@ export function createChannelStore(
     if (prepared && !hydration && (cached || complete)) {
       const reveal = revealHydration;
       hydration = hydrate().finally(() => reveal?.());
+    } else if (complete || !scanObservations) {
+      // Each pass reads the disk: a paged scan restores once, at its end.
+      restoreHeld();
     }
     // A started chat the relay just confirmed now reads its history and live tail.
     for (const id of starting) {
@@ -3072,6 +3126,7 @@ export function createChannelStore(
     // waiting on it, can be decided now.
     if (started.some((id) => owner.membership(id).status === "settled")) {
       if (owner.takeKept().length) void discover(true);
+      restoreHeld();
       if (!settings.quiet) transport.rosterComplete?.();
     }
     return outcome;
@@ -4968,6 +5023,7 @@ export function createChannelStore(
     cleared++;
     creationReads.clear();
     hydration = undefined;
+    heldHeads.clear();
     revealHydration?.();
     initialHydration = new Promise<void>((resolve) => {
       revealHydration = resolve;
@@ -5926,6 +5982,7 @@ export function createChannelStore(
       if (!read.complete || !authorized(id)) creationReads.delete(id);
     revokedEpoch = epoch;
     hydration = undefined;
+    heldHeads.clear();
     revealHydration?.();
     initialHydration = new Promise<void>((resolve) => {
       revealHydration = resolve;
@@ -6274,16 +6331,46 @@ export function createChannelStore(
           takeNotices(retained, head.notices ?? [], null);
           retained.noticeHead = false;
         } else void fillNotices(retained, true);
+        // Saved rows are a display copy, not rows the reader kept across a
+        // drop: the head replaces them, deleted ones included, with no paging
+        // back to reach them. An older page read from their cursor goes with
+        // them. Rows the stream delivered meanwhile stay.
+        const fromDisk = !!retained.disk;
+        const delivered = new Set(retained.traffic.keys());
+        if (fromDisk) {
+          // An older read in flight continues from the saved cursor; its rows
+          // would merge below the head with the rows between them unread.
+          if (retained.snapshot.loadingOlder) retained.controller?.abort();
+          retained.floor = undefined;
+          retained.atHead = true;
+          // The reads below can wait: rows show, and paging continues, from
+          // the head meanwhile.
+          moveCursor(retained, head.cursor);
+          setWindow(retained, {
+            hasMore: head.hasMore,
+            historyLimited: false,
+            loadingOlder: false,
+          });
+          retained.events = retained.events.filter((event) =>
+            delivered.has(event.id),
+          );
+        }
         retained.restored = false;
+        retained.disk = false;
         retained.readAt = head.readAt;
         accept(head.events);
+        // The head's rows were read, not delivered: a later head read that
+        // meets them proves it continues the rows paged in below.
+        if (fromDisk)
+          for (const event of head.events)
+            if (!delivered.has(event.id)) retained.traffic.delete(event.id);
         page = head;
         const reached = (last: Page) =>
           !last.hasMore ||
           last.events.some(
             (event) => channelRowKind(event.kind) && kept.has(event.id),
           );
-        contiguous = !kept.size || reached(page);
+        contiguous = fromDisk || !kept.size || reached(page);
         for (let pages = 0; !contiguous && page.cursor; pages++) {
           if (pages >= CATCH_UP_PAGES) {
             settle(page);
