@@ -14,6 +14,10 @@ export type TourDeclaration = {
   /** Higher goes first among Buzz's own tours, or among other plugins'.
    * 0 by default. */
   priority?: number | undefined;
+  /** The last day it can start showing, as a local `YYYY-MM-DD` date. One
+   * already given its turn stays until the person answers it. It isn't marked
+   * seen, so a later date brings it back. Without one it never expires. */
+  lastDay?: string | undefined;
 };
 
 /**
@@ -66,6 +70,16 @@ const dayOf = (now: Date) =>
     now.getMonth(),
     now.getDate() - (now.getHours() < DAY_STARTS_AT ? 1 : 0),
   );
+
+/** Whether the day `now` belongs to is after `lastDay`. */
+const isPast = (lastDay: string, now: Date) => {
+  const day = dayOf(now);
+  const two = (part: number) => String(part).padStart(2, "0");
+  return (
+    `${day.getFullYear()}-${two(day.getMonth() + 1)}-${two(day.getDate())}` >
+    lastDay
+  );
+};
 
 /** Set the day a tour first shows. */
 const dayKey = (now: Date) => {
@@ -203,6 +217,10 @@ export class ToursService extends Service implements Tours {
     return (
       !!tour &&
       this.seen.has(key) === false &&
+      // One that has the turn may be on screen, so it isn't taken away.
+      (!tour.lastDay ||
+        this.holder?.key === key ||
+        !isPast(tour.lastDay, new Date())) &&
       (tour.kind !== "welcome" || this.seen.has(newToBuzzKey) === true)
     );
   }

@@ -240,7 +240,12 @@ export function createServices() {
       : undefined,
   );
   const tours = new ToursService(ctx, seen, identity);
-  tours.declare({ key: clearKeepsAgentsTourKey, kind: "whats-new" });
+  tours.declare({
+    key: clearKeepsAgentsTourKey,
+    kind: "whats-new",
+    // Remove the card's code after this; the setting stays.
+    lastDay: "2027-02-20",
+  });
   ctx.provide("communityReader", {
     snapshot: communities.snapshot,
     subscribe: communities.subscribe,

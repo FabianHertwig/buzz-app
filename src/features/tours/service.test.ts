@@ -1,5 +1,5 @@
 import { Context } from "@deepseek-ai/cordis";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Seen } from "../seen/service";
 import { ToursService, type TourDeclaration } from "./service";
 
@@ -186,6 +186,73 @@ it("lets a tour that's showing at 4am finish, and starts no other that day", () 
   tours.end(sidebar.key);
   vi.advanceTimersByTime(60_000);
   expect(tours.current()).toBeUndefined();
+});
+
+describe("a tour with a last day", () => {
+  const ending: TourDeclaration = {
+    key: "buzz.composer/ending",
+    kind: "whats-new",
+    lastDay: "2026-12-09",
+  };
+  const ask = (seen: Seen, tour = ending) => {
+    const { tours } = launch(seen);
+    tours.declare(tour);
+    tours.request(tour.key);
+    vi.advanceTimersByTime(1_000);
+    return tours;
+  };
+
+  it("shows through that day, which ends at 4am", () => {
+    day(9);
+    expect(ask(seenFor().seen).current()).toBe(ending.key);
+    day(10, 3);
+    expect(ask(seenFor().seen).current()).toBe(ending.key);
+  });
+
+  it("isn't due the day after, and comes back if the date moves", () => {
+    const { seen, marked } = seenFor();
+    day(10, 4);
+    const tours = ask(seen);
+    expect(tours.current()).toBeUndefined();
+    expect(marked.has(ending.key)).toBe(false);
+    // It doesn't hold up a tour that is due.
+    tours.request(sidebar.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBe(sidebar.key);
+    day(11);
+    expect(ask(seen, { ...ending, lastDay: "2026-12-11" }).current()).toBe(
+      ending.key,
+    );
+  });
+
+  it("stays if it's showing as the day passes, until it's answered", () => {
+    const { seen } = seenFor();
+    day(9, 23);
+    const tours = ask(seen);
+    vi.advanceTimersByTime(3 * 24 * 3_600_000);
+    expect(tours.current()).toBe(ending.key);
+    tours.end(ending.key);
+    expect(tours.current()).toBeUndefined();
+  });
+
+  it("goes if it was given a turn but isn't showing as the day passes", () => {
+    day(9, 23);
+    const { tours } = launch(seenFor().seen);
+    tours.declare(ending);
+    const stop = tours.request(ending.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBe(ending.key);
+    stop();
+    vi.advanceTimersByTime(6 * 3_600_000);
+    tours.request(ending.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBeUndefined();
+  });
+
+  it("leaves a tour without one alone", () => {
+    vi.setSystemTime(new Date(2036, 0, 1, 9));
+    expect(ask(seenFor().seen, sidebar).current()).toBe(sidebar.key);
+  });
 });
 
 it("turns the day over at 4:00 on the clock when clocks spring forward", () => {
