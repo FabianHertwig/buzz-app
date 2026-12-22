@@ -118,6 +118,7 @@ import { Panel } from "../../../../src/shared/design-system/ui/Panel";
 import { FullPageSurface } from "../../../../src/shared/design-system/ui/FullPageSurface";
 import { PreviewCard } from "../../../../src/shared/design-system/ui/PreviewCard";
 import { ScrollRow } from "../../../../src/shared/design-system/ui/ScrollRow";
+import { Carousel } from "../../../../src/shared/design-system/ui/Carousel";
 import { ContentCard } from "../../../../src/shared/design-system/ui/ContentCard";
 import type { ChipAddress } from "../../../../src/shared/design-system/chips/address";
 import { chipFaces } from "../../../../src/shared/design-system/chips/faceResolver";
@@ -2710,6 +2711,23 @@ export const COMPONENT_SPECIMENS: Record<string, () => ReactNode> = {
         </a>
       ))}
     </ScrollRow>
+  ),
+  carousel: () => (
+    <Carousel
+      label="Teammates"
+      items={["Ada", "Grace", "Katherine", "Mary"]}
+      itemKey={(name) => name}
+      itemLabel={(name) => name}
+    >
+      {(name) => (
+        <button
+          type="button"
+          className="grid h-32 w-full place-items-center rounded-container border border-standard bg-panel text-body-sm"
+        >
+          {name}
+        </button>
+      )}
+    </Carousel>
   ),
   "preview-card": PreviewCardSpecimen,
   "inline-chip": InlineChipSpecimen,

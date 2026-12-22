@@ -777,6 +777,21 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     composes: [],
   },
   {
+    slug: "carousel",
+    name: "Carousel",
+    purpose:
+      "A few cards to look through one at a time, such as the people in a new conversation.",
+    behavior:
+      "One card sits in front with its neighbours behind it; choosing a neighbour, dragging, a sideways scroll or the arrow keys bring another forward. Only the front card can be used. One item is drawn alone, and an item added later comes to the front. Reduced motion drops the tilt and the slide.",
+    variants: ["one item", "several items"],
+    status: "proposed",
+    collection: "components",
+    owner: "Messages",
+    source: "shared/design-system/ui/Carousel.tsx",
+    baseUi: [],
+    composes: [],
+  },
+  {
     slug: "content-card",
     name: "ContentCard",
     purpose:

@@ -1,0 +1,83 @@
+@reference "../../styles/globals.css";
+
+/* The items stack in one cell, so every slot is the tallest item's height
+   and moving between them never moves what sits below. Each slot is its
+   item's size container. The block padding leaves room for the items' focus
+   rings. Size and tilt say which item is in front; the others are only
+   dimmed enough to hint at depth, so they stay readable. */
+.track {
+  --carousel-slot-width: 13rem;
+  display: grid;
+  justify-items: center;
+  flex-shrink: 0;
+  width: 100%;
+  padding-block: var(--space-2);
+  overflow-x: clip;
+  touch-action: pan-y;
+}
+/* A softened edge, not a hard cut, on the outer items. The mask is sized to
+   the items shown (front, a neighbour and an edge item each side) and
+   centered, so it lands on the outer items at any width. */
+.track[data-many] {
+  perspective: 60rem;
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 8%,
+    black 92%,
+    transparent
+  );
+  mask-size: calc(var(--carousel-slot-width) * 4.1) 100%;
+  mask-position: center;
+  mask-repeat: no-repeat;
+}
+.slot {
+  grid-area: 1 / 1;
+  display: grid;
+  width: var(--carousel-slot-width);
+  max-width: 100%;
+  container-type: inline-size;
+  z-index: calc(10 - var(--distance));
+  transform: translateX(calc(var(--offset) * var(--carousel-slot-width) * 0.78))
+    rotateY(calc(var(--offset) * -8deg)) scale(calc(1 - var(--distance) * 0.08));
+  transition:
+    transform var(--duration-settle) var(--ease-settle),
+    opacity var(--duration-settle) var(--ease-settle);
+}
+.item,
+.bring {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+.item {
+  display: grid;
+}
+/* Covers an item behind the front one, so choosing it anywhere brings it
+   forward. */
+.bring {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  border-radius: var(--radius-container);
+  cursor: pointer;
+}
+.slot:not([data-front]) {
+  opacity: 0.8;
+}
+.slot[data-edge] {
+  opacity: 0.55;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .track[data-many] {
+    perspective: none;
+  }
+  .slot {
+    transform: translateX(
+        calc(var(--offset) * var(--carousel-slot-width) * 0.78)
+      )
+      scale(calc(1 - var(--distance) * 0.08));
+    transition: none;
+  }
+}

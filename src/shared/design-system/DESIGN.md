@@ -40,6 +40,7 @@ and token in both themes.
 | A hint on a control | `Tooltip`, or `title` on `Button`/`IconButton` |
 | A preview of an object | `PreviewCard` |
 | A card under a message for a link | `SmallCard` in the preview rail; see [Preview rail](#preview-rail) |
+| A few cards to look through one at a time | `Carousel`; one card in front, its neighbours behind it, and only the front one can be used |
 | A row of items that scrolls sideways | `ScrollRow`; it snaps, drags and keeps the next item peeking past the edge |
 | An introduction that opens on its own, such as a tour | Ask the `tours` service for a turn; see [Introductions](#introductions) |
 | A one-time tip about a control | `EducationHint`: `PreviewCard tone="inverse"`; using the feature marks it seen |
