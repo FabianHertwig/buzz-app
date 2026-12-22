@@ -442,6 +442,9 @@ test("Inbox opens the exact thread, shares read state, and fits the workspace", 
   await expect(
     direct.getByRole("textbox", { name: /^Message / }),
   ).toBeVisible();
+  await expect(
+    direct.getByRole("region", { name: "Channel message history" }),
+  ).toBeVisible();
   const geometry = await direct.evaluate((element) => {
     const history = element.querySelector(
       '[aria-label="Channel message history"]',
