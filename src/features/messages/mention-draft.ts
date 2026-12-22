@@ -16,7 +16,7 @@ export type MentionRecipient = Readonly<{
    * reference. A quiet span is kept in the draft's `quiet`, never in its
    * `recipients`. */
   quiet?: true;
-  /** Suggested while a workspace is still confirming its target. */
+  /** Suggested by a recipient set, not chosen by the viewer. */
   automatic?: true;
 }>;
 export type DraftRecipient = MentionRecipient &

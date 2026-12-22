@@ -11135,10 +11135,15 @@ it("keeps a box the viewer cleared empty while shown once a set stops answering"
   expect(h.input()).toHaveValue("@Ada ");
 });
 
-it.each(["text", "only a file", "text released from a hold"])(
-  "reopens an unsent Solo draft with %s addressed to the set of that moment, saving no suggestion",
-  async (kind) => {
-    const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+it.each(
+  ["text", "only a file", "text released from a hold"].flatMap((kind) =>
+    ["a list", "latest-message", "nothing"].map((answer) => ({ kind, answer })),
+  ),
+)(
+  "reopens an unsent Solo draft with $kind addressed afresh when the plugin answers $answer",
+  async ({ kind, answer }) => {
+    const viewer = "e".repeat(64);
+    const { h } = mountSoloChat([first.pubkey, second.pubkey], { viewer });
     const upload = vi.fn(async () => uploadDescriptor("notes"));
     h.retarget({
       session: {
@@ -11146,13 +11151,30 @@ it.each(["text", "only a file", "text released from a hold"])(
         attachments: { upload },
       } as unknown as RelaySession,
     });
-    h.setWorkspaceDefault([first.pubkey]);
+    let sent = 0;
+    const suggest = (agent: { pubkey: string }) => {
+      h.setRows([
+        editableMessage({
+          id: String(++sent).repeat(64),
+          authorId: viewer,
+          mentions: [agent.pubkey],
+        }),
+      ]);
+      h.setWorkspaceDefault(
+        answer === "a list"
+          ? [agent.pubkey]
+          : answer === "nothing"
+            ? undefined
+            : { source: "latest-message" },
+      );
+    };
+    suggest(first);
     if (kind === "text released from a hold") h.holdReplies(true);
     if (kind === "only a file") {
       attachByPaste(h.input());
       await screen.findByText("notes.txt");
     } else h.fill("Unsent words");
-    h.setWorkspaceDefault([second.pubkey]);
+    suggest(second);
     // Open, the draft keeps whom it was typed for.
     expect(pillNamed("Ada")).toBeInTheDocument();
     if (kind === "text released from a hold") h.holdReplies(false);
@@ -11177,6 +11199,17 @@ it.each(["text", "only a file", "text released from a hold"])(
     expect(h.messages.send).not.toHaveBeenCalled();
   },
 );
+
+it("addresses a reopened Solo draft once the history behind latest-message loads", () => {
+  const viewer = "e".repeat(64);
+  const { h } = mountSoloChat([first.pubkey, second.pubkey], { viewer });
+  h.setWorkspaceDefault({ source: "latest-message" });
+  h.fill("Unsent words");
+  h.remount();
+  expect(pillNamed("")).toBeInTheDocument();
+  h.setRows([editableMessage({ authorId: viewer, mentions: [second.pubkey] })]);
+  expect(pillNamed("Bea")).toBeInTheDocument();
+});
 
 it("keeps the agents a viewer picked with a reopened Solo draft, over any set", () => {
   const { h } = mountSoloChat([first.pubkey, second.pubkey]);
@@ -19452,6 +19485,78 @@ it("a Solo chat with a person tags the agent the viewer last tagged in the text,
   expect(off.input()).toHaveValue("");
   setRememberAgentsPreference(true);
 });
+
+it.each([
+  ["a list", "first message", false],
+  ["latest-message", "first message", true],
+  ["latest-message", "message after a send", true],
+])(
+  "a Solo chat with a person never adds back an agent a set tagged (%s, %s, reopened: %s)",
+  async (answer, when, reopen) => {
+    const person = "f".repeat(64);
+    const viewer = "e".repeat(64);
+    const { h } = mountSoloChat([first.pubkey, person], { viewer });
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Ada", isAgent: true }],
+        [person, { name: "Pat" }],
+      ]),
+    );
+    h.setRows([
+      editableMessage({ authorId: viewer, mentions: [first.pubkey] }),
+    ]);
+    const addAgents = vi.fn();
+    let members = [first.pubkey, person];
+    const list = {
+      status: "ready" as const,
+      channels: [
+        { id: "channel", channelType: "solo" as const, members: [...members] },
+      ],
+    };
+    h.retarget({
+      session: {
+        ...h.session,
+        channels: { ...h.session.channels, list: () => list },
+        channelWrites: {
+          refreshMembership: async () => ({ id: "channel", members }),
+          addAgents,
+        },
+      } as unknown as RelaySession,
+    });
+    h.setWorkspaceDefault(
+      answer === "a list" ? [first.pubkey] : { source: "latest-message" },
+    );
+    const type = (words: string) => {
+      expect(h.input()).toHaveValue("@Ada ");
+      act(() => {
+        h.input().setSelectionRange(5, 5);
+        h.commands().insertText(words);
+      });
+    };
+    const sendOnce = async (count: number) => {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Send message" }),
+        ).toBeEnabled(),
+      );
+      h.submit();
+      await waitFor(() => expect(h.messages.send).toHaveBeenCalledTimes(count));
+      return h.messages.send.mock.calls[count - 1]?.[2];
+    };
+    let count = 0;
+    if (when === "message after a send") {
+      type("hello");
+      expect(await sendOnce(++count)).toEqual([first.pubkey]);
+    }
+    await waitFor(() => type("please look"));
+    if (reopen) h.remount();
+    expect(h.input()).toHaveValue("@Ada please look");
+    // Ada leaves; the chat list has not caught up.
+    members = [person];
+    expect(await sendOnce(++count)).toEqual([]);
+    expect(addAgents).not.toHaveBeenCalled();
+  },
+);
 
 it("a Solo chat with a person that opens on ready history tags the agent at mount", () => {
   const person = "f".repeat(64);

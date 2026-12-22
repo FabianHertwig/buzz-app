@@ -3390,7 +3390,7 @@ function Composer({
   function draftMention(recipient: MentionRecipient): MentionRecipient {
     return {
       ...editorMention(recipient),
-      ...(recipientSet && heldDraftKey && seeding.current && !recipient.quiet
+      ...(recipientSet && seeding.current && !recipient.quiet
         ? { automatic: true }
         : {}),
     };
@@ -3597,6 +3597,25 @@ function Composer({
   const seededRoute = useRef<string | undefined>(undefined);
   const recipientSetActive = useRef(false);
   const rememberAgentHistory = useRememberAgentsPreference();
+  // A draft with text stops reading its window. A Solo toolbar that still holds
+  // no one needs the latest message all the same.
+  const awaitsLatest =
+    routing &&
+    presented &&
+    !threadRootId &&
+    !routed.length &&
+    recipientSet?.kind === "latest-message";
+  const subscribeLatest = useCallback(
+    (listener: () => void) =>
+      awaitsLatest
+        ? (session.channels.subscribeWindow?.(channelId, listener) ??
+          noSubscription())
+        : noSubscription(),
+    [awaitsLatest, session.channels, channelId],
+  );
+  const awaitedLatest = useSyncExternalStore(subscribeLatest, () =>
+    awaitsLatest ? windowSeed() : undefined,
+  );
   const recipientSetRecipients = (
     latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
     remember: boolean,
@@ -3633,7 +3652,7 @@ function Composer({
         setRouted(agents.map((agent) => ({ ...agent, automatic: true })));
     };
     const suggested = () =>
-      recipientSetRecipients(seedSource, rememberAgentHistory);
+      recipientSetRecipients(seedSource ?? awaitedLatest, rememberAgentHistory);
     /** The draft is the viewer's: leave it alone. A toolbar that holds no one
      * still takes the set. Once nothing answers, the ordinary rules resume,
      * but a box the viewer emptied stays empty while shown. */
@@ -3708,7 +3727,11 @@ function Composer({
     recipientSetActive.current = true;
     const recipients = suggested();
     if (routing) showRoute(recipients);
-    else if (routedKey(valueRef.current.recipients) !== routedKey(recipients)) {
+    else if (
+      routedKey(valueRef.current.recipients) !== routedKey(recipients) ||
+      // Seeded another way, as by a send: mark them as the set's.
+      valueRef.current.recipients.some((person) => !person.automatic)
+    ) {
       // Rebuild our own tags through the editor's prefill path: its ordinary
       // replacement keeps existing keys, including their old names and order.
       prefill(() => replaceRecipients([]) && replaceRecipients(recipients));
