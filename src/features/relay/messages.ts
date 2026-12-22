@@ -109,6 +109,9 @@ export function createMessages(
   ) => Promise<
     { row: ChannelMessage; events: readonly EventData[] } | undefined
   >,
+  /** Reads relay-held events, which the loaded ones may not include.
+   * Resolves undefined when the relay is unreachable while disconnected. */
+  readRelay?: (filter: ReadFilter) => Promise<readonly EventData[] | undefined>,
   /** A loaded message's chips as its row shows them: the fold's result,
    * edits and their deletions included. */
   currentChips: (id: string) => ChannelMessage["chips"] = () => undefined,
@@ -362,8 +365,12 @@ export function createMessages(
         : target.id === messageId && composed
           ? composed
           : keptMessageTokenTags(text(content), currentChips(target.id));
-    const sendEdit = (target: EventData) =>
-      writer(40003, channelId, ownerEdit ? authorization : undefined).send({
+    const sendEdit = (target: EventData) => {
+      const id = writer(
+        40003,
+        channelId,
+        ownerEdit ? authorization : undefined,
+      ).send({
         kind: 40003,
         content: text(content),
         tags: [
@@ -374,6 +381,9 @@ export function createMessages(
           ...chipTags(target),
         ],
       });
+      change(target.id);
+      return id;
+    };
     const id = sendEdit(original);
     // A sent-to-channel copy and its thread reply are one message to the author:
     // mirror the edit onto the counterpart. Best effort; the primary edit stands.

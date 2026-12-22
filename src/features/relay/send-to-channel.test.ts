@@ -15,7 +15,12 @@ import { createOutbox } from "./outbox";
 import { currentMessageChips, foldMessages } from "./fold";
 import type { ComposerToken } from "../messages/composer-token";
 import { keypair, message, signed } from "./testing";
-import { eventDto, type EventData, type RelayEvent } from "./events";
+import {
+  eventDto,
+  type EventData,
+  type ReadFilter,
+  type RelayEvent,
+} from "./events";
 import type { ProfileQueries } from "./profile-directory";
 import { createHash } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
@@ -517,6 +522,7 @@ function linkedSetup() {
     undefined,
     undefined,
     undefined,
+    undefined,
     (id) =>
       currentMessageChips(
         id,
@@ -545,7 +551,7 @@ function linkedSetup() {
         event.tags.filter(([n]) => n === "e").map(([, id]) => id),
       )
       .sort();
-  return { messages, outbox, send, targets, copies, events };
+  return { messages, outbox, send, targets, copies, events, row };
 }
 it("refuses to send a reply that is already in the channel", async () => {
   const { messages, outbox, send, row, copies } = linkedSetup();
@@ -634,7 +640,7 @@ it("an edit keeps each linked copy's own chips, and gives the composer's only to
       ],
     }),
   );
-  send();
+  await send();
   const [copy] = copies;
   assert.exists(copy);
   const chipsOf = (before: number) =>
@@ -776,6 +782,7 @@ it("signs no chips in an edit of a relay-signed message attributed to the viewer
     undefined,
     undefined,
     undefined,
+    undefined,
     (id) => currentMessageChips(id, events, other.pubkey, other.pubkey),
   );
   for (const tokens of [undefined, [plan]]) {
@@ -854,6 +861,7 @@ it("signs no chips in an agent owner's edit, which readers take chips from only 
     undefined,
     undefined,
     // The agent's message shows its chips.
+    undefined,
     (id) => currentMessageChips(id, [original], agent.pubkey),
   );
   const id = await messages.editOwnedAgent(
