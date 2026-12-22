@@ -106,6 +106,8 @@ const MAX_INFLIGHT = 3;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 const READ_BATCH = 100;
+/** Landed writes remembered here; an older one's saved copy is long gone. */
+const LANDED_KEPT = 1024;
 const ERROR_CHARS = 256;
 /** The row format this build writes. A row without `v` is version 1. */
 export const QUEUE_ROW_VERSION = 1;
@@ -141,7 +143,9 @@ export function classify(error: unknown, published: boolean): Outcome {
     if (reason.startsWith("duplicate:")) return "seen";
     if (
       reason.startsWith("rate-limited:") ||
-      reason.startsWith("auth-required:")
+      reason.startsWith("auth-required:") ||
+      // The relay's own fault, such as a failed read on its side.
+      reason.startsWith("error:")
     )
       return "retry";
     return "failed";
@@ -458,6 +462,14 @@ export function createSendQueue(options: SendQueueOptions) {
   /** Held attempts whose hold ended; they take the next free slots. */
   let waitingForSlot = 0;
   const slotWaiters = new Set<() => void>();
+  /** Writes whose attempt may have reached the relay and has no outcome yet.
+   * Until then an attempt can still be stopped. */
+  const onWire = new Set<string>();
+  /** Writes another window is attempting. Each pumps again once that ends. */
+  const leased = new Set<string>();
+  /** Attempt locks this window waited for and holds, each taken by the
+   * attempt that starts in the same turn. */
+  const granted = new Map<string, () => void>();
   /** Writes a dismissal, Retry, expiry or purge is changing here. */
   const busy = new Set<string>();
   /** Queued writes not yet durable; none is sent before it is saved. */
@@ -797,6 +809,11 @@ export function createSendQueue(options: SendQueueOptions) {
   function landedLocally(op: Op, event: RelayEvent, accepted: boolean) {
     if (landedHere.has(op.id)) return;
     landedHere.add(op.id);
+    if (landedHere.size > LANDED_KEPT)
+      for (const oldest of landedHere) {
+        landedHere.delete(oldest);
+        break;
+      }
     ops = ops.filter((item) => item.id !== op.id);
     records = freezeArray([...ops]);
     options.onSeen(op, event, accepted);
@@ -899,6 +916,36 @@ export function createSendQueue(options: SendQueueOptions) {
       void check(new Set(due.filter((op) => op.dispatched).map((op) => op.id)));
   }
 
+  /** An exact read of this viewer's own events, under its own limit: one
+   * that never returns must not hold the writes it covers. */
+  async function readBack(ids: readonly string[]) {
+    const reader = new AbortController();
+    const stop = () => reader.abort(lifetime.signal.reason);
+    lifetime.signal.addEventListener("abort", stop, { once: true });
+    const limit = setTimeout(
+      () => reader.abort(new Error("The relay did not answer. Try again.")),
+      BACKOFF_MAX_MS,
+    );
+    const stopped = new Promise<never>((_, reject) =>
+      reader.signal.addEventListener(
+        "abort",
+        () => reject(reader.signal.reason),
+        { once: true },
+      ),
+    );
+    void stopped.catch(() => {});
+    try {
+      const events = await Promise.race([
+        options.readIds(ids, reader.signal),
+        stopped,
+      ]);
+      return events.filter((event) => event.pubkey === viewer);
+    } finally {
+      clearTimeout(limit);
+      lifetime.signal.removeEventListener("abort", stop);
+    }
+  }
+
   /** One batched read of writes an earlier attempt dispatched. Hits are
    * seen; misses past their deadline expire. */
   function check(only?: ReadonlySet<string>) {
@@ -921,8 +968,7 @@ export function createSendQueue(options: SendQueueOptions) {
           const ids = candidates
             .slice(start, start + READ_BATCH)
             .map((op) => op.id);
-          for (const event of await options.readIds(ids, lifetime.signal))
-            if (event.pubkey === viewer) found.set(event.id, event);
+          for (const event of await readBack(ids)) found.set(event.id, event);
         }
       } catch {
         // Unread writes keep their state; the next check or send settles them.
@@ -992,17 +1038,19 @@ export function createSendQueue(options: SendQueueOptions) {
   function pump() {
     if (closed || !loaded || storageError !== undefined) return;
     sweep();
-    if (checking) return;
     let wake = Number.POSITIVE_INFINITY;
     for (const op of ops)
       if (
         (op.state === "pending" || op.state === "failed") &&
         !inflight.has(op.id)
       )
-        // Past its deadline, a write waits for the read that settles it.
+        // Past its deadline, a write waits for the read or save that
+        // settles it, which pumps again when it ends.
         wake = Math.min(
           wake,
-          now() < op.deadline ? op.deadline : Math.max(checkAfter, now() + 1),
+          now() < op.deadline
+            ? op.deadline
+            : Math.max(checkAfter, now() + BACKOFF_BASE_MS),
         );
     // Offline, nothing can deliver; the network's return pumps again.
     const online = network.online();
@@ -1014,6 +1062,9 @@ export function createSendQueue(options: SendQueueOptions) {
         busy.has(op.id) ||
         kept.has(op.id) ||
         unsaved.has(op.id) ||
+        leased.has(op.id) ||
+        // Being read back: only its own lane waits for the answer.
+        reading.has(op.id) ||
         now() >= op.deadline
       )
         continue;
@@ -1030,11 +1081,67 @@ export function createSendQueue(options: SendQueueOptions) {
     schedule(wake);
   }
 
-  async function attempt(start: Op) {
-    const { id } = start;
+  async function attempt(queued: Op) {
+    const { id } = queued;
     const controller = new AbortController();
     inflight.set(id, controller);
     const { signal } = controller;
+    /** Ends before anything was signed or sent. */
+    const yielded = () => {
+      if (inflight.get(id) === controller) inflight.delete(id);
+      releaseSlot();
+      if (!closed) pump();
+    };
+    /** Nothing could be read or saved: try again later, unsent. */
+    const notSaved = () => {
+      const current = find(id);
+      if (closed || !current) return;
+      set({ ...current, nextAttemptAt: now() + BACKOFF_MAX_MS });
+    };
+    // One window attempts a write at a time, so only that one signs and
+    // prepares it. No reader of the saved rows takes this lock.
+    const waited = granted.get(id);
+    granted.delete(id);
+    const lease =
+      waited ?? (await tryHold(`attempt:${id}`).catch(() => () => {}));
+    if (!lease) {
+      leased.add(id);
+      // Once the other window lets go, this one attempts with the lock
+      // already held, or leaves it for another window.
+      void hold(`attempt:${id}`).then(
+        (release) => {
+          leased.delete(id);
+          granted.set(id, release);
+          if (!closed) pump();
+          if (granted.get(id) !== release) return;
+          granted.delete(id);
+          release();
+        },
+        () => {
+          leased.delete(id);
+          notSaved();
+          if (!closed) pump();
+        },
+      );
+      return yielded();
+    }
+    let start = queued;
+    try {
+      // As saved now: that window may have sent, signed or backed it off.
+      const saved = (await readRows([id])).get(id);
+      if (saved?.state !== "pending" || saved.nextAttemptAt > now()) {
+        if (!closed) show(new Map([[id, saved]]));
+        lease();
+        return yielded();
+      }
+      start = saved;
+    } catch {
+      // The store cannot be read. The first save below reports it.
+    }
+    if (closed || signal.aborted) {
+      lease();
+      return yielded();
+    }
     set({ ...start, state: "sending" });
     changed();
     let published = false;
@@ -1042,13 +1149,8 @@ export function createSendQueue(options: SendQueueOptions) {
     /** Ends this attempt once its outcome is saved, while the row's lock is
      * still held, so a Retry or discard waiting on the lock goes next. */
     const ended = () => {
+      onWire.delete(id);
       if (inflight.get(id) === controller) inflight.delete(id);
-    };
-    /** Nothing could be read or saved: try again later, unsent. */
-    const notSaved = () => {
-      const current = find(id);
-      if (closed || !current) return;
-      set({ ...current, nextAttemptAt: now() + BACKOFF_MAX_MS });
     };
     /** Whether the saved row said an earlier attempt dispatched it. */
     let wasDispatched = start.dispatched === true;
@@ -1277,6 +1379,9 @@ export function createSendQueue(options: SendQueueOptions) {
             }
             if (await options.blocked?.(row)) throw new Waiting();
             signal.throwIfAborted();
+            // From here it may reach the relay: a discard waits for the
+            // outcome instead of stopping it.
+            onWire.add(id);
             // Saved before publication, so a restart reads it back rather
             // than assuming it never left.
             const dispatching = locked
@@ -1317,7 +1422,8 @@ export function createSendQueue(options: SendQueueOptions) {
     } finally {
       clearTimeout(deadline);
       clearTimeout(expiry);
-      if (inflight.get(id) === controller) inflight.delete(id);
+      ended();
+      lease();
       const current = find(id);
       if (current?.state === "sending") set({ ...current, state: "pending" });
       releaseSlot();
@@ -1375,9 +1481,10 @@ export function createSendQueue(options: SendQueueOptions) {
     return count;
   }
 
-  /** Queues a write. Resolves once it is durable. */
-  function enqueue(event: EventData) {
-    admit(event);
+  /** Queues a write. Resolves once it is durable. `admitted` is true when
+   * the caller already checked its bounds with `admit`. */
+  function enqueue(event: EventData, admitted = false) {
+    if (!admitted) admit(event);
     const dependsOn = dependencyOf(event, (id) => {
       const parent = find(id);
       return !!parent && parent.state !== "expired";
@@ -1532,9 +1639,9 @@ export function createSendQueue(options: SendQueueOptions) {
     ready,
     records: () => records,
     has: (id: string) => !!find(id),
-    /** Whether `id` is being sent or changed here right now, so a discard
-     * would wait for that to finish. */
-    sending: (id: string) => inflight.has(id) || busy.has(id),
+    /** Whether `id` may be reaching the relay or is being changed here right
+     * now, so a discard would wait for that to finish. */
+    sending: (id: string) => onWire.has(id) || busy.has(id),
     /** Whether a write exists only in memory: its save is pending or failed,
      * an outcome waits to be saved, or the queue could not load. */
     unsaved: () =>
@@ -1550,23 +1657,25 @@ export function createSendQueue(options: SendQueueOptions) {
      * deadline, one an earlier attempt dispatched is read back first and
      * lands if found; otherwise `renew` makes the new event that replaces
      * it, with the writes that wait on it pointed at the replacement. A
-     * write that waits on an expired one cannot be retried alone. */
-    retry(id: string, renew: (event: EventData) => EventData) {
+     * write that waits on an expired one cannot be retried alone. Rejects
+     * with what stopped it, such as a full conversation or a failed save. */
+    retry(id: string, renew: (event: EventData) => EventData): Promise<void> {
       const op = find(id);
-      if (!op || closed || inflight.has(id) || busy.has(id)) return;
+      if (!op || closed || inflight.has(id) || busy.has(id))
+        return Promise.resolve();
       if (op.dependsOn && find(op.dependsOn)?.state === "expired")
         throw new Error(DEPENDENCY_EXPIRED);
       if (unstored.has(id)) {
-        void store(set(retried(op)));
+        const stored = store(set(retried(op)));
         changed();
-        return;
+        return stored;
       }
       if (op.state !== "expired" && now() < op.deadline) {
         set(retried(op));
         changed();
       }
       busy.add(id);
-      void mutate(
+      const work = mutate(
         [id],
         async (locked) => {
           const row = locked.rows.get(id);
@@ -1587,8 +1696,8 @@ export function createSendQueue(options: SendQueueOptions) {
           // The read and the replacement wait under the row locks alone.
           locked.release();
           if (row.dispatched) {
-            const found = (await options.readIds([id], lifetime.signal)).find(
-              (event) => event.id === id && event.pubkey === viewer,
+            const found = (await readBack([id])).find(
+              (event) => event.id === id,
             );
             if (found) {
               landedLocally(row, found, true);
@@ -1629,19 +1738,24 @@ export function createSendQueue(options: SendQueueOptions) {
         },
         targetsOf(op),
       )
-        .catch(() => {
+        .catch((error: unknown) => {
           show(new Map([[id, find(id)]]));
+          throw error;
         })
         .finally(() => {
           busy.delete(id);
           pump();
         });
+      // A caller that does not wait still sees the row as it is saved.
+      void work.catch(() => {});
+      return work;
     },
-    /** Discards a write that is not being sent here, and the writes that
-     * wait on it, from their saved rows under their locks. Resolves to the
-     * IDs this call discarded. */
+    /** Discards a write that has not reached the relay, and the writes that
+     * wait on it, from their saved rows under their locks. An attempt that
+     * is still signing, waiting or preparing stops. Resolves to the IDs this
+     * call discarded. */
     async dismiss(id: string): Promise<readonly string[]> {
-      if (!find(id) || inflight.has(id) || busy.has(id)) return [];
+      if (!find(id) || onWire.has(id) || busy.has(id)) return [];
       if (unstored.has(id)) {
         unstored.delete(id);
         ops = ops.filter((op) => op.id !== id);
@@ -1649,6 +1763,7 @@ export function createSendQueue(options: SendQueueOptions) {
         return [id];
       }
       busy.add(id);
+      inflight.get(id)?.abort(new Discarded());
       try {
         return await mutate([id], async (locked) => {
           if (!locked.rows.has(id)) {

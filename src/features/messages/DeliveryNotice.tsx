@@ -14,7 +14,7 @@ export function DeliveryNotice({
   discard,
 }: {
   row: ChannelMessage;
-  retry?: ((id: string) => void) | undefined;
+  retry?: ((id: string) => Promise<void> | void) | undefined;
   /** Removes an unsent message from this device's outbox. */
   discard?: ((id: string) => Promise<void> | void) | undefined;
 }) {
@@ -65,8 +65,9 @@ export function DeliveryNotice({
           variant="ghost"
           title={feedback}
           onClick={() => {
+            // A refusal may come at once, or once the saved message is read.
             try {
-              retry(row.id);
+              void Promise.resolve(retry(row.id)).catch(fail);
             } catch (error) {
               fail(error);
             }

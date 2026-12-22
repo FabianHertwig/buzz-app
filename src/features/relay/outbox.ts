@@ -206,12 +206,13 @@ export interface Outbox {
     replacement?: Replacement,
   ): Promise<void>;
   /** `hold` replaces the event's hold in this window. A held entry restored
-   * after reload is refused without one. */
+   * after reload is refused without one. A queued message's retry resolves
+   * once it is saved, and rejects with what stopped it. */
   retry(
     id: string,
     active?: () => boolean,
     hold?: (id: string) => Promise<void>,
-  ): void;
+  ): void | Promise<void>;
   /** owner: the recovery its caller owns and releases with an unconfirmed send. */
   dismiss(id: string, owner?: OutboxRecovery): Promise<void>;
   /** Durable explicit dismissal, with delivery evidence at removal. */
@@ -814,11 +815,15 @@ export function createOutbox(
       });
     return true;
   };
-  /** Drop entries another window already removed, so a retry stops naming them. */
-  const forgetRemoved = async (ids: ReadonlySet<string>) => {
-    const present = new Set(
-      (await storage.load({ readOnly: true })).map((item) => item.event.id),
-    );
+  /** Drop entries another window already removed, so a retry stops naming
+   * them. `keyed` reads only `ids`, for records this window has saved: a
+   * keyed read does not find one still in the legacy journal. */
+  const forgetRemoved = async (ids: ReadonlySet<string>, keyed = false) => {
+    const present = keyed
+      ? await savedIds([...ids])
+      : new Set(
+          (await storage.load({ readOnly: true })).map((item) => item.event.id),
+        );
     for (const id of ids)
       if (find(id) && !present.has(id)) {
         storage.forget?.(id);
@@ -1352,7 +1357,6 @@ export function createOutbox(
     storageError || sendQueue ? undefined : adoptQueued(),
   );
 
-  /** Reads the journal on disk, and counts what other windows saved. */
   /** Reads the journal on disk and brings this window's typed content in
    * line with it: a record another window settled or discarded leaves, and
    * one another window saved is shown and owned here like a restored one. */
@@ -1371,16 +1375,48 @@ export function createOutbox(
       )
         continue;
       const stored = present.get(id);
-      if (stored && stored.delivery !== "seen") continue;
-      storage.forget?.(id);
+      // Unsent on disk as here. One delivered here stays only until its
+      // recovery is acknowledged, which is what removes it.
+      if (stored && (stored.delivery !== "seen" || item.delivery === "seen"))
+        continue;
+      if (!stored) {
+        // Gone from disk: another window discarded it.
+        storage.forget?.(id);
+        restoredReceipts.delete(id);
+        drop(id);
+        continue;
+      }
+      // Another window saw it delivered: settled here, not dismissed.
+      let settled: OutgoingEvent;
+      try {
+        settled = decode(stored);
+      } catch {
+        continue; // An invalid record changes nothing here.
+      }
+      if (settled.delivery !== "seen") continue;
       restoredReceipts.delete(id);
-      drop(id);
+      if (settled.recovery) {
+        replace(settled);
+        continue;
+      }
+      deliveryWork.delete(id);
+      if (!confirmedInvalidated || confirmedKeep?.(settled.event))
+        completed.set(id, settled);
+      snapshot = freezeArray(snapshot.filter((other) => other.event.id !== id));
+      notify();
     }
     const added: OutgoingEvent[] = [];
     for (const item of saved) {
       const { id } = item.event;
       if (find(id) || completed.peek(id) || dismissing.has(id)) continue;
       try {
+        // Checked on the saved row first: verifying a signature takes about
+        // a millisecond, and most rows are delivered or another kind.
+        if (
+          (item.delivery === "seen" && item.signed) ||
+          !isContent(item.signed ?? item.event)
+        )
+          continue;
         const record = decode(item);
         if (record.delivery !== "seen" && isContent(record.event))
           added.push(record);
@@ -1519,21 +1555,39 @@ export function createOutbox(
       notify();
     },
   });
-  if (sendQueue)
-    void queue.ready.then(
-      // Counts what other windows left in the journal; each send reads it
-      // again before its dispatch.
-      () => readJournal().catch(() => {}),
-      () => {
-        /* Each queued send reports the load failure. */
-      },
-    );
+  /** Reads the journal for a change made elsewhere, with the send queue on:
+   * one read at a time, and one more for changes that arrive meanwhile. Off,
+   * each window keeps to the records it loaded, as before the queue. */
+  let refreshing = false;
+  let refreshAgain = false;
+  const refreshJournal = () => {
+    if (!sendQueue || closed) return;
+    if (refreshing) {
+      refreshAgain = true;
+      return;
+    }
+    refreshing = true;
+    void readJournal()
+      .catch(() => {})
+      .finally(() => {
+        refreshing = false;
+        if (!refreshAgain) return;
+        refreshAgain = false;
+        refreshJournal();
+      });
+  };
+  void queue.ready.then(
+    // Counts what other windows left in the journal; each send reads it
+    // again before its dispatch.
+    refreshJournal,
+    () => {
+      /* Each queued send reports the load failure. Off, nothing is queued. */
+    },
+  );
   wakeQueue = () => queue.wake();
   // Another window's journal save can block a lane or free one.
   const unsubscribeJournal = sendQueue
-    ? storage.subscribe?.(() => {
-        void readJournal().catch(() => {});
-      })
+    ? storage.subscribe?.(refreshJournal)
     : undefined;
   /** Typed content again as a new event, for a retry past its deadline. */
   const renew = (event: EventData) => {
@@ -1774,13 +1828,17 @@ export function createOutbox(
             publishing = true;
             return Promise.race([writer.publish(signed, signal), aborted]);
           });
+        // With the send queue on, other windows take over typed content
+        // saved here. Off, it publishes as it always has, without the lock.
         return storage.lock &&
-          (waits || RETIRABLE_KINDS.has(signed.kind) || isContent(signed))
+          (waits ||
+            RETIRABLE_KINDS.has(signed.kind) ||
+            (sendQueue && isContent(signed)))
           ? storage.lock(id, async () => {
               // Another window may have replaced this save, removed this
               // waiting send, or settled or discarded this message, before
-              // it took the lock.
-              await forgetRemoved(new Set([id]));
+              // it took the lock. This window saved it above.
+              await forgetRemoved(new Set([id]), true);
               if (closed || !find(id)) throw abortError();
               signal.throwIfAborted();
               return publish();
@@ -2082,7 +2140,7 @@ export function createOutbox(
       if (reissuing)
         return { id: event.id, persisted: Promise.resolve(), event };
       const persisted = profiling.measure("send.local", event.id, () =>
-        queue.enqueue(event),
+        queue.enqueue(event, true),
       );
       return { id: event.id, persisted };
     }
@@ -2475,10 +2533,7 @@ export function createOutbox(
       active?: () => boolean,
       hold?: (id: string) => Promise<void>,
     ) {
-      if (queue.has(id)) {
-        queue.retry(id, renew);
-        return;
-      }
+      if (queue.has(id)) return queue.retry(id, renew);
       const item = find(id);
       if (item?.guarded && (active ?? admissionGates.get(id))?.() !== true)
         throw new DOMException("Channel addition cancelled", "AbortError");
@@ -2535,9 +2590,14 @@ export function createOutbox(
       if (pending) return pending;
       if (closed) return Promise.resolve();
       const attempt = attempts.get(id);
-      // Nothing was sent while an attempt waits, so removal ends the wait.
-      if (attempt && !attempt.waiting) return Promise.resolve();
       const item = visible.find((item) => item.event.id === id);
+      // Nothing was sent while an attempt waits, so removal ends the wait.
+      // Any other attempt goes on. A message's discard says so; other kinds
+      // resolve without removing anything, as they always have.
+      if (attempt && !attempt.waiting)
+        return item && isContent(item.event)
+          ? Promise.reject(new Error(SENDING_NOW))
+          : Promise.resolve();
       if (
         item?.recovery &&
         item.delivery !== "failed" &&
@@ -2636,7 +2696,7 @@ export function createOutbox(
     /** The relay connection was (re)established. */
     reconnected() {
       queue.reconnected();
-      void readJournal().catch(() => {});
+      refreshJournal();
     },
     observe(events: readonly RelayEvent[]) {
       if (closed) return;
