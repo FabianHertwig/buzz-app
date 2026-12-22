@@ -24079,7 +24079,10 @@ it("keeps the outgoing title on the message signed for later delivery", async ()
   const h = await mountUploadComposer({
     channelType: "stream",
     scheduling: true,
-    extensions: titleExtensions(() => true),
+    extensions: titleExtensions(
+      () => false,
+      () => true,
+    ),
   });
   const user = userEvent.setup();
   h.fill("For later");
@@ -24127,6 +24130,29 @@ it("sends normally at the title deadline and ignores a late rejection", async ()
   ]);
 });
 
+it("ignores an outgoing title that arrives after the deadline before the timer runs", async () => {
+  const h = await mountUploadComposer({
+    channelType: "stream",
+    extensions: titleExtensions(() => {
+      vi.advanceTimersByTime(1501);
+      return true;
+    }),
+  });
+  h.fill("Overdue");
+  // Advance only the clock, as when synchronous work delays the timer.
+  vi.useFakeTimers({ toFake: ["performance"] });
+  try {
+    fireEvent.click(h.send());
+    await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+    expect(h.publish.mock.calls[0]?.[0].tags).not.toContainEqual([
+      "thread-title",
+      "1",
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(["cancel", "conflict", "disable"])(
   "respects %s while an outgoing title is pending",
   async (action) => {
@@ -24172,13 +24198,18 @@ it.each([
   { sourcePrivacy: "solo" as const },
   { huddle: true },
 ])("leaves %o posts in full", async (destination) => {
+  const disclosed: string[] = [];
   const h = await mountUploadComposer({
     ...destination,
-    extensions: titleExtensions(() => true),
+    extensions: titleExtensions(({ channelId }) => {
+      disclosed.push(channelId);
+      return true;
+    }),
   });
   h.fill("In full");
   fireEvent.click(h.send());
   await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  expect(disclosed).toEqual([]);
   expect(h.publish.mock.calls[0]?.[0].tags).not.toContainEqual([
     "thread-title",
     "1",
