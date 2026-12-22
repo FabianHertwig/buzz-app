@@ -181,10 +181,11 @@ export function ResourcePicker({
   useEffect(() => () => validation.current?.abort(), []);
   // Opened from the menu, the toolbar keeps its fold so that button stays.
   const hold = menu?.hold;
-  const shownOpen = open && !disabled && !pending;
+  // A retry closes the picker until it loads, so it keeps the fold too.
+  const holding = open && !disabled && visibleHome?.status !== "none";
   useEffect(() => {
-    if (hold && shownOpen) return hold();
-  }, [hold, shownOpen]);
+    if (hold && holding) return hold();
+  }, [hold, holding]);
   // A hidden choice must not insert after the composer is re-enabled.
   useEffect(() => {
     if (!disabled) return;
@@ -435,7 +436,8 @@ export function ResourcePicker({
           Loading repositories…
         </span>
       )}
-      {Row && visibleHome && (
+      {/* The row stays through a retry: without one, the tool leaves the menu. */}
+      {Row && (visibleHome || attempt > 0) && (
         <Row
           label={label}
           icon={<GitPullRequestIcon size={16} aria-hidden="true" />}

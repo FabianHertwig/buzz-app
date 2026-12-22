@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -139,16 +140,48 @@ it("returns to the draft after a pick from the menu", async () => {
   more.remove();
 });
 
-it("still offers Retry from the menu when the repositories fail to load", async () => {
+/** Opens the picker from the menu on a failed list, and answers its retry. */
+async function retried() {
   const user = userEvent.setup();
-  const { more } = folded(() => Promise.reject(new Error("offline")));
-  const row = await screen.findByRole("menuitem", {
+  let answer: (home: unknown) => void = () => {};
+  const home = vi
+    .fn<() => Promise<unknown>>()
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockReturnValue(new Promise((resolve) => (answer = resolve)));
+  const picker = folded(home);
+  const row = () =>
+    screen.queryByRole("menuitem", { name: "Add issue or pull request" });
+  await waitFor(() => expect(row()).toBeEnabled());
+  await user.click(row() as HTMLElement);
+  await user.click(
+    await screen.findByRole("button", { name: "Retry repositories" }),
+  );
+  await waitFor(() => expect(home).toHaveBeenCalledTimes(2));
+  // While it loads, the row and the fold stay, or the picker would go too.
+  expect(row()).toBeInTheDocument();
+  expect(picker.release).not.toHaveBeenCalled();
+  return { ...picker, row, answer: (home: unknown) => act(() => answer(home)) };
+}
+
+it("shows the list after a Retry from the menu, still folded", async () => {
+  const { more, row, answer, release } = await retried();
+  await answer({ status: "home", repositories: [repository] });
+  const dialog = await screen.findByRole("dialog", {
     name: "Add issue or pull request",
   });
-  await waitFor(() => expect(row).toBeEnabled());
-  await user.click(row);
   expect(
-    await screen.findByRole("button", { name: "Retry repositories" }),
+    await within(dialog).findByRole("button", { name: /^Fix login/ }),
   ).toBeVisible();
+  expect(row()).toBeInTheDocument();
+  expect(release).not.toHaveBeenCalled();
+  more.remove();
+});
+
+it("leaves the menu and its fold when a Retry finds no repositories", async () => {
+  const { more, row, answer, hold, release } = await retried();
+  await answer({ status: "none" });
+  await waitFor(() => expect(row()).toBeNull());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(release).toHaveBeenCalledTimes(hold.mock.calls.length);
   more.remove();
 });
