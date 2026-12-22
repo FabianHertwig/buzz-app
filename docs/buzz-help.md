@@ -580,7 +580,10 @@ if that desktop app is up and running.
 - **An agent's page** has its identity and instructions, settings, **Memory**,
   **Activity** (its past sessions) and plugin tabs such as **Attention**.
   Local Claude and Codex transcripts can open on recent activity. Choose
-  **Load earlier activity** to see more history.
+  **Load earlier activity** to see more history. Transcript turns start
+  collapsed with edited-file summaries, origin badges (**Timer**, **Watch**,
+  **Handoff**, **Wake**, **Compaction**) and inline failure excerpts; open any
+  prompt, grouped work cluster, diff or reply to inspect its full details.
 - **Harness** in an agent's settings moves a local agent to another harness
   when you save. Saving stops whatever it is working on, in every community,
   and Buzz asks whether to resume the requests it stopped: **Resume** gives each

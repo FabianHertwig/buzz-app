@@ -917,7 +917,7 @@ test("the published-activity tab shows turns its agent published", async ({
     page.getByRole("tab", { name: "Activity", selected: true }),
   ).toBeVisible();
   await expect(
-    page.locator("summary").getByText("Published reply", { exact: true }),
+    page.getByText("Published reply", { exact: true }),
   ).toBeVisible();
   // Real browser layout is required: jsdom cannot catch flex min-content collapse.
   const path = "src/features/agents/ActivityTranscript.tsx";
@@ -939,7 +939,9 @@ test("the published-activity tab shows turns its agent published", async ({
     }),
     key,
   );
-  const toolSummary = page.locator("summary").filter({ hasText: path });
+  const toolSummary = page
+    .locator("summary")
+    .filter({ hasText: "ActivityTranscript.tsx" });
   await toolSummary.click();
   for (const width of [390, 360]) {
     await page.setViewportSize({ width, height: 950 });
@@ -950,7 +952,7 @@ test("the published-activity tab shows turns its agent published", async ({
       await expect
         .poll(async () => {
           const label = await toolSummary
-            .getByText(path, { exact: true })
+            .getByText("ActivityTranscript.tsx", { exact: true })
             .boundingBox();
           return label?.width ?? 0;
         })
