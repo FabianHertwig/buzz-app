@@ -62,11 +62,7 @@ function CopyTile({
   );
 }
 
-export function ProfileTimeRows({
-  timeZone,
-}: {
-  timeZone: string | undefined;
-}) {
+function ProfileTimeRows({ timeZone }: { timeZone: string | undefined }) {
   const { localTimeDetails } = useClockPreference();
   const zone = profileTimeZone(timeZone);
   if (!zone) return null;
@@ -110,7 +106,9 @@ export function ProfileInfoBento({
     <section className={styles.grid} aria-label="Profile information">
       <section aria-label="About">
         <InlineHeader title="About" />
-        {about?.trim() && <p className="text-body">{about}</p>}
+        {about?.trim() && (
+          <p className={`text-body ${styles.about}`}>{about}</p>
+        )}
         <div className={styles.aboutFacts}>
           {username && (
             <CopyTile

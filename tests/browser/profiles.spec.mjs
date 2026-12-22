@@ -847,7 +847,12 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   await expect(
     panel.getByRole("img", { name: "Pinky avatar" }),
   ).toHaveAttribute("data-size", "fill");
-  await expect(panel.getByText("Agent profile", { exact: true })).toBeVisible();
+  const agentAbout = panel.getByRole("region", { name: "About", exact: true });
+  await expect(
+    agentAbout.getByText("Agent profile", { exact: true }),
+  ).toBeVisible();
+  const agentKey = panel.getByRole("button", { name: "Copy npub" });
+  await expect(agentKey).toBeVisible();
   const identity = panel.getByRole("region", { name: "Agent identity" });
   await expect(identity).toContainText("Your agent");
   await expect(
@@ -877,6 +882,11 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
       window.profileCopies.push(value);
   });
   await pauseClock(page);
+  await agentKey.press("Enter");
+  await expect(agentKey).toHaveText("Copied");
+  expect(await page.evaluate(() => window.profileCopies.at(-1))).toBe(
+    npubs.pinky,
+  );
   await nip05.press("Enter");
   await expect(nip05).toHaveText("Copied");
   expect(await page.evaluate(() => window.profileCopies.slice(-1))).toEqual([

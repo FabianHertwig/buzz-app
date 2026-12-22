@@ -63,10 +63,6 @@
 .root p {
   margin: 0;
 }
-.about {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
 .status {
   overflow-wrap: anywhere;
 }

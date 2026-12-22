@@ -5,7 +5,7 @@ import { abbreviatedPublicKey } from "../../shared/identity/public-key";
 import { ProfileCopyField } from "./ProfilePublicMetadata";
 import { ProfileHeaderTime } from "../../features/profiles/ProfileHeaderTime";
 import { createPortal } from "react-dom";
-import { ProfileTimeRows, ProfileInfoBento } from "./ProfileInfoBento";
+import { ProfileInfoBento } from "./ProfileInfoBento";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { historyPresentation } from "../../features/agents/history-presentation";
 import {
@@ -83,7 +83,6 @@ import { ProfileArchiveNotice } from "./ProfileArchiveNotice";
 import styles from "./Profiles.module.css";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import hero from "../../features/profiles/ProfileHero.module.css";
-import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { AgentDelete } from "../../features/agents/AgentManage";
 import { useAgent, useChannelChoices } from "../../features/agents/react";
 import type {
@@ -994,23 +993,17 @@ function ProfileDetails({
               ) : selected === "info" ? (
                 (displayAgent ? plainInfo : renderPersonInfo)(
                   <>
-                    {!displayAgent && (
-                      <ProfileInfoBento
-                        username={profile?.verified?.username}
-                        about={profile?.about}
-                        timeZone={profile?.tz}
-                      />
-                    )}
-                    {displayAgent && <ProfileTimeRows timeZone={profile?.tz} />}
+                    <ProfileInfoBento
+                      username={
+                        displayAgent ? undefined : profile?.verified?.username
+                      }
+                      about={profile?.about}
+                      timeZone={profile?.tz}
+                    />
                     {!profile?.verified && !displayAgent && presenceLabel && (
                       <p className="text-body-sm text-secondary">
                         {presenceLabel}
                       </p>
-                    )}
-                    {displayAgent && profile?.about && (
-                      <SettingsGroup layout="form">
-                        <p className={styles.about}>{profile.about}</p>
-                      </SettingsGroup>
                     )}
                     {plugin && agents && plugin.agent.place !== "elsewhere" && (
                       <div>
