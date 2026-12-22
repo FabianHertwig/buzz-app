@@ -1974,15 +1974,15 @@ function Composer({
     attachments.store.snapshot().length > 0;
   /** Once the viewer types or attaches, a set's agents belong to the draft. An
    * empty set is not saved: an empty pick means the viewer set agents aside. */
-  function keepAutomaticAgents() {
-    if (!recipientSet || !routing || !routed.length || submission) return;
+  function keepAutomaticAgents(agents: readonly MentionRecipient[] = routed) {
+    if (!recipientSet || !routing || !agents.length || submission) return;
     const saved = readView<unknown>(scope, pillKey, null);
     if (saved !== null && !automaticAgents(saved)) return;
     if (!holdsContent()) {
       if (saved !== null) writeView(scope, pillKey, null);
       return;
     }
-    const next = routed.map(({ pubkey, name }) => ({
+    const next = agents.map(({ pubkey, name }) => ({
       pubkey,
       name,
       automatic: true,
@@ -3641,7 +3641,11 @@ function Composer({
         readView<unknown>(scope, pillKey, null) === null;
       if (recipientSet) {
         recipientSetActive.current = true;
-        if (unpicked && !routed.length) showRoute(suggested());
+        if (unpicked && !routed.length) {
+          const agents = suggested();
+          showRoute(agents);
+          keepAutomaticAgents(agents);
+        }
         return;
       }
       recipientSetActive.current = false;

@@ -11165,12 +11165,14 @@ it("drops a Solo set's agents with the text they were kept for", () => {
   expect(pillNamed("Bea")).toBeInTheDocument();
 });
 
-it("gives a Solo draft typed before a set answered that set when it reopens", () => {
+it("keeps the set a Solo draft typed beforehand took on, even when it reopens", () => {
   const { h } = mountSoloChat([first.pubkey, second.pubkey]);
   h.setWorkspaceDefault([]);
   h.fill("Early words");
   h.setWorkspaceDefault([second.pubkey]);
   expect(pillNamed("Bea")).toBeInTheDocument();
+  // Taken on by the draft: a later answer does not readdress it.
+  h.setWorkspaceDefault([first.pubkey]);
   h.remount();
   expect(h.input()).toHaveValue("Early words");
   expect(pillNamed("Bea")).toBeInTheDocument();
