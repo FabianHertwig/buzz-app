@@ -49,10 +49,30 @@ import { matchesEvent } from "../../src/features/relay/projection";
 import type { RelayEvent } from "../../src/features/relay/events";
 
 const showSettings = new URLSearchParams(location.search).has("settings");
-const viewer = keypair(),
-  relay = keypair(),
-  first = keypair(),
-  second = keypair(),
+// With keep-identities: a reload brings back the same people, as it does for a
+// real account, so a saved draft still names current members.
+const keepIdentities = new URLSearchParams(location.search).has(
+  "keep-identities",
+);
+function person(name: string): ReturnType<typeof keypair> {
+  if (!keepIdentities) return keypair();
+  const key = `mentions-fixture:${name}`;
+  const saved = sessionStorage.getItem(key);
+  if (saved) {
+    const { secret, pubkey } = JSON.parse(saved);
+    return { secret: Uint8Array.from(secret), pubkey };
+  }
+  const created = keypair();
+  sessionStorage.setItem(
+    key,
+    JSON.stringify({ ...created, secret: [...created.secret] }),
+  );
+  return created;
+}
+const viewer = person("viewer"),
+  relay = person("relay"),
+  first = person("first"),
+  second = person("second"),
   outsider = keypair(),
   outsiderTwo = keypair(),
   ownAgent = keypair();

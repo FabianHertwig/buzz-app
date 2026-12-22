@@ -255,7 +255,7 @@ test("clearing a draft keeps recipient-set agents across reload, restores manual
 }) => {
   const errors = watchPageErrors(page);
   await page.goto(
-    "/tests/fixtures/mentions.html?test-controls&recipient-sets&identity-names",
+    "/tests/fixtures/mentions.html?test-controls&recipient-sets&identity-names&keep-identities",
   );
   const input = page.getByRole("textbox");
   await expect(input).toBeVisible();
@@ -351,6 +351,7 @@ test("clearing a draft keeps recipient-set agents across reload, restores manual
   ).toBe(false);
   await page.reload();
   await expect(input).toHaveJSProperty("value", "");
+  await page.getByRole("button", { name: "Load history", exact: true }).click();
   await page.getByRole("button", { name: "Use contact", exact: true }).click();
   await expect(input).toHaveJSProperty("value", "");
   expect(errors.unexplained()).toEqual([]);
@@ -451,5 +452,76 @@ test("clearing a draft keeps explicit picks, clears quiet mentions with prose, a
   await expect(input).toHaveJSProperty("value", "");
   await input.press("ControlOrMeta+z");
   await expect(input).toHaveJSProperty("value", "@Honey fyi");
+  expect(errors.unexplained()).toEqual([]);
+});
+
+test("a reload with the same people keeps a saved draft's recipients, and refreshes them again once it is sent", async ({
+  page,
+}) => {
+  const errors = watchPageErrors(page);
+  await page.goto(
+    "/tests/fixtures/mentions.html?test-controls&recipient-sets&identity-names&keep-identities",
+  );
+  const input = page.getByRole("textbox");
+  const press = (name) =>
+    page.getByRole("button", { name, exact: true }).click();
+  const people = () =>
+    page.evaluate(() => [
+      window.mentionFixture.first,
+      window.mentionFixture.second,
+    ]);
+  await expect(input).toBeVisible();
+  const before = await people();
+  await press("Load history");
+  await expect(input).toHaveJSProperty("value", "@Honey @Other Honey ");
+  await input.click();
+  await input.press("End");
+  await input.pressSequentially("Saved before reload");
+  await input.blur();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        localStorage.getItem('buzz-view.v1:["mentions-fixture","draft:c"]'),
+      ),
+    )
+    .toContain("Saved before reload");
+
+  await page.reload();
+  const draft = "@Honey @Other Honey Saved before reload";
+  await expect(input).toHaveJSProperty("value", draft);
+  expect(await people()).toEqual(before);
+  // Neither another answer nor late history touches the saved recipients.
+  await press("Use contact");
+  await press("Load history");
+  await expect(input).toHaveJSProperty("value", draft);
+  await press("Send message");
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        window.mentionFixture.publications.map(({ tags }) =>
+          tags.filter(([tag]) => tag === "p"),
+        ),
+      ),
+    )
+    .toEqual([before.map((key) => ["p", key])]);
+
+  // The follow-up left after sending is not a manual clear, even reloaded.
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        JSON.parse(
+          localStorage.getItem('buzz-view.v1:["mentions-fixture","draft:c"]') ??
+            "null",
+        ),
+      ),
+    )
+    .toEqual({ text: "", recipients: [], afterSend: true });
+  await page.reload();
+  await expect(input).toHaveJSProperty("value", "");
+  await press("Use contact");
+  await expect(input).toHaveJSProperty("value", "@Honey ");
+  await press("Load history");
+  await press("Use latest message");
+  await expect(input).toHaveJSProperty("value", "@Honey @Other Honey ");
   expect(errors.unexplained()).toEqual([]);
 });
