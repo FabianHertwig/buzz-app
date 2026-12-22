@@ -2298,6 +2298,9 @@ async function mountUploadComposer(
       media: options.media ?? ((url) => url),
       uploadAttachment(file, signal, progress) {
         const result = deferred<ReturnType<typeof uploadDescriptor>>();
+        // Listen as a real upload does. Without a listener, Node can lose an
+        // abort when it collects the aborted source before `aborted` is read.
+        signal.addEventListener("abort", () => {}, { once: true });
         uploadCalls.push({ file, signal, progress, result });
         return result.promise;
       },
