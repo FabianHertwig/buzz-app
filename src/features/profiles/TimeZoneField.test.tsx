@@ -32,3 +32,29 @@ it.each([
   );
   expect(onChange).toHaveBeenCalledWith(zone);
 });
+
+it("reads the current device time zone when re-enabling sharing without a rerender", async () => {
+  let currentZone = "America/Los_Angeles";
+  const spy = vi
+    .spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions")
+    .mockImplementation(
+      () =>
+        ({
+          timeZone: currentZone,
+        }) as Intl.ResolvedDateTimeFormatOptions,
+    );
+  try {
+    const onChange = vi.fn();
+    const user = userEvent.setup();
+    render(<TimeZoneField value={undefined} onChange={onChange} />);
+    currentZone = "Europe/London";
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: "Show on profile",
+      }),
+    );
+    expect(onChange).toHaveBeenCalledWith("Europe/London");
+  } finally {
+    spy.mockRestore();
+  }
+});

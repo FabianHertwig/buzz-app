@@ -25,12 +25,34 @@ export function IdentityReflection({
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [painted, setPainted] = useState(false);
+  const [ready, setReady] = useState(false);
   const [revision, setRevision] = useState(0);
+  // Defer WebGL context creation and shader compilation past the initial paint
+  // so opening Identity renders the CSS fallback immediately instead of stalling.
+  useEffect(() => {
+    if (!active) {
+      setReady(false);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = requestAnimationFrame(() => {
+      timer = setTimeout(() => setReady(true), 0);
+    });
+    return () => {
+      cancelAnimationFrame(start);
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [active]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Restored contexts need fresh GPU resources.
   useEffect(() => {
     const canvas = ref.current;
     setPainted(false);
-    if (!canvas || !active || typeof WebGLRenderingContext === "undefined")
+    if (
+      !canvas ||
+      !active ||
+      !ready ||
+      typeof WebGLRenderingContext === "undefined"
+    )
       return;
     const gl = canvas.getContext("webgl", {
       alpha: true,
@@ -186,7 +208,7 @@ export function IdentityReflection({
       canvas.removeEventListener("webglcontextrestored", restored);
       release();
     };
-  }, [active, x, y, revision, surface, regions]);
+  }, [active, ready, x, y, revision, surface, regions]);
   return (
     <canvas
       ref={ref}

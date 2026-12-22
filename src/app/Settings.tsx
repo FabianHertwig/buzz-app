@@ -80,6 +80,7 @@ import { EmptyState } from "../shared/design-system/ui/EmptyState";
 import {
   Fragment,
   forwardRef,
+  memo,
   type RefObject,
   type ReactNode,
   useCallback,
@@ -1155,6 +1156,17 @@ function PluginDetails({
   );
 }
 
+const MemoNotificationSettings = memo(NotificationSettings);
+const MemoAppearanceSettings = memo(AppearanceSettings);
+const MemoShortcutSettings = memo(ShortcutSettings);
+const MemoAgentSettings = memo(AgentSettings);
+const MemoDecisionsSettings = memo(DecisionsSettings);
+const MemoSpeechSettings = memo(SpeechSettings);
+const MemoUpdateSettings = memo(UpdateSettings);
+const MemoProfileSettings = memo(ProfileSettings);
+const MemoCommunityLocalSettings = memo(CommunityLocalSettings);
+const MemoDeveloperSettings = memo(DeveloperSettings);
+
 export function Settings({
   agents,
   decisions,
@@ -1314,9 +1326,26 @@ export function Settings({
     () => settingsSections(contributed, departureCommunity),
     [contributed, departureCommunity],
   );
-  const [selected, setSelected] = useState(
-    pluginsPage ? "plugins" : defaultSection,
+  const requestedSection =
+    navigation?.target.kind === "settings"
+      ? (navigation.target.section ?? defaultSection)
+      : undefined;
+  const requestedValid =
+    !!requestedSection &&
+    sections.some((section) => section.id === requestedSection);
+  const [, setLocalSelectionTick] = useState(0);
+  const shownSection = useRef(
+    pluginsPage
+      ? "plugins"
+      : requestedValid
+        ? requestedSection
+        : defaultSection,
   );
+  const selectLocal = useCallback((id: string) => {
+    shownSection.current = id;
+    setLocalSelectionTick((tick) => tick + 1);
+  }, []);
+  const selected = requestedValid ? requestedSection : shownSection.current;
   const [profileDirty, setProfileDirty] = useState(false);
   const [localDirty, setLocalDirty] = useState(false);
   const unsaved = profileDirty || localDirty;
@@ -1327,10 +1356,10 @@ export function Settings({
   }, [unsaved, onUnsavedChange]);
   // Sections are built on first visit rather than with every Settings open,
   // then kept mounted like the rest so switching back preserves local state.
-  const [visited, setVisited] = useState<ReadonlySet<string>>(
-    () => new Set([pluginsPage ? "plugins" : defaultSection]),
-  );
-  if (!visited.has(selected)) setVisited(new Set([...visited, selected]));
+  const visitedRef = useRef<Set<string>>(undefined);
+  if (!visitedRef.current) visitedRef.current = new Set();
+  const visited = visitedRef.current;
+  visited.add(selected);
   // Sections share one scrollport, so each would open at the last one's
   // offset. Side by side, keep each section's place while Settings is open, and
   // start one not yet shown at its start. Stacked navigation scrolls with the
@@ -1407,12 +1436,16 @@ export function Settings({
     if (target && startHidden(target))
       target.scrollIntoView({ block: "start" });
   }, [selected, navigationPane]);
-  const openSection =
-    onSection &&
-    ((id: string) => {
-      contentFocus.current = id;
-      onSection(id);
-    });
+  const openSection = useMemo(
+    () =>
+      onSection
+        ? (id: string) => {
+            contentFocus.current = id;
+            onSection(id);
+          }
+        : undefined,
+    [onSection],
+  );
   useEffect(() => {
     if (
       departure &&
@@ -1423,10 +1456,6 @@ export function Settings({
     )
       setDeparture(null);
   }, [client.selected, client.viewer, departure, selected]);
-  const requestedSection =
-    navigation?.target.kind === "settings"
-      ? (navigation.target.section ?? defaultSection)
-      : undefined;
   // A visit naming a part lands on it as its section mounts. That wins over
   // any scroll place Settings restores for the section, so a restore must
   // skip such a visit.
@@ -1435,25 +1464,41 @@ export function Settings({
       ? navigation.entryId
       : undefined;
   useEffect(() => {
-    if (
-      requestedSection &&
-      sections.some((section) => section.id === requestedSection)
-    )
-      setSelected(requestedSection);
-    else if (!sections.some((section) => section.id === selected)) {
-      setSelected(defaultSection);
+    shownSection.current = selected;
+    if (!sections.some((section) => section.id === selected)) {
+      selectLocal(defaultSection);
       if (requestedSection === selected) onSection?.(defaultSection);
     }
-  }, [defaultSection, onSection, requestedSection, selected, sections]);
+  }, [
+    defaultSection,
+    onSection,
+    requestedSection,
+    selectLocal,
+    selected,
+    sections,
+  ]);
   useEffect(() => {
     if (requestedSection === selected)
       navigation?.complete({ status: "opened" });
   }, [navigation, requestedSection, selected]);
+  const decisionsSelected = selected === "decisions";
+  const decisionsActive = useCallback(
+    () => decisionsSelected,
+    [decisionsSelected],
+  );
+  const speechSelected = selected === "speech";
+  const speechActive = useCallback(() => speechSelected, [speechSelected]);
   const { configuration, activation, busy, error, refreshError } =
     useSyncExternalStore(plugins.subscribe, plugins.snapshot);
   const ready = configuration.status === "ready" ? configuration : undefined;
   const catalog = ready?.catalog;
+  const catalogPlugins = catalog?.plugins;
   const externalPluginsPaused = ready?.externalPluginsPaused;
+  const getSectionPlugins = useCallback(
+    (section: string) =>
+      sectionPlugins(catalogPlugins ?? [], section, externalPluginsPaused),
+    [catalogPlugins, externalPluginsPaused],
+  );
   const managed = ready?.managed;
   const pendingCount = pendingManaged(managed).length;
   // Opening Settings after a failed first policy fetch retries once on open,
@@ -2808,7 +2853,7 @@ export function Settings({
       >
         <div hidden={selected !== "notifications"}>
           {visited.has("notifications") && (
-            <NotificationSettings
+            <MemoNotificationSettings
               notifications={notifications}
               active={selected === "notifications"}
             />
@@ -2816,7 +2861,7 @@ export function Settings({
         </div>
         <div hidden={selected !== "appearance"}>
           {visited.has("appearance") && (
-            <AppearanceSettings
+            <MemoAppearanceSettings
               appearance={appearance}
               active={selected === "appearance"}
               communities={communities}
@@ -2825,7 +2870,7 @@ export function Settings({
         </div>
         <div hidden={selected !== "shortcuts"}>
           {visited.has("shortcuts") && (
-            <ShortcutSettings
+            <MemoShortcutSettings
               shortcuts={shortcuts}
               bindings={shortcutBindings}
               plugins={plugins}
@@ -2834,17 +2879,11 @@ export function Settings({
         </div>
         <div hidden={selected !== "agents"}>
           {visited.has("agents") && (
-            <AgentSettings
+            <MemoAgentSettings
               agents={agents}
               active={selected === "agents"}
-              sectionPlugins={(section) =>
-                sectionPlugins(
-                  catalog?.plugins ?? [],
-                  section,
-                  externalPluginsPaused,
-                )
-              }
-              navigation={navigation}
+              sectionPlugins={getSectionPlugins}
+              navigation={selected === "agents" ? navigation : undefined}
               onProvider={onProvider}
             />
           )}
@@ -2852,9 +2891,9 @@ export function Settings({
         {decisions && (
           <div hidden={selected !== "decisions"}>
             {visited.has("decisions") && (
-              <DecisionsSettings
+              <MemoDecisionsSettings
                 decisions={decisions}
-                active={() => selected === "decisions"}
+                active={decisionsActive}
                 onSection={openSection}
                 memberships={client.memberships}
               />
@@ -2864,10 +2903,10 @@ export function Settings({
         {speech && (
           <div hidden={selected !== "speech"}>
             {visited.has("speech") && (
-              <SpeechSettings
+              <MemoSpeechSettings
                 speech={speech}
                 community={relay.status === "ready" ? relay.origin : undefined}
-                active={() => selected === "speech"}
+                active={speechActive}
                 onSection={openSection}
               />
             )}
@@ -2875,7 +2914,7 @@ export function Settings({
         )}
         <div hidden={selected !== "updates"}>
           {visited.has("updates") && (
-            <UpdateSettings
+            <MemoUpdateSettings
               updates={updates}
               schedule={installSchedule}
               agentStorage={agents?.storage}
@@ -2920,13 +2959,13 @@ export function Settings({
             onRemoved={() => {
               contentFocus.current = "profile";
               if (onSection) onSection("profile");
-              else setSelected("profile");
+              else selectLocal("profile");
             }}
           />
         )}
         <div hidden={selected !== "profile"}>
           {visited.has("profile") && (
-            <ProfileSettings
+            <MemoProfileSettings
               key={`${client.viewer}:${selectedCommunity?.id ?? "local"}`}
               communities={communities}
               community={selectedCommunity}
@@ -2937,7 +2976,7 @@ export function Settings({
         {selectedCommunity && (
           <div hidden={selected !== "local-settings"}>
             {visited.has("local-settings") && (
-              <CommunityLocalSettings
+              <MemoCommunityLocalSettings
                 onUnsavedChange={setLocalDirty}
                 key={`${client.viewer}:${selectedCommunity.id}`}
                 communities={communities}
@@ -3003,7 +3042,7 @@ export function Settings({
         {developerMode && (
           <div hidden={selected !== "developer"}>
             {visited.has("developer") && (
-              <DeveloperSettings shadowReports={shadowReports} />
+              <MemoDeveloperSettings shadowReports={shadowReports} />
             )}
           </div>
         )}
@@ -3749,7 +3788,7 @@ export function Settings({
                         onClick={(event) => {
                           event.currentTarget.focus();
                           if (onSection) onSection(id);
-                          else setSelected(id);
+                          else selectLocal(id);
                         }}
                       />
                     ))}
