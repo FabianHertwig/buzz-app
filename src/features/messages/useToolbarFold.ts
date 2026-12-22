@@ -447,7 +447,10 @@ export function useToolbarFold(
     current.fold = next;
     if (!same(next.hidden, before.hidden)) {
       const active = document.activeElement;
-      current.hadFocus ||= !!active && active !== document.body;
+      // A portaled dialog may close in the same frame. Don't take over
+      // its focus return just because the toolbar changed behind it.
+      current.hadFocus ||=
+        element.contains(active) || !!current.menu?.contains(active);
     }
     if (observed) flushSync(() => setFold(next));
     else setFold(next);

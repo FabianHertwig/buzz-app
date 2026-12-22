@@ -152,9 +152,16 @@ it("keeps a control whose menu row draws nothing on the row when the menu comes 
   expect(screen.queryByRole("menuitem", { name: "voice" })).toBeNull();
 });
 
-it("gives focus to the menu button when folding away the focused control takes two passes, and leaves it alone after", async () => {
+it("recovers focus across two passes only when the toolbar had it", async () => {
   width = 190;
-  render(<Toolbar />);
+  const { rerender } = render(
+    <>
+      <Toolbar />
+      <div role="dialog">
+        <input />
+      </div>
+    </>,
+  );
   await act(async () => {});
   const frames = () => act(() => new Promise((done) => setTimeout(done, 50)));
   screen.getByRole("button", { name: "voice" }).focus();
@@ -170,6 +177,13 @@ it("gives focus to the menu button when folding away the focused control takes t
   (document.activeElement as HTMLElement).blur();
   await frames();
   resizeTo(190);
+  await frames();
+  expect(document.activeElement).toBe(document.body);
+
+  // A dialog that closes during a fold owns its own focus return.
+  screen.getByRole("textbox").focus();
+  resizeTo(130);
+  rerender(<Toolbar />);
   await frames();
   expect(document.activeElement).toBe(document.body);
 });

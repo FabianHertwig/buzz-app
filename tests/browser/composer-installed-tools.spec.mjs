@@ -187,6 +187,7 @@ test("a folded tool keeps its own menu's focus, and each of its buttons has a ro
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Color tool",
     "Note tool",
+    "Preview tool",
     "Share tool: Share draft",
     "Share tool: Share options",
   ]);
@@ -224,4 +225,37 @@ test("a folded tool keeps its own menu's focus, and each of its buttons has a ro
     menu.getByRole("menuitem", { name: "Share tool: Share draft" }),
   ).toBeDisabled();
   await expect(menu.getByRole("menuitem", { name: "Note tool" })).toBeEnabled();
+});
+
+// A plugin dialog opens without a trigger, and the toolbar can change while
+// the dialog is up. Exercise focus return through the real modal and menu.
+test("a dialog from More tools returns focus to the available button", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  const form = page.getByRole("form", { includeHidden: true }).first();
+  const width = (px) =>
+    form.evaluate((el, px) => {
+      el.style.width = `${px}px`;
+    }, px);
+  const more = form.getByRole("button", { name: "More tools" });
+  const preview = form.getByRole("button", { name: "Preview" });
+  const dialog = page.getByRole("dialog", { name: "Preview draft" });
+  const close = dialog.getByRole("button", { name: "Close" });
+  for (const expanded of ["", "&expanded"]) {
+    await page.goto(`/tests/fixtures/installed-tools.html?parts${expanded}`);
+    for (const wide of [false, true]) {
+      for (const byEscape of [false, true]) {
+        await width(130);
+        await more.click();
+        await page.getByRole("menuitem", { name: "Preview tool" }).click();
+        await expect(dialog.getByRole("textbox")).toBeFocused();
+        if (wide) await width(700);
+        if (byEscape) await page.keyboard.press("Escape");
+        else await close.click();
+        await expect(dialog).toBeHidden();
+        await expect(wide ? preview : more).toBeFocused();
+      }
+    }
+  }
 });

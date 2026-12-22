@@ -6,6 +6,7 @@ import type { ComposerToolProps } from "../../src/features/conversation/contract
 import type { RelaySession } from "../../src/features/relay/session";
 import type { PluginModule } from "../../src/plugins/api";
 import { PluginRuntime } from "../../src/plugins/runtime";
+import { EyeIcon } from "../../src/shared/design-system/icons";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { createAgentChoices } from "../../src/features/agents/choices";
 import { pluginUi } from "../../src/features/plugin-ui/service";
@@ -131,7 +132,7 @@ const Locked = () => (
     </button>
   </>
 );
-const { Menu, Popover, SplitButton } = pluginUi;
+const { Dialog, IconButton, Menu, Popover, SplitButton } = pluginUi;
 const Quiet = () => (
   <button type="button" aria-label="Quiet" style={{ ...size, display: "none" }}>
     Q
@@ -149,6 +150,24 @@ const withParts = {
         <button type="button">Save note</button>
       </Popover>
     ),
+  Preview: () => {
+    const [open, setOpen] = useState(false);
+    return (
+      IconButton && (
+        <>
+          <IconButton
+            icon={<EyeIcon />}
+            aria-label="Preview"
+            aria-expanded={params.has("expanded") ? open : undefined}
+            onClick={() => setOpen(true)}
+          />
+          <Dialog open={open} onOpenChange={setOpen} title="Preview draft">
+            <pluginUi.Input aria-label="Name" />
+          </Dialog>
+        </>
+      )
+    );
+  },
   Share: ({ insertText }: ComposerToolProps) => {
     const [busy, setBusy] = useState(false);
     return (
@@ -166,7 +185,8 @@ const withParts = {
     );
   },
 };
-const parts = new URLSearchParams(window.location.search).has("parts");
+const params = new URLSearchParams(window.location.search);
+const parts = params.has("parts");
 const installed: PluginModule = {
   inject: ["conversation"],
   apply(ctx) {

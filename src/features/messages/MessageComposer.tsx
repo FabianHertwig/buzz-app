@@ -260,6 +260,7 @@ import {
   FormattingRow,
   InstalledToolRows,
 } from "./ComposerToolMenu";
+import { PluginDialogFocus } from "../plugin-ui/dialog-focus";
 import { useInstalledTools } from "./useInstalledTools";
 import { type FoldSlot, useToolbarFold } from "./useToolbarFold";
 import { useMarkdownAsTypedPreference } from "./markdown-input-preference";
@@ -5625,16 +5626,6 @@ function Composer({
   const hasProject = !!project;
   const rowTools = useComposerToolOrder(extensions?.tools);
   const sendTools = useComposerToolOrder(extensions?.tools, "send");
-  // Folded, the menu's button stands in for what left; unfolded, the draft.
-  const focusToolbar = (folded: boolean) => {
-    const more = folded
-      ? toolbarRow.current?.querySelector<HTMLElement>(
-          "[data-tool-menu]:not([hidden])",
-        )
-      : undefined;
-    if (more) more.focus();
-    else input.current?.focus();
-  };
   const installedTools = useMemo(
     () =>
       new Set(
@@ -5648,9 +5639,14 @@ function Composer({
     out: toolsInUse,
     rows: toolButtons,
     press: pressTool,
+    dialogFocus,
+    focusTarget,
   } = useInstalledTools(toolbarRow, installedTools.size > 0, () =>
     focusToolbar(true),
   );
+  const focusToolbar = (folded: boolean) => {
+    (focusTarget(folded) ?? input.current)?.focus();
+  };
   const foldSlots = useMemo(() => {
     // The row's own order, left to right, past the recipients.
     const row = [
@@ -5713,20 +5709,27 @@ function Composer({
   const foldSlot = useCallback(
     (id: string, node: ReactNode) => {
       const parked = hidden.has(id) && !toolsInUse.includes(id);
+      const installed = installedTools.has(id);
       return (
         <span
           className={styles.foldSlot}
           data-fold-slot={id}
-          data-installed-tool={installedTools.has(id) ? "" : undefined}
+          data-installed-tool={installed ? "" : undefined}
           data-fold-out={toolsInUse.includes(id) ? "" : undefined}
           data-fold-parked={parked ? "" : undefined}
           inert={parked || undefined}
         >
-          {node}
+          {installed ? (
+            <PluginDialogFocus value={() => dialogFocus(id)}>
+              {node}
+            </PluginDialogFocus>
+          ) : (
+            node
+          )}
         </span>
       );
     },
-    [installedTools, toolsInUse, hidden],
+    [installedTools, toolsInUse, hidden, dialogFocus],
   );
   const menuSlot = useCallback(
     (id: string, node: ReactNode) => (
