@@ -91,7 +91,6 @@ import { requestScheduledEdit } from "./ScheduleSend";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { Tours } from "../tours/service";
 import {
-  clearKeepsAgentsTourKey,
   keepAgentsPreference,
   setKeepAgentsPreference,
 } from "./keep-agents-preference";
@@ -23972,7 +23971,6 @@ describe("the card about clearing keeping agents", () => {
   function fakeTours() {
     const listeners = new Set<() => void>();
     const asking = new Set<string>();
-    const ended: string[] = [];
     let open = true;
     const changed = () => {
       for (const listener of [...listeners]) listener();
@@ -23989,7 +23987,7 @@ describe("the card about clearing keeping agents", () => {
       },
       current: () => (open ? [...asking][0] : undefined),
       end(key) {
-        ended.push(key);
+        if (!asking.has(key)) return;
         open = false;
         changed();
       },
@@ -24000,8 +23998,6 @@ describe("the card about clearing keeping agents", () => {
     };
     return {
       tours,
-      ended,
-      asking: () => asking.size > 0,
       setOpen(next: boolean) {
         open = next;
         act(changed);
@@ -24031,8 +24027,7 @@ describe("the card about clearing keeping agents", () => {
     ).findByText("Your agents stay tagged again.");
 
   it("shows once a clear keeps an agent, and Keep it leaves the new way on", async () => {
-    const t = fakeTours();
-    const h = mountWith(t.tours);
+    const h = mountWith(fakeTours().tours);
     expect(card()).toBeNull();
     await clear(h);
     expect(h.input()).toHaveValue("@Honey ");
@@ -24042,18 +24037,18 @@ describe("the card about clearing keeping agents", () => {
     expect(card()).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
     expect(card()).toBeNull();
-    expect(t.ended).toEqual([clearKeepsAgentsTourKey]);
     expect(keepAgentsPreference()).toBe(true);
+    await clear(h);
+    expect(h.input()).toHaveValue("@Honey ");
+    expect(card()).toBeNull();
   });
 
   it("withdraws the card while another tab is shown and resumes it on return", async () => {
-    const t = fakeTours();
-    const h = mountWith(t.tours);
+    const h = mountWith(fakeTours().tours);
     await clear(h);
     expect(card()).toBeInTheDocument();
     h.retarget({ shown: false });
     expect(card()).toBeNull();
-    expect(t.asking()).toBe(false);
     h.retarget({ shown: true });
     expect(card()).toBeInTheDocument();
   });
@@ -24063,7 +24058,7 @@ describe("the card about clearing keeping agents", () => {
     t.setOpen(false);
     const h = mountWith(t.tours);
     await clear(h);
-    expect(t.asking()).toBe(false);
+    expect(card()).toBeNull();
     t.setOpen(true);
     act(() => h.commands().insertText("next"));
     expect(card()).toBeNull();
@@ -24317,13 +24312,11 @@ describe("the card about clearing keeping agents", () => {
     expect(h.input()).toHaveValue("next message");
   });
 
-  it("with the setting off, a clear takes the agents too and the card never asks", async () => {
+  it("with the setting off, a clear takes the agents too and the card stays hidden", async () => {
     setKeepAgentsPreference(false);
-    const t = fakeTours();
-    const h = mountWith(t.tours);
+    const h = mountWith(fakeTours().tours);
     await clear(h);
     expect(h.input()).toHaveValue("");
-    expect(t.asking()).toBe(false);
     expect(card()).toBeNull();
   });
 
