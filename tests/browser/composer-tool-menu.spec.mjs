@@ -1,4 +1,5 @@
 import { test, expect } from "./fixture.mjs";
+import { newChat } from "./navigation.mjs";
 
 // Browser-only: whether the toolbar fits depends on real layout.
 test.use({ productionBroker: true, scheduledSends: true });
@@ -108,4 +109,50 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
   await page.keyboard.press("Escape");
   await expect(toolbar("Attach files")).toBeVisible();
   await expect(more).toHaveCount(0);
+});
+
+test.describe("in Solo", () => {
+  const agent = "Juniper of the Long Meadows";
+  test.use({
+    channelLifecycle: true,
+    newChatCreation: true,
+    soloAgentNames: [agent],
+  });
+
+  test("a long agent name shortens to keep Send inside", async ({
+    page,
+    app,
+  }) => {
+    await page.goto(app.origin);
+    await newChat(page);
+    const draft = page.getByRole("textbox", { name: "Message your agents" });
+    const form = page.locator("form").filter({ has: draft }).first();
+    const button = (name) => form.getByRole("button", { name, exact: true });
+    const pill = button(`Sending to ${agent}. Change agents`);
+    const more = button("More tools");
+    const width = (px) =>
+      form.evaluate((el, px) => {
+        el.style.width = `${px}px`;
+        return new Promise((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done())),
+        );
+      }, px);
+    await expect(pill).toBeVisible();
+    for (const px of [280, 240, 200]) {
+      await width(px);
+      const edge = await form.boundingBox();
+      for (const control of [pill, button("Send message")]) {
+        const box = await control.boundingBox();
+        expect(box.x).toBeGreaterThanOrEqual(edge.x);
+        expect(box.x + box.width).toBeLessThanOrEqual(edge.x + edge.width);
+      }
+      // The name gives way before the tools take a second line.
+      if (px < 240) continue;
+      const mid = async (control) => {
+        const box = await control.boundingBox();
+        return Math.round(box.y + box.height / 2);
+      };
+      expect(await mid(more)).toBe(await mid(pill));
+    }
+  });
 });

@@ -390,6 +390,7 @@ export function MentionPicker({
                 disabled={disabled}
                 ref={trigger}
                 type="button"
+                style={{ maxWidth: "100%" }}
                 aria-label={
                   audience.recipients.length
                     ? `Sending to ${audience.recipients
@@ -410,7 +411,9 @@ export function MentionPicker({
                     shape: "squircle",
                   }))}
                 />
-                {audience.recipients[0]?.name ?? "Choose agent"}
+                <span className={styles.audienceName}>
+                  {audience.recipients[0]?.name ?? "Choose agent"}
+                </span>
                 <CaretDownIcon size={12} aria-hidden="true" />
               </Button>
             ) : (

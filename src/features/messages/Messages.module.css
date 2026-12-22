@@ -1256,9 +1256,24 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 /* The safety net: when all that can fold has and the row still doesn't fit
  * (tools that can't fold fill it), it wraps, with Send at the end of the
  * last line. */
-.composerActions[data-wraps]:not([data-measuring]),
-.composerActions[data-wraps]:not([data-measuring]) .composerToolRow {
+.composer:not([data-chat-presentation])
+.composerActions[data-wraps]:not([data-measuring]) {
   flex-wrap: wrap;
+}
+/* Solo's row keeps Send in line; the tools beside it wrap in what's left. One
+ * agent's name shortens before they do: it wraps by a small basis and grows
+ * back to its own width. */
+.composer[data-chat-presentation]
+  .composerActions[data-wraps]:not([data-measuring])
+  .composerToolRow {
+  align-items: flex-end;
+}
+.composer[data-chat-presentation]
+  .composerActions[data-wraps]:not([data-measuring])
+  .composerLeadingTools:not([data-recipients]) {
+  flex: 1 1 calc(2 * var(--size-control-sm));
+  min-width: 0;
+  max-width: max-content;
 }
 .composerActions[data-wraps]:not([data-measuring])
   :where(.composerSendGroup > :first-child) {

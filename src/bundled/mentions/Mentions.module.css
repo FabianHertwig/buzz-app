@@ -40,6 +40,12 @@
   margin: 0;
   min-width: 0;
 }
+/* The addressed agent's name shortens where its row has less room. */
+.audienceName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 /* Inside the name, so the row keeps one text baseline (as message bylines). */
 .agentMark {
   display: inline-block;
