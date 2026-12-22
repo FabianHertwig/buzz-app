@@ -4,9 +4,15 @@ test("verified profiles offer the username without a public key or identity cont
   page,
 }) => {
   await page.goto("/tests/fixtures/profiles.html?verified-name&no-full-name");
-  await page
-    .getByRole("button", { name: "View Viewer profile", exact: true })
-    .click();
+  const trigger = page.getByRole("button", {
+    name: "View Viewer profile",
+    exact: true,
+  });
+  await trigger.hover();
+  const preview = page.getByRole("dialog", { name: "Viewer profile preview" });
+  await expect(preview.getByText("Viewer", { exact: true })).toBeVisible();
+  await expect(preview.getByText("@viewer", { exact: true })).toHaveCount(0);
+  await preview.getByRole("button", { name: "View profile" }).click();
   const panel = page.getByRole("region", { name: "Profile details" });
   await expect(
     panel.getByRole("button", { name: "Copy username" }),
