@@ -11,6 +11,7 @@ import {
 } from "../../shared/design-system/ui/Schematic";
 import { Tour } from "../../shared/design-system/ui/Tour";
 import { useTourTurn } from "../tours/react";
+import { unwrapService, useSteadyService } from "../../plugins/steady-service";
 import { SETTLE_MS, type Tours } from "../tours/service";
 import { clearKeepsAgentsTourKey } from "./keep-agents-preference";
 
@@ -40,7 +41,7 @@ const description =
  * answers, even as they type on.
  */
 export function ClearKeepsAgentsTour({
-  tours,
+  tours: given,
   clears,
   anchorRef,
   onAnswer,
@@ -53,6 +54,7 @@ export function ClearKeepsAgentsTour({
   /** "old" turns the new way off; "keep", or closing it, keeps it. */
   onAnswer(answer: "keep" | "old"): void;
 }) {
+  const tours = useSteadyService(given);
   const [state, setState] = useState<"idle" | "asking" | "shown">("idle");
   const [self] = useState(() => ({}));
   const answered = useRef(clears);
@@ -65,15 +67,17 @@ export function ClearKeepsAgentsTour({
   useEffect(() => {
     if (!tours || clears === answered.current) return;
     answered.current = clears;
-    const owner = owners.get(tours);
+    const service = unwrapService(tours);
+    const owner = owners.get(service);
     if (owner && owner !== self) return;
-    owners.set(tours, self);
+    owners.set(service, self);
     setState((now) => (now === "shown" ? now : "asking"));
   }, [tours, clears, self]);
   useEffect(() => {
     if (!tours || !owns) return;
+    const service = unwrapService(tours);
     return () => {
-      if (owners.get(tours) === self) owners.delete(tours);
+      if (owners.get(service) === self) owners.delete(service);
     };
   }, [tours, owns, self]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: another clear starts the wait over.

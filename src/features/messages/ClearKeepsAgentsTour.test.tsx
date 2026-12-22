@@ -4,7 +4,7 @@ import { Context } from "@deepseek-ai/cordis";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { SETTLE_MS, ToursService, type Tours } from "../tours/service";
+import { SETTLE_MS, ToursService } from "../tours/service";
 import { ClearKeepsAgentsTour } from "./ClearKeepsAgentsTour";
 import { clearKeepsAgentsTourKey } from "./keep-agents-preference";
 
@@ -27,12 +27,13 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-function Composer({ tours, clears }: { tours: Tours; clears: number }) {
+/** Reads the tours as the app's composers do: a new proxy on every render. */
+function Composer({ clears }: { clears: number }) {
   const anchor = useRef<HTMLDivElement>(null);
   return (
     <div ref={anchor}>
       <ClearKeepsAgentsTour
-        tours={tours}
+        tours={root.reflect.get("tours")}
         clears={clears}
         anchorRef={anchor}
         onAnswer={() => {}}
@@ -43,8 +44,8 @@ function Composer({ tours, clears }: { tours: Tours; clears: number }) {
 /** The main composer and a thread's, with how often each has been cleared. */
 const both = (main: number | null, thread: number) => (
   <>
-    {main !== null && <Composer key="main" tours={tours} clears={main} />}
-    <Composer key="thread" tours={tours} clears={thread} />
+    {main !== null && <Composer key="main" clears={main} />}
+    <Composer key="thread" clears={thread} />
   </>
 );
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
