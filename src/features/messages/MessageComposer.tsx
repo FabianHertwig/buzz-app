@@ -469,6 +469,11 @@ function recoveryFor(session: ComposerSession) {
   return recovery;
 }
 
+/** The message a composer's first tags come from. */
+export type ComposerSeed = Pick<ChannelMessage, "id" | "mentions"> & {
+  standIn?: true;
+  latest?: Pick<ChannelMessage, "mentions"> | undefined;
+};
 export type MessageComposerProps = {
   extensions?: ConversationExtensions | undefined;
   scope: string;
@@ -519,10 +524,9 @@ export type MessageComposerProps = {
   /** The viewer's latest message in this thread, once the thread has loaded.
    * An empty thread composer starts with the agents it notified (see
    * seedMentions); other composers read their own channel window. `standIn`
-   * marks a seed that isn't the viewer's message: the only agent writing here. */
-  threadSeed?:
-    | (Pick<ChannelMessage, "id" | "mentions"> & { standIn?: true })
-    | undefined;
+   * marks a seed that isn't the viewer's message, but whoever the reply answers;
+   * `latest` is then the viewer's message, if any. */
+  threadSeed?: ComposerSeed | undefined;
   replyParentId?: string | undefined;
   /** Bind a timecoded reply to the selected gallery attachment. */
   mediaTargetUrl?: string | undefined;
@@ -1198,6 +1202,7 @@ function Composer({
   const automaticTag = useRef<string | undefined>(
     initial.automatic ? JSON.stringify(initial.value) : undefined,
   );
+  const seedTarget = useRef(replyParentId);
   const chatCards = value.chatCards;
   const gifs = value.gifs;
   const editorDraft = useMemo(() => {
@@ -3422,12 +3427,10 @@ function Composer({
     return true;
   }
   function draftMention(recipient: MentionRecipient): MentionRecipient {
-    return {
-      ...editorMention(recipient),
-      ...(recipientSet && seeding.current && !recipient.quiet
-        ? { automatic: true }
-        : {}),
-    };
+    const mention = editorMention(recipient);
+    if (!recipientSet || !seeding.current || recipient.quiet) return mention;
+    const { seeded: _seeded, ...person } = mention;
+    return { ...person, automatic: true };
   }
   function replaceRecipientsIfEmpty(recipients: readonly MentionRecipient[]) {
     const current = valueRef.current;
@@ -3652,16 +3655,17 @@ function Composer({
         .catch(() => {});
   }, [session.profiles, latestTags]);
   const recipientSetRecipients = (
-    latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
+    latest: Omit<ComposerSeed, "id"> | undefined,
     remember: boolean,
   ) => {
     if (!recipientSet) return [];
     const members = mentionChannel(session, channelId)?.members ?? [];
     const admitted = admits();
+    const own = latest?.standIn ? latest.latest : latest;
     const candidates = (
       recipientSet.kind === "latest-message"
-        ? latest && !latest.standIn && remember
-          ? seedMentions(session, latest).recipients
+        ? own && remember
+          ? seedMentions(session, own).recipients
           : []
         : recipientSet.recipients
     ).filter(({ pubkey }) => members.includes(pubkey) && admitted(pubkey));
@@ -3684,7 +3688,12 @@ function Composer({
       const key = routedKey(agents);
       seededRoute.current = key;
       if (routedKey(routed) !== key)
-        setRouted(agents.map((agent) => ({ ...agent, automatic: true })));
+        setRouted(
+          agents.map(({ seeded: _seeded, ...agent }) => ({
+            ...agent,
+            automatic: true,
+          })),
+        );
     };
     const suggested = () =>
       recipientSetRecipients(seedSource ?? awaitedLatest, rememberAgentHistory);
@@ -3962,28 +3971,64 @@ function Composer({
       return;
     }
     if (conflict || editing.target || completion.composing.current) return;
-    if (recipientSet || recipientSetActive.current) return;
+    // A set decides whom an untouched box tags. It leaves a typed draft alone,
+    // so a new reply target still withdraws what Buzz tagged there before it.
+    const setActive = !!recipientSet || recipientSetActive.current;
     // Content the user put in, unlike this effect's own prefill, closes the
     // seed until the composer is shown again, even once it is cleared.
     const automatic =
       automaticTag.current !== undefined &&
       automaticTag.current === JSON.stringify(valueRef.current);
+    if (setActive && (routing || automatic || untouchedDraft(valueRef.current)))
+      return;
+    const withdrawPrefill = () => {
+      if (!automatic || !valueRef.current.recipients.length) return;
+      const empty = mentionDraft("");
+      valueRef.current = empty;
+      updateDraft(empty);
+      input.current?.reset(empty);
+      automaticTag.current = undefined;
+    };
     // Alone with agents, the toolbar holds them, never the text: a prefill
     // made before that was known is withdrawn.
-    if (routing) {
-      if (automatic && valueRef.current.recipients.length) {
-        const empty = mentionDraft("");
-        valueRef.current = empty;
-        updateDraft(empty);
-        input.current?.reset(empty);
-        automaticTag.current = undefined;
+    if (routing) return withdrawPrefill();
+    const retargeted = seedTarget.current !== replyParentId;
+    // A page or plugin default stands in for the seed, whatever the target.
+    const seedAwaited = !seedSource && !seedMention;
+    if (!untouchedDraft(valueRef.current) && !automatic) {
+      if (!setActive) seedClosed.current = true;
+      // The viewer's text stays, and so do the tags they picked. A new reply
+      // target still answers someone else, so the tags Buzz put in itself are
+      // swapped for that target's.
+      const kept = valueRef.current.recipients.filter((item) => !item.seeded);
+      // A swap that can't happen yet, as while a send is pending, is tried
+      // again: the target counts as seen only once its swap is settled.
+      if (!retargeted || submission) seedTarget.current = replyParentId;
+      else if ((seedSource || seedAwaited) && !sendPending) {
+        // With no seed yet, no one is known to be tagged for this target.
+        const next =
+          setActive || !seedSource
+            ? []
+            : seedMentions(session, seedSource).recipients.filter(
+                (item) => !kept.some((other) => other.pubkey === item.pubkey),
+              );
+        // Nothing of Buzz's is left in the draft: there is nothing to swap.
+        const swaps = kept.length !== valueRef.current.recipients.length;
+        if (!swaps || replaceRecipients([...kept, ...next])) {
+          seedTarget.current = replyParentId;
+        }
       }
       return;
     }
-    if (!untouchedDraft(valueRef.current) && !automatic) {
-      seedClosed.current = true;
-      return;
+    // The last target's tag goes at once, though this one's seed, as while the
+    // thread is loading, may come later or never. Going back to that target
+    // tags again. A pending send keeps its draft, so this waits for it.
+    if (retargeted && seedAwaited) {
+      if (submission || sendPending || accepted) return;
+      withdrawPrefill();
+      seedApplied.current = undefined;
     }
+    seedTarget.current = replyParentId;
     if (
       seedClosed.current ||
       !seedSource ||
@@ -4007,7 +4052,9 @@ function Composer({
     const seed = seedMentions(session, seedSource);
     const settled = seedEvidenceSettled(session, seedSource);
     if (settled) seedApplied.current = key;
-    if (!seed.recipients.length && !settled) return;
+    // A message that tagged no one has nothing to wait for.
+    if (!seed.recipients.length && !settled && seedSource.mentions.length)
+      return;
     if (JSON.stringify(seed) === JSON.stringify(valueRef.current)) return;
     valueRef.current = seed;
     updateDraft(seed);
@@ -4024,9 +4071,7 @@ function Composer({
    * default if there is one; otherwise the latest message's agents, with
    * Remember mentioned agents on. `latest` is that message, read from the
    * window. */
-  const autoTags = (
-    latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
-  ) => {
+  const autoTags = (latest: Omit<ComposerSeed, "id"> | undefined) => {
     if (routing) return;
     if (recipientSet)
       return taggedKey(

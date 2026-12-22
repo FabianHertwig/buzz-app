@@ -1874,11 +1874,13 @@ export function EditableInput({
         if (!recipients.every((person) => person.automatic)) return true;
         const tr = editor.state.tr;
         for (const { node, from } of source.tokens)
-          if (node.attrs.recipient && !node.attrs.recipient.automatic)
+          if (node.attrs.recipient && !node.attrs.recipient.automatic) {
+            const { seeded: _seeded, ...person } = node.attrs.recipient;
             tr.setNodeAttribute(from, "recipient", {
-              ...node.attrs.recipient,
+              ...person,
               automatic: true,
             });
+          }
         if (tr.docChanged) editor.dispatch(tr.setMeta("addToHistory", false));
         return true;
       }

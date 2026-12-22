@@ -94,7 +94,11 @@ import {
   ownsSurface,
   publicMessageNeighbor,
 } from "./message-grouping";
-import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
+import {
+  MessageComposer,
+  type ComposerSeed,
+  type MessageComposerProps,
+} from "./MessageComposer";
 import { ChannelJoinNotice } from "./ChannelJoinNotice";
 import { useListedChannel } from "../relay/listed-channel";
 import { useComposerWrites } from "./composer-writes";
@@ -1139,44 +1143,65 @@ function ThreadMessages({
     );
     return root ? [root, ...level] : level;
   }, [snapshot.root, snapshot.replies]);
-  // Remembered agents follow the viewer's latest message here, not the root.
-  // Before the viewer writes, a level that only one of their own agents has
-  // written in is addressed to that agent; any other author ends that. Rows
-  // resumed from a closed view, or missing older pages, may not be the whole
-  // thread, so they never seed it. Keyed by the root, so the agent's next
-  // reply doesn't bring back a tag the viewer removed. Undefined until the
-  // first page lands: the seeded root is not yet the thread.
-  const threadSeed = useMemo(() => {
-    if (snapshot.status !== "ready") return undefined;
+  // A reply is addressed to the viewer's own agent whose message it answers.
+  // A chosen reply target decides alone, under its own key: one such an agent
+  // wrote tags that agent, and anyone else's tags no one, whatever the
+  // viewer's latest message tagged, so an untouched tag is withdrawn. With no
+  // target the box answers the root: remembered agents follow the viewer's
+  // latest message at this level, and before the viewer writes, a root one of
+  // their agents wrote tags that agent, whoever else has replied. Rows
+  // resumed from a closed view may hide the viewer's own message, and so may
+  // missing older pages unless the lookup found none of theirs, so they never
+  // seed the root's agent. That seed is keyed by
+  // the root, so the agent's next reply doesn't bring back a tag the viewer
+  // removed. A level that tags no one says so with an empty seed, not none,
+  // so a dropped target's tag is withdrawn too. With no
+  // target, undefined until the first page lands: the seeded root is not yet
+  // the thread. A target still decides while older replies load or a read
+  // fails, since its row can be on screen then.
+  const threadSeed = useMemo((): ComposerSeed | undefined => {
+    const root = snapshot.root;
+    if (!root || (snapshot.status !== "ready" && !replyParent))
+      return undefined;
+    const ownAgent = (pubkey: string) =>
+      agentChoices.identities.some(
+        (choice) => choice.pubkey === pubkey && !choice.deleting,
+      );
     // Their latest message may not be loaded: tag no one until that is known.
     // If it can't be, the loaded ones are the best evidence left.
     const earlier = snapshot.earlierOwn;
-    if (earlier === "pending") return undefined;
-    if (typeof earlier === "object") return earlier;
-    const own = levelRows
-      .filter((row) => row.authorId === session.viewer)
-      .at(-1);
-    const root = snapshot.root;
-    if (
-      own ||
-      !root ||
-      snapshot.canLoadMore ||
-      snapshot.limited ||
-      snapshot.resumed
-    )
-      return own;
-    return levelRows.every((row) => row.authorId === root.authorId) &&
-      agentChoices.identities.some(
-        (choice) => choice.pubkey === root.authorId && !choice.deleting,
-      )
-      ? { id: root.id, mentions: [root.authorId], standIn: true as const }
-      : undefined;
+    const own =
+      earlier === "pending"
+        ? undefined
+        : typeof earlier === "object"
+          ? earlier
+          : levelRows.filter((row) => row.authorId === session.viewer).at(-1);
+    if (replyParent) {
+      const target = snapshot.replies.find((row) => row.id === replyParent);
+      // A target not loaded yet, or deleted, tags no one under a key of its
+      // own, so the target's seed still applies once it is here.
+      return {
+        id: `${root.id}:${replyParent}${target ? "" : ":"}`,
+        mentions: target && ownAgent(target.authorId) ? [target.authorId] : [],
+        standIn: true,
+        latest: own,
+      };
+    }
+    if (own) return own;
+    return (earlier === "none" ||
+      (earlier !== "pending" && !snapshot.canLoadMore && !snapshot.limited)) &&
+      !snapshot.resumed &&
+      ownAgent(root.authorId)
+      ? { id: root.id, mentions: [root.authorId], standIn: true }
+      : { id: `${root.id}:`, mentions: [], standIn: true };
   }, [
     snapshot.status,
     snapshot.root,
     snapshot.canLoadMore,
     snapshot.limited,
     snapshot.resumed,
+    snapshot.replies,
+    replyParent,
     snapshot.earlierOwn,
     levelRows,
     session.viewer,
@@ -1187,6 +1212,7 @@ function ThreadMessages({
     ...new Set([
       ...rows.flatMap(rowProfileIds),
       ...(threadSeed?.mentions ?? []),
+      ...(threadSeed?.latest?.mentions ?? []),
     ]),
   ]
     .sort()
