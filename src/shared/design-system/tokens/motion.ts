@@ -4,10 +4,9 @@
  * here, in DESIGN.md and at the call site.
  *
  * CSS reads each preset as `var(--motion-…)`, a `transition` duration and
- * easing declared in `styles/tokens.css`; `motion.test.ts` fails if the two
- * drift, and the variables are instant with reduced motion. Motion code passes
- * `transition`, and like any Motion animation here skips it when
- * `useReducedMotion()` is true.
+ * easing declared in `styles/tokens.css`; change both together. The variables
+ * are instant with reduced motion. Motion code passes `transition`, and like
+ * any Motion animation here skips it when `useReducedMotion()` is true.
  */
 export const MOTION_PRESETS = {
   edgeSmall: {
