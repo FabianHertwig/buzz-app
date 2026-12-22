@@ -67,12 +67,14 @@ export type Upload = Readonly<{
   duration?: number;
 }>;
 /** A community media blob saved to a local file; `data` (base64) is the
- * image itself when the agent can be shown it. */
+ * image itself when the agent can be shown it, and `preview` a resized copy
+ * when it is too large. */
 export type Media = Readonly<{
   path: string;
   type: string;
   size: number;
   data?: string;
+  preview?: string;
 }>;
 /** One of the owner's channel templates, as a channel made from it starts:
  * its Canvas and the owner's agents it adds. */

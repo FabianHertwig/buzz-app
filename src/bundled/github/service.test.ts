@@ -9,6 +9,7 @@ import {
   PULL_REFRESH_MS,
   PULL_SLOW_REFRESH_MS,
 } from "./pull-states";
+import { createManualChecks } from "./manual-checks";
 import { gitHubPulls } from "./service";
 
 const pull = "https://github.com/block/buzz-app/pull/7";
@@ -442,4 +443,18 @@ it("gives each plugin its own copy of the details' lists and objects", async () 
   expect(github.prState(pull, { details: true })).toEqual(expected);
   expect(gh).toHaveBeenCalledOnce();
   unwatch();
+});
+
+it("keeps a check named as a person's until every plugin that named it lets go", () => {
+  const manual = createManualChecks();
+  const states = createPullStates(undefined);
+  const github = gitHubPulls(states, undefined, manual);
+  const first = github.addManualChecks(["review-gate", "deploy-approval"]);
+  const second = github.addManualChecks(["review-gate"]);
+  first();
+  first();
+  expect(manual.has("deploy-approval")).toBe(false);
+  expect(manual.has("review-gate")).toBe(true);
+  second();
+  expect(manual.has("review-gate")).toBe(false);
 });

@@ -351,6 +351,8 @@ test("a long pasted text with links shows before its chips", async ({
   page,
   app,
 }) => {
+  // Once populated, the chips wrap the lines below the initial scroll target.
+  await page.setViewportSize({ width: 960, height: 780 });
   await open(page, app);
   const input = page.getByRole("textbox", {
     name: "Message #Alpha",
@@ -359,7 +361,7 @@ test("a long pasted text with links shows before its chips", async ({
   const text = Array.from(
     { length: 40 },
     (_, line) =>
-      `Line ${line} of the notes links https://example.com/notes/${line} for review.`,
+      `Line ${line} of the weekly update links to https://example.com/notes/${line} for discussion at the next review.`,
   ).join("\n");
   await input.click();
   await input.pressSequentially("Notes: ");
@@ -379,23 +381,104 @@ test("a long pasted text with links shows before its chips", async ({
     };
   }, text);
   expect(pasted).toEqual({ value: `Notes: ${text}`, chips: 0 });
-  await expect(input.locator("[data-source]")).toHaveCount(40);
+  // The editor creates empty hosts before React adds the link labels.
+  await expect(input.locator("[data-source]:not(:empty)")).toHaveCount(40);
   await expect(input).toHaveJSProperty("value", `Notes: ${text}`);
-  // The caret stays after the pasted text once its chips render.
+  // The caret stays after the pasted text and in view once its chips render.
   expect(
     await input.evaluate((element) => {
       const caret = getSelection()?.getRangeAt(0);
       const after = document.createRange();
       after.setStart(caret.endContainer, caret.endOffset);
       after.setEnd(element, element.childNodes.length);
-      return caret.collapsed && after.toString();
+      const box = caret.getBoundingClientRect();
+      const viewport = element.getBoundingClientRect();
+      return {
+        atEnd: caret.collapsed && !after.toString(),
+        visible: box.bottom > viewport.top && box.top < viewport.bottom,
+      };
     }),
-  ).toBe("");
+  ).toEqual({ atEnd: true, visible: true });
   await input.press("ControlOrMeta+z");
   await expect(input).toHaveJSProperty("value", "Notes: ");
   await input.press("ControlOrMeta+Shift+z");
   await expect(input).toHaveJSProperty("value", `Notes: ${text}`);
   await expect(input.locator("[data-source]")).toHaveCount(40);
+});
+
+// Rendering a long paste's chips never moves someone who scrolled away first,
+// and a click lands on the line under the pointer.
+test("scrolling away before a long paste's chips render keeps the place", async ({
+  page,
+  app,
+}) => {
+  await page.setViewportSize({ width: 960, height: 780 });
+  await open(page, app);
+  const input = page.getByRole("textbox", {
+    name: "Message #Alpha",
+    exact: true,
+  });
+  const text = Array.from(
+    { length: 40 },
+    (_, line) =>
+      `Line ${line} of the weekly update links to https://example.com/notes/${line} for discussion at the next review.`,
+  ).join("\n");
+  // Hold the paint that renders the chips until `release`.
+  const paste = () =>
+    input.evaluate((element, text) => {
+      window.heldFrames = [];
+      window.paintFrame = window.requestAnimationFrame;
+      window.requestAnimationFrame = (callback) =>
+        window.heldFrames.push(callback);
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", text);
+      element.dispatchEvent(
+        new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData,
+        }),
+      );
+      return element.scrollTop;
+    }, text);
+  const scrollUp = () =>
+    input.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+  const release = () =>
+    page.evaluate(() => {
+      window.requestAnimationFrame = window.paintFrame;
+      for (const callback of window.heldFrames) callback(0);
+    });
+  const chips = input.locator("[data-source]:not(:empty)");
+  await input.click();
+
+  expect(await paste()).toBeGreaterThan(0);
+  await expect(chips).toHaveCount(0);
+  await scrollUp();
+  await release();
+  await expect(chips).toHaveCount(40);
+  await expect(input).toHaveJSProperty("scrollTop", 0);
+  await input.fill("");
+
+  expect(await paste()).toBeGreaterThan(0);
+  await scrollUp();
+  await input.click({ position: { x: 24, y: 12 } });
+  await release();
+  await expect(chips).toHaveCount(40);
+  await expect(input).toHaveJSProperty("scrollTop", 0);
+  expect(
+    await input.evaluate((element) => element.selectionStart),
+  ).toBeLessThan(text.indexOf("\n"));
+  await input.fill("");
+
+  // With the caret in view too, a click lands before the chips move the text.
+  const place = await paste();
+  await input.click({ position: { x: 24, y: 12 } });
+  await expect(chips).toHaveCount(0);
+  await expect(input).toHaveJSProperty("scrollTop", place);
+  await release();
+  await expect(chips).toHaveCount(40);
 });
 
 // Pasted identity links become recipients in the paste's own transaction,

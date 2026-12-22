@@ -81,21 +81,24 @@ export function followUpMessage(
                   picks: message.picks,
                 },
               );
-            return message.tokens?.length
-              ? signMessageTokens(message.tokens, send)
+            return message.tokens?.length || message.teams?.length
+              ? signMessageTokens(message.tokens ?? [], send, message.teams)
               : send();
           }
-          if (message.tokens?.length)
-            return signMessageTokens(message.tokens, () =>
-              session.messages.send(
-                message.channelId,
-                message.text,
-                message.recipients,
-                message.attachments,
-                recovery,
-                message.references,
-                message.picks,
-              ),
+          if (message.tokens?.length || message.teams?.length)
+            return signMessageTokens(
+              message.tokens ?? [],
+              () =>
+                session.messages.send(
+                  message.channelId,
+                  message.text,
+                  message.recipients,
+                  message.attachments,
+                  recovery,
+                  message.references,
+                  message.picks,
+                ),
+              message.teams,
             );
           if (
             !recovery &&

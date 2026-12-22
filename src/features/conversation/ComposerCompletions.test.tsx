@@ -208,7 +208,7 @@ const peopleItems = [
   {
     id: "a".repeat(64),
     label: "Honey",
-    detail: "Managed by Wes",
+    detail: "Wes’s agent",
     agent: true,
     edit: { mention: { pubkey: "a".repeat(64), name: "Honey" } },
   },
@@ -222,7 +222,7 @@ it("marks and announces agents and shows their manager in mention completion", a
   mountPeople("buzz.mentions", { bundled: true });
   expect(
     await screen.findByRole("option", {
-      name: /^Honey\s*Agent\s*Managed by Wes$/,
+      name: /^Honey\s*Agent\s*Wes’s agent$/,
     }),
   ).not.toBeNull();
   expect(screen.getByRole("option", { name: /^Hannah$/ })).not.toBeNull();
@@ -264,7 +264,7 @@ it("draws identity marks after a mentioned person's name, containing a broken on
   const name = hannah.querySelector("[data-completion-label] span span");
   expect(name?.textContent).toBe("Hannah");
   expect(
-    screen.getByRole("option", { name: /^Honey\s*Agent\s*Managed by Wes$/ }),
+    screen.getByRole("option", { name: /^Honey\s*Agent\s*Wes’s agent$/ }),
   ).not.toBeNull();
   expect(seen).toContainEqual({ tag: "profiles" });
   expect(screen.getByRole("option", { name: /^helpers$/ })).not.toBeNull();
@@ -290,7 +290,7 @@ it("draws no identity marks for providers outside the bundled mentions", async (
 it("ignores the agent flag from providers outside the bundled people providers", async () => {
   mountPeople("acme.people");
   expect(
-    await screen.findByRole("option", { name: /^Honey\s*Managed by Wes$/ }),
+    await screen.findByRole("option", { name: /^Honey\s*Wes’s agent$/ }),
   ).not.toBeNull();
   expect(screen.queryByText("Agent")).toBeNull();
 });

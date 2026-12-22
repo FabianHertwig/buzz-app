@@ -62,6 +62,7 @@ import { AgentCard, AgentPortrait, TeamCard } from "./AgentCard";
 import { AgentInventoryDrag, DraggableAgentRow } from "./AgentInventoryDrag";
 import { useAgentOrder } from "./agent-order";
 import { AgentCreateDialog, TypeIcon } from "./AgentCreateDialog";
+import { usePlayOnOpen } from "../../features/profiles/use-pointed-play";
 import { NewAgentTile } from "./NewAgentTile";
 import type { ChannelChoice } from "../../features/agents/attention";
 import {
@@ -1850,10 +1851,15 @@ function PeekIdentity({
   detail: string;
   onClose(): void;
 }) {
+  const [portrait, play, point] = usePlayOnOpen<HTMLSpanElement>(agent.picture);
   return (
     <div className={styles.peekIdentity}>
-      <span className={styles.portraitLarge}>
-        <AgentPortrait agent={agent} community={agent.relay || undefined} />
+      <span ref={portrait} {...point} className={styles.portraitLarge}>
+        <AgentPortrait
+          agent={agent}
+          community={agent.relay || undefined}
+          play={play}
+        />
       </span>
       <div className="grid min-w-0 flex-1 gap-0.5">
         <h3 className="m-0 truncate text-heading">{agent.name}</h3>

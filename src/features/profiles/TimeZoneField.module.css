@@ -1,0 +1,9 @@
+.row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.visibility {
+  flex: none;
+}

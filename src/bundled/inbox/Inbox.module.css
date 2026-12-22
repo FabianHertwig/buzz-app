@@ -82,6 +82,7 @@
   min-height: 0;
   min-width: 0;
   overflow: auto;
+  padding-bottom: var(--space-panel-inset);
 }
 
 .toolbar {
@@ -117,11 +118,17 @@
 .list {
   list-style: none;
   margin: 0;
-  padding: 0 var(--space-row-gap) var(--space-panel-inset);
+  padding: 0;
 }
 
 .row {
   min-width: 0;
+}
+
+.rowBody {
+  box-sizing: border-box;
+  min-width: 0;
+  padding-inline: var(--space-row-gap);
 }
 
 .rowSurface {
@@ -144,7 +151,8 @@
 }
 
 @media (max-width: 600px) {
-  .row {
+  /* Placed inside the <li> so Virtua's contentRect.height includes the gap. */
+  .rowBody {
     padding-bottom: var(--space-3);
   }
 }

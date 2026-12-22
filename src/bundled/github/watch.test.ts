@@ -31,6 +31,7 @@ const snap = (over: Partial<PullSnapshot> = {}): PullSnapshot => ({
   head: "1111111111aaaa",
   settled: false,
   running: false,
+  waiting: [],
   failed: [],
   feedback: [],
   draft: false,
@@ -54,7 +55,7 @@ describe("step", () => {
   });
 
   it("wakes once per head and result when CI settles", () => {
-    const running = step(watch, snap({ failed: ["unit"] }), 0);
+    const running = step(watch, snap({ running: true }), 0);
     expect(running.wake).toBeUndefined();
     const failed = step(
       running.watch,
@@ -82,6 +83,63 @@ describe("step", () => {
       4 * T,
     );
     expect(news(pushed.wake)).toBe(`CI passed on 222222222 for ${url}.`);
+  });
+
+  it("tells a failure while other checks run, then only what is new", () => {
+    const pending = ["e2e", "lint"];
+    const early = snap({ running: true, pending, failed: ["unit"] });
+    const base = step(watch, snap({ running: true, pending }), 0).watch;
+    const failed = step(base, early, T);
+    expect(news(failed.wake)).toMatch(
+      /^CI failed on 111111111 .*\n> unit\n2 other checks are still pending\.$/,
+    );
+    // CI finishing with the failure it was told of says nothing more.
+    const settled = snap({ settled: true, failed: ["unit"] });
+    expect(step(failed.watch, settled, 2 * T).wake).toBeUndefined();
+    // Another failure does, though it waits its turn.
+    const more = { ...early, pending: ["e2e"], failed: ["unit", "lint"] };
+    const held = step(failed.watch, more, T + 1);
+    expect(held.wake).toBeUndefined();
+    expect(news(step(held.watch, more, 2 * T).wake)).toMatch(/> lint/);
+    // So does the same check failing again after a rerun.
+    const rerun = step(failed.watch, snap({ running: true }), 2 * T);
+    expect(news(step(rerun.watch, early, 3 * T).wake)).toMatch(/> unit/);
+    // Or another workflow's check of the same name, told once and then rerun.
+    const both = { ...early, failed: ["unit", "unit"] };
+    const second = step(failed.watch, both, 2 * T);
+    expect(news(second.wake)).toMatch(/: 2 checks failed, .*\n> unit\n> unit/);
+    expect(step(second.watch, both, 3 * T).wake).toBeUndefined();
+    const one = step(second.watch, early, 3 * T);
+    expect(one.wake).toBeUndefined();
+    expect(news(step(one.watch, both, 4 * T).wake)).toMatch(/: 2 checks/);
+  });
+
+  it("takes CI as finished while only a person's check is pending, but not as ready to merge", () => {
+    const waiting = snap({
+      settled: true,
+      waiting: ["review-gate"],
+      decision: "APPROVED",
+      merge: "BLOCKED",
+    });
+    const base = step(watch, snap({ running: true }), 0).watch;
+    const passed = step(base, waiting, T);
+    expect(news(passed.wake)).toMatch(/^CI passed .*\n.*\n> review-gate$/);
+    expect(step(passed.watch, waiting, T + STUCK_MS).wake).toBeUndefined();
+    expect(
+      step(passed.watch, { ...waiting, merge: "BEHIND" }, 2 * T).wake,
+    ).toBeUndefined();
+    // Once the person acts, what is left to tell is that it is ready.
+    const ready = step(passed.watch, { ...waiting, waiting: [] }, 2 * T);
+    expect(news(ready.wake)).toMatch(/^\S+ looks ready to merge/);
+    // A check that fails late, then passes when run again, is told both times.
+    const late = step(passed.watch, { ...waiting, failed: ["unit"] }, 2 * T);
+    expect(news(late.wake)).toMatch(/^CI failed .*\n> unit\n/);
+    const running = { ...waiting, settled: false, running: true };
+    const rerun = step(late.watch, running, 3 * T);
+    expect(rerun.wake).toBeUndefined();
+    const recovered = step(rerun.watch, waiting, 4 * T);
+    expect(news(recovered.wake)).toMatch(/^CI passed/);
+    expect(step(recovered.watch, waiting, 5 * T).wake).toBeUndefined();
   });
 
   it("batches new feedback until it has been quiet", () => {
@@ -599,9 +657,9 @@ describe("snapshotOf", () => {
     conflicts: false,
     head: "abc",
     settled: true,
-    failed: ["unit"],
     feedback: {
       viewer: "baxen",
+      checks: { failed: ["unit"] },
       ids: ["review/R1", "inline/C2", "comment/I3", "comment/I4"],
       items: [
         comment("review/R1", "wes", " "),
@@ -628,6 +686,7 @@ describe("snapshotOf", () => {
       state({
         feedback: {
           viewer: "baxen",
+          checks: { failed: [] },
           ids: ["review/R1", "inline/C2", "comment/I3", "comment/I4"],
           items: [wrapper, { ...comment("inline/C2"), path: "src/a.ts" }],
         },
@@ -648,6 +707,7 @@ describe("snapshotOf", () => {
         running: true,
         feedback: {
           viewer: "baxen",
+          checks: { failed: [] },
           ids: [],
           items: [],
           merge: "BEHIND",
@@ -683,6 +743,48 @@ describe("snapshotOf", () => {
     expect(news(step(start.watch, hanging, STUCK_MS).wake)).toBe(
       `CI has been pending on abc for over 3 hours on ${url}; a check may be stuck.`,
     );
+  });
+
+  it("tells a check that waits on a person from CI by the names it is given", () => {
+    const isManual = (name: string) => name === "review-gate";
+    const pending = (
+      finished: string[],
+      names: string[],
+      failed: string[] = [],
+    ) =>
+      snapshotOf(
+        state({
+          settled: false,
+          running: true,
+          feedback: {
+            viewer: "baxen",
+            ids: [],
+            items: [],
+            checks: { failed, finished, pending: names },
+          },
+        }),
+        [],
+        isManual,
+      );
+    expect(pending(["unit"], ["review-gate"])).toMatchObject({
+      settled: true,
+      running: false,
+      waiting: ["review-gate"],
+    });
+    expect(pending(["unit"], ["review-gate", "build"])).toMatchObject({
+      settled: false,
+      running: true,
+      pending: ["build"],
+    });
+    // Another workflow's check of the same name can fail while it waits.
+    const gate = ["review-gate"];
+    expect(pending(["unit", ...gate], gate, gate)).toMatchObject({
+      settled: true,
+      failed: gate,
+      waiting: gate,
+    });
+    // CI that has not reported yet has not passed, and may be stuck.
+    expect(pending([], gate)).toMatchObject({ settled: false, running: true });
   });
 
   it("needs the head and feedback, which only gh reads", () => {

@@ -93,14 +93,22 @@ type RowIndex = Readonly<{
   conversation: ReadonlyMap<string, ActivityRow>;
   threads: ReadonlyMap<string, readonly ActivityRow[]>;
   thread: ReadonlyMap<string, ActivityRow>;
+  /** Conversations whose row is muted. */
+  muted: readonly string[];
 }>;
-function indexRows(rows: ReadonlyMap<string, ActivityRow>): RowIndex {
+const rowIndexes = new WeakMap<ReadonlyMap<string, ActivityRow>, RowIndex>();
+/** The index of `rows`, built once per rows map for every reader. */
+export function indexRows(rows: ReadonlyMap<string, ActivityRow>): RowIndex {
+  const cached = rowIndexes.get(rows);
+  if (cached) return cached;
   const conversation = new Map<string, ActivityRow>();
   const threads = new Map<string, ActivityRow[]>();
   const thread = new Map<string, ActivityRow>();
+  const muted: string[] = [];
   for (const row of rows.values()) {
     if (row.kind !== "thread") {
       conversation.set(row.channelId, row);
+      if (row.muted) muted.push(row.channelId);
       continue;
     }
     thread.set(row.id, row);
@@ -108,7 +116,9 @@ function indexRows(rows: ReadonlyMap<string, ActivityRow>): RowIndex {
     list.push(row);
     threads.set(row.channelId, list);
   }
-  return { conversation, threads, thread };
+  const index = { conversation, threads, thread, muted };
+  rowIndexes.set(rows, index);
+  return index;
 }
 
 /** A channel's unread from its relay row, in its top-level fields and its

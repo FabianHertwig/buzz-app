@@ -243,13 +243,13 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "agent_create",
-    "Submit an unsaved agent-creation draft for your owner to review. Nothing is created until they save it. Use a type key from agent_types; instructions are optional; picture is a local image file for its avatar.",
+    "Submit an unsaved agent-creation draft for your owner to review. Nothing is created until they save it. Use a type key from agent_types; instructions are optional; picture is a local image file for its avatar; an animated GIF or WebP up to 512 × 512 px and 3.5 MB plays.",
     { type: str, name: str, instructions: str, picture: str },
     ["type", "name"],
   ),
   tool(
     "agent_update",
-    "Submit an unsaved draft of changes to one of your owner's agents, yourself included, for them to review. agent is its pubkey or exact name; type is a key from agent_types; picture is a local image file for its avatar. Supported runtime settings can be proposed for your owner’s local agents in this community. Nothing changes until the owner saves it.",
+    "Submit an unsaved draft of changes to one of your owner's agents, yourself included, for them to review. agent is its pubkey or exact name; type is a key from agent_types; picture is a local image file for its avatar; an animated GIF or WebP up to 512 × 512 px and 3.5 MB plays. Supported runtime settings can be proposed for your owner’s local agents in this community. Nothing changes until the owner saves it.",
     {
       agent: str,
       name: str,
@@ -2271,12 +2271,12 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   async media_get(tools, args) {
     const media = await tools.client.media(required(args, "url"));
     const saved = `Saved ${media.path} (${media.type}, ${media.size} bytes).`;
-    if (media.data) {
+    const data = media.data ?? media.preview;
+    if (data) {
       // The first 12 bytes name the type.
-      const head = atob(media.data.slice(0, 16));
+      const head = atob(data.slice(0, 16));
       const type = sniff(Uint8Array.from(head, (c) => c.charCodeAt(0)));
-      if (type?.startsWith("image/"))
-        return { data: media.data, type, text: saved };
+      if (type?.startsWith("image/")) return { data, type, text: saved };
     }
     return `${saved} Open it with your own tools.`;
   },

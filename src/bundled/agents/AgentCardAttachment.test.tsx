@@ -20,6 +20,7 @@ import type {
 import type { Navigation } from "../../features/navigation/controller";
 import type { Attachment } from "../../features/relay/contracts";
 import type { RelayData } from "../../features/relay/service";
+import { ShouldFreezeContext } from "../../shared/design-system/ui/StillFrame";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { AgentCardAttachment, isAgentCard } from "./AgentCardAttachment";
 import { agentTarget } from "./routes";
@@ -171,6 +172,55 @@ it("draws a small card with the agent's name and model, and adds it from the car
   await user.click(button);
   expect(await screen.findByRole("dialog", { name: "Ada" })).toBeVisible();
 });
+
+it.each([false, true])(
+  "keeps a small card's picture still only while avatars are: %s",
+  async (still) => {
+    const picture = "https://elsewhere.example/ada.gif";
+    const drawImage = vi.fn();
+    const context = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue({ drawImage } as never);
+    const width = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(40);
+    const height = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(40);
+    try {
+      await serve(
+        snapshotPng({
+          name: "Ada",
+          instructions: "Review pull requests.",
+          runtime: "echo",
+          model: "echo-1",
+          picture,
+        }),
+      );
+      const { container } = render(
+        <ShouldFreezeContext value={still ? () => true : null}>
+          <AgentCardAttachment
+            attachment={card}
+            size="small"
+            source="buzz-media://ada.png"
+            agents={agents}
+            relay={relay}
+            canOpen={() => false}
+            open={() => false}
+          />
+        </ShouldFreezeContext>,
+      );
+      const live = () => container.querySelector(`img[src="${picture}"]`);
+      await vi.waitFor(() => expect(live()).toBeInTheDocument());
+      fireEvent.load(live() as Element);
+      if (still) expect(live()).toBeNull();
+      else expect(live()).toBeInTheDocument();
+      expect(drawImage).toHaveBeenCalledTimes(still ? 1 : 0);
+    } finally {
+      for (const spy of [context, width, height]) spy.mockRestore();
+    }
+  },
+);
 
 it("offers Try again on a small card whose read failed", async () => {
   const user = userEvent.setup();

@@ -81,6 +81,21 @@ function tokenPx(
 }
 const NO_ENTRIES: readonly CustomEmoji[] = [];
 
+let pickerModule: Promise<typeof import("./emoji-mart")> | undefined;
+function loadPicker() {
+  pickerModule ??= import("./emoji-mart").catch((error: unknown) => {
+    pickerModule = undefined;
+    throw error;
+  });
+  return pickerModule;
+}
+
+/** Fetch the lazy module on the trigger, not when opening a conversation.
+ * A click still owns retries and reporting a failure. */
+export function preloadEmojiPicker() {
+  void loadPicker().catch(() => {});
+}
+
 /** Reusable composer picker; data/signing remain owned by the community session. */
 export function EmojiPicker({
   session,
@@ -307,7 +322,7 @@ export function EmojiPicker({
     let dispose: (() => void) | undefined;
     setError(undefined);
     // Keep the Unicode dataset and search work out of startup/channel opening.
-    void import("./emoji-mart")
+    void loadPicker()
       .then(({ mountEmojiMart }) => {
         if (cancelled) return;
         dispose = mountEmojiMart({
@@ -363,7 +378,7 @@ export function EmojiPicker({
   }, [
     open,
     disabled,
-    session,
+    session.media,
     scope,
     entries,
     attempt,
@@ -520,6 +535,10 @@ export function EmojiPicker({
       )}
     </div>
   );
+  const preparePicker = () => {
+    preloadEmojiPicker();
+    setGifDiscoveryRequested(true);
+  };
   const button = (
     <IconButton
       hint="familiar"
@@ -531,8 +550,8 @@ export function EmojiPicker({
       title={reaction ? "Add reaction" : "Emoji and GIFS"}
       aria-busy={(gifDiscoveryRequested && gifs === undefined) || undefined}
       disabled={disabled}
-      onPointerEnter={() => setGifDiscoveryRequested(true)}
-      onFocus={() => setGifDiscoveryRequested(true)}
+      onPointerEnter={preparePicker}
+      onFocus={preparePicker}
       icon={
         reaction ? (
           <SmileyPlusIcon size={18} aria-hidden="true" />

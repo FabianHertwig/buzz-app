@@ -38,7 +38,7 @@ export function ThreadTitlePresentationMenuItems({
           );
         }}
       >
-        <MenuGroupLabel>Thread titles and agent relays</MenuGroupLabel>
+        <MenuGroupLabel>Minimized messages</MenuGroupLabel>
         <MenuRadioItem value="rows">Compact rows</MenuRadioItem>
         <MenuRadioItem value="gutter">Gutter marks</MenuRadioItem>
       </MenuRadioGroup>

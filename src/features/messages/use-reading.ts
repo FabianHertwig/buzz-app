@@ -42,8 +42,22 @@ type Reading = {
   channelId: string;
   latestMessageId?: string | undefined;
   /** The newest row catch-up may read through, when it is not the bottom
-   * row (a channel's newest top-level post). Defaults to the bottom row. */
-  catchUpMessageId?: string | undefined;
+   * row (a channel's newest top-level post), or null when none is loaded.
+   * Defaults to the bottom row. */
+  catchUpMessageId?: string | null | undefined;
+  /** The latest message people see: agent-only rows can follow it. While it
+   * is too tall to fit, filling most of the view reads it. Defaults to the
+   * bottom row. */
+  publicMessageId?: string | undefined;
+  /** That message, when the list shows it from its start if it is too tall to
+   * fit: filling most of the view then catches up as the bottom does. */
+  startMessageId?: string | undefined;
+  /** Whether a row is for agents only, so nothing is left to read in it. */
+  agentsOnly?: ((id: string) => boolean) | undefined;
+  /** Whether a message people see is below this row but not mounted. For a list
+   * that mounts only the rows near the view, where a row further down can be an
+   * older message. */
+  unmountedBelow?: ((id: string) => boolean) | undefined;
   /** The thread this list shows: its bottom catches up that thread, and its
    * DM reads stop before unread messages it does not show. */
   rootId?: string | undefined;
@@ -59,6 +73,14 @@ type Reading = {
    * shown. */
   trailing?: (() => number | undefined) | undefined;
 };
+/** Rows a reader reads; membership and huddle notices are not. */
+const MESSAGES =
+  "[data-message-id]:not([data-membership-row], [data-huddle-row]), [data-preview-message-id]";
+/** What a pause reads: catching up `through` a message, reading one `alone`, or
+ * both. */
+type Read = { through?: string | undefined; alone?: string | undefined };
+/** One of those at the start message `start`. */
+type StartRead = Read & { start: string; saving: boolean };
 /** Boxes of content floating over the rows below: a row any of them overlaps
  * isn't shown. Its provider wakes dwell, with `readingPositioned`, when they
  * change. */
@@ -78,6 +100,10 @@ export function useReading({
   channelId,
   latestMessageId,
   catchUpMessageId,
+  publicMessageId,
+  startMessageId,
+  agentsOnly,
+  unmountedBelow,
   rootId,
   scroller,
   settled,
@@ -90,8 +116,16 @@ export function useReading({
   // Read at measurement time: a new latest message mutates the list, which
   // already remeasures in the next frame, so it must not restart observation.
   const latestId = useEffectEvent(() => latestMessageId);
-  const catchUpId = useEffectEvent(() => catchUpMessageId ?? latestMessageId);
-  // A ref, not an effect event: unread attention asks whether a row is shown
+  const catchUpId = useEffectEvent(() =>
+    catchUpMessageId === null
+      ? undefined
+      : (catchUpMessageId ?? latestMessageId),
+  );
+  const publicId = useEffectEvent(() => publicMessageId ?? latestMessageId);
+  const startId = useEffectEvent(() => startMessageId);
+  const forAgents = useEffectEvent((id: string) => !!agentsOnly?.(id));
+  const moreBelow = useEffectEvent((id: string) => !!unmountedBelow?.(id));
+  // Refs, not effect events: unread attention asks whether a row is shown
   // while it renders.
   const trailingEdge = useRef(trailing);
   const covering = useRef(covers);
@@ -115,10 +149,14 @@ export function useReading({
     let visited = false;
     // Whether the visit's last completed measurement showed any row.
     let showing = false;
+    // What this visit read at the start message, or is still saving. One that
+    // fails is dropped, so the next pause tries it again.
+    let startReads: StartRead[] = [];
     function depart() {
       if (visited) session.unread.leave(visit);
       visit = {};
       visited = showing = false;
+      startReads = [];
     }
     // A thread shown in its pane is presented for the whole visit, whatever
     // its rows measure: a thread marked unread then stays so until departure.
@@ -204,10 +242,7 @@ export function useReading({
       const bounds = row.getBoundingClientRect();
       return (
         !covered(bounds, covers) &&
-        row.dataset.membershipRow === undefined &&
-        row.dataset.huddleRow === undefined &&
-        // A held root keeps its box but is out of sight.
-        !row.closest("[data-held-root]") &&
+        readable(row) &&
         bounds.height > 0 &&
         bounds.width > 0 &&
         bounds.top >= Math.max(viewport.top, 0) - 1 &&
@@ -215,6 +250,15 @@ export function useReading({
           Math.min(shownBottom(viewport), window.innerHeight) + 1 &&
         bounds.left >= Math.max(viewport.left, 0) - 1 &&
         bounds.right <= Math.min(viewport.right, window.innerWidth) + 1
+      );
+    }
+    /** Whether a person reads the row: not activity, and not out of sight. */
+    function readable(row: HTMLElement) {
+      return (
+        row.dataset.membershipRow === undefined &&
+        row.dataset.huddleRow === undefined &&
+        // A held root keeps its box but is out of sight.
+        !row.closest("[data-held-root]")
       );
     }
     // Overlapping by more than a pixel, like the edges above.
@@ -233,67 +277,120 @@ export function useReading({
         trailingEdge.current?.() ?? viewport.bottom,
       );
     }
-    function visibleIds() {
-      const viewport = element.getBoundingClientRect();
-      const covers = covering.current();
+    /** The rows that can be in view: a thread's, found by binary search, since
+     * many replies can be mounted; otherwise every mounted row. */
+    function* candidates(viewport: DOMRect) {
       const list = element.querySelector<HTMLOListElement>(
         ":scope > [data-thread-rows] > ol",
       );
-      if (list && list.getBoundingClientRect().height > 0) {
-        const ids: string[] = [];
-        const rows = list.parentElement;
-        if (rows) {
-          for (const child of rows.children) {
-            if (child === list) break;
-            if (child instanceof HTMLElement) {
-              if (child.dataset.messageId) {
-                if (shown(child, viewport, covers))
-                  ids.push(child.dataset.messageId);
-              } else {
-                for (const row of child.querySelectorAll<HTMLElement>(
-                  "[data-message-id]",
-                )) {
-                  if (row.dataset.messageId && shown(row, viewport, covers)) {
-                    ids.push(row.dataset.messageId);
-                    if (ids.length >= 128) return ids;
-                  }
-                }
-              }
-            }
-          }
-        }
-        const children = list.children;
-        let lo = 0;
-        let hi = children.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          const item = children[mid];
-          if (item && item.getBoundingClientRect().bottom > viewport.top - 1)
-            hi = mid;
-          else lo = mid + 1;
-        }
-        const bottomEdge = shownBottom(viewport) + 1;
-        for (let i = lo; i < children.length && ids.length < 128; i++) {
-          const item = children[i];
-          if (!item || item.getBoundingClientRect().top >= bottomEdge) break;
-          for (const row of item.querySelectorAll<HTMLElement>(
-            "[data-message-id]",
-          )) {
-            if (row.dataset.messageId && shown(row, viewport, covers)) {
-              ids.push(row.dataset.messageId);
-              if (ids.length >= 128) break;
-            }
-          }
-        }
-        return ids;
+      if (!list || list.getBoundingClientRect().height <= 0) {
+        yield* element.querySelectorAll<HTMLElement>("[data-message-id]");
+        return;
       }
-      return [...element.querySelectorAll<HTMLElement>("[data-message-id]")]
-        .flatMap((row) =>
-          row.dataset.messageId && shown(row, viewport, covers)
-            ? [row.dataset.messageId]
-            : [],
+      for (const child of list.parentElement?.children ?? []) {
+        if (child === list) break;
+        if (child instanceof HTMLElement && child.dataset.messageId)
+          yield child;
+        else yield* child.querySelectorAll<HTMLElement>("[data-message-id]");
+      }
+      const children = list.children;
+      let lo = 0;
+      let hi = children.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const item = children[mid];
+        if (item && item.getBoundingClientRect().bottom > viewport.top - 1)
+          hi = mid;
+        else lo = mid + 1;
+      }
+      const bottomEdge = shownBottom(viewport) + 1;
+      for (let i = lo; i < children.length; i++) {
+        const item = children[i];
+        if (!item || item.getBoundingClientRect().top >= bottomEdge) break;
+        yield* item.querySelectorAll<HTMLElement>("[data-message-id]");
+      }
+    }
+    /** The rows in full view, and apart from them a row too tall to fit that
+     * fills most of the view: it is viewed there too, and read there only if
+     * it is the latest message people see. */
+    function measure() {
+      const viewport = element.getBoundingClientRect();
+      const covers = covering.current();
+      const ids: string[] = [];
+      let tall: HTMLElement | undefined;
+      for (const row of candidates(viewport)) {
+        const id = row.dataset.messageId;
+        if (!id) continue;
+        if (fills(row, viewport, covers)) tall = row;
+        else if (ids.length < 127 && shown(row, viewport, covers)) ids.push(id);
+      }
+      const tallId = tall?.dataset.messageId;
+      return {
+        ids,
+        viewed: tallId ? [...ids, tallId] : ids,
+        filling: tallId === publicId() ? tall : undefined,
+      };
+    }
+    function fills(
+      row: HTMLElement,
+      viewport: DOMRect,
+      covers: readonly DOMRect[],
+    ) {
+      const bounds = row.getBoundingClientRect();
+      const top = Math.max(viewport.top, 0);
+      const bottom = Math.min(shownBottom(viewport), window.innerHeight);
+      return (
+        !covered(bounds, covers) &&
+        readable(row) &&
+        bounds.height > bottom - top &&
+        Math.min(bounds.bottom, bottom) - Math.max(bounds.top, top) >
+          element.clientHeight / 2 &&
+        bounds.width > 0 &&
+        bounds.left >= Math.max(viewport.left, 0) &&
+        bounds.right <= Math.min(viewport.right, window.innerWidth)
+      );
+    }
+    /** Whether nothing a person reads follows the row. */
+    function endsList(row: HTMLElement) {
+      if (moreBelow(row.dataset.messageId ?? "")) return false;
+      const forPeople = (next: Element) =>
+        next instanceof HTMLElement &&
+        !forAgents(
+          next.dataset.messageId ?? next.dataset.previewMessageId ?? "",
+        );
+      for (
+        let node: Element | null = row;
+        node && node !== element;
+        node = node.parentElement
+      )
+        for (
+          let next = node.nextElementSibling;
+          next;
+          next = next.nextElementSibling
         )
-        .slice(0, 128);
+          if (
+            (next.matches(MESSAGES) && forPeople(next)) ||
+            [...next.querySelectorAll(MESSAGES)].some(forPeople)
+          )
+            return false;
+      return true;
+    }
+    /** How filling the view reads a row. Ending the list, it catches up as the
+     * bottom does. A thread nests replies under their parents, so older ones
+     * can follow it unseen: it is then read alone, which a DM cannot do, since
+     * any read there covers earlier messages. A channel's catch-up never reads
+     * an "Also send to channel" reply, so a channel's row is read alone too. */
+    function fillingRead(row: HTMLElement): Read | undefined {
+      const id = row.dataset.messageId;
+      const through = endsList(row) ? catchUpId() : undefined;
+      if (through && (rootId || through === id)) return { through };
+      const dm = session.channels
+        .list()
+        .channels.some(
+          (channel) => channel.id === channelId && channel.channelType === "dm",
+        );
+      if (!dm) return { through, alone: id };
+      return through ? { through } : undefined;
     }
     // Viewing evidence. A measured view answers for the rows it measured.
     // While a measurement waits for its frame, the last measurement is stale,
@@ -306,7 +403,9 @@ export function useReading({
       const row = [
         ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
       ].find((row) => row.dataset.messageId === id);
-      return !!row && shown(row, element.getBoundingClientRect());
+      if (!row) return false;
+      const viewport = element.getBoundingClientRect();
+      return shown(row, viewport) || fills(row, viewport, covering.current());
     };
     function bottomId() {
       const latest = latestId();
@@ -337,6 +436,51 @@ export function useReading({
         bounds.right <= Math.min(viewport.right, window.innerWidth)
         ? latest
         : undefined;
+    }
+    /** The part of a read at the start message this visit has not done, so
+     * pausing there again saves nothing twice. Part way down, one catch-up is
+     * enough: another would end an unread mark made since. The end always
+     * catches up: this device may not know of a mark made on another, and the
+     * relay skips a read it already has. */
+    function remaining(read: Read, atBottom: boolean): Read | undefined {
+      const done = startReads.filter(({ start }) => start === startId());
+      const through =
+        !atBottom && done.some((prior) => prior.through)
+          ? undefined
+          : read.through;
+      const alone = done.some(
+        (prior) =>
+          prior.alone === read.alone ||
+          prior.through === read.alone ||
+          // A thread's catch-up goes through its newest reply, so it covers
+          // any reply read alone.
+          (rootId && prior.through),
+      )
+        ? undefined
+        : read.alone;
+      return through || alone ? { through, alone } : undefined;
+    }
+    /** Records a read at the start message as saving. Call the result once it
+     * ends: it stays only if it was saved, in place of an earlier same one. */
+    function record(read: Read) {
+      const start = startId();
+      if (!start) return;
+      const entry = { ...read, start, saving: true };
+      startReads = [
+        ...startReads.filter((prior) => prior.start === start),
+        entry,
+      ];
+      return (saved: boolean) => {
+        // A visit that has ended keeps nothing.
+        if (!startReads.includes(entry)) return;
+        entry.saving = false;
+        const same = (prior: StartRead) =>
+          prior.through === read.through && prior.alone === read.alone;
+        // Saved, it replaces an earlier settled same read; failed, only it goes.
+        startReads = startReads.filter((prior) =>
+          prior === entry ? saved : !saved || prior.saving || !same(prior),
+        );
+      };
     }
     // A discrete action (focus, pointer, key, visibility, settling) starts
     // dwell at once. Scroll, list mutations and resizes arrive many times per
@@ -387,9 +531,9 @@ export function useReading({
         lease?.dispose();
         return;
       }
-      const ids = visibleIds();
+      const { ids, viewed, filling } = measure();
       const bottom = bottomId();
-      if (!ids.length && !bottom) {
+      if (!viewed.length && !bottom) {
         // A completed measurement that shows no row, unlike a handoff's.
         const empty = lease ?? (showing ? acquire() : undefined);
         try {
@@ -403,8 +547,8 @@ export function useReading({
       handle = lease ?? acquire();
       if (!handle) return;
       try {
-        handle.view(ids, viewing);
-        showing = !!ids.length;
+        handle.view(viewed, viewing);
+        showing = !!viewed.length;
       } catch {
         cancel();
         return;
@@ -415,12 +559,34 @@ export function useReading({
           cancel();
           return;
         }
-        const visible = new Set(visibleIds());
+        const now = measure();
+        const visible = new Set(now.ids);
         // A row appearing only at the end of the interval has not had a dwell.
         const remained = ids.filter((id) => visible.has(id));
-        const caughtUp = bottom && bottom === bottomId() && !restoring?.();
+        const placed = !restoring?.();
+        const atBottom = placed && !!bottom && bottom === bottomId();
+        const filled =
+          placed &&
+          filling &&
+          now.filling &&
+          filling.dataset.messageId === now.filling.dataset.messageId
+            ? now.filling
+            : undefined;
+        // Part way down, only the start message is read by filling the view.
+        const byFilling =
+          filled && (atBottom || filled.dataset.messageId === startId())
+            ? fillingRead(filled)
+            : undefined;
+        // A thread's end reads every reply, this one too.
+        const reached: Read | undefined = atBottom
+          ? {
+              through: catchUpId(),
+              alone: rootId ? undefined : byFilling?.alone,
+            }
+          : byFilling;
+        const reading = reached && remaining(reached, atBottom);
         if (
-          (remained.length || caughtUp) &&
+          (remained.length || reading) &&
           session.unread.sync().capability === "frontier-sync" &&
           handle
         ) {
@@ -435,15 +601,27 @@ export function useReading({
           observed.view([], () => false);
           try {
             handle = session.unread.reading(channelId, rootId, visit);
-            handle.view([...visible], viewing);
-            showing = !!visible.size;
+            handle.view(now.viewed, viewing);
+            showing = !!now.viewed.length;
           } catch {
             handle = undefined;
           }
-          const through = caughtUp ? catchUpId() : undefined;
+          const { through, alone } = reading ?? {};
+          const endThrough = through && record({ through });
+          const endAlone = alone && record({ alone });
           void (async () => {
-            if (through) await observed.catchUp(through, rootId);
-            await observed.observe(remained);
+            let caught = false;
+            let seen: readonly string[] | undefined;
+            try {
+              if (through)
+                caught = (await observed.catchUp(through, rootId)) !== false;
+              seen = await observed.observe(
+                alone ? [...remained, alone] : remained,
+              );
+            } finally {
+              if (endThrough) endThrough(caught);
+              if (endAlone) endAlone(!!seen?.includes(alone));
+            }
           })()
             .catch(() => {})
             .finally(() => {

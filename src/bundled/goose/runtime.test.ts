@@ -5946,11 +5946,16 @@ describe("goose turns through the agent gateway", () => {
     return { forwarding, opens, calls, native };
   };
   /** The runner's frozen `gateway` for a turn at `route`. */
-  const dispatched = (route: typeof enabled = enabled) =>
+  const dispatched = (route: typeof enabled = enabled, trigger?: "watch") =>
     ({
       gateway: {
         route,
-        turn: { channel_id: null, message_id: "1".repeat(64), thread_id: null },
+        turn: {
+          channel_id: null,
+          message_id: "1".repeat(64),
+          thread_id: null,
+          ...(trigger ? { trigger } : {}),
+        },
         upstream: { base: "/goose" },
       },
     }) as unknown as Partial<Delivery>;
@@ -6959,7 +6964,8 @@ describe("goose turns through the agent gateway", () => {
       hold: true,
     });
     try {
-      await f.deliver(root, dispatched());
+      // A watch in the thread started the turn; a mention still steers it.
+      await f.deliver(root, dispatched(enabled, "watch"));
       await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
       // A steer runs on the turn's own model: its route is never asked.
       const steerRoute = vi.fn(async () => ({ model: "goose-model-c" }));

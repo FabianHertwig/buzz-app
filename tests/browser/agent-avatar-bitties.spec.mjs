@@ -45,26 +45,6 @@ const pngPixels = (url) => {
   return { size: [width, height], channels, pixels };
 };
 
-// The saved PNG's size and a few decoded pixels.
-const savedPixels = async (page) => {
-  const saved = page.getByRole("img", { name: "Saved avatar" });
-  await expect(saved).toBeVisible();
-  return saved.evaluate(async (image) => {
-    await image.decode();
-    const bitmap = await createImageBitmap(image);
-    const canvas = document.createElement("canvas");
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    context.drawImage(bitmap, 0, 0);
-    const pixel = (x, y) => [...context.getImageData(x, y, 1, 1).data];
-    return {
-      size: [bitmap.width, bitmap.height],
-      corner: pixel(0, 0),
-      center: pixel(bitmap.width / 2, bitmap.height / 2),
-    };
-  });
-};
 const selectedSource = (page) =>
   page.getByRole("img", { name: "Selected avatar" }).locator("img");
 // The stored file itself, not a redraw: redraws can drift by engine.
@@ -146,10 +126,11 @@ test("draws the name's Bitty, pins a variant from the keyboard, and saves it", a
   await expect(selectedSource(page)).not.toHaveAttribute("src", named);
 
   await page.getByRole("button", { name: "Save" }).click();
-  const { size, corner } = await savedPixels(page);
+  const { size, channels, pixels } = pngPixels(await storedSave(page));
   // A square 480 px PNG with its background filled in; Avatar owns the mask.
   expect(size).toEqual([480, 480]);
-  expect(corner[3]).toBe(255);
+  // RGB pixels have no alpha to be transparent.
+  if (channels === 4) expect(pixels[3]).toBe(255);
 });
 
 test("keeps the tab, its strip and the picker inside a narrow window", async ({

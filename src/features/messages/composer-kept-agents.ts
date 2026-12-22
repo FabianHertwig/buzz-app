@@ -8,7 +8,11 @@ import {
 } from "prosemirror-state";
 import { isHistoryTransaction, undoDepth } from "prosemirror-history";
 import type { Node as EditorNode } from "prosemirror-model";
-import { composerSchema, projectComposerDocument } from "./composer-document";
+import {
+  composerSchema,
+  composerTeam,
+  projectComposerDocument,
+} from "./composer-document";
 import { mentionBoundary, type MentionRecipient } from "./mention-draft";
 
 /** Whether a tagged key is an agent's. */
@@ -70,19 +74,50 @@ function firstTextblock(doc: EditorNode) {
   return node ? { node, pos } : undefined;
 }
 
-/** An agent tagged at `child`: a chip, or in code, where a tag is text, the
- * text its recipient mark covers. */
-function agentAt(child: EditorNode, agent: KeepsAgent) {
-  const recipient: MentionRecipient | null =
-    child.type === composerSchema.nodes.token
-      ? child.attrs.recipient
-      : ((composerSchema.marks.recipient.isInSet(child.marks)?.attrs as
-          | MentionRecipient
-          | undefined) ?? null);
-  if (!recipient || !(recipient.agent === true || agent(recipient.pubkey)))
-    return;
+const isAgent = (recipient: MentionRecipient, agent: KeepsAgent) =>
+  recipient.agent === true || agent(recipient.pubkey);
+
+/** The agents tagged at `child`, as the chip that keeps them: one agent's
+ * chip, or a team's when every member is an agent. In code, where one agent's
+ * tag is text, it is the text its recipient mark covers. */
+function agentsAt(child: EditorNode, agent: KeepsAgent) {
+  const token = child.type === composerSchema.nodes.token;
+  const team = token && composerTeam(child.attrs.team, child.attrs.source);
+  if (team) {
+    if (!team.members.every((member) => isAgent(member, agent))) return;
+    return {
+      keys: team.members.map((member) => member.pubkey),
+      single: false,
+      token: composerSchema.nodes.token.create({
+        source: `@${team.name}`,
+        team,
+        editAsText: false,
+      }),
+    };
+  }
+  const recipient: MentionRecipient | null = token
+    ? child.attrs.recipient
+    : ((composerSchema.marks.recipient.isInSet(child.marks)?.attrs as
+        | MentionRecipient
+        | undefined) ?? null);
+  if (!recipient || !isAgent(recipient, agent)) return;
   if (child.isText && child.text !== `@${recipient.name}`) return;
-  return recipient;
+  const { pubkey, name, explicit, agent: chosen, automatic } = recipient;
+  return {
+    keys: [pubkey],
+    single: true,
+    token: composerSchema.nodes.token.create({
+      source: `@${name}`,
+      recipient: {
+        pubkey,
+        name,
+        ...(explicit === true ? { explicit } : {}),
+        ...(chosen === true ? { agent: chosen } : {}),
+        ...(automatic === true ? { automatic } : {}),
+      },
+      editAsText: false,
+    }),
+  };
 }
 
 /** The unbroken run of agent tags the draft starts with, spaces between them
@@ -91,25 +126,20 @@ function agentAt(child: EditorNode, agent: KeepsAgent) {
 function leadingAgents(doc: EditorNode, agent: KeepsAgent) {
   const block = firstTextblock(doc);
   if (!block) return;
-  const agents: { token: EditorNode; pubkey: string; from: number }[] = [];
+  const agents: {
+    token: EditorNode;
+    keys: readonly string[];
+    /** One agent's chip, not a team's. */
+    single: boolean;
+    from: number;
+  }[] = [];
   let end = -1;
   let pos = block.pos + 1;
   for (let index = 0; index < block.node.childCount; index++) {
     const child = block.node.child(index);
-    const recipient = agentAt(child, agent);
-    if (recipient) {
-      const { pubkey, name, explicit, agent: isAgent } = recipient;
-      const token = composerSchema.nodes.token.create({
-        source: `@${name}`,
-        recipient: {
-          pubkey,
-          name,
-          ...(explicit === true ? { explicit } : {}),
-          ...(isAgent === true ? { agent: isAgent } : {}),
-        },
-        editAsText: false,
-      });
-      agents.push({ token, pubkey, from: pos });
+    const tagged = agentsAt(child, agent);
+    if (tagged) {
+      agents.push({ ...tagged, from: pos });
       end = pos + child.nodeSize;
     } else if (!child.isText) break;
     else {
@@ -176,7 +206,14 @@ function repeatedAgents(
 ) {
   const seen = new Set<string>();
   const ranges: { from: number; to: number }[] = [];
-  for (const { pubkey, from } of leadingAgents(doc, agent)?.agents ?? []) {
+  for (const { keys, single, from } of leadingAgents(doc, agent)?.agents ??
+    []) {
+    const [pubkey = ""] = keys;
+    // A team is never a repeat: it says more than its members.
+    if (!single) {
+      for (const key of keys) seen.add(key);
+      continue;
+    }
     if (seen.has(pubkey) && kept.has(pubkey)) {
       const to = from + (doc.nodeAt(from)?.nodeSize ?? 0);
       const spaced = /\s$/.test(doc.resolve(from).nodeBefore?.text ?? "");
@@ -285,7 +322,7 @@ export function keptAgentsPlugin(
       const root = ownEdit(transactions);
       const run = root ? keptSelection(old, isAgent) : undefined;
       const kept = run
-        ? run.agents.map(({ pubkey }) => pubkey)
+        ? run.agents.flatMap(({ keys }) => keys)
         : key.getState(state)?.kept;
       if (run && root?.getMeta(deleteMeta) && clears(state.doc, run, isAgent)) {
         const { paragraph } = composerSchema.nodes;

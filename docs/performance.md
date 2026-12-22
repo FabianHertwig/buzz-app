@@ -21,8 +21,8 @@ bin/pnpm perf --scenario channel-open --repeat 5 --cpu 4 --out results.json
 - `--cpu`: Chromium's CPU slowdown factor (1 is unthrottled). It doesn't
   throttle the network, or web workers: work moved to a worker runs at full
   speed, so compare worker timing at `--cpu 1`.
-- `--browser webkit`: only for the `thread-scroll` cases. Everything else is
-  Chromium only.
+- `--browser webkit`: only for the `thread-scroll` and `scroll-emoji` cases.
+  Everything else is Chromium only.
 
 With `PERF_PROFILE=1`, `agent-traffic` also records a CPU profile, and the
 run keeps an unminified bundle with source maps beside it.
@@ -41,6 +41,7 @@ errors before trusting a number.
 | `channel-open-cold-markdown` | The cold case with Markdown-heavy messages |
 | `scroll-short` | 800px upward within the loaded head of a 120-message channel |
 | `scroll-long` | 12,000px upward through 360 fully loaded messages |
+| `scroll-emoji-first`, `-back`, `-again` | 9,600px up through messages of up to 250 custom emoji, each with its own image; back down; and up again |
 | `scroll-paging-fast` | Scrolling to the oldest of 640 messages while older pages arrive after 100ms |
 | `scroll-paging-delayed` | The same with 500ms page delays |
 | `scroll-paging-delayed-short` | The delayed case with one- and two-line messages |
@@ -72,6 +73,8 @@ different numbers of rows run the same case.
 | `scriptMs`, `layoutMs`, `styleMs`, `taskMs` | Chromium's JavaScript, layout, style and main-thread task time |
 | `loafBlockingMs` | Long-animation-frame blocking time, from every frame that overlaps the action |
 | `rafP95GapMs`, `rafMaxGapMs`, `rafGapsOver33`, `rafGapsOver50` | Animation-frame spacing during a scroll gesture |
+| `lateMs` | Time animation frames ran past 17ms, summed over the sample |
+| `unfilledPct`, `lastUnfilledMs` | Custom emoji: share of those in view, sampled each frame, whose image had not loaded, and when the last one was seen |
 | `edgeWaitMs` | Paging time spent held at the top edge, waiting for older history |
 | `domGapFrames` | Thread scroll frames with no loaded reply in view |
 | `idleTaskMsPerSec`, `trafficTaskMsPerSec`, `taskMsPerMessage` (and script, style and layout per message) | Background traffic cost |

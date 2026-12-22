@@ -97,6 +97,9 @@ import type {
 } from "../conversation/contracts";
 import type { UnreadCapability, UnreadSnapshot } from "../relay/unread";
 import { createRelaySession, type RelaySession } from "../relay/session";
+import { mediaUrl } from "../relay/transport";
+import { stubAnimationPlays } from "../profiles/avatar-animation-testing";
+import { readFileSync } from "node:fs";
 import type { TypingEntry } from "../relay/typing";
 import { LinkLabel } from "../../bundled/links/InlineLink";
 import { attestedOwner } from "../agents/owner-attestation";
@@ -231,6 +234,66 @@ it("keeps automatic failure explanations in the incoming agent frame for every r
     expect(caption()).not.toHaveAttribute("data-viewer-message");
   } finally {
     cleanup();
+  }
+});
+
+it("plays an agent's uploaded animation in the profile preview its message avatar opens", async () => {
+  const owner = createRelaySession(null);
+  const community = "https://community.test";
+  const loop = `${community}/media/${"2".repeat(64)}.gif`;
+  const picture = `${community}/media/${"1".repeat(64)}.png#buzz-anim=${encodeURIComponent(loop)}`;
+  const proxied = (url: string) =>
+    `/relay-media?url=${encodeURIComponent(url)}`;
+  const gif = readFileSync("tests/fixtures/attachment-media/animated.gif");
+  const fetcher = vi.fn(async (url: string) =>
+    url === proxied(loop) ? new Response(gif.slice()) : Response.json({}),
+  );
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubGlobal(
+    "Image",
+    class {
+      src = "";
+      decode = () => Promise.resolve();
+      removeAttribute() {}
+    },
+  );
+  const plays = stubAnimationPlays();
+  const showPopover = HTMLElement.prototype.showPopover;
+  HTMLElement.prototype.showPopover = function () {
+    this.style.display = "block";
+  };
+  const authorId = "ab".repeat(32);
+  const view = renderMessage({
+    row: { ...row, authorId },
+    profile: { name: "Mic", picture, isAgent: true },
+    canOpenLink: () => true,
+    session: {
+      ...owner.session,
+      media: (url: string) => mediaUrl(url, proxied, community),
+    },
+  });
+  try {
+    const avatar = screen.getByRole("button", { name: "View Mic profile" });
+    vi.spyOn(avatar, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(100, 100, 40, 40),
+    );
+    // The avatar beside the message stays still.
+    await act(() => new Promise((settled) => setTimeout(settled, 20)));
+    expect(fetcher).not.toHaveBeenCalledWith(proxied(loop), expect.anything());
+    fireEvent.keyDown(document, { key: "Tab" });
+    act(() => avatar.focus());
+    await screen.findByRole("dialog", { name: "Mic profile preview" });
+    await waitFor(() =>
+      expect(
+        document.querySelector("img[data-avatar-animation]"),
+      ).toHaveProperty("src", plays[0]),
+    );
+  } finally {
+    view.unmount();
+    owner.dispose();
+    HTMLElement.prototype.showPopover = showPopover;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   }
 });
 
@@ -7532,8 +7595,12 @@ it.each([
     viewer: undefined,
     label: "Logan’s agent",
   },
-  // The viewer's own agent omits the owner attribution.
-  { case: "viewer's agent", forged: false, viewer: "owner", label: undefined },
+  {
+    case: "viewer's agent",
+    forged: false,
+    viewer: "owner",
+    label: "Your agent",
+  },
   { case: "forged owner", forged: true, viewer: undefined, label: undefined },
 ])(
   "names an agent's owner from its signed profile ($case)",
@@ -7603,18 +7670,9 @@ it.each([
       ];
       if (label) {
         await waitFor(() =>
-          expect(view.container).toHaveTextContent(`Quinn· ${label}`),
+          expect(view.container).toHaveTextContent(`Quinn${label}`),
         );
         expect(read).toHaveBeenCalledWith(...ownerRead);
-      } else if (viewer === "owner") {
-        await expect(verifications.mock.results[0]?.value).resolves.toBe(
-          owner.pubkey,
-        );
-        // Barrier: the owner's name has loaded, so a label would show now.
-        await waitFor(() =>
-          expect(directory.queries.snapshot().has(owner.pubkey)).toBe(true),
-        );
-        expect(view.container).not.toHaveTextContent("agent");
       } else {
         await expect(verifications.mock.results[0]?.value).resolves.toBe(
           undefined,

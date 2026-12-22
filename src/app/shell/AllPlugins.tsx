@@ -17,8 +17,12 @@ import {
   type CSSProperties,
   type KeyboardEvent,
 } from "react";
-import { createPortal } from "react-dom";
-import type { CollisionDetection, DragMoveEvent } from "@dnd-kit/core";
+import { createPortal, flushSync } from "react-dom";
+import type {
+  CollisionDetection,
+  DragMoveEvent,
+  PointerSensorProps,
+} from "@dnd-kit/core";
 import {
   GearIcon,
   GripVerticalIcon,
@@ -59,6 +63,27 @@ export function pluginColumns(count: number) {
     MAX_PLUGIN_COLUMNS,
     Math.floor(count / ALL_PLUGINS_SEARCH_THRESHOLD) + 1,
   );
+}
+
+/** dnd-kit ends a drag on the last move React rendered, which a quick release
+ * outruns. This one renders where the pointer let go first. */
+class ReleasePointerSensor extends PointerSensor {
+  constructor(props: PointerSensorProps) {
+    super({
+      ...props,
+      onStart: (at) => {
+        // A move counts only once the start has rendered.
+        flushSync(() => props.onStart(at));
+        document.addEventListener(
+          "pointerup",
+          ({ clientX: x, clientY: y }) =>
+            flushSync(() => props.onMove({ x, y })),
+          // Capture runs before dnd-kit's own listener ends the drag.
+          { capture: true, once: true },
+        );
+      },
+    });
+  }
 }
 
 const byLabel = (a: AllPluginsEntry, b: AllPluginsEntry) =>
@@ -248,7 +273,7 @@ export function AllPlugins({
     onPinnedOrderChange(pluginIds);
   };
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(ReleasePointerSensor, { activationConstraint: { distance: 4 } }),
   );
   const reorder = (from: string, to: string) => {
     const next = moveKey(pinnedOrder, from, to);
