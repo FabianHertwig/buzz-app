@@ -97,6 +97,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
   Reflect.deleteProperty(navigator, "locks");
 });
+/** A draft as this version saves it for a public channel. */
+const saved = (text: string) => ({
+  ...mentionDraft(text),
+  privateReaders: "public" as const,
+});
+
 function fixture(
   upload?: () => Promise<UploadedAttachment>,
   {
@@ -467,8 +473,8 @@ const draftButton = (text: string) =>
 
 it("sends from the real channel composer and stays on the conversation, then closes to a surviving row", async () => {
   const h = fixture();
-  writeView(h.session.scope, "draft:room", "Ready for launch");
-  writeView(h.session.scope, "draft:other", "Next draft");
+  writeView(h.session.scope, "draft:room", saved("Ready for launch"));
+  writeView(h.session.scope, "draft:other", saved("Next draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", {
@@ -517,7 +523,7 @@ it("opens a verified thread draft with the real reply composer, its channel link
   const h = fixture();
   h.seedSent(true, "room", "Reply with an unloaded parent", 25, "f".repeat(64));
   const key = `draft:room:thread:${h.root.id}`;
-  writeView(h.session.scope, key, "Thread draft");
+  writeView(h.session.scope, key, saved("Thread draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*Thread draft/ }),
@@ -576,7 +582,11 @@ it("opens a verified thread draft with the real reply composer, its channel link
 
 it("names a private channel's thread as thread tabs do", async () => {
   const h = fixture(undefined, { privateRoom: true });
-  writeView(h.session.scope, `draft:room:thread:${h.root.id}`, "Quiet reply");
+  writeView(
+    h.session.scope,
+    `draft:room:thread:${h.root.id}`,
+    saved("Quiet reply"),
+  );
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*Quiet reply/ }),
@@ -595,7 +605,7 @@ it("reopens a saved task draft, edits it, and sends in the task branch", async (
   const task = h.seedSent(true, "room", "Start task");
   const key = `draft:room:thread:${h.root.id}:subthread:${task.id}`;
   const ordinaryKey = `draft:room:thread:${h.root.id}`;
-  writeView(h.session.scope, ordinaryKey, "Ordinary source draft");
+  writeView(h.session.scope, ordinaryKey, saved("Ordinary source draft"));
   const taskView = render(
     <ThreadPanel
       session={h.session}
@@ -700,7 +710,7 @@ it.each([false, true])(
     writeView(
       h.session.scope,
       thread ? `draft:room:thread:${h.root.id}` : "draft:room",
-      "Keep this draft",
+      saved("Keep this draft"),
     );
     h.render();
     fireEvent.click(
@@ -751,8 +761,8 @@ it.each([false, true])(
   async (thread) => {
     const h = fixture();
     const key = thread ? `draft:room:thread:${h.root.id}` : "draft:room";
-    writeView(h.session.scope, key, "Cleanup later");
-    writeView(h.session.scope, "draft:other", "Other draft");
+    writeView(h.session.scope, key, saved("Cleanup later"));
+    writeView(h.session.scope, "draft:other", saved("Other draft"));
     h.render();
     fireEvent.click(
       await screen.findByRole("button", {
@@ -807,8 +817,8 @@ it("keeps the row of a draft written again whose background send is cleaned up b
   });
   const upload = vi.fn(() => gate);
   const h = fixture(upload);
-  writeView(h.session.scope, "draft:room", "First");
-  writeView(h.session.scope, "draft:other", "Other draft");
+  writeView(h.session.scope, "draft:room", saved("First"));
+  writeView(h.session.scope, "draft:other", saved("Other draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*First/ }),
@@ -883,8 +893,8 @@ it("keeps the row of a draft written before the last receipt whose background se
   const upload = vi.fn(() => gate);
   const h = fixture(upload);
   const deliver = h.hold();
-  writeView(h.session.scope, "draft:room", "First");
-  writeView(h.session.scope, "draft:other", "Other draft");
+  writeView(h.session.scope, "draft:room", saved("First"));
+  writeView(h.session.scope, "draft:other", saved("Other draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*First/ }),
@@ -964,8 +974,8 @@ it("retires a background attachment send whose failed cleanup is retried after i
   });
   const upload = vi.fn(() => gate);
   const h = fixture(upload);
-  writeView(h.session.scope, "draft:room", "Attached later");
-  writeView(h.session.scope, "draft:other", "Other draft");
+  writeView(h.session.scope, "draft:room", saved("Attached later"));
+  writeView(h.session.scope, "draft:other", saved("Other draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", {
@@ -1048,7 +1058,7 @@ it("retires a queued Solo send whose failed cleanup is retried after the queue p
       }),
     ),
   );
-  writeView(h.session.scope, "draft:other", "Other draft");
+  writeView(h.session.scope, "draft:other", saved("Other draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*Follow up/ }),
@@ -1106,8 +1116,8 @@ it("retires a queued Solo send whose failed cleanup is retried after the queue p
 it("does not let a late send report into a newer selected draft", async () => {
   const h = fixture();
   const release = h.hold();
-  writeView(h.session.scope, "draft:room", "First draft");
-  writeView(h.session.scope, "draft:other", "Second draft");
+  writeView(h.session.scope, "draft:room", saved("First draft"));
+  writeView(h.session.scope, "draft:other", saved("Second draft"));
   h.render();
   try {
     fireEvent.click(
@@ -1134,7 +1144,7 @@ it("does not let a late send report into a newer selected draft", async () => {
 
 it("keeps an emptied editor and filtered selection open, then closes on Escape with focus restored", async () => {
   const h = fixture();
-  writeView(h.session.scope, "draft:room", "Erase me");
+  writeView(h.session.scope, "draft:room", saved("Erase me"));
   h.render();
   const row = await screen.findByRole("button", {
     name: /Continue draft.*Erase me/,
@@ -1176,7 +1186,7 @@ it("rechecks posting access, preserves the draft, and offers a text copy", async
     configurable: true,
     value: { writeText: copy },
   });
-  writeView(h.session.scope, "draft:room", "Saved after access changes");
+  writeView(h.session.scope, "draft:room", saved("Saved after access changes"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*Saved after/ }),
@@ -1196,8 +1206,8 @@ it("rechecks posting access, preserves the draft, and offers a text copy", async
 
 it("clears an open draft once, retires its preview, and does not recreate it on unmount", async () => {
   const h = fixture();
-  writeView(h.session.scope, "draft:room", "Clear the open draft");
-  writeView(h.session.scope, "draft:other", "Keep this one");
+  writeView(h.session.scope, "draft:room", saved("Clear the open draft"));
+  writeView(h.session.scope, "draft:other", saved("Keep this one"));
   const mounted = h.render();
   fireEvent.click(
     await screen.findByRole("button", {
@@ -1221,7 +1231,7 @@ it("clears an open draft once, retires its preview, and does not recreate it on 
 
 it("respects a consumed Escape and closes the preview when switching to Sent", async () => {
   const h = fixture();
-  writeView(h.session.scope, "draft:room", "Keyboard draft");
+  writeView(h.session.scope, "draft:room", saved("Keyboard draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", {
@@ -1250,8 +1260,8 @@ it("respects a consumed Escape and closes the preview when switching to Sent", a
 it("keeps the row of a new draft written before the last send is delivered", async () => {
   const h = fixture();
   const release = h.hold();
-  writeView(h.session.scope, "draft:room", "First message");
-  writeView(h.session.scope, "draft:other", "Other draft");
+  writeView(h.session.scope, "draft:room", saved("First message"));
+  writeView(h.session.scope, "draft:other", saved("Other draft"));
   h.render();
   try {
     fireEvent.click(
@@ -1304,7 +1314,7 @@ it("confirms a background attachment send whose draft cleanup happens before del
   });
   const upload = vi.fn(() => gate);
   const h = fixture(upload);
-  writeView(h.session.scope, "draft:room", "Attached checklist");
+  writeView(h.session.scope, "draft:room", saved("Attached checklist"));
   h.render();
   try {
     fireEvent.click(
@@ -1355,7 +1365,7 @@ it("confirms a background attachment send whose draft cleanup happens before del
 it("does not steal search focus when a delayed delivery lands", async () => {
   const h = fixture();
   const release = h.hold();
-  writeView(h.session.scope, "draft:room", "Delayed");
+  writeView(h.session.scope, "draft:room", saved("Delayed"));
   h.render();
   const search = screen.getByRole("searchbox");
   try {
@@ -1380,7 +1390,7 @@ it.each([{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }])(
   "keeps the preview open for modified/composing Escape %j",
   async (modifiers) => {
     const h = fixture();
-    writeView(h.session.scope, "draft:room", "Keep typing");
+    writeView(h.session.scope, "draft:room", saved("Keep typing"));
     h.render();
     const row = await screen.findByRole("button", {
       name: /Continue draft.*Keep typing/,
@@ -1417,7 +1427,7 @@ it("dismisses mention suggestions without closing the draft preview", async () =
       component: MentionCompletion,
     },
   ];
-  writeView(h.session.scope, "draft:room", "Hello");
+  writeView(h.session.scope, "draft:room", saved("Hello"));
   h.render({
     tools: none,
     inline: none,
@@ -1555,7 +1565,7 @@ it("opens a joined draft without waiting for a peer roster", async () => {
 
 it("clears the live announcement between two sends from the same open preview", async () => {
   const h = fixture();
-  writeView(h.session.scope, "draft:room", "First");
+  writeView(h.session.scope, "draft:room", saved("First"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*First/ }),
@@ -1600,8 +1610,9 @@ it.each([
   async ({ control, neighbor }) => {
     const h = fixture();
     const release = h.hold();
-    writeView(h.session.scope, "draft:room", "Slow send");
-    if (neighbor) writeView(h.session.scope, "draft:other", "Other draft");
+    writeView(h.session.scope, "draft:room", saved("Slow send"));
+    if (neighbor)
+      writeView(h.session.scope, "draft:other", saved("Other draft"));
     h.render();
     try {
       fireEvent.click(
@@ -1637,8 +1648,8 @@ it.each([
 
 it("closes to a draft written again after a send", async () => {
   const h = fixture();
-  writeView(h.session.scope, "draft:room", "First");
-  writeView(h.session.scope, "draft:other", "Other draft");
+  writeView(h.session.scope, "draft:room", saved("First"));
+  writeView(h.session.scope, "draft:other", saved("Other draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*First/ }),
@@ -1662,8 +1673,8 @@ it("closes to a draft written again after a send", async () => {
 
 it("holds a draft written after a send in place when emptied or its send is rejected", async () => {
   const h = fixture();
-  writeView(h.session.scope, "draft:room", "First");
-  writeView(h.session.scope, "draft:other", "Other draft");
+  writeView(h.session.scope, "draft:room", saved("First"));
+  writeView(h.session.scope, "draft:other", saved("Other draft"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", { name: /Continue draft.*First/ }),
@@ -1719,7 +1730,7 @@ it.each([false, true])(
     const h = fixture();
     const sent = h.seedSent(thread);
     const key = thread ? `draft:room:thread:${h.root.id}` : "draft:room";
-    writeView(h.session.scope, key, "Saved reply");
+    writeView(h.session.scope, key, saved("Saved reply"));
     h.render();
     render(<DraftsSentBadge relay={h.relay} />);
     fireEvent.click(
@@ -1821,7 +1832,7 @@ it("opens a cold sent channel preview with an empty composer and locates the mes
 it("reveals a draft's send to a reader scrolled above the latest message", async () => {
   const h = fixture();
   h.seedHistory(false);
-  writeView(h.session.scope, "draft:room", "Sent from above");
+  writeView(h.session.scope, "draft:room", saved("Sent from above"));
   h.render();
   fireEvent.click(
     await screen.findByRole("button", {
@@ -1913,7 +1924,7 @@ it("returns an older Sent channel window to the head after replying", async () =
   const h = fixture();
   const sent = h.seedSent(false);
   h.seedHistory(false);
-  writeView(h.session.scope, "draft:room", "Reply from old history");
+  writeView(h.session.scope, "draft:room", saved("Reply from old history"));
   h.render();
   fireEvent.click(screen.getByRole("tab", { name: "Sent" }));
   fireEvent.click(
@@ -2198,7 +2209,7 @@ it("keeps a new upload in the composer when the previous text send is delivered"
   );
   const h = fixture(upload);
   const deliver = h.hold();
-  writeView(h.session.scope, "draft:room", "First text send");
+  writeView(h.session.scope, "draft:room", saved("First text send"));
   h.render();
   try {
     fireEvent.click(
