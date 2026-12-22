@@ -532,7 +532,7 @@ for (const placement of ["inline", "side", "dialog"]) {
     page,
     browserName,
   }) => {
-    if (placement === "side")
+    if (placement !== "dialog")
       await page.emulateMedia({ reducedMotion: "no-preference" });
     // Relay URLs need not reveal that the response is animated.
     if (placement === "dialog")
@@ -577,6 +577,16 @@ for (const placement of ["inline", "side", "dialog"]) {
       await expect(
         page.getByRole("tab", { name: "Viewer", exact: true }),
       ).toBeVisible();
+    const sheet = page.locator("[data-details-sheet-surface]");
+    const move = sheet.getByRole("button", { name: "Move to side panel" });
+    const closeSheet = sheet.getByRole("button", {
+      name: "Close",
+      exact: true,
+    });
+    if (placement === "inline") {
+      await expect(move).toBeVisible();
+      await expect(closeSheet).toBeVisible();
+    }
     const originals = () =>
       page.evaluate(
         () =>
@@ -604,6 +614,11 @@ for (const placement of ["inline", "side", "dialog"]) {
       ).toBeVisible();
     }
     const closePhoto = page.getByRole("button", { name: "Close photo" });
+    if (placement === "inline") {
+      await expect(closePhoto).toBeFocused();
+      await expect(move).toBeHidden();
+      await expect(closeSheet).toBeHidden();
+    }
     const closeDialog = page.getByRole("button", {
       name: "Close",
       exact: true,
@@ -620,6 +635,10 @@ for (const placement of ["inline", "side", "dialog"]) {
       await page.keyboard.press("Enter");
     } else await closePhoto.click();
     await expect(enlarge).toBeFocused();
+    if (placement === "inline") {
+      await expect(move).toBeVisible();
+      await expect(closeSheet).toBeVisible();
+    }
     if (placement === "dialog") {
       await closeDialog.click();
       await expect(enlarge).toBeHidden();

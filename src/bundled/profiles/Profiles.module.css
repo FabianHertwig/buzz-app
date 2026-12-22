@@ -134,6 +134,21 @@
 .profileContents[data-photo-instant] > [data-profile-hero] > * {
   transition: none;
 }
+/* Keep the header's space while the enlarged portrait covers its actions. */
+[role="dialog"]:has(.profileContents) > header,
+[data-details-sheet-surface]:has(.profileContents) > div > header {
+  transition:
+    opacity 160ms ease-out,
+    visibility 160ms;
+}
+[role="dialog"]:has(.profileContents[data-photo-open]) > header,
+[data-details-sheet-surface]:has(.profileContents[data-photo-open])
+  > div
+  > header {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
 .photoViewer {
   position: absolute;
   z-index: var(--layer-dialog);
@@ -171,6 +186,8 @@
   right: var(--space-4);
 }
 @media (prefers-reduced-motion: reduce) {
+  [role="dialog"]:has(.profileContents) > header,
+  [data-details-sheet-surface]:has(.profileContents) > div > header,
   .profileContents > *,
   .profileContents > [data-profile-hero] > * {
     transition: none;
