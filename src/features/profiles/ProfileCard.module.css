@@ -33,10 +33,11 @@
   align-items: center;
   gap: var(--space-half);
   min-width: 0;
-  padding: var(--space-1) 0 var(--space-4);
+  /* Every line shares the photo's side gutter, so a long one never reaches
+     the card's edge. */
+  padding: var(--space-1) var(--space-4) var(--space-4);
 }
 .name {
-  padding-inline: var(--space-3);
   display: flex;
   align-items: center;
   justify-content: center;
