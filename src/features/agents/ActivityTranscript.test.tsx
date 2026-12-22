@@ -1353,3 +1353,48 @@ it("shows an over-budget agent reply as its exact source instead of Markdown", a
   expect(reply?.textContent).toBe(body);
   expect(container.querySelector("table")).toBeNull();
 });
+
+it("labels write diffs neutrally and omits phantom added lines on pure deletions", async () => {
+  const at = Date.UTC(2026, 9, 20, 20, 1, 28);
+  const { container } = render(
+    <ActivityTranscript
+      transcript={{
+        turns: [
+          {
+            turnId: "t-diff",
+            startedAt: at,
+            endedAt: at + 1000,
+            threadRootId: null,
+            config: [],
+            items: [
+              {
+                id: "w1",
+                toolCallId: "w1",
+                at: at + 100,
+                type: "tool",
+                title: "Write src/a.ts",
+                kind: "edit",
+                status: "completed",
+                input: "{}",
+                output: "",
+                paths: ["src/a.ts"],
+                diffs: [
+                  { path: "src/a.ts", newText: "hello\n" },
+                  { path: "src/b.ts", oldText: "drop me\n", newText: "" },
+                ],
+                truncated: false,
+              },
+            ],
+          } as never,
+        ],
+      }}
+      agentName="Sol"
+      state={() => "ended"}
+    />,
+  );
+  await userEvent.click(screen.getByText("Write src/a.ts"));
+  expect(screen.getByText("Wrote src/a.ts")).toBeVisible();
+  expect(screen.getByText("Changed src/b.ts")).toBeVisible();
+  const secondDiff = container.querySelectorAll("figure")[1];
+  expect(secondDiff?.querySelector("pre")?.textContent).toBe("- drop me\n");
+});

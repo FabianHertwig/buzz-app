@@ -879,7 +879,8 @@ function Reply({ text }: { text: string }) {
 }
 
 /** A file's lines; a final newline does not start another line. */
-const lines = (text: string) => text.replace(/\n$/, "").split("\n");
+const lines = (text: string) =>
+  text === "" ? [] : text.replace(/\n$/, "").split("\n");
 /** One hunk between the unchanged leading and trailing lines. */
 function Diff({ diff }: { diff: ToolDiff }) {
   const before = diff.oldText === undefined ? [] : lines(diff.oldText);
@@ -903,7 +904,7 @@ function Diff({ diff }: { diff: ToolDiff }) {
   return (
     <figure className={styles.diff}>
       <figcaption className="text-body text-secondary">
-        {diff.oldText === undefined ? "New file" : "Changed"} {diff.path}
+        {diff.oldText === undefined ? "Wrote" : "Changed"} {diff.path}
       </figcaption>
       <pre className={styles.pre}>
         {removed.map((text, index) => (
