@@ -14,9 +14,10 @@ export type TourDeclaration = {
   /** Higher goes first among Buzz's own tours, or among other plugins'.
    * 0 by default. */
   priority?: number | undefined;
-  /** The last day it can start showing, as a local `YYYY-MM-DD` date. One
-   * already showing stays until it's answered or withdrawn. It isn't marked
-   * seen, so a later date brings it back. Without one it never expires. */
+  /** The last day it can be given a turn, as a local `YYYY-MM-DD` date. One
+   * with its turn keeps it past that day until it's answered or withdrawn,
+   * even if something covers it as the day ends. It isn't marked seen, so a
+   * later date brings it back. Without one it never expires. */
   lastDay?: string | undefined;
   /** For one that explains what the person just did, so waiting would lose the
    * moment: it shows as soon as it asks, if it's due. It neither needs nor
@@ -225,7 +226,8 @@ export class ToursService extends Service implements Tours {
     return (
       !!tour &&
       this.seen.has(key) === false &&
-      // One that's showing isn't taken away. Once withdrawn, it's over.
+      // One with its turn keeps it, even if something covers it. Once
+      // withdrawn, it's over.
       (!tour.lastDay ||
         this.turn === key ||
         this.open === key ||
