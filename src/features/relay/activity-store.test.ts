@@ -545,7 +545,7 @@ test("a corrupt saved list starts empty and reads page one", async () => {
   const store = createTestStore({
     host: relay.host,
     storage: memoryStorage({
-      v: 1,
+      v: 2,
       marker: "1.0",
       rows: [{ kind: "channel" }],
     }),
@@ -555,6 +555,50 @@ test("a corrupt saved list starts empty and reads page one", async () => {
   expect(relay.reads().map((request) => request.path)).toEqual([
     "/me/activity?limit=500",
   ]);
+});
+
+test("a rule change keeps saved activity until a full refresh succeeds", async () => {
+  vi.useFakeTimers();
+  const relay = scriptedRelay();
+  const saved = {
+    v: 1,
+    marker: "100.5",
+    rows: [conversationRow(CHANNEL)],
+    totals: totals({ channel: 1 }),
+  };
+  const storage = memoryStorage(saved);
+  const store = createTestStore({ host: relay.host, storage });
+  expect(store.snapshot().rows.size).toBe(1);
+  expect(store.isRefreshed).toBe(false);
+
+  relay.read({}, { status: 429, headers: { "retry-after": "30" } });
+  await store.sync();
+  expect(store.snapshot().status).toBe("stale");
+  expect(store.snapshot().totals).toEqual(saved.totals);
+  expect(store.isRefreshed).toBe(false);
+  expect(storage.value).toEqual(saved);
+
+  relay.read(firstPage([], { marker: "101.0", totals: totals() }));
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(relay.reads().map((request) => request.path)).toEqual([
+    "/me/activity?limit=500",
+    "/me/activity?limit=500",
+  ]);
+  expect(store.isRefreshed).toBe(true);
+  expect(storage.value).toMatchObject({ v: 2, marker: "101.0", rows: [] });
+});
+
+test("a failed upgrade refresh keeps a known zero count stale", async () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage({
+    v: 1,
+    marker: "100.5",
+    rows: [],
+    totals: totals(),
+  });
+  const store = createTestStore({ host: relay.host, storage });
+  await store.sync();
+  expect(store.snapshot()).toMatchObject({ status: "stale", totals: totals() });
 });
 
 const stubStorage = (values: Map<string, string>) =>
@@ -571,7 +615,7 @@ test("Clear cache and a partition erase forget the saved list", async () => {
   const storage = browserActivityStorage(relayPartition(origin, ME));
   const save = () =>
     storage.save({
-      v: 1,
+      v: 2,
       marker: "100.5",
       rows: [conversationRow(CHANNEL)],
       totals: totals({ channel: 1 }),
@@ -2435,7 +2479,7 @@ function stubIndexedDb() {
 }
 
 const legacyList = {
-  v: 1,
+  v: 2,
   marker: "100.5",
   rows: [conversationRow(CHANNEL)],
   totals: totals({ channel: 1 }),
@@ -2557,7 +2601,7 @@ test("a failed IndexedDB open keeps the legacy list and retries, and a purge rem
   ls.set(
     `buzz-activity-v2:${scope}`,
     JSON.stringify({
-      v: 1,
+      v: 2,
       marker: "100.5",
       rows: [conversationRow(CHANNEL, { unread: true })],
       totals: totals({ channel: 1 }),

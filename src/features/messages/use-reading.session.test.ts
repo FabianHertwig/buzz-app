@@ -88,7 +88,7 @@ async function setup(
         activityMode: "on" as const,
         activityStorage: memoryStorage(
           {
-            v: 1,
+            v: 2,
             marker: "100.5",
             rows: [conversationRow("room", { unread: true })],
             totals: totals({ channel: 1 }),
