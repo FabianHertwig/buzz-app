@@ -21,6 +21,8 @@ import type { TimelineRow } from "./membership-rows";
 import type { RelaySession } from "../relay/session";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { Tooltip } from "../../shared/design-system/ui/Tooltip";
+import { useThreadUnread } from "./use-thread-unread";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { avatarMedia } from "../../shared/avatar-source";
 import { formatTime } from "../../shared/datetime";
@@ -377,6 +379,69 @@ function combinedNotice(memberships: readonly TimelineRow[]) {
   };
 }
 
+/** Only mounted inside the open preview. Keep the same button focused as
+ * replies arrive or another view reads the thread. */
+function PreviewRow({
+  row,
+  unread,
+  children,
+  ...props
+}: {
+  row: ChannelMessage;
+  unread: RelaySession["unread"] | undefined;
+  children: ReactNode;
+  ref?: React.Ref<HTMLButtonElement> | undefined;
+  tabIndex?: number | undefined;
+  "aria-label": string;
+  onClick(): void;
+}) {
+  // Local titles without an event ID have no thread read target yet.
+  const thread = useThreadUnread(
+    /^[0-9a-f]{64}$/.test(row.id) ? unread : undefined,
+    row.channelId,
+    row.id,
+  );
+  const [hintOpen, setHintOpen] = useState(false);
+  // Even fresh thread evidence can be partial.
+  const description = thread?.observedCount
+    ? `${thread.observedCount}+ unread${thread.freshness === "stale" ? " (may be out of date)" : ""}`
+    : thread?.manual === "local-only"
+      ? "Thread marked unread on this device only"
+      : thread?.manual === "remote"
+        ? "Thread marked unread"
+        : undefined;
+  const button = (
+    <SurfaceButton
+      {...props}
+      type="button"
+      className={styles.previewRow}
+      aria-description={description}
+    >
+      {children}
+      {unread && (
+        <span
+          className={styles.previewDot}
+          aria-hidden="true"
+          data-unread={description ? "" : undefined}
+        />
+      )}
+      <span className={styles.previewTime}>{formatTime(row.createdAt)}</span>
+    </SurfaceButton>
+  );
+  return unread ? (
+    <Tooltip
+      content={description}
+      open={!!description && hintOpen}
+      onOpenChange={setHintOpen}
+      disableHoverablePopup
+    >
+      {button}
+    </Tooltip>
+  ) : (
+    button
+  );
+}
+
 export function GutterMarkRun({
   run: { gutter: rows, items, memberships },
   renderMembership,
@@ -457,6 +522,8 @@ export function GutterMarkRun({
   const dismissedHover = useRef<AbortController | undefined>(undefined);
   const trayId = useId();
   const opener = useRef<HTMLButtonElement>(null);
+  const leftPreviewRef = useRef<HTMLButtonElement>(null);
+  const rightPreviewRef = useRef<HTMLButtonElement>(null);
   const leftMarkRef = useRef<HTMLButtonElement>(null);
   const rightMarkRef = useRef<HTMLButtonElement>(null);
   const hoveredMarks = useRef<{ left: boolean; right: boolean }>({
@@ -1131,12 +1198,21 @@ export function GutterMarkRun({
         const singleChat = singleRelay ? relayChatLabel(item) : undefined;
         const activeArrival =
           !expanded && activeArrivalSide === side ? arrival?.active : undefined;
+        const previewRef = items.some(
+          (row) => !isVerifiedRelay(row) && !minimized?.has(row.id),
+        )
+          ? side === "left"
+            ? leftPreviewRef
+            : rightPreviewRef
+          : undefined;
         const markRef = side === "left" ? leftMarkRef : rightMarkRef;
         return (
           <PreviewCard
             key={side}
             className={styles.preview}
-            pointerActions
+            {...(previewRef
+              ? { actionRef: previewRef }
+              : { pointerActions: true })}
             aria-label={
               items.length === 1
                 ? singleRelay || single
@@ -1260,18 +1336,19 @@ export function GutterMarkRun({
               </SurfaceButton>
             }
           >
-            {items.map((row) => {
+            {items.map((row, index) => {
               const mark = matchingGutterMark(contributions, row);
               const inline = minimized?.get(row.id);
               const renderer = inline?.renderer;
               const relayed = isVerifiedRelay(row);
               const chatLabel = relayChatLabel(row);
               return (
-                <SurfaceButton
+                <PreviewRow
                   key={row.id}
-                  type="button"
-                  tabIndex={-1}
-                  className={styles.previewRow}
+                  row={row}
+                  ref={index === 0 ? previewRef : undefined}
+                  unread={relayed || inline ? undefined : session.unread}
+                  tabIndex={previewRef ? 0 : -1}
                   aria-label={gutterPreviewLabel({
                     inline: !!inline,
                     relayed,
@@ -1313,10 +1390,7 @@ export function GutterMarkRun({
                     </span>
                   )}
                   <span className={styles.previewTitle}>{title(row)}</span>
-                  <span className={styles.previewTime}>
-                    {formatTime(row.createdAt)}
-                  </span>
-                </SurfaceButton>
+                </PreviewRow>
               );
             })}
           </PreviewCard>

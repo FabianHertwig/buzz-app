@@ -62,7 +62,8 @@
 .face + .face {
   margin-left: calc(-1 * var(--space-2));
 }
-.mark:hover .face + .face {
+/* Keep the anchor steady as the pointer crosses into the preview. */
+.mark:is(:hover, [data-popup-open]) .face + .face {
   margin-left: calc(-1 * var(--space-1));
 }
 .badge {
@@ -238,10 +239,20 @@
   color: var(--text-subtle);
 }
 .previewTitle {
+  text-align: start;
   flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.previewDot {
+  flex: none;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+}
+.previewDot[data-unread] {
+  background: var(--text-standard);
 }
 .previewTime {
   @apply text-caption;

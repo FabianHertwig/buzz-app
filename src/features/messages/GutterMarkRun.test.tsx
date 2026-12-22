@@ -181,12 +181,38 @@ it("keeps the matching mark stable across reactivation and falls back after refu
   }
 });
 
-it("shows one face per author, counts the threads without one, and opens rows and titles through the mark", async () => {
+it("groups threads by author, previews unread replies and opens rows and titles through the mark", async () => {
   const showPopover = HTMLElement.prototype.showPopover;
   HTMLElement.prototype.showPopover = function () {
     this.style.display = "block";
   };
   const owner = createRelaySession(null);
+  const target = {
+    kind: "thread" as const,
+    channelId: row.channelId,
+    rootId: "a".repeat(64),
+  };
+  let snapshot = {
+    ...owner.session.unread.snapshot(target),
+    coverage: "observed" as const,
+    freshness: "observed" as const,
+    observedCount: 2,
+  };
+  const listeners = new Set<() => void>();
+  const session: typeof owner.session = {
+    ...owner.session,
+    unread: {
+      ...owner.session.unread,
+      snapshot: (key) =>
+        key.kind === "thread" && key.rootId === target.rootId
+          ? snapshot
+          : owner.session.unread.snapshot(key),
+      subscribe: (_target, listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+  };
   const open = vi.fn((_message: ChannelMessage) => true);
   const fallback = vi.fn();
   const entries: readonly Contribution<GutterMark>[] = [
@@ -214,7 +240,7 @@ it("shows one face per author, counts the threads without one, and opens rows an
         <GutterMarkRun
           run={runFor(rows)}
           renderMembership={(entry) => entry.content}
-          session={owner.session}
+          session={session}
           profiles={
             new Map([
               ["avery", { name: "Avery" }],
@@ -262,7 +288,7 @@ it("shows one face per author, counts the threads without one, and opens rows an
     expect(shown()).toEqual({ faces: 2, chip: undefined });
 
     const rows = [
-      thread("a", "avery"),
+      { ...thread("a", "avery"), id: target.rootId },
       {
         ...row,
         id: "notice",
@@ -277,12 +303,24 @@ it("shows one face per author, counts the threads without one, and opens rows an
     ];
     result.rerender(view(rows));
     const user = userEvent.setup();
-    await user.hover(screen.getByRole("button", { name: "2 updates" }));
+    const trigger = screen.getByRole("button", { name: "2 updates" });
+    await user.tab();
+    expect(trigger).toHaveFocus();
     expect(screen.getByText("Casey joined")).toBeVisible();
     // A row the mark opens is named for its destination.
     const hoverRow = (name: string) => screen.findByRole("button", { name });
     const preview = await hoverRow("Review: Thread a by Avery");
     expect(screen.getAllByText("Casey joined")).toHaveLength(1);
+    expect(preview).toHaveAccessibleDescription(/2\+ unread/i);
+    await user.tab();
+    expect(preview).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(/2\+ unread/i);
+    act(() => {
+      snapshot = { ...snapshot, observedCount: 0 };
+      for (const listener of listeners) listener();
+    });
+    expect(preview).not.toHaveAccessibleDescription();
+    expect(preview).toHaveFocus();
     await user.click(preview);
     expect(open).toHaveBeenLastCalledWith(rows[0]);
     expect(fallback).not.toHaveBeenCalled();
@@ -295,7 +333,7 @@ it("shows one face per author, counts the threads without one, and opens rows an
       open.mockImplementationOnce(refuse);
       await user.hover(screen.getByRole("button", { name: "2 updates" }));
       await user.click(await hoverRow("Review: Thread a by Avery"));
-      expect(fallback).toHaveBeenLastCalledWith("a", "a");
+      expect(fallback).toHaveBeenLastCalledWith(target.rootId, target.rootId);
     }
     fallback.mockClear();
     open.mockClear();
@@ -311,7 +349,7 @@ it("shows one face per author, counts the threads without one, and opens rows an
     expect(fallback).not.toHaveBeenCalled();
     open.mockReturnValueOnce(false);
     await user.click(screen.getByRole("button", { name: "Title Thread a" }));
-    expect(fallback).toHaveBeenLastCalledWith("a", "a");
+    expect(fallback).toHaveBeenLastCalledWith(target.rootId, target.rootId);
     open.mockClear();
     await user.click(
       screen.getByRole("button", { name: "Title Thread unmatched" }),
