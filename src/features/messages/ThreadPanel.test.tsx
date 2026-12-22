@@ -4931,6 +4931,26 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
     expect(mark).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Relayed parent with child")).toBeVisible();
 
+    // Closing the tray can leave a scrollable thread at the bottom without
+    // another scroll event before the next delivery.
+    expect(h.element.scrollTop).toBeGreaterThan(0);
+    expect(h.element.scrollTop + h.element.clientHeight).toBe(
+      h.element.scrollHeight,
+    );
+    const afterClose = {
+      ...topRelay2,
+      id: "8".repeat(64),
+      createdAt: 5,
+      content: "Report after closing",
+    };
+    h.snapshot.replies = [...h.snapshot.replies, afterClose];
+    h.render(false, afterClose);
+    expect(
+      screen.getByRole("button", {
+        name: /Show message: .*Report after closing/,
+      }),
+    ).toBeVisible();
+
     h.scroll(1000);
     const whileReading = {
       ...topRelay2,

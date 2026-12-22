@@ -1795,10 +1795,10 @@ function ThreadMessages({
       snapshot.readKind === "older" && snapshot.status === "loading",
     detached: false,
     scrollerRef: scroller,
-    // A short thread can stop following on a tray toggle with no room to scroll.
+    // Closing a tray can leave the reader at the bottom without restoring follow.
     isAtBottom: () =>
       controller.positioned &&
-      (controller.following || controller.naturalMaxScroll <= 0),
+      (controller.following || controller.nearBottom()),
     viewer: session.viewer,
     compact: density === "compact",
     expandedIds: expandedActivity,
