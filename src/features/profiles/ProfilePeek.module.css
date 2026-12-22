@@ -34,20 +34,29 @@
   pointer-events: none;
   mask-image: linear-gradient(black, transparent);
 }
+.status:empty {
+  display: none;
+}
+.status,
 .artwork {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
+  gap: var(--space-4);
   padding: var(--space-4) var(--space-4) var(--space-1);
 }
+.status {
+  padding-bottom: 0;
+}
 .portrait {
-  width: calc(var(--space-6) * 4);
-  height: calc(var(--space-6) * 4);
+  width: calc(var(--space-6) * 4 - var(--space-2));
+  height: calc(var(--space-6) * 4 - var(--space-2));
 }
 .identity {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--space-half);
+  gap: var(--space-1);
   min-width: 0;
   padding: var(--space-1) 0 var(--space-4);
 }
@@ -88,69 +97,17 @@
   background: var(--surface-panel);
 }
 
-.actionContent {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
-}
-.actionContent > svg {
-  flex: none;
-}
-.actionText {
-  max-width: 0;
-  overflow: hidden;
-  opacity: 0;
-  white-space: nowrap;
-}
-.actions:has(> button:focus-visible) > button:not(:focus-visible) {
-  flex-grow: 0;
-}
-.actions > button:focus-visible {
-  flex-grow: 1;
-}
-.actions > button:focus-visible .actionText {
-  max-width: 6rem;
-  margin-inline-start: var(--space-2);
-  opacity: 1;
-}
-@media (hover: hover) and (pointer: fine) {
-  .actions:not(:has(> button:focus-visible)) > button {
-    transition:
-      flex-grow var(--duration-settle) var(--easing-enter),
-      background-color var(--duration-state) var(--easing-state),
-      color var(--duration-state) var(--easing-state);
-  }
-  .actions:not(:has(> button:focus-visible)) .actionText {
-    transition:
-      max-width var(--duration-settle) var(--easing-enter),
-      margin-inline-start var(--duration-settle) var(--easing-enter),
-      opacity var(--duration-state) var(--easing-state);
-  }
-  /* Hold the action through the gap; moving edges must not clear hover. */
-  .actions:not(:has(> button:focus-visible))[data-hovered-action] > button {
-    flex-grow: 0;
-  }
-  .actions:not(:has(> button:focus-visible))[data-hovered-action="profile"]
-    > [data-profile-action="profile"],
-  .actions:not(:has(> button:focus-visible))[data-hovered-action="message"]
-    > [data-profile-action="message"] {
-    flex-grow: 1;
-  }
-  .actions:not(:has(> button:focus-visible))[data-hovered-action="profile"]
-    [data-profile-action="profile"]
-    .actionText,
-  .actions:not(:has(> button:focus-visible))[data-hovered-action="message"]
-    [data-profile-action="message"]
-    .actionText {
-    max-width: 6rem;
-    margin-inline-start: var(--space-2);
-    opacity: 1;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .actions:not(:has(> button:focus-visible)) > button,
-  .actions:not(:has(> button:focus-visible)) .actionText {
-    transition: none;
-  }
+.openProfile {
+  display: block;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+  /* The lockup clips the shared ring outside the portrait button. */
+  outline-offset: -2px;
 }

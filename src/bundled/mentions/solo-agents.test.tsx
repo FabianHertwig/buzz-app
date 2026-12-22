@@ -1972,8 +1972,8 @@ it("prioritizes the viewer-owned namesake in both menus and selects the exact ow
       ({ id, agent, detail }) => [id, agent, detail],
     ),
   ).toEqual([
-    [mine, true, undefined],
-    [test.key, true, "Managed by Wes"],
+    [mine, true, "Your agent"],
+    [test.key, true, "Wes’s agent"],
   ]);
   completion.unmount();
   const select = vi.fn(() => true);
@@ -1989,11 +1989,13 @@ it("prioritizes the viewer-owned namesake in both menus and selects the exact ow
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Mention a member" }));
   await user.type(screen.getByRole("searchbox"), "hon");
-  // Someone else's agent also says who manages it; your own does not.
+  // Each agent says whose it is: yours, or the owner's name.
   const wes = await screen.findByRole("button", {
-    name: rowName("Wes’s Honey", "Managed by Wes"),
+    name: rowName("Wes’s Honey", "Wes’s agent"),
   });
-  const own = screen.getByRole("button", { name: rowName("Honey") });
+  const own = screen.getByRole("button", {
+    name: rowName("Honey", "Your agent"),
+  });
   expect(
     own.compareDocumentPosition(wes) & Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
@@ -2113,7 +2115,7 @@ it("names a manager only once ownership is attested and the owner has a real nam
   expect(
     await screen.findByRole("button", { name: rowName("Honey") }),
   ).toBeVisible();
-  expect(screen.queryByText(/Managed by/)).toBeNull();
+  expect(screen.queryByText(/’s agent/)).toBeNull();
   // Attestation settles later and notifies without a new profile snapshot.
   act(() => {
     attested.set(test.key, owner);
@@ -2121,11 +2123,11 @@ it("names a manager only once ownership is attested and the owner has a real nam
     for (const listener of listeners) listener();
   });
   expect(
-    screen.getByRole("button", { name: rowName("Honey", "Managed by Wes") }),
+    screen.getByRole("button", { name: rowName("Honey", "Wes’s agent") }),
   ).toBeVisible();
   // An owner without a name never shows a key fragment instead.
   expect(screen.getByRole("button", { name: rowName("Bee") })).toBeVisible();
-  expect(screen.queryByText(/Managed by 3/)).toBeNull();
+  expect(screen.queryByText(/^3.*’s agent/)).toBeNull();
   view.unmount();
   test.library.dispose();
 });

@@ -66,6 +66,11 @@ export function sameMessageRow(left: ChannelMessage, right: ChannelMessage) {
     sameArray(left.mentions, right.mentions) &&
     sameArray(left.mentionReferences ?? [], right.mentionReferences ?? []) &&
     sameArray(
+      left.teamMentions ?? [],
+      right.teamMentions ?? [],
+      (a, b) => a.name === b.name && sameArray(a.members, b.members),
+    ) &&
+    sameArray(
       left.attachments,
       right.attachments,
       (a, b) =>

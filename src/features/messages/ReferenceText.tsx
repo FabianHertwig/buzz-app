@@ -2,7 +2,13 @@ import { isStableArray, publishStable } from "../../shared/freeze-array.ts";
 import { channelAt } from "../relay/list-index";
 import { checkedHandle } from "./profile-mentions";
 import { useChannelIdentityNames } from "../identity-names/react";
-import { Fragment, useMemo, useSyncExternalStore, type ReactNode } from "react";
+import {
+  Fragment,
+  useMemo,
+  useSyncExternalStore,
+  type ComponentPropsWithRef,
+  type ReactNode,
+} from "react";
 import { AtIcon, RobotIcon } from "../../shared/design-system/icons/index";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -179,6 +185,45 @@ export function ProfileMention({
     >
       <MentionLabel agent={agent} label={label} avatar={avatar} />
     </Mention>
+  );
+}
+/** A tagged team's chip, as messages show it: the team's name as sent, with
+ * an agent mention's look. It stands for its members' names in the text;
+ * `copied` is what a copy of it keeps of them, and `unnotified` the ones a
+ * copy must not notify either. A button with no action of its own, so a peek
+ * can take it as its trigger: extra props and `ref` go to the button. Inert
+ * previews draw a span. A `reference` is a team whose message notified none of its members. */
+export function TeamMentionChip({
+  name,
+  copied,
+  unnotified,
+  reference = false,
+  interactive = true,
+  ...rest
+}: {
+  name: string;
+  copied: string;
+  unnotified: readonly string[];
+  reference?: boolean;
+  interactive?: boolean;
+} & Omit<ComponentPropsWithRef<"button">, "children">) {
+  const chip = {
+    className: styles.link,
+    "data-mention-kind": "agent",
+    "data-buzz-team": copied,
+    "data-team-unnotified": unnotified.join(" ") || undefined,
+    "data-mention-reference": reference ? "" : undefined,
+    title: reference ? `${name} wasn't notified` : undefined,
+    // Selection copy reads the label as the text it shows.
+    "data-mention-name": name,
+  };
+  const label = <MentionLabel agent label={name} />;
+  return interactive ? (
+    <button type="button" aria-label={`Team ${name}`} {...rest} {...chip}>
+      {label}
+    </button>
+  ) : (
+    <span {...chip}>{label}</span>
   );
 }
 /** The only channel fields a reference may read; the rest can be out of date. */

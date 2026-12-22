@@ -877,12 +877,15 @@ function ChannelWorkspace({
       ? joinedVisit
       : undefined;
   if (removed && !removed.shown) setJoinedVisit({ ...removed, shown: true });
-  // Sidebar routing can update the same mounted page. Keep its saved default
-  // aligned with the resolved conversation, not only page-local clicks.
+  // A routed switch also changes the fallback for an unaddressed visit.
+  // Remember it alongside the joined visit so an effect doesn't render the
+  // whole workspace again after the switch.
+  const routedId =
+    navigation?.target.kind === "conversation" ? current?.id : undefined;
+  if (routedId && selected !== routedId) setSelected(routedId);
   useEffect(() => {
-    if (navigation?.target.kind !== "conversation" || !current) return;
-    setSelected(current.id);
-    writeView(scope, "selected-channel", current.id);
+    if (navigation?.target.kind === "conversation" && current)
+      writeView(scope, "selected-channel", current.id);
   }, [navigation?.target, current, scope]);
   useEffect(() => {
     if (!joiningChannel || !current) return;
@@ -2329,7 +2332,16 @@ function ChannelWorkspace({
         );
         const entry = origin && panelBeside(origin, currentId);
         if (entry && historyPanel(entry)) {
-          open(entry, false, detailSource ? "side" : undefined);
+          // A local push has already retained its parent. Applying the routed
+          // visit must select that tab without replacing its siblings again.
+          const alreadyOpen = tabState
+            .getEntries()
+            .some(
+              (item) =>
+                item.target === entry.target &&
+                panelTabId(item) === panelTabId(entry),
+            );
+          open(entry, alreadyOpen, detailSource ? "side" : undefined);
           if (detailSource && !detailReply) tabState.selectMain(undefined);
           // The panel's tab is open again; the layer's view stays in front.
           if (over) tabState.selectThread(over.channelId, over.rootId);
@@ -2401,6 +2413,7 @@ function ChannelWorkspace({
     routedThread,
     detailReply,
     detailSource,
+    tabState.getEntries,
     tabState.enterVisit,
     tabState.selectThread,
     tabState.select,

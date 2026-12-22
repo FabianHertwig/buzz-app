@@ -33,8 +33,8 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
-import type { NavigationToolbar } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, ComposerRecipientSet, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { NavigationToolbar, MinimizationPolicy, MinimizedMessageContext, MinimizedMessagePresentation } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -108,12 +108,37 @@ export function apply(ctx: Context) {
   // @ts-expect-error Older hosts may not support gutter contributions.
   ctx.conversation.registerGutterMark({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
   ctx.conversation.registerGutterMark?.({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
+  const supported: true | undefined = ctx.conversation.minimizedMessages;
+  const minimized: MinimizedMessagePresentation = {
+    eligible: (message, context: MinimizedMessageContext) => !!(message.threadTitle || context.threadRoot?.threadTitle),
+    title: message => message.content,
+    badge: ({ message }) => createElement("span", null, message.replyCount),
+    open: message => !!message.edited,
+    subscribe: () => () => {},
+  };
+  if (supported) ctx.conversation.registerMessage({ id: "status", title: "Status", matches: () => true, minimized, component: () => null });
+  const minimization: MinimizationPolicy = {
+    id: "highlight", keepExpanded: ({ viewer, message, layout }) => viewer === message.authorId && layout === "timeline",
+    subscribe: () => () => {},
+  };
+  // @ts-expect-error Older hosts omit minimization policies.
+  ctx.conversation.registerMinimizationPolicy(minimization);
+  ctx.conversation.registerMinimizationPolicy?.(minimization);
+  ctx.conversation.registerGutterMark?.({ id: "count", title: "Count", matches: () => true, badge: ({ message }) => createElement("span", null, message?.replyCount) });
   const gate: SendGate = { id: "later", hold: (message: OutgoingMessage) => message.text === "Later" };
   ctx.conversation.registerSendGate(gate);
   const detailsPolicy: DetailsPolicy = { id: "solo", title: "Solo", opensByDefault: (_message, context: DetailsPolicyContext) => { const kind: ConversationKind | undefined = context.conversationKind; return kind === "solo" && !context.isLatest ? true : undefined; } };
   ctx.conversation.registerDetailsPolicy(detailsPolicy);
   const composerDefault: ComposerDefault = { id: "owner", recipient: (channelId: string) => (channelId === "record" ? "a".repeat(64) : undefined), subscribe: () => () => {} };
   ctx.conversation.registerComposerDefault(composerDefault);
+  if (ctx.conversation.composerRecipientSets === true) {
+    ctx.conversation.registerComposerDefault({ id: "contacts", recipient: () => ["a".repeat(64)], subscribe: () => () => {} });
+    ctx.conversation.registerComposerDefault({ id: "handoff", recipient: () => ({ source: "latest-message" }), subscribe: () => () => {} });
+  }
+  if (ctx.conversation.workspaceSlots?.composerRecipientSets === true) {
+    const workspaceDefault: ComposerRecipientSet = { source: "latest-message" };
+    void workspaceDefault;
+  }
   const held: OutgoingMessage = { channelId: "record", text: "Later", recipients: [], references: [], attachments: [], picks: {} };
   const sent: Promise<string> = ctx.conversation.publish(ctx.relay.snapshot().session, held);
   void sent;

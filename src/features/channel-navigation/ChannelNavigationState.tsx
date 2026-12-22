@@ -601,10 +601,11 @@ export function ChannelNavigationProvider({
                   consistency: "strong",
                 });
                 // Hide's effect is DM visibility, which the list does not read.
+                // Trailing: a pending writer read may predate the Hide.
                 if (failure.action === "hide")
                   void connection.session.channelLifecycle.refreshVisibility(
                     undefined,
-                    { consistency: "strong" },
+                    { consistency: "strong", trailing: true },
                   );
                 // Removing the toast drops its focus. Return it to the failed
                 // action unless the person is already elsewhere; Settings

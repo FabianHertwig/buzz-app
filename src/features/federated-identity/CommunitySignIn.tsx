@@ -165,6 +165,8 @@ export function useExplainedRefusal(
 export function issuerMayAnswerAgain(error: string | undefined) {
   return (
     !!error &&
+    // A recent sign-in fixes this one, not asking again.
+    error !== "fresh-authentication-required" &&
     (ISSUER_REFUSALS.has(error) ||
       error === "clock-skew" ||
       /authorization[-_]denied|binding[-_]mismatch/.test(error))
@@ -317,6 +319,23 @@ function Explanation({
         then try again.
       </p>
     );
+  // The server wants a recent sign-in, which asking again can't give it. The
+  // session stays usable meanwhile, so a held one is renewed in place (no
+  // sign-out): canceling leaves this server's other communities signed in.
+  if (refusal === "fresh-authentication-required" && state.authority)
+    return (
+      <>
+        <p role="alert" className="text-body-sm text-danger">
+          {`${serverName(state.authority)} needs you to sign in again to continue.`}
+        </p>
+        <SignInButton
+          identity={identity}
+          state={state}
+          retry={retry}
+          renew={state.status === "signed-in"}
+        />
+      </>
+    );
   if (ISSUER_REFUSALS.has(refusal))
     return (
       <p role="alert" className="text-body-sm text-danger">
@@ -343,24 +362,38 @@ function SignInButton({
   identity,
   state,
   retry,
+  renew = false,
 }: {
   identity: FederatedIdentity;
   state: SessionSnapshot;
   retry: () => void;
+  /** Sign in again over the held session (`forceLogin`), which native keeps
+   * until a new one is installed. A canceled renewal still answers
+   * signed-in, so only a new revision retries. */
+  renew?: boolean;
 }) {
   const [failure, setFailure] = useState("");
   if (!state.authority) return null;
   const server = serverName(state.authority);
+  // A renewal keeps `signed-in` while the browser is open; it cancels like a
+  // sign-in, and canceling keeps the held session.
+  const pending = state.status === "signing-in" || state.renewing === true;
   return (
     <>
       <Button
         onClick={() => {
           setFailure("");
-          const operation =
-            state.status === "signing-in"
-              ? identity.cancelSignIn()
-              : identity.signIn().then((next) => {
-                  if (next.status === "signed-in") retry();
+          const before = state.revision;
+          const operation = pending
+            ? identity.cancelSignIn()
+            : identity
+                .signIn(renew ? { forceLogin: true } : undefined)
+                .then((next) => {
+                  if (
+                    next.status === "signed-in" &&
+                    (!renew || next.revision !== before)
+                  )
+                    retry();
                 });
           void operation.catch((error: unknown) =>
             setFailure(
@@ -369,11 +402,15 @@ function SignInButton({
           );
         }}
       >
-        {state.status === "signing-in"
+        {pending
           ? "Cancel sign-in"
-          : `Sign in with ${server}`}
+          : renew
+            ? "Sign in again"
+            : `Sign in with ${server}`}
       </Button>
-      {(failure || state.failure) && (
+      {/* A renewal that fails rejects signIn, so `failure` covers it; the held
+          session's own failure is the refusal already explained above. */}
+      {(failure || (!renew && state.failure)) && (
         <p role="alert" className="text-body-sm text-danger">
           {recoveryMessage(failure || state.failure || "")}
         </p>

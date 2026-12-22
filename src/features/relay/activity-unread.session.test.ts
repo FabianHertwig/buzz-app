@@ -1,7 +1,7 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { ActivityApiHost } from "./activity-api";
-import type { RelayEvent } from "./events";
-import type { LiveCallbacks, LiveProvenance } from "./live";
+import type { ReadFilter, RelayEvent } from "./events";
+import type { LiveCallbacks, LiveProvenance, OwnFilter, OwnSink } from "./live";
 import { readJournal, type ReadJournal } from "./read-state-storage";
 import { createRelaySession } from "./session";
 import { hasUnread } from "./inbox";
@@ -49,7 +49,7 @@ function setup(
   viewer = keypair(),
   relayHost: {
     activityApi?: ActivityApiHost;
-    query?: () => Promise<RelayEvent[]>;
+    query?: (filters: readonly ReadFilter[]) => Promise<RelayEvent[]>;
   } = {},
   preferredMutes?: string[],
 ) {
@@ -64,6 +64,7 @@ function setup(
   let state: LiveCallbacks["state"] = () => {};
   let journal: ReadJournal | undefined;
   const published: RelayEvent[] = [];
+  const follows: { filters: readonly OwnFilter[]; sink: OwnSink }[] = [];
   const owner = createRelaySession(
     {
       viewer: viewer.pubkey,
@@ -99,7 +100,15 @@ function setup(
         receive = callbacks.receive;
         established = callbacks.established;
         state = callbacks.state;
-        return { update() {}, retry() {}, dispose() {} };
+        return {
+          update() {},
+          retry() {},
+          dispose() {},
+          followOwn(filters, sink) {
+            follows.push({ filters, sink });
+            return () => {};
+          },
+        };
       },
     },
     {
@@ -132,6 +141,7 @@ function setup(
     viewer,
     relayKey,
     published,
+    follows,
     receive,
     snapshot,
     establish: (...args: Parameters<LiveCallbacks["established"]>) =>
@@ -1066,3 +1076,712 @@ it.each(["after a reconnect", "on the same connection"] as const)(
     expect(h.relayUnread()).toBe(false);
   },
 );
+
+/** A relay that lists unread conversations whose messages only a read by id
+ * returns, as when busier channels fill the newest sample. */
+/** `heldList` holds the Activity list until it resolves. */
+function behindBusyChannels(flags?: unknown, heldList?: Promise<void>) {
+  const peer = keypair();
+  const viewer = keypair();
+  const root = message(peer, CHANNEL, "a question", 10);
+  const own = message(viewer, CHANNEL, "my answer", 11, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const reply = message(peer, CHANNEL, "quiet answer", 12, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const dm = message(peer, DM, "quiet helo", 13);
+  const edit = signed(peer, {
+    kind: 40003,
+    content: "quiet hello",
+    tags: [
+      ["h", DM],
+      ["e", dm.id],
+    ],
+  });
+  const solo = message(peer, "chat", "quiet result", 14);
+  const read = message(peer, "read-dm", "already read", 15);
+  let channels: RelayEvent[] = [];
+  const byId: string[][] = [];
+  const edited: string[][] = [];
+  const relay = {
+    /** What the repair's read returns, once `heldSample` resolves. */
+    sample: [] as RelayEvent[],
+    heldSample: undefined as Promise<void> | undefined,
+    samples: 0,
+    /** Holds each read of edits until it resolves. */
+    heldEdits: undefined as Promise<void> | undefined,
+    fails: false,
+    /** Holds each read by id until it resolves. */
+    held: undefined as Promise<void> | undefined,
+    rows: [
+      conversationRow(DM, { kind: "dm", preview: dm.id }),
+      conversationRow("chat", { kind: "solo", preview: solo.id }),
+      conversationRow("read-dm", {
+        kind: "dm",
+        unread: false,
+        preview: read.id,
+      }),
+      threadRow(root.id, CHANNEL, { preview: reply.id }),
+    ],
+  };
+  const marks: unknown[] = [];
+  const host = {
+    query: async (filters: readonly ReadFilter[]) => {
+      const named = filters.flatMap((filter) =>
+        filter.ids ? [[...filter.ids]] : [],
+      );
+      byId.push(...named);
+      if (named.length) await relay.held;
+      if (filters.some((filter) => filter["#h"] && filter.include_aux)) {
+        relay.samples++;
+        await relay.heldSample;
+      }
+      const edits = filters.find((filter) => filter.kinds?.includes(40003));
+      if (edits?.["#e"]) {
+        edited.push([...edits["#e"]]);
+        await relay.heldEdits;
+        return edits["#e"].includes(dm.id) ? [edit] : [];
+      }
+      return filters.flatMap((filter) => {
+        if (filter.authors?.includes(viewer.pubkey) && filter["#e"])
+          return [own];
+        if (filter["#h"] && filter.include_aux) return relay.sample;
+        if (filter.kinds?.some((kind) => kind === 39000 || kind === 39002))
+          return channels;
+        if (!filter.ids) return [];
+        if (relay.fails) throw new Error("unavailable");
+        return [root, reply, dm, solo, read].filter((event) =>
+          filter.ids?.includes(event.id),
+        );
+      });
+    },
+    activityApi: {
+      async request(_path: string, body?: unknown) {
+        if (body !== undefined) {
+          const { intents } = body as { intents: unknown[] };
+          marks.push(...intents);
+          return Response.json(applied(intents.length));
+        }
+        await heldList;
+        return Response.json({
+          rows: relay.rows,
+          totals: totals({ dm: 1, solo: 1, thread: 1 }),
+          marker: "100.6",
+        });
+      },
+    },
+  };
+  const storage = memoryStorage(undefined, flags);
+  const h = setup(storage, "on", peer, viewer, host, []);
+  channels = Object.entries<string[]>({
+    [CHANNEL]: [],
+    [DM]: ["dm"],
+    "read-dm": ["dm"],
+    chat: ["stream", "buzz.solo"],
+  }).flatMap(([id, types]) => [
+    roster(h.relayKey, id, [viewer.pubkey], 10),
+    metadata(
+      h.relayKey,
+      id,
+      id,
+      10,
+      types.map((type) => ["t", type]),
+    ),
+  ]);
+  h.receive(channels);
+  return {
+    ...h,
+    ...{ root, reply, dm, solo, byId, edited, marks, upstream: relay },
+    unread: () => h.session.unread.inbox().items.filter(hasUnread),
+  };
+}
+
+it("Activity lists unread conversations whose messages the newest sample missed, and reads them", async () => {
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  const thread = { kind: "thread", channelId: CHANNEL, rootId: h.root.id };
+  await h.session.unread.ensure();
+  await vi.waitFor(() =>
+    expect(h.unread()).toMatchObject([
+      { channelId: "chat", preview: "quiet result" },
+      { channelId: DM, preview: "quiet hello" },
+      { target: thread, preview: "quiet answer" },
+    ]),
+  );
+  // One read, and nothing for the row the relay lists read.
+  const missed = [h.root, h.reply, h.dm, h.solo].map(({ id }) => id).sort();
+  expect(h.byId.map((ids) => [...ids].sort())).toEqual([missed]);
+
+  const [chat, , reply] = h.unread();
+  if (!chat || !reply) throw new Error("not listed");
+  await h.session.unread.markReadThrough(reply.readThrough);
+  await h.session.unread.markTimelineRead("chat", chat.messageIds);
+  await h.session.unread.prepareChannelRead(DM)();
+  expect(h.unread()).toEqual([]);
+  await vi.waitFor(() =>
+    expect(h.marks).toEqual(
+      expect.arrayContaining(
+        [
+          [{ channel_id: CHANNEL, root_id: h.root.id }, h.reply.id],
+          [{ channel_id: "chat" }, h.solo.id],
+          [{ channel_id: DM }, h.dm.id],
+        ].map(([target, message_id]) => ({
+          type: "mark_through",
+          target,
+          message_id,
+        })),
+      ),
+    ),
+  );
+});
+
+it("missed messages are read once carryover finishes, and again only after a list read or repair", async () => {
+  vi.useFakeTimers();
+  const h = behindBusyChannels();
+  h.upstream.fails = true;
+  await h.session.unread.ensure();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.byId).toHaveLength(0);
+  // Carryover waits for these, and has nothing to carry.
+  h.session.channels.ensureList();
+  await h.session.sidebarPreferences.ensure();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.byId).toHaveLength(1);
+
+  h.upstream.fails = false;
+  // A reply's thread lookup is evidence too, but not a repair.
+  h.receive([
+    message(h.peer, CHANNEL, "live", 20, [["e", hex("d"), "", "reply"]]),
+  ]);
+  h.unread();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.byId.filter((ids) => ids.includes(h.dm.id))).toHaveLength(1);
+  expect(h.unread()).toEqual([]);
+
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(15_000);
+  await vi.waitFor(() => expect(h.unread()).toHaveLength(3));
+});
+
+it("missed messages are read one pass at a time, and only new ones until the next repair", async () => {
+  vi.useFakeTimers();
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  // Your message from another device, in an unread conversation, has the list
+  // read again.
+  const listRead = async (at: number) => {
+    h.receive([message(h.viewer, "chat", "sent elsewhere", at)], {
+      phase: "live",
+      channelId: "chat",
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+  };
+  let release = () => {};
+  const hold = () => {
+    h.upstream.held = new Promise((resolve) => {
+      release = resolve;
+    });
+  };
+  hold();
+  await h.session.unread.ensure();
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.byId).toHaveLength(1);
+
+  // The relay lists a thread whose root it no longer has.
+  const gone = hex("e");
+  h.upstream.rows.push(threadRow(gone, CHANNEL, { preview: h.reply.id }));
+  await listRead(20);
+  expect(h.byId).toHaveLength(1);
+  release();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId.slice(1)).toEqual([[gone]]);
+  await listRead(21);
+  expect(h.byId).toHaveLength(2);
+
+  hold();
+  await h.session.unread.refresh();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId.slice(2)).toEqual([[gone]]);
+  // A repair during a read asks again after it.
+  await h.session.unread.refresh();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId).toHaveLength(3);
+  release();
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(h.byId.slice(3)).toEqual([[gone]]);
+});
+
+it("edits give way to message reads, and are not read after a repair that evicts", async () => {
+  let releaseList = () => {};
+  const list = new Promise<void>((resolve) => {
+    releaseList = resolve;
+  });
+  const h = behindBusyChannels(CARRIED_FLAGS, list);
+  const found = message(h.peer, CHANNEL, "in the sample", 16);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+  let releaseIds = () => {};
+  let releaseSample = () => {};
+  h.upstream.sample = [found];
+  h.upstream.heldEdits = new Promise(() => {});
+  h.upstream.held = new Promise((resolve) => {
+    releaseIds = resolve;
+  });
+  h.state({ status: "connected", routes: [] });
+  await h.session.unread.ensure();
+  await vi.waitFor(() => expect(h.edited).toEqual([[found.id]]));
+
+  // The list names messages the sample missed, whose read takes that slot.
+  releaseList();
+  await vi.waitFor(() => expect(h.byId).toHaveLength(1));
+  await settle();
+  expect(h.edited).toHaveLength(1);
+  releaseIds();
+  await vi.waitFor(() => expect(h.edited).toHaveLength(2));
+  expect(h.edited[1]).toEqual(expect.arrayContaining([found.id, h.dm.id]));
+
+  // A dropped connection cancels that read; its edits wait for the next repair.
+  h.state({ status: "retrying", routes: [] });
+  await settle();
+  expect(h.edited).toHaveLength(2);
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.waitFor(() => expect(h.edited).toHaveLength(3));
+  expect(h.edited[2]).toEqual(expect.arrayContaining([found.id, h.dm.id]));
+
+  // A repair takes the slot too.
+  h.upstream.heldSample = new Promise((resolve) => {
+    releaseSample = resolve;
+  });
+  const { samples } = h.upstream;
+  const repair = h.session.unread.refresh();
+  await vi.waitFor(() => expect(h.upstream.samples).toBe(samples + 1));
+  await settle();
+  expect(h.edited).toHaveLength(3);
+  h.upstream.heldEdits = undefined;
+  releaseSample();
+  await repair;
+  await vi.waitFor(() =>
+    expect(h.unread()).toContainEqual(
+      expect.objectContaining({ channelId: DM, preview: "quiet hello" }),
+    ),
+  );
+  expect(h.edited).toHaveLength(4);
+
+  // Eight of these fit in the 8 MiB window; twelve arrive.
+  const large = Array.from({ length: 12 }, (_, i) =>
+    message(h.peer, CHANNEL, "x".repeat(1_000_000), 20 + i),
+  );
+  h.receive(large.slice(0, 4));
+  h.upstream.sample = large.slice(4);
+  await h.session.unread.refresh();
+  await settle();
+  expect(h.edited).toHaveLength(4);
+});
+
+it("a tag makes later untagged replies count once the relay's list is read, except in threads it lists as muted", async () => {
+  const peer = keypair();
+  const viewer = keypair();
+  const activeRoot = message(peer, CHANNEL, "active thread", 10);
+  const activeTag = message(peer, CHANNEL, "hi @viewer", 11, [
+    ["e", activeRoot.id, "", "root"],
+    ["e", activeRoot.id, "", "reply"],
+    ["p", viewer.pubkey],
+  ]);
+  const activeLater = message(peer, CHANNEL, "follow-up", 12, [
+    ["e", activeRoot.id, "", "root"],
+    ["e", activeRoot.id, "", "reply"],
+  ]);
+  const mutedRoot = message(peer, CHANNEL, "muted thread", 13);
+  const mutedTag = message(peer, CHANNEL, "muted @viewer", 14, [
+    ["e", mutedRoot.id, "", "root"],
+    ["e", mutedRoot.id, "", "reply"],
+    ["p", viewer.pubkey],
+  ]);
+  const mutedLater = message(peer, CHANNEL, "after mute", 15, [
+    ["e", mutedRoot.id, "", "root"],
+    ["e", mutedRoot.id, "", "reply"],
+  ]);
+  const mutedRow = threadRow(mutedRoot.id, CHANNEL, {
+    unread: false,
+    preview: mutedLater.id,
+  });
+  const lookups: ReadFilter[] = [];
+  let answer: (response: Response) => void = () => {};
+  const answered = new Promise<Response>((resolve) => {
+    answer = resolve;
+  });
+  const h = setup(
+    // Saved before the thread was muted on another device.
+    memoryStorage(
+      { v: 1, marker: "100.5", rows: [mutedRow], totals: totals() },
+      CARRIED_FLAGS,
+    ),
+    "1",
+    peer,
+    viewer,
+    {
+      activityApi: { request: async () => (await answered).clone() },
+      query: async (filters) => {
+        for (const filter of filters)
+          if (filter.authors && filter["#e"]) lookups.push(filter);
+        return [];
+      },
+    },
+  );
+  h.receive([
+    metadata(h.relayKey, CHANNEL, "general"),
+    roster(h.relayKey, CHANNEL, [viewer.pubkey, peer.pubkey]),
+  ]);
+  const live = { phase: "live", channelId: CHANNEL } as const;
+  h.receive([activeRoot, activeTag, mutedRoot, mutedTag, mutedLater], live);
+
+  const activeTarget = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: activeRoot.id,
+  };
+  const mutedTarget = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: mutedRoot.id,
+  };
+  // Until the relay answers, only the mentions themselves count.
+  expect(h.session.unread.attention(CHANNEL, mutedTag.id)).toMatchObject({
+    category: "mention",
+    unread: true,
+  });
+  expect(h.session.unread.attention(CHANNEL, mutedLater.id).unread).toBe(false);
+  expect(h.session.unread.following(CHANNEL, activeRoot.id)).toBe(false);
+
+  answer(
+    Response.json({
+      rows: [{ ...mutedRow, state: "muted" }],
+      totals: totals(),
+      marker: "100.6",
+      next: null,
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(h.session.unread.following(CHANNEL, activeRoot.id)).toBe(true),
+  );
+  expect(h.session.unread.following(CHANNEL, mutedRoot.id)).toBe(false);
+  h.receive([activeLater], live);
+  await vi.waitFor(() =>
+    expect(h.session.unread.attention(CHANNEL, mutedLater.id)).toMatchObject({
+      status: "ineligible",
+      unread: false,
+    }),
+  );
+  await vi.waitFor(() =>
+    expect(h.session.unread.inbox().items.filter(hasUnread)).toMatchObject([
+      { target: mutedTarget, preview: "muted @viewer" },
+      { target: activeTarget, preview: "follow-up" },
+    ]),
+  );
+  await Promise.resolve();
+  expect(lookups.some((filter) => filter["#e"]?.includes(activeRoot.id))).toBe(
+    false,
+  );
+});
+
+/** A connected session whose relay lists the read-state signal, after its
+ * reconnect read. `random` fixes every random wait. */
+async function signalled(random?: number) {
+  vi.useFakeTimers();
+  if (random !== undefined) {
+    const spy = vi.spyOn(Math, "random").mockReturnValue(random);
+    onTestFinished(() => spy.mockRestore());
+  }
+  const relay = scriptedRelay({ readStateSignal: true });
+  for (let at = 0; at < 20; at++)
+    relay.read({ rows: [], totals: null, marker: `100.${at + 6}` });
+  const h = setup(
+    memoryStorage(saved(true), CARRIED_FLAGS),
+    "1",
+    keypair(),
+    keypair(),
+    { activityApi: relay.host },
+  );
+  const connect = async () => {
+    h.state({ status: "connected", routes: [] });
+    h.establish(undefined, { route: "membership", continuous: true });
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  await connect();
+  h.follows[0]?.sink.eose();
+  await vi.advanceTimersByTimeAsync(12_000);
+  return {
+    ...h,
+    relay,
+    connect,
+    signal: (content: string, author = h.relayKey) =>
+      h.follows.at(-1)?.sink.event(
+        signed(author, {
+          kind: 24260,
+          created_at: 1,
+          tags: [["p", h.viewer.pubkey]],
+          content,
+        }),
+      ),
+  };
+}
+
+it("a read-state signal reads the list within two seconds, once for a burst", async () => {
+  const h = await signalled();
+  expect(h.follows.map(({ filters }) => filters)).toEqual([
+    [{ kinds: [24260], "#p": [h.viewer.pubkey], limit: 0 }],
+  ]);
+  const before = h.relay.reads().length;
+  h.signal("forged", h.peer);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.relay.reads()).toHaveLength(before);
+  h.signal("elsewhere-1");
+  h.signal("elsewhere-2");
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.relay.reads()).toHaveLength(before + 1);
+  h.signal("elsewhere-3");
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.relay.reads()).toHaveLength(before + 2);
+});
+
+it("a reconnect asks for the signal again and reads after the relay has it", async () => {
+  const h = await signalled();
+  h.state({ status: "retrying", routes: [] });
+  h.follows[0]?.sink.closed("disconnected: live connection lost");
+  await h.connect();
+  expect(h.follows).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(12_000);
+  const before = h.relay.reads().length;
+  // A slow answer: the reconnect read ran before the signal was live.
+  h.follows[1]?.sink.eose();
+  await vi.advanceTimersByTimeAsync(12_000);
+  expect(h.relay.reads()).toHaveLength(before + 1);
+});
+
+it.each(["before", "after"] as const)(
+  "a reconnect reads once when the signal is live seconds %s its other routes",
+  async (order) => {
+    // A short random wait: the first to settle must not read alone.
+    const h = await signalled(0.05);
+    const before = h.relay.reads().length;
+    h.state({ status: "retrying", routes: [] });
+    h.follows[0]?.sink.closed("disconnected: live connection lost");
+    await vi.advanceTimersByTimeAsync(0);
+    const live = async () => h.follows[1]?.sink.eose();
+    for (const settle of order === "before"
+      ? [live, h.connect]
+      : [h.connect, live]) {
+      await settle();
+      await vi.advanceTimersByTimeAsync(3_000);
+    }
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.relay.reads()).toHaveLength(before + 1);
+  },
+);
+
+it("a reconnect whose signal is never answered still reads, and a signal's read replaces it", async () => {
+  const h = await signalled(0.5);
+  const drop = async () => {
+    h.state({ status: "retrying", routes: [] });
+    h.follows.at(-1)?.sink.closed("disconnected: live connection lost");
+    await h.connect();
+  };
+  const before = h.relay.reads().length;
+  await drop();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(h.relay.reads()).toHaveLength(before + 1);
+  await drop();
+  h.follows.at(-1)?.sink.eose();
+  h.signal("elsewhere");
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(h.relay.reads()).toHaveLength(before + 2);
+});
+
+// Messages replayed before the other routes settle never reach the rows.
+it("a signal's read before the other routes settle does not replace the reconnect read", async () => {
+  const h = await signalled(0.5);
+  const before = h.relay.reads().length;
+  h.state({ status: "retrying", routes: [] });
+  h.follows[0]?.sink.closed("disconnected: live connection lost");
+  await vi.advanceTimersByTimeAsync(0);
+  h.follows[1]?.sink.eose();
+  h.signal("elsewhere");
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.relay.reads()).toHaveLength(before + 1);
+  await h.connect();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(h.relay.reads()).toHaveLength(before + 2);
+});
+
+it.each([
+  ["answered", 0, 1],
+  ["still running", 1_000, 1],
+  ["still running when another signal arrives", 1_000, 2],
+] as const)(
+  "a signal due with the check for your own message from elsewhere %s",
+  async (when, takes, reads) => {
+    const h = await signalled(0.9);
+    await h.session.unread.ensure();
+    h.receive([
+      roster(h.relayKey, CHANNEL, [h.viewer.pubkey], 20),
+      metadata(h.relayKey, CHANNEL, CHANNEL, 20),
+    ]);
+    const live = { phase: "live", channelId: CHANNEL } as const;
+    h.receive([message(h.peer, CHANNEL, "newer", 30)], live);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const before = h.relay.reads().length;
+    const { request } = h.relay.host;
+    h.relay.host.request = async (...args) => {
+      const answer = await request(...args);
+      await new Promise((done) => setTimeout(done, takes));
+      return answer;
+    };
+    h.receive([message(h.viewer, CHANNEL, "from my phone", 40)], live);
+    h.signal("elsewhere");
+    // The check starts after 1 s, and the signal is due after 1.8 s.
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(h.relay.reads()).toHaveLength(before + 1);
+    if (when.endsWith("arrives")) h.signal("another");
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(h.relay.reads()).toHaveLength(before + reads);
+  },
+);
+
+it.each([
+  ["before", 0.1],
+  ["after", 0.9],
+] as const)(
+  "a signal due %s the read that follows this client's marks shares it",
+  async (_, random) => {
+    const h = await signalled(random);
+    await h.session.unread.ensure();
+    h.receive([
+      roster(h.relayKey, CHANNEL, [h.viewer.pubkey], 20),
+      metadata(h.relayKey, CHANNEL, CHANNEL, 20),
+    ]);
+    h.receive([message(h.peer, CHANNEL, "newer", 30)], {
+      phase: "live",
+      channelId: CHANNEL,
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    const before = h.relay.reads().length;
+    h.relay.write({ outcomes: ["applied"], rows: [], signal: "mine" });
+    await h.session.unread.markChannelRead(CHANNEL);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.relay.writes()).toHaveLength(1);
+    // Another write joined this one's signal, so its content matches neither.
+    h.signal("shared");
+    await vi.advanceTimersByTimeAsync(1_100);
+    // Late: a read that already covers "shared" is not repeated for it.
+    h.signal("mine");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.relay.reads()).toHaveLength(before + 1);
+  },
+);
+
+it("a renewal, which replaces the socket without a reconnect, asks again", async () => {
+  const h = await signalled();
+  h.follows[0]?.sink.closed("disconnected: live connection lost");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.follows).toHaveLength(2);
+  h.follows[1]?.sink.closed("disconnected: live connection lost");
+  h.dispose();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.follows).toHaveLength(2);
+});
+
+it("a slow answer to this client's own mark holds back its own signal, not another device's", async () => {
+  const h = await signalled();
+  await h.session.unread.ensure();
+  let answer = () => {};
+  const { request } = h.relay.host;
+  h.relay.host.request = async (path, body, signal) => {
+    if (body !== undefined)
+      await new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+    return request(path, body, signal);
+  };
+  h.relay.write({ outcomes: ["applied"], rows: [], signal: "mine" });
+  // The empty roster read on connect dropped the channel; joining it reads.
+  h.receive([
+    roster(h.relayKey, CHANNEL, [h.viewer.pubkey], 20),
+    metadata(h.relayKey, CHANNEL, CHANNEL, 20),
+  ]);
+  await vi.advanceTimersByTimeAsync(5_000);
+  const before = h.relay.reads().length;
+  h.receive([message(h.peer, CHANNEL, "newer", 30)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  await h.session.unread.markChannelRead(CHANNEL);
+  await vi.advanceTimersByTimeAsync(0);
+  h.signal("mine");
+  await vi.advanceTimersByTimeAsync(1_900);
+  expect(h.relay.reads()).toHaveLength(before);
+  answer();
+  // Only the read that follows every write.
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(h.relay.writes()).toHaveLength(1);
+  expect(h.relay.reads()).toHaveLength(before + 1);
+
+  h.relay.write({ outcomes: ["applied"], rows: [], signal: "mine-2" });
+  h.receive([message(h.peer, CHANNEL, "newest", 40)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  await h.session.unread.markChannelRead(CHANNEL);
+  await vi.advanceTimersByTimeAsync(0);
+  // Never answered.
+  for (let at = 0; at < 40; at++) h.signal(`elsewhere-${at}`);
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.relay.reads()).toHaveLength(before + 2);
+});
+
+it("this client's own signal waits for its answer when it arrives during a read an earlier signal waits for", async () => {
+  const h = await signalled(0.9);
+  await h.session.unread.ensure();
+  h.receive([
+    roster(h.relayKey, CHANNEL, [h.viewer.pubkey], 20),
+    metadata(h.relayKey, CHANNEL, CHANNEL, 20),
+  ]);
+  await vi.advanceTimersByTimeAsync(5_000);
+  const before = h.relay.reads().length;
+  const { request } = h.relay.host;
+  let writeTakes = 0;
+  h.relay.host.request = async (...args) => {
+    const answer = await request(...args);
+    const takes = args[1] === undefined ? 2_000 : writeTakes;
+    await new Promise((done) => setTimeout(done, takes));
+    return answer;
+  };
+  const mark = async (text: string, at: number, signal: string) => {
+    h.relay.write({ outcomes: ["applied"], rows: [], signal });
+    h.receive([message(h.peer, CHANNEL, text, at)], {
+      phase: "live",
+      channelId: CHANNEL,
+    });
+    await h.session.unread.markChannelRead(CHANNEL);
+  };
+  h.signal("elsewhere");
+  // The read after this mark covers that signal, and runs as it is due.
+  await mark("newer", 30, "mine-1");
+  await vi.advanceTimersByTimeAsync(2_500);
+  expect(h.relay.reads()).toHaveLength(before + 1);
+  writeTakes = 1_500;
+  await mark("newest", 40, "mine-2");
+  h.signal("mine-2");
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(h.relay.writes()).toHaveLength(2);
+  // Only the read after each mark.
+  expect(h.relay.reads()).toHaveLength(before + 2);
+});
+
+it("does not ask for the signal on a relay that does not list it", async () => {
+  vi.useFakeTimers();
+  const h = setup();
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.follows).toEqual([]);
+});

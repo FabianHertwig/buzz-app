@@ -10,12 +10,13 @@ const foldsAsActivity = (row: ChannelMessage) =>
 export function activityRuns(
   rows: readonly ChannelMessage[],
   requests?: ReadonlyMap<string, string>,
+  exclude?: ReadonlySet<string>,
 ): ChannelMessage[][] {
   const groups: ChannelMessage[][] = [];
   let group: ChannelMessage[] | undefined;
   let previous: ChannelMessage | undefined;
   for (const row of rows) {
-    if (!foldsAsActivity(row)) {
+    if (exclude?.has(row.id) || !foldsAsActivity(row)) {
       group = undefined;
     } else {
       if (

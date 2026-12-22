@@ -37,6 +37,7 @@ import {
   attentionActivityPrefix,
   readAttentionGeneration,
   WAKES_PREFIX,
+  type AgentScanOptions,
   type AgentStore,
 } from "./store";
 
@@ -161,9 +162,13 @@ async function queueActivity(
   }
 }
 
-async function readAttentionFiles(storage: AgentStore, agent: AgentKey) {
+async function readAttentionFiles(
+  storage: AgentStore,
+  agent: AgentKey,
+  options?: AgentScanOptions,
+) {
   await writers.get(storage)?.pending.get(agent);
-  return storage.scan(wakePrefix(agent));
+  return storage.scan(wakePrefix(agent), options);
 }
 
 const dayKey = (agent: AgentKey, day: number) =>
@@ -298,7 +303,7 @@ export function attentionWakes(
       let saved: Record<string, string>;
       let generation: string | undefined;
       try {
-        saved = await readAttentionFiles(storage, agent);
+        saved = await readAttentionFiles(storage, agent, { cache: true });
         generation = await readAttentionGeneration(storage, agent);
       } catch (error) {
         console.warn("Attention activity could not be read", error);

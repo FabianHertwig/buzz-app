@@ -37,7 +37,9 @@ import {
   type AttachmentDraft,
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
+import { signMessageTokens } from "../messages/message-tokens";
 import {
+  draftTeams,
   hasDraftContent,
   mentionDraft,
   type MentionDraft,
@@ -629,21 +631,26 @@ export function NewMessage({
           session,
           explicitRecipientIds?.filter((key) => members.has(key)),
           () =>
-            session.messages.send(
-              id,
-              content,
-              mentions,
-              uploaded,
-              {
-                key: recoveryKey,
-                value: JSON.stringify({
-                  people: recipients.map(recipientView),
-                  draft,
-                  ...(workspace ? { workspace } : {}),
-                  ...(starred ? { starred } : {}),
-                }),
-              },
-              references,
+            signMessageTokens(
+              [],
+              () =>
+                session.messages.send(
+                  id,
+                  content,
+                  mentions,
+                  uploaded,
+                  {
+                    key: recoveryKey,
+                    value: JSON.stringify({
+                      people: recipients.map(recipientView),
+                      draft,
+                      ...(workspace ? { workspace } : {}),
+                      ...(starred ? { starred } : {}),
+                    }),
+                  },
+                  references,
+                ),
+              draftTeams(draft),
             ),
         );
         current = {

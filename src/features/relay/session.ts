@@ -1428,6 +1428,7 @@ export function createRelaySession(
               "events.reconcile.acceptors.unread",
             );
             try {
+              unread.rememberDeletions(events);
               unread.accept(visible);
             } finally {
               runtimePerformance.end(unreadFrame);
@@ -1935,6 +1936,7 @@ export function createRelaySession(
   const projectedChannels = new WeakMap<ChannelSummary, ChannelSummary>();
   const channelQueries = Object.freeze({
     ...channels.queries,
+    ...(transport && { windowLatencyMs: requests.windowLatencyMs }),
     // Viewer surfaces promote their lookups by default. Explicit agent lookups
     // extend discovery without turning watch-only channels into mention targets.
     ...(channels.queries.resolve && {
@@ -2232,6 +2234,7 @@ export function createRelaySession(
     broadcastName: transport?.readState
       ? `buzz-read-state:${readScope}`
       : undefined,
+    showRelay: activityMode === "on",
   });
   void reads.ready.then(() => threadFollows.refresh());
   const unread = createUnread({
@@ -2250,6 +2253,9 @@ export function createRelaySession(
       : {}),
     notify,
     follows: threadFollows,
+    followTaggedThreads: Boolean(
+      transport?.activityApi && activityMode === "on",
+    ),
     foldTiming,
   });
   threadRoot = unread.threadRoot;
@@ -2308,6 +2314,53 @@ export function createRelaySession(
         connection: () => liveGeneration,
       })
     : unread.capability;
+  if (relayActivity && activityMode === "on") {
+    // Sync relay-muted thread rows so a local tag never overrides a muted
+    // thread's later untagged replies. Saved rows can predate a mute made
+    // elsewhere, so wait for this session's first read.
+    let mutedRows:
+      | ReturnType<typeof relayActivity.snapshot>["rows"]
+      | undefined;
+    const syncMutedThreads = () => {
+      const rows = relayActivity.isRefreshed
+        ? relayActivity.snapshot().rows
+        : undefined;
+      if (rows === mutedRows) return;
+      mutedRows = rows;
+      unread.setMutedThreads(
+        rows &&
+          [...rows.values()].filter(
+            (row) => row.kind === "thread" && row.muted,
+          ),
+      );
+    };
+    const stopMutedThreads = relayActivity.subscribe(syncMutedThreads);
+    lifetime.signal.addEventListener("abort", stopMutedThreads, {
+      once: true,
+    });
+    // Activity lists conversations from their messages, and a repair reads only
+    // the newest across many channels. Read what the relay's other unread DM,
+    // Solo and thread rows show; a thread also needs its root to open. Once per
+    // list read or repair, so other traffic asks for nothing.
+    let listed = "";
+    const retainListed = () => {
+      if (!relayActivity.isCarried || !relayActivity.isRefreshed) return;
+      const key = `${relayActivity.listReads}:${unread.repairs()}`;
+      if (key === listed) return;
+      listed = key;
+      void unread.retain(
+        [...relayActivity.snapshot().rows.values()].flatMap((row) =>
+          row.unread && row.kind !== "channel" && row.preview
+            ? [row.preview.id, ...(row.kind === "thread" ? [row.id] : [])].map(
+                (messageId) => ({ channelId: row.channelId, messageId }),
+              )
+            : [],
+        ),
+      );
+    };
+    relayActivity.subscribe(retainListed);
+    unread.subscribeEvidence(retainListed);
+  }
   /** Set once sidebar preferences exist, below. */
   let relayBinding: ReturnType<typeof bindRelayActivity> | undefined;
   let relayMuteInputs: readonly unknown[] = [];
@@ -3972,12 +4025,15 @@ export function createRelaySession(
           },
         ),
         ...activityRecovery,
-        // Visibility owns its quiet retries and exhausts without `transient`,
-        // so this source only reports `busy`; its retry is not reached.
+        // Visibility retries quietly first; a transient exhaustion then
+        // enters recovery, which reads once per tick (see `recovery`).
         recoverable(
           lifecycle.capability.subscribe,
           () => loadState(lifecycle.capability.snapshot()),
-          () => void lifecycle.capability.refreshVisibility(),
+          () =>
+            void lifecycle.capability.refreshVisibility(undefined, {
+              recovery: true,
+            }),
         ),
       ])
     : undefined;
@@ -5590,6 +5646,7 @@ export function createRelaySession(
     relayActivity &&
     bindRelayActivity({
       store: relayActivity,
+      follows: threadFollows,
       sentHere: (id) => localEvidence().has(id),
       followerMuted: followerMutedPreference,
       source: {
@@ -5612,6 +5669,7 @@ export function createRelaySession(
             .map((channel) => ({
               id: channel.id,
               dm: channel.channelType === "dm",
+              ...(channel.pending ? { pending: true as const } : {}),
             })),
         // Wait for a complete roster AND all channel metadata so archived/hidden
         // status is known before carryover commits.
@@ -5627,6 +5685,8 @@ export function createRelaySession(
         channels.queries.subscribeList(listener, { traffic: false }),
       subscribeMuted: (listener) =>
         sidebarPreferences.queries.subscribe(listener),
+      relayAuthor: transport?.relayAuthor,
+      follow: (filters, sink) => traffic?.followOwn?.(filters, sink),
     });
   const isBadgeReady = () => {
     const list = channels.queries.list();
@@ -6239,6 +6299,7 @@ export function createRelaySession(
         liveSnapshot.status === "connected"
       ) {
         liveGeneration++;
+        relayBinding?.interrupted();
         // Reminder catch-up waits for the recovery read after re-establishment.
         reminders?.stale();
         retryAttended();
