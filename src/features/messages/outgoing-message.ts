@@ -102,18 +102,17 @@ export function requestOutgoingTitle(
           answer === true &&
           policies?.snapshot().includes(entry) &&
           titleChannel(session, channelId)
-        ) {
-          finish(true);
-          return;
-        }
+        )
+          return finish(true);
       } catch {
         // A failed policy cannot prevent another policy or the send.
       }
       if (--remaining === 0) stop();
     }
-    for (const entry of [...entries].sort((a, b) =>
+    const ordered = [...entries].sort((a, b) =>
       a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
-    )) {
+    );
+    for (const entry of ordered) {
       if (performance.now() >= deadline) return stop();
       void ask(entry);
     }
