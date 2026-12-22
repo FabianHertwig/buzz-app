@@ -982,6 +982,7 @@ export type PageTabTarget = {
  * such as a share of a wide reader. */
 export type WorkspaceAsideWidth = number;
 export type WorkspaceSlots = Readonly<{
+  labelContent?: true;
   body?: true;
   headerActions?: true;
   trailing?: true;
@@ -1052,7 +1053,11 @@ export type ConversationWorkspaceProps = {
    * Scope it to this opening. Omit it on history traversal. An aborted signal
    * is ignored, and an explicit target.messageId takes precedence. */
   latestRequest?: AbortSignal | undefined;
+  /** Full accessible name and plain-text fallback for the main tab. */
   label: string;
+  /** Optional noninteractive presentation of this workspace's main tab label.
+   * Only used when the provider advertises workspaceSlots.labelContent. */
+  labelContent?: ReactNode;
   /** Content at the start of history. It scrolls with the messages. */
   intro?: ReactNode;
   /** Controls in the main tab's toolbar, before the actions menu. */

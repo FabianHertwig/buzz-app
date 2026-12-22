@@ -8,7 +8,6 @@ import { afterEach, beforeEach, vi } from "vitest";
 import type { ReactNode } from "react";
 import { Context } from "@deepseek-ai/cordis";
 import { ConversationService } from "../../features/conversation/service";
-import { PanelsService } from "../../features/panels/service";
 import { DocsUiProvider } from "./ui";
 import { docsFixture } from "./testing";
 import { createDocsWorkspace } from "./workspace";
@@ -71,7 +70,6 @@ export function render(node: ReactNode, options?: RenderOptions) {
     subscribe: () => () => {},
   });
   const conversation = new ConversationService(ctx);
-  const panels = new PanelsService(ctx);
   const imagePreference = createImagePreference();
   ctx.effect(() => imagePreference.dispose);
   return {
@@ -81,7 +79,6 @@ export function render(node: ReactNode, options?: RenderOptions) {
         <DocsUiProvider
           value={{
             conversation: conversation.ui,
-            panels,
             imagePreference,
             openImageSettings: () => {},
           }}

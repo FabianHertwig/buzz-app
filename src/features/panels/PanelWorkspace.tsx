@@ -24,6 +24,7 @@ import type { TabDragHost } from "./useTabDrag";
 export type PanelWorkspaceItem = {
   id: string;
   label: string;
+  labelContent?: ReactNode;
   icon?: ReactNode;
   content: ReactNode;
   /** Increment when an opening returns to this existing tab. */
@@ -63,6 +64,39 @@ const LocalTabShown = createContext<{
 }>({ selected: undefined, workspaceShown: true });
 export function usePanelTabHost() {
   return useContext(TabHost);
+}
+
+const InlineTitle = createContext<((label?: string) => void) | null>(null);
+
+/** A layer owns its heading, even when rendered inside another tab. */
+export function InlinePanelScope({
+  title,
+  children,
+}: {
+  title: (label?: string) => void;
+  children: ReactNode;
+}) {
+  return (
+    <TabHost value={null}>
+      <InlineTitle value={title}>{children}</InlineTitle>
+    </TabHost>
+  );
+}
+
+// Built-in panels can name a tab while keeping their own in-body heading
+// and registered sheet label. The plugin hook also names inline readers.
+export function usePluginPanelTitle(
+  ...args: Parameters<typeof usePanelTabTitle>
+) {
+  usePanelTabTitle(...args);
+  const inline = useContext(InlineTitle);
+  const tab = usePanelTabHost();
+  const label = args[0];
+  useLayoutEffect(() => {
+    if (!inline || tab) return;
+    inline(label.trim() || undefined);
+    return () => inline();
+  }, [inline, tab, label]);
 }
 
 export function usePanelTabTitle(
@@ -504,6 +538,8 @@ export function PanelWorkspace({
               items={tabs.map((tab) => ({
                 value: tab.id,
                 label: tab.label,
+                labelContent:
+                  "labelContent" in tab ? tab.labelContent : undefined,
                 icon: tab.icon,
                 panelId: panelId(tab.id),
                 attentionRequest:

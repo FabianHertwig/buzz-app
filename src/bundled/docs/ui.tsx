@@ -4,7 +4,6 @@ import type { ImagePreference } from "./image-preference";
 
 type PagesUi = {
   conversation: Context["conversation"]["ui"];
-  panels: Pick<Context["panels"], "useTabTitle">;
   imagePreference: ImagePreference;
   openImageSettings(): void;
 };

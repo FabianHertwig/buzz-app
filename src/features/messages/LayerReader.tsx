@@ -1,4 +1,5 @@
-import { useContext, useRef } from "react";
+import { useCallback, useContext, useRef, useState } from "react";
+import { InlinePanelScope } from "../panels/PanelWorkspace";
 import { behindModal } from "../../shared/design-system/overlayLayer";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import {
@@ -40,6 +41,19 @@ function Layer({ open }: { open: OpenLayer }) {
     document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null,
+  );
+  // The sheet survives direct panel-to-panel navigation. Never render the
+  // previous target's name while its layout effect is being cleaned up.
+  const target = open.target;
+  const [panelTitle, setPanelTitle] = useState<{
+    target: string;
+    label: string;
+  }>();
+  const namePanel = useCallback(
+    (label?: string) => {
+      setPanelTitle(target && label ? { target, label } : undefined);
+    },
+    [target],
   );
   const scroll = useRef<HTMLElement>(null);
   if (!address || !view) return null;
@@ -93,29 +107,34 @@ function Layer({ open }: { open: OpenLayer }) {
     );
   const drawn = address.renderPanel(open);
   if (!drawn || waiting) return null;
+  const title =
+    panelTitle?.target === open.target ? panelTitle.label : drawn.title;
+  const content = (
+    <InlinePanelScope title={namePanel}>{drawn.content}</InlinePanelScope>
+  );
   return host ? (
     <ComposerSheet
       open
       onOpenChange={onOpenChange}
       host={host}
-      title={drawn.title}
+      title={title}
       readerKey={open.target}
       openingTrigger={drawn.openingTrigger}
       readerOnly
       onMoveToTab={drawn.moveToSidePanel}
     >
-      {drawn.content}
+      {content}
     </ComposerSheet>
   ) : (
     <Dialog
       key={open.target}
       open
       onOpenChange={onOpenChange}
-      title={drawn.title}
+      title={title}
       size="wide"
       visit
     >
-      {drawn.content}
+      {content}
     </Dialog>
   );
 }

@@ -29,7 +29,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
   const settingsId = "settings";
   const ui = {
     conversation: ctx.conversation.ui,
-    panels: ctx.panels,
     imagePreference,
     openImageSettings() {
       if (lifetime.signal.aborted) return;

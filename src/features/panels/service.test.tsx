@@ -3,7 +3,7 @@ import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { PagesService } from "../pages/service";
 import { PanelsService } from "./service";
-import { PanelWorkspace, usePanelTabTitle } from "./PanelWorkspace";
+import { PanelWorkspace } from "./PanelWorkspace";
 import { usePluginPanelSplit } from "./usePanelSplit";
 import { ConversationService } from "../conversation/service";
 import { SettingsCardsService } from "../settings/service";
@@ -415,7 +415,7 @@ it("injects the host workspace and hooks into installed plugins", async () => {
   }));
   const panels = new PanelsService(root);
   try {
-    expect(panels.useTabTitle).toBe(usePanelTabTitle);
+    expect(panels.supportsInlineTitle).toBe(true);
     runtime.reconcile([{ ...plugin("example.reader"), source: "external" }]);
     await flush();
     expect(panels.snapshot()).toHaveLength(1);

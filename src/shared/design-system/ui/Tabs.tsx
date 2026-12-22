@@ -40,6 +40,8 @@ export type TabAction = { label: string; run(): void };
 export type TabItem<Value extends string> = {
   value: Value;
   label: string;
+  /** Visual label for navigation tabs. The string remains the accessible name. */
+  labelContent?: ReactNode;
   icon?: ReactNode;
   disabled?: boolean;
   trailing?: ReactNode;
@@ -168,7 +170,10 @@ export function Tabs<Value extends string>({
               render={
                 variant === "navigation" ? (
                   <NavigationItem
-                    label={item.label}
+                    label={item.labelContent ?? item.label}
+                    aria-label={
+                      item.labelContent != null ? item.label : undefined
+                    }
                     icon={
                       <>
                         <TabAttention request={item.attentionRequest} />

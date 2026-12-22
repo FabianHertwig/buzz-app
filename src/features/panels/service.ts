@@ -3,7 +3,7 @@ import { Service, type Context } from "@deepseek-ai/cordis";
 import type { ComponentType } from "react";
 import {
   PanelWorkspace,
-  usePanelTabTitle,
+  usePluginPanelTitle,
   type PanelWorkspaceProps as HostPanelWorkspaceProps,
   type PanelWorkspaceItem as HostPanelWorkspaceItem,
 } from "./PanelWorkspace";
@@ -198,9 +198,12 @@ export type Panels = {
   ): () => void;
   /** React hook for a panel component: names its tab, in place of the static
    * `title`, while mounted, with an optional icon. Also works in a host workspace.
-   * Does nothing outside a tab. Absent on hosts
-   * that predate it, so feature-detect before calling. */
-  useTabTitle?: typeof usePanelTabTitle;
+   * In an inline reader only the label applies. Blank or unmounted content
+   * restores the registered title. This presentation grants no access.
+   * Does nothing outside a tab or inline reader. */
+  useTabTitle?: typeof usePluginPanelTitle;
+  /** Older hosts cannot scope useTabTitle to an inline reader. */
+  readonly supportsInlineTitle?: true;
 };
 declare module "@deepseek-ai/cordis" {
   interface Context {
@@ -220,7 +223,8 @@ export class PanelsService extends Service implements Panels {
   private readonly openHandlers = new Set<
     (request: PanelOpenRequest) => boolean
   >();
-  useTabTitle = usePanelTabTitle;
+  readonly supportsInlineTitle = true;
+  useTabTitle = usePluginPanelTitle;
   snapshot = () => this.panels.snapshot();
   subscribe = (listener: () => void) => this.panels.subscribe(listener);
   requestOpen = (request: PanelOpenRequest) => {
