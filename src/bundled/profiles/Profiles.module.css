@@ -9,10 +9,6 @@
   background: var(--surface-panel);
   container-type: inline-size;
 }
-/* Keep outside-click dismissal without tinting the conversation. */
-[data-sheet-scrim]:has(~ [data-details-sheet-surface][data-reader-only] .root) {
-  background: transparent;
-}
 /* Over a conversation the profile is its sheet: no card of its own, and its
    colours run to the sheet's edges, under the sheet's header. Its tab keeps
    the card. */
