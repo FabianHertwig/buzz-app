@@ -86,13 +86,6 @@
 .channelNote {
   padding: var(--space-4);
 }
-.agentIdentity {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  min-width: 0;
-}
-
 .profileContents {
   display: flex;
   flex-direction: column;

@@ -93,11 +93,13 @@ function ProfileTimeRows({ timeZone }: { timeZone: string | undefined }) {
 }
 
 export function ProfileInfoBento({
+  ownerRow,
   publicKeyRow,
   username,
   about,
   timeZone,
 }: {
+  ownerRow?: ReactNode;
   publicKeyRow?: ReactNode;
   username: string | undefined;
   about: string | undefined;
@@ -125,9 +127,10 @@ export function ProfileInfoBento({
               icon={<AtIcon size={24} />}
             />
           )}
+          {ownerRow}
           <ProfileTimeRows timeZone={timeZone} />
+          {publicKeyRow}
         </div>
-        {publicKeyRow}
       </section>
     </section>
   );

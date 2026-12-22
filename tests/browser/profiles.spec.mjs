@@ -854,10 +854,10 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   const agentKey = panel.getByRole("button", { name: "Copy npub" });
   await expect(agentKey).toBeVisible();
   const identity = panel.getByRole("region", { name: "Agent identity" });
-  await expect(identity).toContainText("Your agent");
+  await expect(identity).toContainText("You");
   await expect(
     identity.getByRole("button", {
-      name: "Your agent, open owner profile: Viewer (you)",
+      name: "Owner You, open owner profile: Viewer (you)",
     }),
   ).toBeVisible();
   // Existing navigation journey also proves keyboard copy in the host.

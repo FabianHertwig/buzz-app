@@ -645,7 +645,12 @@ function ProfileDetails({
   const communityOrigin = community?.communityOrigin;
   const npub = profileTarget(pubkey)?.slice(6) ?? pubkey;
   const keyRow = (
-    <ProfileCopyField label="Public key" value={npub} copyLabel="Copy npub">
+    <ProfileCopyField
+      agentKey={displayAgent}
+      label="Public key"
+      value={npub}
+      copyLabel="Copy npub"
+    >
       <code className={styles.keyValue} title={npub}>
         {abbreviatedPublicKey(pubkey) ?? npub}
       </code>
@@ -1001,6 +1006,18 @@ function ProfileDetails({
                 (displayAgent ? plainInfo : renderPersonInfo)(
                   <>
                     <ProfileInfoBento
+                      ownerRow={
+                        knownAgent &&
+                        verifiedOwner && (
+                          <ProfileAgentIdentity
+                            key={verifiedOwner}
+                            session={session}
+                            owner={verifiedOwner}
+                            viewer={viewer}
+                            context={context}
+                          />
+                        )
+                      }
                       publicKeyRow={displayAgent ? keyRow : null}
                       username={
                         displayAgent ? undefined : profile?.verified?.username
@@ -1023,15 +1040,6 @@ function ProfileDetails({
                       </div>
                     )}
                     {!displayAgent && !profile?.verified && keyRow}
-                    {knownAgent && verifiedOwner && (
-                      <ProfileAgentIdentity
-                        key={verifiedOwner}
-                        session={session}
-                        owner={verifiedOwner}
-                        viewer={viewer}
-                        context={context}
-                      />
-                    )}
                     <ProfilePublicMetadata nip05={profile?.nip05} />
                     {status === "loading"
                       ? (!profile || (profile.verified && retrying)) && (

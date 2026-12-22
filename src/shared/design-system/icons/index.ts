@@ -256,6 +256,8 @@ import TablerHandStopIcon from "@tabler/icons-react/dist/esm/icons/IconHandStop.
 export const HandStopIcon = defineIcon("tabler", TablerHandStopIcon);
 import TablerHashIcon from "@tabler/icons-react/dist/esm/icons/IconHash.mjs";
 export const HashIcon = defineIcon("tabler", TablerHashIcon);
+import TablerKeyIcon from "@tabler/icons-react/dist/esm/icons/IconKey.mjs";
+export const KeyIcon = defineIcon("tabler", TablerKeyIcon);
 import TablerKeyboardIcon from "@tabler/icons-react/dist/esm/icons/IconKeyboard.mjs";
 export const KeyboardIcon = defineIcon("tabler", TablerKeyboardIcon);
 import TablerLightningIcon from "@tabler/icons-react/dist/esm/icons/IconBolt.mjs";
