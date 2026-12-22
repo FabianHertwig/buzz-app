@@ -9,6 +9,7 @@ import { setNamePreference } from "./name-preference";
 import {
   rememberVerified,
   searchedNames,
+  useVerifiedLookup,
   useVerifiedNames,
   withVerifiedNames,
   type VerifiedNamesSession,
@@ -39,7 +40,11 @@ function fake(shared = new Map<string, { verified?: VerifiedProfile }>()) {
   let release = () => {};
   let hold = false;
   const verified = vi.fn(
-    async (subjects: readonly string[], signal: AbortSignal) => {
+    async (
+      subjects: readonly string[],
+      signal: AbortSignal,
+      _priority?: string,
+    ) => {
       reads.push({ subjects, signal });
       const asked = authority;
       if (hold) await new Promise<void>((resolve) => (release = resolve));
@@ -204,6 +209,50 @@ it("asks every page of a longer list, and asks again once a lookup is stale", as
     expect(later.result.current.size).toBe(45);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("stops waiting when its read fails, and waits again for the next lookup of the same people", async () => {
+  const t = fake();
+  const people = [{ pubkey: key(1) }];
+  let shown: typeof people = people;
+  t.verified.mockRejectedValueOnce(new Error("offline"));
+  const hook = renderHook(() => useVerifiedLookup(t.session, shown));
+  expect(hook.result.current.pending).toBe(true);
+  await waitFor(() => expect(hook.result.current.pending).toBe(false));
+  expect(hook.result.current.names.size).toBe(0);
+  // The picker closes and reopens on the same page.
+  shown = [];
+  hook.rerender();
+  t.holdReads();
+  shown = people;
+  hook.rerender();
+  expect(hook.result.current.pending).toBe(true);
+  await act(async () => t.release());
+  expect(hook.result.current.pending).toBe(false);
+  expect(hook.result.current.names.get(key(1))?.displayName).toBe("v1");
+});
+
+it("keeps an expired name without waiting while it is read again", async () => {
+  const t = fake();
+  const people = [{ pubkey: key(1) }];
+  const options = { priority: "foreground" } as const;
+  const first = renderHook(() => useVerifiedLookup(t.session, people, options));
+  await waitFor(() => expect(first.result.current.pending).toBe(false));
+  first.unmount();
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+  try {
+    t.holdReads();
+    const later = renderHook(() =>
+      useVerifiedLookup(t.session, people, options),
+    );
+    expect(t.reads).toHaveLength(2);
+    expect(t.verified.mock.lastCall?.[2]).toBe("foreground");
+    expect(later.result.current.pending).toBe(false);
+    expect(later.result.current.names.get(key(1))?.displayName).toBe("v1");
+    await act(async () => t.release());
+  } finally {
+    now.mockRestore();
   }
 });
 

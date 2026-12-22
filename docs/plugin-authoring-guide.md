@@ -1053,6 +1053,48 @@ access and resolve the link again. Settings resumes an ordinary Channels visit.
 If Settings covered a contributed page, Buzz rechecks the link and preserves the
 page's local state when the same page and route return.
 
+## Notification sound selection
+
+On hosts with `notifications.soundSelector`, a plugin can choose a bundled sound
+for an existing alert without producing another notification. Check the capability
+before registering. Keep the selector synchronous and side-effect-free:
+
+```js
+ctx.notifications.soundSelector({
+  id: "sound-choice",
+  select({ target, category }) {
+    if (target.kind === "conversation" && category === "mention") return "ping";
+    return undefined; // Keep the category default.
+  },
+});
+```
+
+Selectors run only after OS acceptance and all existing eligibility and audio
+checks. They cannot enable a disabled category, override Mute, the master alerts
+or Sound switches, or a category set to Silent. Names come from
+`notifications.soundNames()`; Silent is not a selectable override. The first
+valid name in ascending JavaScript code-unit order of the full `pluginId/id`
+contribution key wins; throws, unsupported values and `undefined` decline.
+Disabling or removing a selector restores the default, including for an OS
+submission still in flight. No choices are stored by
+the host: plugins own their UI and personal persistence.
+
+**Trust and metadata:** any installed plugin that injects `notifications` can
+register a selector. Its callback may receive the target (including account,
+community, conversation and message identifiers when present) and category of any
+alert that reaches this audio-selection stage, not just categories the plugin
+registered. Selection stops at the first valid choice, so this is not a complete
+alert feed. The synchronous, side-effect-free requirement is an author contract,
+not enforced isolation or a new permission boundary. As with other unsandboxed
+plugin APIs, install only authors you trust with your account and computer; see
+[plugin trust](plugins.md#trust).
+
+For a user-initiated preview, call `notifications.previewSound(name)`. Its return
+value stops the preview; call it before another preview and when its UI closes or
+changes conversation/community. The host also stops it on account changes,
+master alerts/Sound off, completion and plugin disposal. Previewing sends no OS
+notification. These methods are part of the existing `Notifications` author type.
+
 ## Quiet agent conversations
 
 A plugin whose conversations are mostly agent output, such as a run channel
@@ -1900,6 +1942,17 @@ latest message in that conversation, respecting **Remember mentioned agents**.
 It never searches earlier messages, uses another person's or agent's message, or
 uses a Solo chat's member or main-agent fallback. No message, no eligible tags,
 or history still loading means empty.
+
+In a long conversation the viewer's latest message may be older than the loaded
+messages. `ctx.conversation.latestMessageLookup` names the places where Buzz
+looks it up: `thread`, `channel` (which includes DMs) and `solo`. There a reply
+stays empty until the lookup ends, then follows that message while untouched. If
+the lookup fails, it follows the viewer's latest loaded message, or stays empty
+without one. In a channel or Solo chat Buzz checks the viewer's newest 50
+messages, thread replies included. If all of them are thread replies, it can't
+tell, and the reply stays empty too. Where a place is missing, empty can also
+mean the message is not loaded, so answer your own default there if empty would
+be wrong.
 
 Later history, membership and name evidence may update an untouched prefill,
 including the Solo toolbar. A follow-up left after sending can seed again when

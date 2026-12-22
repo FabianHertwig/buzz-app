@@ -122,6 +122,7 @@ import { InlineChip } from "../../shared/design-system/ui/InlineChip";
 import { MessageEditScope, useMessageEditScope } from "./MessageEditScope";
 import { registerMessageList } from "./message-selection";
 import { setEditWithUpArrowPreference } from "./edit-key-preference";
+import type { LatestOwn } from "../relay/own-messages";
 import { createRelaySession, type RelaySession } from "../relay/session";
 import {
   cachedRoster,
@@ -806,6 +807,8 @@ function mount(
     },
     onSend,
     session: props.session,
+    /** The session the composer has now, as after `retarget`. */
+    current: () => props.session,
     emojiListeners,
     user: userEvent.setup(),
     commands: () => commands,
@@ -12412,6 +12415,136 @@ it("seeds when the thread finishes loading after the composer mounted", () => {
   expect(viewRevision("scope", "draft:channel:thread:root")).toBeNull();
 });
 
+it("fills a latest-message set once the viewer's thread message is found, unless they typed first", () => {
+  const h = mount({ threadRootId: "root" });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  h.setWorkspaceDefault({ source: "latest-message" });
+  expect(h.input()).toHaveValue("");
+  h.retarget({ threadSeed: startedSeed([first.pubkey]) });
+  expect(h.input()).toHaveValue("@Honey ");
+  h.fill("Typed first");
+  h.retarget({
+    threadSeed: { ...startedSeed([second.pubkey]), id: "f".repeat(64) },
+  });
+  expect(h.input()).toHaveValue("Typed first");
+});
+
+it.each(["channel", "Solo chat"])(
+  "fills a latest-message set in a %s once the viewer's unloaded message is found, unless they typed or cleared it",
+  (place) => {
+    const viewer = "e".repeat(64);
+    const h =
+      place === "Solo chat"
+        ? mountSoloChat([first.pubkey, second.pubkey], { viewer }).h
+        : mount({}, undefined, viewer);
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Ada", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    let latest: LatestOwn = "pending";
+    const listeners = new Set<() => void>();
+    const find = (next: LatestOwn) =>
+      act(() => {
+        latest = next;
+        for (const listener of [...listeners]) listener();
+      });
+    const found = (pubkey: string, id: string) =>
+      editableMessage({ id, authorId: viewer, mentions: [pubkey] });
+    const session = h.current();
+    h.retarget({
+      session: {
+        ...session,
+        channels: {
+          ...session.channels,
+          latestOwn: () => latest,
+          subscribeLatestOwn(_id: string, listener: () => void) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        },
+      } as unknown as RelaySession,
+    });
+    // No plugin asks for the latest message, so nothing is looked up.
+    expect(listeners.size).toBe(0);
+    const recipients = () =>
+      (h.commands().audience?.recipients ?? h.commands().recipients).map(
+        ({ pubkey }) => pubkey,
+      );
+    h.setWorkspaceDefault({ source: "latest-message" });
+    expect(recipients()).toEqual([]);
+    find("unknown");
+    expect(recipients()).toEqual([]);
+    // Nor while the viewer keeps Buzz from remembering agents.
+    act(() => {
+      setRememberAgentsPreference(false);
+    });
+    expect(listeners.size).toBe(0);
+    act(() => {
+      setRememberAgentsPreference(true);
+    });
+    find(found(second.pubkey, "1".repeat(64)));
+    expect(recipients()).toEqual([second.pubkey]);
+    if (place === "Solo chat") return;
+    h.fill("");
+    find(found(first.pubkey, "2".repeat(64)));
+    expect(recipients()).toEqual([]);
+    h.fill("Typed first");
+    find(found(second.pubkey, "3".repeat(64)));
+    expect(h.input()).toHaveValue("Typed first");
+  },
+);
+
+it("loads the name of the agent tagged in the viewer's unloaded message, and tags it", async () => {
+  const viewer = "e".repeat(64);
+  const h = mount({}, undefined, viewer);
+  h.setLibrary([]);
+  const session = h.current();
+  const latest = editableMessage({
+    authorId: viewer,
+    mentions: [second.pubkey],
+  });
+  h.retarget({
+    session: {
+      ...session,
+      channels: {
+        ...session.channels,
+        latestOwn: () => latest,
+        subscribeLatestOwn: () => () => {},
+      },
+      profiles: {
+        ...session.profiles,
+        // The relay's answer to a profile read.
+        ensure: async (pubkeys: readonly string[]) => {
+          if (pubkeys.includes(second.pubkey))
+            h.setProfiles(
+              new Map([[second.pubkey, { name: "Bea", isAgent: true }]]),
+            );
+        },
+      },
+    } as unknown as RelaySession,
+  });
+  h.setWorkspaceDefault({ source: "latest-message" });
+  await waitFor(() => expect(h.input()).toHaveValue("@Bea "));
+});
+
+it("leaves a reply typed before the viewer's latest message is known, and sends it to no one else", async () => {
+  const h = mount({ threadRootId: "root" });
+  h.setProfiles(honeyAgent);
+  h.fill("Typed first");
+  h.retarget({ threadSeed: editableMessage({ mentions: [first.pubkey] }) });
+  expect(h.input()).toHaveValue("Typed first");
+  h.submit();
+  await waitFor(() => expect(h.messages.reply).toHaveBeenCalled());
+  expect(h.messages.reply.mock.calls[0]?.[3]).toEqual([]);
+});
+
 it("seeds when the profiles arrive after the thread loaded into a mounted composer", async () => {
   // The profile subscription goes live with `threadSeed`, not at mount.
   const h = mount({ threadRootId: "root" });
@@ -13822,7 +13955,7 @@ it("pastes more than 32 quiet links inside a code block as literal text, since c
   expect(screen.queryByText(QUIET_LIMIT)).toBeNull();
 });
 
-it("says why pasted @.names for the agents a Solo chat sends to stay text, in one sentence for both", async () => {
+it("says why pasted @.names for the agents a Solo chat sends to stay text, in one sentence for both and once for a repeat", async () => {
   const { h, ada, bea, sendingTo } = mountSoloAgents();
   act(() => h.commands().audience?.only([ada, bea]));
   expect(sendingTo("Ada, Bea")).toBeInTheDocument();
@@ -13830,6 +13963,14 @@ it("says why pasted @.names for the agents a Solo chat sends to stay text, in on
   h.submit();
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "@Ada, @Bea are already agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first. Send again to send them as text.",
+  );
+  expect(h.messages.send).not.toHaveBeenCalled();
+  // Naming one agent twice names one person.
+  await userEvent.clear(h.input());
+  pasteText(h.input(), "@.Ada @.Ada hi");
+  h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "@Ada is already one of the agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first. Send again to send them as text.",
   );
   expect(h.messages.send).not.toHaveBeenCalled();
 });
@@ -22656,6 +22797,116 @@ it("keeps Enter from sending while the mention popup is still searching", async 
   await h.user.keyboard("{Enter}");
   expect(h.messages.send).not.toHaveBeenCalled();
   expect(h.input()).toHaveValue("Hey @Mira Example ");
+});
+
+/** `@kel` finds the agent Kelp and Kelsey, whose names a held read verifies. */
+function mountVerifiedMention(name = "Kelsey") {
+  const authority = { pubkey: "f".repeat(64), multipleIssuers: false };
+  const kelsey = { pubkey: "c".repeat(64), name };
+  const reads: ReturnType<typeof deferred<unknown>>[] = [];
+  const h = mountDirectoryMention({
+    directMessages: {
+      verified: () => {
+        const read = deferred<unknown>();
+        reads.push(read);
+        return read.promise;
+      },
+    },
+  });
+  h.session.profiles.verifiedAuthority = () => authority;
+  return {
+    ...h,
+    reads,
+    page: {
+      people: [{ pubkey: "d".repeat(64), name: "Kelp", isAgent: true }, kelsey],
+      hasMore: false,
+    },
+    verify: (read: number) =>
+      act(async () =>
+        reads[read]?.resolve({
+          authority,
+          profiles: new Map([
+            [
+              kelsey.pubkey,
+              {
+                displayName: "Kelsey Ng",
+                username: "kel",
+                issuerLabel: "Example",
+                verifiedAt: 1,
+                status: "checked",
+                multipleIssuers: false,
+              },
+            ],
+          ]),
+        }),
+      ),
+  };
+}
+
+it("keeps Enter from sending while found people wait for their verified names", async () => {
+  const h = mountVerifiedMention();
+  await h.user.type(h.input(), "Hey @kel");
+  await waitFor(() => expect(h.people).toHaveBeenCalled());
+  await h.release(h.page);
+  await waitFor(() => expect(h.reads).toHaveLength(1));
+  expect(screen.getByText("Searching community…")).toBeInTheDocument();
+  expect(screen.queryByRole("option")).toBeNull();
+  await h.user.keyboard("{Enter}");
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("Hey @kel");
+  await h.verify(0);
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("Kelsey Ng");
+  await h.user.keyboard("{Enter}");
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("Hey @Kelsey Ng ");
+});
+
+it.each([
+  ["Kelsey Ng", false],
+  ["Kelsey Ng", true],
+  ["Kelsey ", false],
+])(
+  "Enter picks a person found by the words %j, verified first: %s",
+  async (words, verified) => {
+    const h = mountVerifiedMention("Kelsey Ng");
+    pasteText(h.input(), `Hey @${words}`);
+    await waitFor(() => expect(h.people).toHaveBeenCalled());
+    await h.release(h.page);
+    await waitFor(() => expect(h.reads).toHaveLength(1));
+    if (verified) await h.verify(0);
+    // No username has a space, so nobody waits for one.
+    await screen.findByRole("option", { name: /Kelsey Ng/ });
+    await h.user.keyboard("{Enter}");
+    expect(h.messages.send).not.toHaveBeenCalled();
+    expect(h.input()).toHaveValue("Hey @Kelsey Ng ");
+  },
+);
+
+it("shows a pasted public key's person without waiting for their verified name", async () => {
+  const h = mountVerifiedMention();
+  pasteText(h.input(), `@${"c".repeat(64)}`);
+  await waitFor(() => expect(h.people).toHaveBeenCalled());
+  await h.release({ ...h.page, people: h.page.people.slice(1) });
+  await waitFor(() => expect(h.reads).toHaveLength(1));
+  expect(screen.getByRole("option")).toHaveTextContent("Kelsey");
+});
+
+it("waits for verified names again when the mention popup reopens after a failed read", async () => {
+  const h = mountVerifiedMention();
+  await h.user.type(h.input(), "@kel");
+  await waitFor(() => expect(h.people).toHaveBeenCalled());
+  await h.release(h.page);
+  await waitFor(() => expect(h.reads).toHaveLength(1));
+  await act(async () => h.reads[0]?.reject(new Error("offline")));
+  // The failure ends the wait: both show by their profile names.
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("Kelp");
+  expect(screen.queryByText("Searching community…")).toBeNull();
+  await h.user.clear(h.input());
+  await h.user.type(h.input(), "@kel");
+  await waitFor(() => expect(h.reads.length).toBeGreaterThan(1));
+  expect(screen.queryByRole("option")).toBeNull();
+  await h.verify(h.reads.length - 1);
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("Kelsey Ng");
 });
 
 it("extends a chip held on punctuation over the rest of the longer member name it starts", async () => {

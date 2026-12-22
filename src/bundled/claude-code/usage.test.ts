@@ -12,9 +12,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SessionUsage } from "../../features/agents/service";
-import { withRevision } from "../../features/agents/session-usage";
+import {
+  onUsageReport,
+  withRevision,
+} from "../../features/agents/session-usage";
 import { manifestProcesses } from "./claude-testing";
-import { readUsage, sessionUsage } from "./usage";
+import { readUsage, reportRequest, sessionUsage } from "./usage";
 
 // A line larger than this is left unread; small enough for test files.
 vi.mock("../../buzz-mcp/app-client", async (original) => ({
@@ -138,6 +141,34 @@ it("observes each streamed request once, with its subagents, unknown counts left
       },
     ],
   });
+});
+
+it("reports a running request without the output count it does not know yet", () => {
+  const reported = vi.fn();
+  const stop = onUsageReport(reported);
+  reportRequest(agent, {
+    type: "assistant",
+    request_id: "req-1",
+    message: {
+      id: "msg-1",
+      model: "claude-opus-5-5",
+      usage: {
+        input_tokens: 2,
+        cache_creation_input_tokens: 40,
+        cache_read_input_tokens: 900,
+        output_tokens: 5,
+      },
+    },
+  });
+  stop();
+  expect(reported).toHaveBeenCalledExactlyOnceWith(
+    agent,
+    expect.objectContaining({
+      requestId: "req-1",
+      model: "claude-opus-5-5",
+      tokens: { input: 2, cacheRead: 900, cacheWrite: 40 },
+    }),
+  );
 });
 
 it("reports what it could not read as the snapshot's gaps", () => {

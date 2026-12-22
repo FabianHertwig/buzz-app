@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { setClockPreference } from "../../shared/clock-preference";
 import { ProfileLocalTime } from "./ProfileLocalTime";
@@ -16,7 +16,7 @@ it("refreshes at each minute boundary and stops when unmounted", () => {
   const view = render(
     <ProfileLocalTime timeZone="UTC" className="local-time" />,
   );
-  const time = () => screen.getByText(/local time/).textContent;
+  const time = () => view.container.textContent;
   expect(time()).toMatch(/3:41|15:41/);
   act(() => vi.advanceTimersByTime(29_999));
   expect(time()).toMatch(/3:41|15:41/);
@@ -38,22 +38,23 @@ it("renders nothing and schedules nothing for an unknown zone", () => {
   expect(vi.getTimerCount()).toBe(0);
 });
 
-it("adds the difference and the zone on its own line unless details are off", () => {
+it("adds the difference unless details are off, and never the zone", () => {
   const view = render(
     <ProfileLocalTime timeZone="Pacific/Kiritimati" className="local-time" />,
   );
-  expect(screen.getByText("Pacific/Kiritimati")).toBeVisible();
-  expect(screen.getByText(/local time/).textContent).toMatch(/ahead$/);
+  expect(view.container).toHaveTextContent(/(AM|PM|\d\d:\d\d).*ahead$/);
+  expect(view.container).not.toHaveTextContent(/Kiritimati/);
   act(() => setClockPreference({ localTimeDetails: false }));
-  expect(screen.queryByText("Pacific/Kiritimati")).toBeNull();
-  expect(screen.getByText(/local time/).textContent).toMatch(/local time$/);
+  expect(view.container).not.toHaveTextContent(/ahead|Kiritimati/);
   view.unmount();
 });
 
 it("catches up when the window returns after sleep", () => {
   vi.useFakeTimers({ now: new Date("2026-01-15T15:41:30Z") });
-  render(<ProfileLocalTime timeZone="UTC" className="local-time" />);
-  const time = () => screen.getByText(/local time/).textContent;
+  const view = render(
+    <ProfileLocalTime timeZone="UTC" className="local-time" />,
+  );
+  const time = () => view.container.textContent;
   expect(time()).toMatch(/3:41|15:41/);
   // Asleep: the clock moves on without the timer firing.
   vi.setSystemTime(new Date("2026-01-15T18:05:10Z"));

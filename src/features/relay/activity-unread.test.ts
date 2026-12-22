@@ -1233,7 +1233,7 @@ test("a Mark all as read on a list only hydrated from cache waits for a fresh re
     [],
     [conversationRow(DM, { kind: "dm", unread: true, preview: hex("d") })],
     [],
-    { v: 1, marker: "0.9", rows: [savedDm], totals: totals({ dm: 0 }) },
+    { v: 2, marker: "0.9", rows: [savedDm], totals: totals({ dm: 0 }) },
   );
   expect(h.store.snapshot().status).toBe("ready");
   await h.unread.markAllChannelsRead();
@@ -1255,7 +1255,7 @@ test("a Mark all as read clicked while the first read backs off is sent once a r
     [],
     [conversationRow(DM, { kind: "dm", unread: true, preview: hex("d") })],
     [],
-    { v: 1, marker: "0.9", rows: [savedDm], totals: totals({ dm: 1 }) },
+    { v: 2, marker: "0.9", rows: [savedDm], totals: totals({ dm: 1 }) },
   );
   const request = h.relay.host.request;
   let throttled = false;
@@ -1292,7 +1292,7 @@ test("a Mark all as read during carryover marks rows NIP-RS shows unread, not ev
     [conversationRow(DM, { kind: "dm", unread: false, preview: hex("d") })],
     [],
     {
-      v: 1,
+      v: 2,
       marker: "0.9",
       rows: readIds.map((id) =>
         conversationRow(id, { unread: false, preview: hex("e") }),

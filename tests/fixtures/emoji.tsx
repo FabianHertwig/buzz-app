@@ -137,6 +137,7 @@ const sessions = ["a", "b"].map((community) => {
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
       scope: community,
+      stableMedia: true,
       media: (url) =>
         url.includes("no-source")
           ? undefined

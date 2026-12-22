@@ -508,6 +508,42 @@ it("offers only local agents in this community, including cached searches after 
   ).toBeVisible();
 });
 
+it("shows whether each person is around before they are picked", async () => {
+  const t = setup();
+  const [first, second] = people;
+  assert(first && second);
+  const presence = new Map([
+    [first.pubkey, "online"],
+    [second.pubkey, "away"],
+  ]);
+  const listeners = new Set<() => void>();
+  Object.assign(t.session, {
+    presence: {
+      status: (pubkey: string) => presence.get(pubkey) ?? "unknown",
+      subscribe: (_pubkey: string, listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+  });
+  t.mount();
+  const online = await screen.findByRole("option", { name: "Person 1" });
+  expect(online).toHaveAccessibleDescription("Presence: online");
+  expect(
+    screen.getByRole("option", { name: "Person 2, Agent" }),
+  ).toHaveAccessibleDescription("Presence: away");
+  // Nothing known about a person leaves their row as it was.
+  expect(
+    screen.getByRole("option", { name: "Person 3" }),
+  ).not.toHaveAccessibleDescription();
+
+  presence.set(first.pubkey, "offline");
+  act(() => {
+    for (const listener of listeners) listener();
+  });
+  expect(online).toHaveAccessibleDescription("Presence: offline");
+});
+
 it("appends background pages without reshuffling and ranks new search results", async () => {
   const t = setup();
   const directory = [

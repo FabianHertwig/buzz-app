@@ -11,6 +11,7 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from "vitest";
 import { ReadError } from "./errors";
 import { ApiPaused } from "./http-admission";
@@ -53,7 +54,19 @@ function deferred<T>() {
 }
 /** How the shared reader rejects a job it retired or whose consumer aborted. */
 const cancelled = () => new DOMException("Relay read cancelled", "AbortError");
-function harness(role = "owner", type = "stream", owners = 1) {
+/** The rosters a harness's discovery was given: a join also applies the
+ * channel's signed metadata, which a roster miss doesn't depend on. */
+const acceptedRosters = (h: { acceptDiscovery: Mock }) =>
+  h.acceptDiscovery.mock.calls
+    .flatMap(([events]) => events as RelayEvent[])
+    .filter((event) => event.kind === 39002);
+
+function harness(
+  role = "owner",
+  type = "stream",
+  owners = 1,
+  rosterAuthors?: (channel: string, signal?: AbortSignal) => Promise<string[]>,
+) {
   let timestamp = 100;
   const record = (kind: number, tags: string[][], content = "") =>
     finalizeEvent({ kind, tags, content, created_at: timestamp++ }, relayKey);
@@ -147,6 +160,7 @@ function harness(role = "owner", type = "stream", owners = 1) {
     canAccess: () => active,
     removed,
     acceptDiscovery,
+    ...(rosterAuthors ? { rosterAuthors } : {}),
   });
   return {
     owner,
@@ -170,8 +184,11 @@ function harness(role = "owner", type = "stream", owners = 1) {
     },
   };
 }
-function preview(tags: string[][] = [["public"]]) {
-  const h = harness("member");
+function preview(
+  tags: string[][] = [["public"]],
+  rosterAuthors?: Parameters<typeof harness>[3],
+) {
+  const h = harness("member", "stream", 1, rosterAuthors);
   const metadata = h.record(39000, [
     ["d", id],
     ["t", "stream"],
@@ -896,9 +913,10 @@ it.each(["a direct role", "owner-agent evidence"] as const)(
           ),
     );
     try {
-      // An ordinary load reads the replica, which denies Archive.
+      // Offering the action reads the writer too, never the replica that
+      // would deny it.
       expect(await h.owner.capability.load(id)).toMatchObject({
-        canArchive: false,
+        canArchive: true,
       });
       await h.owner.capability.run("archive", id);
       expect(h.publish).toHaveBeenCalledOnce();
@@ -1453,16 +1471,34 @@ it.each(
           ["delete", "publication"],
           ["delete", "confirmation read"],
           ["join", "confirmation read"],
+          ["join", "signer lookup"],
           ["hide", "confirmation read"],
         ] as const
       ).map(([action, phase]) => [stop, action, phase] as const),
   ),
 )("%s during a published %s's %s", async (stop, action, phase) => {
-  const join = action === "join" ? preview() : undefined;
+  // The lookup of whose list to read, which shares a writer read as well.
+  let signerHeld = false;
+  const signerStarted = deferred<void>();
+  const signerGate = deferred<void>();
+  const published = () => !!join?.publish.mock.calls.length;
+  const signers =
+    phase === "signer lookup"
+      ? async () => {
+          if (signerHeld || !published()) return [relayAuthor];
+          signerHeld = true;
+          signerStarted.resolve();
+          await signerGate.promise;
+          // The session retires every shared read when access changes.
+          throw cancelled();
+        }
+      : undefined;
+  const join = action === "join" ? preview(undefined, signers) : undefined;
   const h = join ?? harness("owner", action === "hide" ? "dm" : "stream", 2);
   const caller = new AbortController();
-  const started = deferred<void>();
-  const gate = deferred<void>();
+  const lookup = phase === "signer lookup";
+  const started = lookup ? signerStarted : deferred<void>();
+  const gate = lookup ? signerGate : deferred<void>();
   if (phase === "publication") {
     const apply = h.publish.getMockImplementation();
     assert(apply);
@@ -1472,7 +1508,7 @@ it.each(
       started.resolve();
       await gate.promise;
     });
-  } else {
+  } else if (!lookup) {
     const currentRead = h.read.getMockImplementation();
     assert(currentRead);
     let held = false;
@@ -1509,15 +1545,14 @@ it.each(
       // A published command outlives revocation, usually its own effect, and
       // still confirms.
       await run;
-      if (roster)
-        expect(h.acceptDiscovery).toHaveBeenCalledExactlyOnceWith([roster]);
+      if (roster) expect(acceptedRosters(h)).toEqual([roster]);
       else if (action === "hide")
         expect(h.owner.capability.snapshot().hidden).toEqual([id]);
       else expect(h.removed).toHaveBeenCalledExactlyOnceWith(id);
     } else {
       await expect(run).rejects.toBeInstanceOf(ChannelLifecycleUnconfirmed);
       expect(h.removed).not.toHaveBeenCalled();
-      expect(h.acceptDiscovery).not.toHaveBeenCalled();
+      expect(acceptedRosters(h)).toEqual([]);
       expect(h.owner.capability.snapshot().hidden).toEqual([]);
     }
     expect(h.publish).toHaveBeenCalledOnce();
@@ -2578,14 +2613,13 @@ describe("caller publication guard", () => {
 });
 
 describe("join from a public preview", () => {
-  it("applies an existing membership without signing", async () => {
+  it("sends the join though a held roster already lists the viewer, and the readback confirms it", async () => {
     const h = preview();
     h.setEvents([h.metadata, h.roster(viewer)]);
     try {
       await h.owner.capability.run("join", id);
-      expect(h.sign).not.toHaveBeenCalled();
-      expect(h.publish).not.toHaveBeenCalled();
-      expect(h.acceptDiscovery).toHaveBeenCalledOnce();
+      expect(h.sign).toHaveBeenCalledOnce();
+      expect(h.publish).toHaveBeenCalledOnce();
     } finally {
       h.owner.dispose();
     }
@@ -2620,10 +2654,13 @@ describe("join from a public preview", () => {
       await vi.advanceTimersByTimeAsync(2500);
       await pending;
       vi.useRealTimers();
-      expect(h.acceptDiscovery).not.toHaveBeenCalled();
+      // The list that omits the viewer is applied, and decides.
+      const names = (event: RelayEvent) =>
+        event.tags.some(([name, key]) => name === "p" && key === viewer);
+      expect(acceptedRosters(h).some(names)).toBe(false);
       await h.owner.capability.run("join", id);
       expect(h.publish).toHaveBeenCalledTimes(2);
-      expect(h.acceptDiscovery).toHaveBeenCalledOnce();
+      expect(acceptedRosters(h).filter(names)).toHaveLength(1);
     } finally {
       vi.useRealTimers();
       h.owner.dispose();

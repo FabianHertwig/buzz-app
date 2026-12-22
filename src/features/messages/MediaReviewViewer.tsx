@@ -37,6 +37,7 @@ import type { Attachment, ChannelMessage } from "../relay/contracts";
 import { safeMessageUrl } from "../relay/message-content";
 import type { RelaySession } from "../relay/session";
 import type { ThreadView } from "../relay/threads";
+import { openingFrame } from "../relay/media";
 import { compareMessages } from "../relay/message-order";
 import { useProfileGeneration, useRowProfiles } from "../relay/react";
 import { rowProfileIds } from "../relay/membership";
@@ -657,7 +658,7 @@ function ReviewShell({
             (selectionRequest === 0 ? origin?.poster : undefined) ??
             (attachment.previewUrl
               ? session.media(attachment.previewUrl, undefined, channelId)
-              : undefined)
+              : openingFrame(source)?.poster)
           }
           initialTime={initialTime}
           markers={markers}

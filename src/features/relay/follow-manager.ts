@@ -467,10 +467,12 @@ export function createThreadFollowSync({
       showRelay && relay
         ? relayChoices(relay, mergeEntries(coordinates()))
         : mergeFollows(coordinates());
-    // Before the first complete load, device-local choices still apply.
+    // Before the first complete load, device-local choices still apply, except
+    // where the relay has an answer: a reset leaves its key out of `out`.
     if (!stored.imported)
       for (const [key, follow] of legacy.read())
-        if (!out.has(key)) out.set(key, follow);
+        if (!out.has(key) && !(showRelay && relay?.has(key)))
+          out.set(key, follow);
     merged = out;
     return out;
   }

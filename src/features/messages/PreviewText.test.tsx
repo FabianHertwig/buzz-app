@@ -792,6 +792,62 @@ it("waits for a preview to near its scroll pane, not the window", () => {
   }
 });
 
+it("defers binding offscreen previews inside a data-preview-scroll pane until they enter view", () => {
+  let notify: IntersectionObserverCallback | undefined;
+  let observed: Element | undefined;
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(callback: IntersectionObserverCallback) {
+        notify = callback;
+      }
+      observe(target: Element) {
+        observed = target;
+      }
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  const rect = vi
+    .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+    .mockImplementation(function (this: HTMLElement) {
+      return (
+        "previewScroll" in this.dataset
+          ? { top: 0, bottom: 160 }
+          : { top: 700, bottom: 720 }
+      ) as DOMRect;
+    });
+  try {
+    const view = render(
+      <div data-preview-scroll="">
+        <PreviewText
+          text="ugh @tomb"
+          mentions={{ content: "ugh @tomb", mentions: [tomb] }}
+          session={session}
+          channelId="room"
+        />
+      </div>,
+    ).container;
+    expect(chips(view)).toEqual([]);
+    act(() => {
+      if (observed)
+        notify?.(
+          [
+            {
+              isIntersecting: true,
+              target: observed,
+            } as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+    });
+    expect(chips(view)).toEqual(["tomb"]);
+  } finally {
+    rect.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("shows a mentioned profile's safe avatar in a preview chip and keeps the icon otherwise", () => {
   const pictured = new Map<string, Profile>([
     [

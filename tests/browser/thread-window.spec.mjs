@@ -644,3 +644,219 @@ for (const reading of [false, true, "exact"])
         .catch(() => {});
     }
   });
+
+const mac = process.platform === "darwin";
+const jumpKeys = mac ? ["Home", "Meta+ArrowUp"] : ["Home"];
+for (const gesture of ["fling", "scrollbar", ...jumpKeys])
+  test(
+    gesture === "fling"
+      ? "a fling reaching the old top during a prepend keeps the page seam in view"
+      : `${gesture} during a prepend reaches the new top`,
+    async ({ page, browserName }) => {
+      await page.goto("/tests/fixtures/messages.html?threadWindow=1");
+      const history = page.getByRole("region", { name: "Thread messages" });
+      await opened(page, history);
+      await reopen(page, 40);
+      const nativeDrag =
+        gesture === "scrollbar" && browserName === "webkit" && mac;
+      // Give Mac WebKit a real, hittable thumb even with overlay scrollbars.
+      if (nativeDrag)
+        await page.addStyleTag({
+          content: `
+            [aria-label="Thread messages"] { scrollbar-width: auto !important; scrollbar-color: auto !important; }
+            [aria-label="Thread messages"]::-webkit-scrollbar { width: 16px; }
+          `,
+        });
+      await expect.poll(() => asked(page)).toBe(2);
+      await expect(reply(history, 302)).toBeInViewport();
+      await history.evaluate((pane) => {
+        window.messagesFixture.holdOlderPage();
+        pane.scrollTop = 0;
+        pane.dispatchEvent(
+          new WheelEvent("wheel", { bubbles: true, deltaY: -1 }),
+        );
+      });
+      await expect.poll(() => asked(page)).toBe(3);
+      await expect(reply(history, 243)).toBeInViewport();
+
+      await page.evaluate(() => document.fonts.ready);
+      await history.focus();
+      await settle(page, history);
+      // Start just below the page seam. Model the compositor step separately
+      // from wheel dispatch so both engines deliver the same clamped distance.
+      const grip = await history.evaluate(async (pane) => {
+        const frame = () => new Promise(requestAnimationFrame);
+        const byId = (id) => pane.querySelector(`[data-message-id="${id}"]`);
+        const fixture = window.messagesFixture;
+        const ids = fixture.replyIds(fixture.report.rootId);
+        const anchor = byId(ids.at(-53));
+        const y = () => anchor.getBoundingClientRect().top;
+        pane.scrollTop = y() - pane.getBoundingClientRect().top;
+        await frame();
+        await frame();
+        const rect = pane.getBoundingClientRect();
+        const width = pane.offsetWidth - pane.clientWidth;
+        const thumb = (top) =>
+          rect.top +
+          ((top + pane.clientHeight / 2) * pane.clientHeight) /
+            pane.scrollHeight;
+        return {
+          width,
+          x: rect.right - width / 2,
+          y: thumb(pane.scrollTop),
+          // Close enough to the top that the deferred page is applied.
+          edge: thumb(50),
+          top: rect.top,
+        };
+      });
+      if (nativeDrag) {
+        expect(grip.width).toBeGreaterThan(0);
+        await page.mouse.move(grip.x, grip.y);
+        await page.mouse.down();
+      }
+      const action = nativeDrag ? "native drag" : gesture;
+      const drift = await history.evaluate(async (pane, gesture) => {
+        const frame = () => new Promise(requestAnimationFrame);
+        const fixture = window.messagesFixture;
+        const ids = fixture.replyIds(fixture.report.rootId);
+        const byId = (id) => pane.querySelector(`[data-message-id="${id}"]`);
+        const anchor = byId(ids.at(-53));
+        const y = () => anchor.getBoundingClientRect().top;
+        const step = pane.scrollTop;
+        const expected = y();
+        const samples = [];
+        const wheel = () => {
+          const event = new WheelEvent("wheel", {
+            bubbles: true,
+            cancelable: true,
+            deltaY: -step,
+          });
+          // WebKit can start its own scroll for a synthetic wheel. Apply the
+          // whole step below, independently of the speed of the relay.
+          event.preventDefault();
+          pane.dispatchEvent(event);
+        };
+        const pointer = (type) =>
+          pane.dispatchEvent(
+            new PointerEvent(type, {
+              pointerId: 1,
+              pointerType: "mouse",
+              isPrimary: true,
+              button: 0,
+              buttons: type === "pointerdown" ? 1 : 0,
+              bubbles: true,
+            }),
+          );
+        if (gesture === "scrollbar") {
+          pointer("pointerdown");
+          // An arrow key must not end the drag.
+          pane.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+        } else if (gesture !== "native drag") wheel();
+        fixture.releaseOlderPage();
+        do {
+          await frame();
+          samples.push(y() - expected);
+        } while (!byId(ids.at(-61)) && samples.length < 60);
+        if (!byId(ids.at(-61))) throw new Error("Older page did not arrive");
+        fixture.holdOlderPage();
+        if (gesture === "scrollbar") {
+          // Release before the browser delivers the scroll event.
+          pane.scrollTop = 0;
+          pointer("pointerup");
+        } else if (gesture === "fling") {
+          // Rows that measure after the step would apply the page for it.
+          for (let i = 0; i < 12; i++) {
+            wheel();
+            await frame();
+          }
+          pane.scrollTop -= step;
+        } else return samples;
+        for (let i = 0; i < 3; i++) {
+          await frame();
+          samples.push(
+            gesture === "fling" ? y() - expected - step : pane.scrollTop,
+          );
+        }
+        return samples;
+      }, action);
+      // Setting scrollTop directly misses an interrupted native drag or key.
+      if (nativeDrag) {
+        const top = () => history.evaluate((pane) => pane.scrollTop);
+        try {
+          // The page is applied under the held thumb, which must keep its grip.
+          const before = await top();
+          await page.mouse.move(grip.x, grip.edge, { steps: 4 });
+          await expect.poll(top).toBeGreaterThan(before);
+          await page.mouse.move(grip.x, grip.top + 1, { steps: 12 });
+        } finally {
+          // A fast release can precede the last native scroll event.
+          await page.mouse.up();
+        }
+      } else if (jumpKeys.includes(gesture)) {
+        await page.keyboard.press(gesture);
+      }
+      if (nativeDrag || jumpKeys.includes(gesture)) {
+        await expect
+          .poll(() => history.evaluate((p) => p.scrollTop))
+          .toBeLessThan(2);
+      }
+      expect(
+        Math.max(...drift.map(Math.abs)),
+        JSON.stringify(drift),
+      ).toBeLessThan(2);
+      if (gesture === "fling") {
+        await expect(reply(history, 242)).toBeInViewport();
+        await expect(reply(history, 243)).toBeInViewport();
+      }
+      if (gesture !== "Home") return;
+      // The next page lands before the jump settles, while a selection keeps
+      // the old top reply mounted. The reader stays at the new top, or at the
+      // place a smaller step then took them to.
+      const top = () => history.evaluate((pane) => pane.scrollTop);
+      const height = () => history.evaluate((pane) => pane.scrollHeight);
+      const pointer = (type) =>
+        history.dispatchEvent(type, {
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+          button: 0,
+        });
+      let pages = 4;
+      for (const step of [undefined, "ArrowDown"]) {
+        await settle(page, history);
+        // The first reply can lose its author line. The second keeps its size.
+        const second = await history.evaluate((pane, step) => {
+          const rows = pane.querySelectorAll("ol [data-message-id]");
+          if (step) getSelection().removeAllRanges();
+          else getSelection().selectAllChildren(rows[0].querySelector("p"));
+          return rows[1].dataset.messageId;
+        }, step);
+        const row = history.locator(`[data-message-id="${second}"]`);
+        const before = await height();
+        await pointer("pointerdown");
+        await page.keyboard.press("Home");
+        if (step) {
+          // WebKit may not scroll at all for a key released at once.
+          await history.dispatchEvent("keydown", { key: step });
+          await history.evaluate((pane) => {
+            pane.scrollTop = 40;
+          });
+          await settle(page, history);
+        }
+        await expect.poll(() => asked(page)).toBe(pages++);
+        const place = (await row.boundingBox()).y;
+        await page.evaluate(() => window.messagesFixture.releaseOlderPage());
+        await expect.poll(height).toBeGreaterThan(before + 1000);
+        await page.evaluate(() => window.messagesFixture.holdOlderPage());
+        await pointer("pointerup");
+        // Outlasts the 150ms of quiet that ends the jump.
+        await settle(page, history);
+        if (step) {
+          await expect(row).toBeInViewport();
+          expect(Math.abs((await row.boundingBox()).y - place)).toBeLessThan(2);
+        } else expect(await top()).toBeLessThan(2);
+      }
+    },
+  );

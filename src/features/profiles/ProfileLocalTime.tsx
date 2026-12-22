@@ -5,17 +5,15 @@ import {
 } from "../../shared/clock-preference";
 import { localTimeLabel, profileTimeZone } from "./local-time";
 
-/** Someone's local time from their profile `tz`, refreshed on each minute;
- * renders nothing when they have not shared a usable zone. */
+/** Someone's local time from their profile `tz` and, with time zone details
+ * on, how far it is from the viewer's, refreshed on each minute; renders
+ * nothing when they have not shared a usable zone. */
 export function ProfileLocalTime({
   timeZone,
   className,
-  inlineDetails = false,
 }: {
   timeZone: string | undefined;
   className: string;
-  /** Full profile row: clock and relative offset, without a repeated zone. */
-  inlineDetails?: boolean;
 }) {
   const { localTimeDetails } = useClockPreference();
   const zone = profileTimeZone(timeZone);
@@ -52,21 +50,11 @@ export function ProfileLocalTime({
     },
   );
   if (!label) return null;
-  if (inlineDetails) {
-    const [clock, offset] = label.split(" local time");
-    return (
-      <span className={className}>
-        {clock}
-        {offset && <span className="text-secondary">{offset}</span>}
-      </span>
-    );
-  }
+  const [clock, offset] = label.split(" local time");
   return (
-    <>
-      <p className={className}>{label}</p>
-      {localTimeDetails && (
-        <p className={className}>{zone?.replaceAll("_", " ")}</p>
-      )}
-    </>
+    <span className={className}>
+      {clock}
+      {offset && <span className="text-secondary">{offset}</span>}
+    </span>
   );
 }

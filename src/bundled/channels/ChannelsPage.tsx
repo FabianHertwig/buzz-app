@@ -140,6 +140,7 @@ import { OpenPinnedMessagesContext } from "../../features/messages/use-pins";
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import { placeExactOpening } from "../../features/conversation/exact-opening";
 import { confirmedChannel } from "../../features/conversation/ConfirmedChannel";
+import { ConversationHost } from "../../features/conversation/ConversationHost";
 import { ThreadLinkOffer } from "../../features/messages/thread-link-offer";
 import {
   holdsMessageLinkOffer,
@@ -441,12 +442,33 @@ export function ChannelsPage({
   );
 }
 
-/** Recent ordering reads activity, which the workspace's roster ignores. */
+/** Recent ordering reads activity, which the workspace's roster ignores.
+ * Profiles open over the page, as from an existing DM's preview here, since
+ * a new message has no conversation for a side panel to sit beside. */
 function LiveNewMessage(
-  props: Omit<React.ComponentProps<typeof NewMessage>, "channels">,
+  props: Omit<
+    React.ComponentProps<typeof NewMessage>,
+    "channels" | "onOpenProfile"
+  >,
 ) {
   const { channels } = useChannelList(props.session.channels);
-  return <NewMessage {...props} channels={channels} />;
+  return (
+    <ConversationHost
+      host={props.host}
+      session={props.session}
+      scope={props.scope}
+      channelId=""
+      channelName=""
+    >
+      {({ onOpenLink }) => (
+        <NewMessage
+          {...props}
+          channels={channels}
+          onOpenProfile={(target) => onOpenLink(target)}
+        />
+      )}
+    </ConversationHost>
+  );
 }
 
 const subscribeNever = () => () => {};

@@ -78,6 +78,14 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.chipProfile {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
 .remove {
   position: relative;
   display: grid;

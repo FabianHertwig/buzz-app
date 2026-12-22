@@ -115,7 +115,7 @@ function makeSession(
     ),
   ];
   const saved = {
-    v: 1,
+    v: 2,
     marker: "100.5",
     rows: [
       conversationRow(options.channelId, {
@@ -483,7 +483,7 @@ it("includes manual whole-thread marks (Undo) in shadow comparison whether the r
   });
   const relay = scriptedRelay();
   const saved = {
-    v: 1,
+    v: 2,
     marker: "100.5",
     rows: [
       conversationRow(CHANNEL, { unread: false }),
@@ -677,7 +677,7 @@ it("ignores display-only cached mutes in shadow row comparison when preference r
     metadata(relayKey, CHANNEL, CHANNEL, 10, []),
   ];
   const saved = {
-    v: 1,
+    v: 2,
     marker: "100.5",
     rows: [
       conversationRow(CHANNEL, {

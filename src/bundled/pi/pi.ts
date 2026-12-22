@@ -43,10 +43,18 @@ export type ToolResult = Readonly<{
   isError?: boolean;
   final?: boolean;
 }>;
+/** What an answer records of its model request. */
+export type PiAnswer = Readonly<{
+  responseId?: string;
+  model?: string;
+  usage?: unknown;
+}>;
 export type PiEvent = Readonly<
   { agent: string; conversation: number } & (
     | { type: "placed"; request: string; entry: number }
     | { type: "step"; tool: string; target?: string; origin?: "buzz" }
+    /** An answer's own record of the model request it came from. */
+    | { type: "usage"; message: PiAnswer }
   )
 >;
 export type PiHookCall = Readonly<{

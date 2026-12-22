@@ -76,6 +76,12 @@ function setup(
     dispose: vi.fn(),
   };
   const plays: string[] = [];
+  const previewFinished = deferred<void>();
+  const previewStop = vi.fn();
+  const preview = vi.fn(() => ({
+    stop: previewStop,
+    finished: previewFinished.promise,
+  }));
   const service = new NotificationsService(
     ctx,
     navigation.navigation,
@@ -84,6 +90,7 @@ function setup(
     undefined,
     (name) => plays.push(name),
     () => present,
+    preview,
   );
   service.selectViewer(viewer);
   return {
@@ -97,6 +104,9 @@ function setup(
     values,
     host,
     plays,
+    preview,
+    previewStop,
+    previewFinished,
     permission(value: NotificationPermissionState) {
       permission = value;
     },
@@ -1243,6 +1253,15 @@ it("sound off delivers silently and a failed submission never plays", async () =
 });
 it("a deferred submission revalidates the sound decision before playing", async () => {
   const t = setup();
+  let ready = false;
+  t.install({
+    inject: ["notifications"],
+    apply(ctx) {
+      ctx.notifications.soundSelector({ id: "choice", select: () => "ping" });
+      ready = true;
+    },
+  });
+  await vi.waitFor(() => expect(ready).toBe(true));
   const releases: (() => void)[] = [];
   vi.mocked(t.platform.show).mockImplementation(
     (_item, activate, failed) =>
@@ -1317,7 +1336,7 @@ it("a deferred submission revalidates the sound decision before playing", async 
   await flush();
   expect(t.plays).toEqual([]);
   await settle();
-  expect(t.plays).toEqual(["flutter"]);
+  expect(t.plays).toEqual(["ping"]);
 });
 
 it.each(["mention"] as const)(
@@ -1451,4 +1470,171 @@ it("reminds at most weekly when the system denies an alert, and not before or wh
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("selects a plugin sound deterministically, falls back on invalid choices and restores defaults on disable", async () => {
+  const t = setup();
+  t.service.updatePreferences({
+    sounds: {
+      mention: "doop",
+      direct: "unison",
+      thread: "doop",
+      agent: "doodone",
+    },
+  });
+  const selector = (
+    select: Parameters<Notifications["soundSelector"]>[0]["select"],
+  ): PluginModule => ({
+    inject: ["notifications"],
+    apply(ctx) {
+      ctx.notifications.soundSelector({ id: "choice", select });
+    },
+  });
+  t.installAll({
+    // Code-unit order puts '.' before '_'; locale collation can reverse them.
+    c_choice: selector(() => "bong"),
+    "c.choice": selector((input) =>
+      input.category === "mention" ? "ping" : undefined,
+    ),
+    "b.invalid": selector(() => "not-a-sound" as "ping"),
+    "a.throw": selector(() => {
+      throw new Error("Unavailable preference");
+    }),
+  });
+  await vi.waitFor(() =>
+    expect(t.ctx.pluginStatus.isActive("c_choice", "v1")).toBe(true),
+  );
+  await t.submit("selected");
+  await flush();
+  expect(t.plays).toEqual(["ping"]);
+  await t.service.admit(
+    "updates",
+    "Updates",
+    { sourceKey: "plugin-alert", target },
+    () => true,
+  );
+  await flush();
+  expect(t.plays).toEqual(["ping", "bong"]);
+  t.disable();
+  await flush();
+  await t.submit("default");
+  await flush();
+  expect(t.plays).toEqual(["ping", "bong", "doop"]);
+  expect(t.platform.show).toHaveBeenCalledTimes(3);
+});
+
+it("sound selectors cannot unsilence a category, enable alerts or sound after native failure", async () => {
+  const t = setup();
+  let ready = false;
+  t.install({
+    inject: ["notifications"],
+    apply(ctx) {
+      ctx.notifications.soundSelector({ id: "choice", select: () => "ping" });
+      ready = true;
+    },
+  });
+  await vi.waitFor(() => expect(ready).toBe(true));
+  t.service.updatePreferences({ sound: false });
+  await t.submit("sound-off");
+  await flush();
+  t.service.updatePreferences({
+    sound: true,
+    sounds: {
+      mention: "silent",
+      direct: "unison",
+      thread: "doop",
+      agent: "doodone",
+    },
+  });
+  await t.submit("category-silent");
+  await flush();
+  expect(t.platform.show).toHaveBeenCalledTimes(2);
+  expect(t.plays).toEqual([]);
+  t.service.updatePreferences({ enabled: false });
+  expect(await t.submit("disabled")).toBe(false);
+  t.service.updatePreferences({
+    enabled: true,
+    sounds: {
+      mention: "flutter",
+      direct: "unison",
+      thread: "doop",
+      agent: "doodone",
+    },
+  });
+  vi.mocked(t.platform.show).mockRejectedValueOnce(
+    new Error("Native rejected"),
+  );
+  await t.submit("failed");
+  await flush();
+  expect(t.plays).toEqual([]);
+  expect(t.service.snapshot().error).toBe("Native rejected");
+});
+
+it("removing a selector while the OS submission is pending restores the normal sound", async () => {
+  const t = setup();
+  let remove: (() => void) | undefined;
+  t.install({
+    inject: ["notifications"],
+    apply(ctx) {
+      remove = ctx.notifications.soundSelector({
+        id: "choice",
+        select: () => "ping",
+      });
+    },
+  });
+  await vi.waitFor(() => expect(remove).toBeDefined());
+  const held = deferred<void>();
+  vi.mocked(t.platform.show).mockReturnValueOnce(held.promise);
+  await t.submit("pending");
+  await vi.waitFor(() => expect(t.platform.show).toHaveBeenCalledOnce());
+  try {
+    remove?.();
+  } finally {
+    held.resolve();
+  }
+  await flush();
+  expect(t.plays).toEqual(["flutter"]);
+});
+
+it("previews obey global switches and stop on account changes, plugin disposal and completion", async () => {
+  const t = setup();
+  let notifications: Notifications | undefined;
+  t.install({
+    inject: ["notifications"],
+    apply(ctx) {
+      notifications = ctx.notifications;
+    },
+  });
+  await vi.waitFor(() => expect(notifications).toBeDefined());
+  expect(notifications?.soundNames()).toContain("ping");
+  expect(notifications?.soundNames()).not.toContain("silent");
+  notifications?.previewSound("invalid" as "ping");
+  t.service.updatePreferences({ sound: false });
+  notifications?.previewSound("ping");
+  expect(t.preview).not.toHaveBeenCalled();
+  t.service.updatePreferences({ sound: true });
+  const stop = notifications?.previewSound("ping");
+  expect(t.preview).toHaveBeenCalledOnce();
+  t.service.updatePreferences({ sound: false });
+  expect(t.previewStop).toHaveBeenCalledOnce();
+  stop?.();
+  expect(t.previewStop).toHaveBeenCalledOnce();
+  t.service.updatePreferences({ sound: true });
+  notifications?.previewSound("boo");
+  t.service.selectViewer("b".repeat(64));
+  expect(t.previewStop).toHaveBeenCalledTimes(2);
+  notifications?.previewSound("bong");
+  t.previewFinished.resolve();
+  await flush();
+  expect(t.previewStop).toHaveBeenCalledTimes(3);
+  t.preview.mockReturnValueOnce({
+    stop: t.previewStop,
+    finished: new Promise(() => {}),
+  });
+  notifications?.previewSound("doop");
+  t.disable();
+  await flush();
+  expect(t.previewStop).toHaveBeenCalledTimes(4);
+  notifications?.previewSound("boo");
+  expect(t.preview).toHaveBeenCalledTimes(4);
 });

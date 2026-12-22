@@ -102,6 +102,40 @@ export function channelTypeTag(event: RelayEvent) {
   return first?.[1];
 }
 
+/** NIP-MA: a list from a membership authority carries each member's role, and
+ * the relay publishes its own admin list (kind:39001) apart from it: on a
+ * demotion it can publish one before regenerating the other. Elevated roles
+ * count only where the two agree: every administrator names a member of that
+ * very role, and every owner or admin the roster lists is an administrator of
+ * that role. A disagreement is unconfirmed, to read again, never a grant.
+ * `rosterRoles`: each member's role as the roster tags it. Returns the
+ * administrators and their roles. */
+export function agreedElevatedRoles(
+  rosterRoles: ReadonlyMap<string, string | undefined>,
+  admins: RelayEvent,
+): Map<string, "owner" | "admin"> {
+  const inconsistent = () =>
+    new Error("Member roles are inconsistent. Refresh members and roles.");
+  const elevated = new Map<string, "owner" | "admin">();
+  for (const entry of admins.tags.filter(([key]) => key === "p")) {
+    const [, key, role] = entry;
+    if (
+      entry.length !== 3 ||
+      !key ||
+      !PUBKEY.test(key) ||
+      (role !== "owner" && role !== "admin") ||
+      elevated.has(key) ||
+      rosterRoles.get(key) !== role
+    )
+      throw inconsistent();
+    elevated.set(key, role);
+  }
+  for (const [key, role] of rosterRoles)
+    if ((role === "owner" || role === "admin") && elevated.get(key) !== role)
+      throw inconsistent();
+  return elevated;
+}
+
 export function lifecycleRecord(
   events: readonly RelayEvent[],
   kind: number,
@@ -135,10 +169,12 @@ export function lifecycleSettings(
   id: string,
   viewer: string,
   relayAuthor: string,
+  /** The roster's signer: the channel's membership authority, if any. */
+  rosterAuthor = relayAuthor,
 ): ChannelLifecycleSettings {
   const metadata = lifecycleRecord(events, 39000, id, relayAuthor);
   const admins = lifecycleRecord(events, 39001, id, relayAuthor);
-  const roster = lifecycleRecord(events, 39002, id, relayAuthor);
+  const roster = lifecycleRecord(events, 39002, id, rosterAuthor);
   if (!metadata || !admins || !roster)
     throw new Error("Current channel permissions could not be verified");
   const type = channelTypeTag(metadata);
@@ -178,6 +214,17 @@ export function lifecycleSettings(
       throw new Error("Malformed channel administrator state");
     roles.set(pubkey, role);
   }
+  // An authority's roster is signed apart from the relay's admin list, which
+  // can lag it: they must agree on who is elevated (see `agreedElevatedRoles`).
+  if (rosterAuthor !== relayAuthor)
+    agreedElevatedRoles(
+      new Map(
+        roster.tags.flatMap(([key, member, , role]) =>
+          key === "p" && member ? [[member, role] as const] : [],
+        ),
+      ),
+      admins,
+    );
   if (!members.has(viewer))
     throw new Error("You are no longer a channel member");
   const archived = exactLifecycleTag(metadata, "archived");

@@ -130,7 +130,8 @@ function openedFrom(
   context: PanelProps["context"],
   invocation?: TranscriptInvocation,
 ): AgentViewProps["conversation"] {
-  if (!context) return undefined;
+  // A profile opened outside any conversation, such as from a new message.
+  if (!context?.channelId) return undefined;
   if (invocation?.channelId === context.channelId)
     return { ...invocation, invocation: true };
   const kind = session.channels
@@ -232,6 +233,21 @@ export function ProfilePanel({
   const pubkey = profilePanelKey(target) ?? activityKey;
   const owned = useAgent(agents, pubkey ?? "");
   const pane = useContext(PanelPane);
+  const readyScope =
+    connection.status === "ready" ? connection.scope : undefined;
+  const readyViewer =
+    connection.status === "ready" ? connection.viewer : undefined;
+  const openConversation = useMemo(
+    () =>
+      readyScope && readyViewer
+        ? conversationOpener(
+            navigation,
+            panelCommunity(readyScope, readyViewer),
+            (navigator, opening) => openFromPanel(navigator, opening, pane),
+          )
+        : undefined,
+    [readyScope, readyViewer, navigation, pane],
+  );
   if (!pubkey) return <p>Unsupported profile.</p>;
   if (connection.status !== "ready")
     return <p>Connect to a community to view this profile.</p>;
@@ -242,13 +258,6 @@ export function ProfilePanel({
         ? held?.invocation
         : undefined;
   const conversation = openedFrom(connection.session, context, invocation);
-  // An agent's activity opens a turn's conversation in this community, as a
-  // link in this panel does: beside it when it sits in a pane.
-  const openConversation = conversationOpener(
-    navigation,
-    panelCommunity(connection.scope, connection.viewer),
-    (navigator, opening) => openFromPanel(navigator, opening, pane),
-  );
   const owner =
     agents &&
     owned &&

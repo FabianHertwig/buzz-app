@@ -43,9 +43,8 @@ function subsequenceSpan(query: string, target: string) {
 
 function shortcodeScore(
   query: string,
-  shortcode: string,
+  target: string,
 ): ShortcodeScore | undefined {
-  const target = normalize(shortcode);
   if (query === target) return { tier: 0, score: 0 };
   if (target.startsWith(query)) return { tier: 1, score: 0 };
   const index = target.indexOf(query);
@@ -59,21 +58,22 @@ export function rankShortcodes<T>(
   query: string,
   items: readonly T[],
   shortcode: (item: T) => string,
+  normalized: (item: T) => string = (item) => normalize(shortcode(item)),
 ) {
   const needle = normalize(query);
   if (!needle) return [];
-  return items
-    .flatMap((item) => {
-      const match = shortcodeScore(needle, shortcode(item));
-      return match ? [{ item, ...match }] : [];
-    })
-    .sort(
-      (a, b) =>
-        a.tier - b.tier ||
-        a.score - b.score ||
-        shortcode(a.item).length - shortcode(b.item).length ||
-        shortcode(a.item).localeCompare(shortcode(b.item)),
-    );
+  const results = [];
+  for (const item of items) {
+    const match = shortcodeScore(needle, normalized(item));
+    if (match) results.push({ item, ...match });
+  }
+  return results.sort(
+    (a, b) =>
+      a.tier - b.tier ||
+      a.score - b.score ||
+      shortcode(a.item).length - shortcode(b.item).length ||
+      shortcode(a.item).localeCompare(shortcode(b.item)),
+  );
 }
 
 /** Data only: never initialize or query Emoji Mart's mutable picker singleton. */

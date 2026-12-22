@@ -237,10 +237,12 @@ export function createDirectMessages(
     /** One bounded read of the community's verified names for a search page,
      * with the authority that checked them. Like `people`, it stays out of the
      * shared profile views. Undefined when nothing was checked: the community
-     * advertises no authority, or it changed during the read. */
+     * advertises no authority, or it changed during the read. A caller whose
+     * rows wait for the names asks in the foreground. */
     async verified(
       pubkeys: readonly string[],
       signal: AbortSignal,
+      priority: "foreground" | "background" = "background",
     ): Promise<
       | {
           authority: VerifiedProfileAuthority;
@@ -271,7 +273,7 @@ export function createDirectMessages(
       const events = unasked.length
         ? await directoryReader.read(
             [verifiedProfileFilter(authority.pubkey, unasked)],
-            { signal: active, priority: "background" },
+            { signal: active, priority },
           )
         : [];
       active.throwIfAborted();
