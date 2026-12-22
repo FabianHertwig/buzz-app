@@ -3,7 +3,11 @@ import { viewerMember } from "./membership";
 import { listByteSize } from "./budget";
 import type { ChannelQueries } from "./contracts";
 import type { RelayEvent, ReadFilter } from "./events";
-import type { Priority, RelayReader } from "./reader";
+import {
+  LARGE_READ_DEADLINE_MS,
+  type Priority,
+  type RelayReader,
+} from "./reader";
 import { freezeArray } from "../../shared/freeze-array.ts";
 import { isTransientFailure, RelayReadTooLarge } from "./errors";
 
@@ -174,7 +178,7 @@ export function createInboxFeed({
               ...(cursor ?? {}),
             },
           ],
-          { signal, priority },
+          { signal, priority, deadlineMs: LARGE_READ_DEADLINE_MS },
         )),
       ].sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
       const previous = cursor;

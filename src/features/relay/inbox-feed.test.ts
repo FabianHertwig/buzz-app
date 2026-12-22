@@ -167,6 +167,26 @@ it("shrinks an oversized mention page until it fits, and keeps that size", async
   await h.session.inboxFeed.refresh();
   expect(limits).toEqual([500, 250, 250]);
 });
+it("waits out slow mention and update reads instead of failing them", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const mention = addressed(h, "mention", 20);
+  const slow = (events: RelayEvent[]) =>
+    new Promise<RelayEvent[]>((resolve) =>
+      setTimeout(() => resolve(events), 20_000),
+    );
+  h.query.mockImplementation(([filter]) =>
+    slow(filter?.["#p"] ? [mention] : []),
+  );
+  const work = h.session.inboxFeed.ensure();
+  await vi.advanceTimersByTimeAsync(40_000);
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  await work;
+});
 it.each([
   ["many short edits", 4, 10],
   ["one long edit each", 1, 20 * 1024],
