@@ -1019,14 +1019,8 @@ export function EditableInput({
     };
     /** The editor's own length rule: what a command checks before it
      * reports success is what the transaction filter enforces. */
-    const fits = (doc: EditorNode) => {
-      const { markdownMode, maxLength, serializeDraft } = current.current;
-      const length = markdownMode === "chat" ? plainChatLength(doc) : undefined;
-      return (
-        (length ?? serializeDraft(projectComposerDocument(doc).draft).length) <=
-        maxLength
-      );
-    };
+    const fits = (doc: EditorNode) =>
+      serializedLength(doc) <= current.current.maxLength;
     const normalize = new Plugin({
       filterTransaction(tr) {
         return !tr.docChanged || fits(tr.doc);
