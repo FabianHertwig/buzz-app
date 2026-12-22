@@ -46,7 +46,8 @@ import {
   bounds,
 } from "../../src/features/relay/testing";
 import { matchesEvent } from "../../src/features/relay/projection";
-import type { RelayEvent } from "../../src/features/relay/events";
+import { eventDto, type RelayEvent } from "../../src/features/relay/events";
+import { setNamePreference } from "../../src/features/profiles/name-preference";
 
 const showSettings = new URLSearchParams(location.search).has("settings");
 // With keep-identities: a reload brings back the same people, as it does for a
@@ -69,6 +70,42 @@ function person(name: string): ReturnType<typeof keypair> {
   );
   return created;
 }
+// People search finds a person, shown by full name and verified as `kel`,
+// beside agents whose names start with it. The relay's search finds them by
+// that username and answers with its verified head; with `=fallback`, a
+// kind:0 name prefix query finds them by their profile name `Kelsey`, and a
+// separate read verifies them.
+const verifiedSearch = new URLSearchParams(location.search).get(
+  "verified-search",
+);
+const kindZeroSearch = verifiedSearch === "fallback";
+if (verifiedSearch !== null) setNamePreference("full-name");
+const verifiedPerson = keypair();
+const verifiedName = kindZeroSearch ? "Kelsey Ng" : "Kim Ellis";
+const kelAgents = ["Kelp", "Kelvin", "Kelso", "Kelby", "Kelpie"].map(
+  (name) => ({ name, key: keypair() }),
+);
+const verifiedHead = () =>
+  eventDto(
+    signed(relay, {
+      kind: 30382,
+      content: "",
+      tags: [
+        ["d", verifiedPerson.pubkey],
+        ["p", verifiedPerson.pubkey],
+        ["active", "true"],
+        ["display_name", verifiedName],
+        ["username", "kel"],
+        ["issuer_label", "Example"],
+        ["verified_at", "1000000"],
+        ["full_name", verifiedName],
+      ],
+    }),
+  );
+const kelProfiles = () => [
+  profile(verifiedPerson, { name: kindZeroSearch ? "Kelsey" : "Kim Ellis" }),
+  ...kelAgents.map(({ name, key }) => profile(key, { name, is_agent: true })),
+];
 const viewer = person("viewer"),
   relay = person("relay"),
   first = person("first"),
@@ -235,6 +272,30 @@ const owner = createRelaySession(
               : [],
       };
     },
+    ...(verifiedSearch !== null
+      ? {
+          verifiedProfiles: {
+            pubkey: relay.pubkey,
+            multipleIssuers: false,
+            ...(kindZeroSearch ? {} : { searchable: true as const }),
+          },
+        }
+      : {}),
+    ...(verifiedSearch === ""
+      ? {
+          async searchProfiles(query: string) {
+            const text = query.toLowerCase();
+            return [
+              ...("kel".startsWith(text) ? [verifiedHead()] : []),
+              ...kelProfiles().filter(
+                (event) =>
+                  "kel".startsWith(text) ||
+                  JSON.parse(event.content).name.toLowerCase().startsWith(text),
+              ),
+            ];
+          },
+        }
+      : {}),
     subscribe(callbacks) {
       incoming = callbacks.receive;
       callbacks.state({ status: "connected", routes: [] });
@@ -308,6 +369,7 @@ const owner = createRelaySession(
           }),
           secondProfile(),
           ...(admission ? [profile(outsider, { name: "Outside Person" })] : []),
+          ...(kindZeroSearch ? [...kelProfiles(), verifiedHead()] : []),
           ...(dmAgents
             ? [profile(ownAgent, { name: "Scout", is_agent: true })]
             : []),

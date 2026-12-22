@@ -5458,15 +5458,15 @@ it("Space waits for a pending verified name before choosing an outside namesake"
       ],
       hasMore: false,
     });
-    await waitFor(() =>
-      expect(h.result()?.items.some((item) => item.id === outsideJose)).toBe(
-        true,
-      ),
-    );
-    expect(h.result()?.spaceId).toBeUndefined();
-    expect(h.canSpace(outsideJose)).toBe(false);
     await waitFor(() => expect(answer).toBeDefined());
+    const listed = () =>
+      h.result()?.items.some((item) => item.id === outsideJose);
+    // The page waits for its names, so the search is still running.
+    expect(listed()).toBe(false);
+    expect(h.result()?.spacePending).toBeDefined();
+    expect(h.result()?.spaceId).toBeUndefined();
     await act(async () => answer?.());
+    expect(listed()).toBe(true);
     expect(h.result()?.spaceId).toBeUndefined();
     expect(h.canSpace(outsideJose)).toBe(false);
   } finally {

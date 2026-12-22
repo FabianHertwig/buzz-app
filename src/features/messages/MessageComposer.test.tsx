@@ -22719,6 +22719,116 @@ it("keeps Enter from sending while the mention popup is still searching", async 
   expect(h.input()).toHaveValue("Hey @Mira Example ");
 });
 
+/** `@kel` finds the agent Kelp and Kelsey, whose names a held read verifies. */
+function mountVerifiedMention(name = "Kelsey") {
+  const authority = { pubkey: "f".repeat(64), multipleIssuers: false };
+  const kelsey = { pubkey: "c".repeat(64), name };
+  const reads: ReturnType<typeof deferred<unknown>>[] = [];
+  const h = mountDirectoryMention({
+    directMessages: {
+      verified: () => {
+        const read = deferred<unknown>();
+        reads.push(read);
+        return read.promise;
+      },
+    },
+  });
+  h.session.profiles.verifiedAuthority = () => authority;
+  return {
+    ...h,
+    reads,
+    page: {
+      people: [{ pubkey: "d".repeat(64), name: "Kelp", isAgent: true }, kelsey],
+      hasMore: false,
+    },
+    verify: (read: number) =>
+      act(async () =>
+        reads[read]?.resolve({
+          authority,
+          profiles: new Map([
+            [
+              kelsey.pubkey,
+              {
+                displayName: "Kelsey Ng",
+                username: "kel",
+                issuerLabel: "Example",
+                verifiedAt: 1,
+                status: "checked",
+                multipleIssuers: false,
+              },
+            ],
+          ]),
+        }),
+      ),
+  };
+}
+
+it("keeps Enter from sending while found people wait for their verified names", async () => {
+  const h = mountVerifiedMention();
+  await h.user.type(h.input(), "Hey @kel");
+  await waitFor(() => expect(h.people).toHaveBeenCalled());
+  await h.release(h.page);
+  await waitFor(() => expect(h.reads).toHaveLength(1));
+  expect(screen.getByText("Searching community…")).toBeInTheDocument();
+  expect(screen.queryByRole("option")).toBeNull();
+  await h.user.keyboard("{Enter}");
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("Hey @kel");
+  await h.verify(0);
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("Kelsey Ng");
+  await h.user.keyboard("{Enter}");
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("Hey @Kelsey Ng ");
+});
+
+it.each([
+  ["Kelsey Ng", false],
+  ["Kelsey Ng", true],
+  ["Kelsey ", false],
+])(
+  "Enter picks a person found by the words %j, verified first: %s",
+  async (words, verified) => {
+    const h = mountVerifiedMention("Kelsey Ng");
+    pasteText(h.input(), `Hey @${words}`);
+    await waitFor(() => expect(h.people).toHaveBeenCalled());
+    await h.release(h.page);
+    await waitFor(() => expect(h.reads).toHaveLength(1));
+    if (verified) await h.verify(0);
+    // No username has a space, so nobody waits for one.
+    await screen.findByRole("option", { name: /Kelsey Ng/ });
+    await h.user.keyboard("{Enter}");
+    expect(h.messages.send).not.toHaveBeenCalled();
+    expect(h.input()).toHaveValue("Hey @Kelsey Ng ");
+  },
+);
+
+it("shows a pasted public key's person without waiting for their verified name", async () => {
+  const h = mountVerifiedMention();
+  pasteText(h.input(), `@${"c".repeat(64)}`);
+  await waitFor(() => expect(h.people).toHaveBeenCalled());
+  await h.release({ ...h.page, people: h.page.people.slice(1) });
+  await waitFor(() => expect(h.reads).toHaveLength(1));
+  expect(screen.getByRole("option")).toHaveTextContent("Kelsey");
+});
+
+it("waits for verified names again when the mention popup reopens after a failed read", async () => {
+  const h = mountVerifiedMention();
+  await h.user.type(h.input(), "@kel");
+  await waitFor(() => expect(h.people).toHaveBeenCalled());
+  await h.release(h.page);
+  await waitFor(() => expect(h.reads).toHaveLength(1));
+  await act(async () => h.reads[0]?.reject(new Error("offline")));
+  // The failure ends the wait: both show by their profile names.
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("Kelp");
+  expect(screen.queryByText("Searching community…")).toBeNull();
+  await h.user.clear(h.input());
+  await h.user.type(h.input(), "@kel");
+  await waitFor(() => expect(h.reads.length).toBeGreaterThan(1));
+  expect(screen.queryByRole("option")).toBeNull();
+  await h.verify(h.reads.length - 1);
+  expect(screen.getAllByRole("option")[0]).toHaveTextContent("Kelsey Ng");
+});
+
 it("extends a chip held on punctuation over the rest of the longer member name it starts", async () => {
   // A member name still loading keeps `Pat O` from selecting, so `'` holds
   // it. The search then finds that member, `Pat O'Brien`; the words typed
