@@ -614,18 +614,19 @@ const COMPOSER_DONE_MS = 3000;
 const COMPOSER_TOASTER_LINGER_MS = 1000;
 
 /**
- * Toasts about what the last send did, on a composer's top edge. `element`
- * is null while there is nothing to show, so an idle composer adds nothing to
- * the page. Mount it in a zero-height, positioned line on that edge, before
- * the composer, so the composer covers the tucked part. A toast rises from
- * behind the edge and slides back down; hover or focus holds it, and its X or
- * Escape sends it away. The edge holds one toast: a newer
- * one replaces it.
+ * Toasts about what an action in a composer just did, on its top edge.
+ * `element` is null while there is nothing to show, so an idle composer adds
+ * nothing to the page. Mount it in a zero-height, positioned line on that
+ * edge, before the composer, so the composer covers the tucked part. A toast
+ * rises from behind the edge and slides back down; hover or focus holds it,
+ * and its X or Escape sends it away. The edge holds one toast: a newer one
+ * replaces it.
  *
  * When an action works, the toast's words say so, its button goes, and the
- * toast stays a moment to show it. A failure replaces the toast's words. A failure the composer can't
- * show, because its toast has gone or the composer isn't `presented` or
- * mounted, comes as an app toast instead; a success it can't show is dropped.
+ * toast stays a moment to show it. A failure replaces the toast's words. A
+ * failure the composer can't show, because its toast has gone or the composer
+ * isn't `presented` or mounted, comes as an app toast instead; a success it
+ * can't show is dropped.
  */
 export function useComposerToast({ presented }: { presented: boolean }) {
   const toasterId = useId();
@@ -808,7 +809,7 @@ function ComposerToaster({ id, host }: { id: string; host(): () => void }) {
       offset={0}
       mobileOffset={0}
       hotkey={[]}
-      customAriaLabel="Send updates"
+      customAriaLabel="Message box updates"
       className="buzz-composer-toaster"
     />
   );
