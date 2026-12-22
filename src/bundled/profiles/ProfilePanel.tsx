@@ -130,7 +130,8 @@ function openedFrom(
   context: PanelProps["context"],
   invocation?: TranscriptInvocation,
 ): AgentViewProps["conversation"] {
-  if (!context) return undefined;
+  // A profile opened outside any conversation, such as from a new message.
+  if (!context?.channelId) return undefined;
   if (invocation?.channelId === context.channelId)
     return { ...invocation, invocation: true };
   const kind = session.channels

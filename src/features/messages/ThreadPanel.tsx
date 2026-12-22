@@ -3401,7 +3401,13 @@ function ThreadMessages({
             // Every key is reader intent, including one message selection takes.
             // Selection scrolls the scroller itself, so it moves from the
             // place the reader sees only after waiting commits position.
-            controller.flushPending(true);
+            const jump =
+              event.key === "Home" ||
+              event.key === "End" ||
+              (event.metaKey &&
+                (event.key === "ArrowUp" || event.key === "ArrowDown"));
+            if (jump) controller.prepareAbsoluteScroll();
+            else controller.flushPending(true);
             intent.current++;
             moveMessageSelection(event);
             if (event.defaultPrevented) {
@@ -3424,6 +3430,7 @@ function ThreadMessages({
                 " ",
               ].includes(event.key)
             ) {
+              if (!jump) controller.endJump();
               keepReadingPosition();
               if (
                 ["ArrowUp", "PageUp", "Home"].includes(event.key) ||

@@ -116,7 +116,7 @@ import {
 } from "./pi";
 import { DEFAULT_THINKING, PiSetup, runsAt } from "./setup";
 import { readTranscript } from "./transcript";
-import { readUsage } from "./usage";
+import { readUsage, reportAnswer } from "./usage";
 import { parseBinding } from "../../features/agents/gateway/contract";
 import { answerGateway, gatewayRoute, type GatewaySeam } from "./gateway";
 
@@ -1467,6 +1467,10 @@ export class PiRuntime {
   event(event: PiEvent) {
     const entry = this.agents.get(event.agent);
     if (!entry) return;
+    if (event.type === "usage") {
+      reportAnswer(event.agent, event.message);
+      return;
+    }
     let active = entry.active.get(event.conversation);
     if (event.type === "placed") {
       const receipt = entry.receipts.get(event.request);

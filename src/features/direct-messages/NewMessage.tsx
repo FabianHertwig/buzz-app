@@ -259,6 +259,7 @@ export function NewMessage({
   intent,
   workspace,
   starred,
+  onOpenProfile,
 }: {
   session: RelaySession;
   scope: string;
@@ -283,6 +284,8 @@ export function NewMessage({
     intent?: "reply",
   ): void;
   onStarted(channelId: string, messageId: string): void;
+  /** Opens a recipient's profile from this page. */
+  onOpenProfile?: ((target: string) => boolean) | undefined;
 }) {
   // A message held for delivery or retry stays a Back stop even when its
   // draft view is gone or it carries only attachments.
@@ -1040,6 +1043,7 @@ export function NewMessage({
         initiallyOpen={!addressing}
         onComplete={focusComposer}
         onTyped={setTyped}
+        onOpenProfile={onOpenProfile}
       />
       <div className={styles.blank} data-new-message-body="">
         {existing ? (

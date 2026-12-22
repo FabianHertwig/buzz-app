@@ -9,8 +9,12 @@ import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
-import { limited, withRevision } from "../../features/agents/session-usage";
-import type { Pi } from "./pi";
+import {
+  limited,
+  reportUsage,
+  withRevision,
+} from "../../features/agents/session-usage";
+import type { Pi, PiAnswer } from "./pi";
 import type { PiEntry } from "./transcript";
 
 type Json = Record<string, unknown>;
@@ -61,6 +65,34 @@ function title(entries: readonly PiEntry[]) {
     ?.trim();
 }
 
+/** The model request an answer came from. */
+const answerUsage = (
+  message: PiAnswer,
+  usage: Json,
+  at: number,
+): UsageObservation => {
+  const cost = count(object(usage.cost)?.total);
+  return {
+    ...(message.responseId ? { requestId: message.responseId } : {}),
+    at,
+    model: message.model || "pi",
+    tokens: Object.fromEntries(
+      TOKENS.flatMap((key) => {
+        const value = count(usage[key]);
+        return value === undefined ? [] : [[key, value]];
+      }),
+    ),
+    // pi-ai prices a model it has no rates for at 0: that is unknown.
+    ...(cost ? { cost: { usd: cost, source: "pi" } } : {}),
+  };
+};
+
+/** Reports the request behind `agent`'s newest answer. */
+export function reportAnswer(agent: string, message: PiAnswer) {
+  const usage = object(message.usage);
+  if (usage) reportUsage(agent, answerUsage(message, usage, Date.now()));
+}
+
 /** A conversation's model requests, its entries oldest first, and Pi's
  * totals of them by `<provider>/<model>`. pi-ai counts a request's input
  * without its cached part, and prices the models it knows. A request with no
@@ -91,19 +123,7 @@ export function conversationUsage(
           (sum[name] ?? 0) +
           ((name === "cost" ? cost : count(usage[name])) ?? 0);
       answered.set(key, sum);
-      observations.push({
-        ...(message.responseId ? { requestId: message.responseId } : {}),
-        at: message.timestamp ?? 0,
-        model: message.model || "pi",
-        tokens: Object.fromEntries(
-          TOKENS.flatMap((key) => {
-            const value = count(usage[key]);
-            return value === undefined ? [] : [[key, value]];
-          }),
-        ),
-        // pi-ai prices a model it has no rates for at 0: that is unknown.
-        ...(cost ? { cost: { usd: cost, source: "pi" } } : {}),
-      });
+      observations.push(answerUsage(message, usage, message.timestamp ?? 0));
     }
   if (!times.length) return undefined;
   const lastAt = Math.max(...times);
