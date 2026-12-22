@@ -1542,48 +1542,6 @@ function ThreadMessages({
     }
     return rows;
   }, [previewArrivals, snapshot.root, snapshot.replies]);
-  const arrival = useGutterArrivalPreview({
-    enabled: previewArrivals,
-    runs: foldedGutterRuns,
-    rows: arrivalRows,
-    windowStatus: countsArrivals(snapshot) ? "ready" : "loading",
-    awaitingHead: !!snapshot.recovering,
-    loadingOlder:
-      snapshot.readKind === "older" && snapshot.status === "loading",
-    detached: showJumpToLatest,
-    scrollerRef: scroller,
-    isAtBottom: () => {
-      // Toggling a tray stops following. A thread too short to scroll
-      // never gets a scroll event to resume it.
-      const size = resizePosition.current;
-      return (
-        positioned.current &&
-        (follow.current || (!!size && size.contentHeight <= size.height))
-      );
-    },
-    viewer: session.viewer,
-    compact: density === "compact",
-    expandedIds: expandedActivity,
-  });
-  function arrivalFor(runId: string | undefined) {
-    if (!runId) return;
-    const active = arrival.active?.runId === runId ? arrival.active : undefined;
-    const exiting =
-      arrival.exiting?.runId === runId ? arrival.exiting : undefined;
-    const pulseSide =
-      arrival.pulse?.runId === runId ? arrival.pulse.side : undefined;
-    if (!active && !exiting && !pulseSide) return;
-    return {
-      active,
-      exiting,
-      pulseSide,
-      reducedMotion: arrival.reducedMotion,
-      getProgress: arrival.getProgress,
-      subscribeProgress: arrival.subscribeProgress,
-      onDismiss: () => arrival.dismiss(runId),
-      onPauseChange: arrival.setPaused,
-    };
-  }
   // Relays hidden inside an unexpanded gutter mark start closed when that mark
   // is plain-clicked open later, while open relays leaving an expanded tray
   // (e.g. when their first nested reply arrives) stay expanded inline.
@@ -1818,6 +1776,73 @@ function ThreadMessages({
     },
   });
   const { controller } = virtual;
+  const {
+    active: activeArrival,
+    exiting: exitingArrival,
+    pulse,
+    reducedMotion,
+    getProgress,
+    subscribeProgress,
+    dismiss: dismissArrival,
+    setPaused,
+  } = useGutterArrivalPreview({
+    enabled: previewArrivals,
+    runs: foldedGutterRuns,
+    rows: arrivalRows,
+    windowStatus: countsArrivals(snapshot) ? "ready" : "loading",
+    awaitingHead: !!snapshot.recovering,
+    loadingOlder:
+      snapshot.readKind === "older" && snapshot.status === "loading",
+    detached: false,
+    scrollerRef: scroller,
+    // A short thread can stop following on a tray toggle with no room to scroll.
+    isAtBottom: () =>
+      controller.positioned &&
+      (controller.following || controller.naturalMaxScroll <= 0),
+    viewer: session.viewer,
+    compact: density === "compact",
+    expandedIds: expandedActivity,
+  });
+  // Only observe scrolling while a card is visible. Keep virtual list
+  // movement out of the panel's render path.
+  useLayoutEffect(() => {
+    if (!activeArrival) return;
+    const dismissIfAway = () => {
+      if (controller.getSnapshot().showJump) dismissArrival();
+    };
+    dismissIfAway();
+    return controller.subscribe(dismissIfAway);
+  }, [activeArrival, controller, dismissArrival]);
+  const arrivalFor = useCallback(
+    (runId: string | undefined) => {
+      if (!runId) return;
+      const active = activeArrival?.runId === runId ? activeArrival : undefined;
+      const exiting =
+        exitingArrival?.runId === runId ? exitingArrival : undefined;
+      const pulseSide = pulse?.runId === runId ? pulse.side : undefined;
+      if (!active && !exiting && !pulseSide) return;
+      return {
+        active,
+        exiting,
+        pulseSide,
+        reducedMotion,
+        getProgress,
+        subscribeProgress,
+        onDismiss: () => dismissArrival(runId),
+        onPauseChange: setPaused,
+      };
+    },
+    [
+      activeArrival,
+      exitingArrival,
+      pulse,
+      reducedMotion,
+      getProgress,
+      subscribeProgress,
+      dismissArrival,
+      setPaused,
+    ],
+  );
   const openedDetails = useCallback(
     (id: string) => {
       if (id !== latestId.current || handledAutoOpen.has(id)) return;
@@ -3045,6 +3070,7 @@ function ThreadMessages({
       );
     },
     [
+      arrivalFor,
       stableActivity,
       anchoredAgents,
       workPlaces,
