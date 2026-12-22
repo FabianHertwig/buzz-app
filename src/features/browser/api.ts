@@ -19,6 +19,11 @@ export type BrowserViewProps = Readonly<{
    * and restarts (1-64 of a-z, 0-9, `-`, `_`, `.`), where the platform can hold
    * them apart from Buzz's own. Without it each open is a private session. */
   storage?: string;
+  /** Keeps a `storage`-backed guest parked briefly after unmount so remounting
+   * the same `storage` and `url` resumes without reloading. Defaults to `true`
+   * when `storage` is set; `false` closes the guest on unmount and opens `url`
+   * fresh instead of adopting a parked guest. Has no effect without `storage`. */
+  park?: boolean | undefined;
   /** Names the view's tab until the website has a title, and while a hidden
    * tab has not opened it yet. */
   label?: string | undefined;

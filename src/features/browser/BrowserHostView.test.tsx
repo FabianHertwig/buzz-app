@@ -524,6 +524,231 @@ it("parks a kept-storage guest on unmount and adopts it when remounted", async (
   expect(platform.detach).not.toHaveBeenCalled();
 });
 
+function recordingPlatform() {
+  let next = 0;
+  const attaches: Array<{ url: string; storage: string | undefined }> = [];
+  const detaches: string[] = [];
+  const bounds: Array<{ sessionId: string; visible: boolean }> = [];
+  const urls = new Map<string, string>();
+  const platform: BrowserPlatform = {
+    available: true,
+    async attach(url, _bounds, storage) {
+      const id = `session-${++next}`;
+      attaches.push({ url, storage });
+      urls.set(id, url);
+      return id;
+    },
+    async setBounds(sessionId, _bounds, visible) {
+      bounds.push({ sessionId, visible });
+    },
+    async setMediaSuspended() {},
+    async navigate() {},
+    async action() {},
+    async status(sessionId) {
+      return {
+        url: urls.get(sessionId) ?? "https://example.com/",
+        title: "Example",
+        loading: false,
+        error: null,
+      };
+    },
+    async detach(sessionId) {
+      detaches.push(sessionId);
+    },
+    async openExternal() {},
+  };
+  return { platform, attaches, detaches, bounds };
+}
+
+it("closes a kept-storage guest on unmount and opens fresh when park is false", async () => {
+  const { platform, attaches, detaches, bounds } = recordingPlatform();
+  const sessions = new BrowserSessions(platform);
+  const first = render(
+    <BrowserHostView
+      url="https://doc.example/preview"
+      storage="docs-storage"
+      platform={platform}
+      sessions={sessions}
+      pollInterval={50_000}
+    />,
+  );
+  try {
+    await waitFor(() =>
+      expect(
+        first.container.querySelector('[data-browser-session="session-1"]'),
+      ).not.toBeNull(),
+    );
+    first.unmount();
+    await waitFor(() =>
+      expect(bounds.at(-1)).toEqual({
+        sessionId: "session-1",
+        visible: false,
+      }),
+    );
+    expect(detaches).toEqual([]);
+
+    const second = render(
+      <div data-testid="pane">
+        <BrowserHostView
+          url="https://doc.example/preview"
+          storage="docs-storage"
+          park={false}
+          platform={platform}
+          sessions={sessions}
+          pollInterval={50_000}
+        />
+      </div>,
+    );
+    await waitFor(() =>
+      expect(
+        second.container.querySelector('[data-browser-session="session-2"]'),
+      ).not.toBeNull(),
+    );
+    expect(attaches).toEqual([
+      { url: "https://doc.example/preview", storage: "docs-storage" },
+      { url: "https://doc.example/preview", storage: "docs-storage" },
+    ]);
+
+    const pane = second.getByTestId("pane");
+    pane.setAttribute("data-covered", "");
+    await waitFor(() =>
+      expect(bounds.at(-1)).toEqual({
+        sessionId: "session-2",
+        visible: false,
+      }),
+    );
+    pane.removeAttribute("data-covered");
+    await waitFor(() =>
+      expect(bounds.at(-1)).toEqual({
+        sessionId: "session-2",
+        visible: true,
+      }),
+    );
+    expect(attaches).toHaveLength(2);
+    expect(detaches).toEqual([]);
+
+    second.unmount();
+    await waitFor(() => expect(detaches).toEqual(["session-2"]));
+
+    const third = render(
+      <BrowserHostView
+        url="https://doc.example/preview"
+        storage="docs-storage"
+        park={false}
+        platform={platform}
+        sessions={sessions}
+        pollInterval={50_000}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        third.container.querySelector('[data-browser-session="session-3"]'),
+      ).not.toBeNull(),
+    );
+    expect(attaches).toHaveLength(3);
+    expect(attaches[2]).toEqual({
+      url: "https://doc.example/preview",
+      storage: "docs-storage",
+    });
+    third.unmount();
+    await waitFor(() => expect(detaches).toEqual(["session-2", "session-3"]));
+  } finally {
+    await sessions.detach("session-1");
+  }
+});
+
+it("applies each url's own park policy across simultaneous url changes and live toggles", async () => {
+  const { platform, attaches, detaches } = recordingPlatform();
+  const sessions = new BrowserSessions(platform);
+  const view = render(
+    <BrowserHostView
+      url="https://doc.example/preview"
+      storage="docs-storage"
+      park={false}
+      platform={platform}
+      sessions={sessions}
+      pollInterval={50_000}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('[data-browser-session="session-1"]'),
+    ).not.toBeNull(),
+  );
+
+  view.rerender(
+    <BrowserHostView
+      url="https://doc.example/edit"
+      storage="docs-storage"
+      park={true}
+      platform={platform}
+      sessions={sessions}
+      pollInterval={50_000}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('[data-browser-session="session-2"]'),
+    ).not.toBeNull(),
+  );
+  expect(detaches).toEqual(["session-1"]);
+
+  view.rerender(
+    <BrowserHostView
+      url="https://doc.example/preview"
+      storage="docs-storage"
+      park={false}
+      platform={platform}
+      sessions={sessions}
+      pollInterval={50_000}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('[data-browser-session="session-3"]'),
+    ).not.toBeNull(),
+  );
+  expect(detaches).toEqual(["session-1"]);
+
+  view.rerender(
+    <BrowserHostView
+      url="https://doc.example/edit"
+      storage="docs-storage"
+      park={true}
+      platform={platform}
+      sessions={sessions}
+      pollInterval={50_000}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      view.container.querySelector('[data-browser-session="session-2"]'),
+    ).not.toBeNull(),
+  );
+  expect(detaches).toEqual(["session-1", "session-3"]);
+  expect(attaches).toHaveLength(3);
+
+  view.rerender(
+    <BrowserHostView
+      url="https://doc.example/edit"
+      storage="docs-storage"
+      park={false}
+      platform={platform}
+      sessions={sessions}
+      pollInterval={50_000}
+    />,
+  );
+  expect(
+    view.container.querySelector('[data-browser-session="session-2"]'),
+  ).not.toBeNull();
+  expect(attaches).toHaveLength(3);
+
+  view.unmount();
+  await waitFor(() =>
+    expect(detaches).toEqual(["session-1", "session-3", "session-2"]),
+  );
+});
+
 it("stays shown for a popup that does not reach over it", async () => {
   const platform = fakePlatform();
   render(
