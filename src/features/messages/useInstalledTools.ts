@@ -12,6 +12,8 @@ const slotSelector = "[data-installed-tool]";
 const openSelector =
   '[aria-expanded="true"], [aria-pressed="true"], dialog[open], [role="alert"]:not(:empty)';
 const buttonSelector = 'button, [role="button"]';
+const popupSelector =
+  'dialog, [popover], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
 const fieldSelector =
   'input:not([type="hidden"]):not(:disabled), textarea:not(:disabled), [contenteditable="true"]';
 
@@ -38,20 +40,49 @@ const shown = (slot: Element) => {
   return display !== "none" && visibility === "visible";
 };
 
+/** What `slot` draws to press, without what is in a popup of its own. */
 const buttons = (slot: Element) =>
-  [...slot.querySelectorAll<HTMLElement>(buttonSelector)].filter((button) =>
-    drawn(button, slot),
-  );
+  [...slot.querySelectorAll<HTMLElement>(buttonSelector)].filter((button) => {
+    const popup = button.closest(popupSelector);
+    return (
+      (!popup || popup === slot || !slot.contains(popup)) && drawn(button, slot)
+    );
+  });
 
 /** Whether an installed tool draws a button the menu's row could press. */
 export const drawsButton = (slot: Element) => buttons(slot).length > 0;
 
-const enabledButton = (slot: Element) =>
-  buttons(slot).find(
-    (button) =>
-      !button.matches(":disabled") &&
-      button.getAttribute("aria-disabled") !== "true",
+const enabled = (button: Element) =>
+  !button.matches(":disabled") &&
+  button.getAttribute("aria-disabled") !== "true";
+
+const enabledButton = (slot: Element) => buttons(slot).find(enabled);
+
+const words = (text: string | null | undefined) =>
+  text?.replace(/\s+/g, " ").trim() ?? "";
+
+function contentName(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+  if (!(node instanceof Element) || node.getAttribute("aria-hidden") === "true")
+    return "";
+  return (
+    node.getAttribute("aria-label") ||
+    node.getAttribute("alt") ||
+    [...node.childNodes].map(contentName).join(" ")
   );
+}
+
+/** What a screen reader calls a button. */
+function buttonName(button: Element) {
+  const labels = (button.getAttribute("aria-labelledby") ?? "")
+    .split(/\s+/)
+    .map((id) => (id && document.getElementById(id)?.textContent) || "");
+  return (
+    words(labels.join(" ")) ||
+    words(contentName(button)) ||
+    words(button.getAttribute("title"))
+  );
+}
 
 function popoverOpen(slot: Element) {
   // jsdom has no popovers and refuses the selector.
@@ -80,24 +111,48 @@ function focusDialog(slot: Element) {
   target?.focus();
 }
 
-type Installed = Readonly<{ out: readonly string[]; off: readonly string[] }>;
-const idle: Installed = { out: [], off: [] };
+/** A button an installed tool draws, as its menu row presents it. */
+export type InstalledButton = Readonly<{
+  element: HTMLElement;
+  name: string;
+  disabled: boolean;
+}>;
+type Installed = Readonly<{
+  out: readonly string[];
+  rows: ReadonlyMap<string, readonly InstalledButton[]>;
+}>;
+const idle: Installed = { out: [], rows: new Map() };
+const sameRows = (a: Installed["rows"], b: Installed["rows"]) =>
+  a.size === b.size &&
+  [...a].every(([id, row]) => {
+    const other = b.get(id);
+    return (
+      other?.length === row.length &&
+      row.every((button, index) => {
+        const now = other[index];
+        return (
+          button.element === now?.element &&
+          button.name === now.name &&
+          button.disabled === now.disabled
+        );
+      })
+    );
+  });
 const same = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((id, index) => id === b[index]);
 
 /**
  * The installed plugins' tools of a toolbar, which only draw their own button:
- * a folded one stays mounted but hidden, and its row in the menu presses that
- * button. Each tool's part of the row is marked `data-installed-tool`.
+ * a folded one stays mounted but hidden, and the menu has a row to press each
+ * button it draws. Each tool's part of the row is marked `data-installed-tool`.
  *
  * `out` are the tools in use, which the fold leaves on the row: one that shows
  * something of its own (see `inUse`), whether its row, its button or its
- * keyboard shortcut started it, and then until focus has left it too. `off`
- * are those with no enabled button to press. `press` brings a folded tool back
- * and presses its first enabled button; one that opens nothing leaves again
- * before a frame paints. One that opens something without taking focus gets it
- * on that button, so the keyboard goes on from there as on a wide row, and
- * leaves as that closes. `left` is called when one leaves with the focus, for
+ * keyboard shortcut started it, and then until focus has left it too. `rows` are the buttons each draws, in order. `press`
+ * brings a folded tool back and presses one of them; a tool that opens nothing
+ * leaves again before a frame paints. One that opens something without taking
+ * focus gets it on that button, so the keyboard goes on from there as on a wide
+ * row, and leaves as that closes. `left` is called when one leaves with the focus, for
  * the host to put it somewhere.
  */
 export function useInstalledTools(
@@ -138,15 +193,16 @@ export function useInstalledTools(
   const lend = useCallback(() => {
     const button = awaited.current?.button;
     awaited.current = undefined;
+    if (!button?.isConnected) return;
     // Unless the tool moved focus itself, inside it or elsewhere.
-    if (!button?.isConnected || movedOn()) return;
+    if (movedOn()) return;
     lent.current = button;
     button.focus();
   }, [movedOn]);
   const check = useCallback(() => {
     const before = latest.current;
     const out: string[] = [];
-    const off: string[] = [];
+    const rows = new Map<string, readonly InstalledButton[]>();
     const slots = new Map<string, Element>();
     let opened = false;
     for (const slot of row.current?.querySelectorAll(slotSelector) ?? []) {
@@ -154,11 +210,11 @@ export function useInstalledTools(
       if (!id) continue;
       slots.set(id, slot);
       const was = before.out.includes(id);
-      const used = inUse(slot);
-      if (used && awaited.current?.id === id) opened = true;
+      const open = inUse(slot);
+      if (open && awaited.current?.id === id) opened = true;
       if (
         pressing.current === id ||
-        used ||
+        open ||
         // Leaving under a held pointer would move what it is about to click.
         (was &&
           (pointer.current ||
@@ -166,13 +222,20 @@ export function useInstalledTools(
               document.activeElement !== lent.current)))
       )
         out.push(id);
-      if (!enabledButton(slot)) off.push(id);
+      rows.set(
+        id,
+        buttons(slot).map((element) => ({
+          element,
+          name: buttonName(element),
+          disabled: !enabled(element),
+        })),
+      );
     }
-    if (same(out, before.out) && same(off, before.off)) {
+    if (same(out, before.out) && sameRows(rows, before.rows)) {
       if (opened) lend();
       return;
     }
-    const next = { out, off };
+    const next = { out, rows };
     latest.current = next;
     const button = lent.current;
     const home = button?.closest(slotSelector);
@@ -203,9 +266,9 @@ export function useInstalledTools(
       return;
     }
     let frame = 0;
-    const soon = () => {
+    const later = () => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(check);
+      frame = requestAnimationFrame(() => check());
     };
     const down = () => {
       pointer.current = true;
@@ -213,7 +276,7 @@ export function useInstalledTools(
     };
     const up = () => {
       pointer.current = false;
-      soon();
+      later();
     };
     const focus = () => {
       if (awaited.current && movedOn()) awaited.current = undefined;
@@ -222,36 +285,44 @@ export function useInstalledTools(
       if (!pressing.current && lent.current?.contains(event.target as Node))
         lent.current = undefined;
     };
-    const mutations = new MutationObserver(check);
+    const look = () => check();
+    const mutations = new MutationObserver(look);
     mutations.observe(element, {
       subtree: true,
       childList: true,
+      characterData: true,
       attributes: true,
       attributeFilter: [
         "aria-expanded",
         "aria-pressed",
         "aria-disabled",
+        "aria-label",
+        "aria-labelledby",
+        "alt",
+        "class",
         "disabled",
         "hidden",
         "open",
+        "style",
+        "title",
       ],
     });
     // A popover opens and closes without changing an attribute.
-    element.addEventListener("toggle", check, true);
-    element.addEventListener("focusout", soon);
+    element.addEventListener("toggle", look, true);
+    element.addEventListener("focusout", later);
     element.addEventListener("click", click, true);
     window.addEventListener("focusin", focus);
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
     window.addEventListener("pointercancel", up, true);
     // Rendering is under way here, so the first look waits for its end.
-    queueMicrotask(check);
+    queueMicrotask(look);
     return () => {
       cancelAnimationFrame(frame);
       pointer.current = false;
       mutations.disconnect();
-      element.removeEventListener("toggle", check, true);
-      element.removeEventListener("focusout", soon);
+      element.removeEventListener("toggle", look, true);
+      element.removeEventListener("focusout", later);
       element.removeEventListener("click", click, true);
       window.removeEventListener("focusin", focus);
       window.removeEventListener("pointerdown", down, true);
@@ -260,18 +331,14 @@ export function useInstalledTools(
     };
   }, [row, active, check, recoverFocus, movedOn]);
   const press = useCallback(
-    (id: string) => {
+    (id: string, button: HTMLElement) => {
       pressing.current = id;
       awaited.current = undefined;
       try {
         // The row makes room first, so the button is where its popup opens.
         check();
-        const slot = [
-          ...(row.current?.querySelectorAll(slotSelector) ?? []),
-        ].find((item) => item.getAttribute("data-fold-slot") === id);
-        const button = slot && enabledButton(slot);
-        if (button) awaited.current = { id, button };
-        button?.click();
+        awaited.current = { id, button };
+        button.click();
       } finally {
         // React renders what the press opened in a microtask before this one.
         queueMicrotask(() => {
@@ -280,7 +347,7 @@ export function useInstalledTools(
         });
       }
     },
-    [row, check],
+    [check],
   );
   return { ...state, press };
 }

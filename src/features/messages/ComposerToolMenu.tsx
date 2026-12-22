@@ -27,6 +27,7 @@ import {
   MenuTrigger,
 } from "../../shared/design-system/ui/Menu";
 import type { FoldedFormatting } from "./ComposerFormattingTools";
+import type { InstalledButton } from "./useInstalledTools";
 
 /** Attach as a row of the folded toolbar's menu. */
 export function AttachRow({
@@ -43,27 +44,51 @@ export function AttachRow({
   );
 }
 
-/** An installed plugin's tool as a row of the folded toolbar's menu: it only
- * draws its own button, so the host names it and `press`es that for it. */
-export function InstalledToolRow({
+/** An installed plugin's tool in the folded toolbar's menu: it only draws its
+ * own buttons, so the host gives each a row that `press`es it, named by the
+ * tool and, of several, the button. */
+export function InstalledToolRows({
   title,
-  disabled,
+  buttons,
   press,
-}: Readonly<{ title: string; disabled: boolean; press(): void }>) {
-  return (
+}: Readonly<{
+  title: string;
+  buttons: readonly InstalledButton[];
+  press(button: HTMLElement): void;
+}>) {
+  const keys = useRef(new WeakMap<HTMLElement, number>());
+  const last = useRef(0);
+  const keyOf = (element: HTMLElement) => {
+    const known = keys.current.get(element);
+    if (known) return known;
+    last.current += 1;
+    keys.current.set(element, last.current);
+    return last.current;
+  };
+  const row = (label: string, button?: InstalledButton) => (
     <MenuItem
-      label={title}
-      disabled={disabled}
+      key={button ? keyOf(button.element) : "none"}
+      label={label}
+      disabled={!button || button.disabled}
       onClick={() => {
         // The menu hands focus back to its button first.
-        requestAnimationFrame(press);
+        if (button) requestAnimationFrame(() => press(button.element));
       }}
     >
       <MenuIcon>
         <PuzzleIcon size={16} />
       </MenuIcon>
-      {title}
+      {label}
     </MenuItem>
+  );
+  if (buttons.length < 2) return row(title, buttons[0]);
+  return buttons.map((button) =>
+    row(
+      button.name && button.name.toLowerCase() !== title.toLowerCase()
+        ? `${title}: ${button.name}`
+        : title,
+      button,
+    ),
   );
 }
 

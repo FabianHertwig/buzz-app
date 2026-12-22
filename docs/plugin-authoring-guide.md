@@ -675,15 +675,18 @@ If the row still doesn't fit once nothing more can fold, it wraps. Keep your
 control to one toolbar-height row.
 
 Your tool needs nothing for this. Folded, it is hidden and the menu lists it by
-its `title`. Don't count on it staying mounted while folded: keep what it must
-not lose outside the component, and register its key bindings in `apply` with
-`ctx.shortcuts`, with `allowInEditable: true` for one that works while writing.
-Picking that row puts the tool back on the toolbar and presses its first
-enabled button. It stays while it shows something of its own, then leaves once
-focus has left it too. So:
+its `title`. A tool that draws several buttons gets a row for each, in order,
+named by both, such as "Polls: More options", so give every button an
+accessible name. Don't count on the tool staying mounted while folded: keep what
+it must not lose outside the component, and register its key bindings in `apply`
+with `ctx.shortcuts`, with `allowInEditable: true` for one that works while
+writing.
+Picking a row puts the tool back on the toolbar and presses that button. The
+tool stays while it shows something of its own, then leaves once focus has left
+it too. So:
 
-- Draw a real `button`; a tool without one stays on the row. When none is
-  enabled, the row is dimmed.
+- Draw a real `button`; a tool without one stays on the row. A disabled
+  button's row is dimmed. Buttons inside the tool's own popup get no row.
 - Set `aria-expanded` on the button while a popup is open and `aria-pressed`
   while a mode is on. An open `dialog` or `popover`, or a `role="alert"` with
   content, inside the tool counts too. A popup drawn elsewhere without

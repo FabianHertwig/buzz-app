@@ -258,7 +258,7 @@ import {
   AttachRow,
   ComposerToolMenu,
   FormattingRow,
-  InstalledToolRow,
+  InstalledToolRows,
 } from "./ComposerToolMenu";
 import { useInstalledTools } from "./useInstalledTools";
 import { type FoldSlot, useToolbarFold } from "./useToolbarFold";
@@ -5646,7 +5646,7 @@ function Composer({
   );
   const {
     out: toolsInUse,
-    off: toolsOff,
+    rows: toolButtons,
     press: pressTool,
   } = useInstalledTools(toolbarRow, installedTools.size > 0, () =>
     focusToolbar(true),
@@ -5736,13 +5736,13 @@ function Composer({
   const installedRow = useCallback(
     (id: string, title: string) =>
       !toolsInUse.includes(id) && (
-        <InstalledToolRow
+        <InstalledToolRows
           title={title}
-          disabled={toolsOff.includes(id)}
-          press={() => pressTool(id)}
+          buttons={toolButtons.get(id) ?? []}
+          press={(button) => pressTool(id, button)}
         />
       ),
-    [toolsInUse, toolsOff, pressTool],
+    [toolsInUse, toolButtons, pressTool],
   );
   const renderLeadingTools = useCallback(
     (tools: ReactNode) => (

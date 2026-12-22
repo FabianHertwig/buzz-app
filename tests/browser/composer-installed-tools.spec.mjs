@@ -121,3 +121,42 @@ test("a narrow composer folds an installed plugin's buttons, and brings one back
   await expect(button("Poll")).toBeVisible();
   await expect(button("Stamp")).toBeVisible();
 });
+
+// Browser-only: the host's own parts, whose popups are drawn elsewhere.
+test("each button a folded tool draws has its own row", async ({ page }) => {
+  await page.goto("/tests/fixtures/installed-tools.html?parts");
+  const form = page.getByRole("form").first();
+  const button = (name) => form.getByRole("button", { name, exact: true });
+  const more = button("More tools");
+  const menu = page.getByRole("menu").filter({ hasText: "Color tool" });
+  const pick = async (name) => {
+    await more.click();
+    await menu.getByRole("menuitem", { name, exact: true }).click();
+  };
+  await expect(button("Color")).toBeVisible();
+  await form.evaluate((el) => {
+    el.style.width = "130px";
+  });
+  await more.click();
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "Color tool",
+    "Note tool",
+    "Share tool: Share draft",
+    "Share tool: Share options",
+  ]);
+  await page.keyboard.press("Escape");
+
+  // The main action runs from its own row, and the caret's row opens its menu.
+  await pick("Share tool: Share draft");
+  await expect(
+    page.getByRole("textbox", { name: "Message #design" }),
+  ).toHaveText("Shared");
+  await pick("Share tool: Share options");
+  await page.getByRole("menuitem", { name: "Pause sharing" }).click();
+  await expect(button("Share options")).toBeHidden();
+  await more.click();
+  await expect(
+    menu.getByRole("menuitem", { name: "Share tool: Share draft" }),
+  ).toBeDisabled();
+  await expect(menu.getByRole("menuitem", { name: "Note tool" })).toBeEnabled();
+});

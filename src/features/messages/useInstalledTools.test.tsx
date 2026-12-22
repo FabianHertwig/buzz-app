@@ -12,7 +12,7 @@ import { useInstalledTools } from "./useInstalledTools";
 
 afterEach(cleanup);
 
-/** A folded toolbar with one installed tool; the row beside it presses it. */
+/** A folded toolbar with one installed tool; the rows beside it press its buttons. */
 function Folded({
   children,
   left = () => {},
@@ -21,7 +21,7 @@ function Folded({
   left?: () => void;
 }) {
   const row = useRef<HTMLDivElement>(null);
-  const { out, off, press } = useInstalledTools(row, !!children, left);
+  const { out, rows, press } = useInstalledTools(row, !!children, left);
   return (
     <>
       <div ref={row}>
@@ -36,14 +36,18 @@ function Folded({
           </span>
         )}
       </div>
+      <button type="button">More tools</button>
       <output>{out.length ? "In use" : "None in use"}</output>
-      <button
-        type="button"
-        disabled={off.includes("tool")}
-        onClick={() => press("tool")}
-      >
-        Row
-      </button>
+      {rows.get("tool")?.map(({ element, name, disabled }) => (
+        <button
+          key={name}
+          type="button"
+          disabled={disabled}
+          onClick={() => press("tool", element)}
+        >
+          {`Row ${name}`}
+        </button>
+      ))}
     </>
   );
 }
@@ -55,7 +59,8 @@ function Toggle() {
     </button>
   );
 }
-const row = () => screen.getByRole("button", { name: "Row" });
+const row = () => screen.getByRole("button", { name: "Row Tool" });
+const more = () => screen.getByRole("button", { name: "More tools" });
 const slot = () => screen.getByTestId("slot");
 const tool = () => screen.getByText("Tool");
 const settle = () => act(() => new Promise((done) => setTimeout(done, 40)));
@@ -137,7 +142,7 @@ it("gives focus to a tool that opens late, unless the person has gone on", async
 });
 
 it("lets go of a tool removed while it is on, and its focus", async () => {
-  const left = () => row().focus();
+  const left = () => more().focus();
   const { rerender } = render(
     <Folded left={left}>
       <Toggle />
@@ -150,38 +155,64 @@ it("lets go of a tool removed while it is on, and its focus", async () => {
   rerender(<Folded left={left} />);
   await settle();
   expect(screen.getByRole("status").textContent).toBe("None in use");
-  expect(document.activeElement).toBe(row());
+  expect(document.activeElement).toBe(more());
 });
 
-it("presses the first button that can be, sends a tool that opens nothing back at once, and has nothing to press without one", async () => {
-  const pressed: string[] = [];
+it("sends a tool that opens nothing back at once", async () => {
   const seen: unknown[] = [];
-  const press = (name: string) => () => {
-    pressed.push(name);
-    seen.push(slot().hidden);
-  };
-  const view = (disabled: boolean) => (
+  render(
     <Folded>
-      <button
-        type="button"
-        style={{ display: "none" }}
-        onClick={press("not drawn")}
-      />
-      <button type="button" disabled onClick={press("disabled")} />
-      <button type="button" disabled={disabled} onClick={press("tool")}>
+      <button type="button" onClick={() => seen.push(slot().hidden)}>
         Tool
       </button>
-    </Folded>
+    </Folded>,
   );
-  const { rerender } = render(view(false));
   await settle();
   fireEvent.click(row());
   await act(async () => {});
   // On the row as it was pressed, and gone before a frame could paint it.
-  expect(pressed).toEqual(["tool"]);
   expect(seen).toEqual([false]);
   expect(slot().hidden).toBe(true);
-  rerender(view(true));
+});
+
+it("gives each button a tool draws its own row, and follows them", async () => {
+  const pressed: string[] = [];
+  const rows = () =>
+    screen
+      .getAllByRole("button", { name: /^Row/ })
+      .map(
+        (item) => item.textContent + (item.matches(":disabled") ? " x" : ""),
+      );
+  const view = (first: string, last: boolean) => (
+    <Folded>
+      <button type="button" style={{ display: "none" }}>
+        Not drawn
+      </button>
+      <button type="button" disabled>
+        {first}
+      </button>
+      {last && (
+        <button
+          type="button"
+          aria-label="More options"
+          onClick={() => pressed.push("more")}
+        >
+          <span aria-hidden="true">v</span>
+        </button>
+      )}
+      <div role="dialog">
+        <button type="button">In its popup</button>
+      </div>
+    </Folded>
+  );
+  const { rerender } = render(view("Start", true));
   await settle();
-  expect((row() as HTMLButtonElement).disabled).toBe(true);
+  // The disabled first button doesn't hand its row to the second.
+  expect(rows()).toEqual(["Row Start x", "Row More options"]);
+  fireEvent.click(screen.getByRole("button", { name: "Row More options" }));
+  expect(pressed).toEqual(["more"]);
+  await settle();
+  rerender(view("Stop", false));
+  await settle();
+  expect(rows()).toEqual(["Row Stop x"]);
 });

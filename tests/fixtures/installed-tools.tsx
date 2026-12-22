@@ -8,6 +8,7 @@ import type { PluginModule } from "../../src/plugins/api";
 import { PluginRuntime } from "../../src/plugins/runtime";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { createAgentChoices } from "../../src/features/agents/choices";
+import { pluginUi } from "../../src/features/plugin-ui/service";
 import { createAgentLibrary } from "../../src/features/agents/library";
 import "@fontsource-variable/inter/wght.css";
 import "../../src/shared/styles/globals.css";
@@ -130,17 +131,45 @@ const Locked = () => (
     </button>
   </>
 );
+const { Menu, Popover, SplitButton } = pluginUi;
+/** Drawn with the host's own parts, whose popups fade out elsewhere. */
+const withParts = {
+  Color: () =>
+    Menu && (
+      <Menu aria-label="Color" items={[{ label: "Red", onSelect: () => {} }]} />
+    ),
+  Note: () =>
+    Popover && (
+      <Popover label="Note" title="New note">
+        <button type="button">Save note</button>
+      </Popover>
+    ),
+  Share: ({ insertText }: ComposerToolProps) => {
+    const [busy, setBusy] = useState(false);
+    return (
+      SplitButton && (
+        <SplitButton
+          size="sm"
+          disabled={busy}
+          menuLabel="Share options"
+          items={[{ label: "Pause sharing", onSelect: () => setBusy(true) }]}
+          onClick={() => insertText("Shared")}
+        >
+          Share draft
+        </SplitButton>
+      )
+    );
+  },
+};
+const parts = new URLSearchParams(window.location.search).has("parts");
 const installed: PluginModule = {
   inject: ["conversation"],
   apply(ctx) {
-    for (const [title, component] of Object.entries({
-      Poll,
-      Snippet,
-      Record,
-      Stamp,
-      Locked,
-      Quiet: () => null,
-    }))
+    for (const [title, component] of Object.entries(
+      parts
+        ? withParts
+        : { Poll, Snippet, Record, Stamp, Locked, Quiet: () => null },
+    ))
       ctx.conversation.registerTool({
         id: title.toLowerCase(),
         title: `${title} tool`,
@@ -197,7 +226,9 @@ const mount = document.getElementById("root");
 if (!mount) throw new Error("Missing root");
 createRoot(mount).render(
   <ToastProvider>
-    <main style={{ paddingTop: 400 }}>
+    {/* Somewhere to click that doesn't put the caret in the nearest text. */}
+    <h1 style={{ height: 400, userSelect: "none" }}>Design</h1>
+    <main>
       <conversation.ui.Composer
         scope={scope}
         session={session}
