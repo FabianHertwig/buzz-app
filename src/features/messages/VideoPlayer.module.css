@@ -271,6 +271,7 @@
   gap: var(--space-1);
 }
 .gestureFeedback::before,
+.buffering::before,
 .inlineOverlay::before {
   content: "";
   position: absolute;
@@ -319,7 +320,7 @@
   [data-video-preview][data-playing]:not(:hover):not(:has(:focus-visible)):not(
       :has([aria-expanded="true"])
     )
-    .center
+    .center:not([data-buffering])
     > button,
   [data-video-preview]:not([data-started]):not(:hover):not(
       :has(:focus-visible)
@@ -392,6 +393,9 @@
   min-inline-size: 0;
 }
 
+.buffering {
+  pointer-events: none;
+}
 .gestureFeedback {
   pointer-events: none;
   animation: video-feedback-scale 650ms ease-out both;

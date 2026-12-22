@@ -2417,7 +2417,18 @@ export function serve({
     const calls = new Set();
     let attempt;
     let parts = 0;
+    /** The newest entry whose answers' usage was sent. */
+    let counted = 0;
     const look = (view, initial) => {
+      const newest = view.entries.at(-1)?.id ?? 0;
+      if (!initial)
+        for (const entry of view.entries)
+          for (const message of entry.id > counted ? (entry.model ?? []) : [])
+            if (message.role === "assistant" && message.usage) {
+              const { responseId, model, usage } = message;
+              send({ type: "usage", message: { responseId, model, usage } });
+            }
+      counted = Math.max(counted, newest);
       const live = view.docs["pi.live"] ?? {};
       // A run that answered keeps `run` while its `afterRun` tasks finish; a
       // new request then starts the next run, not steers this one.
@@ -2522,8 +2533,12 @@ export function serve({
       throw error;
     }
     // A one-off turn's conversation, with no place, is not used again.
-    if (!opened.contexts.has(record.conversationId))
+    if (!opened.contexts.has(record.conversationId)) {
       opened.cores.delete(record.conversationId);
+      const watched = opened.watched.get(record.conversationId);
+      opened.watched.delete(record.conversationId);
+      (await watched?.catch(() => undefined))?.observation.detach();
+    }
     if (record.status !== "done") {
       const detail = CUT_OFF[record.reason] ?? record.detail;
       const failed = opened.failed.get(id) ?? {
@@ -3440,8 +3455,8 @@ export function serve({
       return delivered;
     },
     /** A one-off turn in a conversation of its own, with no default
-     * destination for its tools. Nothing watches it: it has no other
-     * requests, and no Activity. */
+     * destination for its tools. It has no other requests and no Activity:
+     * it is watched only for its usage, until it settles. */
     async once({ agent, gatewayTurn, ...turn }) {
       const opened = await agentOf(agent);
       opened.compaction.use(turn.compactAt);
@@ -3458,6 +3473,7 @@ export function serve({
         }));
       opened.conversations.add(conversation.id);
       try {
+        await watch(opened, conversation.id);
         return await submit(opened, conversation, turn, false);
       } catch (error) {
         if (bound)

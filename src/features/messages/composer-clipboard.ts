@@ -30,11 +30,16 @@ import {
   spoilerDelimiter,
 } from "./selection-copy";
 
+/** A profile URL needs `nostr`, possibly written with character references. */
+export const mayHaveIdentityLink = (text: string) =>
+  /nostr|&#?[a-zA-Z0-9]+;/.test(text);
+
 /** The identity locator a whole source is: `[@Name](nostr:npub…)`, or
  * `[@.Name](…)` for a name given without notifying them. */
 export function identityLink(
   source: string,
 ): { pubkey: string; name: string; quiet?: true } | undefined {
+  if (!mayHaveIdentityLink(source)) return;
   const link = markdownLink(source);
   const pubkey = link && profileKey(link.href);
   const quiet = !!link?.label.startsWith("@.");

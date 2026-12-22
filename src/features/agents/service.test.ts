@@ -12488,7 +12488,19 @@ it("stops it first, and deletes its key only after it left its channels and was 
     bot,
     expect.any(AbortSignal),
     expect.any(Function),
+    { owner: viewer, publish: expect.any(Function) },
   );
+  // Where only it owns the channel, its key makes its owner an owner.
+  await leaveChannels.mock.calls[0]?.[4].publish("channel-id");
+  expect(native.publish).toHaveBeenCalledWith(member(bot), {
+    kind: 9000,
+    content: "",
+    tags: [
+      ["h", "channel-id"],
+      ["p", viewer],
+      ["role", "owner"],
+    ],
+  });
   // Where its owner can't remove it, it leaves with its own key.
   const leave = leaveChannels.mock.calls[0]?.[3];
   await leave?.("channel-id");
@@ -12508,6 +12520,16 @@ it("stops it first, and deletes its key only after it left its channels and was 
     expect.any(Function),
   );
   expect(await native.list()).toEqual([]);
+});
+
+it("signs nothing with the key of an agent saved under another owner", async () => {
+  const { service, native } = await setup({
+    identities: [{ ...here(bot), name: "Echo", owner: "f".repeat(64) }],
+  });
+  await expect(service.remove(bot)).rejects.toThrow();
+  expect(leaveChannels).not.toHaveBeenCalled();
+  expect(native.publish).not.toHaveBeenCalled();
+  expect(native.forget).not.toHaveBeenCalled();
 });
 
 it("joins a Delete already running instead of starting another", async () => {
@@ -12568,6 +12590,12 @@ it("keeps an unfinished Delete stopped after a relaunch, and finishes it only wh
   await expect(service.save(bot, { name: "Renamed" })).rejects.toThrow(stuck);
   expect(await service.readModelSettings(bot)).toEqual({ unavailable: stuck });
   await service.remove(bot);
+  // The retry can still hand over channels only it owns, with its saved key.
+  await leaveChannels.mock.lastCall?.[4].publish("channel-id");
+  expect(native.publish).toHaveBeenLastCalledWith(
+    member(bot),
+    expect.objectContaining({ kind: 9000 }),
+  );
   expect(native.forget).toHaveBeenCalledWith(member(bot));
   expect(service.find(bot)).toBeUndefined();
 });
@@ -14838,6 +14866,138 @@ describe("a turn closing or reloading the app stopped", () => {
       expect(app.service.snapshot().resumedAutomatically ?? []).toEqual([]);
     });
 
+    it("resumes new turns beside one it already resumed, which still asks, and none of them twice", async () => {
+      const tried = mention();
+      const ask = (text: string) =>
+        ownerMessage(channel, text, nowSeconds(), [["p", bot]]);
+      const fresh = [ask("Echo, and this"), ask("Echo, and that")];
+      const history = [tried, ...fresh];
+      const storage = auto(memoryStorage());
+      await writeInterrupted(
+        storage,
+        bot,
+        Object.fromEntries(history.map(({ id }) => [id, channel])),
+      );
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${bot}`,
+        JSON.stringify([tried.id]),
+      );
+      const asking = (app: Awaited<ReturnType<typeof setup>>) =>
+        app.service.snapshot().interrupted.flatMap((agent) =>
+          app.service
+            .interruptedTurns(agent)
+            .map(({ id }) => id)
+            .sort(),
+        );
+      const first = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history,
+        answer: ({ workingUntil }) => workingUntil(working()),
+      });
+      await vi.waitFor(() => expect(first.run).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => expect(asking(first)).toEqual([tried.id]));
+      expect(resumedOf(first.run).sort()).toEqual([
+        "Echo, and that (resumed)",
+        "Echo, and this (resumed)",
+      ]);
+      expect(first.service.snapshot().resumedAutomatically ?? []).toEqual([]);
+      first.connect(false);
+      // The app stopped again, with all three unfinished: each was tried once.
+      const second = await setup({
+        storage: reopen(first.storage),
+        identities: [echo],
+        resumes: true,
+        history,
+      });
+      await vi.waitFor(() =>
+        expect(asking(second)).toEqual(history.map(({ id }) => id).sort()),
+      );
+      await settle();
+      expect(second.run).not.toHaveBeenCalled();
+      // The owner can still resume them all.
+      second.service.resumeInterrupted();
+      await vi.waitFor(() => expect(second.run).toHaveBeenCalledTimes(3));
+    });
+
+    it("holds a chat's follow-ups for the owner's Send when one turn there resumes and another asks", async () => {
+      const tried = mention();
+      const beside = ownerMessage(channel, "Echo, and this", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const apart = ownerMessage("elsewhere", "Echo, and that", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, {
+        [tried.id]: channel,
+        [beside.id]: channel,
+        [apart.id]: "elsewhere",
+      });
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${bot}`,
+        JSON.stringify([tried.id]),
+      );
+      const local: { agent: string; messageId: string; state: string }[] = [];
+      const heard = new Set<() => void>();
+      const published: string[] = [];
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [tried, beside, apart],
+        answer: ({ workingUntil }) => workingUntil(working()),
+        extend: ({ session }) => {
+          Object.assign(session, {
+            agentActivity: {
+              subscribe: (listener: () => void) => {
+                heard.add(listener);
+                return () => heard.delete(listener);
+              },
+              activate: () => () => {},
+              snapshot: () => ({
+                status: "listening",
+                turns: [],
+                local: [...local],
+                typing: [],
+              }),
+            },
+          });
+          Object.assign(session.agentChoices, { subscribe: () => () => {} });
+          const list = session.channels.list;
+          Object.assign(session.channels, {
+            list: () => {
+              const { channels, ...rest } = list();
+              const elsewhere = { ...channels[0], id: "elsewhere" };
+              return { ...rest, channels: [...channels, elsewhere] };
+            },
+          });
+          for (const channelId of [channel, "elsewhere"])
+            followUpQueue(session).submit({
+              channelId,
+              recipients: [bot],
+              text: channelId,
+              restored: true,
+              beforeRelease: async () => {},
+              publish: () => {
+                published.push(channelId);
+                return `sent-${channelId}`;
+              },
+            });
+        },
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(2));
+      expect(published).toEqual([]);
+      // Both resumed turns finish.
+      for (const { id } of [beside, apart])
+        local.push({ agent: bot, messageId: id, state: "done" });
+      for (const listener of heard) listener();
+      await vi.waitFor(() => expect(published).toEqual(["elsewhere"]));
+      await settle();
+      expect(published).toEqual(["elsewhere"]);
+    });
+
     it("asks about a mention a switch stopped while the check before resuming was pending", async () => {
       const asked = mention();
       const local = auto(await stopped(asked));
@@ -15490,14 +15650,20 @@ describe("a turn closing or reloading the app stopped", () => {
       }
     });
 
-    it("pauses follow-ups for an agent first held later that asks, in a chat resumed earlier", async () => {
+    it("pauses follow-ups for an agent first held later that asks in a chat resumed earlier, even as it resumes elsewhere", async () => {
       const asked = mention();
       const other = ownerMessage(channel, "Birch, go on", nowSeconds(), [
         ["p", sibling],
       ]);
+      const apart = ownerMessage("elsewhere", "Birch, and this", nowSeconds(), [
+        ["p", sibling],
+      ]);
       const storage = auto(memoryStorage());
       await writeInterrupted(storage, bot, { [asked.id]: channel });
-      await writeInterrupted(storage, sibling, { [other.id]: channel });
+      await writeInterrupted(storage, sibling, {
+        [other.id]: channel,
+        [apart.id]: "elsewhere",
+      });
       storage.setItem(
         `${AUTO_RESUMED_PREFIX}${sibling}`,
         JSON.stringify([other.id]),
@@ -15510,7 +15676,7 @@ describe("a turn closing or reloading the app stopped", () => {
           storage,
           identities: [echo, birch],
           resumes: true,
-          history: [asked, other],
+          history: [asked, other, apart],
           answer: ({ workingUntil }) => workingUntil(working()),
           extend: ({ native, session }) => {
             pause = vi.spyOn(followUpQueue(session), "pauseAfter");
@@ -15527,6 +15693,10 @@ describe("a turn closing or reloading the app stopped", () => {
         app.native.claim.mockResolvedValue(true);
         await vi.advanceTimersByTimeAsync(60_000);
         expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]);
+        expect(resumedOf(app.run)).toEqual([
+          "Echo, go on (resumed)",
+          "Birch, and this (resumed)",
+        ]);
         expect(pause).toHaveBeenCalledWith(sibling, { [other.id]: channel });
         pause.mockRestore();
       } finally {
@@ -23734,11 +23904,17 @@ it.each([refusedChannels[0]])(
           state: {
             state: "open",
             head: "1111111111",
-            feedback: { viewer: "alice", ids: [], items: [] },
+            feedback: {
+              viewer: "alice",
+              ids: [],
+              items: [],
+              checks: { failed: [] },
+            },
           },
         }),
       } as unknown as PullStates,
       undefined,
+      { isManual: () => false },
     );
     const tool = tools[0];
     if (!tool) throw new Error("Missing GitHub watch tool");

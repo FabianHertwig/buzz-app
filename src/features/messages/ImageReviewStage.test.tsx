@@ -1264,7 +1264,7 @@ it("zooms by the original's measured pixels once it is drawn, not the sender's s
   vi.stubGlobal("devicePixelRatio", 1);
   const { image, shown } = stubVariants(
     { medium: [1280, 640], original: [3200, 1600] },
-    { dimensions: { width: 320, height: 160 } },
+    { dimensions: { width: 6400, height: 3200 } },
   );
   fireEvent.load(image);
   press(image, { x: 500, y: 400 });
@@ -1423,5 +1423,30 @@ it.each([
     await act(async () => {});
     expect(shown()).toBe("medium");
     expect(reads).toEqual([]);
+  },
+);
+
+// At exactly a variant's edge, the decoded size can't tell the original from a
+// built variant; the sender's size can.
+it.each([
+  ["medium", { width: 1280, height: 1024 }, []],
+  ["large", { width: 2560, height: 2048 }, ["large"]],
+] as const)(
+  "stays on %s when zoomed if the sender's size fits it",
+  async (variant, dimensions, preloaded) => {
+    vi.stubGlobal("devicePixelRatio", 2);
+    const { image, reads, shown } = stubVariants(
+      { medium: [1280, 1024], large: [2560, 2048] },
+      { dimensions },
+    );
+    fireEvent.load(image);
+    await waitFor(() => expect(shown()).toBe(variant));
+    fireEvent.load(image);
+    press(image, { x: 500, y: 400 });
+    await act(async () => {});
+    expect(shown()).toBe(variant);
+    expect(reads.map((url) => new URL(url).searchParams.get("size"))).toEqual(
+      preloaded,
+    );
   },
 );

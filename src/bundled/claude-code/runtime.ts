@@ -159,6 +159,7 @@ import {
   type Conversation,
   type SessionsPlace,
 } from "./transcript";
+import { reportRequest } from "./usage";
 import { sessionPrompts } from "../../features/agents/session-prompts";
 import { standaloneSessions } from "../../features/agents/standalone-sessions";
 import {
@@ -2719,6 +2720,10 @@ export class ClaudeRuntime {
             : {}),
           hook: (session, event, input) =>
             this.hook(agent, session, event, input),
+          // What runs on an execution target is not in this computer's usage.
+          ...(!this.target && {
+            onRequest: (message) => reportRequest(agent, message),
+          }),
           tools: tools(cwd),
           systemPrompt: systemPrompt({
             scope,

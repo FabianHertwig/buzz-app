@@ -207,6 +207,9 @@ if that desktop app is up and running.
     **Delete on the web**.
     Builderlab's **Connections** lists the apps your agents use for you, tells
     you when one expires and reconnects it in your browser.
+- **Profiles**: Hover over a chat avatar to see the person’s status and
+  shared local time. Click the portrait to open their profile. In **About**,
+  click a verified username to copy it. Use **Copy npub** to copy the full public key.
 - **Time zone**: **Settings → Profile** shows your local time on your profile
   in a time zone you choose. When this computer is in another time zone,
   Buzz updates the zone in the community you have open and tells you.
@@ -402,6 +405,10 @@ if that desktop app is up and running.
   them one at a time.
   Clicking the empty space around the message box or its toolbar puts you back
   in it so you can keep typing; ⌘L (Ctrl+L) does the same from anywhere.
+  A plugin may preselect recipients while the message box is untouched, using
+  a selected contact or the agents you tagged in your latest message. It may
+  also leave recipients empty. Typing, clearing or choosing recipients keeps
+  your choice; an agent-only chat still needs an agent before it can send.
 - **Schedule send.** Where the community supports it, the clock button beside
   the formatting button posts the message later, even if your devices are off
   then. It suggests in an hour, this time tomorrow or this time next week, or
@@ -524,7 +531,9 @@ if that desktop app is up and running.
   **Settings → Plugins → GitHub → Links → Show GitHub cards** to hide those
   preview cards on this device; links stay clickable.
 
-- **Video speed.** The speed control opens a menu of playback speeds.
+- **Video playback.** You can play a video while other previews are still loading.
+  A spinner appears if playback has to wait for data, both in a message and in
+  the fullscreen viewer. The speed control opens a menu of playback speeds.
   Option-click (Alt-click) it to toggle the speed instead of picking from the
   menu: 2x from normal speed, or back to 1x from any other speed. An Option-click
   closes the menu if it was showing, and resting the pointer on the control
@@ -571,7 +580,14 @@ if that desktop app is up and running.
 - **An agent's page** has its identity and instructions, settings, **Memory**,
   **Activity** (its past sessions) and plugin tabs such as **Attention**.
   Local Claude and Codex transcripts can open on recent activity. Choose
-  **Load earlier activity** to see more history.
+  **Load earlier activity** to see more history. People's prompts and
+  replies posted to Buzz read in full in the three newest turns that have one, and
+  in turns that arrive while you watch; everything else starts collapsed, with
+  edited-file summaries, origin badges (**Timer**, **Watch**, **Handoff**,
+  **Wake**, **Compaction**) and inline failure excerpts. Open any row to inspect
+  its full details, or fold a prompt or reply you've read. In a
+  transcript's header, **Show all replies** opens every loaded prompt and reply,
+  and **Fold replies** closes them.
 - **Harness** in an agent's settings moves a local agent to another harness
   when you save. Saving stops whatever it is working on, in every community,
   and Buzz asks whether to resume the requests it stopped: **Resume** gives each
@@ -624,6 +640,12 @@ if that desktop app is up and running.
   list, while switching to, from, or between external harness plugins keeps the
   list saved for its previous harness without sharing it until you explicitly
   share or clear it here.
+- **Delete** on a local agent takes it out of its channels before deleting it.
+  Where it's a channel's only owner and you're a member or admin there, you
+  become the owner first. If someone else owns the channel too, it just leaves.
+  If you're a guest or not in a channel only it owns, or the change is refused,
+  Delete names the channel and keeps the agent, stopped, so you can try again.
+  Removing it from one community works the same way there.
 - **Delete** on a hosted agent archives it, then asks its provider to remove
   it. If the provider can't (for example, it's signed in elsewhere) or an
   unfinished setup's provider isn't installed, Delete shows the provider's
@@ -710,7 +732,8 @@ if that desktop app is up and running.
   interrupted agents automatically** (off by default, this device) resumes them
   without asking and shows which did. It still asks about a request older than
   a day, one from someone who can no longer direct the agent, and one it
-  already resumed this way that was interrupted again. Turning it on does not
+  already resumed this way that was interrupted again; the agent's other
+  requests still resume. Turning it on does not
   answer a question Buzz is already asking.
 - When a Claude Code agent's request fails because Claude is signed out,
   Buzz keeps it and asks whether to resume it, the same way, once Claude
@@ -888,6 +911,12 @@ update at any time.
 
 Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
 
+On supporting builds, an enabled plugin can choose a bundled sound for existing
+notifications. It cannot enable extra alerts or override Mute, disabled categories,
+the master notifications/Sound switches or a category set to Silent. Plugins own
+any sound-choice controls and personal storage; global Notifications settings stay
+unchanged.
+
 A plugin runs with the same reach as Buzz itself, with no sandbox. Install
 one only if you trust its author with your account and your computer. An optional
 [plugin trust file](plugin-trust.md) restricts external plugins to trusted
@@ -989,6 +1018,10 @@ this PR." The agent's **Attention** tab lists what it's following, and you can
 pause or delete each item there. Every wake-up costs model tokens. Agents see
 how often each watch woke them in the last 7 days, and, while **Usage** is on,
 the cost of the turns it ran on its own.
+An agent watching a pull request hears about a failed check without waiting for
+the others to finish. Plugins can name checks that wait on a person, such as an
+approval gate. When only those are left, the agent hears whether CI passed and
+what it still waits on, and the pull request isn't called ready to merge yet.
 Ask the agent to check `interest_show`, `watch_show` or `watch_list` for recent
 Attention activity on this device. The tools keep up to seven days of metadata
 about fires, turn handoffs, completions and removals, including who removed an
@@ -1021,7 +1054,7 @@ Usage is a bundled plugin, off by default. Turn it on in **Settings → Plugins 
 Manage plugins**. **Settings → Plugins → Usage** estimates what your agents on
 this computer cost, at published API prices unless a harness records its own
 cost. It is an estimate, not your bill. While Usage is on, today's total shows
-beside Send and updates every 10 seconds while an agent works; select it
+beside Send and climbs as an agent works, settling when its turn ends; select it
 to see each agent's share, and **Open Usage** for sessions, models and dates.
 Hosted agents and agents on other devices are not counted. Only you see it.
 

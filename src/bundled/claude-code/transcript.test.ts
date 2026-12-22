@@ -1402,7 +1402,7 @@ it("matches each accepted working poll to a full read of the same session bytes"
     await readTranscript(disk, ...args, undefined, poll);
   };
   const append = (...records: string[]) =>
-    appendFileSync(path, records.join("\n") + "\n");
+    appendFileSync(path, `${records.join("\n")}\n`);
   const latest = () => readLatestTurns(native, ...args, undefined, poll);
   const accept = async (shape: string, ...records: string[]) => {
     append(...records);
@@ -1665,4 +1665,54 @@ it("discovers a community session whose first turn was an unaddressed wake", asy
     new AbortController().signal,
   );
   expect(read?.turns.map((t) => t.sessionId)).toEqual(["wake"]);
+});
+
+it("populates structured diffs for Edit, Write and MultiEdit tool calls", () => {
+  clock = 0;
+  const turns = claudeTurns(
+    [
+      line("user", prompt("update files")),
+      line("assistant", [
+        {
+          type: "tool_use",
+          id: "e1",
+          name: "Edit",
+          input: {
+            file_path: "src/a.ts",
+            old_string: "old",
+            new_string: "new",
+          },
+        },
+        {
+          type: "tool_use",
+          id: "w1",
+          name: "Write",
+          input: { file_path: "src/b.ts", content: "hello\n" },
+        },
+        {
+          type: "tool_use",
+          id: "m1",
+          name: "MultiEdit",
+          input: {
+            file_path: "src/c.ts",
+            edits: [
+              { old_string: "x", new_string: "y" },
+              { old_string: "remove", new_string: "" },
+            ],
+          },
+        },
+      ]),
+    ].join("\n"),
+    conversation,
+    false,
+  );
+  const tools = turns[0]?.items.filter((item) => item.type === "tool") ?? [];
+  expect(tools.map((t) => t.diffs)).toEqual([
+    [{ path: "src/a.ts", oldText: "old", newText: "new" }],
+    [{ path: "src/b.ts", newText: "hello\n" }],
+    [
+      { path: "src/c.ts", oldText: "x", newText: "y" },
+      { path: "src/c.ts", oldText: "remove", newText: "" },
+    ],
+  ]);
 });

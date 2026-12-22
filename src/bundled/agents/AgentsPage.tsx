@@ -40,6 +40,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useMemo,
   useState,
   useSyncExternalStore,
   type KeyboardEvent,
@@ -795,6 +796,16 @@ export function AgentsPage({
         hidden={hidden}
       />
     ) : undefined;
+  const openConversation = useMemo(
+    () =>
+      conversationOpener(
+        navigator,
+        connection.viewer && connection.origin
+          ? { viewer: connection.viewer, communityOrigin: connection.origin }
+          : undefined,
+      ),
+    [navigator, connection.viewer, connection.origin],
+  );
   const panel = selected ? (
     selected.unfinished || selected.place === "elsewhere" ? (
       <AgentPeek
@@ -873,12 +884,7 @@ export function AgentsPage({
             : undefined
         }
         openSettings={openSettings}
-        openConversation={conversationOpener(
-          navigator,
-          connection.viewer && connection.origin
-            ? { viewer: connection.viewer, communityOrigin: connection.origin }
-            : undefined,
-        )}
+        openConversation={openConversation}
       />
     )
   ) : undefined;

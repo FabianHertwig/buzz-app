@@ -143,6 +143,13 @@ export class AcpProcess {
   private alive = true;
   private code: number | null | undefined;
   private capabilities: Readonly<Record<string, unknown>> = {};
+  /** Whether what the harness says of this session is its past: it replays
+   * one it loads before it answers. */
+  replays(sessionId: string) {
+    return (
+      this.loading.has(sessionId) || !!this.sessions.get(sessionId)?.replaying
+    );
+  }
   /** Updates for sessions read here without being opened: a transcript. */
   private readonly listeners = new Map<
     string,

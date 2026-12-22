@@ -142,11 +142,11 @@ test("inline video controls follow playback, hover and keyboard focus", async ({
       !finePointer,
       "Browser project does not expose a hover-capable fine pointer.",
     );
-    await expect(timeline).toBeEnabled();
     await page.mouse.move(1, 1);
     await expect(play).toHaveCSS("opacity", "1");
     await expect(expand).toHaveCSS("opacity", "0");
     await preview.hover({ position: { x: 8, y: 8 } });
+    await expect(timeline).toBeEnabled();
     await expect(expand).toHaveCSS("opacity", "1");
     await page.mouse.move(1, 1);
     await expect(expand).toHaveCSS("opacity", "0");
@@ -167,6 +167,8 @@ test("inline video controls follow playback, hover and keyboard focus", async ({
     // clip re-seeking to 0 and stalling, and in CI the Pause click then left
     // the video playing.
     await video.evaluate((element) => {
+      // The preview can reattach its source on hover, resetting the rate.
+      element.defaultPlaybackRate = 0;
       element.playbackRate = 0;
     });
     await play.click();

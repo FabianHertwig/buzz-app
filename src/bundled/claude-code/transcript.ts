@@ -8,6 +8,8 @@ import {
   promptMessage,
   promptSections,
   STEER,
+  textToolDiff,
+  type ToolDiff,
   type ToolItem,
   type Transcript,
   type TranscriptItem,
@@ -79,6 +81,19 @@ const KINDS: Record<string, string> = {
   WebFetch: "fetch",
   WebSearch: "fetch",
 };
+
+function toolDiffs(name: string, input: Json, path: string): ToolDiff[] {
+  if (name === "Edit")
+    return textToolDiff(path, input.new_string, input.old_string);
+  if (name === "Write") return textToolDiff(path, input.content);
+  if (name === "MultiEdit" && Array.isArray(input.edits)) {
+    return input.edits.flatMap((entry) => {
+      const edit = object(entry);
+      return edit ? textToolDiff(path, edit.new_string, edit.old_string) : [];
+    });
+  }
+  return [];
+}
 
 /** A Buzz prompt, or a steer, as the turn's opening item. */
 function prompt(
@@ -271,7 +286,7 @@ export function claudeTurns(
           status: "in_progress",
           input: JSON.stringify(input, null, 2),
           output: "",
-          diffs: [],
+          diffs: toolDiffs(name, input, path),
           paths: path ? [path] : [],
           truncated: false,
         };

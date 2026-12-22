@@ -8,16 +8,13 @@ import type {
   SessionUsage,
 } from "../../features/agents/service";
 import { relayOrigin } from "../../features/communities/destination";
-import { purgeUsageCache } from "../../features/agents/session-usage";
+import {
+  purgeUsageCache,
+  reportUsage,
+} from "../../features/agents/session-usage";
 import { relayPartition } from "../../features/relay/partition";
 import { dayStart } from "./stats";
-import {
-  FRESH_MS,
-  SETTLE_MS,
-  TURN_GAP_MS,
-  todayStore,
-  WORKING_MS,
-} from "./today";
+import { FRESH_MS, SETTLE_MS, TURN_GAP_MS, todayStore } from "./today";
 
 const agent = (name: string, place = "here"): Agent =>
   ({
@@ -501,10 +498,12 @@ function working(usage: RegisteredAgentType["usage"], { late = false } = {}) {
     moved: () => tell({ at: Date.now() }),
     /** Its type reports again with nothing changed. */
     notify: () => tell(report),
-    /** The viewer switches to a community whose only agent is idle. */
-    switch() {
-      (snapshot as { agents: readonly Agent[] }).agents = [agent("Fizz")];
-      for (const listener of agentListeners) listener();
+    /** Another agent here, with no session. */
+    join(name: string) {
+      (snapshot as { agents: readonly Agent[] }).agents = [
+        agent("Pixel"),
+        agent(name),
+      ];
     },
     listeners,
   };
@@ -538,70 +537,95 @@ it("reads again shortly after a turn ends, without a composer or window change",
   );
 });
 
-it("reads every WORKING_MS while a turn runs, and stops once it ends", async () => {
-  let usd = 1;
-  const { reads, host, store } = await watched(() => usd);
-  host.start();
-  await vi.advanceTimersByTimeAsync(WORKING_MS - 1);
-  expect(reads).toHaveBeenCalledTimes(1);
-  usd = 2;
-  await vi.advanceTimersByTimeAsync(1);
-  expect(reads).toHaveBeenCalledTimes(2);
-  await vi.waitFor(() =>
-    expect(store.get()?.result.cost).toEqual({ value: 2, partial: false }),
-  );
-  await vi.advanceTimersByTimeAsync(WORKING_MS);
-  expect(reads).toHaveBeenCalledTimes(3);
-  host.end();
-  await vi.advanceTimersByTimeAsync(TURN_GAP_MS);
-  // The turn's end read once more; nothing runs, so nothing more is read.
-  expect(reads).toHaveBeenCalledTimes(4);
-  await vi.advanceTimersByTimeAsync(WORKING_MS * 3);
-  expect(reads).toHaveBeenCalledTimes(4);
-});
-
-it("stops reading every WORKING_MS once the working agent is no longer here", async () => {
-  const { reads, host } = await watched();
-  host.start();
-  await vi.advanceTimersByTimeAsync(WORKING_MS);
-  expect(reads).toHaveBeenCalledTimes(2);
-  host.switch();
-  // Fizz is read once for the switch, then nothing runs here.
-  await vi.advanceTimersByTimeAsync(0);
-  expect(reads).toHaveBeenCalledTimes(3);
-  await vi.advanceTimersByTimeAsync(WORKING_MS * 3);
-  expect(reads).toHaveBeenCalledTimes(3);
-});
-
-it("reads once on coming into view while a turn already runs, then every WORKING_MS", async () => {
+it("adds what a harness reports as a turn runs, and reads it once the turn ends", async () => {
+  let saved = [session("s", noon, 1)];
   vi.useFakeTimers();
   vi.setSystemTime(noon);
-  const reads = vi.fn(async () => [session("s", noon, 1)]);
+  const reads = vi.fn(async () => saved);
   const host = working(reads);
-  host.start();
   const store = todayStore(host.agents);
   store.subscribe(() => {});
   await store.refresh();
-  await vi.advanceTimersByTimeAsync(WORKING_MS - 1);
+  const request = (requestId: string, usd: number) => ({
+    requestId,
+    at: Date.now(),
+    model: "claude-opus-5-5",
+    tokens: {},
+    cost: { usd, source: "test" },
+  });
+  host.start();
+  await vi.advanceTimersByTimeAsync(60_000);
+  const { key } = agent("Pixel");
+  const reply = request("a", 2);
+  reportUsage(key, reply);
+  // Claude Code repeats a request for each part of its answer.
+  reportUsage(key, reply);
+  reportUsage(agent("Elsewhere").key, request("b", 50));
+  expect(store.get()?.result.cost.value).toBe(3);
   expect(reads).toHaveBeenCalledTimes(1);
-  await vi.advanceTimersByTimeAsync(1);
+  saved = [
+    session("s", noon, 1),
+    { ...session("t", noon, 0), observations: [reply] },
+  ];
+  host.end();
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
   expect(reads).toHaveBeenCalledTimes(2);
+  expect(store.get()?.result.cost.value).toBe(3);
+  // The last part of an answer already read adds nothing.
+  reportUsage(key, reply);
+  expect(store.get()?.result.cost.value).toBe(3);
+  store.dispose();
 });
 
-it("reads nothing while a turn runs in a hidden window", async () => {
-  const { reads, host } = await watched();
-  const hidden = vi
-    .spyOn(document, "visibilityState", "get")
-    .mockReturnValue("hidden");
-  document.dispatchEvent(new Event("visibilitychange"));
+it("counts a request reported during or after the read that finds it once", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(noon);
+  const { key } = agent("Pixel");
+  const request = {
+    at: noon,
+    model: "gpt-5.5",
+    tokens: { input: 10, output: 5 },
+    cost: { usd: 2, source: "test" },
+  };
+  const store = todayStore(
+    host([agent("Pixel")], async () => {
+      // Codex reports a response without the id it saves.
+      reportUsage(key, request);
+      return [
+        {
+          ...session("s", noon, 0),
+          observations: [{ ...request, requestId: "resp_1" }],
+        },
+      ];
+    }),
+  );
+  store.subscribe(() => {});
+  await store.refresh();
+  expect(store.get()?.result.cost.value).toBe(2);
+  // Or only after it.
+  reportUsage(key, request);
+  expect(store.get()?.result.cost.value).toBe(2);
+  store.dispose();
+});
+
+it("reads only the agent whose turn ended", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(noon);
+  const read: string[] = [];
+  const host = working(async ({ name }) => {
+    read.push(name);
+    return [session(name, noon, 1)];
+  });
+  host.join("Fizz");
+  const store = todayStore(host.agents);
+  store.subscribe(() => {});
+  await store.refresh();
+  expect(read).toEqual(["Pixel", "Fizz"]);
   host.start();
-  await vi.advanceTimersByTimeAsync(WORKING_MS * 3);
-  expect(reads).toHaveBeenCalledTimes(1);
-  hidden.mockReturnValue("visible");
-  document.dispatchEvent(new Event("visibilitychange"));
-  await vi.advanceTimersByTimeAsync(WORKING_MS);
-  expect(reads.mock.calls.length).toBeGreaterThan(1);
-  hidden.mockRestore();
+  host.end();
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  expect(read).toEqual(["Pixel", "Fizz", "Pixel"]);
+  expect(store.get()?.result.cost.value).toBe(2);
 });
 
 it("reads at most once every TURN_GAP_MS while turns keep ending", async () => {
@@ -663,7 +687,7 @@ it("stops hearing sessions, and reads nothing pending, when no composer shows it
   await vi.advanceTimersByTimeAsync(TURN_GAP_MS);
   expect(reads).toHaveBeenCalledTimes(1);
   host.start();
-  await vi.advanceTimersByTimeAsync(WORKING_MS * 3);
+  await vi.advanceTimersByTimeAsync(TURN_GAP_MS * 3);
   host.end();
   host.busy(true);
   host.busy(false);

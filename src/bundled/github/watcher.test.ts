@@ -12,7 +12,9 @@ import {
 import type { Agent, AgentAttention } from "../../features/agents/service";
 import type { AttentionValue } from "../../features/agents/attention";
 import { GitHubError, type GitHubCli } from "./gh";
+import { createManualChecks } from "./manual-checks";
 import { createPullStates } from "./pull-states";
+import { gitHubPulls } from "./service";
 import { POLL_MS, watchPulls } from "./watcher";
 import { QUIET_MS, SPACING_MS } from "./watch";
 import { savePolicy } from "./authors";
@@ -313,7 +315,11 @@ function setup(
     },
     effect: (fn: () => () => void) => disposers.push(fn()),
   } as unknown as Context;
-  watchPulls(ctx, states, github as unknown as GitHubCli, present);
+  const manual = createManualChecks();
+  watchPulls(ctx, states, github as unknown as GitHubCli, {
+    present,
+    isManual: manual.has,
+  });
   const tool = tools[0] as AddedTool;
   const call = (
     args: Record<string, unknown>,
@@ -354,6 +360,8 @@ function setup(
     listings: () =>
       github.mock.calls.filter(([, variables]) => !("ids" in variables)).length,
     states,
+    /** What other plugins use. */
+    pulls: gitHubPulls(states, undefined, manual),
     gh: (value: Pull | null) => {
       gh = value;
     },
@@ -658,6 +666,24 @@ describe("github_watch_pr", () => {
     expect(app.sent.at(-1)).toMatch(
       /\n\nNow: open, no review decision, CI passed on 000000006, no conflicts, 0 unresolved threads, auto-merge off\.$/,
     );
+    app.dispose();
+  });
+
+  it("tells CI passed once only a check another plugin named is pending", async () => {
+    const app = setup();
+    const release = app.pulls.addManualChecks(["review-gate"]);
+    const gate = { name: "review-gate", conclusion: null };
+    const build = (conclusion: string | null) =>
+      answer({ checks: [{ name: "build", conclusion }, gate] });
+    app.gh(build(null));
+    await app.call({ url });
+    app.gh(build("SUCCESS"));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    const passed = `CI passed on 111111111 for ${url}.\nStill waiting on a person:\n> review-gate`;
+    expect(app.texts()).toEqual([passed]);
+    // So does the answer to an agent that starts watching then.
+    expect(await app.call({ url }, false, "b".repeat(64))).toContain(passed);
+    release();
     app.dispose();
   });
 

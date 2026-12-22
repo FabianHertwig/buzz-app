@@ -2271,12 +2271,12 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   async media_get(tools, args) {
     const media = await tools.client.media(required(args, "url"));
     const saved = `Saved ${media.path} (${media.type}, ${media.size} bytes).`;
-    if (media.data) {
+    const data = media.data ?? media.preview;
+    if (data) {
       // The first 12 bytes name the type.
-      const head = atob(media.data.slice(0, 16));
+      const head = atob(data.slice(0, 16));
       const type = sniff(Uint8Array.from(head, (c) => c.charCodeAt(0)));
-      if (type?.startsWith("image/"))
-        return { data: media.data, type, text: saved };
+      if (type?.startsWith("image/")) return { data, type, text: saved };
     }
     return `${saved} Open it with your own tools.`;
   },

@@ -170,15 +170,22 @@ export function useAppNavigation(
         ? services.settingsCards.visibility(target.section)
         : true,
   );
+  // Plugin cards are addressed by contribution key, prefixed by their plugin.
+  const cardOwner =
+    settings && target.section && !isBuiltInSettingsSection(target.section)
+      ? target.section.split("/")[0]
+      : undefined;
   // Demand belongs to the route, including pending/error presentation and retry.
+  // Built-in sections do not need the retained-attempt render marker, so skip
+  // setRetainedAttempt for them while still keeping retention keyed to each attempt.
   const [retainedAttempt, setRetainedAttempt] =
     useState<typeof state.attempt>();
   useLayoutEffect(() => {
     if (!settings) return;
     const release = services.settingsCards.retainVisibility();
-    setRetainedAttempt(state.attempt);
+    if (cardOwner !== undefined) setRetainedAttempt(state.attempt);
     return release;
-  }, [services, settings, state.attempt]);
+  }, [services, settings, cardOwner, state.attempt]);
   const lastNonSettings = useRef<
     { target: OpenTarget; entryId: string } | undefined
   >(undefined);
@@ -291,11 +298,6 @@ export function useAppNavigation(
     )
       failure = "unavailable";
   }
-  // Plugin cards are addressed by contribution key, prefixed by their plugin.
-  const cardOwner =
-    settings && target.section && !isBuiltInSettingsSection(target.section)
-      ? target.section.split("/")[0]
-      : undefined;
   if (cardOwner !== undefined && !failure && !waiting && visibility !== true) {
     if (
       retainedAttempt !== state.attempt ||
