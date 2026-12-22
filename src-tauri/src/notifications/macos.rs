@@ -1,7 +1,7 @@
 //! One process-lifetime notification delegate owns click routing. Submission
 //! completion only reports errors; it does not prove a notification was displayed.
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -33,15 +33,27 @@ struct Registry(Mutex<Entries>);
 struct Entries {
     active: HashMap<String, Arc<Pending>>,
     order: VecDeque<String>,
-    /// May name a request before it is registered: IPC calls can overtake.
-    silenced: HashSet<String>,
+    /// Sounds of registered requests not yet committed to macOS.
+    sounds: HashMap<String, String>,
+    /// Silences that overtook the request they are for, newest `MAX_ACTIVE`.
+    early: VecDeque<String>,
 }
 
 impl Registry {
-    fn insert(&self, id: String, pending: Arc<Pending>) -> Result<(), String> {
+    fn insert(
+        &self,
+        id: String,
+        sound: Option<String>,
+        pending: Arc<Pending>,
+    ) -> Result<(), String> {
         if let Ok(mut entries) = self.0.lock() {
             if entries.active.contains_key(&id) {
                 return Err("Duplicate desktop notification".into());
+            }
+            if let Some(index) = entries.early.iter().position(|early| *early == id) {
+                entries.early.remove(index);
+            } else if let Some(sound) = sound {
+                entries.sounds.insert(id.clone(), sound);
             }
             entries.order.push_back(id.clone());
             entries.active.insert(id, pending);
@@ -53,7 +65,7 @@ impl Registry {
     fn finish(&self, id: &str, outcome: Outcome) {
         let pending = self.0.lock().ok().and_then(|mut entries| {
             entries.order.retain(|current| current != id);
-            entries.silenced.remove(id);
+            entries.sounds.remove(id);
             entries.active.remove(id)
         });
         if let Some(pending) = pending {
@@ -65,20 +77,33 @@ impl Registry {
             .lock()
             .is_ok_and(|entries| entries.active.contains_key(id))
     }
-    fn silence(&self, id: String) {
-        if let Ok(mut entries) = self.0.lock() {
-            entries.silenced.insert(id);
+    /// Whether the request will be silent; false once it has committed.
+    fn silence(&self, id: String) -> bool {
+        let Ok(mut entries) = self.0.lock() else {
+            return false;
+        };
+        if entries.active.contains_key(&id) {
+            return entries.sounds.remove(&id).is_some();
         }
+        if entries.early.len() == super::MAX_ACTIVE {
+            entries.early.pop_front();
+        }
+        entries.early.push_back(id);
+        true
     }
-    fn silenced(&self, id: &str) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|entries| entries.silenced.contains(id))
+    /// The one point where a request commits to macOS with the sound it still
+    /// has. `None` when it has already finished.
+    fn commit(&self, id: &str) -> Option<Option<String>> {
+        let mut entries = self.0.lock().ok()?;
+        entries
+            .active
+            .contains_key(id)
+            .then(|| entries.sounds.remove(id))
     }
     fn retire_oldest(&self, withdraw: impl FnOnce(&str)) -> Option<String> {
         let retired = self.0.lock().ok().and_then(|mut entries| {
             let id = entries.order.pop_front()?;
-            entries.silenced.remove(&id);
+            entries.sounds.remove(&id);
             entries.active.remove(&id).map(|pending| (id, pending))
         });
         let (id, pending) = retired?;
@@ -235,7 +260,7 @@ pub(super) fn show(
         ));
         return None;
     };
-    if let Err(error) = registry.insert(id.clone(), pending.clone()) {
+    if let Err(error) = registry.insert(id.clone(), sound, pending.clone()) {
         pending.finish(Outcome::Failed(error));
         return None;
     }
@@ -269,8 +294,7 @@ pub(super) fn show(
             );
             return;
         };
-        if registry.contains(&id) {
-            let sound = sound.filter(|_| !registry.silenced(&id));
+        if let Some(sound) = registry.commit(&id) {
             let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
                 &NSString::from_str(&id),
                 &content(&title, &body, sound.as_deref()),
@@ -282,20 +306,18 @@ pub(super) fn show(
     }))
 }
 
-/// Takes the sound off a notification not yet handed to macOS; its banner stays.
+/// Takes the sound off a notification not yet committed to macOS; its banner
+/// stays. False when it was too late.
 #[tauri::command]
 pub(crate) fn notification_silence<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     id: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if window.label() != "main" {
         return Err("Desktop notifications belong to the main window".into());
     }
     super::validate(&id, "", "", None)?;
-    if let Some(registry) = REGISTRY.get() {
-        registry.silence(id);
-    }
-    Ok(())
+    Ok(REGISTRY.get().is_some_and(|registry| registry.silence(id)))
 }
 
 const NOTIFICATIONS_NOT_ALLOWED: &str = "macOS did not allow this app to send notifications. Enable Buzz in System Settings → Notifications. Development builds also need a stable Code Signing certificate configured as BUZZ_DEV_SIGNING_IDENTITY.";
@@ -360,6 +382,7 @@ mod tests {
         registry
             .insert(
                 "failed".into(),
+                None,
                 notifications
                     .reserve(Box::new(move |outcome| {
                         output.lock().unwrap().push(outcome);
@@ -392,6 +415,7 @@ mod tests {
             registry
                 .insert(
                     index.to_string(),
+                    None,
                     notifications
                         .reserve(Box::new(move |outcome| {
                             seen.lock().unwrap().push((index, outcome));
@@ -426,6 +450,7 @@ mod tests {
             registry
                 .insert(
                     index.to_string(),
+                    None,
                     notifications.reserve(Box::new(|_| {})).unwrap(),
                 )
                 .unwrap();
@@ -434,19 +459,48 @@ mod tests {
         assert_eq!(*notifications.0.lock().unwrap(), super::super::MAX_ACTIVE);
     }
     #[test]
-    fn a_silenced_request_stays_silent_until_it_finishes() {
+    fn silence_wins_only_before_the_request_commits() {
         let registry = Registry::default();
         let notifications = super::super::Notifications::default();
-        // The silence can overtake the request it is for.
-        registry.silence("one".into());
-        for id in ["one", "two"] {
+        let insert = |id: &str| {
             let pending = notifications.reserve(Box::new(|_| {})).unwrap();
-            registry.insert(id.into(), pending).unwrap();
+            registry
+                .insert(id.into(), Some("ping".into()), pending)
+                .unwrap();
+        };
+        insert("before");
+        assert!(registry.silence("before".into()));
+        assert_eq!(registry.commit("before"), Some(None));
+        insert("after");
+        assert_eq!(registry.commit("after"), Some(Some("ping".into())));
+        assert!(!registry.silence("after".into()));
+        // The silence can overtake the request it is for.
+        assert!(registry.silence("early".into()));
+        insert("early");
+        assert_eq!(registry.commit("early"), Some(None));
+        assert!(registry.0.lock().unwrap().early.is_empty());
+    }
+    #[test]
+    fn silencing_failed_or_retired_requests_keeps_bounded_records() {
+        let registry = Registry::default();
+        let notifications = super::super::Notifications::default();
+        for index in 0..(super::super::MAX_ACTIVE * 2) {
+            let id = index.to_string();
+            let pending = notifications.reserve(Box::new(|_| {})).unwrap();
+            registry
+                .insert(id.clone(), Some("ping".into()), pending)
+                .unwrap();
+            if index % 2 == 0 {
+                registry.finish(&id, Outcome::Failed("native error".into()));
+            } else {
+                registry.retire_oldest(|_| {});
+            }
+            registry.silence(id.clone());
+            assert_eq!(registry.commit(&id), None);
         }
-        assert!(registry.silenced("one"));
-        assert!(!registry.silenced("two"));
-        registry.finish("one", Outcome::Closed);
-        assert!(!registry.silenced("one"));
+        let entries = registry.0.lock().unwrap();
+        assert!(entries.sounds.is_empty());
+        assert_eq!(entries.early.len(), super::super::MAX_ACTIVE);
     }
     #[test]
     fn registry_routes_once_and_releases_capacity() {
@@ -458,6 +512,7 @@ mod tests {
             registry
                 .insert(
                     id.into(),
+                    None,
                     notifications
                         .reserve(Box::new(move |outcome| {
                             seen.lock().unwrap().push(outcome);
