@@ -1576,6 +1576,8 @@ for (const expanded of [false, true]) {
     await expect(expand).toHaveAttribute("aria-expanded", "false");
     await expect(previews).toHaveCount(4);
 
+    // Folding the caption still moves the list for a few frames.
+    await settle(page, history);
     await scrollFromLatest(page, history, 93);
     const tile = center(await box(previews.first()));
     await page.mouse.move(tile.x, tile.y);

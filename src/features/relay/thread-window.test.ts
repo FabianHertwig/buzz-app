@@ -277,6 +277,60 @@ it("pages older to a read frontier in one read, revalidating the root once", asy
   });
   expect(h.view.snapshot().replies[0]?.createdAt).toBeLessThanOrEqual(50);
 });
+it("reads larger pages only while the frontier is before the root, and refreshes the same range", async () => {
+  const relay = serving(Array.from({ length: 303 }, (_, n) => reply(n)));
+  let frontier = 0;
+  const h = await setup((f) => {
+    // A read synced from another device while the first older page loads.
+    if (f.until !== undefined) frontier = root.created_at;
+    return relay(f);
+  });
+  await h.view.refresh();
+  let before = h.requests.length;
+  await h.view.loadMore(() => frontier);
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([
+    100, 50, 50, 50, 50,
+  ]);
+  expect(h.view.snapshot().replies).toHaveLength(303);
+  before = h.requests.length;
+  await h.view.refresh();
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([
+    10, 50, 50, 50, 50, 50, 50,
+  ]);
+});
+it("counts a last larger page that fits in one as one, so a newer reply adds no read to a refresh", async () => {
+  const rows = Array.from({ length: 60 }, (_, n) => reply(n));
+  const h = await setup((f) => serving(rows)(f));
+  await h.view.refresh();
+  let before = h.requests.length;
+  await h.view.loadMore(() => 0);
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([100]);
+  rows.push(reply(60));
+  before = h.requests.length;
+  await h.view.refresh();
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([10, 50]);
+  expect(h.view.snapshot().replies).toHaveLength(61);
+});
+it("keeps larger pages within the page limit", async () => {
+  // One reply per window, so the limit is reached without 2,500 replies.
+  const h = await setup((f) => {
+    if (f.ids) return [root];
+    const row = reply(((f.until ?? 1010) - 10) * 3 - 3);
+    return [row, bounds(f, { created_at: row.created_at, id: row.id })];
+  });
+  await h.view.refresh();
+  let before = h.requests.length;
+  await h.view.loadMore(() => 0);
+  const limits = h.requests.slice(before + 1).map(([f]) => f?.limit);
+  expect(limits).toEqual([...Array(24).fill(100), 50]);
+  expect(h.view.snapshot()).toMatchObject({
+    canLoadMore: false,
+    limited: true,
+  });
+  before = h.requests.length;
+  await h.view.refresh();
+  expect(h.requests.slice(before + 1)).toHaveLength(50);
+});
 it("reads a shallow frontier without loading large older replies", async () => {
   const large = "x".repeat(30 * 1024);
   const replies = Array.from({ length: 210 }, (_, n) =>
@@ -308,7 +362,7 @@ it("stops a frontier load when the frontier moves past the loaded replies", asyn
     ]),
   );
   const relay = serving(replies);
-  let frontier = 0;
+  let frontier = 1;
   const h = await setup((f) => {
     // A read synced from another device while the first older page loads.
     if (f.until !== undefined) frontier = Infinity;
@@ -335,7 +389,7 @@ it("resumes a failed frontier load from the page that failed", async () => {
     return relay(f);
   });
   await h.view.refresh();
-  await h.view.loadMore(() => 0);
+  await h.view.loadMore(() => 1);
   expect(h.view.snapshot().status).toBe("error");
   fail = false;
   const retry = h.requests.length;
@@ -1518,7 +1572,7 @@ it("keeps a read view's rows through repeated transient failures and recovers un
     expect(recovery.snapshot()).toMatchObject({ recovering: true, attempt: 0 });
     // Recovery waits 1 s, then 2 s: no read starts in between, and demand
     // for older pages, here to the oldest reply, waits with it.
-    void view.loadMore(() => 0);
+    void view.loadMore(() => 1);
     expect(view.snapshot().readKind).toBe("older");
     await vi.advanceTimersByTimeAsync(999);
     expect(attempts()).toBe(4);
@@ -1941,6 +1995,36 @@ it.each([
       }),
     );
     expect(view.snapshot().replies).toHaveLength(70);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+it("recovers a failed larger page with smaller ones", async () => {
+  const rows = Array.from({ length: 170 }, (_, n) => filler(n));
+  const h = await setup((f) => {
+    if (f.limit === 100) throw new TypeError("timed out");
+    return serving(rows)(f);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  const view = h.session.thread(channel, root.id, { reading: true });
+  await view.refresh();
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  vi.useFakeTimers();
+  try {
+    void view.loadMore(() => 0);
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(view.snapshot()).toMatchObject({ recovering: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() =>
+      expect(view.snapshot()).toMatchObject({
+        status: "ready",
+        canLoadMore: false,
+      }),
+    );
+    expect(view.snapshot().replies).toHaveLength(170);
   } finally {
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -2771,23 +2855,19 @@ it("pages past the viewer's nested replies, even ones sent in the same second", 
   const parent = message(author, channel, "parent", 701, [
     ["e", root.id, "", "reply"],
   ]);
-  const nested = Array.from({ length: 60 }, (_, n) =>
+  const nested = Array.from({ length: 99 }, (_, n) =>
     mine(`nested ${n}`, 700, parent.id),
   );
-  // Sent in one second, so only the offset orders them. One of the others has
-  // a lower ID, so the relay lists it first.
-  const pair = ["1", "900"].map((ms) =>
-    message(viewer, channel, `at ${ms}`, 5, [
+  // Sent in one second, so only the offset orders them. The relay lists the
+  // earlier one first, by its lower ID, and it ends the second page.
+  const at = (ms: string, content = `at ${ms}`) =>
+    message(viewer, channel, content, 5, [
       ["e", root.id, "", "reply"],
       ["ms", ms],
-    ]),
-  );
-  while (pair.every((event) => event.id >= (pair.at(-1)?.id ?? "")))
-    pair.unshift(
-      message(viewer, channel, `at 0 ${pair.length}`, 5, [
-        ["e", root.id, "", "reply"],
-      ]),
-    );
+    ]);
+  const pair = [at("1"), at("900")];
+  for (let n = 1; (pair[0]?.id ?? "") > (pair[1]?.id ?? ""); n++)
+    pair.splice(0, 2, at("1", `at 1, try ${n}`), at("900", `at 900, try ${n}`));
   const h = await longThread([parent, ...nested, ...pair]);
   const view = h.session.thread(channel, root.id, lookingUp);
   await view.refresh();
@@ -2796,9 +2876,9 @@ it("pages past the viewer's nested replies, even ones sent in the same second", 
     true,
   );
   await vi.waitFor(() =>
-    expect(view.snapshot().earlierOwn).toMatchObject({ content: "at 900" }),
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: pair[1]?.id }),
   );
-  expect(lookups(h.requests)).toBe(2);
+  expect(lookups(h.requests)).toBe(3);
 });
 
 it("looks for an earlier message once the loaded one is deleted", async () => {
@@ -3037,6 +3117,8 @@ it("stops after four pages of replies deleted since the relay answered", async (
   const h = await setup((f) => {
     if (f.ids || f.thread_window)
       return serving(Array.from({ length: 30 }, (_, n) => reply(n)))(f);
+    // The rest of the second a page ends in.
+    if (f.since !== undefined) return [];
     if (f.authors) {
       const newest = 9_000 - 50 * page++;
       return Array.from({ length: 50 }, (_, n) =>
@@ -3050,7 +3132,9 @@ it("stops after four pages of replies deleted since the relay answered", async (
   await vi.waitFor(() => expect(view.snapshot().earlierOwn).toBe("unknown"), {
     timeout: 4_000,
   });
-  expect(lookups(h.requests)).toBe(4);
+  expect(
+    h.requests.filter(([f]) => f?.authors && f.since === undefined),
+  ).toHaveLength(4);
   // Two reads of deletions a page: the newest reply's, then the others'.
   expect(h.requests.filter(([f]) => f?.kinds?.includes(40003))).toHaveLength(8);
   expect(view.snapshot().replies).toHaveLength(10);

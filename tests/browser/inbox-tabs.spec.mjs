@@ -305,9 +305,12 @@ for (const variant of Object.keys(titles))
     const row = rows.filter({
       hasText: offscreen ? "Beta mention 24" : "Beta mention 3",
     });
-    await expect(rows).toHaveCount(28);
+    await expect(rows.first()).toHaveAttribute("aria-setsize", "28");
     if (!offscreen) {
       await expect(row).not.toBeInViewport();
+      await scroller.evaluate((element) => {
+        element.scrollTop = element.scrollHeight;
+      });
       await row.scrollIntoViewIfNeeded();
     }
     await row.getByRole("button", { name: /^Open / }).click();
@@ -322,7 +325,7 @@ for (const variant of Object.keys(titles))
     }
     if (variant === "drifted") {
       seed(25, 20, true);
-      await expect(rows).toHaveCount(48);
+      await expect(rows.first()).toHaveAttribute("aria-setsize", "48");
       await expect(row).not.toBeInViewport();
     }
     const top = () => scroller.evaluate((element) => element.scrollTop);
@@ -434,7 +437,8 @@ for (const variant of Object.keys(titles))
       await expect(row).toBeInViewport();
       return;
     }
-    if (variant === "shifted") await expect(rows).toHaveCount(29);
+    if (variant === "shifted")
+      await expect(rows.first()).toHaveAttribute("aria-setsize", "29");
     await expect.poll(top).toBeGreaterThanOrEqual(offset - 1);
     expect(await top()).toBeLessThanOrEqual(offset + 1);
     if (offscreen) await expect(row).not.toBeInViewport();
@@ -643,4 +647,212 @@ test.describe("reaction conversation targets", () => {
       ).toHaveCount(0);
     }
   });
+});
+
+// Browser-only: Virtua layout, ResizeObserver measurement, scroll anchoring,
+// and wheel-scroll focus retention require a real browser viewport.
+test("virtualized Activity restores scroll position, anchors live arrivals, and preserves focus across scrolling", async ({
+  page,
+  app,
+}) => {
+  const seed = (from, count, deliver) => {
+    const roots = [];
+    for (let index = from; index < from + count; index++) {
+      const root = app.append(
+        "primary",
+        "beta",
+        `Beta root ${index}`,
+        deliver,
+        false,
+      );
+      app.append(
+        "primary",
+        "beta",
+        `Beta mention ${index}`,
+        deliver,
+        false,
+        root.id,
+        undefined,
+        [["p", app.viewer]],
+      );
+      roots.push(root);
+    }
+    return roots;
+  };
+  const seededRoots = seed(0, 60, false);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await open(page, app);
+  await openPage(page, "Activity");
+  const inbox = page.getByRole("region", { name: "Activity", exact: true });
+  await expect(inbox.getByText("Checking recent activity…")).toHaveCount(0);
+  const list = inbox.getByRole("list", { name: "Activity", exact: true });
+  const scroller = list.locator("xpath=..");
+  const rows = list.getByRole("listitem");
+  await expect(rows.first()).toHaveAttribute("aria-setsize", "63");
+
+  const topRowText = () =>
+    scroller.evaluate((el) => {
+      const bounds = el.getBoundingClientRect();
+      const visible = [...el.querySelectorAll("li[data-inbox-row]")]
+        .map((node) => [node, node.getBoundingClientRect()])
+        .filter(
+          ([, rect]) =>
+            rect.bottom > bounds.top + 1 && rect.top < bounds.bottom,
+        )
+        .sort((a, b) => a[1].top - b[1].top);
+      return (
+        visible[0]?.[0].textContent?.match(/Beta mention \d+/)?.[0] ?? null
+      );
+    });
+
+  // 1. Scroll down, leave Activity, return: top visible row matches.
+  await scroller.evaluate((el) => {
+    el.scrollTop = 1600;
+  });
+  await expect.poll(topRowText).not.toBeNull();
+  const topBeforeLeave = await topRowText();
+  await page.locator('button[data-channel-id="alpha"]').first().click();
+  await expect(inbox).toHaveCount(0);
+  await openPage(page, "Activity");
+  await expect(inbox.getByText("Checking recent activity…")).toHaveCount(0);
+  await expect.poll(topRowText).toBe(topBeforeLeave);
+
+  // 2. Live arrivals above a scrolled viewport keep the top visible row anchored.
+  seed(60, 4, true);
+  await expect(rows.first()).toHaveAttribute("aria-setsize", "67");
+  await expect.poll(topRowText).toBe(topBeforeLeave);
+
+  // 3. Focusing a row and scrolling far away keeps it mounted and focused.
+  await scroller.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await expect(rows.first()).toBeVisible();
+  const focusedLabel = await scroller.evaluate((el) => {
+    const button = el.querySelectorAll("li[data-inbox-row] button")[2];
+    button.focus();
+    return button.closest("li[data-inbox-row]")?.dataset.inboxRow ?? null;
+  });
+  expect(focusedLabel).toBeTruthy();
+  await scroller.evaluate((el) => {
+    el.scrollTop = 2800;
+  });
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          document.activeElement?.closest("li[data-inbox-row]")?.dataset
+            .inboxRow ?? null,
+      ),
+    )
+    .toBe(focusedLabel);
+
+  // 4. Opening a row's context menu, scrolling far away, and dismissing with
+  // Escape returns focus to that row's button instead of falling to body.
+  await scroller.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  const menuRowButton = list
+    .locator(`li[data-inbox-row="${focusedLabel}"]`)
+    .getByRole("button", { name: /^Open / });
+  await menuRowButton.focus();
+  await page.keyboard.press("Shift+F10");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.locator("[data-preview-scroll]").evaluate((el) => {
+    el.scrollTop = 2800;
+  });
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(menuRowButton).toBeFocused();
+
+  // 5. Live arrivals while another tab covers the scrolled Activity list keep
+  // the top visible row anchored when returning to the Activity tab.
+  await list
+    .getByRole("listitem")
+    .first()
+    .getByRole("button", { name: /^Open / })
+    .click();
+  await expect(
+    inbox.getByRole("textbox", { name: "Reply to thread" }),
+  ).toBeVisible();
+  await inbox
+    .getByRole("tablist", { name: "Panel tabs" })
+    .getByRole("tab")
+    .focus();
+  await page.keyboard.press("Alt+Shift+ArrowLeft");
+  const mainTabs = inbox.getByRole("tablist", { name: "Activity tabs" });
+  const activityTab = mainTabs.getByRole("tab", {
+    name: "Activity",
+    exact: true,
+  });
+  const threadTab = mainTabs.getByRole("tab", {
+    name: "Thread · Beta",
+    exact: true,
+  });
+  await activityTab.click();
+  await scroller.evaluate((el) => {
+    el.scrollTop = 1600;
+  });
+  await expect.poll(topRowText).not.toBeNull();
+  const topBeforeCover = await topRowText();
+  await threadTab.click();
+  await expect(activityTab).toHaveAttribute("aria-selected", "false");
+  seed(64, 4, true);
+  // Arrivals must land while the list is still covered.
+  await expect(inbox.locator("li[data-inbox-row]").first()).toHaveAttribute(
+    "aria-setsize",
+    "71",
+  );
+  await activityTab.click();
+  await expect.poll(topRowText).toBe(topBeforeCover);
+
+  // 6. A new reply on the top visible row itself moves that row to the top
+  // without dragging the scrolled viewport up to scrollTop 0.
+  const topBeforeReply = await topRowText();
+  const topIndex = Number(topBeforeReply?.match(/\d+/)?.[0]);
+  expect(Number.isInteger(topIndex)).toBe(true);
+  const topRoot = seededRoots[topIndex];
+  expect(topRoot).toBeTruthy();
+  const scrollBeforeReply = await scroller.evaluate((el) => el.scrollTop);
+  app.append(
+    "primary",
+    "beta",
+    `Fresh reply on ${topIndex}`,
+    true,
+    false,
+    topRoot.id,
+    undefined,
+    [["p", app.viewer]],
+  );
+  await expect
+    .poll(() => scroller.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(scrollBeforeReply - 200);
+  await expect.poll(topRowText).not.toBe(topBeforeReply);
+
+  // 7. Narrow viewport (<= 600px) keeps adjacent rows non-overlapping and
+  // clickable inside Virtua's measured item boxes.
+  await page.setViewportSize({ width: 520, height: 900 });
+  await scroller.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  const secondRowButton = rows.nth(1).getByRole("button", { name: /^Open / });
+  await expect(secondRowButton).toBeVisible();
+  await expect
+    .poll(() =>
+      scroller.evaluate((el) => {
+        const buttons = [
+          ...el.querySelectorAll(
+            "li[data-inbox-row] button[aria-label^='Open ']",
+          ),
+        ]
+          .map((node) => node.getBoundingClientRect())
+          .filter((rect) => rect.height > 0)
+          .sort((a, b) => a.top - b.top);
+        return buttons.length >= 2 && buttons[1].top >= buttons[0].bottom;
+      }),
+    )
+    .toBe(true);
+  await secondRowButton.click();
+  await expect(
+    inbox.getByRole("textbox", { name: "Reply to thread" }),
+  ).toBeVisible();
 });

@@ -631,6 +631,12 @@ if that desktop app is up and running.
   list, while switching to, from, or between external harness plugins keeps the
   list saved for its previous harness without sharing it until you explicitly
   share or clear it here.
+- **Delete** on a local agent takes it out of its channels before deleting it.
+  Where it's a channel's only owner and you're a member or admin there, you
+  become the owner first. If someone else owns the channel too, it just leaves.
+  If you're a guest or not in a channel only it owns, or the change is refused,
+  Delete names the channel and keeps the agent, stopped, so you can try again.
+  Removing it from one community works the same way there.
 - **Delete** on a hosted agent archives it, then asks its provider to remove
   it. If the provider can't (for example, it's signed in elsewhere) or an
   unfinished setup's provider isn't installed, Delete shows the provider's
@@ -894,6 +900,12 @@ Manage plugins and the profile menu’s **Plugins** list show every available
 update at any time.
 
 Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
+
+On supporting builds, an enabled plugin can choose a bundled sound for existing
+notifications. It cannot enable extra alerts or override Mute, disabled categories,
+the master notifications/Sound switches or a category set to Silent. Plugins own
+any sound-choice controls and personal storage; global Notifications settings stay
+unchanged.
 
 A plugin runs with the same reach as Buzz itself, with no sandbox. Install
 one only if you trust its author with your account and your computer. An optional

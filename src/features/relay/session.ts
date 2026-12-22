@@ -165,6 +165,7 @@ import type {
   LiveSnapshot,
   LiveSubscription,
 } from "./live";
+import { RESUME_READ_AGE } from "./live";
 import {
   hasEventProof,
   hasTag,
@@ -199,7 +200,8 @@ import { folderFallbackAdmissions } from "../agents/turn-folder-fallback";
 import { messageRoute } from "../agents/message-delivery-intent";
 import { messageAddressRegistrations } from "../agents/message-delivery-storage";
 import { createOwnerMentionStore } from "./owner-mentions";
-import { retryRead } from "./read-retry";
+import { createOwnMessages } from "./own-messages";
+import { isRetryableRead, retryRead } from "./read-retry";
 import { foldMessages, messageAuthor } from "./fold";
 import {
   createThreadView,
@@ -647,6 +649,7 @@ export function createRelaySession(
   let retainedChannelEvent: (id: string) => RelayEvent | undefined = () =>
     undefined;
   let retainedChannelRevision: () => number = () => 0;
+  let ownMessages: ReturnType<typeof createOwnMessages> | undefined;
   let unreadRevision: () => number = () => 0;
   let localWritesSeen: readonly OutgoingEvent[] | undefined;
   let localWritesCount = 0;
@@ -679,7 +682,11 @@ export function createRelaySession(
     );
   }
   function retainedEvent(id: string) {
-    return retainedThreadEvent(id) ?? retainedChannelEvent(id);
+    return (
+      retainedThreadEvent(id) ??
+      retainedChannelEvent(id) ??
+      ownMessages?.event(id)
+    );
   }
   function localAgentAddressEvent(id: string) {
     return recent.peek(id)?.event ?? retainedEvent(id) ?? unread.event(id);
@@ -920,6 +927,7 @@ export function createRelaySession(
       activityRosterKey = undefined;
       workflows.clear();
       for (const purge of views.values()) purge();
+      ownMessages?.purge();
       // The relay reapplies access to a new sync; nothing held survives.
       for (const view of artifactSyncs) view.restart();
       commit();
@@ -1934,8 +1942,85 @@ export function createRelaySession(
   });
   let channelActivityRevision = channelActivity.revision();
   const projectedChannels = new WeakMap<ChannelSummary, ChannelSummary>();
+  /** Reads of named messages, or one person's, whose rows stay unadmitted: the
+   * caller keeps the same access, cap and atomic-admission checks. */
+  function exactReader(channelId: string): RelayReader {
+    return {
+      async read(filters, settings) {
+        const start = pendingChannelStart([channelId], settings?.signal);
+        if (start) {
+          await start;
+          settings?.signal?.throwIfAborted();
+        }
+        if (!canReadRemote(channelId))
+          throw new ReadError(
+            "unavailable",
+            "Reconnect to refresh conversation access.",
+          );
+        const epoch = accessEpoch;
+        let events: readonly RelayEvent[];
+        try {
+          events = await requests.reader.read(filters, settings);
+        } catch (error) {
+          if (
+            !closed &&
+            epoch === accessEpoch &&
+            readErrorKind(error) === "denied"
+          )
+            channels.denyChannel(channelId, error);
+          throw error;
+        }
+        if (closed || epoch !== accessEpoch || !canReadRemote(channelId))
+          throw new DOMException("Stale thread target", "AbortError");
+        settings?.signal?.throwIfAborted();
+        // A capped raw target/overlay read cannot establish a safe fold.
+        if (
+          !filters.some((filter) => filter.depth_limit) &&
+          events.length >= 500
+        )
+          throw new Error("Selected message exceeded its evidence limit");
+        // The thread owner admits the complete target fold atomically.
+        return events.filter((event) => event.kind !== PRODUCT_FEEDBACK_KIND);
+      },
+    };
+  }
+  if (transport)
+    ownMessages = createOwnMessages({
+      viewer: transport.viewer,
+      window: channels.queries.window,
+      subscribeWindow: channels.queries.subscribeWindow,
+      read: (channelId, filters, signal) =>
+        retryRead(
+          (attempt) =>
+            exactReader(channelId).read(filters, {
+              priority: "foreground",
+              signal: attempt,
+            }),
+          signal,
+          (error) => canReadRemote(channelId) && isRetryableRead(error),
+        ),
+      canRead: (channelId) => !closed && canReadRemote(channelId),
+      canAccess: (channelId) => !closed && canAccess(channelId),
+      visible: (events) => events.filter(visibility(events)),
+      fold: (channelId, events) =>
+        foldMessages(channelId, transport.relayAuthor, events, {
+          signingAuthority: transport.archiveAuthority,
+          agentOwner: profiles.queries.owner,
+        }),
+      maxAge: RESUME_READ_AGE,
+      now: storeNow ?? Date.now,
+      notify,
+      changed: () => {
+        localEpoch++;
+      },
+    });
+  if (ownMessages) observations.add(ownMessages.receive);
   const channelQueries = Object.freeze({
     ...channels.queries,
+    ...(ownMessages && {
+      latestOwn: ownMessages.snapshot,
+      subscribeLatestOwn: ownMessages.subscribe,
+    }),
     ...(transport && { windowLatencyMs: requests.windowLatencyMs }),
     // Viewer surfaces promote their lookups by default. Explicit agent lookups
     // extend discovery without turning watch-only channels into mention targets.
@@ -4797,46 +4882,7 @@ export function createRelaySession(
           viewerMember(channel, transport?.viewer)
         );
       };
-      // Exact selection is available to an existing ordinary thread too; its
-      // raw evidence keeps the same access, cap and atomic-admission checks.
-      const targetReader: RelayReader = {
-        async read(filters, settings) {
-          const start = pendingChannelStart([channelId], settings?.signal);
-          if (start) {
-            await start;
-            settings?.signal?.throwIfAborted();
-          }
-          if (!canReadRemote(channelId))
-            throw new ReadError(
-              "unavailable",
-              "Reconnect to refresh conversation access.",
-            );
-          const epoch = accessEpoch;
-          let events: readonly RelayEvent[];
-          try {
-            events = await requests.reader.read(filters, settings);
-          } catch (error) {
-            if (
-              !closed &&
-              epoch === accessEpoch &&
-              readErrorKind(error) === "denied"
-            )
-              channels.denyChannel(channelId, error);
-            throw error;
-          }
-          if (closed || epoch !== accessEpoch || !canReadRemote(channelId))
-            throw new DOMException("Stale thread target", "AbortError");
-          settings?.signal?.throwIfAborted();
-          // A capped raw target/overlay read cannot establish a safe fold.
-          if (
-            !filters.some((filter) => filter.depth_limit) &&
-            events.length >= 500
-          )
-            throw new Error("Selected message exceeded its evidence limit");
-          // The thread owner admits the complete target fold atomically.
-          return events.filter((event) => event.kind !== PRODUCT_FEEDBACK_KIND);
-        },
-      };
+      const targetReader = exactReader(channelId);
       const retained = recent.entries().map(([, item]) => item.event);
       const localHistory = options?.localOnly
         ? [
@@ -4997,8 +5043,11 @@ export function createRelaySession(
         : undefined,
     agentMemories: memories.capability,
     archives: archives.queries,
-    media: (url: string, size?: MediaSize, channel?: string | null) =>
-      transport?.media(url, size, channel),
+    media: Object.assign(
+      (url: string, size?: MediaSize, channel?: string | null) =>
+        transport?.media(url, size, channel),
+      transport?.stableMedia ? { stable: true as const } : {},
+    ),
     /** A plugin may request writes from this same interface when the host supports them. */
     outbox: writes?.outbox,
     /** People by profile name only; see `createProfileSearch`. */
@@ -6323,6 +6372,7 @@ export function createRelaySession(
         channels.staleHeads();
         channels.staleMetadata();
         for (const thread of threads) thread.stale();
+        ownMessages?.dropped();
         unread.stale();
         inboxFeed.stale();
       }
@@ -6419,6 +6469,7 @@ export function createRelaySession(
         const resumed = !!continuous?.includes(id);
         for (const thread of threads)
           if (thread.channelId === id) void thread.established(resumed);
+        ownMessages?.connected(id);
         const job = {
           generation: liveGeneration,
           state: "pending" as "pending" | "verified" | "deferred" | "error",
@@ -6551,6 +6602,7 @@ export function createRelaySession(
         catchups.clear();
         catchupQueue.clear();
         for (const clear of views.values()) clear(true);
+        ownMessages?.purge(true);
         for (const view of artifactSyncs) view.restart();
         recent.clear();
         localEpoch++;
@@ -6616,6 +6668,7 @@ export function createRelaySession(
       observations.clear();
       for (const timer of timers) clearTimeout(timer);
       for (const dispose of [...views.keys()]) dispose();
+      ownMessages?.dispose();
       threadFollows.dispose();
       unread.dispose();
       inboxFeed.dispose();

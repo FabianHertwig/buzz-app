@@ -174,12 +174,13 @@ export type Conversation = {
   /** Composer defaults accept explicit sets and the latest-message source. */
   readonly composerRecipientSets?: true;
   /** Where Buzz tells "the viewer never posted here" from "their latest message
-   * is not loaded", and looks that message up, for its own suggestions and the
-   * latest-message source. A failed lookup falls back to the loaded messages. A
-   * place left out may read the second as the first. */
+   * is not loaded", and looks that message up for the latest-message source. In
+   * threads its own suggestions use it too. A failed lookup falls back to the
+   * loaded messages. A place left out may read the second as the first. */
   readonly latestMessageLookup?: Readonly<{
     /** Threads, and a reply's own thread opened as a branch. */
     thread?: true;
+    /** A channel's or DM's top-level messages. */
     channel?: true;
     solo?: true;
   }>;
@@ -355,7 +356,11 @@ export class ConversationService extends Service implements Conversation {
   private readonly threadBroadcastPolicyEntries;
   readonly composerDefaults;
   readonly composerRecipientSets = true as const;
-  readonly latestMessageLookup = { thread: true } as const;
+  readonly latestMessageLookup = {
+    thread: true,
+    channel: true,
+    solo: true,
+  } as const;
   private readonly composerDefaultEntries;
   private readonly tabEntries;
   private readonly workspaceEntries;

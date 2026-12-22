@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { HostProcessOptions } from "../../features/host/service";
-import type { Wire } from "./rpc";
+import { Oversized, type Wire } from "./rpc";
 import { sessionTag } from "./prompt";
 import {
   codexTurns,
@@ -333,7 +333,10 @@ function server(
                       },
                     }
                   : { result: {} };
-        options?.onStdout?.(`${JSON.stringify({ id: wire.id, ...reply })}\n`);
+        // Simulate a smaller frame so pagination tests need no 128 MiB payloads.
+        const line = JSON.stringify({ id: wire.id, ...reply });
+        if (Buffer.byteLength(line) > 4 * 1024 * 1024) throw new Oversized();
+        options?.onStdout?.(`${line}\n`);
       },
       end: async () => exit(0),
       kill: async () => exit(1),

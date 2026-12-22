@@ -105,8 +105,8 @@ import {
 import { useOldAgentMentions } from "./useOldAgentMentions";
 import { useKnownAgentPubkeys } from "../agents/use-known";
 import { knownAgentPubkeys } from "../agents/known";
+import { latestOwnMessage } from "../relay/own-messages";
 import {
-  latestOwnMessage,
   rememberedMentions,
   seedAgents,
   seedEvidenceSettled,
@@ -1129,12 +1129,31 @@ function Composer({
     !threadRootId &&
     !defaultMention &&
     (!recipientSet || recipientSet.kind === "latest-message");
+  // A plugin asked for the viewer's latest message: look it up when the loaded
+  // messages hold none of theirs. Buzz's own suggestion reads only those.
+  const rememberAgentHistory = useRememberAgentsPreference();
+  const looksUpLatest =
+    recipientSet?.kind === "latest-message" &&
+    rememberAgentHistory &&
+    !!session.channels.latestOwn;
   const windowSeed = () => {
+    if (looksUpLatest) {
+      const own = session.channels.latestOwn?.(channelId);
+      return typeof own === "object" ? own : undefined;
+    }
     const window = session.channels.window?.(channelId);
     return window?.status === "ready" && session.viewer
       ? latestOwnMessage(session.viewer, window.rows)
       : undefined;
   };
+  const subscribeSeed = useCallback(
+    (listener: () => void) =>
+      (looksUpLatest
+        ? session.channels.subscribeLatestOwn
+        : session.channels.subscribeWindow)?.(channelId, listener) ??
+      noSubscription(),
+    [looksUpLatest, session.channels, channelId],
+  );
   const seedKey = (source: Pick<ChannelMessage, "id">) =>
     `${draftKey}\n${source.id}`;
   const [initial] = useState(() => {
@@ -1224,11 +1243,8 @@ function Composer({
         automaticTag.current === JSON.stringify(value)));
   const subscribeRows = useCallback(
     (listener: () => void) =>
-      seeking
-        ? (session.channels.subscribeWindow?.(channelId, listener) ??
-          noSubscription())
-        : noSubscription(),
-    [seeking, session.channels, channelId],
+      seeking ? subscribeSeed(listener) : noSubscription(),
+    [seeking, subscribeSeed],
   );
   const windowSource = useSyncExternalStore(subscribeRows, () =>
     seeking ? windowSeed() : undefined,
@@ -3609,7 +3625,6 @@ function Composer({
   };
   const seededRoute = useRef<string | undefined>(undefined);
   const recipientSetActive = useRef(false);
-  const rememberAgentHistory = useRememberAgentsPreference();
   // A draft with text stops reading its window. A Solo toolbar that still holds
   // no one needs the latest message all the same.
   const awaitsLatest =
@@ -3620,15 +3635,22 @@ function Composer({
     recipientSet?.kind === "latest-message";
   const subscribeLatest = useCallback(
     (listener: () => void) =>
-      awaitsLatest
-        ? (session.channels.subscribeWindow?.(channelId, listener) ??
-          noSubscription())
-        : noSubscription(),
-    [awaitsLatest, session.channels, channelId],
+      awaitsLatest ? subscribeSeed(listener) : noSubscription(),
+    [awaitsLatest, subscribeSeed],
   );
   const awaitedLatest = useSyncExternalStore(subscribeLatest, () =>
     awaitsLatest ? windowSeed() : undefined,
   );
+  // The message found may tag an agent no loaded message names.
+  const latestTags = looksUpLatest
+    ? (windowSource ?? awaitedLatest)?.mentions.join(":")
+    : undefined;
+  useEffect(() => {
+    if (latestTags)
+      void session.profiles
+        .ensure(latestTags.split(":"), "background")
+        .catch(() => {});
+  }, [session.profiles, latestTags]);
   const recipientSetRecipients = (
     latest: (Pick<ChannelMessage, "mentions"> & { standIn?: true }) | undefined,
     remember: boolean,

@@ -338,11 +338,13 @@ export function RichComposerInput({
     () => new Map(renderableEmoji.map((entry) => [entry.shortcode, entry])),
     [renderableEmoji],
   );
-  // The normalizer, the render and the token reconcile decorate the same
-  // document in one keystroke; parse its Markdown once.
+  // Only Markdown literals and links come from this scan. Appending words to
+  // the last plain text of a paragraph can't create or close either. Bare
+  // URLs, names and emoji still match against the complete, current text.
   const scanned = useRef<{
     text: string;
     scan: ReturnType<typeof scanMarkdown>;
+    endsInProse: boolean;
   }>(undefined);
   // Channel references scan every channel name against the text; reuse them
   // until the text or the directory changes.
@@ -358,15 +360,38 @@ export function RichComposerInput({
       if (suffix) revealed.current.add(key);
   });
   function decorationsFor(draft: MentionDraft) {
+    // No URL/emoji colon, channel sigil, Markdown label or entity.
+    if (
+      !draft.recipients.length &&
+      !draft.quiet?.length &&
+      !/[[#:&]/.test(draft.text)
+    )
+      return [];
     const doc = readComposerSnapshot(draft.document);
     const context = doc
       ? composerMarkdownContext(doc)
       : { text: draft.text, protected: [] };
-    if (scanned.current?.text !== context.text)
+    const { text } = context;
+    const extendingProse =
+      scanned.current?.endsInProse &&
+      text.startsWith(scanned.current.text) &&
+      /^[\p{L}\p{N} ]+$/u.test(text.slice(scanned.current.text.length));
+    if (
+      !scanned.current ||
+      (scanned.current.text !== text && !extendingProse)
+    ) {
+      const scan = scanMarkdown(text);
+      const last = scan.tree.children?.at(-1);
       scanned.current = {
-        text: context.text,
-        scan: scanMarkdown(context.text),
+        text,
+        scan,
+        endsInProse:
+          !scan.tooDeep &&
+          last?.type === "paragraph" &&
+          last.children?.at(-1)?.type === "text" &&
+          /(?:^|\s)\p{L}[\p{L}\p{N}]* *$/u.test(text),
       };
+    }
     const { tree, links, tooDeep } = scanned.current.scan;
     const literals: { start: number; end: number }[] = [...context.protected];
     const gifPreviews = new Map<number, { end: number; content: ReactNode }>();
@@ -410,6 +435,8 @@ export function RichComposerInput({
       mention?: string;
       editAsText?: boolean;
     }[] = [];
+    // Most matches arrive in source order; don't search all earlier links.
+    let furthest = 0;
     const add = (
       start: number,
       end: number,
@@ -423,14 +450,17 @@ export function RichComposerInput({
             !literals.some(
               (range) => start < range.end && end > range.start,
             ))) &&
-        !ranges.some((range) => start < range.end && end > range.start)
-      )
+        (start >= furthest ||
+          !ranges.some((range) => start < range.end && end > range.start))
+      ) {
+        furthest = Math.max(furthest, end);
         ranges.push({
           start,
           end,
           editAsText,
           ...(mention ? { mention } : {}),
         });
+      }
     };
     for (const recipient of draft.recipients)
       add(recipient.start, recipient.end, recipient.pubkey);

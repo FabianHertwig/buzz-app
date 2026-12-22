@@ -12488,7 +12488,19 @@ it("stops it first, and deletes its key only after it left its channels and was 
     bot,
     expect.any(AbortSignal),
     expect.any(Function),
+    { owner: viewer, publish: expect.any(Function) },
   );
+  // Where only it owns the channel, its key makes its owner an owner.
+  await leaveChannels.mock.calls[0]?.[4].publish("channel-id");
+  expect(native.publish).toHaveBeenCalledWith(member(bot), {
+    kind: 9000,
+    content: "",
+    tags: [
+      ["h", "channel-id"],
+      ["p", viewer],
+      ["role", "owner"],
+    ],
+  });
   // Where its owner can't remove it, it leaves with its own key.
   const leave = leaveChannels.mock.calls[0]?.[3];
   await leave?.("channel-id");
@@ -12508,6 +12520,16 @@ it("stops it first, and deletes its key only after it left its channels and was 
     expect.any(Function),
   );
   expect(await native.list()).toEqual([]);
+});
+
+it("signs nothing with the key of an agent saved under another owner", async () => {
+  const { service, native } = await setup({
+    identities: [{ ...here(bot), name: "Echo", owner: "f".repeat(64) }],
+  });
+  await expect(service.remove(bot)).rejects.toThrow();
+  expect(leaveChannels).not.toHaveBeenCalled();
+  expect(native.publish).not.toHaveBeenCalled();
+  expect(native.forget).not.toHaveBeenCalled();
 });
 
 it("joins a Delete already running instead of starting another", async () => {
@@ -12568,6 +12590,12 @@ it("keeps an unfinished Delete stopped after a relaunch, and finishes it only wh
   await expect(service.save(bot, { name: "Renamed" })).rejects.toThrow(stuck);
   expect(await service.readModelSettings(bot)).toEqual({ unavailable: stuck });
   await service.remove(bot);
+  // The retry can still hand over channels only it owns, with its saved key.
+  await leaveChannels.mock.lastCall?.[4].publish("channel-id");
+  expect(native.publish).toHaveBeenLastCalledWith(
+    member(bot),
+    expect.objectContaining({ kind: 9000 }),
+  );
   expect(native.forget).toHaveBeenCalledWith(member(bot));
   expect(service.find(bot)).toBeUndefined();
 });

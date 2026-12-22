@@ -558,6 +558,36 @@ it("kills a plugin's processes when the plugin unloads", async () => {
   });
 });
 
+it("does not invoke process kill after a process exits normally", async () => {
+  const root = new Context();
+  new HostService(root);
+  let host!: Host;
+  const fiber = root
+    .extend({ pluginOwner: { id: "example.plugin", revision: "abc" } })
+    .plugin({
+      inject: ["host"],
+      apply: (ctx: Context) => {
+        host = ctx.host;
+      },
+    });
+  await fiber;
+  vi.mocked(invoke).mockResolvedValue(5);
+  const process = await host.spawn?.("agent");
+  const [, spawn] = vi.mocked(invoke).mock.calls[0] as [
+    string,
+    { onEvent: { onmessage(event: unknown): void } },
+  ];
+  vi.mocked(invoke).mockClear();
+  spawn.onEvent.onmessage({ type: "exit", code: 0 });
+  await expect(process?.exited).resolves.toBe(0);
+  await process?.kill();
+  await fiber.dispose();
+  expect(invoke).not.toHaveBeenCalledWith(
+    "plugin_host_process_kill",
+    expect.anything(),
+  );
+});
+
 it("kills a process that started as its plugin unloaded", async () => {
   const root = new Context();
   new HostService(root);

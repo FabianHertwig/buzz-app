@@ -1232,3 +1232,18 @@ it.each([true, false])(
     expect(await fresh(r)).toBe(true);
   },
 );
+
+it.each([true, false])(
+  "a relay reset hides a device-local follow before the first load (shown: %s)",
+  (showRelay) => {
+    const legacy = memoryThreadFollows();
+    legacy.write(new Map([[K, true]]));
+    const sync = setup(relay(), { now: 1000 }, { legacy, showRelay });
+    expect(sync.read().get(K)).toBe(true);
+    const [channelId = "", rootId = ""] = K.split(":");
+    sync.setRelay(
+      new Map([[K, { channelId, rootId, follow: "auto", at: 900 }]]),
+    );
+    expect(sync.read().get(K)).toBe(showRelay ? undefined : true);
+  },
+);

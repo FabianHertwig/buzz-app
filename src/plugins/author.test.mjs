@@ -185,6 +185,15 @@ export function apply(ctx: Context) {
     subscribe: () => () => {},
   };
   ctx.notifications.dockBadge(dockBadge);
+  const sounds = ctx.notifications.soundNames();
+  const removeSound: () => void = ctx.notifications.soundSelector({
+    id: "conversation-sound",
+    select: ({ target, category }) => target.kind === "conversation" && category === "mention" ? "ping" : undefined,
+  });
+  const stopPreview: () => void = ctx.notifications.previewSound(sounds[0]);
+  void [removeSound, stopPreview];
+  // @ts-expect-error Selectors cannot select silence or an unbundled sound.
+  ctx.notifications.soundSelector({ id: "invalid-sound", select: () => "silent" });
   const unread: UnreadCapability = ctx.relay.snapshot().session.unread;
   const conversations: ReturnType<UnreadCapability["inbox"]> = unread.inbox();
   if (unread.markCapturedMessagesRead) {

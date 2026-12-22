@@ -5,7 +5,10 @@ import {
   readComposerDocument,
   readComposerSnapshot,
 } from "./composer-document";
-import { composerMarkdown } from "./composer-markdown";
+import {
+  composerMarkdown,
+  createChatDraftSerializer,
+} from "./composer-markdown";
 import { profileMentionParts } from "./profile-mentions";
 import { profileTarget } from "../profiles/target";
 import { mentionDraft, type MentionRecipient } from "./mention-draft";
@@ -207,6 +210,14 @@ describe("composer document boundary", () => {
 });
 
 describe("composer Markdown boundary", () => {
+  it("does not reuse a paragraph whose text is the same but formatting changed", () => {
+    const cached = createChatDraftSerializer(100);
+    const draft = (text: ReturnType<typeof schema.text>) =>
+      projectComposerDocument(doc(paragraph(text))).draft;
+    expect(cached(draft(schema.text("hello")))).toBe("hello");
+    expect(cached(draft(bold("hello")))).toBe("**hello**");
+  });
+
   it("retains raw source and surrounding whitespace byte-for-byte", () => {
     for (const text of [
       "__bold__ and **bold**",

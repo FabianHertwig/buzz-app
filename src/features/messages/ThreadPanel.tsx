@@ -121,7 +121,10 @@ import { useKnownAgentPubkeys } from "../agents/use-known";
 import { markThreadRoot } from "./missing-thread-roots";
 import type { ThreadCommitOptions } from "./thread-virtualizer/controller";
 import { messageElement } from "./thread-virtualizer/landmark";
-import { projectThreadReplyItems } from "./thread-virtualizer/reply-items";
+import {
+  projectThreadReplyItems,
+  unmountedBelow,
+} from "./thread-virtualizer/reply-items";
 import type { ThreadReplyItem } from "./thread-virtualizer/types";
 import {
   ThreadJumpButton,
@@ -3290,6 +3293,20 @@ function ThreadMessages({
       />
     </div>
   );
+  // Projected branches and replies with unavailable roots only mark visible rows.
+  // For a full thread, use display order to break same-second ties.
+  const newestReply = (test: (row: ChannelMessage) => boolean) =>
+    snapshot.root && !subthreadId
+      ? snapshot.replies.reduce<ChannelMessage | undefined>(
+          (latest, row) =>
+            test(row) && (!latest || compareMessages(row, latest) > 0)
+              ? row
+              : latest,
+          undefined,
+        )
+      : undefined;
+  const latestReply = newestReply(() => true);
+  const latestPublic = newestReply((row) => row.audience !== "agents");
   return (
     <MessageEditScope>
       {!body && !localOnly && (
@@ -3304,16 +3321,22 @@ function ThreadMessages({
           // exact reply under an unavailable original shows alone, so it, not
           // its signed root, is the thread: its hidden siblings stay unread.
           rootId={snapshot.root?.id ?? messageId}
-          // Projected branches and replies with unavailable roots only mark visible rows.
-          // For a full thread, use display order to break same-second ties.
-          latestMessageId={
-            snapshot.root && !subthreadId
-              ? snapshot.replies.reduce<ChannelMessage | undefined>(
-                  (latest, row) =>
-                    !latest || compareMessages(row, latest) > 0 ? row : latest,
-                  undefined,
-                )?.id
-              : undefined
+          latestMessageId={latestReply?.id}
+          publicMessageId={latestPublic?.id}
+          // Expanded details taller than the view show from their start.
+          startMessageId={
+            latestPublic?.audience === "details" ? latestPublic.id : undefined
+          }
+          agentsOnly={(id) =>
+            snapshot.replies.find((row) => row.id === id)?.audience === "agents"
+          }
+          unmountedBelow={(id) =>
+            unmountedBelow(
+              projection,
+              snapshot.replies,
+              controller.getSnapshot().rows,
+              id,
+            )
           }
         />
       )}
