@@ -2920,14 +2920,13 @@ function TeamEditor({
         !listed.some((item) => item.pubkey === agent.pubkey),
     ),
   ];
-  // Members the team has here that aren't choices, as a deleted agent or one
-  // on another device: listed so each can be unchecked.
+  // Members the team has here that aren't choices, as an agent deleted, taken
+  // out of this community or on another device: listed so each can be
+  // unchecked.
   const unlisted =
     opened && agents.teamHere(which)
       ? opened.members.filter(
-          (pubkey) =>
-            !choices.some((agent) => agent.pubkey === pubkey) &&
-            !agents.memberships(pubkey).length,
+          (pubkey) => !choices.some((agent) => agent.pubkey === pubkey),
         )
       : [];
   const labels = publicKeyLabels(unlisted);
@@ -2976,7 +2975,7 @@ function TeamEditor({
   // Members not in this community, which it doesn't list but keeps.
   const away = members.filter(
     (pubkey) =>
-      !choices.some((agent) => agent.pubkey === pubkey) &&
+      !rows.some((row) => row.pubkey === pubkey) &&
       agents.memberships(pubkey).length > 0,
   ).length;
   // Their provider runs them, so they may not get the team's instructions.

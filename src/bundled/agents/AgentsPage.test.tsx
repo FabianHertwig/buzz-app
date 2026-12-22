@@ -3246,21 +3246,34 @@ it("lists a team's members missing from the owner's agents, so each can be remov
   const ada = agent("Ada", 1);
   const bo: Agent = { ...agent("Bo", 2), place: "elsewhere" };
   const deleted = "3".repeat(64);
+  // Taken out of this community, and still in another.
+  const left = "4".repeat(64);
   const team = {
     id: "crew",
     name: "Crew",
     instructions: "",
-    members: [ada.pubkey, bo.pubkey, deleted],
+    members: [ada.pubkey, bo.pubkey, deleted, left],
     revision: "1",
   };
   const { agents } = setup([ada, bo], { teams: [team] });
+  agents.memberships.mockImplementation((pubkey) =>
+    pubkey === left
+      ? [{ key: left, origin: "https://other.example", connected: true }]
+      : [],
+  );
   await user.click(screen.getByRole("tab", { name: "Your teams" }));
   await user.click(screen.getByRole("button", { name: "Crew" }));
   expect(screen.getByRole("checkbox", { name: "Bo" })).toBeChecked();
-  const gone = screen.getByRole("checkbox", { name: /^npub/ });
-  expect(gone).toBeChecked();
-  expect(gone).toHaveAccessibleDescription("Not in your agents list");
-  await user.click(gone);
+  expect(
+    screen.queryByText(/in your other communities/),
+  ).not.toBeInTheDocument();
+  const gone = screen.getAllByRole("checkbox", { name: /^npub/ });
+  expect(gone).toHaveLength(2);
+  for (const member of gone) {
+    expect(member).toBeChecked();
+    expect(member).toHaveAccessibleDescription("Not in your agents list");
+    await user.click(member);
+  }
   await user.click(screen.getByRole("button", { name: "Save" }));
   expect(agents.saveTeam).toHaveBeenLastCalledWith(
     expect.objectContaining({ opened: team, members: [ada.pubkey, bo.pubkey] }),
