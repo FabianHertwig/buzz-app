@@ -1943,6 +1943,10 @@ button.mediaPreview {
   object-fit: contain;
   pointer-events: none;
 }
+/* Over the video, but under the badge and count that follow it. */
+.attachmentImagePixels .mediaPoster {
+  z-index: auto;
+}
 /* A still of the frame a player was handed, over its video until the video
    shows that frame itself. */
 .mediaStill {

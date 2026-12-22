@@ -1306,10 +1306,16 @@ export type AgentType<Config = unknown> = {
    * device with activity since `since` (milliseconds). `since` only bounds
    * activity time; it is no checkpoint, and a session last active before it
    * that the harness later corrected is not read again. Reading never starts,
-   * stops or changes a session; rejects when `signal` aborts. */
+   * stops or changes a session; rejects when `signal` aborts. A type whose
+   * reads can be long may call `partial` meanwhile with every snapshot it has
+   * so far, some of which the result may replace. */
   usage?(
     agent: Agent<Config>,
-    options: Readonly<{ since: number; signal: AbortSignal }>,
+    options: Readonly<{
+      since: number;
+      signal: AbortSignal;
+      partial?: (sessions: readonly SessionUsage[]) => void;
+    }>,
   ): Promise<readonly SessionUsage[]>;
   /** How many days back, today included, `usage` can still read: the
    * harness deletes older sessions. Absent, it keeps them all. */

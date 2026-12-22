@@ -633,6 +633,9 @@ it("never shows a resumed row over its own evidence or a retained deletion", asy
   ).toEqual([first.id]);
   expect(resumeAfter(resume, [deletion(root)])).toBeUndefined();
   expect(resumeAfter(resume, [first])).toBe(resume);
+  const answered = { ...resume, earlierOwn: { ...resume.root, id: gone.id } };
+  expect(resumeAfter(answered, [first])?.earlierOwn).toBeDefined();
+  expect(resumeAfter(answered, [deletion(gone)])?.earlierOwn).toBeUndefined();
 });
 
 it("shows a reply sent from a reopened thread before its first read lands", async () => {

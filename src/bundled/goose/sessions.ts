@@ -9,6 +9,7 @@ import type { AgentProtection } from "../../features/agent-protection/service";
 import { nativeProtectionBridge } from "../../features/agent-protection/native-bridge";
 import { GooseProcess, type GooseHost, type ServeMcp } from "./goose";
 import { nativePrint } from "./mcp-print";
+import { reportReplies } from "./usage";
 import type {
   SavedConversation,
   SessionStore,
@@ -42,7 +43,7 @@ export class AgentProcess {
     private readonly protection?: AgentProtection,
     /** The agent as its latest delivery named it, once known. */
     private readonly agent: () =>
-      | Readonly<{ pubkey: string; relay: string }>
+      | Readonly<{ key: string; pubkey: string; relay: string }>
       | undefined = () => undefined,
     /** The context size, in tokens, its sessions compact at. */
     private readonly compactAt: () => number | undefined = () => undefined,
@@ -118,6 +119,7 @@ export class AgentProcess {
             },
           );
           void goose.exited.finally(() => bridge?.close());
+          if (agent) reportReplies(goose, agent.key);
           return goose;
         } catch (error) {
           await bridge?.close();

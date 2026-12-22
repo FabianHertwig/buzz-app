@@ -12,6 +12,13 @@ import { useStageChanges } from "./use-stage-changes";
  * larger when the original is served in its place. */
 const VARIANT_EDGES = [1280, 2560];
 
+/** The image on stage: the files it can draw, smallest first (medium, large,
+ * original), and the original's size as its sender published it. */
+type StagedImage = {
+  levels: readonly string[];
+  dimensions?: Readonly<{ width: number; height: number }> | undefined;
+};
+
 type Detail = {
   key: string;
   /** Index into the levels of the file on stage. */
@@ -41,14 +48,17 @@ type Detail = {
 export function useImageDetail(
   image: RefObject<HTMLImageElement | null>,
   stage: RefObject<HTMLDivElement | null>,
-  levels: readonly string[],
+  { levels, dimensions }: StagedImage,
   zoom: number,
 ) {
   const key = levels.join("\n");
   const last = levels.length - 1;
   const [detail, setDetail] = useState(() => fresh(key, zoom));
   const opened = forImage(detail, key, zoom);
-  const target = targetLevel(opened, zoom, last);
+  const originalEdge = dimensions
+    ? Math.max(dimensions.width, dimensions.height)
+    : Infinity;
+  const target = targetLevel(opened, zoom, last, originalEdge);
   // The original goes straight onto the stage: browsers keep drawing the
   // current file until a new src has loaded, and a separate preload would
   // download an original too big for the desktop media cache twice.
@@ -139,9 +149,17 @@ function usePreload(url: string | undefined, loaded: () => void) {
 }
 
 /** The level the stage should draw: the original past fit, large when medium
- * is drawn upscaled, and never below the file already on stage. */
-function targetLevel(detail: Detail, zoom: number, last: number): number {
+ * is drawn upscaled, and never below the file already on stage. It stays on a
+ * file that has every pixel of an original whose long edge is
+ * `originalEdge`. */
+function targetLevel(
+  detail: Detail,
+  zoom: number,
+  last: number,
+  originalEdge: number,
+): number {
   if (detail.complete || detail.failed) return detail.shown;
+  if (originalEdge <= (VARIANT_EDGES[detail.shown] ?? 0)) return detail.shown;
   const zoomed = zoom > 1 && !detail.inherited;
   const wanted = zoomed ? last : detail.shown + Number(detail.upscaled);
   return Math.min(Math.max(detail.shown, wanted), last);

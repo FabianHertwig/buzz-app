@@ -686,6 +686,26 @@ it.each(["Escape", "X", "timeout", "timeout after moving on"])(
   },
 );
 
+it("lets a second composer toast finish leaving across the first toast's cleanup", async () => {
+  vi.useFakeTimers();
+  render(<ComposerHarness />);
+  act(() => composerShow("First", "info"));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  fireEvent.keyDown(composerItem("First"), { key: "Escape" });
+  act(() => composerShow("Second", "info"));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  const second = composerItem("Second");
+
+  // The first toast's cleanup would fall halfway through this exit.
+  await act(() => vi.advanceTimersByTimeAsync(900));
+  fireEvent.keyDown(second, { key: "Escape" });
+  await act(() => vi.advanceTimersByTimeAsync(32));
+  await act(() => vi.advanceTimersByTimeAsync(150));
+  expect(second).toBeInTheDocument();
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  expect(second).not.toBeInTheDocument();
+});
+
 it("a failure after its composer toast has gone comes as an app toast", async () => {
   render(<ComposerHarness />);
   const removal = pendingScout();

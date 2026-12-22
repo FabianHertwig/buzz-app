@@ -1415,11 +1415,19 @@ describe("pasting a bare URL over a selection", () => {
     expect(inline.markdown()).toBe(`Check the \`${url} \` before`);
   });
 
-  it("falls back to the limit check when the link would exceed maxLength", () => {
-    const h = mount("Check the release notes before Friday", { maxLength: 60 });
+  it("falls back to the URL and counts its full source when typing up to the limit", async () => {
+    const expected = `Check the ${url} before Friday`;
+    const h = mount("Check the release notes before Friday", {
+      maxLength: expected.length + 1,
+      links: true,
+    });
     act(() => h.input.setSelectionRange(10, 23));
     paste(h.input, url);
-    expect(h.markdown()).toBe(`Check the ${url} before Friday`);
+    expect(h.markdown()).toBe(expected);
+    expect(h.input.querySelector("[data-link]")).not.toBeNull();
+    act(() => h.input.setSelectionRange(expected.length, expected.length));
+    await h.user.keyboard("!?");
+    expect(h.markdown()).toBe(`${expected}!`);
   });
 
   it("keeps inserting a URL at a collapsed caret with the trailing space", () => {
@@ -5296,12 +5304,58 @@ it("pastes this app's HTML as identity Markdown and other HTML as its text/plain
   );
 });
 
+it("keeps a selection inside a pasted link when the paste's chips render", async () => {
+  const h = mount("", { links: true, onPasteTooLong: vi.fn() });
+  const text = `${"a".repeat(1000)} https://example.com/one https://example.com/two `;
+  paste(h.input, text);
+  const start = text.indexOf("example.com/one");
+  act(() => h.input.setSelectionRange(start, start + "example.com".length));
+  expect(h.input.querySelector("[data-source]")).toBeNull();
+  await waitFor(() =>
+    expect(h.input.querySelector("[data-source]")).not.toBeNull(),
+  );
+  await h.user.keyboard("X");
+  expect(h.markdown()).toBe(text.replace("example.com", "X"));
+  expect(
+    [...h.input.querySelectorAll("[data-source]")].map((chip) =>
+      chip.getAttribute("data-source"),
+    ),
+  ).toEqual(["https://example.com/two"]);
+});
+
+it("returns a partly selected mention to its chip when its code block is turned off", () => {
+  const h = mount({
+    text: "Ask @Mic now",
+    recipients: [{ pubkey: mic, name: "Mic", start: 4, end: 8 }],
+  });
+  act(() => h.input.toggleFormat("code_block"));
+  expect(h.input.querySelector("[data-mention]")).toBeNull();
+  act(() => h.input.setSelectionRange(5, 7));
+  act(() => h.input.toggleFormat("code_block"));
+  expect(h.input.querySelector("[data-mention]")).toHaveTextContent("@Mic");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: mic }]);
+});
+
+it("promotes an encoded identity link in a long paste", () => {
+  const h = mount("", {
+    links: true,
+    acceptRecipient: (pubkey) => ({ pubkey, name: "Mic Current" }),
+    onPasteTooLong: vi.fn(),
+  });
+  const text = "a".repeat(1000);
+  paste(h.input, `${text} ${micLink.replace("nostr:", "&#110;ostr:")} `);
+  expect(h.markdown()).toBe(`${text} @Mic Current `);
+  expect(h.draft().recipients).toMatchObject([{ pubkey: mic }]);
+});
+
 it("promotes pasted identity links the host accepts and keeps the rest as display chips", () => {
   const accept = vi.fn((pubkey: string) =>
     pubkey === mic ? { pubkey, name: "Mic Current" } : null,
   );
   const h = mount("", { links: true, acceptRecipient: accept });
-  paste(h.input, `Ping ${micLink}, ${honeyLink} and @Mic `);
+  // Markdown character references can spell the locator's scheme too.
+  const encoded = micLink.replace("nostr:", "&#110;ostr:");
+  paste(h.input, `Ping ${encoded}, ${honeyLink} and @Mic `);
   const promoted = `Ping @Mic Current, ${honeyLink} and @Mic `;
   expect(h.markdown()).toBe(promoted);
   expect(h.draft().recipients).toEqual([
@@ -6078,6 +6132,17 @@ describe("oversized paste feedback", () => {
     pasteRaw(h.input, "xx", "<p>x</p>");
     expect(onPasteTooLong).toHaveBeenCalledOnce();
     expect(h.markdown()).toBe("keep");
+  });
+
+  it("counts an escape added to an untouched pasted paragraph when editing the one before it", async () => {
+    const h = mount("", { maxLength: 12 });
+    paste(h.input, "", copyHtml("<p></p><p>    a*b<em>d</em></p>"));
+    expect(h.markdown()).toBe("\n    a*b*d*");
+    // The indented line is code until it continues a paragraph. Adding x
+    // would send x plus the extra backslash before the authored asterisk.
+    act(() => h.input.setSelectionRange(0, 0));
+    await h.user.keyboard("x");
+    expect(h.markdown()).toBe("\n    a*b*d*");
   });
 
   it("uses serialized length for copied blocks and falls back to plain when only recovered links exceed maxLength", () => {

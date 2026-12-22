@@ -1,9 +1,6 @@
-import { IconButton } from "../../shared/design-system/ui/IconButton";
-import {
-  UserIcon,
-  ChatCircleIcon,
-  RobotIcon,
-} from "../../shared/design-system/icons";
+import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
+import { Button } from "../../shared/design-system/ui/Button";
+import { ChatCircleIcon, RobotIcon } from "../../shared/design-system/icons";
 import { useProfileMessage } from "./useProfileMessage";
 import {
   useState,
@@ -27,19 +24,19 @@ import {
 import { AvatarArtworkContext } from "../../shared/design-system/ui/Avatar";
 import { usePlayWhilePointedAt } from "./use-pointed-play";
 import { usePresenceStatus } from "../presence/react";
+import { useProfileGeneration } from "../relay/react";
 import { useMessageDensity } from "../../shared/theme/message-density";
 import type { RelaySession } from "../relay/session";
-import { UserStatusDisplay } from "../user-status/StatusDisplay";
+import { ProfileStatusBubble } from "./ProfileStatusBubble";
 import { ProfileBackdrop } from "./ProfileBackdrop";
-import { ProfileLocalTime } from "./ProfileLocalTime";
+import { ProfileHeaderTime } from "./ProfileHeaderTime";
 import { useAvatarAnimation } from "./use-avatar-preview";
-import styles from "./ProfilePeek.module.css";
 import {
   otherVerifiedName,
   useNamePreference,
   verifiedLabel,
 } from "./name-preference";
-
+import styles from "./ProfilePeek.module.css";
 type ProfilePeekProps = {
   trigger: ReactElement;
   name: string;
@@ -56,6 +53,12 @@ type ProfilePeekProps = {
   target: string;
   onOpen(target: string): boolean;
   onFocusChange?(focused: boolean): void;
+  /** A popup beside the trigger, such as its field's suggestions, that the
+   * preview shows over. */
+  ownPopup?: string;
+  /** Where the card opens; beside the trigger unless that would cover what
+   * follows it. */
+  side?: "right" | "bottom";
 };
 
 /** The verified name this reader does not go by. Mounted only in an open
@@ -78,26 +81,6 @@ function OtherName({
   return otherName ? (
     <div className="text-caption text-secondary">{otherName}</div>
   ) : null;
-}
-
-/** Their shared local time, read only while the preview is open. */
-function LocalTime({
-  session,
-  pubkey,
-}: {
-  session: RelaySession;
-  pubkey: string;
-}) {
-  const timeZone = useSyncExternalStore(
-    session.profiles.subscribe,
-    () => session.profiles.snapshot().get(pubkey)?.tz,
-  );
-  return (
-    <ProfileLocalTime
-      timeZone={timeZone}
-      className="text-caption text-secondary"
-    />
-  );
 }
 
 /** Mounted only while the preview portal is open so closed timeline rows never
@@ -138,6 +121,8 @@ function ProfilePeekContent({
   onClose: () => void;
   openingRef: RefObject<boolean>;
 }) {
+  const statusId = useId();
+  const identityId = useId();
   // The avatar beside the message stays still; an agent's preview plays it once
   // each time it opens, and again when the portrait there is pointed at.
   const [play, point] = usePlayWhilePointedAt(
@@ -153,17 +138,21 @@ function ProfilePeekContent({
     session?.media,
     play,
   );
-  const [hoveredAction, setHoveredAction] = useState<"profile" | "message">();
-  const [wasOpen, setWasOpen] = useState(open);
-  if (open !== wasOpen) {
-    setWasOpen(open);
-    if (open) setHoveredAction(undefined);
-  }
   const presence = usePresenceStatus(
     open ? session?.presence : undefined,
     pubkey,
     true,
   );
+  // A person found through search may not be in the directory yet, and their
+  // time zone and status live in their profile.
+  const profiles = open ? session?.profiles : undefined;
+  const profileGeneration = useProfileGeneration(profiles);
+  useEffect(() => {
+    void profileGeneration;
+    void profiles
+      ?.ensure([pubkey], "background", { withStatuses: true })
+      .catch(() => {});
+  }, [profiles, pubkey, profileGeneration]);
   const message = useProfileMessage({
     session,
     pubkey,
@@ -195,98 +184,74 @@ function ProfilePeekContent({
       size="fill"
       shape={agent ? "squircle" : "circle"}
       artworkSurface={agent ? "transparent" : "subtle"}
+      statusBadgeSize="compact"
       statusBadge={presence === "unknown" ? undefined : presence}
     />
   );
   return (
     <div className={styles.content} {...focusRegion}>
       <div className={styles.lockup} data-no-picture={!picture || undefined}>
-        <PackedAvatarsTogether>
-          <div className={styles.backdrop}>
-            <ProfileBackdrop src={picture} animation={animation}>
-              {pack && (
-                <PackedAgentAvatar avatar={pack} fit="cover" play={play} />
-              )}
-            </ProfileBackdrop>
-          </div>
-          <div className={styles.artwork}>
-            <div className={styles.portrait} {...point}>
-              {pack ? (
-                <AvatarArtworkContext
-                  value={() => <PackedAgentAvatar avatar={pack} play={play} />}
-                >
-                  {portrait}
-                </AvatarArtworkContext>
-              ) : (
-                portrait
-              )}
-            </div>
-          </div>
-        </PackedAvatarsTogether>
-        <div className={styles.identity}>
-          <div className={`${styles.name} text-label-sm`}>
-            {agent && <RobotIcon aria-label="Agent" size={14} />}
-            {name}
-          </div>
-          {session && <OtherName session={session} pubkey={pubkey} />}
-          {session && <LocalTime session={session} pubkey={pubkey} />}
+        <div id={statusId} className={styles.status}>
           {session && (
-            <UserStatusDisplay
-              session={session}
-              userId={pubkey}
-              size="caption"
-            />
+            <ProfileStatusBubble session={session} pubkey={pubkey} compact />
           )}
         </div>
-      </div>
-      <div
-        className={styles.actions}
-        data-hovered-action={hoveredAction}
-        onPointerLeave={() => setHoveredAction(undefined)}
-      >
-        <IconButton
+        <SurfaceButton
           ref={profileButton}
-          data-profile-action="profile"
-          onPointerEnter={(event) => {
-            if (event.pointerType !== "touch") setHoveredAction("profile");
-          }}
-          size="sm"
-          shape="round"
-          variant="subtle"
+          type="button"
+          className={styles.openProfile}
           aria-label="View profile"
+          aria-describedby={`${identityId} ${statusId}`}
           onClick={openProfile}
-          icon={
-            <span className={styles.actionContent}>
-              {agent ? <RobotIcon size={16} /> : <UserIcon size={16} />}
-              <span className={styles.actionText} aria-hidden="true">
-                Profile
-              </span>
-            </span>
-          }
-        />
-        {message.available && (
-          <IconButton
+        >
+          <PackedAvatarsTogether>
+            <div className={styles.backdrop}>
+              <ProfileBackdrop src={picture} animation={animation}>
+                {pack && (
+                  <PackedAgentAvatar avatar={pack} fit="cover" play={play} />
+                )}
+              </ProfileBackdrop>
+            </div>
+            <div className={styles.artwork}>
+              <div className={styles.portrait} {...point}>
+                {pack ? (
+                  <AvatarArtworkContext
+                    value={() => (
+                      <PackedAgentAvatar avatar={pack} play={play} />
+                    )}
+                  >
+                    {portrait}
+                  </AvatarArtworkContext>
+                ) : (
+                  portrait
+                )}
+              </div>
+            </div>
+          </PackedAvatarsTogether>
+          <div id={identityId} className={styles.identity}>
+            <div className={`${styles.name} text-label-sm`}>
+              {agent && <RobotIcon aria-label="Agent" size={14} />}
+              {name}
+            </div>
+            {session && <OtherName session={session} pubkey={pubkey} />}
+            {session && <ProfileHeaderTime session={session} pubkey={pubkey} />}
+          </div>
+        </SurfaceButton>
+      </div>
+      {message.available && (
+        <div className={styles.actions}>
+          <Button
             size="sm"
-            shape="round"
             variant="subtle"
-            data-profile-action="message"
-            onPointerEnter={(event) => {
-              if (event.pointerType !== "touch") setHoveredAction("message");
-            }}
             aria-label="Message"
             loading={message.opening}
             onClick={() => void message.open()}
-            icon={
-              <span className={styles.actionContent}>
-                <ChatCircleIcon size={16} />
-                <span className={styles.actionText} aria-hidden="true">
-                  Message
-                </span>
-              </span>
-            }
-          />
-        )}
-      </div>
+          >
+            <ChatCircleIcon size={16} />
+            Message
+          </Button>
+        </div>
+      )}
       {message.error && (
         <p role="alert" className="text-body-sm text-danger">
           {message.error}
@@ -355,6 +320,8 @@ export function ProfilePeek({
   channelId,
   viewer,
   onFocusChange,
+  ownPopup,
+  side = "right",
 }: ProfilePeekProps) {
   const [open, setOpen] = useState(false);
   const compact = useMessageDensity() === "compact";
@@ -496,12 +463,13 @@ export function ProfilePeek({
         }
         setOpen(next);
       }}
-      side="right"
+      side={side}
       className={[styles.card, handedOff && styles.handedOff]
         .filter(Boolean)
         .join(" ")}
       aria-label={`${name} profile preview`}
       actionRef={profileButton}
+      ownPopup={ownPopup}
     >
       <ProfilePeekContent
         open={open}

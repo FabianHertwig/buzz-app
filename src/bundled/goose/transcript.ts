@@ -8,13 +8,14 @@ import {
   promptMessage,
   promptSections,
   STEER,
+  textToolDiff,
+  type ToolDiff,
   type ToolItem,
   type Transcript,
   type TranscriptItem,
   type TranscriptTurn,
   withNotices,
 } from "../../features/agents/activity-transcript";
-import { limited } from "../../features/agents/session-usage";
 import { STEER_NOTE } from "../claude-code/prompt";
 import { type GooseHost, type GooseProcess, REQUEST_TIMEOUT_MS } from "./goose";
 import { absolute, abortable } from "./sessions";
@@ -78,6 +79,12 @@ const KINDS: Record<string, string> = {
   tree: "search",
   read_image: "read",
 };
+
+function toolDiffs(name: string, input: Json, path: string): ToolDiff[] {
+  if (name === "edit") return textToolDiff(path, input.after, input.before);
+  if (name === "write") return textToolDiff(path, input.content);
+  return [];
+}
 
 /** A person's display name, if known. */
 type Names = (pubkey: string) => string | undefined;
@@ -304,7 +311,7 @@ export function gooseTurns(
           status: call?.status === "error" ? "failed" : "in_progress",
           input: JSON.stringify(input, null, 2),
           output: call?.status === "error" ? str(call.error) : "",
-          diffs: [],
+          diffs: toolDiffs(name, input, path),
           paths: path ? [path] : [],
           truncated: false,
         };
@@ -396,22 +403,25 @@ async function page(
   };
 }
 
-/** The goose sessions in the workspace with a message since `since`: goose
- * lists them by their last message, newest first, so paging stops at the
- * first page that ends before it. */
-async function all(goose: GooseProcess, cwd: string, since: number) {
-  const rows: GooseSessionRow[] = [];
+/** The goose sessions in the workspace with a message since `since`, page by
+ * page: goose lists them by their last message, newest first, so paging stops
+ * at the first page that ends before it. */
+async function* pages(goose: GooseProcess, cwd: string, since: number) {
   let cursor: string | undefined;
   do {
     const read = await page(goose, cwd, cursor);
-    rows.push(...read.rows);
+    yield read.rows.filter((row) => row.lastAt >= since);
     cursor = (read.rows.at(-1)?.lastAt ?? 0) >= since ? read.next : undefined;
   } while (cursor);
-  return rows;
 }
 
-/** Sessions exported at once from one `goose-acp`. */
-const EXPORTS = 4;
+/** The most `goose-acp` processes that join the ones listing to export, over
+ * every read at once: each exports one session at a time, and the app limits
+ * the processes all plugins run. */
+const HELPERS = 3;
+/** How many sessions wait to be exported before another process starts, which
+ * takes about as long as exporting a few. */
+const WAITING = 16;
 
 async function messages(goose: GooseProcess, sessionId: string) {
   const { data } = (await goose.request(
@@ -452,6 +462,8 @@ export class GooseHistory {
   constructor(private readonly host: GooseHost | undefined) {}
   /** The last transcript read's messages, by session. */
   private exported = new Map<string, Message[]>();
+  /** How many more processes may join a read to export. */
+  private helpers = HELPERS;
 
   /** The `folders` other than `workspace`, as written or as goose's
    * listing of it names it. */
@@ -462,39 +474,77 @@ export class GooseHistory {
     return folders.filter((folder) => folder !== workspace && folder !== named);
   }
 
-  /** Every session in the `workspaces` used since `since`, newest first, and
-   * the messages of those `wanted` picks, all from one `goose-acp`: every
-   * agent in a workspace reads its sessions from one listing. */
+  /** Lists every session in the `workspaces` used since `since`, and hands
+   * `read` the messages of each one `wanted` picks as goose exports it, while
+   * the listing goes on, so none waits for the rest. One `goose-acp` lists,
+   * for every agent in a workspace, and exports; more join it to export while
+   * many sessions wait, and it goes on without one that cannot start. */
   workspace(
     workspaces: readonly string[],
     since: number,
     wanted: (row: GooseSessionRow) => boolean,
+    read: (row: GooseSessionRow, messages: Message[]) => Promise<void>,
     signal: AbortSignal,
   ) {
+    // Stops the processes that joined, once the read ends or fails.
+    const ended = new AbortController();
+    const reading = AbortSignal.any([signal, ended.signal]);
     return this.with(signal, async (goose, { resolveDirectory }) => {
       // By id: two of them may name one folder.
-      const sessions = new Map<string, GooseSessionRow>();
-      for (const workspace of workspaces)
-        for (const row of await all(
-          goose,
-          await absolute(resolveDirectory, workspace),
-          since,
-        ))
-          sessions.set(row.sessionId, row);
-      const rows = [...sessions.values()]
-        .filter((row) => row.lastAt >= since)
-        .sort((a, b) => b.lastAt - a.lastAt);
-      const messages = new Map<string, Message[]>();
-      const exporting = limited(EXPORTS);
-      await Promise.all(
-        rows.filter(wanted).map((row) =>
-          exporting(async () => {
-            signal.throwIfAborted();
-            messages.set(row.sessionId, await listed(goose, row.sessionId));
-          }),
-        ),
-      );
-      return { rows, messages };
+      const seen = new Set<string>();
+      const waiting: GooseSessionRow[] = [];
+      const exports: Promise<void>[] = [];
+      const exportFrom = async (from: GooseProcess) => {
+        for (let row = waiting.shift(); row; row = waiting.shift()) {
+          const messages = await listed(from, row.sessionId);
+          reading.throwIfAborted();
+          await read(row, messages);
+        }
+      };
+      const run = (exporting: Promise<void>) => {
+        // One that fails while goose still lists fails the read below.
+        exporting.catch(() => {});
+        exports.push(exporting);
+        return exporting;
+      };
+      const help = () => {
+        this.helpers -= 1;
+        this.with(reading, (from) => run(exportFrom(from)))
+          .catch(() => {})
+          .finally(() => {
+            this.helpers += 1;
+          });
+      };
+      let busy = false;
+      try {
+        for (const workspace of workspaces) {
+          const cwd = await absolute(resolveDirectory, workspace);
+          for await (const rows of pages(goose, cwd, since)) {
+            for (const row of rows) {
+              if (seen.has(row.sessionId)) continue;
+              seen.add(row.sessionId);
+              if (wanted(row)) waiting.push(row);
+            }
+            if (!busy) {
+              busy = true;
+              run(
+                exportFrom(goose).finally(() => {
+                  busy = false;
+                }),
+              );
+            }
+            if (waiting.length > WAITING && this.helpers) help();
+          }
+        }
+        run(exportFrom(goose));
+        // One that joins meanwhile adds its own.
+        for (let count = 0; count < exports.length; ) {
+          count = exports.length;
+          await Promise.all(exports);
+        }
+      } finally {
+        ended.abort();
+      }
     });
   }
 

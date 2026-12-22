@@ -3,6 +3,11 @@ import type { RelayReader } from "../relay/reader";
 import { retryRead } from "../relay/read-retry";
 import type { ReadTransport } from "../relay/transport";
 import { newer, type RelayEvent } from "../relay/events";
+import {
+  currentStateFilters,
+  decidedFrom,
+  type HeldAnswer,
+} from "../relay/held-answer";
 import { attestedOwner } from "../agents/owner-attestation";
 import { foldProfiles } from "../relay/profiles";
 import { PublishRejected } from "../relay/outbox";
@@ -53,6 +58,8 @@ export function createMemberAdministration({
   writer,
   viewer,
   relayAuthor,
+  rosterAuthors,
+  held,
   canAccess,
   acceptDiscovery,
 }: {
@@ -60,6 +67,18 @@ export function createMemberAdministration({
   writer?: ReadTransport["memberAdministration"];
   viewer: string;
   relayAuthor: string;
+  /** The keys whose kind:39002 can be a channel's roster (its membership
+   * authority under NIP-MA, else the relay; during a handoff the outgoing
+   * authority too, until the next one publishes), once the channel's chain has
+   * caught up with the relay. Rejects while it hasn't, or can't be settled:
+   * membership is then unknown, and the caller reports the change as
+   * unconfirmed, to retry. */
+  rosterAuthors?:
+    | ((id: string, signal?: AbortSignal) => Promise<readonly string[]>)
+    | undefined;
+  /** What discovery holds for a channel's roster, to decide from after a
+   * response was applied; without it the response itself decides. */
+  held?: HeldAnswer | undefined;
   canAccess(id: string): boolean;
   acceptDiscovery(events: readonly RelayEvent[]): void;
 }) {
@@ -84,26 +103,34 @@ export function createMemberAdministration({
     assertAccess(id);
     if (!reader)
       throw new Error("Member roles are unavailable on this connection.");
+    // One lookup: the read and its validation must name the same keys.
+    const authors = rosterAuthors
+      ? await rosterAuthors(id, signal)
+      : [relayAuthor];
     const events = await reader.read(
-      [39000, 39001, 39002].map((kind) => ({
-        kinds: [kind],
-        consistency: "strong" as const,
-        authors: [relayAuthor],
-        "#d": [id],
-        limit: 1,
-      })),
+      currentStateFilters(held, id, relayAuthor, authors),
       { signal, fresh: true, priority: "foreground" },
     );
     signal.throwIfAborted();
     assertAccess(id);
-    return {
+    // Roles come from the roster discovery holds once the response is applied.
+    const decided = decidedFrom(
+      held,
+      acceptDiscovery,
+      id,
+      authors,
+      relayAuthor,
       events,
+    );
+    return {
+      events: decided.events,
       authority: memberAuthority(
-        events,
+        decided.events,
         id,
         viewer,
         relayAuthor,
         writer?.soloMemberRoleUpdates === true,
+        decided.signer,
       ),
     };
   }

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { setClockPreference } from "../../shared/clock-preference";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 stubAvatarBrowserApis();
 import {
@@ -240,14 +241,21 @@ function fixture(
   agent = false,
   agentChoices?: RelaySession["agentChoices"],
   dm = true,
+  tz?: string,
 ) {
   const owner = createRelaySession(null);
   const list = owner.session.channels.list();
   const open =
     vi.fn<(keys: readonly string[], signal: AbortSignal) => Promise<string>>();
   const onOpen = vi.fn(() => true);
+  const profiles = new Map([
+    [person, { name: "Morgan", ...(tz ? { tz } : {}) }],
+  ]);
   const session = {
     ...owner.session,
+    profiles: tz
+      ? { ...owner.session.profiles, snapshot: () => profiles }
+      : owner.session.profiles,
     agentChoices: agentChoices ?? owner.session.agentChoices,
     directMessages: { ...owner.session.directMessages, available: true, open },
     channels: {
@@ -351,6 +359,9 @@ it("tabs through both actions, restores the avatar on Escape, and resumes after 
     await screen.findByRole("dialog", { name: "Morgan profile preview" });
     await user.tab();
     expect(screen.getByRole("button", { name: "View profile" })).toHaveFocus();
+    expect(
+      screen.getByRole("button", { name: "View profile" }),
+    ).toHaveAccessibleDescription(/Morgan/);
     await user.tab();
     expect(screen.getByRole("button", { name: "Message" })).toHaveFocus();
     await user.tab({ shift: true });
@@ -530,5 +541,26 @@ it("suppresses hover on a newly mounted avatar until the pointer moves", async (
     f.view.unmount();
     f.owner.dispose();
     vi.useRealTimers();
+  }
+});
+
+it("updates the preview clock and offset with Appearance preferences", async () => {
+  const f = fixture(false, undefined, true, "Pacific/Kiritimati");
+  try {
+    act(() =>
+      setClockPreference({ hourCycle: "h23", localTimeDetails: false }),
+    );
+    await userEvent.setup().tab();
+    const preview = await screen.findByRole("button", { name: "View profile" });
+    expect(preview).toHaveAccessibleDescription(/Morgan.*\d+:\d\d/);
+    expect(preview).not.toHaveAccessibleDescription(/AM|PM|ahead|Kiritimati/i);
+    act(() => setClockPreference({ hourCycle: "h12", localTimeDetails: true }));
+    expect(preview).toHaveAccessibleDescription(/(AM|PM).*ahead/i);
+    // The full profile names the zone; the preview keeps to the clock.
+    expect(preview).not.toHaveAccessibleDescription(/Kiritimati/i);
+  } finally {
+    f.view.unmount();
+    f.owner.dispose();
+    setClockPreference({ hourCycle: "system", localTimeDetails: true });
   }
 });

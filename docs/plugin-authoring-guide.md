@@ -133,7 +133,7 @@ Each line is the main call. Read the types for every field.
 | `conversationFocus` (optional, preview) | The conversation the owner has in view, including a chat or thread in a Channels side tab, and opening a chat beside it | `ctx.reflect.get("conversationFocus")?.snapshot()` gives `{ scope, channelId, threadId?, pane: "main" \| "side" }`, or `undefined` while no conversation is on screen; `subscribe(listener)` tells you when it changes. The side tab counts while the owner works in the side pane. A page's tab from `ctx.conversation.ui.Tabs`, such as a chat or thread opened in Activity, counts as a side tab while it is selected and visible, if the page passes its `navigation` to `Tabs`; `threadId` is the thread's root. `openInSide({ scope, channelId })` opens or selects that chat's side tab and returns `false` when Channels isn't showing a conversation in that community. Fall back to `navigation`'s entry when the service is missing. |
 | `notices` (optional) | A notice on any page, with up to three buttons | `await ctx.reflect.get("notices")?.show({ title, description?, actions? }, { signal? })` resolves with the picked action's `id`, or `undefined` if dismissed or aborted. Proceed only on an allow `id`. Pass a tool call's `client.signal` to ask the owner before it runs. |
 | `deviceSettings` (optional) | Buzz's own preferences on this device: appearance, clock, names, conversations | `const settings: DeviceSettings \| undefined = ctx.reflect.get("deviceSettings")`, with `DeviceSettings` from `@buzz/author`; `settings?.list()` gives each `{ key, description, schema, value, saved }`; `settings.get(key)`; `settings.set(key, value)` needs `host.deviceSettingWrites: true` in the manifest, takes exactly a schema value, and throws otherwise; reading and subscribing need no grant; `ctx.effect(() => settings.subscribe(listener))` calls `listener()` on any change, including from Settings and other windows, and the effect stops it with the plugin. These are the settings agents change with `settings_set`; change them only when the person asks. Omit `deviceSettingWrites` rather than set it to `false`: a host that doesn't know the key refuses the manifest. The grant tells the owner at install and gates `set`; it is a disclosure and review gate, not a sandbox, since plugins run in the app's JavaScript. It guards against other plugins only as far as they can't reach a granted plugin's scope. A plugin that provides an agent type can also change these settings through its agents' `settings_set`, without the grant. |
-| `githubPulls` (optional) | Pull request states the bundled GitHub plugin holds | Take it with `ctx.inject(["githubPulls"], …)` so you start without it and rebind when GitHub is turned off and on. `prState(url, { details? })` gives what `github_pr_state` would answer, from what the app already read, or `undefined`; `subscribe(listener)` calls back when any held state changes. Neither reads GitHub. `watch(url, listener)` keeps a pull request read while you show it, as a link in a message is, and returns the release; call it when the pull request leaves the screen. Every watch ends when GitHub is turned off. Check that `watch` exists first; older hosts lack it. |
+| `githubPulls` (optional) | Pull request states the bundled GitHub plugin holds | Take it with `ctx.inject(["githubPulls"], …)` so you start without it and rebind when GitHub is turned off and on. `prState(url, { details? })` gives what `github_pr_state` would answer, from what the app already read, or `undefined`; `subscribe(listener)` calls back when any held state changes. Neither reads GitHub. `watch(url, listener)` keeps a pull request read while you show it, as a link in a message is, and returns the release; call it when the pull request leaves the screen. Every watch ends when GitHub is turned off. Check that `watch` exists first; older hosts lack it. `addManualChecks(names)` names checks that stay pending until a person acts, such as an approval gate or a contributor agreement. Give each check run's `name` or commit status's `context` exactly, without the workflow GitHub's pages can put in front (`review-gate`, not `CI / review-gate`). Agents' pull request watches then report CI without waiting for them, and still don't call the pull request ready to merge. It returns the release, so wrap it: `scope.effect(() => scope.githubPulls.addManualChecks(["review-gate"]))`. Check that `addManualChecks` exists first; on older hosts those watches wait for every check. |
 | `ui` (optional) | The host's own controls | `Button`, `Input`, `Field`, `Switch`, `Dialog`; on newer hosts `Menu` (check `ui.Menu`), and with `ui.Select` also `Avatar`, `Badge`, `CountBadge`, `Tabs`, `Tooltip`, `PreviewCard`, `Checkbox`, `RadioGroup`, `SettingsGroup`, `SettingsGroupExpand`, `PreferenceRow`, `EmptyState` and `LoadingRegion`; with `ui.Accordion` also `AlertDialog`, `Popover`, `SearchField`, `AvatarStack`, `IconButton`, `SplitButton`, `ValueChip`, `KeyboardShortcut`, `PanelHeader` (for a page, not a panel) and `SwitchPreferenceRow`; with `ui.MessageListRow` also Buzz's composite views: `MessageListRow` (a message in a list, as Activity draws it), `NavigationItem`, `IdentityRow`, `UserStatus` (a person's status by `pubkey`, read from the current community) and `RelativeTime`. For in-page navigation use `Tabs variant="navigation"`, or `NavigationItem` rows with `selected` on the current one. `Menu` takes `items` (`label`, `onSelect`, `tone: "destructive"`, `disabled`), a `label` or `aria-label`, `icon` and `align`. An icon-only `Menu` or `Popover` trigger shows its name as the host's tooltip. Pass `tooltip` (a string or element, such as the name and what it does) to show that instead, rather than wrapping the control in your own `Tooltip`: the host hides the trigger's tooltip while the popup is open and gives it to screen readers. `tooltip: false` shows none. Older hosts show the name. When `ui.menuItemKinds === true`, items may also set `description` or a `kind`; see [Menu items](#menu-items). `SplitButton` takes the same `items`. Props are in `PluginUi` in the author types; values of the wrong type fall back to the default. Fall back to plain elements when a control is missing. On hosts with `ui.toast`, `Button` also takes `size: "xs"`, `variant: "outline-subtle"` and `shape` (`capsule` or `control`), and `IconButton` takes `size: "xs"`; older hosts draw the defaults. `ui.toast({ message, tone?, action?: { label, onClick }, duration? })` shows a host toast, such as one with Undo, and returns a function that closes it, or `undefined` when nothing showed. |
 | `host` | Commands, HTTPS, processes, files | Needs `manifest.host`, below |
 
@@ -438,7 +438,9 @@ indicator. Files and voice notes also wait for the release. Clear it once you co
 confirmed `target` in the same render if it changed. Text typed in the main
 composer while held belongs to the workspace `id`, not to a conversation. On
 release, the host adds it to the confirmed target's draft, after any saved
-text. If you never release, it stays with that `id` only, so give each page
+text. A saved draft keeps its recipients, including a deliberately empty
+audience: automatic suggestions from the held composer do not join them.
+Mentions explicitly inserted while held are retained. If you never release, it stays with that `id` only, so give each page
 or item its own `id`. On an older host, wait to mount the workspace until you
 confirm the target.
 
@@ -1050,6 +1052,48 @@ visit stay the same. Back and Forward recheck
 access and resolve the link again. Settings resumes an ordinary Channels visit.
 If Settings covered a contributed page, Buzz rechecks the link and preserves the
 page's local state when the same page and route return.
+
+## Notification sound selection
+
+On hosts with `notifications.soundSelector`, a plugin can choose a bundled sound
+for an existing alert without producing another notification. Check the capability
+before registering. Keep the selector synchronous and side-effect-free:
+
+```js
+ctx.notifications.soundSelector({
+  id: "sound-choice",
+  select({ target, category }) {
+    if (target.kind === "conversation" && category === "mention") return "ping";
+    return undefined; // Keep the category default.
+  },
+});
+```
+
+Selectors run only after OS acceptance and all existing eligibility and audio
+checks. They cannot enable a disabled category, override Mute, the master alerts
+or Sound switches, or a category set to Silent. Names come from
+`notifications.soundNames()`; Silent is not a selectable override. The first
+valid name in ascending JavaScript code-unit order of the full `pluginId/id`
+contribution key wins; throws, unsupported values and `undefined` decline.
+Disabling or removing a selector restores the default, including for an OS
+submission still in flight. No choices are stored by
+the host: plugins own their UI and personal persistence.
+
+**Trust and metadata:** any installed plugin that injects `notifications` can
+register a selector. Its callback may receive the target (including account,
+community, conversation and message identifiers when present) and category of any
+alert that reaches this audio-selection stage, not just categories the plugin
+registered. Selection stops at the first valid choice, so this is not a complete
+alert feed. The synchronous, side-effect-free requirement is an author contract,
+not enforced isolation or a new permission boundary. As with other unsandboxed
+plugin APIs, install only authors you trust with your account and computer; see
+[plugin trust](plugins.md#trust).
+
+For a user-initiated preview, call `notifications.previewSound(name)`. Its return
+value stops the preview; call it before another preview and when its UI closes or
+changes conversation/community. The host also stops it on account changes,
+master alerts/Sound off, completion and plugin disposal. Previewing sends no OS
+notification. These methods are part of the existing `Notifications` author type.
 
 ## Quiet agent conversations
 
@@ -1885,6 +1929,60 @@ change.
 - Buzz asks defaults in contribution-key order and uses the first answer it
   can tag. Any other answer, or a throw, passes to the next.
 - Older hosts lack the method, so call it as `registerComposerDefault?.()`.
+
+When `ctx.conversation.composerRecipientSets === true`, `recipient` can also
+answer an array of pubkeys or `{ source: "latest-message" }`. Arrays replace the
+automatic recipients as a set. An empty array, or one with no currently eligible
+members, claims the default and leaves it empty, rather than trying another
+contribution. `undefined` still yields to later contributions and normal history.
+The first contribution in key order wins; throws and unrecognized answers yield.
+
+The latest-message source uses only the eligible agents tagged by the viewer's
+latest message in that conversation, respecting **Remember mentioned agents**.
+It never searches earlier messages, uses another person's or agent's message, or
+uses a Solo chat's member or main-agent fallback. No message, no eligible tags,
+or history still loading means empty.
+
+In a long conversation the viewer's latest message may be older than the loaded
+messages. `ctx.conversation.latestMessageLookup` names the places where Buzz
+looks it up: `thread`, `channel` (which includes DMs) and `solo`. There a reply
+stays empty until the lookup ends, then follows that message while untouched. If
+the lookup fails, it follows the viewer's latest loaded message, or stays empty
+without one. In a channel or Solo chat Buzz checks the viewer's newest 50
+messages, thread replies included. If all of them are thread replies, it can't
+tell, and the reply stays empty too. Where a place is missing, empty can also
+mean the message is not loaded, so answer your own default there if empty would
+be wrong.
+
+Later history, membership and name evidence may update an untouched prefill,
+including the Solo toolbar. A follow-up left after sending can seed again when
+reopened. Typing, clearing, attachments, manual picks and saved drafts keep
+their own recipients; a Solo toolbar that still holds no one takes the set. A
+Solo toolbar saves only agents the viewer picked: an unsent draft reopens with
+the agents the set answers then, never one that is not in the chat.
+New chats and message edits are unaffected; normal admission and send checks
+still apply. An array over the 32-recipient limit leaves the automatic audience
+empty. In an agent-only Solo chat an empty set requires the viewer to choose an
+agent before sending.
+
+For example, a contacts integration can answer `[contactKey]`, and `undefined`
+while no contact is selected. Answer `[]` only to address no one on purpose: it
+also stops every later contribution and Buzz's own suggestions. An unrelated
+handoff integration can answer `{ source: "latest-message" }` to keep the last
+message's agent audience. Each decides when to contribute and owns its wording.
+Check the marker first: an older host ignores either form and asks the next
+contribution.
+
+Once no contribution answers, Buzz's ordinary rules apply again. A message box
+the viewer cleared can then start with the agents of their latest message the
+next time it is shown.
+
+The bundled Workspace provider exposes the same forms through its
+`composerDefault` prop when
+`ctx.conversation.workspaceSlots?.composerRecipientSets === true`. They affect
+only that workspace's main conversation or thread; adjacent conversations and
+other views keep their own defaults. A custom Workspace provider advertises this
+marker only if it implements the contract.
 
 ## Attention of hosted agents
 

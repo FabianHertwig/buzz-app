@@ -643,6 +643,13 @@ export function useComposerToast({ presented }: { presented: boolean }) {
   const cameFrom = useRef<HTMLElement | undefined>(undefined);
   const alive = useRef(false);
   const hosted = useRef(false);
+  const retirement = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const cancelRetirement = useCallback(() => {
+    clearTimeout(retirement.current);
+    retirement.current = undefined;
+  }, []);
   // Toasts published before their toaster subscribes would be lost.
   const waiting = useRef<(() => void)[]>([]);
   // An effect that runs again at once, as under StrictMode, hasn't left.
@@ -650,11 +657,12 @@ export function useComposerToast({ presented }: { presented: boolean }) {
     alive.current = true;
     return () => {
       alive.current = false;
+      cancelRetirement();
       queueMicrotask(() => {
         if (!alive.current) current.current?.leave();
       });
     };
-  }, []);
+  }, [cancelRetirement]);
   const host = useCallback(() => {
     hosted.current = true;
     for (const publish of waiting.current.splice(0)) publish();
@@ -672,10 +680,13 @@ export function useComposerToast({ presented }: { presented: boolean }) {
   }, []);
   // Once the last toast has finished leaving, the toaster goes too.
   const retire = useCallback(() => {
-    setTimeout(() => {
+    cancelRetirement();
+    if (!alive.current) return;
+    retirement.current = setTimeout(() => {
+      retirement.current = undefined;
       if (!current.current && !waiting.current.length) setOpen(false);
     }, COMPOSER_TOASTER_LINGER_MS);
-  }, []);
+  }, [cancelRetirement]);
   const show = useCallback<ComposerToastNotify>(
     function show(
       title: string,
@@ -687,6 +698,7 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         return;
       }
       current.current?.leave();
+      cancelRetirement();
       const id = crypto.randomUUID();
       // Once it starts to leave, a result can no longer change this toast.
       let closed = false;
@@ -817,7 +829,7 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         speak();
       });
     },
-    [toasterId, hostThen, retire],
+    [toasterId, hostThen, retire, cancelRetirement],
   );
   const status = (
     <div className="sr-only" role="status" aria-atomic="true">

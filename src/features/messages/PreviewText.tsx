@@ -73,6 +73,7 @@ type Part = {
 };
 
 const noEmoji: readonly Emoji[] = [];
+const emptyReferenceScope: readonly string[] = Object.freeze([]);
 
 /** Every identity a preview may name, for reading their profiles. */
 export const mentionedIds = (mentioned: PreviewMentions) => [
@@ -372,8 +373,6 @@ export function PreviewText({
   session: RelaySession | undefined;
   channelId: string | undefined;
 }) {
-  const directory = useReferenceDirectory(session);
-  const resolveName = useChannelIdentityNames(session, channelId);
   const communityOrigin = splitPartition(session?.scope ?? "")?.communityOrigin;
   const {
     content,
@@ -390,6 +389,15 @@ export function PreviewText({
   const emoji = mentions.emoji ?? noEmoji;
   const hasEmoji = !emojiMatches(text, emoji).next().done;
   const mayBind = hasMentions || hasBuzzLink || hasEmoji;
+  const directory = useReferenceDirectory(
+    mayBind ? session : undefined,
+    undefined,
+    hasBuzzLink ? undefined : emptyReferenceScope,
+  );
+  const resolveName = useChannelIdentityNames(
+    hasMentions ? session : undefined,
+    channelId,
+  );
   // Previews without mentions, Buzz links or custom emoji never parse Markdown,
   // so skip scroll-pane geometry reads, IntersectionObserver, and the sync 2nd
   // render.
@@ -553,7 +561,7 @@ const NEAR = 0.5;
 /** The nearest ancestor that scrolls `element`, or none for the window. */
 function scrollPane(element: Element) {
   const known = element.parentElement?.closest(
-    ".search-palette-scroll, .search-peek-preview",
+    ".search-palette-scroll, .search-peek-preview, [data-preview-scroll]",
   );
   if (known) return known;
   for (let node = element.parentElement; node; node = node.parentElement)

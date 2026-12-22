@@ -1,5 +1,6 @@
 import { canonicalDetailsName } from "./channel-details-protocol";
 import { exactLifecycleTag } from "./channel-lifecycle-protocol";
+import { metadataMembershipAuthority } from "./membership-authority";
 import { channelIdentityUnsupported, channelLabelTags } from "./channel-labels";
 import { SOLO_NAMED_LABEL, SOLO_LABEL } from "../solo/labels";
 import type { Outbox, OutboxRecovery } from "./outbox";
@@ -17,7 +18,7 @@ import { withdraw } from "./withdraw";
 import type { ChannelQueries, ChannelSummary } from "./contracts";
 import { RELAY_READ_TIMEOUT_MS, type RelayReader } from "./reader";
 import { ReadError, RelayReadTooLarge } from "./errors";
-import type { EventData, RelayEvent } from "./events";
+import { newer, type EventData, type RelayEvent } from "./events";
 import type { ProfileQueries } from "./profile-directory";
 
 export const DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -39,6 +40,17 @@ function pause(ms: number, signal: AbortSignal) {
     signal.addEventListener("abort", done, { once: true });
   });
 }
+
+/** Who else can act for a channel an identity owns: whether it is the only
+ * owner, and the viewer's own role there. */
+type ChannelOwnership = Readonly<{
+  sole: boolean;
+  viewerRole: string | undefined;
+}>;
+
+/** The role a kind:39002 gives `pubkey`: `["p", key, relay, role]`. */
+const rosterRole = (roster: Pick<RelayEvent, "tags">, pubkey: string) =>
+  roster.tags.find(([name, key]) => name === "p" && key === pubkey)?.[3];
 
 /** The most channels in one strict roster read. */
 const ROSTER_BATCH = 32;
@@ -592,7 +604,10 @@ export function createChannelWrites(
   /** Unarchived channels among `candidates` and those whose relay-signed
    * roster lists `pubkey`, as far as this viewer may read, with each one's
    * name and whether its roster lists the viewer too (assumed for a candidate
-   * without a roster here, as the viewer's own loaded channel). The relay refuses
+   * without a roster here, as the viewer's own loaded channel). `ownership` is
+   * who owns it when `pubkey` does, only where the relay signs the roster of an
+   * ordinary channel: roles in a DM, a system channel or another key's list
+   * aren't the relay's to change on an owner's word. The relay refuses
    * membership changes in an archived channel, where a membership is inert.
    * Throws rather than return a possibly truncated set. */
   async function memberChannels(
@@ -624,11 +639,13 @@ export function createChannelWrites(
       throw new Error("Too many channels to confirm. Retry later.");
     const ids = new Set(candidates);
     const outsiders = new Set<string>();
+    const rosters = new Map<string, RelayEvent>();
     const names = (event: RelayEvent) =>
       event.kind === 39002 &&
       event.tags.some(([name, value]) => name === "p" && value === pubkey);
     const list = (id: string, roster: RelayEvent) => {
       ids.add(id);
+      rosters.set(id, roster);
       const viewer = agents?.viewer;
       if (
         viewer &&
@@ -666,7 +683,9 @@ export function createChannelWrites(
       // A failed read says nothing about the channel: only a completed strong
       // read that came back without metadata means the owner can't read it.
       let settleFailed = false;
-      let read: ReadonlyMap<string, "confirmed" | "failed"> | undefined;
+      let read:
+        | ReadonlyMap<string, "confirmed" | "failed" | "empty">
+        | undefined;
       if (unsettled.length)
         read = await channels
           .settleMembership?.(unsettled, {
@@ -681,14 +700,14 @@ export function createChannelWrites(
       const unconfirmed: string[] = [];
       for (const [id, lists] of named) {
         const answer = channels.membership?.(id);
-        const held = channels.appliedRoster?.(id);
+        const held = channels.currentRoster?.(id)?.roster;
         if (answer?.status === "settled") {
           if (!held) unconfirmed.push(id);
           else if (names(held)) list(id, held);
         } else if (
           answer?.status === "unknown" &&
           !settleFailed &&
-          read?.get(id) === "confirmed"
+          (read?.get(id) === "confirmed" || read?.get(id) === "empty")
         ) {
           // Still no metadata after a strong read: a viewer removed from a
           // private channel can't read it. With only the relay's own lists
@@ -714,6 +733,7 @@ export function createChannelWrites(
     }
     if (!ids.size) return { channels: [], unchecked: [...unchecked] };
     const labels = new Map<string, string>();
+    const ownership = new Map<string, ChannelOwnership>();
     const metadata = await discovery.read(
       [
         {
@@ -736,6 +756,25 @@ export function createChannelWrites(
         if (exactLifecycleTag(event, "archived") === "true") ids.delete(id);
         const name = event.tags.find(([tag]) => tag === "name")?.[1];
         if (name) labels.set(id, name);
+        const roster = rosters.get(id);
+        const type = event.tags.find(([tag]) => tag === "t")?.[1];
+        const authority = metadataMembershipAuthority(event);
+        if (
+          roster?.pubkey === relayAuthor &&
+          (!authority || authority === relayAuthor) &&
+          type !== "dm" &&
+          type !== "system" &&
+          rosterRole(roster, pubkey) === "owner"
+        )
+          ownership.set(id, {
+            sole:
+              roster.tags.filter(
+                ([tag, , , role]) => tag === "p" && role === "owner",
+              ).length === 1,
+            viewerRole: agents?.viewer
+              ? rosterRole(roster, agents.viewer)
+              : undefined,
+          });
       }
     }
     return {
@@ -743,6 +782,7 @@ export function createChannelWrites(
         id,
         name: labels.get(id),
         viewerMember: !outsiders.has(id),
+        ownership: ownership.get(id),
       })),
       unchecked: [...unchecked],
     };
@@ -750,6 +790,16 @@ export function createChannelWrites(
   /** Whether this channel's current relay-signed roster lists `pubkey`. Throws
    * when no roster is readable, so missing evidence never counts as absence. */
   async function listsMember(id: string, pubkey: string, caller: AbortSignal) {
+    return (await currentRoster(id, caller)).tags.some(
+      ([name, value]) => name === "p" && value === pubkey,
+    );
+  }
+  /** The role this channel's current roster gives `pubkey`, read as
+   * `listsMember` reads it. */
+  async function memberRole(id: string, pubkey: string, caller: AbortSignal) {
+    return rosterRole(await currentRoster(id, caller), pubkey);
+  }
+  async function currentRoster(id: string, caller: AbortSignal) {
     if (!relayAuthor) throw new Error("Channel membership is unavailable.");
     const asked = AbortSignal.any([signal, caller]);
     // NIP-MA: the roster is the one its settled signer publishes, and the
@@ -775,7 +825,7 @@ export function createChannelWrites(
       if (
         answer?.status === "unknown" &&
         !failed &&
-        read?.get(id) === "confirmed"
+        (read?.get(id) === "confirmed" || read?.get(id) === "empty")
       ) {
         unknown = true;
         return relayAuthor;
@@ -787,32 +837,37 @@ export function createChannelWrites(
       return answer.signer;
     };
     const signer = await settledSigner();
+    // The signer's list, and the outgoing authority's handoff, which is the
+    // list that counts until the signer publishes its own.
+    const authors =
+      unknown || !membershipAuthority
+        ? [signer]
+        : (channels.currentRoster?.(id)?.authors ?? [signer]);
     const events = await discovery.read(
       [
         {
           kinds: [39002],
-          authors: [signer],
+          authors: [...authors],
           "#d": [id],
-          limit: 1,
+          limit: authors.length,
           consistency: "strong",
         },
       ],
       { signal: asked, fresh: true, priority: "foreground" },
     );
-    const roster = events.find(
-      (event) =>
-        event.kind === 39002 &&
-        event.pubkey === signer &&
-        event.tags.some(([name, value]) => name === "d" && value === id),
-    );
+    const roster = events
+      .filter(
+        (event) =>
+          event.kind === 39002 &&
+          authors.includes(event.pubkey) &&
+          event.tags.some(([name, value]) => name === "d" && value === id),
+      )
+      .reduce<RelayEvent | undefined>(newer, undefined);
     if (!roster)
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
       );
-    if (!membershipAuthority)
-      return roster.tags.some(
-        ([name, value]) => name === "p" && value === pubkey,
-      );
+    if (!membershipAuthority) return roster;
     // Judged from what discovery holds after taking the read, not from what
     // the read returned: a newer list from the same signer may have reached
     // it meanwhile, and the older response must not outvote it.
@@ -836,12 +891,14 @@ export function createChannelWrites(
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
       );
-    const held: RelayEvent | undefined = channels.appliedRoster?.(id);
-    if (!held || held.pubkey !== (stays ? relayAuthor : answer?.signer))
+    const held: RelayEvent | undefined = stays
+      ? channels.appliedRoster?.(id)
+      : channels.currentRoster?.(id)?.roster;
+    if (!held || (stays && held.pubkey !== relayAuthor))
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
       );
-    return held.tags.some(([name, value]) => name === "p" && value === pubkey);
+    return held;
   }
   async function addAgents(
     id: string,
@@ -1124,6 +1181,7 @@ export function createChannelWrites(
     refreshMembership,
     cancelPendingRosterReads,
     memberChannels,
+    memberRole,
     listsMember,
     prepareOpening,
     createChannel(

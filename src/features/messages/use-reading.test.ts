@@ -609,6 +609,30 @@ it.each(["membership", "huddle"])(
   },
 );
 
+it.each(["message", "membership", "huddle", "held root"])(
+  "a tall %s row filling the view counts as viewed only if a person can see it",
+  (kind) => {
+    const h = setup();
+    const tall = row(kind === "held root" ? "root" : kind, -100, 900);
+    const held = document.createElement("div");
+    held.dataset.heldRoot = "";
+    held.append(tall);
+    h.setRows([kind === "held root" ? held : tall]);
+    const id = tall.dataset.messageId ?? "";
+    const seen = kind === "message";
+    h.mutation();
+    vi.advanceTimersToNextFrame(); // Row changes are measured in the next frame.
+    const reported = h.leases.flatMap((lease) =>
+      lease.view.mock.calls.flatMap(([ids]) => ids as string[]),
+    );
+    expect(reported.includes(id)).toBe(seen);
+    // While the next frame waits, a render asks the row itself.
+    h.mutation();
+    const viewing = h.leases.at(-1)?.view.mock.calls.at(-1)?.[1];
+    expect(viewing(id, false)).toBe(seen);
+  },
+);
+
 it("releases the old channel and session on rerender and only observes the current lease", () => {
   const h = setup();
   vi.advanceTimersByTime(100);

@@ -257,3 +257,23 @@ export function projectThreadReplyItems(
 
   return { items, ownerOf, activityGroups };
 }
+
+/**
+ * Whether a reply people see is in a top-level unit below this reply's that is
+ * not mounted, so the rows on the page cannot tell that it is there.
+ */
+export function unmountedBelow(
+  { items, ownerOf }: ThreadProjection,
+  replies: readonly ChannelMessage[],
+  mounted: readonly { id: string }[],
+  id: string,
+): boolean {
+  const from = items.findIndex((item) => item.id === ownerOf.get(id));
+  if (from < 0) return false;
+  const missing = new Set(items.slice(from + 1).map((item) => item.id));
+  for (const row of mounted) missing.delete(row.id);
+  return replies.some(
+    (reply) =>
+      reply.audience !== "agents" && missing.has(ownerOf.get(reply.id) ?? ""),
+  );
+}

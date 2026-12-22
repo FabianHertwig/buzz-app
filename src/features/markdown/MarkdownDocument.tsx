@@ -29,6 +29,7 @@ import {
   CodeFence,
   flushOverflowChecks,
   observeTableOverflowBatched,
+  OverflowBatchContext,
 } from "./code-blocks";
 import type { Parent, Root } from "mdast";
 import {
@@ -346,8 +347,11 @@ export function MarkdownDocument({
   /** The remaining preview budget when rendering part of a document. */
   imageLimit?: number;
 }): ReactElement {
+  // A container that batches flushes once for all its documents: a flush per
+  // document lays the whole container out again for each one.
+  const batched = useContext(OverflowBatchContext);
   useLayoutEffect(() => {
-    flushOverflowChecks();
+    if (!batched) flushOverflowChecks();
   });
   const openLink = capabilities?.openLink;
   const session = capabilities?.session;
