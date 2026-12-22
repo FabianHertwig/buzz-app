@@ -4773,6 +4773,10 @@ export function createRelaySession(
         subthread?: boolean;
         /** A person reads this view: see createThreadView's `recover`. */
         reading?: boolean;
+        /** Whether to look up the viewer's latest message when it is not
+         * loaded, for a reply box that starts from it. Asked each time. See
+         * `ThreadSnapshot.earlierOwn`. */
+        latestOwn?: () => boolean;
         /** Project held history from local evidence without starting relay reads. */
         localOnly?: boolean;
       },
@@ -4862,6 +4866,8 @@ export function createRelaySession(
         messageId,
         relayAuthor: transport?.relayAuthor ?? "",
         signingAuthority: transport?.archiveAuthority,
+        viewer: transport?.viewer,
+        latestOwn: options?.latestOwn,
         agentOwner: profiles.queries.owner,
         reader: options?.exact ? targetReader : verified,
         targetReader,

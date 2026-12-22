@@ -173,6 +173,16 @@ export type Conversation = {
   registerComposerDefault(value: ComposerDefault): void;
   /** Composer defaults accept explicit sets and the latest-message source. */
   readonly composerRecipientSets?: true;
+  /** Where Buzz tells "the viewer never posted here" from "their latest message
+   * is not loaded", and looks that message up, for its own suggestions and the
+   * latest-message source. A failed lookup falls back to the loaded messages. A
+   * place left out may read the second as the first. */
+  readonly latestMessageLookup?: Readonly<{
+    /** Threads, and a reply's own thread opened as a branch. */
+    thread?: true;
+    channel?: true;
+    solo?: true;
+  }>;
   /** Publishes a message a send gate kept, as the same event the composer
    * would have sent, and resolves to its event id. It doesn't repeat the
    * composer's checks. Rejects when the session can't send it. */
@@ -345,6 +355,7 @@ export class ConversationService extends Service implements Conversation {
   private readonly threadBroadcastPolicyEntries;
   readonly composerDefaults;
   readonly composerRecipientSets = true as const;
+  readonly latestMessageLookup = { thread: true } as const;
   private readonly composerDefaultEntries;
   private readonly tabEntries;
   private readonly workspaceEntries;

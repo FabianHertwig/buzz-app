@@ -135,7 +135,7 @@ export function apply(ctx: Context) {
     ctx.conversation.registerComposerDefault({ id: "contacts", recipient: () => ["a".repeat(64)], subscribe: () => () => {} });
     ctx.conversation.registerComposerDefault({ id: "handoff", recipient: () => ({ source: "latest-message" }), subscribe: () => () => {} });
   }
-  if (ctx.conversation.workspaceSlots?.composerRecipientSets === true) {
+  if (ctx.conversation.workspaceSlots?.composerRecipientSets === true && ctx.conversation.latestMessageLookup?.thread === true) {
     const workspaceDefault: ComposerRecipientSet = { source: "latest-message" };
     void workspaceDefault;
   }

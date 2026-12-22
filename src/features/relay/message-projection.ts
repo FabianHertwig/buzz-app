@@ -46,17 +46,19 @@ export function applySortedRowDeltas(
   previous: readonly ChannelMessage[],
   changed: ReadonlyMap<string, RowDelta>,
   excludeId?: string,
+  excludeSecondId?: string,
 ): readonly ChannelMessage[] | undefined {
   let relevant = 0;
   for (const [id, delta] of changed) {
-    if (id === excludeId) continue;
+    if (id === excludeId || id === excludeSecondId) continue;
     if (delta.before !== delta.after) relevant++;
   }
   if (relevant === 0) return previous;
   if (relevant > INCREMENTAL_ROW_UPDATE_LIMIT) return undefined;
   const next = previous.slice();
   for (const [id, { before, after }] of changed) {
-    if (id === excludeId || before === after) continue;
+    if (id === excludeId || id === excludeSecondId || before === after)
+      continue;
     if (before && after && compareMessages(before, after) === 0) {
       const index = lowerBound(next, before);
       if (index < next.length && next[index]?.id === id) {

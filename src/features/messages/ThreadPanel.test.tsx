@@ -16,6 +16,7 @@ import { renderToString } from "react-dom/server";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ThreadPanel, type ThreadPanelProps } from "./ThreadPanel";
 import { setThreadTitlePresentation } from "./thread-title-preference";
+import { setRememberAgentsPreference } from "./mention-preferences";
 import { type SheetReveal, SheetRevealContext } from "./sheet-reveal";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import { selectNewestMessage } from "./message-selection";
@@ -387,8 +388,16 @@ it("allocates only after commit and disposes distinct owned views under StrictMo
   expect(h.thread).not.toHaveBeenCalled();
   h.render(true);
   expect(h.thread.mock.calls).toEqual([
-    ["channel", row.id, { exact: false, reading: true }],
-    ["channel", row.id, { exact: false, reading: true }],
+    [
+      "channel",
+      row.id,
+      { exact: false, reading: true, latestOwn: expect.any(Function) },
+    ],
+    [
+      "channel",
+      row.id,
+      { exact: false, reading: true, latestOwn: expect.any(Function) },
+    ],
   ]);
   expect(h.views[0]).not.toBe(h.views[1]);
   expect(h.views[0]?.dispose).toHaveBeenCalledOnce();
@@ -2433,6 +2442,40 @@ it.each([
     expect(composerSeed()).toBeNull();
   },
 );
+it("seeds from the viewer's latest message beyond the loaded replies, and no one until it is known", () => {
+  const h = messagesHarness();
+  h.snapshot.root = { ...row, authorId: viewer, mentions: ["d".repeat(64)] };
+  h.snapshot.replies = [{ ...row, id: "r9", createdAt: 9 }];
+  h.snapshot.canLoadMore = true;
+  h.snapshot.earlierOwn = "pending";
+  h.render();
+  expect(composerSeed()).toBeNull();
+  h.snapshot.earlierOwn = {
+    ...row,
+    id: "r2",
+    createdAt: 2,
+    authorId: viewer,
+    mentions: ["f".repeat(64)],
+  };
+  h.render();
+  expect(composerSeed()).toBe("f".repeat(64));
+  // Nothing on screen names that agent, so its profile is asked for here.
+  expect(h.ensure).toHaveBeenLastCalledWith(
+    expect.arrayContaining(["f".repeat(64)]),
+    "background",
+    { withStatuses: true },
+  );
+  // No reply of theirs, or no way to tell: the message they started the
+  // thread with is the latest one known.
+  for (const answer of ["none", "unknown"] as const) {
+    h.snapshot.earlierOwn = "pending";
+    h.render();
+    expect(composerSeed()).toBeNull();
+    h.snapshot.earlierOwn = answer;
+    h.render();
+    expect(composerSeed()).toBe("d".repeat(64));
+  }
+});
 it("passes no seed until the first page lands", () => {
   const h = messagesHarness();
   h.snapshot.status = "loading";
@@ -2871,6 +2914,7 @@ it("inline Inbox reveal opts into exact reader and composes origin action withou
   expect(h.thread).toHaveBeenCalledWith("channel", row.id, {
     exact: true,
     reading: true,
+    latestOwn: expect.any(Function),
   });
   const thread = screen.getByRole("complementary", { name: "Thread" });
   expect(
@@ -2907,8 +2951,15 @@ it("passes readiness through to thread composition, and gives a Solo thread none
   view.rerender(<ThreadPanel {...h.props} disabled={false} />);
   expect(composer).toHaveAttribute("data-disabled", "false");
   view.rerender(<ThreadPanel {...h.props} />);
+  // Only a panel with a reply box looks up whom it should address.
+  const looksUp = () => h.thread.mock.lastCall?.[2].latestOwn();
+  expect(looksUp()).toBe(true);
+  setRememberAgentsPreference(false);
+  expect(looksUp()).toBe(false);
+  setRememberAgentsPreference(true);
   // Solo agents answer at top level: its threads are read-only.
   view.rerender(<ThreadPanel {...h.props} soloConversation />);
+  expect(looksUp()).toBe(false);
   expect(
     screen.queryByRole("region", { name: "Composer" }),
   ).not.toBeInTheDocument();
@@ -2980,6 +3031,7 @@ it.each([
       ).toBeVisible();
     }
     expect(screen.queryByRole("region", { name: "Composer" })).toBeNull();
+    expect(h.thread.mock.lastCall?.[2].latestOwn()).toBe(false);
     expect(!!screen.queryByRole("button", { name: "Join" })).toBe(joinable);
     // With no reply box to take it, a focus request moves into the history.
     Object.assign(h.props, { focusRequest: 1 });
@@ -3371,6 +3423,7 @@ it("a retained reader reveals its exact selected message, again for each new req
   expect(h.thread).toHaveBeenCalledWith("channel", reply.id, {
     exact: true,
     reading: true,
+    latestOwn: expect.any(Function),
   });
   const revealedReply = () =>
     vi

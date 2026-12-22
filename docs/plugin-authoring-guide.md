@@ -1901,6 +1901,14 @@ It never searches earlier messages, uses another person's or agent's message, or
 uses a Solo chat's member or main-agent fallback. No message, no eligible tags,
 or history still loading means empty.
 
+In a long conversation the viewer's latest message may be older than the loaded
+messages. `ctx.conversation.latestMessageLookup` names the places where Buzz
+looks it up: with `thread: true`, a thread reply stays empty until the lookup
+ends, then follows that message while untouched. If the lookup fails, it follows
+the viewer's latest loaded message, or stays empty without one. Where `thread`,
+`channel` or `solo` is missing, empty can also mean the message is not loaded,
+so answer your own default there if empty would be wrong.
+
 Later history, membership and name evidence may update an untouched prefill,
 including the Solo toolbar. A follow-up left after sending can seed again when
 reopened. Typing, clearing, attachments, manual picks and saved drafts keep
