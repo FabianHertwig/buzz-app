@@ -681,6 +681,7 @@ export function createUnread({
   let resets = 0;
   function forget() {
     repaired.clear();
+    repairLimits.clear();
     resets++;
   }
   const known = new Set<string>();
@@ -3178,7 +3179,6 @@ export function createUnread({
     // A revoke/regrant must not revive a transaction accepted under the old access epoch.
     epoch++;
     forget();
-    repairLimits.clear();
     for (const channelId of channelReadGenerations.keys())
       if (!allowed(channelId)) channelReadGenerations.delete(channelId);
     for (const [key, lookup] of lookups)
@@ -3734,18 +3734,21 @@ export function createUnread({
               )
                 throw readError;
               limit = Math.floor(limit / 2);
+              repairLimits.set(key, limit);
             }
           }
           // An overflow, refresh or cache clear while this read was out
           // discarded what the mark stands for: an overflow waits for refresh,
           // a refresh or cache clear reads again.
           if (!current()) return;
-          if (limit < REPAIR_LIMIT) repairLimits.set(key, limit);
           // Before `accept`, whose listeners may read `messages()`.
-          const content = result.filter(contentKind);
           const cut =
-            result.length >= limit && content.length
-              ? Math.min(...content.map((event) => event.created_at))
+            result.length >= limit
+              ? Math.min(
+                  ...result
+                    .filter(contentKind)
+                    .map((event) => event.created_at),
+                )
               : undefined;
           for (const id of batch)
             if (cut === undefined) capped.delete(id);
@@ -5398,8 +5401,8 @@ export function createUnread({
     );
   }
   /** Reads events by id in relay-sized batches, splitting oversized responses
-   * on `RelayReadTooLarge` so later batches still make progress; false when a
-   * read fails or the engine closed or reset. */
+   * on `RelayReadTooLarge`; false when a read fails (including a single
+   * oversized id) or the engine closed or reset. */
   async function readIdsInBatches(
     ids: readonly string[],
     kinds: readonly number[],
@@ -5407,9 +5410,6 @@ export function createUnread({
     onBatch: (fetched: readonly RelayEvent[], batch: readonly string[]) => void,
   ): Promise<boolean> {
     const generation = epoch;
-    let batchSize = 500;
-    let largestOk = 0;
-    let split = false;
     const readChunk = async (chunk: readonly string[]): Promise<boolean> => {
       if (closed || generation !== epoch) return false;
       try {
@@ -5425,27 +5425,25 @@ export function createUnread({
           { signal: lookupSignal(), priority: "background" },
         );
         if (closed || generation !== epoch) return false;
-        largestOk = Math.max(largestOk, chunk.length);
         onBatch(fetched, chunk);
         return true;
       } catch (cause) {
-        if (closed || generation !== epoch) return false;
-        if (!(cause instanceof RelayReadTooLarge)) return false;
-        if (chunk.length <= 1) return true;
-        split = true;
+        if (
+          closed ||
+          generation !== epoch ||
+          !(cause instanceof RelayReadTooLarge) ||
+          chunk.length <= 1
+        )
+          return false;
         const mid = Math.ceil(chunk.length / 2);
-        if (!(await readChunk(chunk.slice(0, mid)))) return false;
-        return readChunk(chunk.slice(mid));
+        return (
+          (await readChunk(chunk.slice(0, mid))) &&
+          (await readChunk(chunk.slice(mid)))
+        );
       }
     };
-    for (let at = 0; at < ids.length; ) {
-      const batch = ids.slice(at, at + batchSize);
-      largestOk = 0;
-      split = false;
-      if (!(await readChunk(batch))) return false;
-      if (split) batchSize = Math.max(1, largestOk);
-      at += batch.length;
-    }
+    for (let at = 0; at < ids.length; at += 500)
+      if (!(await readChunk(ids.slice(at, at + 500)))) return false;
     return true;
   }
   type Retained = readonly Readonly<{ channelId: string; messageId: string }>[];
@@ -6355,7 +6353,8 @@ export function createUnread({
      * resumes from it instead of reading its snapshot again. */
     /** A repair is still owed: evidence (see `owing`) or read-state markers. */
     owed: () => requested && (owing || reads.owed()),
-    reconnect(covered = false) {
+    reconnect(covered = false, resetLimits = false) {
+      if (resetLimits) repairLimits.clear();
       if (requested)
         void (covered ? reads.resume() : reads.refresh()).then(() =>
           repair("background"),
@@ -6383,7 +6382,6 @@ export function createUnread({
       rootChannels.clear();
       inboxChannels.clear();
       forget();
-      repairLimits.clear();
       known.clear();
       capped.clear();
       narrowed.clear();
