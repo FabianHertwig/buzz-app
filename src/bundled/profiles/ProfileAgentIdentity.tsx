@@ -33,10 +33,10 @@ export function ProfileAgentIdentity({
   const target = profileTarget(owner);
   const row = (
     <>
-      <span className={styles.icon}>
+      <span className={styles.ownerAvatar}>
         <Avatar
           src={avatarMedia(profile?.picture, session.media)}
-          size="small"
+          size="fill"
           alt=""
           fallback={ownerName ?? name}
         />

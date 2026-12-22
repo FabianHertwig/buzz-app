@@ -53,6 +53,7 @@ export function ProfileCopyField({
       <Button
         size="compact"
         variant="ghost"
+        data-idle={(agentKey && !copied && !failed) || undefined}
         aria-label={copyLabel}
         title={hint}
         onClick={() => void copy(() => writeClipboardText(value))}

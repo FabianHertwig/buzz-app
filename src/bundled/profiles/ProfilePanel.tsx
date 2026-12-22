@@ -651,7 +651,14 @@ function ProfileDetails({
       value={npub}
       copyLabel="Copy npub"
     >
-      <code className={styles.keyValue} title={npub}>
+      <code
+        className={
+          displayAgent
+            ? `text-body-sm ${styles.agentKeyValue}`
+            : styles.keyValue
+        }
+        title={npub}
+      >
         {abbreviatedPublicKey(pubkey) ?? npub}
       </code>
     </ProfileCopyField>

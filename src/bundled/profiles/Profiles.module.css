@@ -12,6 +12,9 @@
 /* Over a conversation the profile is its sheet: no card of its own, and its
    colours run to the sheet's edges, under the sheet's header. Its tab keeps
    the card. */
+[data-details-sheet-surface][data-reader-only]:has(.root) {
+  background: var(--surface-panel);
+}
 [data-details-sheet-surface] .root {
   padding-top: 0;
 }
@@ -180,6 +183,12 @@
   .profileContents > [data-profile-hero] > * {
     transition: none;
   }
+}
+.agentKeyValue {
+  display: block;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-family: var(--font-sans);
 }
 .keyValue {
   display: block;

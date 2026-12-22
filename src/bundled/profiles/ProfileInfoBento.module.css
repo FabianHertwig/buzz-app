@@ -104,6 +104,19 @@
   padding-block-start: 0;
 }
 
+.ownerAvatar {
+  width: 1.75rem;
+  height: 1.75rem;
+  flex: none;
+  border-radius: var(--radius-pill);
+  margin-inline: calc(-1 * var(--space-half)) var(--space-1);
+}
+@media (hover: hover) and (pointer: fine) {
+  .keyRow:not(:hover, :focus-within) > button[data-idle] {
+    opacity: 0;
+  }
+}
+
 @container (max-width: 18rem) {
   .keyRow {
     display: grid;
