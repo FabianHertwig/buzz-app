@@ -4759,9 +4759,23 @@ export function createRelaySession(
               // The only local input: this device's edits of the message, and
               // its deletions of those edits, still pending now. One the relay
               // refused is shown by no other client.
+              // Edits and deletions this session already received, in an
+              // open thread or live: one that arrived during these reads
+              // must still count.
+              const retained = [
+                ...retainedThreadEvents(),
+                ...recent.entries().map(([, item]) => item.event),
+              ];
+              const received = retained.filter(
+                (event) =>
+                  event.kind === 40003 &&
+                  event.tags.some(
+                    ([name, value]) => name === "e" && value === original.id,
+                  ),
+              );
               const targets = new Set([
                 original.id,
-                ...edits.map((event) => event.id),
+                ...[...edits, ...received].map((event) => event.id),
               ]);
               const pending = local().flatMap(({ event, signed, refused }) =>
                 !refused && (event.kind === 40003 || event.kind === 5)
@@ -4785,11 +4799,25 @@ export function createRelaySession(
                     (event.kind === 5 || value === original.id),
                 ),
               );
+              received.push(
+                ...retained.filter(
+                  (event) =>
+                    (event.kind === 5 || event.kind === 9005) &&
+                    event.tags.some(
+                      ([name, value]) =>
+                        name === "e" && !!value && targets.has(value),
+                    ),
+                ),
+              );
               const events = [
                 ...new Map(
-                  [original, ...overlays, ...removals, ...unsent].map(
-                    (event) => [event.id, event],
-                  ),
+                  [
+                    original,
+                    ...overlays,
+                    ...removals,
+                    ...unsent,
+                    ...received,
+                  ].map((event) => [event.id, event]),
                 ).values(),
               ];
               const row = foldMessages(
@@ -4797,6 +4825,9 @@ export function createRelaySession(
                 transport.relayAuthor,
                 events,
                 {
+                  // A thread reply is a row too: sending it to the channel
+                  // reads its current state here.
+                  includeReplies: true,
                   signingAuthority: transport.archiveAuthority,
                   // Only this message's author matters, and its owner was
                   // verified for this read rather than peeked from a cache.
@@ -4808,6 +4839,32 @@ export function createRelaySession(
                 },
               ).find((item) => item.id === original.id);
               return row && { row, events };
+            }
+          : undefined,
+        transport
+          ? (filter) => {
+              const settings = {
+                signal: AbortSignal.any([
+                  lifetime.signal,
+                  AbortSignal.timeout(15_000),
+                ]),
+                fresh: true,
+                priority: "foreground",
+              } as const;
+              // A read can succeed over HTTP while the socket retries; only
+              // an unreachable relay while disconnected means offline. An HTTP
+              // status means something answered, so the user retries instead.
+              return finiteRead([filter], settings, (signal) =>
+                readVerified([filter], { ...settings, signal }),
+              ).catch((error) => {
+                if (
+                  liveSnapshot.status === "connected" ||
+                  readErrorKind(error) !== "unavailable" ||
+                  (error instanceof ReadError && error.status !== undefined)
+                )
+                  throw error;
+                return undefined;
+              });
             }
           : undefined,
       ),

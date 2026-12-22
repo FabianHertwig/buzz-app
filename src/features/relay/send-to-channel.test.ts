@@ -13,7 +13,7 @@ import {
 import { createOutbox } from "./outbox";
 import { foldMessages } from "./fold";
 import { keypair, message, signed } from "./testing";
-import type { EventData, RelayEvent } from "./events";
+import type { EventData, ReadFilter, RelayEvent } from "./events";
 
 const author = keypair();
 const other = keypair();
@@ -30,7 +30,7 @@ function setup(events: EventData[] = [root, reply], allowed = true) {
     sign: vi.fn(async (event) => signed(author, event)),
     publish: vi.fn(async (_event: RelayEvent) => {}),
   };
-  const { outbox } = createOutbox(author.pubkey, writer, {
+  const { outbox, observe } = createOutbox(author.pubkey, writer, {
     load: () => [],
     save: () => {},
   });
@@ -48,14 +48,14 @@ function setup(events: EventData[] = [root, reply], allowed = true) {
     }).find((row) => row.id === reply.id) ??
     foldMessages("channel", other.pubkey, [reply], { includeReplies: true })[0];
   assert.exists(row);
-  return { outbox, messages, row, writer };
+  return { outbox, messages, row, writer, observe };
 }
 it("signs a fresh top-level message and folds its provenance, emoji, attachment and mention display", async () => {
   const { messages, row, outbox, writer } = setup();
   await outbox.ready();
   const currentRoot = foldMessages("channel", other.pubkey, [root])[0];
   assert.exists(currentRoot);
-  messages.sendToChannel(row, {
+  await messages.sendToChannel(row, {
     ...currentRoot,
     content: "<!-- private draft -->",
   });
@@ -92,7 +92,7 @@ it("keeps a tagged team whole without notifying its members again", async () => 
     includeReplies: true,
   }).find(({ id }) => id === tagged.id);
   assert.exists(row);
-  messages.sendToChannel(row);
+  await messages.sendToChannel(row);
   const event = outbox.snapshot()[0]?.event;
   assert.exists(event);
   expect(event.tags.some(([name]) => name === "p")).toBe(false);
@@ -112,7 +112,7 @@ it("keeps a tagged team whole without notifying its members again", async () => 
   );
   expect(members.some((key) => namedWithoutNotifying(shared, key))).toBe(false);
 });
-it("copies the edited body and edited attachment provenance", () => {
+it("copies the edited body and edited attachment provenance", async () => {
   const edit = signed(author, {
     kind: 40003,
     created_at: 3,
@@ -124,7 +124,7 @@ it("copies the edited body and edited attachment provenance", () => {
     ],
   });
   const { messages, row, outbox } = setup([root, reply, edit]);
-  messages.sendToChannel(row);
+  await messages.sendToChannel(row);
   const event = outbox.snapshot()[0]?.event;
   assert.exists(event);
   expect(event.content).toBe("Edited reply");
@@ -134,7 +134,7 @@ it("copies the edited body and edited attachment provenance", () => {
   );
   expect(event.tags.some(([name]) => name === "p")).toBe(false);
 });
-it("rejects third-party authors, pending messages, mismatched destinations and unavailable membership", () => {
+it("rejects third-party authors, pending messages, mismatched destinations and unavailable membership", async () => {
   const { messages, row, outbox } = setup();
   for (const invalid of [
     { ...row, authorId: other.pubkey },
@@ -142,12 +142,14 @@ it("rejects third-party authors, pending messages, mismatched destinations and u
     { ...row, channelId: "elsewhere" },
     { ...row, threadRootId: "a".repeat(64) },
   ]) {
-    expect(() => messages.sendToChannel(invalid)).toThrow();
+    await expect(messages.sendToChannel(invalid)).rejects.toThrow();
   }
-  expect(() => setup([root, reply], false).messages.sendToChannel(row)).toThrow(
-    /write access/,
+  await expect(
+    setup([root, reply], false).messages.sendToChannel(row),
+  ).rejects.toThrow(/write access/);
+  await expect(setup([root]).messages.sendToChannel(row)).rejects.toThrow(
+    /Load/,
   );
-  expect(() => setup([root]).messages.sendToChannel(row)).toThrow(/Load/);
   expect(outbox.snapshot()).toHaveLength(0);
 });
 it("ignores malformed provenance on received messages", () => {
@@ -159,17 +161,17 @@ it("ignores malformed provenance on received messages", () => {
   ).toBeUndefined();
 });
 
-it("rejects a loaded reply authored by someone else even when the caller changes the displayed author", () => {
+it("rejects a loaded reply authored by someone else even when the caller changes the displayed author", async () => {
   const foreign = message(other, "channel", "Other reply", 3, [
     ["e", root.id, "", "reply"],
   ]);
   const { messages, row, outbox } = setup([root, reply, foreign]);
-  expect(() => messages.sendToChannel({ ...row, id: foreign.id })).toThrow(
-    /Only your own/,
-  );
+  await expect(
+    messages.sendToChannel({ ...row, id: foreign.id }),
+  ).rejects.toThrow(/Only your own/);
   expect(outbox.snapshot()).toHaveLength(0);
 });
-it("preserves attachment-only replies", () => {
+it("preserves attachment-only replies", async () => {
   const image = message(author, "channel", "", 3, [
     ["e", root.id, "", "reply"],
     ["imeta", "url https://example.com/photo.png", "m image/png"],
@@ -179,7 +181,7 @@ it("preserves attachment-only replies", () => {
     includeReplies: true,
   })[0];
   assert.exists(row);
-  messages.sendToChannel(row);
+  await messages.sendToChannel(row);
   const event = outbox.snapshot()[0]?.event;
   assert.exists(event);
   expect(event.content).toBe("https://example.com/photo.png");
@@ -188,11 +190,11 @@ it("preserves attachment-only replies", () => {
   ).toEqual(row.attachments);
 });
 
-it("shares a compact excerpt from the reconciled root, omitting spoilers and markup", () => {
+it("shares a compact excerpt from the reconciled root, omitting spoilers and markup", async () => {
   const { messages, row, outbox } = setup();
   const currentRoot = foldMessages("channel", other.pubkey, [root])[0];
   assert.exists(currentRoot);
-  messages.sendToChannel(row, {
+  await messages.sendToChannel(row, {
     ...currentRoot,
     content:
       "**Updated** <!-- private draft --> [layout](https://example.org) [map][route] ![Image](https://example.org/map.png) ||secret |<!-- -->| hidden|| https://example.org/bare\n\n" +
@@ -228,20 +230,20 @@ it.each([
     '```\n[example]: https://example.org "visible title"\n[^note]: visible code\n```',
     '[example]: "visible title" [^note]: visible code',
   ],
-])("shares only the visible root prose in %s", (content, excerpt) => {
+])("shares only the visible root prose in %s", async (content, excerpt) => {
   const { messages, row, outbox } = setup();
   const currentRoot = foldMessages("channel", other.pubkey, [root])[0];
   assert.exists(currentRoot);
-  messages.sendToChannel(row, { ...currentRoot, content });
+  await messages.sendToChannel(row, { ...currentRoot, content });
   expect(outbox.snapshot()[0]?.event.tags).toContainEqual([
     "buzz:sent-from-thread",
     root.id,
     ...(excerpt ? [excerpt] : []),
   ]);
 });
-it("omits the excerpt when the supplied root belongs to another conversation", () => {
+it("omits the excerpt when the supplied root belongs to another conversation", async () => {
   const { messages, row, outbox } = setup();
-  messages.sendToChannel(row, {
+  await messages.sendToChannel(row, {
     ...row,
     id: root.id,
     channelId: "elsewhere",
@@ -253,7 +255,7 @@ it("omits the excerpt when the supplied root belongs to another conversation", (
   ]);
 });
 
-it("does not restore display-only mention bindings when sharing an edited reply", () => {
+it("does not restore display-only mention bindings when sharing an edited reply", async () => {
   const original = message(author, "channel", "Hello @Other", 2, [
     ["e", root.id, "", "reply"],
     ["mention", other.pubkey],
@@ -278,7 +280,7 @@ it("does not restore display-only mention bindings when sharing an edited reply"
   expect(profileMentionParts(row, profiles)).toEqual([
     { text: "Edited @Other" },
   ]);
-  messages.sendToChannel(row);
+  await messages.sendToChannel(row);
   const event = outbox.snapshot()[0]?.event;
   assert.exists(event);
   const shared = foldMessages("channel", other.pubkey, [event])[0];
@@ -317,7 +319,7 @@ it("shares a relay-attributed reply with edited media only under explicit signin
   }).find((item) => item.id === attributed.id);
   assert.exists(row);
   expect(row.authorId).toBe(author.pubkey);
-  expect(() => messages.sendToChannel(row)).toThrow(/Only your own/);
+  await expect(messages.sendToChannel(row)).rejects.toThrow(/Only your own/);
   const trusted = createMessages(
     outbox,
     author.pubkey,
@@ -329,7 +331,7 @@ it("shares a relay-attributed reply with edited media only under explicit signin
     undefined,
     other.pubkey,
   );
-  trusted.sendToChannel(row);
+  await trusted.sendToChannel(row);
   await outbox.ready();
   const sent = outbox.snapshot()[0]?.event;
   assert.exists(sent);
@@ -340,6 +342,152 @@ it("shares a relay-attributed reply with edited media only under explicit signin
   ).toBe(false);
 });
 
+/** The relay's newest events matching a filter's time range. */
+const relay = (events: EventData[]) => async (filter: ReadFilter) =>
+  events
+    .filter(
+      (event) =>
+        event.created_at >= (filter.since ?? 0) &&
+        event.created_at <= (filter.until ?? Infinity),
+    )
+    .sort((a, b) => b.created_at - a.created_at)
+    .slice(0, filter.limit);
+/** A session that loaded only the thread, seeing copies it sends itself. */
+function coldClient(
+  outbox: ReturnType<typeof setup>["outbox"],
+  readRelay: Parameters<typeof createMessages>[15],
+  current?: Parameters<typeof createMessages>[14],
+) {
+  return createMessages(
+    outbox,
+    author.pubkey,
+    (id) => [root, reply].find((event) => event.id === id),
+    () => [],
+    () => {},
+    () => true,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (id) =>
+      outbox
+        .snapshot()
+        .map((item) => item.event)
+        .filter((event) =>
+          event.tags.some(([n, v]) => n === "buzz:copy-of" && v === id),
+        ),
+    undefined,
+    undefined,
+    current,
+    readRelay,
+  );
+}
+it("sends once when the same reply is sent twice while the relay is asked", async () => {
+  const { outbox, row } = setup();
+  await outbox.ready();
+  let answer: (events: EventData[]) => void = () => {};
+  const asked = new Promise<EventData[]>((resolve) => {
+    answer = resolve;
+  });
+  const cold = coldClient(outbox, () => asked);
+  const sends = [cold.sendToChannel(row), cold.sendToChannel(row)];
+  answer([]);
+  const results = await Promise.allSettled(sends);
+  expect(results.map((result) => result.status).sort()).toEqual([
+    "fulfilled",
+    "rejected",
+  ]);
+  expect(outbox.snapshot()).toHaveLength(1);
+});
+it("does not send a reply deleted while the relay is asked", async () => {
+  const { outbox, row, writer, observe } = setup();
+  await outbox.ready();
+  let answer: (events: EventData[]) => void = () => {};
+  const asked = new Promise<EventData[]>((resolve) => {
+    answer = resolve;
+  });
+  const cold = coldClient(outbox, () => asked);
+  const send = cold.sendToChannel(row);
+  cold.remove([reply.id]);
+  await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
+  const deletion = writer.publish.mock.calls[0]?.[0];
+  assert.exists(deletion);
+  observe([deletion]);
+  expect(outbox.snapshot()).toHaveLength(0);
+  answer([]);
+  await expect(send).rejects.toThrow(/changed/);
+  expect(writer.publish).toHaveBeenCalledOnce();
+  expect(outbox.snapshot()).toHaveLength(0);
+});
+it("does not send a reply deleted or edited on another device while the relay is asked", async () => {
+  const { outbox, row } = setup();
+  await outbox.ready();
+  const edited = { ...row, editId: "f".repeat(64) };
+  for (const [current, error] of [
+    [undefined, /deleted/],
+    [{ row: edited, events: [] }, /changed/],
+  ] as const) {
+    const cold = coldClient(outbox, relay([]), async () => current);
+    await expect(cold.sendToChannel(row)).rejects.toThrow(error);
+  }
+  expect(outbox.snapshot()).toHaveLength(0);
+  await coldClient(outbox, relay([]), async () => ({
+    row,
+    events: [],
+  })).sendToChannel(row);
+  expect(outbox.snapshot().map((item) => item.event.kind)).toEqual([9]);
+});
+it("reads the reply's state after the copy lookup, so a deletion between pages cancels", async () => {
+  const { outbox, row } = setup();
+  await outbox.ready();
+  const full = Array.from({ length: 500 }, (_, index) =>
+    message(author, "channel", `Post ${index}`, 1000 + index),
+  );
+  let deleted = false;
+  let reads = 0;
+  const cold = coldClient(
+    outbox,
+    async (filter) => {
+      if (reads++) deleted = true;
+      return relay(full)(filter);
+    },
+    async () => (deleted ? undefined : { row, events: [] }),
+  );
+  await expect(cold.sendToChannel(row)).rejects.toThrow(/deleted/);
+  expect(outbox.snapshot()).toHaveLength(0);
+});
+it("asks for a retry when an online check fails, and queues offline", async () => {
+  const { outbox, row } = setup();
+  await outbox.ready();
+  const full = Array.from({ length: 500 }, (_, index) =>
+    message(author, "channel", `Post ${index}`, 1000 + index),
+  );
+  let reads = 0;
+  const partial = coldClient(outbox, async (filter) => {
+    if (reads++) throw new Error("timed out");
+    return relay(full)(filter);
+  });
+  const found = async () => ({ row, events: [] });
+  const failed = [
+    partial,
+    coldClient(
+      outbox,
+      async () => {
+        throw new Error("timed out");
+      },
+      found,
+    ),
+    coldClient(outbox, relay([]), async () => {
+      throw new Error("timed out");
+    }),
+  ];
+  for (const client of failed)
+    await expect(client.sendToChannel(row)).rejects.toThrow(/Try again/);
+  expect(outbox.snapshot()).toHaveLength(0);
+  await coldClient(outbox, async () => undefined, found).sendToChannel(row);
+  expect(outbox.snapshot().map((item) => item.event.kind)).toEqual([9]);
+});
 function linkedSetup() {
   const { messages: base, row, outbox } = setup();
   const copies: EventData[] = [];
@@ -361,10 +509,10 @@ function linkedSetup() {
         event.tags.some(([n, v]) => n === "buzz:copy-of" && v === id),
       ),
   );
-  void base;
-  const send = () => {
+  // `base` never sees the copies, as a client predating the duplicate guard.
+  const send = async () => {
     const before = outbox.snapshot().length;
-    messages.sendToChannel(row);
+    await base.sendToChannel(row);
     const event = outbox.snapshot()[before]?.event;
     assert.exists(event);
     // Distinct ids: nudge created_at so two sends differ.
@@ -382,13 +530,57 @@ function linkedSetup() {
         event.tags.filter(([n]) => n === "e").map(([, id]) => id),
       )
       .sort();
-  return { messages, outbox, send, targets, copies };
+  return { messages, outbox, send, targets, copies, row };
 }
+it("refuses to send a reply that is already in the channel", async () => {
+  const { messages, outbox, send, row, copies } = linkedSetup();
+  await outbox.ready();
+  expect(messages.inChannel(reply.id)).toBe(false);
+  await send();
+  expect(messages.inChannel(reply.id)).toBe(true);
+  const before = outbox.snapshot().length;
+  await expect(messages.sendToChannel(row)).rejects.toThrow(
+    /already in the channel/,
+  );
+  // A fresh session holds no copy, but the relay does, behind more than a
+  // page of newer posts and stamped before the reply by a slower clock.
+  const copy = copies[0];
+  assert.exists(copy);
+  const early = message(author, "channel", copy.content, reply.created_at - 1, [
+    ["buzz:copy-of", reply.id],
+  ]);
+  const newer = Array.from({ length: 501 }, (_, index) =>
+    message(author, "channel", `Post ${index}`, copy.created_at + 1 + index),
+  );
+  const fresh = setup();
+  await fresh.outbox.ready();
+  const cold = coldClient(fresh.outbox, relay([early, ...newer]));
+  expect(cold.inChannel(reply.id)).toBe(false);
+  await expect(cold.sendToChannel(row)).rejects.toThrow(
+    /already in the channel/,
+  );
+  expect(fresh.outbox.snapshot()).toHaveLength(0);
+  expect(outbox.snapshot()).toHaveLength(before);
+  const broadcast = message(author, "channel", "Also here", 3, [
+    ["e", root.id, "", "reply"],
+    ["broadcast", "1"],
+  ]);
+  const also = setup([root, broadcast]);
+  const shared = foldMessages("channel", other.pubkey, [broadcast], {
+    includeReplies: true,
+  })[0];
+  assert.exists(shared);
+  expect(also.messages.inChannel(broadcast.id)).toBe(true);
+  await expect(also.messages.sendToChannel(shared)).rejects.toThrow(
+    /already in the channel/,
+  );
+  expect(also.outbox.snapshot()).toHaveLength(0);
+});
 it("editing the reply or one of two copies also updates the others", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();
   await outbox.ready();
-  send();
-  send();
+  await send();
+  await send();
   const [a, b] = copies;
   assert.exists(a);
   assert.exists(b);
@@ -402,8 +594,8 @@ it("editing the reply or one of two copies also updates the others", async () =>
 it("deleting the reply or either copy removes every linked copy", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();
   await outbox.ready();
-  send();
-  send();
+  await send();
+  await send();
   const [a, b] = copies;
   assert.exists(a);
   assert.exists(b);
@@ -504,7 +696,7 @@ it("only the host's own send carries its chips, not a send an outbox subscriber 
 it("deletes a reply and its channel copy with one target per deletion", async () => {
   const { messages, outbox, send } = linkedSetup();
   await outbox.ready();
-  const copy = send();
+  const copy = await send();
   const before = outbox.snapshot().length;
   messages.remove([reply.id]);
   expect(
@@ -523,7 +715,7 @@ it("deletes a reply and its channel copy with one target per deletion", async ()
 it("still deletes the other copies when one deletion fails, then reports it", async () => {
   const { outbox, copies, send } = linkedSetup();
   await outbox.ready();
-  send();
+  await send();
   const events = [root, reply, ...copies];
   const sent: string[] = [];
   const messages = createMessages(

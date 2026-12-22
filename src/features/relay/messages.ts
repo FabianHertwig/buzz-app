@@ -23,7 +23,7 @@ import { isThreadContent, threadReference } from "./thread-reference";
 import { threadExcerpt } from "../markdown/plain-text";
 import { reactionTarget as reactionTargetId } from "./reaction-target";
 import { safeMessageUrl } from "./message-content";
-import type { EventData } from "./events";
+import type { EventData, ReadFilter } from "./events";
 import type { Outbox, OutboxRecovery, OutgoingEvent } from "./outbox";
 import { signedMessageTokenTags } from "../messages/message-tokens";
 import { canClaimThreadTitle } from "../messages/thread-title-line";
@@ -103,6 +103,9 @@ export function createMessages(
   ) => Promise<
     { row: ChannelMessage; events: readonly EventData[] } | undefined
   >,
+  /** Reads relay-held events, which the loaded ones may not include.
+   * Resolves undefined when the relay is unreachable while disconnected. */
+  readRelay?: (filter: ReadFilter) => Promise<readonly EventData[] | undefined>,
 ) {
   const writer = (
     kind: number,
@@ -248,6 +251,53 @@ export function createMessages(
         other.tags.some(([name, value]) => name === "h" && value === channelId),
     );
   };
+  /** A reply sent with Also send to channel, or with a copy there. */
+  const inChannel = (reply: EventData) =>
+    reply.tags.some(([name, value]) => name === "broadcast" && value === "1") ||
+    linkedCopies(reply, reply.tags.find(([name]) => name === "h")?.[1] ?? "")
+      .length > 0;
+  /** Whether the relay holds a copy of `reply`. It can't filter by
+   * `buzz:copy-of`, so this pages back through the viewer's messages in the
+   * channel since the reply. The relay accepts a timestamp at most 15 minutes
+   * off its clock, so a copy from a slower clock is at most 30 minutes older.
+   * Undefined when it can't ask: offline, the send queues as it always has.
+   * An online check that fails asks for a retry. */
+  const checkFailed = "Couldn't check the channel for this reply. Try again.";
+  const relayHoldsCopy = async (reply: EventData, channelId: string) => {
+    if (!readRelay || !viewer) return undefined;
+    const limit = 500;
+    let until: number | undefined;
+    for (;;) {
+      const page = await readRelay({
+        kinds: [9],
+        authors: [viewer],
+        "#h": [channelId],
+        since: reply.created_at - 2 * 15 * 60,
+        ...(until === undefined ? {} : { until }),
+        limit,
+        consistency: "strong",
+      }).catch(() => {
+        throw new Error(checkFailed);
+      });
+      if (!page && until === undefined) return undefined;
+      if (!page) throw new Error(checkFailed);
+      if (
+        page.some((event) =>
+          event.tags.some(
+            ([name, value]) => name === "buzz:copy-of" && value === reply.id,
+          ),
+        )
+      )
+        return true;
+      const oldest = Math.min(...page.map((event) => event.created_at));
+      if (page.length < limit || oldest === until) return false;
+      until = oldest;
+    }
+  };
+  /** How many edits and deletions of each message this session has queued,
+   * kept after the relay confirms them. */
+  const changed = new Map<string, number>();
+  const change = (id: string) => changed.set(id, (changed.get(id) ?? 0) + 1);
   const edit = (
     messageId: string,
     content: string,
@@ -287,8 +337,12 @@ export function createMessages(
           !attachmentSource.tags.some(([name]) => name === "imeta")))
     )
       throw new Error("Reload the message before editing its attachments.");
-    const sendEdit = (targetId: string) =>
-      writer(40003, channelId, ownerEdit ? authorization : undefined).send({
+    const sendEdit = (targetId: string) => {
+      const id = writer(
+        40003,
+        channelId,
+        ownerEdit ? authorization : undefined,
+      ).send({
         kind: 40003,
         content: text(content),
         tags: [
@@ -298,6 +352,9 @@ export function createMessages(
           ...emojiTags(content),
         ],
       });
+      change(targetId);
+      return id;
+    };
     const id = sendEdit(messageId);
     // A sent-to-channel copy and its thread reply are one message to the author:
     // mirror the edit onto the counterpart. Best effort; the primary edit stands.
@@ -366,17 +423,17 @@ export function createMessages(
     const failures: unknown[] = [];
     const operations = targets.flatMap((event) => {
       try {
-        return [
-          queue.send({
-            kind: 5,
-            content: "",
-            tags: [
-              ["h", channelId],
-              ["e", event.id],
-              ["k", String(event.kind)],
-            ],
-          }),
-        ];
+        const id = queue.send({
+          kind: 5,
+          content: "",
+          tags: [
+            ["h", channelId],
+            ["e", event.id],
+            ["k", String(event.kind)],
+          ],
+        });
+        change(event.id);
+        return [id];
       } catch (cause) {
         failures.push(cause);
         return [];
@@ -745,8 +802,13 @@ export function createMessages(
       }
       return writer(9, channelId).send(event, ...(recovery ? [recovery] : []));
     },
+    /** Whether this reply already shows in its channel, so sending it again would duplicate it. */
+    inChannel(id: string) {
+      const reply = find(id);
+      return !!reply && inChannel(reply);
+    },
     /** Copy an authored reply as a fresh top-level event, preserving its displayed semantics. */
-    sendToChannel(row: ChannelMessage, root?: ChannelMessage) {
+    async sendToChannel(row: ChannelMessage, root?: ChannelMessage) {
       const original = find(row.id);
       const thread = original && threadReference(original);
       if (original?.kind !== 9 || !thread)
@@ -763,6 +825,8 @@ export function createMessages(
         throw new Error(
           "Reload the thread reply before sending it to the channel",
         );
+      if (inChannel(original))
+        throw new Error("This reply is already in the channel");
       const attachmentSource = find(row.attachmentSourceId ?? row.id);
       if (
         !attachmentSource ||
@@ -786,6 +850,32 @@ export function createMessages(
           ? threadExcerpt(root.content)
           : undefined;
       const content = row.sourceContent ?? row.content;
+      const before = changed.get(original.id);
+      const held = await relayHoldsCopy(original, channelId);
+      // The reply as the relay holds it after that lookup, with this device's
+      // pending changes. Online only, like the lookup.
+      const current =
+        held === undefined || !currentMessage
+          ? undefined
+          : {
+              found: await verifiedOwner(row.authorId)
+                .then((owner) => currentMessage(original, owner))
+                .catch(() => {
+                  throw new Error(checkFailed);
+                }),
+            };
+      // A send of this reply made while the relay answered is a local copy by now.
+      if (held || inChannel(original))
+        throw new Error("This reply is already in the channel");
+      // A deletion removes only the copies that exist, and an edit reaches
+      // only those, so one made while the relay answered cancels the send:
+      // from any device per the relay, or offline, from this session.
+      if (current && !current.found) throw new Error("This reply was deleted");
+      if (
+        (current && current.found?.row.editId !== row.editId) ||
+        changed.get(original.id) !== before
+      )
+        throw new Error("The reply changed. Send it to the channel again.");
       return writer(9, channelId).send({
         kind: 9,
         content: text(

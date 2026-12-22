@@ -2869,7 +2869,7 @@ it.each(["peer", "own"] as const)(
         subscribeList: () => () => {},
         window: () => ({ rows: [row] }),
       },
-      messages: { report: vi.fn(async () => {}) },
+      messages: { report: vi.fn(async () => {}), inChannel: () => false },
       profiles: { subscribe: () => () => {}, event: () => undefined },
       read: async () => [],
       subscribeLive: () => () => {},
@@ -4689,7 +4689,15 @@ it("opens the exact source thread from a shared message", () => {
   }
 });
 
-it.each(["own", "other", "root", "pending", "archived", "read-only"])(
+it.each([
+  "own",
+  "other",
+  "root",
+  "pending",
+  "archived",
+  "read-only",
+  "in-channel",
+])(
   "offers Send to channel only for a writable authored reply: %s",
   async (scenario) => {
     const snapshot = {
@@ -4702,12 +4710,15 @@ it.each(["own", "other", "root", "pending", "archived", "read-only"])(
       ],
       status: "ready",
     };
-    const send = vi.fn();
+    let inChannel = scenario === "in-channel";
+    const send = vi.fn(() => {
+      inChannel = true;
+    });
     const getThreadRoot = vi.fn(() => row);
     const session = {
       viewer: row.authorId,
       channels: { list: () => snapshot, subscribeList: () => () => {} },
-      messages: { sendToChannel: send },
+      messages: { sendToChannel: send, inChannel: () => inChannel },
       outbox: { supports: () => true },
       read: async () => [],
       subscribeLive: () => () => {},
@@ -4753,6 +4764,15 @@ it.each(["own", "other", "root", "pending", "archived", "read-only"])(
         fireEvent.click(item);
         expect(getThreadRoot).toHaveBeenCalledOnce();
         expect(send).toHaveBeenCalledWith(reply, row);
+        // The row has not rendered since; its reopened menu still knows.
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        fireEvent.click(
+          screen.getByRole("button", { name: "More message actions" }),
+        );
+        await screen.findByRole("menu");
+        expect(
+          screen.queryByRole("menuitem", { name: "Send to channel" }),
+        ).toBeNull();
       }
     } finally {
       cleanup();
