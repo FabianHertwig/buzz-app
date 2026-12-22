@@ -10,6 +10,7 @@ import {
   SchematicScene,
 } from "../../shared/design-system/ui/Schematic";
 import { Tour } from "../../shared/design-system/ui/Tour";
+import { hasOpenSuggestion } from "../../shared/design-system/overlayLayer";
 import { useTourTurn } from "../tours/react";
 import { unwrapService, useSteadyService } from "../../plugins/steady-service";
 import { SETTLE_MS, type Tours } from "../tours/service";
@@ -87,11 +88,14 @@ export function ClearKeepsAgentsTour({
     return () => clearTimeout(timer);
   }, [state, clears]);
   const turn = useTourTurn(tours, clearKeepsAgentsTourKey, owns) && owns;
-  useEffect(() => {
-    if (turn) setState("shown");
-  }, [turn]);
+  const asked = turn && state === "asking";
+  // Never over a list being picked from, such as mentions: that clear's turn
+  // is let go, and a later clear asks again.
+  useLayoutEffect(() => {
+    if (asked) setState(hasOpenSuggestion(document) ? "idle" : "shown");
+  }, [asked]);
   const roomy = useRoomForPicture(anchor, turn);
-  if (!turn || !anchor) return null;
+  if (!turn || state !== "shown" || !anchor) return null;
   return (
     <Tour
       open

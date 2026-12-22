@@ -49,7 +49,8 @@ const both = (main: number | null, thread: number) => (
   </>
 );
 const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
-const cards = () => screen.queryAllByText("Your agents stay tagged").length;
+const cards = () =>
+  screen.queryAllByRole("heading", { name: "Your agents stay tagged" }).length;
 
 it("shows on one composer at a time, and a clear in another doesn't move or hide it", async () => {
   const view = render(both(0, 0));
@@ -66,6 +67,23 @@ it("shows on one composer at a time, and a clear in another doesn't move or hide
   expect(cards()).toBe(0);
   view.rerender(both(null, 2));
   await pass(0);
+  expect(cards()).toBe(1);
+});
+
+it("never opens over an open mention list, and waits for a later clear", async () => {
+  const view = render(both(0, 0));
+  const list = document.createElement("div");
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-label", "Mention suggestions");
+  document.body.append(list);
+  view.rerender(both(1, 0));
+  await pass(SETTLE_MS * 2);
+  expect(cards()).toBe(0);
+  list.remove();
+  await pass(SETTLE_MS * 2);
+  expect(cards()).toBe(0);
+  view.rerender(both(2, 0));
+  await pass(SETTLE_MS);
   expect(cards()).toBe(1);
 });
 

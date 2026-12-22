@@ -24021,7 +24021,8 @@ describe("the card about clearing keeping agents", () => {
   };
   const clear = (h: ReturnType<typeof mount>) =>
     h.user.keyboard("{Control>}a{/Control}{Backspace}");
-  const card = () => screen.queryByText("Your agents stay tagged");
+  const card = () =>
+    screen.queryByRole("heading", { name: "Your agents stay tagged" });
 
   it("shows once a clear keeps an agent, and Keep it leaves the new way on", async () => {
     const t = fakeTours();
@@ -24115,6 +24116,36 @@ describe("the card about clearing keeping agents", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
     await screen.findByText("Your agents stay tagged again.");
     expect(h.input().value.replace(/\s+/g, " ")).toBe("@Honey typed since");
+  });
+
+  it.each([
+    ["Keep it", "@Honey "],
+    ["Use the old way", ""],
+    ["Close", "@Honey "],
+    ["Escape", "@Honey "],
+  ])("typing carries on in the message after %s", async (answer, left) => {
+    const h = mountWith(fakeTours().tours);
+    await clear(h);
+    if (answer === "Escape") {
+      act(() => screen.getByRole("button", { name: "Keep it" }).focus());
+      await h.user.keyboard("{Escape}");
+    } else await h.user.click(screen.getByRole("button", { name: answer }));
+    expect(card()).toBeNull();
+    expect(h.input()).toHaveFocus();
+    expect(h.input().value.trim()).toBe(left.trim());
+  });
+
+  it("keeps the caret where it was through the old way and its Undo", async () => {
+    const h = mountWith(fakeTours().tours);
+    await clear(h);
+    act(() => h.commands().insertText("new words"));
+    act(() => h.input().setSelectionRange(10, 10));
+    await h.user.click(screen.getByRole("button", { name: "Use the old way" }));
+    expect(h.input()).toHaveFocus();
+    expect(h.input().selectionStart).toBe(10);
+    await h.user.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(h.input()).toHaveFocus();
+    expect(h.input().selectionStart).toBe(10);
   });
 
   const undo = async () => {

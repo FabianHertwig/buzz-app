@@ -1,5 +1,6 @@
 import type { PopoverRoot as BasePopoverRoot } from "@base-ui/react/popover";
 import {
+  useEffect,
   useId,
   useRef,
   useState,
@@ -26,6 +27,30 @@ export type TourPage = {
    * there's no room for a picture. */
   visual?: ReactNode;
 };
+
+/** How long the announcement's live region is there, empty, before its words
+ * go in: screen readers speak only changes to a region they already know. */
+const ANNOUNCE_MS = 150;
+
+/** Speaks a page that opens as a choice, once. It takes no focus and has no
+ * page change to be heard through, so nothing else would mention it. */
+function OpeningAnnouncement({ page }: { page: TourPage }) {
+  const [spoken, setSpoken] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSpoken(true), ANNOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return (
+    <div className="sr-only" role="status" aria-atomic="true">
+      {spoken && (
+        <>
+          <p>{page.title}</p>
+          {page.description != null && <div>{page.description}</div>}
+        </>
+      )}
+    </div>
+  );
+}
 
 type TourProps = {
   open: boolean;
@@ -171,6 +196,7 @@ export function Tour({
           <span id={labelId} className="sr-only">
             {label}
           </span>
+          {choice && pages.length === 1 && <OpeningAnnouncement page={page} />}
           {page.visual != null && (
             <div
               className="buzz-tour-stage"
@@ -212,7 +238,8 @@ export function Tour({
             />
           </span>
           {/* The page change is announced through the title and step count.
-              The question takes focus instead, which reads it once. */}
+              A question reached by Next takes focus instead, which reads it
+              once; one that is the only page is announced as it opens. */}
           <div
             ref={choice ? forward : undefined}
             className="buzz-tour-copy"

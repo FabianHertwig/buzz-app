@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { afterEach, expect, test, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { behindActiveOverlay } from "../overlayLayer";
 import { Tour, type TourPage } from "./Tour";
@@ -112,4 +112,57 @@ test("a one-page choice offers only its two answers, with or without a picture",
   expect(dismiss).toHaveBeenCalledWith("declined");
   await user.click(screen.getByRole("button", { name: "Keep it" }));
   expect(dismiss).toHaveBeenLastCalledWith("finished");
+});
+
+test("a one-page choice is announced once it opens, without taking focus", async () => {
+  vi.useFakeTimers();
+  try {
+    const anchor = document.createElement("aside");
+    document.body.append(anchor);
+    const only = { id: "only", title: "A change", description: "Why." };
+    const tour = (page: TourPage) => (
+      <Tour
+        open
+        label="What’s new"
+        pages={[page]}
+        anchor={anchor}
+        declineLabel="Use the old way"
+        onDismiss={() => {}}
+      />
+    );
+    const view = render(tour(only));
+    const region = screen.getByRole("status");
+    // There first, empty: a region that arrives with its words may go unheard.
+    expect(region).toBeEmptyDOMElement();
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region).toHaveTextContent("A changeWhy.");
+    expect(document.body).toHaveFocus();
+    // Losing its picture, as in a narrow window, says nothing new.
+    const said = [...region.childNodes];
+    view.rerender(tour({ ...only, visual: <i /> }));
+    expect(screen.getByRole("status")).toBe(region);
+    expect([...region.childNodes]).toEqual(said);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("a choice reached by paging is read through focus, not announced", async () => {
+  const user = userEvent.setup();
+  const anchor = document.createElement("aside");
+  document.body.append(anchor);
+  render(
+    <Tour
+      open
+      label="What’s new"
+      pages={pages}
+      anchor={anchor}
+      declineLabel="Use the old way"
+      onDismiss={() => {}}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByText("Second idea").parentElement).toHaveFocus();
+  expect(screen.queryByRole("status")).toBeNull();
 });

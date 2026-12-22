@@ -3270,8 +3270,10 @@ function Composer({
    * takes the agents of the clear that asked off this message too, unless
    * the person has typed since. Undo brings both back without touching what
    * they typed; once that message is sent, or while another is being edited,
-   * it brings back only the setting. */
+   * it brings back only the setting. Each answer closes what was focused, so
+   * typing carries on in the composer, at the caret it had. */
   function answerClearTour(answer: "keep" | "old") {
+    input.current?.focus();
     if (answer === "keep") return;
     setKeepAgentsPreference(false);
     const now = valueRef.current;
@@ -3286,6 +3288,7 @@ function Composer({
       done: "Your agents stay tagged again.",
       onClick: () => {
         setKeepAgentsPreference(true);
+        input.current?.focus();
         // Read live: the toast outlives the render it was shown from.
         if (beforeEdit.current || messageNumber.current !== from) return;
         for (const { pubkey, name, explicit, agent } of removed) {
