@@ -768,6 +768,56 @@ for (const reducedMotion of ["no-preference", "reduce"]) {
   });
 }
 
+test("keyboard focus follows the gutter mark when an arrival replaces its preview", async ({
+  browserName,
+  page,
+}) => {
+  await page.goto(
+    "/tests/fixtures/activity-groups.html?thread-title&gutter&end-mark&relayed-neighbor&live-arrivals",
+  );
+  await page.getByRole("button", { name: "Bubbles", exact: true }).click();
+  const history = page.getByRole("region", { name: "Channel message history" });
+  await virtuaIdle(page, history);
+  const mark = history.locator("[data-gutter-side]");
+  const title = page.getByRole("button", {
+    name: /^Open thread: Thread title fixture/,
+  });
+  const arrival = page.locator('[data-gutter-arrival="active"]');
+  const tab =
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+  await page.keyboard.press(tab);
+  await mark.focus();
+  await expect(mark).toHaveAttribute("data-gutter-side", "right");
+  await expect(title).toBeVisible();
+
+  // Deliver without moving focus to the fixture controls. The first arrival
+  // keeps the mark on the right. A verified relay moves the group left.
+  for (const [name, side] of [
+    ["Arrive own", "right"],
+    ["Arrive relay", "left"],
+  ]) {
+    await page.keyboard.press(tab);
+    await expect(title).toBeFocused();
+    await page
+      .getByRole("button", { name })
+      .evaluate((button) => button.click());
+    await expect(arrival).toBeVisible();
+    await expect(mark).toHaveAttribute("data-gutter-side", side);
+    await expect(mark).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(arrival).toHaveCount(0);
+    await expect(title).toHaveCount(0);
+    await expect(mark).toBeFocused();
+
+    await page.keyboard.press(`Shift+${tab}`);
+    await page.keyboard.press(tab);
+    await expect(mark).toBeFocused();
+    await expect(title).toBeVisible();
+  }
+});
+
 test("live gutter arrivals reveal in a clamped seam callout with R1 rim, hover pause, burst coalescing, and scrolled-up silence", async ({
   browserName,
   page,

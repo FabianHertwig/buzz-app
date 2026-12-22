@@ -408,6 +408,8 @@ function PreviewRow({
   ref?: React.Ref<HTMLButtonElement> | undefined;
   tabIndex?: number | undefined;
   "aria-label": string;
+  onFocus(): void;
+  onBlur(): void;
   onClick(): void;
 }) {
   // Local titles without an event ID have no thread read target yet.
@@ -522,7 +524,7 @@ export function GutterMarkRun({
   const [gap, setGap] = useState(emptyGap);
   const appliedGap = useRef(emptyGap);
   const refreshGap = useRef<() => boolean>(() => true);
-  const [preview, setPreview] = useState<string>();
+  const [preview, setPreview] = useState<GutterArrivalSide>();
   const [focusRelayRequest, setFocusRelayRequest] = useState<
     { id: string; token: object } | undefined
   >(undefined);
@@ -538,7 +540,7 @@ export function GutterMarkRun({
     left: false,
     right: false,
   });
-  const focusedMarkSide = useRef<"left" | "right" | undefined>(undefined);
+  const focusedGroup = useRef<GutterArrivalSide | undefined>(undefined);
   const focusAfterCollapse = useRef(false);
   const focusAttempts = useRef(0);
   const profileOf = (id: string) =>
@@ -1105,25 +1107,28 @@ export function GutterMarkRun({
   const activeArrivalVersion = activeArrivalGroup
     ? arrival?.active?.version
     : undefined;
-  // Preserve keyboard focus when a focused mark merges into the opposite
-  // single seam (for example, a verified relay joining a viewer-only Bubbles
-  // title run). Declared before the arrival pause sync so mark-focus re-seeds.
+  // An arrival replaces the preview. Dismissing it must not reopen the old list.
+  if (preview && (preview === activeArrivalSide || !sideGroups.has(preview)))
+    setPreview(undefined);
+
+  // A verified relay can move the entire group to the other side. Its old
+  // mark and preview rows are already unmounted when this effect runs.
   useLayoutEffect(() => {
     const activeSides = new Set(sides ? sides.split(",") : []);
     if (!activeSides.has("left")) hoveredMarks.current.left = false;
     if (!activeSides.has("right")) hoveredMarks.current.right = false;
-    const focusedSide = focusedMarkSide.current;
+    const focusedSide = focusedGroup.current;
     if (!focusedSide || expanded || activeSides.has(focusedSide)) return;
-    if (activeSides.size === 1) {
+    if (activeSides.size === 1 && document.activeElement === document.body) {
       const nextSide: "left" | "right" = activeSides.has("left")
         ? "left"
         : "right";
-      focusedMarkSide.current = nextSide;
+      focusedGroup.current = nextSide;
       const nextMark =
         nextSide === "left" ? leftMarkRef.current : rightMarkRef.current;
       nextMark?.focus({ preventScroll: true });
     } else {
-      focusedMarkSide.current = undefined;
+      focusedGroup.current = undefined;
     }
   }, [sides, expanded]);
 
@@ -1221,6 +1226,12 @@ export function GutterMarkRun({
           side === "left" ? leftPreviewRef : rightPreviewRef;
         const previewRef = hasThreadRow ? sidePreviewRef : undefined;
         const markRef = side === "left" ? leftMarkRef : rightMarkRef;
+        const onFocus = () => {
+          focusedGroup.current = side;
+        };
+        const onBlur = () => {
+          if (focusedGroup.current === side) focusedGroup.current = undefined;
+        };
         return (
           <PreviewCard
             key={side}
@@ -1301,7 +1312,7 @@ export function GutterMarkRun({
                     );
                 }}
                 onFocus={() => {
-                  focusedMarkSide.current = side;
+                  onFocus();
                   if (activeArrival)
                     arrival?.onPauseChange(
                       "mark-focus",
@@ -1310,8 +1321,7 @@ export function GutterMarkRun({
                     );
                 }}
                 onBlur={() => {
-                  if (focusedMarkSide.current === side)
-                    focusedMarkSide.current = undefined;
+                  onBlur();
                   if (activeArrival)
                     arrival?.onPauseChange(
                       "mark-focus",
@@ -1374,6 +1384,8 @@ export function GutterMarkRun({
                   ref={index === 0 ? previewRef : undefined}
                   unread={relayed || inline ? undefined : session.unread}
                   tabIndex={previewRef ? 0 : -1}
+                  onFocus={onFocus}
+                  onBlur={onBlur}
                   aria-label={gutterPreviewLabel({
                     inline: !!inline,
                     relayed,

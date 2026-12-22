@@ -706,6 +706,23 @@ function Fixture() {
                 >
                   Arrive own
                 </Button>
+                {relayedNeighbor && (
+                  <Button
+                    onClick={() =>
+                      appendLiveRow({
+                        authorId: viewer.pubkey,
+                        content: "Checks passed",
+                        relayedFrom: {
+                          agent,
+                          channelId: source,
+                          verified: true,
+                        },
+                      })
+                    }
+                  >
+                    Arrive relay
+                  </Button>
+                )}
                 <Button
                   onClick={() =>
                     appendLiveRow({
