@@ -385,10 +385,12 @@ export function useToolbarFold(
   useLayoutEffect(() => {
     const current = state.current;
     if (!current.hadFocus) return;
-    current.hadFocus = false;
     // A closing popup hands focus back to its trigger after this commit, and
-    // that trigger may be what left, so look once the frame settles.
+    // that trigger may be what left, so look once the frame settles. Another
+    // pass before then cancels this look and takes it over, so only a look
+    // that runs clears the flag.
     const frame = requestAnimationFrame(() => {
+      current.hadFocus = false;
       const active = document.activeElement;
       if (!active || active === document.body) refocusLatest.current(hidden);
     });

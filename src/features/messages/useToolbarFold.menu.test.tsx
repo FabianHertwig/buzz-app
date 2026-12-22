@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { type FoldSlot, useToolbarFold } from "./useToolbarFold";
@@ -36,6 +36,7 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   resizes.clear();
@@ -57,11 +58,18 @@ function Late({ children }: { children: ReactNode }) {
 }
 
 /** A row that never folds (100), three 30-wide controls and a 20-wide menu
- * button; the menu lists what's hidden, and voice's menu row draws nothing. */
-function Toolbar() {
+ * button; the menu lists what's hidden, and the `empty` control's menu row
+ * draws nothing. Focus that leaves with a control goes to the menu button. */
+function Toolbar({ empty }: { empty?: string }) {
   const row = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<HTMLElement | null>(null);
-  const { hidden } = useToolbarFold(row, slots, false, () => {}, menu);
+  const { hidden } = useToolbarFold(
+    row,
+    slots,
+    false,
+    () => row.current?.querySelector<HTMLElement>("[data-tool-menu]")?.focus(),
+    menu,
+  );
   return (
     <>
       <div
@@ -110,7 +118,7 @@ function Toolbar() {
           <div ref={setMenu} role="menu">
             {[...hidden].map((id) => (
               <div key={id} data-fold-row={id}>
-                {id !== "voice" && (
+                {id !== empty && (
                   <div role="menuitem" tabIndex={-1}>
                     {id}
                   </div>
@@ -132,7 +140,7 @@ const resizeTo = (next: number) =>
 
 it("keeps a control whose menu row draws nothing on the row when the menu comes back", async () => {
   width = 190;
-  render(<Toolbar />);
+  render(<Toolbar empty="voice" />);
   await act(async () => {});
   expect(screen.getByRole("button", { name: "voice" })).toBeTruthy();
   for (const next of [175, 190, 175]) {
@@ -142,4 +150,26 @@ it("keeps a control whose menu row draws nothing on the row when the menu comes 
   // Voice has nothing to offer in the menu, so it stays where it can be used.
   expect(screen.getByRole("button", { name: "voice" })).toBeTruthy();
   expect(screen.queryByRole("menuitem", { name: "voice" })).toBeNull();
+});
+
+it("gives focus to the menu button when folding away the focused control takes two passes, and leaves it alone after", async () => {
+  width = 190;
+  render(<Toolbar />);
+  await act(async () => {});
+  const frames = () => act(() => new Promise((done) => setTimeout(done, 50)));
+  screen.getByRole("button", { name: "voice" }).focus();
+  // Voice and schedule leave first; the menu button they bring in doesn't fit
+  // until emoji leaves too.
+  resizeTo(130);
+  expect(screen.queryByRole("button", { name: "emoji" })).toBeNull();
+  await frames();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "More" }),
+  );
+  // Focus the person drops later stays dropped.
+  (document.activeElement as HTMLElement).blur();
+  await frames();
+  resizeTo(190);
+  await frames();
+  expect(document.activeElement).toBe(document.body);
 });
