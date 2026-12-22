@@ -752,6 +752,12 @@ function routedKey(agents: readonly MentionRecipient[]) {
   return agents.map((agent) => agent.pubkey).join(",");
 }
 
+/** The editor part of a clear. Attachments such as GIFs and forwards
+ * belong to the composer and say nothing about typing since the clear. */
+function clearedEditor({ text, recipients }: MentionDraft) {
+  return JSON.stringify([text, recipients]);
+}
+
 /** No text, mention, chat card or GIF: nothing the user has put in yet. */
 function untouchedDraft(draft: MentionDraft) {
   return (
@@ -3280,7 +3286,7 @@ function Composer({
     const now = valueRef.current;
     const from = messageNumber.current;
     const removed =
-      !beforeEdit.current && clearedTo.current === JSON.stringify(now)
+      !beforeEdit.current && clearedTo.current === clearedEditor(now)
         ? now.recipients
         : [];
     if (removed.length) input.current?.replaceRecipients([]);
@@ -5477,18 +5483,15 @@ function Composer({
             {notice.element}
           </div>
         )}
-        {active &&
-          !editing.target &&
-          !replacing &&
-          !submission &&
-          keepAgents && (
-            <ClearKeepsAgentsTour
-              tours={extensions?.tours}
-              clears={keptClears}
-              anchorRef={form}
-              onAnswer={answerClearTour}
-            />
-          )}
+        {!editing.target && !replacing && !submission && keepAgents && (
+          <ClearKeepsAgentsTour
+            tours={extensions?.tours}
+            presented={presented}
+            clears={keptClears}
+            anchorRef={form}
+            onAnswer={answerClearTour}
+          />
+        )}
         <form
           ref={form}
           className={styles.composer}
@@ -5919,7 +5922,7 @@ function Composer({
                     return;
                   setPasteTooLong(false);
                   if (keptAgents) {
-                    clearedTo.current = JSON.stringify(next);
+                    clearedTo.current = clearedEditor(next);
                     setKeptClears((count) => count + 1);
                   }
                   // A clear back to the agents Buzz tags here is this

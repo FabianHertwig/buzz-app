@@ -43,6 +43,7 @@ function Composer({ clears }: { clears: number }) {
   return (
     <div ref={anchor}>
       <ClearKeepsAgentsTour
+        presented
         tours={root.reflect.get("tours")}
         clears={clears}
         anchorRef={anchor}
@@ -77,6 +78,32 @@ it("shows on one composer at a time, and a clear in another doesn't move or hide
   view.rerender(both(null, 2));
   await pass(0);
   expect(cards()).toBe(1);
+});
+
+it("a covering thread can show and answer the card while the main composer is inert", async () => {
+  const sheet = (covered: boolean, main: number, thread: number) => (
+    <>
+      <div inert={covered}>
+        <Composer clears={main} />
+      </div>
+      {covered && <Composer clears={thread} />}
+    </>
+  );
+  const view = render(sheet(false, 0, 0));
+  view.rerender(sheet(false, 1, 0));
+  await pass(0);
+  expect(cards()).toBe(1);
+  view.rerender(sheet(true, 1, 0));
+  await pass(0);
+  expect(cards()).toBe(0);
+  expect(tours.current()).toBeUndefined();
+  view.rerender(sheet(true, 1, 1));
+  await pass(0);
+  expect(cards()).toBe(1);
+  fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
+  view.rerender(sheet(false, 1, 1));
+  await pass(0);
+  expect(cards()).toBe(0);
 });
 
 it("shows at once over a tour that's open, which comes back once it's answered", async () => {

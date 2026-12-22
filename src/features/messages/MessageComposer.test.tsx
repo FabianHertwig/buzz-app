@@ -1640,7 +1640,9 @@ it("keeps unpublished completions invisible but lets Escape revoke pending work"
   const pending = h.completionRequests.length - 1;
   expect(pending).toBeGreaterThanOrEqual(0);
   expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
-  expect(screen.queryByRole("status", { name: "" })).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("region", { name: "Delayed suggestions" }),
+  ).not.toBeInTheDocument();
   expect(input).not.toHaveAttribute("aria-controls");
   expect(input).not.toHaveAttribute("aria-haspopup");
   fireEvent.keyDown(input, { key: "Escape" });
@@ -1664,7 +1666,10 @@ it("shows provider-owned pending and retry states and hides an empty publication
   act(() => {
     publish({ items: [], status: "Searching fixture…" });
   });
-  expect(screen.getByRole("status", { name: "" })).toHaveTextContent(
+  const suggestions = screen.getByRole("region", {
+    name: "Delayed suggestions",
+  });
+  expect(within(suggestions).getByRole("status")).toHaveTextContent(
     "Searching fixture…",
   );
   const retry = vi.fn(() =>
@@ -24041,6 +24046,18 @@ describe("the card about clearing keeping agents", () => {
     expect(keepAgentsPreference()).toBe(true);
   });
 
+  it("withdraws the card while another tab is shown and resumes it on return", async () => {
+    const t = fakeTours();
+    const h = mountWith(t.tours);
+    await clear(h);
+    expect(card()).toBeInTheDocument();
+    h.retarget({ shown: false });
+    expect(card()).toBeNull();
+    expect(t.asking()).toBe(false);
+    h.retarget({ shown: true });
+    expect(card()).toBeInTheDocument();
+  });
+
   it("doesn't open by itself later when a clear couldn't show it", async () => {
     const t = fakeTours();
     t.setOpen(false);
@@ -24054,19 +24071,46 @@ describe("the card about clearing keeping agents", () => {
     expect(card()).toBeInTheDocument();
   });
 
-  it("Use the old way removes the agents a clear kept, and Undo brings them and the new way back", async () => {
-    const t = fakeTours();
-    const h = mountWith(t.tours);
-    await clear(h);
-    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
-    expect(card()).toBeNull();
-    expect(keepAgentsPreference()).toBe(false);
-    expect(h.input().value.trim()).toBe("");
-    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await switchedBack();
-    expect(keepAgentsPreference()).toBe(true);
-    expect(h.input()).toHaveValue("@Honey ");
-  });
+  it.each([
+    [
+      "a GIF",
+      { gifs: ["![Party](https://example.org/party.gif)"] },
+      "Remove Party",
+    ],
+    [
+      "a forward",
+      {
+        forward: {
+          version: 1,
+          origin: "https://another.example",
+          channelId: "private",
+          id: "c".repeat(64),
+        },
+      },
+      "Remove forwarded message",
+    ],
+  ] as const)(
+    "Use the old way removes agents with %s attached, and Undo brings them back",
+    async (_, attachment, remove) => {
+      writeView("scope", "draft:channel", {
+        text: "",
+        recipients: [],
+        ...attachment,
+      });
+      const h = mountWith(fakeTours().tours);
+      await clear(h);
+      fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+      expect(card()).toBeNull();
+      expect(keepAgentsPreference()).toBe(false);
+      expect(h.input().value.trim()).toBe("");
+      expect(screen.getByRole("button", { name: remove })).toBeInTheDocument();
+      fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+      await switchedBack();
+      expect(keepAgentsPreference()).toBe(true);
+      expect(h.input()).toHaveValue("@Honey ");
+      expect(screen.getByRole("button", { name: remove })).toBeInTheDocument();
+    },
+  );
 
   it("Use the old way keeps agents the person has typed after, and Undo leaves newer text alone", async () => {
     const t = fakeTours();

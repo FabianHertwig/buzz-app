@@ -1,16 +1,10 @@
-import {
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type RefObject,
-} from "react";
+import { useEffect, useLayoutEffect, useState, type RefObject } from "react";
 import {
   SchematicComposer,
   SchematicScene,
 } from "../../shared/design-system/ui/Schematic";
 import { Tour } from "../../shared/design-system/ui/Tour";
-import { useTourTurn } from "../tours/react";
+import { useOnScreen, useTourTurn } from "../tours/react";
 import { unwrapService, useSteadyService } from "../../plugins/steady-service";
 import type { Tours } from "../tours/service";
 import { clearKeepsAgentsTourKey } from "./keep-agents-preference";
@@ -23,7 +17,7 @@ const PICTURE_MIN_WINDOW_HEIGHT = 640;
 /** The composer whose clear asked, for each host's tours. A turn is the
  * card's, not a composer's, so with several on screen only this one asks for
  * it, shows it and gives it up. */
-const owners = new WeakMap<Tours, object>();
+const owners = new WeakSet<Tours>();
 
 const title = "Your agents stay tagged";
 const description =
@@ -36,11 +30,13 @@ const description =
  */
 export function ClearKeepsAgentsTour({
   tours: given,
+  presented,
   clears,
   anchorRef,
   onAnswer,
 }: {
   tours: Tours | undefined;
+  presented: boolean;
   /** How many clears have kept agents here; a rise is a new one. */
   clears: number;
   /** The composer the card sits above. */
@@ -50,43 +46,42 @@ export function ClearKeepsAgentsTour({
 }) {
   const tours = useSteadyService(given);
   const [owns, setOwns] = useState(false);
-  const [self] = useState(() => ({}));
-  const answered = useRef(clears);
+  // Hiding a composer gives up its turn but leaves its clear unanswered.
+  const [handled, setHandled] = useState(clears);
+  const shown = useOnScreen(
+    anchorRef,
+    !!tours && presented && clears !== handled,
+  );
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   // The composer can remount its form; follow whichever one is there.
   useLayoutEffect(() => {
     setAnchor(anchorRef.current);
   });
   useEffect(() => {
-    if (!tours || clears === answered.current) return;
-    answered.current = clears;
+    if (!tours || !shown) {
+      setOwns(false);
+      return;
+    }
     const service = unwrapService(tours);
-    const owner = owners.get(service);
-    if (owner && owner !== self) return;
-    owners.set(service, self);
+    if (owners.has(service)) {
+      // A clear in another visible composer never moves the card.
+      setHandled(clears);
+      return;
+    }
+    owners.add(service);
     setOwns(true);
-  }, [tours, clears, self]);
-  useEffect(() => {
-    if (!tours || !owns) return;
-    const service = unwrapService(tours);
     return () => {
-      if (owners.get(service) === self) owners.delete(service);
+      owners.delete(service);
     };
-  }, [tours, owns, self]);
-  // Going away before `owns` commits gives the card up too.
+  }, [tours, shown, clears]);
+  const asking = shown && owns ? tours : undefined;
+  const turn = useTourTurn(asking, clearKeepsAgentsTourKey);
+  // Drop a clear that couldn't get a turn, such as after the last day.
+  // A modal hides the card but leaves its turn in place.
   useEffect(() => {
-    if (!tours) return;
-    const service = unwrapService(tours);
-    return () => {
-      if (owners.get(service) === self) owners.delete(service);
-    };
-  }, [tours, self]);
-  const turn = useTourTurn(tours, clearKeepsAgentsTourKey, owns) && owns;
-  // Asked just above. A clear it can't show for, such as once it's been
-  // answered, is let go, so it never opens by itself later.
-  useEffect(() => {
-    if (owns && tours?.current() !== clearKeepsAgentsTourKey) setOwns(false);
-  }, [owns, tours]);
+    if (!turn && asking && asking.current() !== clearKeepsAgentsTourKey)
+      setHandled(clears);
+  }, [asking, clears, turn]);
   const roomy = useRoomForPicture(anchor, turn);
   if (!turn || !anchor) return null;
   return (
@@ -113,7 +108,7 @@ export function ClearKeepsAgentsTour({
       finishLabel="Keep it"
       declineLabel="Use the old way"
       onDismiss={(reason) => {
-        setOwns(false);
+        setHandled(clears);
         tours?.end(clearKeepsAgentsTourKey);
         onAnswer(reason === "declined" ? "old" : "keep");
       }}

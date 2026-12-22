@@ -377,7 +377,8 @@ it("announces eager preparation, then background upload after Send, while editor
       items: [{ kind: "file", getAsFile: () => source }],
     },
   });
-  const status = screen.getByRole("status", { name: "" });
+  const composer = within(screen.getByRole("form"));
+  const status = composer.getByRole("status", { name: "" });
   expect(status).toHaveAttribute("aria-live", "polite");
   expect(status).toHaveAttribute("aria-atomic", "true");
   expect(status).toHaveTextContent("notes.txt: 1 KB · Preparing…");
@@ -389,14 +390,14 @@ it("announces eager preparation, then background upload after Send, while editor
   fireEvent.click(send);
   // The file leaves the composer; the background pill announces its phases.
   await waitFor(() => expect(status).not.toBeInTheDocument());
-  expect(screen.getByRole("status", { name: "" })).toHaveTextContent(
+  expect(composer.getByRole("status", { name: "" })).toHaveTextContent(
     /^Preparing upload to Work$/,
   );
   expect(editor).toHaveFocus();
   await act(async () => {
     header.resolve(new ArrayBuffer(0));
   });
-  expect(screen.getByRole("status", { name: "" })).toHaveTextContent(
+  expect(composer.getByRole("status", { name: "" })).toHaveTextContent(
     /^Uploading to Work$/,
   );
   expect(editor).toHaveFocus();
@@ -404,7 +405,7 @@ it("announces eager preparation, then background upload after Send, while editor
     upload.resolve(h.uploaded);
   });
   await waitFor(() =>
-    expect(screen.queryByRole("status", { name: "" })).toBeNull(),
+    expect(composer.queryByRole("status", { name: "" })).toBeNull(),
   );
   expect(editor).toHaveFocus();
   expect(
