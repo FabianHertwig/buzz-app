@@ -17,11 +17,11 @@ import {
 } from "./composer-document";
 import {
   MAX_DRAFT_GIFS,
-  automaticAgents,
   draftAgentsKey,
   authoredDraft,
   mentionDraft,
   type MentionDraft,
+  type MentionRecipient,
 } from "./mention-draft";
 
 type ReplyHold = {
@@ -214,12 +214,18 @@ const untouched = (draft: MentionDraft) =>
   !draft.gifs?.length &&
   !draft.forward;
 
-/** Moves held text into the confirmed target's draft. A saved draft keeps its
- * content and formatting, and the held text follows it after an empty line.
- * The held text is removed only after the draft has it, so a repeated call
- * adds nothing and a failed write loses nothing. Returns whether the held
- * slot no longer needs a carry. */
-export function carryHeldDraft(scope: string, from: string, to: string) {
+/** Moves held text, and any agents picked for it, into the confirmed target's
+ * draft. Of the held composer's own suggestions, only `members` go along. A
+ * saved draft keeps its content and formatting, and the held text follows it
+ * after an empty line. The held text is removed only after the draft has it,
+ * so a repeated call adds nothing and a failed write loses nothing. Returns
+ * whether the held slot no longer needs a carry. */
+export function carryHeldDraft(
+  scope: string,
+  from: string,
+  to: string,
+  members?: readonly string[],
+) {
   const stored = readView<unknown>(scope, from, null);
   if (stored === null) return true;
   const held = mentionDraft(stored);
@@ -228,20 +234,23 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
   // Even a draft emptied by hand owns its recipients. Only what a send left
   // behind permits the held composer's automatic suggestions.
   const authored = authoredDraft(savedValue);
-  // The toolbar's agents move with the text. The target's own pick wins, and
-  // an authored draft takes only agents the viewer picked while held.
+  // The target's own pick wins. An empty pick only set the held agents aside,
+  // which says nothing about a draft the target already has.
   const agents = readView<unknown>(scope, draftAgentsKey(from), null);
   const picked = Array.isArray(agents) && !!agents.length;
   if (
     agents !== null &&
     readView<unknown>(scope, draftAgentsKey(to), null) === null &&
-    (!authored || (picked && !automaticAgents(agents))) &&
+    (!authored || picked) &&
     !writeView(scope, draftAgentsKey(to), agents)
   )
     return false;
   if (!untouched(held)) {
     const previous = authored ? saved : mentionDraft("");
-    const incoming = authored ? withoutAutomaticRecipients(held) : held;
+    const incoming = withoutSuggestions(
+      held,
+      (key) => !authored && (!members || members.includes(key)),
+    );
     if (
       !untouched(incoming) &&
       !writeView(
@@ -260,16 +269,21 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
   return true;
 }
 
-function withoutAutomaticRecipients(held: MentionDraft): MentionDraft {
+function withoutSuggestions(
+  held: MentionDraft,
+  keep: (pubkey: string) => boolean,
+): MentionDraft {
   const doc = readComposerDocument(held, [
     ...held.recipients,
     ...(held.quiet ?? []),
   ]);
   const source = projectComposerDocument(doc);
-  if (!source.draft.recipients.some((person) => person.automatic)) return held;
+  const drop = (person: MentionRecipient) =>
+    !!person.automatic && !keep(person.pubkey);
+  if (!source.draft.recipients.some(drop)) return held;
   const tr = EditorState.create({ doc }).tr;
   for (const person of [...source.draft.recipients].reverse()) {
-    if (!person.automatic) continue;
+    if (!drop(person)) continue;
     const end = person.end + (source.draft.text[person.end] === " " ? 1 : 0);
     tr.delete(source.position(person.start), source.position(end, -1));
   }

@@ -1904,7 +1904,9 @@ or history still loading means empty.
 Later history, membership and name evidence may update an untouched prefill,
 including the Solo toolbar. A follow-up left after sending can seed again when
 reopened. Typing, clearing, attachments, manual picks and saved drafts keep
-their own recipients; a Solo toolbar that still holds no one takes the set.
+their own recipients; a Solo toolbar that still holds no one takes the set. A
+Solo toolbar saves only agents the viewer picked: an unsent draft reopens with
+the agents the set answers then, never one that is not in the chat.
 New chats and message edits are unaffected; normal admission and send checks
 still apply. An array over the 32-recipient limit leaves the automatic audience
 empty. In an agent-only Solo chat an empty set requires the viewer to choose an

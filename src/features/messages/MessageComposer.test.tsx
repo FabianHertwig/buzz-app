@@ -10990,7 +10990,10 @@ it.each(["channel", "thread", "solo"])(
     h.setWorkspaceDefault([second.pubkey]);
     expect(recipients()).toEqual([first.pubkey]);
     h.remount();
-    expect(recipients()).toEqual([first.pubkey]);
+    // Tags in the text are saved with it; a toolbar's suggestion is not.
+    expect(recipients()).toEqual([
+      place === "solo" ? second.pubkey : first.pubkey,
+    ]);
   },
 );
 
@@ -11132,28 +11135,87 @@ it("keeps a box the viewer cleared empty while shown once a set stops answering"
   expect(h.input()).toHaveValue("@Ada ");
 });
 
-it("keeps a Solo set's agents with a draft that holds only a file, until the file goes", async () => {
+it.each(["text", "only a file", "text released from a hold"])(
+  "reopens an unsent Solo draft with %s addressed to the set of that moment, saving no suggestion",
+  async (kind) => {
+    const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+    const upload = vi.fn(async () => uploadDescriptor("notes"));
+    h.retarget({
+      session: {
+        ...h.session,
+        attachments: { upload },
+      } as unknown as RelaySession,
+    });
+    h.setWorkspaceDefault([first.pubkey]);
+    if (kind === "text released from a hold") h.holdReplies(true);
+    if (kind === "only a file") {
+      attachByPaste(h.input());
+      await screen.findByText("notes.txt");
+    } else h.fill("Unsent words");
+    h.setWorkspaceDefault([second.pubkey]);
+    // Open, the draft keeps whom it was typed for.
+    expect(pillNamed("Ada")).toBeInTheDocument();
+    if (kind === "text released from a hold") h.holdReplies(false);
+    else h.remount();
+    if (kind === "only a file") await screen.findByText("notes.txt");
+    else expect(h.input()).toHaveValue("Unsent words");
+    expect(pillNamed("Bea")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeEnabled(),
+    );
+    expect(viewRevision("scope", "draft:channel:agents")).toBeNull();
+    // Answering no one on purpose blocks Send and says why.
+    h.setWorkspaceDefault([]);
+    h.remount();
+    if (kind === "only a file") await screen.findByText("notes.txt");
+    await waitFor(() => {
+      h.submit();
+      expect(screen.getByText("Choose an agent to send")).toBeVisible();
+    });
+    expect(h.messages.send).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps the agents a viewer picked with a reopened Solo draft, over any set", () => {
   const { h } = mountSoloChat([first.pubkey, second.pubkey]);
-  const upload = vi.fn(() => new Promise<never>(() => {}));
-  h.retarget({
-    session: {
-      ...h.session,
-      attachments: { upload },
-    } as unknown as RelaySession,
-  });
   h.setWorkspaceDefault([first.pubkey]);
-  attachByPaste(h.input());
-  await screen.findByText("notes.txt");
-  h.setWorkspaceDefault([second.pubkey]);
-  expect(pillNamed("Ada")).toBeInTheDocument();
+  h.fill("Unsent words");
+  act(() =>
+    h.commands().audience?.only([{ pubkey: second.pubkey, name: "Bea" }]),
+  );
   h.remount();
-  expect(await screen.findByText("notes.txt")).toBeInTheDocument();
-  expect(pillNamed("Ada")).toBeInTheDocument();
-  await h.user.click(screen.getByRole("button", { name: /Remove notes.txt/ }));
   expect(pillNamed("Bea")).toBeInTheDocument();
 });
 
-it("drops a Solo set's agents with the text they were kept for", () => {
+it("keeps a pick made before the chat was known to be agents only", () => {
+  const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+  h.setWorkspaceDefault([first.pubkey]);
+  act(() =>
+    h.commands().audience?.only([{ pubkey: second.pubkey, name: "Bea" }]),
+  );
+  // Reopened while a member's profile does not yet say it is an agent.
+  h.setLibrary([]);
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Ada" }],
+      [second.pubkey, { name: "Bea" }],
+    ]),
+  );
+  h.remount();
+  expect(h.input()).toHaveValue("@Ada ");
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Ada", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("");
+  expect(pillNamed("Bea")).toBeInTheDocument();
+});
+
+it("lets go of a Solo set's agents once the text typed for them is gone", () => {
   const viewer = "e".repeat(64);
   const { h } = mountSoloChat([first.pubkey, second.pubkey], { viewer });
   h.setRows([editableMessage({ authorId: viewer, mentions: [second.pubkey] })]);
@@ -11162,19 +11224,6 @@ it("drops a Solo set's agents with the text they were kept for", () => {
   h.fill("");
   expect(pillNamed("Ada")).toBeInTheDocument();
   h.setWorkspaceDefault(undefined);
-  expect(pillNamed("Bea")).toBeInTheDocument();
-});
-
-it("keeps the set a Solo draft typed beforehand took on, even when it reopens", () => {
-  const { h } = mountSoloChat([first.pubkey, second.pubkey]);
-  h.setWorkspaceDefault([]);
-  h.fill("Early words");
-  h.setWorkspaceDefault([second.pubkey]);
-  expect(pillNamed("Bea")).toBeInTheDocument();
-  // Taken on by the draft: a later answer does not readdress it.
-  h.setWorkspaceDefault([first.pubkey]);
-  h.remount();
-  expect(h.input()).toHaveValue("Early words");
   expect(pillNamed("Bea")).toBeInTheDocument();
 });
 
@@ -11309,19 +11358,71 @@ it.each(["reopened", "left open"])(
   },
 );
 
-it("carries a Solo set's agents with the text of a released hold", () => {
-  const { h } = mountSoloChat([first.pubkey, second.pubkey]);
-  h.setWorkspaceDefault([first.pubkey]);
-  h.holdReplies(true);
-  expect(pillNamed("Ada")).toBeInTheDocument();
-  h.fill("Held words");
-  h.setWorkspaceDefault([second.pubkey]);
-  h.holdReplies(false);
-  expect(h.input()).toHaveValue("Held words");
-  expect(pillNamed("Ada")).toBeInTheDocument();
-  h.holdReplies(true);
-  expect(pillNamed("Bea")).toBeInTheDocument();
-});
+it.each([
+  ["a set suggested", true],
+  ["the viewer named", false],
+])(
+  "at Send, adds an absent agent tagged in the text only if %s it",
+  async (_who, automatic) => {
+    const text = "@Ada please look";
+    writeView(
+      "scope",
+      "draft:channel",
+      typedDraft(
+        mentionDraft({
+          text,
+          recipients: [
+            {
+              pubkey: first.pubkey,
+              name: "Ada",
+              start: 0,
+              end: 4,
+              ...(automatic ? { automatic: true } : {}),
+            },
+          ],
+        }),
+      ),
+    );
+    const { h } = mountSoloChat([second.pubkey]);
+    const addAgents = vi.fn();
+    const list = {
+      status: "ready" as const,
+      channels: [
+        {
+          id: "channel",
+          channelType: "solo" as const,
+          members: [second.pubkey],
+        },
+      ],
+    };
+    h.retarget({
+      session: {
+        ...h.session,
+        channels: { ...h.session.channels, list: () => list },
+        channelWrites: {
+          refreshMembership: async () => ({
+            id: "channel",
+            members: [second.pubkey],
+          }),
+          addAgents,
+        },
+      } as unknown as RelaySession,
+    });
+    expect(h.input()).toHaveValue(text);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeEnabled(),
+    );
+    h.submit();
+    if (automatic) {
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Tag an agent to send.",
+      );
+      expect(addAgents).not.toHaveBeenCalled();
+    } else await waitFor(() => expect(addAgents).toHaveBeenCalledOnce());
+  },
+);
 
 it("leaves a latest-message set empty in a thread only an agent wrote in, where the ordinary seed tags it", () => {
   const h = mount({
@@ -11603,14 +11704,14 @@ it("keeps a quiet non-toolbar name as a reference in Solo with a recipient set w
   solo.setWorkspaceDefault([second.pubkey]);
   expect(pillNamed("Ada")).toBeInTheDocument();
   solo.remount();
-  expect(pillNamed("Ada")).toBeInTheDocument();
+  expect(pillNamed("Bea")).toBeInTheDocument();
   expect(solo.input()).toHaveValue("Check with @Cam");
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled(),
   );
   solo.submit();
   await waitFor(() => expect(solo.messages.send).toHaveBeenCalledOnce());
-  expect(solo.messages.send.mock.calls[0]?.[2]).toEqual([first.pubkey]);
+  expect(solo.messages.send.mock.calls[0]?.[2]).toEqual([second.pubkey]);
   expect(solo.messages.send.mock.calls[0]?.[5]).toEqual([third.pubkey]);
 });
 

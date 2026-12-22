@@ -172,25 +172,44 @@ it("carries held drafts with mixed automatic, explicit and quiet mentions withou
 });
 
 it.each([
-  ["an empty target takes suggested agents", null, "", true, "held"],
-  ["an authored target refuses suggested agents", null, "Saved", true, null],
-  ["an authored target takes picked agents", null, "Saved", false, "held"],
-  ["a target keeps its own pick", "own", "Saved", false, "own"],
+  ["an empty target takes the held pick", null, "", "held"],
+  ["an authored target takes the held pick", null, "Saved", "held"],
+  ["a target keeps its own pick", "own", "Saved", "own"],
 ])(
-  "moves held toolbar agents with the text: %s",
-  (_name, own, text, automatic, kept) => {
+  "moves agents picked while held with the text: %s",
+  (_name, own, text, kept) => {
     const scope = "reply-hold-agents";
-    const agent = (name: string, flag = false) => [
-      { pubkey: "a".repeat(64), name, ...(flag ? { automatic: true } : {}) },
-    ];
+    const agent = (name: string) => [{ pubkey: "a".repeat(64), name }];
     writeView(scope, "to", text ? typedDraft(mentionDraft(text)) : null);
     writeView(scope, "to:agents", own && agent(own));
     writeView(scope, "from", typedDraft(mentionDraft("Held")));
-    writeView(scope, "from:agents", agent("held", automatic));
+    writeView(scope, "from:agents", agent("held"));
     expect(carryHeldDraft(scope, "from", "to")).toBe(true);
-    expect(readView(scope, "to:agents", null)).toEqual(
-      kept && agent(kept, kept === "held" && automatic),
-    );
+    expect(readView(scope, "to:agents", null)).toEqual(agent(kept));
     expect(readView(scope, "from:agents", null)).toBeNull();
   },
 );
+
+it("leaves behind a suggested tag for an agent outside the confirmed chat", () => {
+  const scope = "reply-hold-members";
+  const ada = "a".repeat(64);
+  const bea = "b".repeat(64);
+  writeView(
+    scope,
+    "from",
+    typedDraft(
+      mentionDraft({
+        text: "@Ada @Bea please look",
+        recipients: [
+          { pubkey: ada, name: "Ada", start: 0, end: 4, automatic: true },
+          { pubkey: bea, name: "Bea", start: 5, end: 9, automatic: true },
+        ],
+      }),
+    ),
+  );
+  writeView(scope, "to", null);
+  expect(carryHeldDraft(scope, "from", "to", [bea])).toBe(true);
+  const carried = mentionDraft(readView(scope, "to", null));
+  expect(carried.text).toBe("@Bea please look");
+  expect(carried.recipients.map(({ pubkey }) => pubkey)).toEqual([bea]);
+});

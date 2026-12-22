@@ -219,17 +219,8 @@ export function hasDraftContent(value: MentionDraft, files = 0): boolean {
 export function legacyFollowupDraft(value: MentionDraft): boolean {
   return !value.document && addressingOnly(value);
 }
-/** Where a draft keeps the agents its Solo toolbar addresses. */
+/** Where a draft keeps the agents the viewer picked in its Solo toolbar. */
 export const draftAgentsKey = (draftKey: string) => `${draftKey}:agents`;
-/** Whether saved toolbar agents are a plugin's suggestion the draft took on,
- * not the viewer's own pick. An empty pick is the viewer's. */
-export function automaticAgents(saved: unknown): boolean {
-  return (
-    Array.isArray(saved) &&
-    saved.length > 0 &&
-    saved.every((agent) => agent?.automatic === true)
-  );
-}
 /** Whether a saved draft is the viewer's, even emptied by hand: the editor
  * saves its document snapshot. What a send leaves behind has none, and nor
  * does a follow-up an earlier release saved. Pass null for nothing saved. */

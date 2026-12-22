@@ -214,7 +214,6 @@ import {
   mentionBoundary,
   mentionDraft,
   editorMention,
-  automaticAgents,
   draftAgentsKey,
   authoredDraft,
   hasHumanMentionSelection,
@@ -631,6 +630,7 @@ function TargetComposer({
                 props.sourceRootId,
               )
             : `draft:${props.channelId}`,
+          mentionChannel(props.session, props.channelId)?.members,
         )
       )
         setCarried(release);
@@ -1750,7 +1750,6 @@ function Composer({
     updateDraft(next);
     if (source === "prefill" || editing.target || replacingRef.current) return;
     const stored = saved ?? next;
-    keepAutomaticAgents();
 
     if (submission) {
       // Submission recovery checks the durable prompt before restoring a
@@ -1982,7 +1981,8 @@ function Composer({
   const compacting = sessionState === "compacting";
   // An explicit pick stays with its draft across remounts. Saved chats clear
   // it on send and then seed from history; SoloDraft consumes it when a new
-  // chat starts.
+  // chat starts. Only a pick is saved: a set's agents are worked out again when
+  // the draft reopens, for the chat's members and the answer of that moment.
   const pillKey = draftAgentsKey(draftKey);
   const keepPick = (people: readonly MentionRecipient[] | null) => {
     writeView(scope, pillKey, people?.length ? people : null);
@@ -1990,24 +1990,6 @@ function Composer({
   const holdsContent = () =>
     !untouchedDraft(valueRef.current) ||
     attachments.store.snapshot().length > 0;
-  /** Once the viewer types or attaches, a set's agents belong to the draft. An
-   * empty set is not saved: an empty pick means the viewer set agents aside. */
-  function keepAutomaticAgents(agents: readonly MentionRecipient[] = routed) {
-    if (!recipientSet || !routing || !agents.length || submission) return;
-    const saved = readView<unknown>(scope, pillKey, null);
-    if (saved !== null && !automaticAgents(saved)) return;
-    if (!holdsContent()) {
-      if (saved !== null) writeView(scope, pillKey, null);
-      return;
-    }
-    const next = agents.map(({ pubkey, name }) => ({
-      pubkey,
-      name,
-      automatic: true,
-    }));
-    if (JSON.stringify(saved) !== JSON.stringify(next))
-      writeView(scope, pillKey, next);
-  }
   const choose = (picked: readonly MentionRecipient[]) => {
     // Editing a suggestion makes what is left the viewer's own.
     const people = picked.map(({ automatic: _automatic, ...person }) => person);
@@ -3656,20 +3638,13 @@ function Composer({
      * still takes the set. Once nothing answers, the ordinary rules resume,
      * but a box the viewer emptied stays empty while shown. */
     const leave = () => {
-      const pick = readView<unknown>(scope, pillKey, null);
       const unpicked =
         routing &&
         !replaced &&
-        (pick === null ||
-          (automaticAgents(pick) &&
-            !presentAgents(pick as MentionRecipient[], chatMembers).length));
+        readView<unknown>(scope, pillKey, null) === null;
       if (recipientSet) {
         recipientSetActive.current = true;
-        if (unpicked && !routed.length) {
-          const agents = suggested();
-          showRoute(agents);
-          keepAutomaticAgents(agents);
-        }
+        if (unpicked && !routed.length) showRoute(suggested());
         return;
       }
       recipientSetActive.current = false;
@@ -3681,11 +3656,12 @@ function Composer({
       )
         setRouted([]);
     };
-    if (attachments.store.snapshot().length) {
-      keepAutomaticAgents();
+    if (
+      attachments.store.snapshot().length ||
+      viewerEdited.current === draftKey ||
+      seedClosed.current
+    )
       return leave();
-    }
-    if (viewerEdited.current === draftKey || seedClosed.current) return leave();
     const automatic =
       automaticTag.current !== undefined &&
       automaticTag.current === JSON.stringify(valueRef.current);
@@ -3695,9 +3671,20 @@ function Composer({
         authoredDraft(readView<unknown>(scope, draftKey, null)))
     )
       return leave();
-    // Agents kept for a file that is gone: nothing of the viewer's is left.
-    if (routing && automaticAgents(readView<unknown>(scope, pillKey, null)))
-      writeView(scope, pillKey, null);
+    // Text tagged before the chat was known to be agents only: the toolbar
+    // holds them, and a saved pick must not lose to a leftover tag.
+    if (
+      recipientSet &&
+      routing &&
+      automatic &&
+      valueRef.current.recipients.length
+    ) {
+      const empty = mentionDraft("");
+      valueRef.current = empty;
+      updateDraft(empty);
+      input.current?.reset(empty);
+      automaticTag.current = undefined;
+    }
     if (
       routing &&
       ((seededRoute.current !== routedKey(routed) && routed.length > 0) ||
@@ -3719,13 +3706,6 @@ function Composer({
       return;
     }
     recipientSetActive.current = true;
-    if (routing && automatic && valueRef.current.recipients.length) {
-      const empty = mentionDraft("");
-      valueRef.current = empty;
-      updateDraft(empty);
-      input.current?.reset(empty);
-      automaticTag.current = undefined;
-    }
     const recipients = suggested();
     if (routing) showRoute(recipients);
     else if (routedKey(valueRef.current.recipients) !== routedKey(recipients)) {
@@ -3773,20 +3753,13 @@ function Composer({
         }
         writeView(scope, pillKey, null);
       }
-      const suggestion = automaticAgents(chosen);
-      const kept = presentAgents(
-        Array.isArray(chosen)
-          ? chosen.filter(wellFormedRecipient).map(({ pubkey, name }) => ({
-              pubkey,
-              name,
-              ...(suggestion ? { automatic: true as const } : {}),
-            }))
-          : [],
-        chatMembers,
-      );
+      const kept = Array.isArray(chosen)
+        ? chosen
+            .filter(wellFormedRecipient)
+            .map(({ pubkey, name }) => ({ pubkey, name }))
+        : [];
       if (kept.length) {
         setRouted(kept);
-        if (suggestion) seededRoute.current = routedKey(kept);
         return;
       }
       if (recipientSet || recipientSetActive.current) return;
@@ -4628,28 +4601,33 @@ function Composer({
       // Undo for the agents this send added, offered once the message is out.
       let announceAdded = (_id: string, _root: string) => {};
       let recipients = capturedRecipients.map((item) => item.pubkey);
+      // Whom only a set suggested, in the toolbar or a held reply's text. They
+      // are never brought into the chat; anyone the viewer named still is.
+      const suggestedKeys = [...(routing ? routed : []), ...captured.recipients]
+        .filter((agent) => agent.automatic)
+        .map((agent) => agent.pubkey)
+        .filter(
+          (key) =>
+            !captured.recipients.some(
+              (person) => person.pubkey === key && !person.automatic,
+            ),
+        );
       if (soloConversation || ownSoloConversation) {
         admission.current = true;
         setAdmitting(true);
         ({ recipients, references } = await prepareRecipients(
           recipients,
           fromPill,
-          routing
-            ? routed
-                .filter(
-                  (agent) =>
-                    agent.automatic &&
-                    !captured.recipients.some(
-                      (person) => person.pubkey === agent.pubkey,
-                    ),
-                )
-                .map((agent) => agent.pubkey)
-            : [],
+          suggestedKeys,
         ));
       } else if (recipients.length) {
         const channel = session.channels
           .list()
           .channels.find((item) => item.id === channelId);
+        const absent = suggestedKeys.filter(
+          (key) => channel?.members && !channel.members.includes(key),
+        );
+        recipients = recipients.filter((key) => !absent.includes(key));
         if (channel?.members && allowsOutsideMentions(channel)) {
           const current = () =>
             valueRef.current === captured &&
@@ -4663,7 +4641,9 @@ function Composer({
           // One entry per person, however often the draft names them.
           const named = [
             ...new Map(
-              captured.recipients.map((person) => [person.pubkey, person]),
+              captured.recipients
+                .filter((person) => !absent.includes(person.pubkey))
+                .map((person) => [person.pubkey, person]),
             ).values(),
           ];
           const bring = named.flatMap((person) => {
