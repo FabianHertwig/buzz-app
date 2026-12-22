@@ -27,6 +27,8 @@ import {
 import { useWorkPlaces } from "../conversation/typing-presentation";
 import { RelayedRunPreview } from "./RelayedRunPreview";
 import { GutterMarkRun } from "./GutterMarkRun";
+import { useGutterArrivalPreview } from "./use-gutter-arrival-preview";
+import { useMessageDensity } from "../../shared/theme/message-density";
 import { useThreadTitlePresentation } from "./thread-title-preference";
 import { DayDivider } from "./MessageTimestamp";
 import { MessageLoading } from "./MessageLoading";
@@ -1487,15 +1489,56 @@ function ThreadMessages({
     () => new Set(topLevelGutterRuns.flatMap((run) => run.ids)),
     [topLevelGutterRuns],
   );
-  const foldedGutterIds = useMemo(
+  const foldedGutterRuns = useMemo(
     () =>
-      new Set(
-        topLevelGutterRuns
-          .filter((run) => !run.ids.some((id) => expandedActivity.has(id)))
-          .flatMap((run) => run.ids),
+      topLevelGutterRuns.filter(
+        (run) => !run.ids.some((id) => expandedActivity.has(id)),
       ),
     [topLevelGutterRuns, expandedActivity],
   );
+  const foldedGutterIds = useMemo(
+    () => new Set(foldedGutterRuns.flatMap((run) => run.ids)),
+    [foldedGutterRuns],
+  );
+  const density = useMessageDensity();
+  const arrival = useGutterArrivalPreview({
+    enabled:
+      titlePresentation === "gutter" &&
+      !body &&
+      (composerShown ?? active ?? true),
+    runs: foldedGutterRuns,
+    // Track every reply so a later verification or regrouping isn't an arrival.
+    rows: snapshot.replies,
+    windowStatus: countsArrivals(snapshot) ? "ready" : "loading",
+    awaitingHead: !!snapshot.recovering,
+    loadingOlder:
+      snapshot.readKind === "older" && snapshot.status === "loading",
+    detached: showJumpToLatest,
+    scrollerRef: scroller,
+    isAtBottom: () => positioned.current && follow.current,
+    viewer: session.viewer,
+    compact: density === "compact",
+    expandedIds: expandedActivity,
+  });
+  function arrivalFor(runId: string | undefined) {
+    if (!runId) return;
+    const active = arrival.active?.runId === runId ? arrival.active : undefined;
+    const exiting =
+      arrival.exiting?.runId === runId ? arrival.exiting : undefined;
+    const pulseSide =
+      arrival.pulse?.runId === runId ? arrival.pulse.side : undefined;
+    if (!active && !exiting && !pulseSide) return;
+    return {
+      active,
+      exiting,
+      pulseSide,
+      reducedMotion: arrival.reducedMotion,
+      getProgress: arrival.getProgress,
+      subscribeProgress: arrival.subscribeProgress,
+      onDismiss: () => arrival.dismiss(runId),
+      onPauseChange: arrival.setPaused,
+    };
+  }
   // Relays hidden inside an unexpanded gutter mark start closed when that mark
   // is plain-clicked open later, while open relays leaving an expanded tray
   // (e.g. when their first nested reply arrives) stay expanded inline.
@@ -2826,6 +2869,7 @@ function ThreadMessages({
                 <GutterMarkRun
                   minimized={minimized}
                   run={group}
+                  arrival={arrivalFor(group.ids[0])}
                   renderMembership={() => null}
                   gutterMarks={extensions?.gutterMarks}
                   session={session}

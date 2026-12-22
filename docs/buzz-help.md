@@ -342,9 +342,10 @@ if that desktop app is up and running.
   in order with any membership notices. Press Escape to dismiss the preview
   or close the rows. Click the mark again to close the rows. Command- or
   Control-click a single-message mark to open that message directly.
-  Newly arriving messages briefly pop out beside their
-  mark (in full when short, or as a two-line preview when longer or with
-  attachments) before tucking back into the mark. Hover or focus the card or
+  New messages briefly pop out beside their mark. This includes verified
+  agent relays that arrive while you're at the bottom of an open thread.
+  Short messages appear in full. Longer messages and those with attachments
+  show a two-line preview. Hover or focus the card or
   mark to pause dismissal silently, click an item to open it, click the mark to
   show its rows inline, or press Escape to dismiss it. Previews appear while
   Buzz is visible, even when another window has focus. Arrivals settle straight

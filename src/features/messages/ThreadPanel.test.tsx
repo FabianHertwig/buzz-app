@@ -4785,6 +4785,11 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
   localStorage.clear();
   setThreadTitlePresentation("scope", "channel", "gutter");
   const h = messagesHarness();
+  // jsdom doesn't display native popovers.
+  const showPopover = HTMLElement.prototype.showPopover;
+  HTMLElement.prototype.showPopover = function () {
+    this.style.display = "block";
+  };
   try {
     const topRelay1 = {
       ...threadReply("1", row.id),
@@ -4831,6 +4836,15 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
       content: "Nested branch relay",
       relayedFrom: { agent: "nova", verified: true },
     };
+    h.snapshot.status = "loading";
+    h.snapshot.readKind = "refresh";
+    h.render();
+    h.snapshot.status = "ready";
+    h.snapshot.readKind = undefined;
+    h.snapshot.replies = [topRelay1];
+    h.render();
+    expect(screen.queryByText(/First relayed reply/)).toBeNull();
+
     h.snapshot.replies = [topRelay1, topRelay2, branchParent, nestedRelay];
     h.render();
 
@@ -4838,7 +4852,10 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
     const mark = screen.getByRole("button", { name: "2 updates" });
     expect(mark).toBeVisible();
     expect(screen.queryByText(/First relayed reply/)).toBeNull();
-    expect(screen.queryByText(/Second relayed reply/)).toBeNull();
+    const arrival = screen.getByRole("button", {
+      name: /Show message: .*Second relayed reply/,
+    });
+    expect(arrival).toBeVisible();
     // Reply-bearing top-level relay remains visible inline.
     expect(screen.getByText("Relayed parent with child")).toBeVisible();
     // Expanding the branch shows the nested relay inline (never a nested gutter mark).
@@ -4851,6 +4868,7 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
     // Expanding the gutter mark reveals the two relays inside the tray;
     // pressing Escape inside the tray collapses it without closing the thread.
     fireEvent.click(mark);
+    expect(arrival).not.toBeInTheDocument();
     expect(mark).toHaveAttribute("aria-expanded", "true");
     const tray = screen.getByRole("region", { name: "2 updates" });
     const replyButton = within(tray).getByRole("button", {
@@ -4867,6 +4885,7 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
     expect(mark).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Relayed parent with child")).toBeVisible();
   } finally {
+    HTMLElement.prototype.showPopover = showPopover;
     h.unmount();
     localStorage.clear();
   }
