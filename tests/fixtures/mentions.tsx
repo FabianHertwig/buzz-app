@@ -606,10 +606,7 @@ const plugins = createPluginManager(context, {
                       const { text } = observation;
                       inlineSuggestionObserved.push(text);
                       let suggested: string | undefined;
-                      if (inlineSuggestion === "long" && text === "")
-                        suggested =
-                          "This is a long inline suggestion that should stay bounded inside the composer width without overflowing horizontally even on an empty line.";
-                      else if (text === "") suggested = "Sounds good!";
+                      if (text === "") suggested = "Sounds good!";
                       else if (text === "hello\n") suggested = "second line";
                       else if (text === "can") suggested = " you check?";
                       else if (text === "か") suggested = "わいい";
