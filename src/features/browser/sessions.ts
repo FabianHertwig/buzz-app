@@ -1,5 +1,5 @@
 import type { BuilderlabViewerSession } from "./api";
-import type { BrowserBounds, BrowserPlatform } from "./platform";
+import type { BrowserBounds, BrowserPlatform, BrowserStatus } from "./platform";
 
 /** Native guests open at once; past this the least recently shown hidden one
  * closes, and its view attaches again when it is shown. */
@@ -8,6 +8,11 @@ const MAX_GUESTS = 4;
 const PARK_MS = 10 * 60_000;
 /** Hiding ignores bounds, but the command still takes some. */
 const HIDDEN: BrowserBounds = { x: 0, y: 0, width: 1, height: 1 };
+
+/** `url` as the website reports it, so spellings of one address compare equal. */
+function address(url: string): URL | undefined {
+  return URL.canParse(url) ? new URL(url) : undefined;
+}
 
 /** Each mounted view has its own native guest, which keeps its page while
  * hidden. Lifecycle calls run in order. A view may park its guest when it
@@ -25,6 +30,9 @@ export class BrowserSessions {
   /** Each page's last title, so its tab keeps one name while the page is
    * hidden, loading or opened again. */
   private readonly titles = new Map<string, string>();
+
+  /** Where each page's address first settled, as when `/` redirects. */
+  private readonly landings = new Map<string, string>();
 
   constructor(private readonly platform: BrowserPlatform) {}
 
@@ -133,6 +141,32 @@ export class BrowserSessions {
 
   rememberTitle(key: string, title: string): void {
     if (title) this.titles.set(key, title);
+  }
+
+  hasLanded(key: string): boolean {
+    return this.landings.has(key);
+  }
+
+  /** Records where the page opened under `key` at `url` settled. Only the
+   * link's own site counts: someone may have followed a link off it before it
+   * settled, and that page must not pass for the link. */
+  rememberLanding(key: string, url: string, settled: BrowserStatus): void {
+    const landed = address(settled.url);
+    if (landed && !settled.error && landed.origin === address(url)?.origin)
+      this.landings.set(key, settled.url);
+  }
+
+  /** Whether the page opened under `key` at `url` still shows that link, or
+   * the page it redirects to. */
+  shows(key: string, url: string, status: BrowserStatus): boolean {
+    const shown = address(status.url)?.href;
+    return (
+      !status.error &&
+      shown !== undefined &&
+      [url, this.landings.get(key)].some(
+        (link) => link !== undefined && address(link)?.href === shown,
+      )
+    );
   }
 
   /** Whether this session's guest is still open. */

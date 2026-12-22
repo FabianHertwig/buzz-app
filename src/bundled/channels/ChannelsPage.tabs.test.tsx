@@ -866,7 +866,10 @@ it("a channel link opened again keeps its app tab and asks it to show the link",
   request();
   const draft = await screen.findByRole("textbox", { name: "App draft" });
   fireEvent.change(draft, { target: { value: "Unsent" } });
+  // An agent can open the app again while someone types elsewhere.
+  h.composer.focus();
   request();
+  expect(h.composer).toHaveFocus();
   expect(screen.getAllByRole("tab", { name: "App" })).toHaveLength(1);
   expect(screen.getByRole("textbox", { name: "App draft" })).toBe(draft);
   expect(draft).toHaveValue("Unsent");

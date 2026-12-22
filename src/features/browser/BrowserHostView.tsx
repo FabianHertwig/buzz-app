@@ -44,15 +44,6 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Whether `current` is `wanted`, as the website reports addresses. */
-function showsUrl(current: string, wanted: string): boolean {
-  try {
-    return new URL(current).href === new URL(wanted).href;
-  } catch {
-    return current === wanted;
-  }
-}
-
 function boundsFor(element: HTMLElement): BrowserBounds {
   const rectangle = element.getBoundingClientRect();
   const x = Math.max(0, rectangle.left);
@@ -129,13 +120,9 @@ export function BrowserHostView({
   // A link opened again while the guest attaches, which may resume an
   // earlier page; the guest goes to the link once it opens.
   const pendingLink = useRef(false);
-  // Sends the guest to the link unless it already shows it: loading the page
-  // it shows again would discard what's typed there.
-  const returnToLink = useEffectEvent(async (sessionId: string) => {
-    const shown = await platform.status(sessionId);
-    if (shown.error || !showsUrl(shown.url, url))
-      await platform.navigate(sessionId, url);
-  });
+  // The guest was sent to the link and has not settled yet; where it settles
+  // counts as the link, which may redirect.
+  const landing = useRef(false);
   // Where the guest last was, so a view whose guest was closed to make room
   // reopens there instead of at its starting URL.
   const resumeUrl = useRef(url);
@@ -180,6 +167,14 @@ export function BrowserHostView({
   const tabOwner = tabHost?.owner;
   // The last title the page had names it until it reports another.
   const titleKey = `${storage ?? ""}\n${url}`;
+  // Sends the guest to the link unless it already shows it: loading the page
+  // it shows again would discard what's typed there.
+  const returnToLink = useEffectEvent(async (sessionId: string) => {
+    const shown = await platform.status(sessionId);
+    if (sessions.shows(titleKey, url, shown)) return;
+    await platform.navigate(sessionId, url);
+    landing.current = true;
+  });
   const tabLabel = status.title || sessions.title(titleKey) || label;
   useLayoutEffect(() => {
     if (!nameTab || !tabOwner || !tabLabel) return;
@@ -272,9 +267,16 @@ export function BrowserHostView({
     const poll = async () => {
       const sessionId = session.current;
       if (!sessionId || disposed || !sessions.owns(sessionId)) return;
+      // A status asked for before the guest was sent to the link can still
+      // name the page it left.
+      const awaited = landing.current;
       try {
         const next = await platform.status(sessionId);
         if (!disposed && session.current === sessionId) {
+          if (awaited && landing.current && !next.loading) {
+            landing.current = false;
+            sessions.rememberLanding(titleKey, url, next);
+          }
           // Restore app destinations, not temporary auth/consent pages or their one-use tickets.
           if (
             next.url &&
@@ -305,6 +307,8 @@ export function BrowserHostView({
       const initialBounds = boundsFor(element);
       if (!visible(initialBounds)) return;
       attachStarted = true;
+      landing.current =
+        resumeUrl.current === url && !sessions.hasLanded(titleKey);
       setStatus((previous) => ({ ...previous, loading: true }));
       sessions
         .attach(
@@ -459,6 +463,7 @@ export function BrowserHostView({
   function navigate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     editing.current = false;
+    landing.current = false;
     const target = addressInputUrl(draft);
     void run((sessionId) =>
       platform.navigate(sessionId, target.url, target.fallbackToHttp),
@@ -493,6 +498,7 @@ export function BrowserHostView({
       retryAttach.current?.();
       return;
     }
+    if (value !== "reload") landing.current = false;
     void run((sessionId) => platform.action(sessionId, value));
   }
 

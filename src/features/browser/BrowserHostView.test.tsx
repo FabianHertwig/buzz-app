@@ -1239,6 +1239,44 @@ it("goes back to its link when opened again, only if the page moved", async () =
   expect(platform.attach).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  ["the page its link redirects to", "https://app.example/home", 0],
+  ["another site reached before it settled", "https://code.example/", 1],
+])(
+  "opened again on %s, navigates only off its own site",
+  async (_, landed, navigations) => {
+    const platform = fakePlatform();
+    vi.mocked(platform.status).mockResolvedValue({
+      url: landed,
+      title: "Page",
+      loading: false,
+      error: null,
+    });
+    const sessions = new BrowserSessions(platform);
+    const view = (openRequest?: number) => (
+      <BrowserHostView
+        url="https://app.example/"
+        openRequest={openRequest}
+        platform={platform}
+        sessions={sessions}
+        pollInterval={50_000}
+      />
+    );
+    const { rerender } = render(view());
+    await waitFor(() =>
+      expect(screen.getByLabelText("Address")).toHaveValue(landed),
+    );
+    const polled = vi.mocked(platform.status).mock.calls.length;
+    await act(async () => rerender(view(1)));
+    await waitFor(() =>
+      expect(vi.mocked(platform.status).mock.calls.length).toBeGreaterThan(
+        polled,
+      ),
+    );
+    expect(platform.navigate).toHaveBeenCalledTimes(navigations);
+  },
+);
+
 it("shows its link once a guest that failed or is still opening opens", async () => {
   const platform = fakePlatform();
   const opening = deferred<string>();

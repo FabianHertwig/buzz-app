@@ -551,7 +551,7 @@ it.each([
 );
 
 it("a thread or Bestie link opened again keeps its app tab and asks it to show the link", () => {
-  const { h } = linkTabs(true);
+  const { h, panel } = linkTabs(true);
   const shown = () =>
     h.result.current.items.map(
       (item) =>
@@ -571,6 +571,24 @@ it("a thread or Bestie link opened again keeps its app tab and asks it to show t
   });
   expect(shown()).toEqual([
     expect.objectContaining({ target: "https://app.example/", openRequest: 1 }),
+  ]);
+  // Moving the tab to a thread is not a link opening: the count stays.
+  act(() => {
+    h.result.current.open(
+      {
+        channelId: "alpha",
+        rootId: "root",
+        panel,
+        target: "https://app.example/",
+      },
+      true,
+    );
+  });
+  expect(shown()).toEqual([
+    expect.objectContaining({
+      context: expect.objectContaining({ rootId: "root" }),
+      openRequest: 1,
+    }),
   ]);
 });
 

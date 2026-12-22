@@ -444,7 +444,7 @@ export function PageTabs({
         return false;
       const entry = panelOpening(host.panels, channelId, target, rootId);
       if (!entry) return false;
-      secondary.open(entry, true);
+      secondary.open(entry, true, undefined, true);
       return true;
     });
   }, [host.panels, host.relay, primaryChannelId, secondary.open, session]);
@@ -874,7 +874,7 @@ export function PageTabs({
         );
       } else {
         setLayer(undefined);
-        secondary.open(entry, true);
+        secondary.open(entry, true, undefined, true);
       }
       return true;
     };

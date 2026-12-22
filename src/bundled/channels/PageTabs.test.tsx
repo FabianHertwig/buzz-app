@@ -1013,7 +1013,9 @@ it("opens a registered panel inline, dismisses it on return to chat and respects
             id: "item",
             title: "Item",
             matches: (target) => target === panelTarget,
-            component: () => <p>Item details</p>,
+            component: ({ openRequest }) => (
+              <p data-open-request={openRequest}>Item details</p>
+            ),
           });
           ctx.panels.register({
             id: "second",
@@ -1076,6 +1078,14 @@ it("opens a registered panel inline, dismisses it on return to chat and respects
       ).toBe(true);
     });
     expect(screen.queryByRole("dialog")).toBeNull();
+    // Opened again, the tab is asked to show its target again.
+    act(() => {
+      panels.requestOpen({ channelId: "alpha", target: panelTarget });
+    });
+    expect(screen.getByText("Item details")).toHaveAttribute(
+      "data-open-request",
+      "1",
+    );
     expect(screen.getAllByText("Item details")).toHaveLength(1);
     expect(screen.getByRole("tab", { name: /Item/ })).toBeVisible();
 

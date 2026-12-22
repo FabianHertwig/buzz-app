@@ -146,6 +146,9 @@ export type PanelOpening = {
   channelContext?: ChannelPanelContext;
   /** See `PanelProps.openRequest`. */
   openRequest?: number;
+  /** The opening this one repeats. Its tab keeps that identity, so a link
+   * opened again doesn't move focus or retire the panel's callbacks. */
+  instance?: object;
 };
 /** The panel a link opens, kept in the thread it was opened from. */
 export const panelOpening = (

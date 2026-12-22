@@ -25,7 +25,7 @@ export type BrowserViewProps = Readonly<{
   /** Opens where `builderlab`'s sign-in is renewed, for an app that refused
    * it. Without it, that page offers only Try again. */
   openSignIn?: (() => void) | undefined;
-  /** Each change loads `url` again, wherever the page has gone since. */
+  /** Each change sends the page back to `url`, unless it still shows it. */
   openRequest?: number | undefined;
 }>;
 
