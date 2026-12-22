@@ -91,6 +91,34 @@ it("brings a tool back while it is on, then until focus leaves it", async () => 
   expect(slot().hidden).toBe(true);
 });
 
+it.each(["parent", "visibility"])(
+  "releases a tool once its popup finishes closing via %s",
+  async (via) => {
+    render(
+      <>
+        <Folded>
+          <button type="button" aria-expanded="true" aria-controls="options">
+            Tool
+          </button>
+        </Folded>
+        <div>
+          <div id="options" role="menu" />
+        </div>
+      </>,
+    );
+    await settle();
+    const popup = screen.getByRole("menu");
+    tool().setAttribute("aria-expanded", "false");
+    await settle();
+    // Keep the tool in place until the popup finishes its exit.
+    expect(slot().hidden).toBe(false);
+    if (via === "parent") popup.parentElement?.setAttribute("hidden", "");
+    else popup.style.visibility = "hidden";
+    await settle();
+    expect(slot().hidden).toBe(true);
+  },
+);
+
 it("gives focus to a tool that opens late, unless the person has gone on", async () => {
   for (const moved of [false, true]) {
     // Resolve after the press has settled, with no race between timers.

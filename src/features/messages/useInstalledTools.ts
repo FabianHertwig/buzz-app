@@ -241,10 +241,7 @@ export function useInstalledTools(
   const closing = useCallback((id: string, settled: boolean) => {
     const popup = popups.current.get(id);
     const element = popup ? document.getElementById(popup) : null;
-    if (
-      element?.matches(popupSelector) &&
-      getComputedStyle(element).display !== "none"
-    )
+    if (element?.matches(popupSelector) && drawn(element, document.body))
       return true;
     if (!popups.current.has(id)) return false;
     if (settled && !popup) {
