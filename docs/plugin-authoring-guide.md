@@ -918,6 +918,39 @@ model ID (up to 200 characters). Buzz attaches the model-unavailable tag so the
 owner can switch models inline from the reply; older hosts ignore
 `modelUnavailable` and post `text` without the tag.
 
+### Request a thread title on send
+
+The optional method `ctx.conversation.registerOutgoingTitlePolicy` is the
+capability marker. Older hosts omit it and send as usual.
+
+```ts
+ctx.conversation.registerOutgoingTitlePolicy?.({
+  id: "summaries",
+  requestTitle: ({ scope, channelId, recipients }) =>
+    isSummaryChannel(scope, channelId) && recipients.length === 0,
+});
+```
+
+For a new top-level post in a stream or forum, the main composer supplies a
+frozen snapshot of the relay session's `scope`, the `viewer` public key,
+`channelId`, and notification `recipients` after removing references. Check
+the scope before looking up channel state. Replies, forwards, edits, DMs,
+Solo chats and huddles are excluded.
+
+Buzz starts policies in ascending `pluginId/id` order without waiting between
+calls. Return a boolean or a promise of one. The first exact `true` from a
+still active policy requests the signed `["thread-title", "1"]` tag. Throws,
+rejections and timeouts count as no request. All policies share 1500 ms.
+Stop work when the supplied `signal` aborts on cancellation, timeout or a
+decision. Disabling the plugin withdraws its policies.
+
+The host still checks the draft revision, runs send gates and signs the message.
+A policy cannot change content, recipients or other tags, hold a message,
+or force delivery. The request travels with a scheduled post or a gate's
+saved `OutgoingMessage.threadTitle`. Each viewer's client decides how to
+display the title. Clients that require a single line can show a multiline
+post in full even when it carries the tag.
+
 ### Minimize a rendered message
 
 Check `ctx.conversation.minimizedMessages === true` before relying on minimized

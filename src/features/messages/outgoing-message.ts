@@ -1,4 +1,10 @@
-import type { ContributionReader, SendGate } from "../conversation/contracts";
+import type { Contribution } from "../../plugins/contributions";
+import type {
+  ContributionReader,
+  OutgoingTitlePolicy,
+  SendGate,
+} from "../conversation/contracts";
+import { isHuddleRoom } from "../huddle/lifecycle";
 import type { UploadedAttachment } from "../relay/attachments";
 import type { MentionPicks } from "../relay/messages";
 import type { RelaySession } from "../relay/session";
@@ -14,6 +20,8 @@ export type OutgoingMessage = Readonly<{
   channelId: string;
   /** A thread reply's root, and the reply it answers when not the root. */
   threadRootId?: string;
+  /** Preserve a title request when a send gate holds this post. */
+  threadTitle?: true;
   parentId?: string;
   /** Also show this direct reply in its channel. */
   broadcast?: true;
@@ -33,6 +41,84 @@ const freeze = <T extends object>(item: T) => {
     if (nested && typeof nested === "object") freeze(nested);
   return Object.freeze(item);
 };
+
+function titleChannel(session: RelaySession, channelId: string) {
+  const channel = session.channels
+    .list()
+    .channels.find((item) => item.id === channelId);
+  return (
+    (channel?.channelType === "stream" || channel?.channelType === "forum") &&
+    !channel.huddle &&
+    !isHuddleRoom(channel.description)
+  );
+}
+
+/** Resolve once for the whole send, before the composer accepts the draft. */
+export function requestOutgoingTitle(
+  policies: ContributionReader<OutgoingTitlePolicy> | undefined,
+  session: RelaySession,
+  channelId: string,
+  recipients: readonly string[],
+  attempt: AbortSignal,
+): false | Promise<boolean> {
+  const entries = policies?.snapshot();
+  const { viewer, scope } = session;
+  if (
+    !entries?.length ||
+    !viewer ||
+    attempt.aborted ||
+    !titleChannel(session, channelId)
+  )
+    return false;
+
+  const controller = new AbortController();
+  const context = Object.freeze({
+    channelId,
+    viewer,
+    scope,
+    recipients: Object.freeze([...recipients]),
+    signal: controller.signal,
+  });
+  return new Promise<boolean>((resolve) => {
+    const stop = () => finish(false);
+    const budget = 1500;
+    const deadline = performance.now() + budget;
+    const timer = setTimeout(stop, budget);
+    attempt.addEventListener("abort", stop, { once: true });
+    function finish(title: boolean) {
+      clearTimeout(timer);
+      attempt.removeEventListener("abort", stop);
+      resolve(title);
+      controller.abort();
+    }
+    let remaining = entries.length;
+    async function ask(entry: Contribution<OutgoingTitlePolicy>) {
+      try {
+        const answer = await entry.requestTitle(context);
+        if (controller.signal.aborted) return;
+        // A promise can settle before an overdue timer gets a turn.
+        if (performance.now() >= deadline) return stop();
+        if (
+          answer === true &&
+          policies?.snapshot().includes(entry) &&
+          titleChannel(session, channelId)
+        ) {
+          finish(true);
+          return;
+        }
+      } catch {
+        // A failed policy cannot prevent another policy or the send.
+      }
+      if (--remaining === 0) stop();
+    }
+    for (const entry of [...entries].sort((a, b) =>
+      a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
+    )) {
+      if (performance.now() >= deadline) return stop();
+      void ask(entry);
+    }
+  });
+}
 
 /** The first gate answer other than false: true when a gate keeps the
  * message, `{ refuse }` when one refuses it. Gates are asked by contribution
@@ -106,6 +192,10 @@ export async function publishOutgoing(
           undefined,
           message.references,
           message.picks,
+          ...(message.threadTitle === true &&
+          titleChannel(session, message.channelId)
+            ? [true]
+            : []),
         );
   return tokens.length || teams.length
     ? signMessageTokens(tokens, publish, teams)

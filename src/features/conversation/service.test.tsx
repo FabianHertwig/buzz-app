@@ -614,11 +614,20 @@ it("registers a details policy and withdraws it with its plugin", async () => {
   );
 });
 
-it("withdraws minimization and thread broadcast policies with their plugin", async () => {
+it("withdraws conversation policies with their plugin", async () => {
   const h = harness({
     inject: ["conversation"],
     apply(ctx) {
       expect(ctx.conversation.minimizedMessages).toBe(true);
+      expect(() =>
+        ctx.conversation.registerOutgoingTitlePolicy?.({
+          id: "invalid",
+        } as never),
+      ).toThrow();
+      ctx.conversation.registerOutgoingTitlePolicy?.({
+        id: "updates",
+        requestTitle: ({ channelId }) => channelId === "updates",
+      });
       for (const invalid of [
         { id: undefined },
         { subscribe: null },
@@ -649,11 +658,13 @@ it("withdraws minimization and thread broadcast policies with their plugin", asy
   await vi.waitFor(() =>
     expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(1),
   );
+  expect(h.service.outgoingTitlePolicies.snapshot()).toHaveLength(1);
   expect(h.service.minimizationPolicies.snapshot()).toHaveLength(1);
   h.runtime.reconcile([]);
   await vi.waitFor(() =>
     expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(0),
   );
+  expect(h.service.outgoingTitlePolicies.snapshot()).toHaveLength(0);
   expect(h.service.minimizationPolicies.snapshot()).toHaveLength(0);
 });
 

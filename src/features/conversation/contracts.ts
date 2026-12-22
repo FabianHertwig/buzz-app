@@ -686,6 +686,7 @@ export type ConversationExtensions = Readonly<{
   settings?: LinkPreviewSettings | undefined;
   codeBlocks?: ContributionReader<CodeBlockRenderer>;
   annotators?: ContributionReader<ComposerAnnotator>;
+  outgoingTitlePolicies?: ContributionReader<OutgoingTitlePolicy>;
   sendGates?: ContributionReader<SendGate>;
   detailsPolicies?: ContributionReader<DetailsPolicy>;
   threadBroadcastPolicies?: ContributionReader<ThreadBroadcastPolicy>;
@@ -728,6 +729,27 @@ export type ComposerDefault = Readonly<{
   ): string | ComposerRecipientSet | undefined;
   subscribe(listener: () => void): () => void;
 }>;
+/** Requests a signed thread title for a new top-level stream or forum post
+ * from the composer. Buzz starts policies in contribution-key order without
+ * waiting between them. Any active policy answering exactly true wins.
+ * Throws, rejections and answers after the shared 1500 ms limit are ignored.
+ * The host retains signing, content, recipients, cancellation and send gates. */
+export type OutgoingTitlePolicy = Readonly<{
+  id: string;
+  requestTitle(
+    context: Readonly<{
+      /** Match against the relay session's scope before reading channel state. */
+      scope: string;
+      channelId: string;
+      viewer: string;
+      /** Notification recipients after removing references. */
+      recipients: readonly string[];
+      /** Aborted when the send is canceled or a decision is reached. */
+      signal: AbortSignal;
+    }>,
+  ): boolean | Promise<boolean>;
+}>;
+
 /** Decides whether a message a conversation composer is about to publish
  * goes out now. The host asks gates in contribution-key order, after the
  * composer's own prompts and uploads; the first gate that answers true or

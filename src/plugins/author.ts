@@ -232,6 +232,7 @@ export type {
   DetailsPolicy,
   DetailsPolicyContext,
   OutgoingMessage,
+  OutgoingTitlePolicy,
   SendGate,
   TargetOpener,
 } from "../features/conversation/contracts";
