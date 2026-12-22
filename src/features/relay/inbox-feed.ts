@@ -8,6 +8,11 @@ import { freezeArray } from "../../shared/freeze-array.ts";
 import { isTransientFailure } from "./errors";
 
 const mentionKinds = [9, 40002];
+/** DMs and agents' replies tag the viewer too, so a small page fills with them
+ * and an older mention never reaches Activity. */
+const MENTION_LIMIT = 500;
+/** Targets per updates walk, each with its own read budget. */
+const UPDATE_TARGETS = 250;
 const cursorOf = (event: RelayEvent) => ({
   until: event.created_at,
   before_id: event.id,
@@ -167,7 +172,7 @@ export function createInboxFeed({
         const mentionFilter: ReadFilter = {
           kinds: mentionKinds,
           "#p": [viewer],
-          limit: 50,
+          limit: MENTION_LIMIT,
         };
         const mentions = await addressedRead(
           mentionFilter,
@@ -194,24 +199,27 @@ export function createInboxFeed({
             ...project(mentions).map((event) => event.id),
           ]),
         ];
-        const updates = await overlays(
-          targets,
-          [40003, 5, 9005],
-          owned.signal,
-          priority,
-        );
-        const edits = updates.filter((event) => event.kind === 40003);
-        await overlays(
-          [
-            ...new Set([
-              ...retainedEditIds(targets),
-              ...edits.map((event) => event.id),
-            ]),
-          ],
-          [5, 9005],
-          owned.signal,
-          priority,
-        );
+        for (let at = 0; at < targets.length; at += UPDATE_TARGETS) {
+          const batch = targets.slice(at, at + UPDATE_TARGETS);
+          const updates = await overlays(
+            batch,
+            [40003, 5, 9005],
+            owned.signal,
+            priority,
+          );
+          const edits = updates.filter((event) => event.kind === 40003);
+          await overlays(
+            [
+              ...new Set([
+                ...retainedEditIds(batch),
+                ...edits.map((event) => event.id),
+              ]),
+            ],
+            [5, 9005],
+            owned.signal,
+            priority,
+          );
+        }
         if (closed || generation !== epoch) return;
         publish({
           status: "ready",

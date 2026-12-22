@@ -103,8 +103,49 @@ it("reads addressed history independently of the retained unread window, never a
     },
   ]);
   expect(h.query.mock.calls[0]?.[0]).toEqual([
-    { kinds: [40002, 9], "#p": [h.viewer.pubkey], limit: 50 },
+    { kinds: [40002, 9], "#p": [h.viewer.pubkey], limit: 500 },
   ]);
+});
+it("lists an older mention behind hundreds of newer replies that tag the viewer, with its edit", async () => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const old = addressed(h, "older mention", 20);
+  const edit = signed(h.alice, {
+    kind: 40003,
+    created_at: 21,
+    content: "older mention, edited",
+    tags: [
+      ["h", "room"],
+      ["e", old.id],
+    ],
+  });
+  const newer = Array.from({ length: 300 }, (_, i) =>
+    addressed(h, `reply ${i}`, 400 - i),
+  );
+  const targets: number[] = [];
+  h.query.mockImplementation(async ([filter]) => {
+    if (filter?.["#p"]) return [...newer, old].slice(0, filter.limit);
+    const ids = filter?.["#e"] ?? [];
+    targets.push(ids.length);
+    return filter?.kinds?.includes(40003) &&
+      ids.includes(old.id) &&
+      filter.until === undefined
+      ? [edit]
+      : [];
+  });
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  expect(rows(h)).toHaveLength(301);
+  expect(rows(h).at(-1)).toMatchObject({
+    messageId: old.id,
+    preview: "older mention, edited",
+    mentioned: true,
+  });
+  // Each batch of targets keeps its own bounded updates walk.
+  expect(Math.max(...targets)).toBe(250);
 });
 it("reconciles live addressed updates and drops membership-revoked history before listeners", async () => {
   const h = setup();
@@ -632,7 +673,7 @@ it("settles a signed old addressed edit after 500 newer ordinary rows without op
   expect(filters.find((filter) => filter["#p"])).toEqual({
     kinds: [40002, 9],
     "#p": [h.viewer.pubkey],
-    limit: 50,
+    limit: 500,
   });
   expect(h.session.channels.window("room").rows).toEqual([]);
 });

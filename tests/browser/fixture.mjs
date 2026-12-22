@@ -1966,7 +1966,7 @@ export const test = base.extend({
           filter.kinds.includes(7) ? [7] : [9, 40002],
         );
         expect(filter["#p"]).toEqual([viewer]);
-        expect(filter.limit).toBe(50);
+        expect(filter.limit).toBe(filter.kinds.includes(7) ? 50 : 500);
         const candidates = [...histories.entries()]
           .filter(([key]) => key.startsWith(`${community}/`))
           .flatMap(([, events]) => events)
