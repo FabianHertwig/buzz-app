@@ -184,15 +184,17 @@ jobs:
     if: github.event_name != 'workflow_dispatch'
     name: Rust and tool integration
     # Select one runner class, shared by native and browser jobs below.
-    # Use the PR author so rerunning a bot PR keeps standard runners.
-    # Fork-owned workflows retain runners they can access.
+    # Human PRs and main pushes use the larger runners; bot PRs and fork-owned
+    # workflows retain standard runners they can access.
     strategy:
       matrix:
         runner_class: &runner_class
           - >-
             ${{ github.repository == 'block/buzz-app' &&
-                github.event_name == 'pull_request' &&
-                github.event.pull_request.user.type == 'User' && 'large' || 'standard' }}
+                ((github.event_name == 'pull_request' &&
+                  github.event.pull_request.user.type == 'User') ||
+                 (github.event_name == 'push' &&
+                  github.ref == 'refs/heads/main')) && 'large' || 'standard' }}
     runs-on: >-
       ${{ fromJSON(
         matrix.runner_class == 'large' &&

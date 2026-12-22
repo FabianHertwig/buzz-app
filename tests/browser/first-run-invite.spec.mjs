@@ -9,7 +9,6 @@ import { watchPageErrors } from "./page-errors.mjs";
 // state matrix lives in identity.test.tsx; this records the journey, a real
 // reload included, for review.
 test.use({
-  video: { mode: "on", size: { width: 1280, height: 800 } },
   viewport: { width: 1280, height: 800 },
 });
 

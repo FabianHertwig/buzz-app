@@ -4,7 +4,7 @@ import { settle, wheel, keyScroll } from "./timeline.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 import { writeFile } from "node:fs/promises";
 
-test.use({ video: "on", viewport: { width: 620, height: 720 } });
+test.use({ viewport: { width: 620, height: 720 } });
 
 const actionsFor = (row) =>
   row.getByRole("group", { name: "Message actions", includeHidden: true });

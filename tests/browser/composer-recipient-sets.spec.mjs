@@ -1,7 +1,7 @@
 import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 
-test.use({ video: "on", threadPlacement: "inline" });
+test.use({ threadPlacement: "inline" });
 
 test("switches contact and latest-message defaults and preserves the edited reply's outgoing tags", async ({
   page,

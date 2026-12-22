@@ -3,7 +3,7 @@ import { openPage } from "./navigation.mjs";
 
 // Scheduled is a Plugins-card row while messages are scheduled, and reorders
 // and unpins like the others.
-test.use({ productionBroker: true, scheduledSends: 3, video: "on" });
+test.use({ productionBroker: true, scheduledSends: 3 });
 
 test("the Scheduled row reorders and hides like other plugin rows", async ({
   page,

@@ -1,7 +1,5 @@
 import { test, expect } from "./source-fixture.mjs";
 
-test.use({ video: "on" });
-
 test("uses compact artifact reads for the Docs index and body search", async ({
   page,
 }, testInfo) => {

@@ -22,7 +22,7 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
   app,
   browserName,
   context,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-appearance.v1", "dark"),
   );
@@ -187,7 +187,7 @@ test("header actions use the full-size menu and retain pane/dialog focus owners"
   await nameEditor
     .getByRole("radio", { name: "Temporary", exact: true })
     .click();
-  await checkDurationConsumer(page, nameEditor, "edit-duration", testInfo, {
+  await checkDurationConsumer(page, nameEditor, {
     nextControl: nameEditor.getByRole("button", {
       name: "Cancel",
       exact: true,

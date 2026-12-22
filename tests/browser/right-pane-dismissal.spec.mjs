@@ -5,7 +5,6 @@ import { openChannelDetails } from "./channel-details.mjs";
 import { hoverMessage } from "./message-actions.mjs";
 
 test.use({
-  video: "on",
   productionBroker: true,
   readState: true,
   threadUnread: true,

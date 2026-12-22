@@ -47,7 +47,7 @@ test("a team's tag and its preview say who the message didn't notify", async ({
 
 test("a team stays one chip in the composer, previews on hover and sends each member's name with one tag", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/fixtures/mentions.html?teams");
   const input = page.getByRole("textbox", { name: "Message #General" });
   await input.pressSequentially("@the honey");
@@ -62,7 +62,6 @@ test("a team stays one chip in the composer, previews on hover and sends each me
   await expect(preview.getByRole("button", { name: /profile$/ })).toHaveCount(
     2,
   );
-  await page.screenshot({ path: testInfo.outputPath("composer.png") });
   // Looking at the team leaves the draft and its caret alone.
   await page.mouse.move(2, 2);
   await expect(preview).toHaveCount(0);
@@ -94,7 +93,7 @@ test("a team stays one chip in the composer, previews on hover and sends each me
 
 test("a team's chip looks like the agent's beside it while typing", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/fixtures/mentions.html?teams&identity-names");
   const input = page.getByRole("textbox", { name: "Message #General" });
   await input.pressSequentially("@the honey");
@@ -111,6 +110,5 @@ test("a team's chip looks like the agent's beside it while typing", async ({
   const agent = input.locator('[data-kind="agent"]');
   await expect(agent.locator(".inline-chip-avatar")).toHaveCount(1);
   await page.mouse.move(2, 2);
-  await page.screenshot({ path: testInfo.outputPath("composer-beside.png") });
   expect(await look(team)).toEqual(await look(agent));
 });
