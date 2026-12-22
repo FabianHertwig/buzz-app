@@ -946,7 +946,11 @@ function ThreadMessages({
     () => replyTree(snapshot.replies, snapshot.root?.id),
     [snapshot.replies, snapshot.root?.id],
   );
-  const titlePresentation = useThreadTitlePresentation(scope, channelId);
+  const titlePresentation = useThreadTitlePresentation(
+    scope,
+    channelId,
+    conversationKind,
+  );
   const leaves = useMemo(
     () =>
       (tree.children.get(undefined) ?? []).filter(

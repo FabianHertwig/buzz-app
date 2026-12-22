@@ -131,7 +131,7 @@ export function ChannelHeaderMenu({
       {channel && (
         <ThreadTitlePresentationMenuItems
           scope={session.scope}
-          channelId={channel.id}
+          channel={channel}
           separator
         />
       )}
