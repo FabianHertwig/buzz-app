@@ -40,6 +40,7 @@ and token in both themes.
 | A hint on a control | `Tooltip`, or `title` on `Button`/`IconButton` |
 | A preview of an object | `PreviewCard` |
 | A card under a message for a link | `SmallCard` in the preview rail; see [Preview rail](#preview-rail) |
+| A card in content that isn't a link | `ContentCard as="button"` for one that opens something in the app, `as="div"` for a plain frame; `bleed` when the content is the card, such as a profile |
 | A few cards to look through one at a time | `Carousel`; one card in front, its neighbours behind it, and only the front one can be used |
 | A row of items that scrolls sideways | `ScrollRow`; it snaps, drags and keeps the next item peeking past the edge |
 | An introduction that opens on its own, such as a tour | Ask the `tours` service for a turn; see [Introductions](#introductions) |

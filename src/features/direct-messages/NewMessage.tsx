@@ -2,7 +2,7 @@ import { MAX_QUIET, QUIET_LIMIT } from "../messages/quiet-mentions";
 import { hostComposerProvenance } from "../messages/mention-draft";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import { Carousel } from "../../shared/design-system/ui/Carousel";
-import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
+import { ContentCard } from "../../shared/design-system/ui/ContentCard";
 import { ProfileCard } from "../profiles/ProfileCard";
 import { useProfileOpener } from "../profiles/useProfileOpener";
 import { agentUnavailable } from "../agents/choices";
@@ -919,15 +919,18 @@ function Introduction({
             />
           );
           return open ? (
-            <SurfaceButton
-              className={styles.person}
+            <ContentCard
+              as="button"
+              bleed
               title={`View ${person.name}’s profile`}
               onClick={(event) => open(event.currentTarget)}
             >
               {card}
-            </SurfaceButton>
+            </ContentCard>
           ) : (
-            <div className={styles.person}>{card}</div>
+            <ContentCard as="div" bleed>
+              {card}
+            </ContentCard>
           );
         }}
       </Carousel>

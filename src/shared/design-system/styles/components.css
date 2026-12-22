@@ -1060,11 +1060,29 @@
     background: var(--surface-panel);
     color: var(--text-standard);
     text-decoration: none;
+  }
+
+  /* Only a card that opens something reacts to the pointer. */
+  .buzz-content-card:is(a, button) {
     cursor: pointer;
   }
 
+  button.buzz-content-card {
+    text-align: start;
+  }
+
+  /* The content is the card: it runs to the edge, which clips it to the
+     card's corners, and the card takes its container's width. */
+  .buzz-content-card[data-bleed] {
+    display: grid;
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+    overflow: clip;
+  }
+
   @media (hover: hover) and (pointer: fine) {
-    .buzz-content-card:hover {
+    .buzz-content-card:is(a, button):hover {
       background: var(--affordance-subtle-hover);
     }
   }

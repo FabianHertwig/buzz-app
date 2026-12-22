@@ -2692,12 +2692,24 @@ export const COMPONENT_SPECIMENS: Record<string, () => ReactNode> = {
   "shimmer-text": ShimmerTextSpecimen,
   "typing-dots": TypingDotsSpecimen,
   "content-card": () => (
-    <ContentCard href="https://example.com/article">
-      <span className="flex flex-col gap-0.5">
-        <span className="text-body-sm">A page title</span>
-        <span className="text-caption text-subtle">example.com</span>
-      </span>
-    </ContentCard>
+    <div className="grid w-56 gap-4">
+      <ContentCard href="https://example.com/article">
+        <span className="flex flex-col gap-0.5">
+          <span className="text-body-sm">A page title</span>
+          <span className="text-caption text-subtle">example.com</span>
+        </span>
+      </ContentCard>
+      <ContentCard as="button" bleed title="View Ada’s profile">
+        <span className="grid h-24 place-items-center bg-surface-inset text-body-sm">
+          Ada
+        </span>
+      </ContentCard>
+      <ContentCard as="div" bleed>
+        <span className="grid h-24 place-items-center bg-surface-inset text-body-sm">
+          Grace
+        </span>
+      </ContentCard>
+    </div>
   ),
   "scroll-row": () => (
     <ScrollRow className="gap-2" style={{ width: "20rem" }}>

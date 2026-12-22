@@ -795,16 +795,16 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     slug: "content-card",
     name: "ContentCard",
     purpose:
-      "A card inside content, such as a link preview under a message, that opens one destination.",
+      "A card inside content, such as a link preview under a message or someone's profile in a new conversation.",
     behavior:
-      "A native link; the card owns surface, edge, hover and focus, and the caller owns its content. Nested corners take --content-card-inner-radius.",
-    variants: ["default"],
+      "A native link by default, a button for something that opens in the app, or a plain frame; the card owns surface, edge, hover and focus, and the caller owns its content. Nested corners take --content-card-inner-radius. With bleed, the content runs to the card's edge and the card takes its container's width.",
+    variants: ["link (default)", "button", "plain", "bleed"],
     status: "proposed",
     collection: "components",
     owner: "desktop-new Messages",
     source: "shared/design-system/ui/ContentCard.tsx",
-    baseUi: [],
-    composes: [],
+    baseUi: [BASE_UI_PARTS.button],
+    composes: ["Tooltip"],
   },
   {
     slug: "preview-card",
