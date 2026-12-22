@@ -515,7 +515,12 @@ function ComposerToasts({
 }) {
   const composer = useComposerToast({ presented });
   composerShow = composer.show;
-  return hosted ? composer.element : null;
+  return hosted ? (
+    <>
+      {composer.status}
+      {composer.element}
+    </>
+  ) : null;
 }
 function ComposerHarness(props: { hosted?: boolean; presented?: boolean }) {
   return (
@@ -668,12 +673,38 @@ it.each(["Escape", "X", "timeout", "timeout after moving on"])(
     const movedOn = how === "timeout after moving on";
     const input = screen.getByRole("textbox");
     if (movedOn) act(() => input.focus());
+    if (how === "Escape" || how === "X") {
+      expect(before).toHaveFocus();
+      // jsdom doesn't enforce inert. The whole toast must be out of the
+      // Tab order, from the item itself through the X before the editor.
+      expect(item).toHaveAttribute("inert");
+    }
     await act(() => vi.advanceTimersByTimeAsync(4500));
     expect(item).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
     expect(movedOn ? input : before).toHaveFocus();
   },
 );
+
+it("lets a second composer toast finish leaving across the first toast's cleanup", async () => {
+  vi.useFakeTimers();
+  render(<ComposerHarness />);
+  act(() => composerShow("First", "info"));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  fireEvent.keyDown(composerItem("First"), { key: "Escape" });
+  act(() => composerShow("Second", "info"));
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  const second = composerItem("Second");
+
+  // The first toast's cleanup would fall halfway through this exit.
+  await act(() => vi.advanceTimersByTimeAsync(900));
+  fireEvent.keyDown(second, { key: "Escape" });
+  await act(() => vi.advanceTimersByTimeAsync(32));
+  await act(() => vi.advanceTimersByTimeAsync(150));
+  expect(second).toBeInTheDocument();
+  await act(() => vi.advanceTimersByTimeAsync(200));
+  expect(second).not.toBeInTheDocument();
+});
 
 it("a failure after its composer toast has gone comes as an app toast", async () => {
   render(<ComposerHarness />);
@@ -762,6 +793,7 @@ it("the composer edge holds one toast: a newer one replaces it, and a failure it
   const ivy = composerItem(
     (await inBox("Added Ivy to #design")).textContent ?? "",
   );
+  expect(ivy.closest("[inert]")).toBeNull();
   fireEvent.click(
     within(ivy as HTMLElement).getByRole("button", { name: "Remove" }),
   );

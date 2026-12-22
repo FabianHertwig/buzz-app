@@ -615,9 +615,8 @@ const COMPOSER_TOASTER_LINGER_MS = 1000;
 
 /**
  * Toasts about what an action in a composer just did, on its top edge.
- * Always mount `element`: while there is nothing to show it's an empty status,
- * there first because screen readers speak only changes to a region they
- * already know. Mount it in a zero-height, positioned line on that edge, before
+ * Always mount `status` so screen readers hear the first update. Only when
+ * `element` is present, mount it in a zero-height, positioned line before
  * the composer, so the composer covers the tucked part. A toast rises from
  * behind the edge and slides back down; hover or focus holds it, and its X or
  * Escape sends it away. Focus inside it goes back where it came from. The edge
@@ -644,6 +643,13 @@ export function useComposerToast({ presented }: { presented: boolean }) {
   const cameFrom = useRef<HTMLElement | undefined>(undefined);
   const alive = useRef(false);
   const hosted = useRef(false);
+  const retirement = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const cancelRetirement = useCallback(() => {
+    clearTimeout(retirement.current);
+    retirement.current = undefined;
+  }, []);
   // Toasts published before their toaster subscribes would be lost.
   const waiting = useRef<(() => void)[]>([]);
   // An effect that runs again at once, as under StrictMode, hasn't left.
@@ -651,11 +657,12 @@ export function useComposerToast({ presented }: { presented: boolean }) {
     alive.current = true;
     return () => {
       alive.current = false;
+      cancelRetirement();
       queueMicrotask(() => {
         if (!alive.current) current.current?.leave();
       });
     };
-  }, []);
+  }, [cancelRetirement]);
   const host = useCallback(() => {
     hosted.current = true;
     for (const publish of waiting.current.splice(0)) publish();
@@ -673,10 +680,13 @@ export function useComposerToast({ presented }: { presented: boolean }) {
   }, []);
   // Once the last toast has finished leaving, the toaster goes too.
   const retire = useCallback(() => {
-    setTimeout(() => {
+    cancelRetirement();
+    if (!alive.current) return;
+    retirement.current = setTimeout(() => {
+      retirement.current = undefined;
       if (!current.current && !waiting.current.length) setOpen(false);
     }, COMPOSER_TOASTER_LINGER_MS);
-  }, []);
+  }, [cancelRetirement]);
   const show = useCallback<ComposerToastNotify>(
     function show(
       title: string,
@@ -688,6 +698,7 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         return;
       }
       current.current?.leave();
+      cancelRetirement();
       const id = crypto.randomUUID();
       // Once it starts to leave, a result can no longer change this toast.
       let closed = false;
@@ -698,9 +709,14 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         closed = true;
         if (current.current?.id === id) current.current = undefined;
         setSpoken(undefined);
-        // Unless the person, or the action, has moved on already.
+        // Sonner's item is itself a Tab stop. Making it inert while it
+        // still holds focus would send focus to the page.
+        const item = edge.current?.querySelector(
+          "[data-sonner-toast]:not([inert])",
+        );
         if (edge.current?.contains(document.activeElement))
           cameFrom.current?.focus({ preventScroll: true });
+        item?.setAttribute("inert", "");
         cameFrom.current = undefined;
         retire();
       };
@@ -813,31 +829,29 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         speak();
       });
     },
-    [toasterId, hostThen, retire],
+    [toasterId, hostThen, retire, cancelRetirement],
   );
-  const element = (
-    <>
-      <div className="sr-only" role="status" aria-atomic="true">
-        {spoken && <span key={spoken.id}>{spoken.text}</span>}
-      </div>
-      {open && (
-        // biome-ignore lint/a11y/noStaticElementInteractions: it only notes where focus came from, which Sonner forgets when focus lands on a toast that can't be swiped.
-        <div
-          ref={edge}
-          onFocus={({ currentTarget, relatedTarget }) => {
-            if (
-              relatedTarget instanceof HTMLElement &&
-              !currentTarget.contains(relatedTarget)
-            )
-              cameFrom.current = relatedTarget;
-          }}
-        >
-          <ComposerToaster id={toasterId} host={host} />
-        </div>
-      )}
-    </>
+  const status = (
+    <div className="sr-only" role="status" aria-atomic="true">
+      {spoken && <span key={spoken.id}>{spoken.text}</span>}
+    </div>
   );
-  return { show, element };
+  const element = open ? (
+    // biome-ignore lint/a11y/noStaticElementInteractions: it only notes where focus came from, which Sonner forgets when focus lands on a toast that can't be swiped.
+    <div
+      ref={edge}
+      onFocus={({ currentTarget, relatedTarget }) => {
+        if (
+          relatedTarget instanceof HTMLElement &&
+          !currentTarget.contains(relatedTarget)
+        )
+          cameFrom.current = relatedTarget;
+      }}
+    >
+      <ComposerToaster id={toasterId} host={host} />
+    </div>
+  ) : null;
+  return { show, status, element };
 }
 
 /** What the composer's status says; a new id says the same words again. */
