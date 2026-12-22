@@ -29,12 +29,18 @@ export interface ActivityApiHost {
   /** The relay advertised `buzz-v1-follow-sync`: it takes a dated
    * `set_follow` and serves `/me/follows`. */
   readonly followSync?: boolean;
+  /** The relay advertised `buzz-v1-read-state-signal`. */
+  readonly readStateSignal?: boolean;
 }
 
 /** NIP-11 `supported_extensions` entry advertising `/buzz/v1` `carry_state`. */
 export const CARRY_STATE_EXTENSION = "buzz-v1-carry-state";
 /** The same for a dated `set_follow` and `GET /me/follows`. */
 export const FOLLOW_SYNC_EXTENSION = "buzz-v1-follow-sync";
+/** NIP-11 `supported_extensions` entry advertising the read-state signal. */
+const READ_STATE_SIGNAL_EXTENSION = "buzz-v1-read-state-signal";
+/** The ephemeral event that says "read `since` now". */
+export const READ_STATE_SIGNAL_KIND = 24260;
 
 /** The message kinds the relay counts as activity (NIP-11 `buzz_v1`
  * `eligible_kinds` at this version). */
@@ -63,6 +69,9 @@ export const carryStateSupported = (info: unknown) =>
 /** NIP-11 `buzz-v1-follow-sync`: present when the relay syncs follows. */
 export const followSyncSupported = (info: unknown) =>
   extensionSupported(info, FOLLOW_SYNC_EXTENSION);
+/** NIP-11 `buzz-v1-read-state-signal`: present when the relay sends it. */
+export const readStateSignalSupported = (info: unknown) =>
+  extensionSupported(info, READ_STATE_SIGNAL_EXTENSION);
 
 export type ActivityRowKind = "channel" | "dm" | "solo" | "thread";
 export type ActivityRow = Readonly<{
@@ -482,6 +491,8 @@ export type IntentResponse = Readonly<{
   rows: readonly ActivityRow[];
   /** What each thread an applied `set_follow` named is now. */
   follows: readonly RelayFollow[];
+  /** The `content` of the read-state signal this write sends, if any. */
+  signal?: string;
 }>;
 
 const SETTLED = new Set<unknown>(["applied", "blocked", "invalid"]);
@@ -514,6 +525,7 @@ export function parseIntentResponse(
         .slice(0, ACTIVITY_MAX_INTENTS)
         .flatMap((value) => parseFollow(value) ?? []),
     ),
+    ...(typeof body.signal === "string" ? { signal: body.signal } : {}),
   });
 }
 

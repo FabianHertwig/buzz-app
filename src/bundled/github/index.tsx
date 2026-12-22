@@ -55,6 +55,7 @@ import {
   type PullStates,
 } from "./pull-states";
 import { addPullStateTool } from "./pull-state-tool";
+import { createManualChecks } from "./manual-checks";
 import { gitHubPulls } from "./service";
 import { isRetryableRead, retryRead } from "../../features/relay/read-retry";
 import { stateIcons } from "./pull-state-view";
@@ -305,13 +306,17 @@ export const apply: PluginModule["apply"] = (ctx) => {
   addPullStateTool(ctx.agents, states);
   // Other plugins can see the states the app holds, and keep the pull
   // requests they show read, until this plugin stops.
+  const manualChecks = createManualChecks();
   ctx.provide(
     "githubPulls",
-    gitHubPulls(states, (end) => ctx.effect(() => end)),
+    gitHubPulls(states, (end) => ctx.effect(() => end), manualChecks),
   );
   // Agents can watch pull requests where the app runs them.
   ctx.inject(["agents", "host", "navigation"], (scope) =>
-    watchPulls(scope, states, gh, presentPull(scope.navigation)),
+    watchPulls(scope, states, gh, {
+      present: presentPull(scope.navigation),
+      isManual: manualChecks.has,
+    }),
   );
   // One settings destination for the plugin, retaining its existing deep link.
   ctx.inject(["settingsCards"], (scope) => {

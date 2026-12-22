@@ -85,6 +85,7 @@ export function scriptedRelay(
   options: {
     carryState?: boolean | undefined;
     followSync?: boolean | undefined;
+    readStateSignal?: boolean | undefined;
   } = {},
 ) {
   const sent: Sent[] = [];
@@ -92,6 +93,7 @@ export function scriptedRelay(
   const host: ActivityApiHost = {
     ...(options.carryState ? { carryState: true } : {}),
     ...(options.followSync ? { followSync: true } : {}),
+    ...(options.readStateSignal ? { readStateSignal: true } : {}),
     async request(path, body) {
       sent.push({ path, body });
       const answer = answers[body === undefined ? "read" : "write"].shift();

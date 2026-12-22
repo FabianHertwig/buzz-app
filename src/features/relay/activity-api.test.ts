@@ -7,6 +7,7 @@ import {
   parseActivityPage,
   parseIntentResponse,
   parseIntentWire,
+  readStateSignalSupported,
 } from "./activity-api";
 
 const channel = "a5f83450-f4a9-41a6-8190-73d99d534a8e";
@@ -256,6 +257,9 @@ test("only version 2 at /buzz/v1 turns the API on", () => {
     activityApiSupported(info({ version: 2, base_path: "/buzz/v2" })),
   ).toBe(false);
   expect(activityApiSupported({ name: "older relay" })).toBe(false);
+  const listed = { supported_extensions: ["buzz-v1-read-state-signal"] };
+  expect(readStateSignalSupported(listed)).toBe(true);
+  expect(readStateSignalSupported({ supported_extensions: [] })).toBe(false);
   expect(activityQuery({})).toBe("/me/activity?limit=500");
   expect(activityQuery({ before: "MTc5Ng" })).toBe(
     "/me/activity?limit=500&before=MTc5Ng",

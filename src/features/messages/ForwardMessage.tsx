@@ -80,7 +80,6 @@ const ForwardMessageContext = createContext<
 const ForwardOwnerContext = createContext(false);
 export const useForwardMessage = () => useContext(ForwardMessageContext);
 const noSubscribe = () => () => {};
-const noSnapshot = () => undefined;
 const emptyOperations: readonly OutgoingEvent[] = [];
 const noOperations = () => emptyOperations;
 
@@ -202,19 +201,7 @@ export function ForwardMessageProvider({
     noOperations,
   );
   const pending = pendingForward(operations, session.viewer);
-  const snapshot = useSyncExternalStore(
-    navigation?.subscribe ?? noSubscribe,
-    navigation?.snapshot ?? noSnapshot,
-  );
-  const target = snapshot?.entry.target;
   const parts = splitPartition(scope);
-  const navigated =
-    target?.kind === "conversation" &&
-    target.forward &&
-    target.scope.viewer === session.viewer &&
-    target.scope.communityOrigin === parts?.communityOrigin
-      ? (target as Source)
-      : undefined;
   // Non-conversation pages (such as Activity) cannot carry `?forward=` on their
   // route target, so a dialog owner mounted on one keeps the dialog local to
   // that visit instead of navigating the user away to Channels.
@@ -222,14 +209,26 @@ export function ForwardMessageProvider({
     source: Source;
     entryId: string | undefined;
   }>();
-  const requested =
-    navigated ??
-    (local &&
-    local.entryId === snapshot?.entry.id &&
-    local.source.scope.viewer === session.viewer &&
-    local.source.scope.communityOrigin === parts?.communityOrigin
-      ? local.source
-      : undefined);
+  const requested = useSyncExternalStore(
+    navigation?.subscribe ?? noSubscribe,
+    () => {
+      const snapshot = navigation?.snapshot?.();
+      const target = snapshot?.entry.target;
+      if (
+        target?.kind === "conversation" &&
+        target.forward &&
+        target.scope.viewer === session.viewer &&
+        target.scope.communityOrigin === parts?.communityOrigin
+      )
+        return target as Source;
+      return local &&
+        local.entryId === snapshot?.entry.id &&
+        local.source.scope.viewer === session.viewer &&
+        local.source.scope.communityOrigin === parts?.communityOrigin
+        ? local.source
+        : undefined;
+    },
+  );
   const locked = useRef(false);
   const [source, setSource] = useState(requested);
   if (

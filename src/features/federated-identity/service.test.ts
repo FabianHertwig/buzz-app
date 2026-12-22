@@ -416,6 +416,11 @@ it("signs in to a community's own server and follows only that server", async ()
   expect(invoke).toHaveBeenCalledWith("federated_identity_sign_in", {
     relay: "https://team.communities.example",
   });
+  await community.signIn({ forceLogin: true });
+  expect(invoke).toHaveBeenCalledWith("federated_identity_sign_in", {
+    relay: "https://team.communities.example",
+    forceLogin: true,
+  });
 });
 
 it("sends a plugin's community call with that community's server session", async () => {

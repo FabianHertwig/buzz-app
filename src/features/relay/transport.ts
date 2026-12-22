@@ -328,6 +328,8 @@ export interface ReadTransport {
     signal: AbortSignal,
     priority: "foreground" | "background",
   ): Promise<RelayEvent[]>;
+  /** Identical media lookups have identical results for this connection's lifetime. */
+  readonly stableMedia?: true;
   /** Display URL for a media URL, or undefined when this transport cannot
    * fetch it. A size asks a relay image for a variant. A channel scopes the
    * native cache, and null bypasses it. */
@@ -751,6 +753,7 @@ export async function connectBrokerTransport(
     activityApi?: boolean;
     activityCarryState?: boolean;
     activityFollowSync?: boolean;
+    activityReadStateSignal?: boolean;
     liveLag?: unknown;
     scheduledSends?: unknown;
   };
@@ -1225,6 +1228,9 @@ export async function connectBrokerTransport(
               : {}),
             ...(session.activityFollowSync === true
               ? { followSync: true }
+              : {}),
+            ...(session.activityReadStateSignal === true
+              ? { readStateSignal: true }
               : {}),
             request: async (path: string, body: unknown, signal: AbortSignal) =>
               fetch(brokerActivityPath(endpoint, path), {
@@ -1709,6 +1715,7 @@ export async function connectBrokerTransport(
           signal,
         );
       }),
+    stableMedia: true,
     media: (url, size, channel) =>
       mediaUrl(
         url,

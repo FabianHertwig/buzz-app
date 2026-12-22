@@ -116,6 +116,7 @@ it("updates a mounted profile from the shared name view without replacing its id
       />,
     );
     expect(await screen.findByRole("heading", { name })).toBeTruthy();
+    expect(screen.queryByText(`@${name}`)).toBeNull();
     expect(screen.queryByRole("img", { name: /^Presence:/ })).toBeNull();
     expect(screen.getByText("Online", { exact: true })).toBeVisible();
     expect(
@@ -305,7 +306,16 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     ],
   });
   await owner.session.profiles.ensure([agent.pubkey]);
-  vi.spyOn(owner.session.presence, "status").mockReturnValue("online");
+  const status = vi
+    .spyOn(owner.session.presence, "status")
+    .mockReturnValue("online");
+  const presenceListeners = new Set<() => void>();
+  vi.spyOn(owner.session.presence, "subscribe").mockImplementation(
+    (_key, listener) => {
+      presenceListeners.add(listener);
+      return () => presenceListeners.delete(listener);
+    },
+  );
   let activity = owner.session.agentActivity.snapshot();
   const listeners = new Set<() => void>();
   const session = {
@@ -384,6 +394,15 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     expect(
       screen.getByRole("img", { name: "Thinking agent avatar, available" }),
     ).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Enlarge profile photo" }),
+    ).toBeDisabled();
+    act(() => {
+      status.mockReturnValue("offline");
+      for (const listener of presenceListeners) listener();
+    });
+    expect(screen.getByText("Offline", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
   } finally {
     cleanup();
     owner.dispose();
@@ -1495,6 +1514,90 @@ it("marks an agent's name with the robot icon, and not a person's", () => {
       screen.getByRole("heading", { level: 2 }).querySelector("svg"),
     ).toBeNull();
   } finally {
+    owner.dispose();
+  }
+});
+it("preserves scroll and restores interaction after dismissing an enlarged photo", async () => {
+  let live!: LiveCallbacks;
+  const person = keypair();
+  const event = profile(person, {
+    name: "Photo person",
+    picture: "https://example.org/photo.png",
+  });
+  const owner = createRelaySession({
+    viewer: person.pubkey,
+    relayAuthor: keypair().pubkey,
+    scope: "wss://relay.example.test",
+    query: async (filters) =>
+      filters.some((filter) => filter.kinds?.includes(0)) ? [event] : [],
+    media: (url) => url,
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  const snapshot = {
+    status: "ready" as const,
+    generation: 1,
+    session: owner.session,
+  };
+  const relay: RelayData = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+    retry() {},
+    tryAgain() {},
+    disconnect() {},
+    clearCache: async () => {},
+  };
+  try {
+    render(
+      <div>
+        <div data-testid="profile-scroll" style={{ overflowY: "auto" }}>
+          <ProfilePanel
+            relay={relay}
+            target={profileTarget(person.pubkey) ?? ""}
+            close={() => {}}
+          />
+        </div>
+      </div>,
+    );
+    const scroller = screen.getByTestId("profile-scroll");
+    scroller.scrollTop = 240;
+    const trigger = await screen.findByRole("button", {
+      name: "Enlarge profile photo",
+    });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    const user = userEvent.setup();
+    await user.click(trigger);
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "Photo person" })).toBeVisible(),
+    );
+    expect(scroller.scrollTop).toBe(240);
+    expect(screen.getByRole("button", { name: "Close photo" })).toHaveFocus();
+    await user.click(screen.getByRole("img", { name: "Photo person" }));
+    expect(screen.getByRole("button", { name: "Close photo" })).toBeVisible();
+    await user.click(document.body);
+    await waitFor(() => expect(trigger.closest("[inert]")).toBeNull());
+    expect(scroller.scrollTop).toBe(240);
+    await user.click(trigger);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(scroller.scrollTop).toBe(240);
+    expect(screen.getByRole("heading", { name: "Photo person" })).toBeVisible();
+    await user.click(trigger);
+    await screen.findByRole("button", { name: "Close photo" });
+    act(() =>
+      live.receive([
+        profile(person, { name: "Photo person" }, event.created_at + 1),
+      ]),
+    );
+    await waitFor(() => expect(trigger).toBeDisabled());
+    expect(
+      screen.getByRole("region", { name: "Profile details" }),
+    ).toHaveFocus();
+    expect(scroller.scrollTop).toBe(240);
+  } finally {
+    cleanup();
     owner.dispose();
   }
 });

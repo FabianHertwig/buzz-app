@@ -11,6 +11,13 @@
   mask: url("./avatar-squircle.svg") center / 100% 100% no-repeat;
 }
 
+.buzz-avatar-status-dot[data-status-tooltip] {
+  pointer-events: auto;
+}
+
+.buzz-avatar-status[data-status-size="compact"] .buzz-avatar-status-dot {
+  width: calc(100% * 16 / 88);
+}
 /* A small badge: a smaller dot with the same proportional gap, cut from the
    artwork's own shape. */
 .buzz-avatar-status[data-status-size="small"] .buzz-avatar-status-dot {

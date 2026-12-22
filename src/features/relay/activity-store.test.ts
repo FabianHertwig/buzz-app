@@ -928,6 +928,115 @@ function holdReads(relay: ReturnType<typeof scriptedRelay>) {
   };
 }
 
+test("an older since response keeps a message that arrived during the read, and a later mark on it", async () => {
+  const older = {
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals(),
+    marker: "100.6",
+  };
+  const { relay, store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  const gate = holdReads(relay);
+  relay.read(older);
+  const synced = store.sync();
+  await gate.arrived();
+  store.observe({ ...message, id: hex("f") });
+  gate.release();
+  await synced;
+  expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+    unread: true,
+    preview: { id: hex("f") },
+  });
+  expect(store.snapshot().totals?.channel).toBe(1);
+  expect(relay.reads()).toHaveLength(2);
+
+  relay.read(older);
+  void store.sync();
+  await gate.arrived();
+  store.observe({ ...message, id: hex("9") });
+  relay.write(applied(1));
+  await store.send([through(CHANNEL, hex("9"))]);
+  gate.release();
+  // The read that follows the mark: the older response has been applied.
+  await gate.arrived();
+  expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+    unread: false,
+    preview: { id: hex("9") },
+  });
+  expect(store.snapshot().totals?.channel).toBe(0);
+});
+
+test("a mark during a read counts from the row's state before it", async () => {
+  // The answer omits the row, but its totals still count it as unread.
+  const { relay, store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  const gate = holdReads(relay);
+  relay.read({ rows: [], totals: totals({ channel: 1 }), marker: "100.6" });
+  void store.sync();
+  await gate.arrived();
+  relay.write(applied(1));
+  await store.send([through(CHANNEL)]);
+  store.observe({ ...message, id: hex("f") });
+  gate.release();
+  await gate.arrived();
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+  expect(store.snapshot().totals?.channel).toBe(1);
+});
+
+test("a read answered before a mark does not undo it, and the next one asks from before both", async () => {
+  const { relay, store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  const gate = holdReads(relay);
+  relay.read({
+    rows: [conversationRow(CHANNEL)],
+    totals: totals({ channel: 1 }),
+    marker: "100.6",
+  });
+  void store.sync();
+  await gate.arrived();
+  relay.write(applied(1));
+  await store.send([through(CHANNEL)]);
+  gate.release();
+  await gate.arrived();
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+  expect(store.snapshot().totals?.channel).toBe(0);
+  // The answer may instead have been newer than the mark.
+  relay.read({ rows: [], totals: null, marker: "100.7" });
+  gate.release();
+  await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(2));
+  const [, first, second] = relay.reads().map(({ path }) => path);
+  expect(second).toBe(first);
+});
+
+test("a list read from page one replaces a mark made meanwhile, and the next read settles it", async () => {
+  const { relay, store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  relay.read({ rows: [], reset: true, marker: null });
+  const gate = holdReads(relay);
+  void store.sync();
+  await gate.arrived();
+  gate.release();
+  relay.read(firstPage([conversationRow(CHANNEL)], { marker: "300.0" }));
+  await gate.arrived();
+  relay.write(applied(1));
+  await store.send([through(CHANNEL)]);
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+  gate.release();
+  await gate.arrived();
+  // Another device may have marked it unread after this mark.
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals(),
+    marker: "300.1",
+  });
+  gate.release();
+  await vi.waitFor(() =>
+    expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false),
+  );
+  expect(relay.reads().at(-1)?.path).toContain("since=300.0");
+});
+
 test("a held since response preserves newer live updates and reconciles totals", async () => {
   const mine = { ...message, id: hex("e"), pubkey: ME, own: true };
   const otherChannel = "22222222-2222-2222-2222-222222222222";

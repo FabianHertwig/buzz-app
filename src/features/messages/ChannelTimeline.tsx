@@ -46,6 +46,7 @@ import type {
 import type { RelaySession } from "../relay/session";
 import type { MessageAttention } from "../relay/unread";
 import {
+  startTransition,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -56,7 +57,7 @@ import {
   Fragment,
   type KeyboardEvent,
   type ReactNode,
-  type Ref,
+  type RefObject,
 } from "react";
 import {
   Virtualizer,
@@ -204,9 +205,8 @@ function subscribeDocumentActive(listener: () => void) {
   };
 }
 const TIMELINE_PLACE = "timeline";
-// Rows Virtua keeps mounted beyond the viewport, in pixels. A visit first
-// mounts only Virtua's default margin, so opening a conversation renders the
-// rows in view; the scroll buffer follows once the main thread is idle.
+// Pixels beyond the viewport. Keep Virtua's default margin while finding
+// the opening position with estimated heights.
 const OPEN_BUFFER_PX = 200;
 const SCROLL_BUFFER_PX = 1600;
 /** Run `callback` once the main thread is idle: within 500ms, or after 50ms
@@ -220,21 +220,83 @@ function afterIdle(callback: () => void) {
   return () => clearTimeout(id);
 }
 
-/** Opens with Virtua's default overscan so switching paints visible rows
- * first, then raises the scroll buffer once idle without re-rendering
- * Timeline or its positioning effects. Waits one animation frame before
- * scheduling idle work so WebKit's timeout fallback cannot fire before the
- * opening click paints. */
-function DeferredVirtualizer<T>(
-  props: Omit<VirtualizerProps<T>, "bufferSize"> & {
-    ref?: Ref<VirtualizerHandle>;
-  },
-) {
+/** Virtua starts with 40px per row, so a viewport of tall messages mounts
+ * most of a page only to discard it after measuring. Seed the default with a
+ * bounded sample of recent rows. Leave every row unmeasured so Virtua still
+ * learns the actual median as soon as it has a screen of measurements. */
+function openingEstimate(
+  rows: readonly TimelineRow[],
+  folded: ReadonlySet<string>,
+): VirtualizerHandle["cache"] {
+  const sample = rows.slice(-12);
+  if (!sample.length) return [[], 40];
+  let pixels = 0;
+  for (const row of sample) {
+    // Folded rows still occupy a slot, but add no height. Most details
+    // show only a brief. Approximate its first block and four-line cap
+    // without parsing Markdown on the switch.
+    if (folded.has(row.id)) continue;
+    const details = row.audience === "details";
+    const text = details
+      ? (row.content.slice(0, 320).split(/\r?\n[ \t]*\r?\n/, 1)[0] ?? "")
+      : row.content.slice(0, 1600);
+    const extraLines =
+      Math.floor(text.length / 80) + text.split("\n", 12).length - 1;
+    pixels += 40 + (details ? Math.min(extraLines, 3) : extraLines) * 20;
+    // A clipped brief also has a Show more control and padding.
+    if (details && (text.length < row.content.length || extraLines > 3))
+      pixels += 60;
+    if (row.attachments.length) pixels += 160;
+    if (row.reactions.length) pixels += 32;
+  }
+  // Virtua fills an empty size list with unmeasured entries. Using
+  // itemSize here would disable its automatic estimation for this visit.
+  return [[], Math.max(40, Math.round(pixels / sample.length))];
+}
+
+/** With restored geometry, Virtua already knows which rows fill the
+ * viewport. Mount only those first. Let the next click interrupt rendering
+ * the offscreen buffer without re-running Timeline's positioning effects.
+ * Schedule idle work after a frame so WebKit's timeout fallback cannot
+ * fire before the opening click paints. */
+function DeferredVirtualizer({
+  startAtBottom,
+  foldedActivity,
+  ...props
+}: Omit<VirtualizerProps<TimelineRow>, "bufferSize"> & {
+  data: readonly TimelineRow[];
+  ref: RefObject<VirtualizerHandle | null>;
+  startAtBottom: boolean;
+  foldedActivity: ReadonlySet<string>;
+}) {
+  const [cache] = useState(
+    () => props.cache ?? openingEstimate(props.data, foldedActivity),
+  );
+  const openingBuffer = props.cache ? 0 : OPEN_BUFFER_PX;
+  const { scrollRef, ref } = props;
+  // A switch inside a frame can let the first viewport measurement paint
+  // older messages before the usual positioning frame. Scroll once Virtua
+  // has attached, while its viewport is still unmeasured. Leave saved reading
+  // positions and explicit jumps to the ordinary positioning logic.
+  useLayoutEffect(() => {
+    if (!startAtBottom || ref.current?.viewportSize !== 0) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      const scroller = scrollRef?.current;
+      if (!cancelled && scroller && ref.current?.viewportSize === 0)
+        followLayout(scroller, latestScrollTop(scroller));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [startAtBottom, scrollRef, ref]);
   const [buffered, setBuffered] = useState(false);
   useEffect(() => {
     let cancelIdle: (() => void) | undefined;
     const frame = requestAnimationFrame(() => {
-      cancelIdle = afterIdle(() => setBuffered(true));
+      cancelIdle = afterIdle(() => {
+        startTransition(() => setBuffered(true));
+      });
     });
     return () => {
       cancelAnimationFrame(frame);
@@ -244,7 +306,8 @@ function DeferredVirtualizer<T>(
   return (
     <Virtualizer
       {...props}
-      bufferSize={buffered ? SCROLL_BUFFER_PX : OPEN_BUFFER_PX}
+      cache={cache}
+      bufferSize={buffered ? SCROLL_BUFFER_PX : openingBuffer}
     />
   );
 }
@@ -1734,8 +1797,11 @@ function Timeline({
     [rows, noticeIds],
   );
   const updateJumpToLatest = useCallback(
-    (element: HTMLElement) => {
+    (element: HTMLElement, followingLayout = false) => {
       const bottom = nearBottom(element);
+      // A layout gap must not dismiss a live gutter preview while following.
+      // Reaching the bottom still clears arrivals, including after a send.
+      if (!bottom && followingLayout) return;
       setShowJumpToLatest(!bottom);
       if (bottom) setNewMessageCount(0);
       else dismissGutterArrival();
@@ -2123,6 +2189,10 @@ function Timeline({
     window.rows,
     (row) => !row.membership && !row.huddle,
   );
+  const latestPublic = newestRow(
+    window.rows,
+    (row) => !row.membership && !row.huddle && row.audience !== "agents",
+  );
   // The channel's read mark stops at its newest top-level post: an "Also send
   // to channel" reply at the bottom is not one.
   const latestPost = newestRow(
@@ -2137,12 +2207,13 @@ function Timeline({
     settled,
     restoring,
     latestMessageId: latestRow?.id,
-    catchUpMessageId: latestPost?.id,
+    catchUpMessageId: latestPost?.id ?? null,
+    publicMessageId: latestPublic?.id,
     // Expanded details taller than the view show from their start (`tallOpened`).
     startMessageId:
-      latestPost?.id === latestRow?.id && latestPost?.audience === "details"
-        ? latestPost.id
-        : undefined,
+      latestPublic?.audience === "details" ? latestPublic.id : undefined,
+    agentsOnly: (id) =>
+      window.rows.find((row) => row.id === id)?.audience === "agents",
     // Reading before the entry boundary settles would erase the evidence it
     // waits for: catch-up reads every loaded row and observe the unread ones,
     // and either advances the read revision that settles it with no line.
@@ -3286,11 +3357,9 @@ function Timeline({
           edge.current?.clientWidth === size.width &&
           element.clientHeight === size.height
         ) {
-          recordPosition(
-            element,
-            layoutCorrection.current && !pointerHeld.current,
-          );
-          updateJumpToLatest(element);
+          const adjusting = layoutCorrection.current && !pointerHeld.current;
+          recordPosition(element, adjusting);
+          updateJumpToLatest(element, adjusting && follow.current);
         }
         if (upwardGesture.current)
           observePace(pace.current, element.scrollTop, performance.now());
@@ -3338,6 +3407,17 @@ function Timeline({
       />
       {width > 0 && (
         <DeferredVirtualizer
+          foldedActivity={foldedActivity}
+          startAtBottom={
+            rows.length > 0 &&
+            size.height > 0 &&
+            (initialPosition?.bottom || !initialPosition?.anchor) &&
+            !targetId &&
+            !returning &&
+            !revealMessageId &&
+            !window.hasNewer &&
+            !intent.current
+          }
           ref={handle}
           scrollRef={scroller}
           // Before Virtua measures its viewport there is no reading position

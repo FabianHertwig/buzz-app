@@ -1,10 +1,10 @@
 // Pull request watches for agents: what one GitHub read says about a pull
 // request, and whether that is worth waking the agent that asked. Code decides,
-// not a model: CI finishing on the head commit, or stuck; new feedback; and
-// what nothing else would wake it for on the way to merging: conflicts, losing
-// its approval, a base to catch up with as the last thing in the way,
-// auto-merge turned off, and being ready to merge. Recovering on its own wakes
-// nothing.
+// not a model: a check failing or CI finishing on the head commit, or stuck;
+// new feedback; and what nothing else would wake it for on the way to merging:
+// conflicts, losing its approval, a base to catch up with as the last thing in
+// the way, auto-merge turned off, and being ready to merge. Recovering on its
+// own wakes nothing.
 //
 // The wake is the plugin's (`ctx.agents.wake`), not a message: the agent is
 // told it is data. So it quotes what GitHub says, check names and comments,
@@ -14,7 +14,12 @@
 // tell the two apart. Which feedback reaches this, an agent's own 🤖 comment
 // included, is the GitHub comment authors rules' call (`authors.ts`).
 
-import { BODY_CHARS, type Feedback, type PullState } from "./pull-states";
+import {
+  BODY_CHARS,
+  type Feedback,
+  type LatestChecks,
+  type PullState,
+} from "./pull-states";
 
 /** What a watched pull request looked like at one read. */
 export type PullSnapshot = Readonly<{
@@ -22,11 +27,17 @@ export type PullSnapshot = Readonly<{
   /** The signed-in GitHub account, which agents use too. */
   viewer: string;
   head: string;
-  /** Whether every check on the head is done, and none is still expected. */
+  /** Whether every check on the head is done, and none is still expected,
+   * but for those `waiting`. */
   settled: boolean;
   /** Whether a check on the head is still running or expected, even after
-   * another failed. */
+   * another failed; not when only those `waiting` are. */
   running: boolean;
+  /** The names of the head's pending checks that wait on a person. They hold
+   * back merging, not CI's result. */
+  waiting: readonly string[];
+  /** The names of the others pending, absent when not all checks were read. */
+  pending?: readonly string[] | undefined;
   /** The names of the head's checks that failed. */
   failed: readonly string[];
   /** The feedback listed, by id: what the watch has seen, and new feedback
@@ -168,13 +179,13 @@ export function step(
           armed: merging.armed,
         }
       : watch;
-  // Checks running again on the head it was told about.
-  const rechecking = !snapshot.settled && prior.head === snapshot.head;
+  // Checks running again, or waiting on a person again, on the head it was
+  // told about.
+  const rechecking =
+    (!snapshot.settled || snapshot.waiting.length > 0) &&
+    prior.head === snapshot.head;
   const { decision } = snapshot;
-  const rerun =
-    rechecking &&
-    prior.reported === `${snapshot.head}:failed` &&
-    (prior.failing ?? []).some((name) => !snapshot.failed.includes(name));
+  const failures = failuresTold(prior, snapshot);
   const next: Watch = {
     ...prior,
     // What this read returned, then the newest of the rest.
@@ -185,7 +196,8 @@ export function step(
     pending,
     arrived: arrived.length ? now : watch.arrived,
     // A failure being run again is told again however it ends.
-    reported: rerun ? `${snapshot.head}:rerun` : prior.reported,
+    reported: failures.rerun ? `${snapshot.head}:rerun` : prior.reported,
+    failing: failures.failing,
     head: snapshot.head,
     // Recovering is not news, but going wrong again is.
     conflicted: prior.conflicted && merging.conflicted,
@@ -217,7 +229,9 @@ export function step(
   // A failed head that turns green after a rerun is news too.
   const result = `${snapshot.head}:${snapshot.failed.length ? "failed" : "passed"}`;
   const news: News = {
-    ci: snapshot.settled && result !== next.reported,
+    // A failure is told while other checks run, and CI finishing only when
+    // that says more.
+    ci: failures.unheard || (snapshot.settled && result !== next.reported),
     stuck:
       !!pendingHead &&
       next.stuck !== pendingHead &&
@@ -272,14 +286,42 @@ export function step(
   };
 }
 
+/** What the agent was told of the failed checks on `snapshot`'s head. */
+function failuresTold(prior: Watch, { head, settled, failed }: PullSnapshot) {
+  const told = prior.reported?.startsWith(`${head}:`)
+    ? (prior.failing ?? [])
+    : undefined;
+  // One that is no longer failed is told again if it fails again. Workflows
+  // can share a check name, so each one told accounts for one failure. Names
+  // alone miss one that fails in the read where its told namesake recovers.
+  const unheard = [...failed];
+  const failing = told?.filter((name) => {
+    const at = unheard.indexOf(name);
+    if (at >= 0) unheard.splice(at, 1);
+    return at >= 0;
+  });
+  return {
+    failing: failing ?? prior.failing,
+    unheard: unheard.length > 0,
+    /** One it was told of is being run again. */
+    rerun:
+      !settled &&
+      prior.reported === `${head}:failed` &&
+      !!told &&
+      told.length > (failing?.length ?? 0),
+  };
+}
+
 /** What a read says of the pull request's way to merging. */
 function progress(snapshot: PullSnapshot) {
   const armed = snapshot.autoMerge || snapshot.queued;
   const conflicted = snapshot.merge === "DIRTY";
   const approved = snapshot.decision === "APPROVED";
-  // UNSTABLE is only checks that do not block merging failing.
+  // UNSTABLE is only checks that do not block merging failing. A check that
+  // waits on a person may block it, which the merge state does not tell.
   const green =
     snapshot.settled &&
+    !snapshot.waiting.length &&
     (!snapshot.failed.length || snapshot.merge === "UNSTABLE");
   const clear = !snapshot.draft && approved && snapshot.unresolved === 0;
   // Catching up with the base is news only once nothing else is in the way,
@@ -322,9 +364,40 @@ const quote = (text: string, indent = "") =>
     .map((line) => `${indent}> ${line}`)
     .join("\n");
 
+/** Check names as quoted lines, up to CHECKS of them. */
+const quoteNames = (names: readonly string[]) => [
+  ...names
+    .slice(0, CHECKS)
+    .map((name) => quote(clip(name.replace(/\s+/g, " "), NAME_CHARS))),
+  ...(names.length > CHECKS ? [`and ${names.length - CHECKS} more`] : []),
+];
+
 /** `on <short sha> `, or nothing for a head that is not one. */
 const onHead = (head: string) =>
   /^[0-9a-f]+$/i.test(head) ? `on ${head.slice(0, 9)} ` : "";
+
+/** CI's result, what failed, and what is still pending. */
+function ciText(
+  url: string,
+  { head, failed, waiting, settled, pending }: PullSnapshot,
+) {
+  const sha = onHead(head);
+  const lines = failed.length
+    ? [
+        `CI failed ${sha}for ${url}: ${plural(failed.length, "check", "checks")} failed, as GitHub names them:`,
+        ...quoteNames(failed),
+      ]
+    : [`CI passed ${sha}for ${url}.`];
+  if (!settled)
+    lines.push(
+      pending?.length
+        ? `${plural(pending.length, "other check is", "other checks are")} still pending.`
+        : "Other checks may still be pending.",
+    );
+  else if (waiting.length)
+    lines.push("Still waiting on a person:", ...quoteNames(waiting));
+  return lines;
+}
 
 function wakeText(
   url: string,
@@ -334,18 +407,7 @@ function wakeText(
 ) {
   const lines: string[] = [];
   const sha = onHead(snapshot.head);
-  if (news.ci) {
-    const { failed } = snapshot;
-    if (failed.length) {
-      lines.push(
-        `CI failed ${sha}for ${url}: ${plural(failed.length, "check", "checks")} failed, as GitHub names them:`,
-      );
-      for (const name of failed.slice(0, CHECKS))
-        lines.push(quote(clip(name.replace(/\s+/g, " "), NAME_CHARS)));
-      if (failed.length > CHECKS)
-        lines.push(`and ${failed.length - CHECKS} more`);
-    } else lines.push(`CI passed ${sha}for ${url}.`);
-  }
+  if (news.ci) lines.push(...ciText(url, snapshot));
   const merging = [
     news.stuck &&
       `CI has been pending ${sha}for over ${STUCK_MS / 3_600_000} hours on ${url}; a check may be stuck.`,
@@ -404,15 +466,17 @@ const MERGES: Record<string, string> = {
 /** Where the pull request stands, so a wake needs no read to orient by. */
 function status(snapshot: PullSnapshot) {
   const sha = onHead(snapshot.head).trim();
-  const ci = snapshot.settled
-    ? snapshot.failed.length
-      ? "failed"
-      : "passed"
-    : "pending";
+  const { waiting } = snapshot;
+  const failed = snapshot.failed.length > 0;
+  const ci = failed ? "failed" : snapshot.settled ? "passed" : "pending";
   return `Now: ${[
     snapshot.draft ? "draft" : "open",
     DECISIONS[snapshot.decision ?? ""] ?? "no review decision",
     `CI ${ci}${sha ? ` ${sha}` : ""}`,
+    ...(failed && !snapshot.settled ? ["other checks pending"] : []),
+    ...(waiting.length
+      ? [`${plural(waiting.length, "check", "checks")} waiting on a person`]
+      : []),
     MERGES[snapshot.merge] ?? "no conflicts",
     snapshot.unresolved === undefined
       ? "unresolved threads not all read"
@@ -450,13 +514,40 @@ const wrapper = (item: Feedback) =>
   item.state === "COMMENTED" &&
   !item.body.trim();
 
+/** How far CI is on `state`'s head, apart from pending checks that
+ * `isManual` says wait on a person. */
+function ciOf(
+  { settled = false, running = false }: PullState,
+  { failed, finished = [], pending }: LatestChecks,
+  isManual: (name: string) => boolean = () => false,
+) {
+  if (!pending) return { settled, running, waiting: [], failed };
+  const waiting = pending.filter(isManual);
+  const others = pending.filter((name) => !isManual(name));
+  // Before any other check reports there is no result: a build may be yet to
+  // start.
+  const onlyWaiting =
+    waiting.length > 0 &&
+    !others.length &&
+    finished.some((name) => !isManual(name));
+  return {
+    settled: settled || onlyWaiting,
+    running: running && !onlyWaiting,
+    waiting,
+    pending: others,
+    failed,
+  };
+}
+
 /** What the store holds of a pull request, as a watch that has `seen` that
- * feedback sees it; undefined without the head and feedback a watch needs,
- * as from the public API. Feedback whose text is not read yet stays unseen,
+ * feedback sees it, with pending checks `isManual` names waiting on a person;
+ * undefined without the head and feedback a watch needs, as from the public
+ * API. Feedback whose text is not read yet stays unseen,
  * to be told once it is; on a first read everything there is learnt. */
 export function snapshotOf(
   state: PullState,
   seen?: readonly string[],
+  isManual?: (name: string) => boolean,
 ): PullSnapshot | undefined {
   const { head, feedback } = state;
   if (!head || !feedback) return undefined;
@@ -471,9 +562,7 @@ export function snapshotOf(
           : "OPEN",
     viewer: feedback.viewer,
     head,
-    settled: !!state.settled,
-    running: !!state.running,
-    failed: state.failed ?? [],
+    ...ciOf(state, feedback.checks, isManual),
     ids: seen
       ? feedback.ids.filter((id) => known.has(id) || read.has(id))
       : feedback.ids,

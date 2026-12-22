@@ -7,7 +7,7 @@ import { ProfileLocalTime } from "./ProfileLocalTime";
 
 afterEach(() => {
   cleanup();
-  setClockPreference({ localTimeDetails: true });
+  setClockPreference({ localTimeDetails: true, hourCycle: "system" });
   vi.useRealTimers();
 });
 

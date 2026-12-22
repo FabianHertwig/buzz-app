@@ -108,6 +108,7 @@ import {
   activityFailure,
   carryStateSupported,
   followSyncSupported,
+  readStateSignalSupported,
 } from "../src/features/relay/activity-api.ts";
 import {
   ActivityResponseTooLarge,
@@ -494,6 +495,7 @@ async function relayAuthority(fetch, relay, signal) {
     activityApi: activityApiSupported(nip11),
     activityCarryState: carryStateSupported(nip11),
     activityFollowSync: followSyncSupported(nip11),
+    activityReadStateSignal: readStateSignalSupported(nip11),
     // NIP-IA snapshots require the explicit relay signing identity. The NIP-11
     // contact-key fallback used by older channel reads cannot grant this authority.
     ...(nip11.self === author ? { archiveAuthority: author } : {}),
@@ -2175,6 +2177,8 @@ export function relayBrokerPlugin({
               activityApi: currentAuthority.activityApi === true,
               activityCarryState: currentAuthority.activityCarryState === true,
               activityFollowSync: currentAuthority.activityFollowSync === true,
+              activityReadStateSignal:
+                currentAuthority.activityReadStateSignal === true,
               sidebarPreferenceWrites: true,
               sidebarSectionRemoval: true,
               sidebarSectionOrder: true,

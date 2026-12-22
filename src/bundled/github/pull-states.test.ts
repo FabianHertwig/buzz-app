@@ -1069,7 +1069,12 @@ it("keeps what a timed-out refresh read, and marks what it could not", async () 
 
 /** A pull request as the store's query answers for it with `gh`, at every
  * level: its head and checks, feedback ids, and what the panel reads. */
-type Check = { name: string; status: string; conclusion: string | null };
+type Check = {
+  name: string;
+  status: string;
+  conclusion: string | null;
+  checkSuite?: unknown;
+};
 const full = ({
   comments = ["I1"],
   checks = [
@@ -1232,6 +1237,80 @@ it("tells a check still runs after another failed, and when none does", async ()
     running: true,
   });
   expect(await read(full())).toMatchObject({ settled: true, running: false });
+});
+
+/** A check from workflow run `id`, still running without a `conclusion`. */
+const ran = (
+  id: number,
+  name: string,
+  conclusion: string | null,
+  { event = "pull_request", workflow = 1 } = {},
+): Check => ({
+  name,
+  status: conclusion ? "COMPLETED" : "IN_PROGRESS",
+  conclusion,
+  checkSuite: {
+    workflowRun: { databaseId: id, event, workflow: { databaseId: workflow } },
+  },
+});
+
+it.each([
+  [
+    "a rerun that passes beside its old failure",
+    [ran(2, "unit", "SUCCESS"), ran(1, "unit", "FAILURE")],
+    { failed: [], finished: ["unit"], pending: [] },
+  ],
+  [
+    "a cancelled run beside the pending one that replaced it",
+    [ran(1, "unit", "CANCELLED"), ran(2, "unit", null)],
+    { failed: [], finished: [], pending: ["unit"] },
+  ],
+  [
+    "a failure of the same name in another workflow or event",
+    [
+      ran(1, "gate", "FAILURE"),
+      ran(2, "gate", null, { workflow: 2 }),
+      ran(3, "gate", "SUCCESS", { event: "push" }),
+    ],
+    { failed: ["gate"], finished: ["gate", "gate"], pending: ["gate"] },
+  ],
+  [
+    "a failure of another check in an older run",
+    [ran(1, "lint", "FAILURE"), ran(2, "unit", "SUCCESS")],
+    { failed: ["lint"], finished: ["lint", "unit"], pending: [] },
+  ],
+  [
+    "a failure whose newer run skipped the check",
+    [ran(1, "unit", "FAILURE"), ran(2, "unit", "SKIPPED")],
+    { failed: ["unit"], finished: ["unit", "unit"], pending: [] },
+  ],
+  [
+    "a name its latest run lists twice",
+    [ran(2, "unit", "FAILURE"), ran(2, "unit", "SUCCESS")],
+    { failed: ["unit"], finished: ["unit", "unit"], pending: [] },
+  ],
+  [
+    "checks from no workflow run",
+    [
+      { name: "scan", status: "COMPLETED", conclusion: "FAILURE" },
+      { name: "scan", status: "COMPLETED", conclusion: "SUCCESS" },
+    ],
+    { failed: ["scan"], finished: ["scan", "scan"], pending: [] },
+  ],
+])("gives a watch each check's latest run: %s", async (_, checks, latest) => {
+  const states = createPullStates(ghFor(() => ({ r0: full({ checks }) })));
+  const { state } = await states.read(pull, { maxAge: 0, level: "feedback" });
+  expect(state).toMatchObject({ feedback: { checks: latest } });
+});
+
+it("does not give a watch what is finished or pending when more checks are unread", async () => {
+  const checks = [ran(1, "unit", "SUCCESS"), ran(1, "gate", null)];
+  const answer = full({ checks, total: 101 });
+  const states = createPullStates(ghFor(() => ({ r0: answer })));
+  const { state } = await states.read(pull, { maxAge: 0, level: "feedback" });
+  expect(typeof state === "object" && state.feedback?.checks).toEqual({
+    failed: [],
+  });
 });
 
 it("reads how far a followed pull request is on its way to merging", async () => {

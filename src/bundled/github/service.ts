@@ -3,6 +3,7 @@
 // `subscribe` never read GitHub, so a plugin can use what links, the panel and
 // agents' watches have read without spending GitHub's limit. `watch` keeps a
 // pull request read while a plugin shows it, as a link in a message does.
+import { createManualChecks, type ManualChecks } from "./manual-checks";
 import { type PullStateReport, pullStateReport } from "./pull-state-report";
 import type { PullStates } from "./pull-states";
 import { parseGitHubReference } from "./references";
@@ -39,6 +40,15 @@ export type GitHubPulls = Readonly<{
    * the pull request is no longer shown; every watch ends when the GitHub
    * plugin stops. A `url` that is not a pull request's watches nothing. */
   watch(url: string, listener: () => void): () => void;
+  /** Names checks that stay pending until a person acts, such as an approval
+   * gate, each by its check run's `name` or commit status's `context`, without
+   * the workflow GitHub's pages can put in front. While only those are
+   * pending, an agent's watch of a pull request takes CI as finished and says
+   * what it still waits on; it does not take the pull request as ready to
+   * merge. It changes no other state here, and approves nothing. Several
+   * plugins can add names, the same one too. Returns the release: call it when
+   * your plugin stops. */
+  addManualChecks(names: readonly string[]): () => void;
 }>;
 
 /** `ended` is given the call that ends every watch plugins hold, for when
@@ -46,6 +56,7 @@ export type GitHubPulls = Readonly<{
 export function gitHubPulls(
   states: PullStates,
   ended?: (end: () => void) => void,
+  manual: ManualChecks = createManualChecks(),
 ): GitHubPulls {
   const held = new Set<() => void>();
   let over = false;
@@ -78,6 +89,7 @@ export function gitHubPulls(
       held.add(release);
       return release;
     },
+    addManualChecks: (names: readonly string[]) => manual.add(names),
   });
 }
 

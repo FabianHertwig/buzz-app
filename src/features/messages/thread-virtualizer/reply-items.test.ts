@@ -4,6 +4,7 @@ import { replyTree } from "../reply-tree";
 import {
   projectThreadReplyItems,
   type ThreadReplyItemsOptions,
+  unmountedBelow,
 } from "./reply-items";
 import { STRUCTURAL_ESTIMATES } from "./types";
 
@@ -540,4 +541,29 @@ describe("projectThreadReplyItems", () => {
       whileSeeking.items.find((item) => item.id === branch.id)?.unreadLine,
     ).toBe(true);
   });
+});
+
+it("finds an older reply people see below a nested newest one only while it is not mounted", () => {
+  const first = message("first", { replyParentId: "root" });
+  const below = message("below", {
+    replyParentId: "root",
+    createdAt: DAY1 + 1,
+  });
+  const note = message("note", {
+    replyParentId: "root",
+    createdAt: DAY1 + 2,
+    audience: "agents",
+  });
+  const newest = message("newest", {
+    replyParentId: first.id,
+    createdAt: DAY1 + 3,
+  });
+  const replies = [first, below, note, newest];
+  const projection = project(replies, { expanded: new Set([first.id]) });
+  const from = (id: string, mounted: ChannelMessage[]) =>
+    unmountedBelow(projection, replies, mounted, id);
+
+  expect(from(newest.id, [first])).toBe(true);
+  expect(from(newest.id, [first, below])).toBe(false);
+  expect(from(below.id, [below])).toBe(false);
 });

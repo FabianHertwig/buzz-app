@@ -1,5 +1,5 @@
 import type { Node as EditorNode } from "prosemirror-model";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ContributionReader,
   LinkPreviewRenderer,
@@ -205,6 +205,10 @@ export function ComposerLinkPreviews({
   /** Applies one edit to the draft in place; false when it could not. */
   replace(edit: Edit): boolean;
 }) {
+  const links = useMemo(
+    () => draftCards(settled, communityOrigin),
+    [settled, communityOrigin],
+  );
   const dismiss = async (link: LinkDismissal) => {
     const target =
       "at" in link
@@ -221,7 +225,7 @@ export function ComposerLinkPreviews({
   return (
     <LinkDismissContext.Provider value={dismiss}>
       <LinkPreviews
-        links={draftCards(settled, communityOrigin)}
+        links={links}
         registry={registry}
         settings={settings}
         onOpenLink={onOpenLink}

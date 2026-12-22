@@ -3440,6 +3440,11 @@ export const test = base.extend({
           expect(rosterIds).toContain(id);
           servedMembers.set(id, [...pubkeys]);
         },
+        // Replies only thread reads and, with `threadUnread`, the lookup of the
+        // viewer's own replies return, as when newer messages displaced them.
+        serveThreadReplies(rootId, events) {
+          displacedReplies.set(rootId, [...events]);
+        },
         // Change only modeled relay state. The app must consume the next real
         // roster response; this does not call client purge/recovery internals.
         addChannelGuest(id, pubkey) {

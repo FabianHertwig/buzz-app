@@ -207,6 +207,9 @@ if that desktop app is up and running.
     **Delete on the web**.
     Builderlab's **Connections** lists the apps your agents use for you, tells
     you when one expires and reconnects it in your browser.
+- **Profiles**: Hover over a chat avatar to see the person’s status and
+  shared local time. Click the portrait to open their profile. In **About**,
+  click a verified username to copy it. Use **Copy npub** to copy the full public key.
 - **Time zone**: **Settings → Profile** shows your local time on your profile
   in a time zone you choose. When this computer is in another time zone,
   Buzz updates the zone in the community you have open and tells you.
@@ -402,6 +405,10 @@ if that desktop app is up and running.
   them one at a time.
   Clicking the empty space around the message box or its toolbar puts you back
   in it so you can keep typing; ⌘L (Ctrl+L) does the same from anywhere.
+  A plugin may preselect recipients while the message box is untouched, using
+  a selected contact or the agents you tagged in your latest message. It may
+  also leave recipients empty. Typing, clearing or choosing recipients keeps
+  your choice; an agent-only chat still needs an agent before it can send.
 - **Schedule send.** Where the community supports it, the clock button beside
   the formatting button posts the message later, even if your devices are off
   then. It suggests in an hour, this time tomorrow or this time next week, or
@@ -624,6 +631,12 @@ if that desktop app is up and running.
   list, while switching to, from, or between external harness plugins keeps the
   list saved for its previous harness without sharing it until you explicitly
   share or clear it here.
+- **Delete** on a local agent takes it out of its channels before deleting it.
+  Where it's a channel's only owner and you're a member or admin there, you
+  become the owner first. If someone else owns the channel too, it just leaves.
+  If you're a guest or not in a channel only it owns, or the change is refused,
+  Delete names the channel and keeps the agent, stopped, so you can try again.
+  Removing it from one community works the same way there.
 - **Delete** on a hosted agent archives it, then asks its provider to remove
   it. If the provider can't (for example, it's signed in elsewhere) or an
   unfinished setup's provider isn't installed, Delete shows the provider's
@@ -888,6 +901,12 @@ update at any time.
 
 Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
 
+On supporting builds, an enabled plugin can choose a bundled sound for existing
+notifications. It cannot enable extra alerts or override Mute, disabled categories,
+the master notifications/Sound switches or a category set to Silent. Plugins own
+any sound-choice controls and personal storage; global Notifications settings stay
+unchanged.
+
 A plugin runs with the same reach as Buzz itself, with no sandbox. Install
 one only if you trust its author with your account and your computer. An optional
 [plugin trust file](plugin-trust.md) restricts external plugins to trusted
@@ -989,6 +1008,10 @@ this PR." The agent's **Attention** tab lists what it's following, and you can
 pause or delete each item there. Every wake-up costs model tokens. Agents see
 how often each watch woke them in the last 7 days, and, while **Usage** is on,
 the cost of the turns it ran on its own.
+An agent watching a pull request hears about a failed check without waiting for
+the others to finish. Plugins can name checks that wait on a person, such as an
+approval gate. When only those are left, the agent hears whether CI passed and
+what it still waits on, and the pull request isn't called ready to merge yet.
 Ask the agent to check `interest_show`, `watch_show` or `watch_list` for recent
 Attention activity on this device. The tools keep up to seven days of metadata
 about fires, turn handoffs, completions and removals, including who removed an

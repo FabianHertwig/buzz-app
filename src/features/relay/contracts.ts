@@ -513,6 +513,10 @@ export interface ChannelQueries {
   windowLatencyMs?(): number | undefined;
   window(channelId: string): ChannelWindow;
   subscribeWindow(channelId: string, listener: () => void): () => void;
+  /** The viewer's latest top-level message in this channel. Subscribing looks
+   * it up when the loaded window holds none of theirs. */
+  latestOwn?(channelId: string): import("./own-messages").LatestOwn;
+  subscribeLatestOwn?(channelId: string, listener: () => void): () => void;
   ensureList(): void;
   ensure(channelId: string): void;
   /** Read the next older page of `rows` top-level rows (default 20, at most

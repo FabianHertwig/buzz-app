@@ -279,6 +279,9 @@ sendTest(
       before: saved,
       after: await anchor(page),
     });
+    const jump = history(page).locator("button[data-jump-to-latest]");
+    app.append("primary", "alpha", "While you were reading", true, false);
+    await expect(jump).toHaveText("1 new message");
     await input.fill("Fresh send from reading position");
     await input.press("Enter");
     await expect.poll(() => publications().length).toBe(2);
@@ -295,6 +298,10 @@ sendTest(
         ),
       )
       .toBeLessThan(4);
+    // The send just revealed the pending message too. A fresh scroll up
+    // should have no arrivals left to count.
+    await upper(page);
+    await expect(jump).toHaveText("Jump to latest");
   },
 );
 

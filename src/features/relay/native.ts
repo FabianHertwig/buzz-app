@@ -76,6 +76,7 @@ import {
   activityFailure,
   carryStateSupported,
   followSyncSupported,
+  readStateSignalSupported,
   intentBody,
 } from "./activity-api";
 import {
@@ -587,6 +588,7 @@ export async function connectNativeTransport(
   const activityApi = activityApiSupported(info);
   const activityCarryState = carryStateSupported(info);
   const activityFollowSync = followSyncSupported(info);
+  const activityReadStateSignal = readStateSignalSupported(info);
   if (!writer) throw new Error("Native relay writer is unavailable");
   const commandWriter = (
     route:
@@ -642,12 +644,14 @@ export async function connectNativeTransport(
   // Capabilities describe implemented host operations, not everything this key can sign.
   return {
     ...transport,
+    stableMedia: true,
     observeRefusal,
     ...(activityApi
       ? {
           activityApi: {
             ...(activityCarryState ? { carryState: true } : {}),
             ...(activityFollowSync ? { followSync: true } : {}),
+            ...(activityReadStateSignal ? { readStateSignal: true } : {}),
             request: (path: string, body: unknown, signal: AbortSignal) => {
               const signed = body === undefined ? undefined : intentBody(body);
               if (body !== undefined && !signed)

@@ -2,7 +2,7 @@ import { useLayoutEffect, useId, useRef, useState } from "react";
 import type { ReactionToolProps } from "../../features/conversation/contracts";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { SmileyPlusIcon } from "../../shared/design-system/icons";
-import { EmojiPicker } from "./EmojiPicker";
+import { EmojiPicker, preloadEmojiPicker } from "./EmojiPicker";
 import type { AddEmoji } from "./add-emoji";
 
 /** Plugin-owned coordination; inactive rows keep only their accessible trigger. */
@@ -47,6 +47,8 @@ export function createReactionPicker(addEmoji?: AddEmoji) {
           aria-haspopup="dialog"
           aria-expanded={open && !disabled}
           aria-controls={open && !disabled ? id : undefined}
+          onPointerEnter={preloadEmojiPicker}
+          onFocus={preloadEmojiPicker}
           disabled={disabled}
           icon={<SmileyPlusIcon size={16} aria-hidden="true" />}
           onClick={() => {

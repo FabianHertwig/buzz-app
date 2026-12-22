@@ -579,3 +579,165 @@ it("drops an earlier Delete's unsent owner removal once the agent leaves that ch
   );
   expect(instance.session.outbox?.snapshot()).toEqual([]);
 });
+
+/** Channels by short name, with each member's role, and Delete as the agent's
+ * owner runs it, signing with the agent's key where Delete does. */
+function owned(rosters: Record<string, Record<string, string>>) {
+  const channel = (name: string) => `${name.padEnd(8, "x")}-channel`;
+  const { fixture, instance } = setup(
+    viewer,
+    Object.fromEntries(
+      Object.entries(rosters).map(([name, roles]) => [
+        channel(name),
+        Object.keys(roles),
+      ]),
+    ),
+  );
+  for (const [name, roles] of Object.entries(rosters))
+    fixture.channelRoles[channel(name)] = { ...roles };
+  const makeOwner = vi.fn((id: string) =>
+    fixture.makeOwnerAs(agent.pubkey, id, viewer.pubkey),
+  );
+  const remove = (signal = new AbortController().signal) =>
+    removeAgentFromChannels(
+      instance.session,
+      agent.pubkey,
+      signal,
+      (id) => fixture.leaveAs(agent.pubkey, id),
+      { owner: viewer.pubkey, publish: makeOwner },
+    );
+  return { fixture, instance, channel, makeOwner, remove };
+}
+
+it.each(["member", "admin"])(
+  "hands a channel only the agent owns to its owner, a %s there, then removes it",
+  async (role) => {
+    const { fixture, instance, channel, makeOwner, remove } = owned({
+      solely: { [agent.pubkey]: "owner", [viewer.pubkey]: role },
+      plain: {
+        [stranger.pubkey]: "owner",
+        [agent.pubkey]: "bot",
+        [viewer.pubkey]: "member",
+      },
+    });
+    await remove();
+    expect(makeOwner.mock.calls).toEqual([[channel("solely")]]);
+    expect(fixture.channelRoles).toEqual({
+      [channel("solely")]: { [viewer.pubkey]: "owner" },
+      [channel("plain")]: {
+        [stranger.pubkey]: "owner",
+        [viewer.pubkey]: "member",
+      },
+    });
+    expect(Object.values(fixture.channels).flat()).not.toContain(agent.pubkey);
+    expect(instance.session.outbox?.snapshot()).toEqual([]);
+  },
+);
+
+it("finishes on a retry when the handover worked but the removal failed", async () => {
+  const { fixture, channel, makeOwner, remove } = owned({
+    solely: { [agent.pubkey]: "owner", [viewer.pubkey]: "member" },
+  });
+  fixture.removal.fail = new PublishRejected("restricted: try later");
+  fixture.removal.failKind = 9001;
+  await expect(remove()).rejects.toThrow("try later");
+  expect(fixture.channelRoles[channel("solely")]).toEqual({
+    [agent.pubkey]: "owner",
+    [viewer.pubkey]: "owner",
+  });
+  delete fixture.removal.fail;
+  await remove();
+  expect(makeOwner).toHaveBeenCalledOnce();
+  expect(fixture.channels[channel("solely")]).toEqual([viewer.pubkey]);
+});
+
+it("goes on when the handover's answer was lost but the roster shows it", async () => {
+  const { fixture, channel, makeOwner, remove } = owned({
+    solely: { [agent.pubkey]: "owner", [viewer.pubkey]: "member" },
+  });
+  makeOwner.mockImplementationOnce(async (id) => {
+    await fixture.makeOwnerAs(agent.pubkey, id, viewer.pubkey);
+    throw new Error("The community did not answer");
+  });
+  await remove();
+  expect(fixture.channels[channel("solely")]).toEqual([viewer.pubkey]);
+});
+
+it("has the agent leave a channel someone else owns too, without making its owner an owner", async () => {
+  const { fixture, channel, makeOwner, remove } = owned({
+    shared: {
+      [agent.pubkey]: "owner",
+      [stranger.pubkey]: "owner",
+      [viewer.pubkey]: "member",
+    },
+  });
+  await remove();
+  expect(makeOwner).not.toHaveBeenCalled();
+  expect(fixture.channelRoles[channel("shared")]).toEqual({
+    [stranger.pubkey]: "owner",
+    [viewer.pubkey]: "member",
+  });
+});
+
+it.each([
+  ["isn't in", {}],
+  ["is only a guest in", { [viewer.pubkey]: "guest" }],
+])(
+  "never makes its owner an owner of a channel they %s, and names it",
+  async (_, others) => {
+    const { fixture, channel, makeOwner, remove } = owned({
+      solely: { [agent.pubkey]: "owner", ...others },
+    });
+    await expect(remove()).rejects.toThrow("#solelyxx");
+    expect(makeOwner).not.toHaveBeenCalled();
+    expect(fixture.channels[channel("solely")]).toContain(agent.pubkey);
+  },
+);
+
+it("names the channel and removes nothing when the handover is refused", async () => {
+  const { fixture, makeOwner, remove } = owned({
+    solely: { [agent.pubkey]: "owner", [viewer.pubkey]: "member" },
+    plain: { [agent.pubkey]: "bot", [viewer.pubkey]: "member" },
+  });
+  makeOwner.mockRejectedValueOnce(new Error("restricted: refused"));
+  await expect(remove()).rejects.toThrow(
+    "It couldn't make you the owner of #solelyxx: restricted: refused",
+  );
+  expect(fixture.published).toEqual([]);
+  await remove();
+  expect(Object.values(fixture.channels).flat()).not.toContain(agent.pubkey);
+});
+
+it("waits for every handover it started when cancelled, and removes nothing", async () => {
+  const { fixture, channel, makeOwner, remove } = owned({
+    fast: { [agent.pubkey]: "owner", [viewer.pubkey]: "member" },
+    slow: { [agent.pubkey]: "owner", [viewer.pubkey]: "member" },
+  });
+  const finish = new Map<string, () => void>();
+  makeOwner.mockImplementation(
+    (id) => new Promise<void>((resolve) => finish.set(id, resolve)),
+  );
+  const controller = new AbortController();
+  let ended = false;
+  const removing = remove(controller.signal).finally(() => {
+    ended = true;
+  });
+  const outcome = expect(removing).rejects.toThrow();
+  await vi.waitFor(() => expect(finish.size).toBe(2));
+  controller.abort();
+  finish.get(channel("fast"))?.();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(ended).toBe(false);
+  finish.get(channel("slow"))?.();
+  await outcome;
+  expect(fixture.published).toEqual([]);
+});
+
+it.each(["dm", "system"])("changes no roles in a %s channel", async (type) => {
+  const { fixture, channel, makeOwner, remove } = owned({
+    solely: { [agent.pubkey]: "owner", [viewer.pubkey]: "member" },
+  });
+  fixture.channelTypes[channel("solely")] = type;
+  await expect(remove()).rejects.toThrow("actor not authorized");
+  expect(makeOwner).not.toHaveBeenCalled();
+});
