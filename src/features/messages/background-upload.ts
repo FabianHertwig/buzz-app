@@ -251,6 +251,16 @@ export function cancelBackgroundUpload(session: ComposerSession) {
   update(queue);
 }
 
+/** Whether an app restart would lose a send: one still uploading or
+ * publishing, or a failed send's files kept only here until a recovery retry
+ * succeeds or its notice is dismissed. */
+export function backgroundSendAtRisk(session: ComposerSession) {
+  const queue = queueFor(session);
+  return (
+    queue.jobs.length > 0 || queue.notices.some((notice) => !!notice.retry)
+  );
+}
+
 /** Like Desktop, a conversation cannot send again until its upload settles. */
 export function useBackgroundSendPending(
   session: ComposerSession,

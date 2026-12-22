@@ -1,9 +1,12 @@
+import { flushSync } from "react-dom";
 import { useMediaReadRecovery } from "./use-media-read-recovery";
 import { useVideoGestures } from "./use-video-gestures";
 import { useMediaControls } from "./use-media-controls";
 import { useMediaCorners } from "./use-media-corners";
+import { useReleasedVideo, useVideoBuffering } from "./use-video-loading";
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -11,6 +14,7 @@ import {
   type RefObject,
 } from "react";
 import {
+  CircleNotchIcon,
   PauseFilledIcon,
   PlayFilledIcon,
   ArrowClockwiseIcon,
@@ -62,15 +66,31 @@ export function videoTime(seconds: number) {
   return formatMediaTime(seconds).padStart(5, "0");
 }
 
+/** Loading a video again puts it back to its default speed. */
+function setSpeed(video: HTMLVideoElement, speed: number) {
+  video.defaultPlaybackRate = speed;
+  video.playbackRate = speed;
+}
+
+const spinner = (
+  <CircleNotchIcon
+    size={24}
+    className="motion-safe:animate-spin"
+    aria-hidden="true"
+  />
+);
+
 /** The same controls serve chat previews and review; the caller owns the video. */
 export function VideoControls({
   videoRef,
   inline = false,
+  preparePlay,
   markers = [],
   onMarker,
 }: {
   videoRef: RefObject<HTMLVideoElement | null>;
   inline?: boolean;
+  preparePlay?: (() => void) | undefined;
   markers?: readonly VideoMarker[];
   onMarker?(id: string, seconds: number): void;
 }) {
@@ -111,6 +131,8 @@ export function VideoControls({
     };
   }, []);
   const [notice, setNotice] = useState<string>();
+  const pausedPlay = useRef(false);
+  const buffering = useVideoBuffering(videoRef, inline);
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -150,6 +172,7 @@ export function VideoControls({
       frame = requestAnimationFrame(tick);
     };
     const pause = () => {
+      pausedPlay.current = true;
       setPlaying(false);
       cancelAnimationFrame(frame);
       syncTime();
@@ -164,11 +187,11 @@ export function VideoControls({
     };
     const speed = () => setRate(video.playbackRate);
     const restoreSpeed = () => {
-      video.playbackRate = savedSpeed();
+      setSpeed(video, savedSpeed());
       speed();
     };
     const receiveSpeed = (event: Event) => {
-      video.playbackRate = (event as CustomEvent<number>).detail;
+      setSpeed(video, (event as CustomEvent<number>).detail);
       speed();
     };
     const storage = (event: StorageEvent) => {
@@ -204,7 +227,7 @@ export function VideoControls({
     };
   }, [videoRef]);
   const changeSpeed = (speed: number) => {
-    if (videoRef.current) videoRef.current.playbackRate = speed;
+    if (videoRef.current) setSpeed(videoRef.current, speed);
     setRate(speed);
     try {
       localStorage.setItem(speedKey, String(speed));
@@ -216,11 +239,21 @@ export function VideoControls({
   const toggle = () => {
     const video = videoRef.current;
     if (!video) return;
-    if (playing) video.pause();
-    else
-      void video
-        .play()
-        .catch(() => setNotice("Playback paused. Press play to try again."));
+    if (playing) {
+      video.pause();
+      return;
+    }
+    // Touch and keyboard activation can precede hover and intersection.
+    // Attach the source while play still belongs to the user gesture.
+    if (preparePlay) flushSync(preparePlay);
+    pausedPlay.current = false;
+    void video.play().catch(() => {
+      // Pausing before it starts is the viewer's own choice. A reload after a
+      // network failure also cancels play, but sends no pause event.
+      if (pausedPlay.current) return;
+      setPlaying(!video.paused);
+      setNotice("Playback paused. Press play to try again.");
+    });
   };
   const seek = (seconds: number) => {
     if (!videoRef.current || !duration) return;
@@ -230,14 +263,30 @@ export function VideoControls({
     videoRef.current.dispatchEvent(new Event("timeupdate"));
   };
   const playButton = (
-    <span className={inline ? styles.center : styles.play}>
+    <span
+      className={inline ? styles.center : styles.play}
+      data-buffering={(inline && buffering) || undefined}
+    >
       <IconButton
         size={inline ? "md" : "sm"}
         variant={inline ? "media" : "ghost"}
         aria-label={playing ? "Pause video" : "Play video"}
         onClick={toggle}
-        icon={playing ? <PauseFilledIcon /> : <PlayFilledIcon />}
+        icon={
+          inline && buffering ? (
+            spinner
+          ) : playing ? (
+            <PauseFilledIcon />
+          ) : (
+            <PlayFilledIcon />
+          )
+        }
       />
+      {inline && buffering && (
+        <span className="sr-only" role="status">
+          Loading video
+        </span>
+      )}
     </span>
   );
   return (
@@ -250,7 +299,11 @@ export function VideoControls({
       )}
       <div
         ref={inline ? corners : undefined}
-        className={styles.controls}
+        className={
+          inline
+            ? `${styles.controls} ${styles.inlineOverlay}`
+            : styles.controls
+        }
         data-video-controls=""
         data-inline={inline || undefined}
         data-playing={playing || undefined}
@@ -528,9 +581,19 @@ export function VideoPlayer({
   const [downloadFeedback, setDownloadFeedback] = useState(false);
   const idle = useMediaControls(stage, source, downloadFeedback);
   const { handlers: gestures, feedback } = useVideoGestures(videoRef, source);
+  const releasedRef = useReleasedVideo(videoRef);
+  const buffering = useVideoBuffering(videoRef);
   // Callers render their unavailable state instead of a player when
   // `useMediaElementSource(source).unavailable`.
   const { src: elementSource } = useMediaElementSource(source);
+  const restored = useRef(false);
+  useLayoutEffect(() => {
+    restored.current = false;
+    // Autoplay can wait for a slow clip to buffer to the end. Request
+    // playback as soon as the source is attached so pausing while it loads
+    // (including to write a comment) cancels that same request.
+    if (elementSource) void videoRef.current?.play()?.catch(() => {});
+  }, [elementSource, videoRef]);
   const { recover: recoverMedia } = useMediaReadRecovery(
     elementSource,
     onError,
@@ -550,7 +613,7 @@ export function VideoPlayer({
         data-controls-revealed={downloadFeedback || undefined}
       >
         <video
-          ref={videoRef}
+          ref={releasedRef}
           {...gestures}
           data-review-media=""
           src={elementSource}
@@ -565,7 +628,7 @@ export function VideoPlayer({
           }}
           onLoadedMetadata={(event) => {
             const element = event.currentTarget;
-            element.currentTime = Math.max(
+            const position = Math.max(
               0,
               Math.min(
                 initialTime,
@@ -574,9 +637,16 @@ export function VideoPlayer({
                   : initialTime,
               ),
             );
+            if (element.currentTime !== position)
+              element.currentTime = position;
+            restored.current = true;
             onTime(element.currentTime);
           }}
-          onTimeUpdate={(event) => onTime(event.currentTarget.currentTime)}
+          onTimeUpdate={(event) => {
+            // Pausing before metadata can emit a timeupdate at zero. Do not
+            // overwrite the inline player's position before restoring it.
+            if (restored.current) onTime(event.currentTarget.currentTime);
+          }}
           onError={(event) => {
             if (!recoverMedia(event.currentTarget)) onError();
           }}
@@ -605,6 +675,16 @@ export function VideoPlayer({
                 <span className={styles.seekAmount}>10</span>
               </>
             )}
+          </div>
+        )}
+        {buffering && !feedback && (
+          <div
+            className={`${styles.center} ${styles.buffering}`}
+            role="status"
+            data-review-chrome=""
+          >
+            {spinner}
+            <span className="sr-only">Loading video</span>
           </div>
         )}
         <div className={styles.reviewControls} data-review-chrome="">

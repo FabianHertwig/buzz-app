@@ -11,8 +11,10 @@ import { avatarMedia } from "../../shared/avatar-source";
 import type { ConversationExtensions } from "../conversation/contracts";
 import type { Profile } from "../relay/contracts";
 import { emojiMatches, type CustomEmoji } from "../relay/emoji";
-import type { ComposerSession } from "./composer-session";
+import { fullSession, type ComposerSession } from "./composer-session";
+import { useHostTargetOpener } from "../conversation/opener";
 import { profileKey } from "../profiles/target";
+import { TeamPeek } from "../profiles/TeamPeek";
 import { scanMarkdown } from "../relay/message-content";
 import { MessageMarkdown } from "./MessageMarkdown";
 import type { MentionDraft } from "./mention-draft";
@@ -20,10 +22,13 @@ import { useReferenceDirectory } from "./ReferenceText";
 import {
   readComposerSnapshot,
   composerMarkdownContext,
+  tokenRecipients,
 } from "./composer-document";
 import { messageLinkParts } from "./message-link-parts";
 import { parseBuzzLink } from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { messageReferences } from "./message-references";
+import { namedWithoutNotifying } from "./profile-mentions";
 import { EditableInput, type EditableInputProps } from "./EditableInput";
 
 /** Token artwork with props that hold across keystrokes, so typing prose does
@@ -84,6 +89,7 @@ const TokenChip = memo(function TokenChip({
   qualifier,
   reveal,
   muted,
+  onRemove,
 }: {
   kind: "agent" | "person";
   id: string;
@@ -93,6 +99,8 @@ const TokenChip = memo(function TokenChip({
   reveal: boolean;
   /** Why the chip is muted, read after the name; absent when it is not. */
   muted: string | undefined;
+  /** Removes this recipient's mentions; absent for a chip that names no recipient. */
+  onRemove: ((pubkey: string) => void) | undefined;
 }) {
   return (
     <InlineChip
@@ -114,9 +122,84 @@ const TokenChip = memo(function TokenChip({
       }
       muted={muted}
       interactive={false}
+      onRemove={onRemove && ((address) => onRemove(address.id))}
     />
   );
 });
+
+type TeamChipProps = {
+  name: string;
+  /** Named as the draft's other chips name them; `muted` ones won't be
+   * notified. */
+  members: readonly { pubkey: string; name: string; muted: boolean }[];
+  /** Why the chip is muted, when none of its members will be notified. */
+  muted: string | undefined;
+  session: ComposerSession;
+  channelId: string;
+  /** Where its span starts in the draft. */
+  start: number;
+  /** Removes the whole team at `start`; absent while the draft can't change. */
+  onRemove: ((start: number) => void) | undefined;
+};
+/** Members are read anew on each keystroke; the same ones are no change. */
+const sameTeamChip = (a: TeamChipProps, b: TeamChipProps) =>
+  a.name === b.name &&
+  a.muted === b.muted &&
+  a.session === b.session &&
+  a.channelId === b.channelId &&
+  a.start === b.start &&
+  a.onRemove === b.onRemove &&
+  a.members.length === b.members.length &&
+  a.members.every(
+    (member, index) =>
+      member.pubkey === b.members[index]?.pubkey &&
+      member.name === b.members[index]?.name &&
+      member.muted === b.members[index]?.muted,
+  );
+/** A saved team's one chip; hovering it peeks at the agents it tags. */
+const TeamChip = memo(function TeamChip({
+  name,
+  members,
+  muted,
+  session,
+  channelId,
+  start,
+  onRemove,
+}: TeamChipProps) {
+  const opener = useHostTargetOpener();
+  return (
+    <TeamPeek
+      hoverOnly
+      trigger={
+        <span>
+          <InlineChip
+            address={{ kind: "group", id: name }}
+            face={{ label: name, loading: false, resolved: true }}
+            qualifier={{
+              accessibleLabel: `includes ${new Intl.ListFormat(undefined, {
+                type: "conjunction",
+              }).format(members.map((member) => member.name))}`,
+            }}
+            muted={muted}
+            interactive={false}
+            onRemove={onRemove && (() => onRemove(start))}
+          />
+        </span>
+      }
+      name={name}
+      members={members.map((member) => member.pubkey)}
+      unnotified={members.flatMap((member) =>
+        member.muted ? [member.pubkey] : [],
+      )}
+      session={fullSession(session)}
+      channelId={channelId}
+      resolveName={(pubkey, fallback) =>
+        members.find((member) => member.pubkey === pubkey)?.name ?? fallback
+      }
+      onOpen={opener.open}
+    />
+  );
+}, sameTeamChip);
 
 /** Decorations never change source text or infer notification recipients from names. */
 export function RichComposerInput({
@@ -128,6 +211,10 @@ export function RichComposerInput({
   emoji,
   muted,
   mutedPlace = "channel",
+  notified,
+  onRemoveMention,
+  onRemoveQuiet,
+  onRemoveTeam,
   ...input
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -140,6 +227,16 @@ export function RichComposerInput({
   muted?: readonly string[] | undefined;
   /** What those recipients are outside of. */
   mutedPlace?: "channel" | "DM" | "chat" | undefined;
+  /** Who the message notifies: the draft's recipients, or while editing the
+   * ones the message was sent with, since an edit carries no tags. A profile
+   * link to one of them stays solid, as the sent message draws it. */
+  notified?: readonly string[] | undefined;
+  /** A stable callback; each recipient chip offers it while editable. */
+  onRemoveMention?: ((pubkey: string) => void) | undefined;
+  /** A quiet chip's X, by the draft offset its span starts at. */
+  onRemoveQuiet?: ((start: number) => void) | undefined;
+  /** A team chip's X, by the draft offset its span starts at. */
+  onRemoveTeam?: ((start: number) => void) | undefined;
 }) {
   const gifDraftPreview = useGifDraftPreview(extensions?.tools);
   const directory = useReferenceDirectory(session);
@@ -153,7 +250,10 @@ export function RichComposerInput({
   // Recipients, not keystrokes, change chip names: typing prose must not
   // copy every profile or scan every member of a large channel.
   const recipientKey = JSON.stringify(
-    draft.recipients.map(({ pubkey, name }) => [pubkey, name]),
+    [...draft.recipients, ...(draft.quiet ?? [])].map(({ pubkey, name }) => [
+      pubkey,
+      name,
+    ]),
   );
   // Chip labels and facts come from names.lookup.
   const names = useNamesRevision(session.names, recipientKey !== "[]");
@@ -238,11 +338,13 @@ export function RichComposerInput({
     () => new Map(renderableEmoji.map((entry) => [entry.shortcode, entry])),
     [renderableEmoji],
   );
-  // The normalizer, the render and the token reconcile decorate the same
-  // document in one keystroke; parse its Markdown once.
+  // Only Markdown literals and links come from this scan. Appending words to
+  // the last plain text of a paragraph can't create or close either. Bare
+  // URLs, names and emoji still match against the complete, current text.
   const scanned = useRef<{
     text: string;
     scan: ReturnType<typeof scanMarkdown>;
+    endsInProse: boolean;
   }>(undefined);
   // Channel references scan every channel name against the text; reuse them
   // until the text or the directory changes.
@@ -258,15 +360,38 @@ export function RichComposerInput({
       if (suffix) revealed.current.add(key);
   });
   function decorationsFor(draft: MentionDraft) {
+    // No URL/emoji colon, channel sigil, Markdown label or entity.
+    if (
+      !draft.recipients.length &&
+      !draft.quiet?.length &&
+      !/[[#:&]/.test(draft.text)
+    )
+      return [];
     const doc = readComposerSnapshot(draft.document);
     const context = doc
       ? composerMarkdownContext(doc)
       : { text: draft.text, protected: [] };
-    if (scanned.current?.text !== context.text)
+    const { text } = context;
+    const extendingProse =
+      scanned.current?.endsInProse &&
+      text.startsWith(scanned.current.text) &&
+      /^[\p{L}\p{N} ]+$/u.test(text.slice(scanned.current.text.length));
+    if (
+      !scanned.current ||
+      (scanned.current.text !== text && !extendingProse)
+    ) {
+      const scan = scanMarkdown(text);
+      const last = scan.tree.children?.at(-1);
       scanned.current = {
-        text: context.text,
-        scan: scanMarkdown(context.text),
+        text,
+        scan,
+        endsInProse:
+          !scan.tooDeep &&
+          last?.type === "paragraph" &&
+          last.children?.at(-1)?.type === "text" &&
+          /(?:^|\s)\p{L}[\p{L}\p{N}]* *$/u.test(text),
       };
+    }
     const { tree, links, tooDeep } = scanned.current.scan;
     const literals: { start: number; end: number }[] = [...context.protected];
     const gifPreviews = new Map<number, { end: number; content: ReactNode }>();
@@ -310,6 +435,8 @@ export function RichComposerInput({
       mention?: string;
       editAsText?: boolean;
     }[] = [];
+    // Most matches arrive in source order; don't search all earlier links.
+    let furthest = 0;
     const add = (
       start: number,
       end: number,
@@ -323,17 +450,26 @@ export function RichComposerInput({
             !literals.some(
               (range) => start < range.end && end > range.start,
             ))) &&
-        !ranges.some((range) => start < range.end && end > range.start)
-      )
+        (start >= furthest ||
+          !ranges.some((range) => start < range.end && end > range.start))
+      ) {
+        furthest = Math.max(furthest, end);
         ranges.push({
           start,
           end,
           editAsText,
           ...(mention ? { mention } : {}),
         });
+      }
     };
     for (const recipient of draft.recipients)
       add(recipient.start, recipient.end, recipient.pubkey);
+    // Names typed with `@.` are chips too, drawn as references.
+    const quiet = new Set<number>();
+    for (const person of draft.quiet ?? []) {
+      quiet.add(person.start);
+      add(person.start, person.end, person.pubkey);
+    }
     // Identity links are display references, not new notification recipients.
     // Keep their exact source token so editing surrounding prose preserves it.
     const profileLinks = new Map<number, { pubkey: string; label: string }>();
@@ -354,10 +490,13 @@ export function RichComposerInput({
     }
     // A labeled channel link is one chip, like a mention: editing never
     // exposes its Markdown or separates its label from its channel.
+    const communityOrigin = splitPartition(
+      scope ?? session.scope ?? "",
+    )?.communityOrigin;
     messageLinkParts(
       context.text,
       (start, end, _label, url) => {
-        const link = parseBuzzLink(url);
+        const link = parseBuzzLink(url, communityOrigin);
         add(
           start,
           end,
@@ -396,6 +535,38 @@ export function RichComposerInput({
         const preview = gifPreviews.get(start);
         if (preview && preview.end === end && !mention)
           return { start, end, editAsText: false, content: preview.content };
+        const { team } = tokenRecipients(
+          draft.recipients,
+          draft.text.slice(start, end),
+          { start, end },
+        );
+        if (team) {
+          const members = team.members.map((item) => ({
+            pubkey: item.pubkey,
+            name: labels.get(item.pubkey) ?? item.name,
+            muted: !!muted?.includes(item.pubkey),
+          }));
+          return {
+            start,
+            end,
+            editAsText: false,
+            content: (
+              <TeamChip
+                name={team.name}
+                members={members}
+                session={session}
+                channelId={channelId}
+                muted={
+                  members.every((member) => member.muted)
+                    ? `not in this ${mutedPlace}, won't be notified`
+                    : undefined
+                }
+                start={start}
+                onRemove={input.disabled ? undefined : onRemoveTeam}
+              />
+            ),
+          };
+        }
         const profile = mention ? undefined : profileLinks.get(start);
         const identity = mention ?? profile?.pubkey;
         const label = profile?.label ?? draft.text.slice(start + 1, end);
@@ -425,9 +596,24 @@ export function RichComposerInput({
               qualifier={qualifier}
               reveal={!!mention && reveal.has(mention)}
               muted={
-                mention && muted?.includes(mention)
-                  ? `not in this ${mutedPlace}, won't be notified`
-                  : undefined
+                // A quiet name or a profile link names someone, notified
+                // only when the message also tags them, as the sent message
+                // will show it (profile-mentions.ts).
+                (profile || quiet.has(start)) &&
+                namedWithoutNotifying({ mentions: notified ?? [] }, identity)
+                  ? "won't be notified"
+                  : mention && muted?.includes(mention)
+                    ? `not in this ${mutedPlace}, won't be notified`
+                    : undefined
+              }
+              onRemove={
+                input.disabled
+                  ? undefined
+                  : quiet.has(start)
+                    ? onRemoveQuiet && (() => onRemoveQuiet(start))
+                    : mention
+                      ? onRemoveMention
+                      : undefined
               }
             />
           ) : (

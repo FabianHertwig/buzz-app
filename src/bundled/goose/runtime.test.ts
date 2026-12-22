@@ -41,6 +41,7 @@ import { keypair, signed } from "../../features/relay/testing";
 import type { RelayData } from "../../features/relay/service";
 import { fakeSpawn, flush, gated } from "./goose-testing";
 import { REQUEST_TIMEOUT_MS } from "./goose";
+import { setGooseSubagentsPreference } from "./subagents-preference";
 import { openVoice, VOICE_STOP_TIMEOUT_MS } from "./voice";
 vi.mock("../../features/agents/mcp-servers", async (importOriginal) => ({
   ...(await importOriginal<
@@ -60,10 +61,12 @@ import { AgentProcess, AgentSessions, localSessions } from "./sessions";
 import { gooseTurns, marked, unmarked } from "./transcript";
 import { SHARED_POOL } from "../../features/agent-harness/acp/agent-sessions";
 import {
+  CHANGED,
   type ForwardNative,
   GatewayForwarding,
   type Inherited,
   NO_PROXY_UNREADABLE,
+  refusedBy,
   UNREACHED,
 } from "../../features/agents/gateway/forwarding";
 import type { GatewayRoute } from "../../features/agents/gateway/route";
@@ -123,6 +126,8 @@ function setup(
   options: Readonly<{
     /** Channels that are the owner's own Solo chats; the owner is the viewer. */
     solo?: Set<string>;
+    /** Who the community session is signed in as. */
+    viewer?: string;
     added?: readonly AddedTool[];
     /** Where each session's start is kept; none is saved without one. */
     agentStore?: AgentStore;
@@ -281,9 +286,9 @@ function setup(
       status: state.status,
       session:
         state.status === "ready" || state.retained ? connected : undefined,
-      viewer: alice,
+      viewer: options.viewer ?? alice,
       origin: "https://goose.example",
-      scope: `https://goose.example:${alice}`,
+      scope: `https://goose.example:${options.viewer ?? alice}`,
     }),
     subscribe: (listener: () => void) => {
       listeners.add(listener);
@@ -478,6 +483,7 @@ it("leaves a protected Buzz tool call to Goose's own tool review", async () => {
     spawn: (options) => f.fake.spawn("goose", options),
   };
   const f = setup({ hold: true, protection });
+  setGooseSubagentsPreference(true, f.storage);
   try {
     await f.deliver(message("1", "Say hi"));
     await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
@@ -492,6 +498,7 @@ it("leaves a protected Buzz tool call to Goose's own tool review", async () => {
       "tool-result",
     ]);
     expect(f.published.at(-1)?.content).toBe("Howzit!");
+    expect(f.fake.servers.every((server) => !server.sharedSession)).toBe(true);
   } finally {
     f.runtime.dispose();
   }
@@ -985,10 +992,11 @@ it.each(["retire", "dispose"] as const)(
 
 describe("GooseRuntime", () => {
   it("reads a file a tool names from the agent's workspace through the host", async () => {
-    const { deliver, goose, published, readFile } = setup({ hold: true });
+    const { deliver, fake, goose, published, readFile } = setup({ hold: true });
     readFile.mockResolvedValueOnce(new TextEncoder().encode("From a file"));
     await deliver(message("1", "@Gander post my notes"));
     await flush(100);
+    expect(fake.servers[0]?.sharedSession).toBe(false);
     const process = goose();
     const reply = await process?.mcp(
       process.turns[0]?.sessionId ?? "",
@@ -1000,6 +1008,141 @@ describe("GooseRuntime", () => {
       cwd: DEFAULT_CONFIG.workspace,
     });
     expect(published.at(-1)?.content).toBe("From a file");
+  });
+
+  it("gates summon and shared MCP behind the Goose subagents setting and starts a fresh session when toggled", async () => {
+    const { deliver, fake, goose, runtime, storage } = setup({
+      scope: "channel",
+    });
+    try {
+      await deliver(message("1", "@Gander first"));
+      await vi.waitFor(() => expect(goose()?.turns).toHaveLength(1));
+      const process = goose();
+      expect(fake.servers[0]?.sharedSession).toBe(false);
+      expect(
+        (process?.opened[0]?._meta as { enabledExtensions?: unknown[] })
+          ?.enabledExtensions,
+      ).not.toContainEqual({ type: "platform", name: "summon" });
+
+      setGooseSubagentsPreference(true, storage);
+      await deliver(message("2", "@Gander second"));
+      await vi.waitFor(() => expect(process?.opened).toHaveLength(2));
+      expect(fake.servers[1]?.sharedSession).toBe(true);
+      expect(
+        (process?.opened[1]?._meta as { enabledExtensions?: unknown[] })
+          ?.enabledExtensions,
+      ).toContainEqual({ type: "platform", name: "summon" });
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it("reopens cleanly when the Goose subagents setting changes while a session is opening", async () => {
+    const opening = gated("session/new");
+    const { deliver, fake, goose, runtime, storage } = setup({
+      scope: "channel",
+      wrap: opening.wrap,
+    });
+    try {
+      const delivered = deliver(message("1", "@Gander first"));
+      await vi.waitFor(() => expect(opening.waiting()).toHaveLength(1));
+      setGooseSubagentsPreference(true, storage);
+      opening.release();
+      await vi.waitFor(() => expect(opening.waiting()).toHaveLength(1));
+      opening.release();
+      await delivered;
+      await vi.waitFor(() => expect(goose()?.turns).toHaveLength(1));
+      const process = goose();
+      expect(process?.opened).toHaveLength(2);
+      expect(fake.servers[0]?.sharedSession).toBe(false);
+      expect(fake.servers[1]?.sharedSession).toBe(true);
+      expect(
+        (process?.opened[1]?._meta as { enabledExtensions?: unknown[] })
+          ?.enabledExtensions,
+      ).toContainEqual({ type: "platform", name: "summon" });
+      expect(process?.turns[0]?.sessionId).toBe("session-2");
+    } finally {
+      opening.release();
+      runtime.dispose();
+    }
+  });
+
+  it("closes idle shared sessions immediately when Goose subagents is turned off", async () => {
+    vi.stubGlobal("window", new EventTarget());
+    const f = setup({ scope: "channel" });
+    vi.stubGlobal("localStorage", f.storage);
+    const place = { channelId: channel };
+    const agent = {
+      ...f.agent,
+      config: { ...DEFAULT_CONFIG, scope: "channel" },
+    } as unknown as Agent;
+    setGooseSubagentsPreference(true);
+    try {
+      await f.deliver(message("1", "@Gander first"));
+      await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
+      expect(f.fake.servers[0]?.sharedSession).toBe(true);
+      expect(f.fake.servers[0]?.closed).toBe(false);
+
+      setGooseSubagentsPreference(false);
+
+      await vi.waitFor(() => {
+        expect(f.fake.servers[0]?.closed).toBe(true);
+        expect(f.goose()?.closed).toContain("session-1");
+      });
+      // Ordinary Compact after turning the setting off does not reuse the old
+      // shared session.
+      await f.runtime.session(agent, place, "compact");
+      expect(f.goose()?.turns).toHaveLength(1);
+    } finally {
+      f.runtime.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("closes a shared session once its post-final-send tail finishes after Goose subagents is turned off", async () => {
+    vi.stubGlobal("window", new EventTarget());
+    const f = setup({ scope: "channel", hold: true });
+    vi.stubGlobal("localStorage", f.storage);
+    const place = { channelId: channel };
+    const agent = {
+      ...f.agent,
+      config: { ...DEFAULT_CONFIG, scope: "channel" },
+    } as unknown as Agent;
+    setGooseSubagentsPreference(true);
+    try {
+      const delivered = f.deliver(message("1", "@Gander first"));
+      await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
+      const process = f.goose();
+      const id = process?.turns[0]?.sessionId;
+      if (!process || !id) throw new Error("Missing turn");
+      expect(f.fake.servers[0]?.sharedSession).toBe(true);
+
+      // Final send settles the turn while `session/prompt` is still running.
+      expect(
+        await process.mcp(id, "tools/call", {
+          name: "send",
+          arguments: { text: "Done", audience: "everyone", final: true },
+          _meta: { "agent-tool-call-request-id": "final-call" },
+        }),
+      ).not.toMatchObject({ result: { isError: true } });
+      await delivered;
+
+      setGooseSubagentsPreference(false);
+      await flush(30);
+      expect(process.closed).not.toContain(id);
+
+      process.turns[0]?.finish();
+      await vi.waitFor(() => {
+        expect(f.fake.servers[0]?.closed).toBe(true);
+        expect(process.closed).toContain(id);
+      });
+      await f.runtime.session(agent, place, "compact");
+      expect(process.turns).toHaveLength(1);
+    } finally {
+      f.goose()?.turns[0]?.finish();
+      f.runtime.dispose();
+      vi.unstubAllGlobals();
+    }
   });
 
   it.each([
@@ -1096,6 +1239,12 @@ describe("GooseRuntime", () => {
     ]);
   });
 
+  it("runs a turn on a session signed in as the agent itself", async () => {
+    const { deliver, goose } = setup({ viewer: self });
+    await deliver(message("1", "@Gander hi"));
+    await vi.waitFor(() => expect(goose()?.turns).toHaveLength(1));
+  });
+
   it("hands the host a stopper that cancels the mention's running turn", async () => {
     const { deliver, goose } = setup({ hold: true });
     const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
@@ -1126,6 +1275,9 @@ describe("GooseRuntime", () => {
       inputSchema: { type: "object" },
       call: async (client) => {
         signal = client.signal;
+        expect(client.normalCompletionReason).toBe(
+          "The ACP turn completed normally",
+        );
         if (!signal) throw new Error("Cancellation required");
         signal.throwIfAborted();
         enter();
@@ -1158,6 +1310,7 @@ describe("GooseRuntime", () => {
       expect(signal?.aborted).toBe(false);
       await interruptible.mock.calls[0]?.[0]();
       expect(signal?.aborted).toBe(true);
+      expect(signal?.reason.message).toBe("The turn has ended");
       await f.deliver(message("2", "next"));
       await vi.waitFor(() => expect(process.turns).toHaveLength(2));
       expect(signal?.aborted).toBe(true);
@@ -1200,8 +1353,11 @@ describe("GooseRuntime", () => {
           call: async (client) => {
             if (!client.signal) throw new Error("Cancellation required");
             client.signal.throwIfAborted();
+            expect(client.normalCompletionReason).toBe(
+              "The ACP turn completed normally",
+            );
             signals.push(client.signal);
-            return "live";
+            return JSON.stringify({ status: "saved", persistence: "device" });
           },
         },
       ],
@@ -1214,7 +1370,7 @@ describe("GooseRuntime", () => {
       if (!process || !id) throw new Error("Missing turn");
       const capture = () =>
         process.mcp(id, "tools/call", { name: "fixture_signal" });
-      await capture();
+      expect(JSON.stringify(await capture())).toContain("saved");
       await f.deliver(message("2", "steer"));
       await vi.waitFor(() => expect(process.turns[0]?.steered).toHaveLength(1));
       expect(signals[0]?.aborted).toBe(false);
@@ -1229,6 +1385,11 @@ describe("GooseRuntime", () => {
       expect(signals[0]?.aborted).toBe(false);
       process.turns[0]?.finish();
       await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true));
+      expect(Object.getPrototypeOf(signals[0]?.reason)).toBe(Error.prototype);
+      expect(signals[0]?.reason.message).toBe(
+        "The ACP turn completed normally",
+      );
+      expect(await capture()).toMatchObject({ result: { isError: true } });
       await f.deliver(message("3", "new work"));
       await vi.waitFor(() => expect(process.turns).toHaveLength(2));
       await capture();
@@ -1241,6 +1402,9 @@ describe("GooseRuntime", () => {
         }),
       ).not.toMatchObject({ result: { isError: true } });
       expect(signals[1]?.aborted).toBe(true);
+      expect(signals[1]?.reason.message).toBe(
+        "The ACP turn completed normally",
+      );
       // The final tool result still reaches Goose before ACP cancel is sent.
       expect(process.cancelled).toHaveLength(0);
       process.update(id, {
@@ -1253,10 +1417,73 @@ describe("GooseRuntime", () => {
       await vi.waitFor(() => expect(process.turns).toHaveLength(3));
       await capture();
       expect(signals[2]?.aborted).toBe(false);
+      f.runtime.sync([]);
       const retired = f.runtime.retire(self);
       expect(signals[2]?.aborted).toBe(true);
+      expect(signals[2]?.reason.message).toBe("The Goose agent was retired");
       await retired;
     } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("keeps a saved receipt cancellable when Stop overtakes a final send", async () => {
+    let signal: AbortSignal | undefined;
+    const f = setup({
+      hold: true,
+      added: [
+        {
+          name: "fixture_save",
+          description: "Save locally",
+          inputSchema: { type: "object" },
+          call: async (client) => {
+            expect(client.normalCompletionReason).toBe(
+              "The ACP turn completed normally",
+            );
+            signal = client.signal;
+            return "saved";
+          },
+        },
+      ],
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.agent.publish.mockImplementationOnce(async (template) => {
+      await held;
+      return { ...message("9", template.content), ...template };
+    });
+    const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+    try {
+      await f.deliver(message("1", "save"), { interruptible });
+      await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
+      const process = f.goose();
+      const turn = process?.turns[0];
+      if (!process || !turn) throw new Error("Missing turn");
+      expect(
+        JSON.stringify(
+          await process.mcp(turn.sessionId, "tools/call", {
+            name: "fixture_save",
+          }),
+        ),
+      ).toContain("saved");
+      const final = process.mcp(turn.sessionId, "tools/call", {
+        name: "send",
+        arguments: { text: "Done", audience: "everyone", final: true },
+        _meta: { "agent-tool-call-request-id": "final-call" },
+      });
+      await vi.waitFor(() => expect(f.agent.publish).toHaveBeenCalledTimes(1));
+      await interruptible.mock.calls[0]?.[0]();
+      const reason = signal?.reason;
+      expect(reason?.message).toBe("The turn has ended");
+      release();
+      await final;
+      turn.finish();
+      await flush();
+      expect(signal?.reason).toBe(reason);
+    } finally {
+      release();
       f.runtime.dispose();
     }
   });
@@ -3028,6 +3255,26 @@ it.each([
   }
 });
 
+it("marks a turn its provider has no model for, so its owner can pick another", async () => {
+  const f = setup({
+    wrap: failing("session/prompt", {
+      code: -32603,
+      message: "Internal error",
+      data: "Request failed: Resource not found (404) at https://example.test/serving-endpoints: 'databricks-retired-model' does not exist.",
+    }),
+  });
+  try {
+    await f.deliver(message("1", "@Gander hi"));
+    await vi.waitFor(() => expect(f.published).toHaveLength(1));
+    expect(f.published[0]?.tags).toContainEqual([
+      "buzz:model-unavailable",
+      "databricks-retired-model",
+    ]);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
 it("waits for the community before it routes a mention, a workflow's or its owner's", async () => {
   const relay = keypair();
   const f = setup({ workflowAuthority: relay.pubkey });
@@ -4525,7 +4772,23 @@ it("switching voice off closes its live seat and releases queued typed work", as
 });
 
 it("runs typed text queued during voice once goose lets go of the session", async () => {
-  const f = setup({ scope: "channel" });
+  let voiceToolSignal: AbortSignal | undefined;
+  const f = setup({
+    scope: "channel",
+    added: [
+      {
+        name: "fixture_voice_signal",
+        description: "Capture the delegated work lifetime",
+        inputSchema: { type: "object" },
+        call: async (client) => {
+          expect(client.normalCompletionReason).toBeUndefined();
+          client.signal?.throwIfAborted();
+          voiceToolSignal = client.signal;
+          return "captured";
+        },
+      },
+    ],
+  });
   vi.mocked(openVoice).mockImplementation(
     async (process, sessionId, _seat, _instructions, start) => {
       const result = (await start(() =>
@@ -4571,6 +4834,15 @@ it("runs typed text queued during voice once goose lets go of the session", asyn
       sessionUpdate: "session_info_update",
       _meta: { goose: { activeRunId: "delegated" } },
     });
+    await flush();
+    expect(
+      JSON.stringify(
+        await process.mcp(sessionId, "tools/call", {
+          name: "fixture_voice_signal",
+        }),
+      ),
+    ).toContain("captured");
+    expect(voiceToolSignal?.aborted).toBe(false);
     const workingUntil = vi.fn<Delivery["workingUntil"]>();
     await f.deliver(message("1", "typed while speaking"), { workingUntil });
     // goose answers the stop and ends the run, then saves the transcript
@@ -4580,6 +4852,8 @@ it("runs typed text queued during voice once goose lets go of the session", asyn
     });
     const closed = seat.close();
     await vi.waitFor(() => expect(process.cancelled).toContain(sessionId));
+    expect(voiceToolSignal?.aborted).toBe(true);
+    expect(voiceToolSignal?.reason.message).toBe("The turn has ended");
     process.update(sessionId, {
       sessionUpdate: "session_info_update",
       _meta: { goose: { activeRunId: null } },
@@ -5672,16 +5946,30 @@ describe("goose turns through the agent gateway", () => {
     return { forwarding, opens, calls, native };
   };
   /** The runner's frozen `gateway` for a turn at `route`. */
-  const dispatched = (route: typeof enabled = enabled) =>
+  const dispatched = (route: typeof enabled = enabled, trigger?: "watch") =>
     ({
       gateway: {
         route,
-        turn: { channel_id: null, message_id: "1".repeat(64), thread_id: null },
+        turn: {
+          channel_id: null,
+          message_id: "1".repeat(64),
+          thread_id: null,
+          ...(trigger ? { trigger } : {}),
+        },
         upstream: { base: "/goose" },
       },
     }) as unknown as Partial<Delivery>;
   const root = message("1", "Howzit");
   const key = `${channel}/${root.id}`;
+  /** A later message in `root`'s thread. */
+  const reply = (id: string, text = "@Gander and the tests") =>
+    message(id, text, {
+      tags: [
+        ["h", channel],
+        ["e", root.id, "", "reply"],
+        ["p", self],
+      ],
+    });
 
   it("answers a forwarded turn's Buzz tool calls while it runs, and not after", async () => {
     const write = vi.fn();
@@ -5718,6 +6006,177 @@ describe("goose turns through the agent gateway", () => {
       // Its goose and Buzz tools' server are gone with it.
       await expect(call()).rejects.toThrow("No Buzz MCP server");
       expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("opens a turn at the revision its route moved on to before it opened, unless that leaves goose out", async () => {
+    // As while the app starts after a reload: the turn was dispatched at
+    // revision 2, and its route has moved on by the time it opens.
+    let route: GatewayRoute = { ...enabled, revision: 3 };
+    const g = gateway();
+    const forwarding = new GatewayForwarding(
+      { id: "buzz.goose", revision: "r1" },
+      { upstream: "goose", native: "goose" },
+      async () => ({ lists: ["", ""], proxied: false }),
+      g.native,
+      {
+        routeFor: () => route,
+        routeForTurn: async () => route,
+        subscribeRoute: () => () => {},
+      },
+    );
+    const f = setup({ forwarding, provider: "databricks" });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      expect(g.opens.map((open) => open.routeRevision)).toEqual([3]);
+      expect(f.fake.geese[0]?.turns).toHaveLength(1);
+      expect(f.published.map((event) => event.content)).not.toContainEqual(
+        expect.stringContaining("couldn't finish"),
+      );
+      // A route that moved on to one leaving goose out still fails the
+      // turn, before any goose starts.
+      route = { ...enabled, revision: 4, harnesses: ["codex"] };
+      await f.deliver(message("2", "Again"), dispatched());
+      await vi.waitFor(() =>
+        expect(f.published.map((event) => event.content)).toContainEqual(
+          expect.stringContaining("gateway access changed"),
+        ),
+      );
+      expect(g.opens).toHaveLength(1);
+      expect(f.fake.geese).toHaveLength(1);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("closes a generation its route moved on from while it opened, and opens the turn at the new revision", async () => {
+    let route: GatewayRoute = enabled;
+    const listeners = new Set<() => void>();
+    const g = gateway();
+    const native: ForwardNative = {
+      ...g.native,
+      open: async (owner, options) => {
+        const opened = await g.native.open(owner, options);
+        if (route.revision === enabled.revision) {
+          route = { ...enabled, revision: 3 };
+          for (const listener of listeners) listener();
+        }
+        return opened;
+      },
+    };
+    const forwarding = new GatewayForwarding(
+      { id: "buzz.goose", revision: "r1" },
+      { upstream: "goose", native: "goose" },
+      async () => ({ lists: ["", ""], proxied: false }),
+      native,
+      {
+        routeFor: () => route,
+        routeForTurn: async () => route,
+        subscribeRoute: (_key, listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+    );
+    const f = setup({ forwarding, provider: "databricks" });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 2"));
+      expect(g.opens.map((open) => open.routeRevision)).toEqual([2, 3]);
+      // The revoked generation is closed before the turn runs on the next.
+      expect(g.calls.indexOf("close 1")).toBeLessThan(
+        g.calls.findIndex((call) => call.startsWith("associate 2")),
+      );
+      expect(g.calls).not.toContainEqual(expect.stringMatching(/^associate 1/));
+      expect(f.fake.geese).toHaveLength(1);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("waits out a reload in place before reopening at the route its new session gets, and never for another identity", async () => {
+    // Cmd+R reloads the community in place: its session is cleared, so the
+    // route is pending with no access check in flight until the new one.
+    let route: GatewayRoute = {
+      kind: "blocked",
+      revision: 3,
+      gatewayOrigin: "https://gateway.example",
+      reason: "readiness_pending",
+      message: "Gateway pending",
+    };
+    let next: GatewayRoute = { ...enabled, revision: 4 };
+    const g = gateway();
+    const forwarding = new GatewayForwarding(
+      { id: "buzz.goose", revision: "r1" },
+      { upstream: "goose", native: "goose" },
+      async () => ({ lists: ["", ""], proxied: false }),
+      g.native,
+      {
+        routeFor: () => route,
+        routeForTurn: async () => route,
+        subscribeRoute: () => () => {},
+      },
+    );
+    const f = setup({ forwarding, provider: "databricks" });
+    const settle = vi.fn(async () => {
+      route = next;
+      return true;
+    });
+    Object.assign(f.agent, { settle });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      expect(settle).toHaveBeenCalledWith(expect.any(AbortSignal), true);
+      expect(g.opens.map((open) => open.routeRevision)).toEqual([4]);
+      expect(f.fake.geese).toHaveLength(1);
+      // A new session for another identity never takes the turn.
+      route = { ...enabled, revision: 5 };
+      next = {
+        ...enabled,
+        revision: 6,
+        identity: { ...identity, human_pubkey: "b".repeat(64) },
+      };
+      await f.deliver(message("2", "Again"), dispatched());
+      await vi.waitFor(() =>
+        expect(f.published.map((event) => event.content)).toContainEqual(
+          expect.stringContaining("gateway access changed"),
+        ),
+      );
+      expect(g.opens).toHaveLength(1);
+      expect(f.fake.geese).toHaveLength(1);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("fails a turn whose route keeps moving before its generation opens", async () => {
+    let route: GatewayRoute = enabled;
+    const g = gateway();
+    const read = () => (route = { ...enabled, revision: route.revision + 1 });
+    const forwarding = new GatewayForwarding(
+      { id: "buzz.goose", revision: "r1" },
+      { upstream: "goose", native: "goose" },
+      async () => ({ lists: ["", ""], proxied: false }),
+      g.native,
+      {
+        routeFor: read,
+        routeForTurn: async () => read(),
+        subscribeRoute: () => () => {},
+      },
+    );
+    const f = setup({ forwarding, provider: "databricks" });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() =>
+        expect(f.published.map((event) => event.content)).toContainEqual(
+          expect.stringContaining("gateway access changed"),
+        ),
+      );
+      expect(g.opens).toHaveLength(0);
+      expect(f.fake.geese).toHaveLength(0);
     } finally {
       f.runtime.dispose();
     }
@@ -5963,6 +6422,45 @@ describe("goose turns through the agent gateway", () => {
     }
   });
 
+  it("says the gateway refused a turn whose request got a 401 or 403, not that its access changed", async () => {
+    let route: GatewayRoute = enabled;
+    const listeners = new Set<() => void>();
+    const g = gateway();
+    const forwarding = new GatewayForwarding(
+      { id: "buzz.goose", revision: "r1" },
+      { upstream: "goose", native: "goose" },
+      async () => ({ lists: ["", ""], proxied: false }),
+      g.native,
+      {
+        routeFor: () => route,
+        subscribeRoute: (_key, listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        invalidateRoute: () => {
+          route = { ...enabled, revision: enabled.revision + 1 };
+          for (const listener of listeners) listener();
+        },
+      },
+    );
+    const f = setup({ forwarding, provider: "databricks", hold: true });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
+      g.opens[0]?.onEvent({
+        type: "finished",
+        request: 1,
+        status: 403,
+        aborted: false,
+      });
+      await vi.waitFor(() => expect(f.published).toHaveLength(1));
+      expect(f.published[0]?.content).toContain(refusedBy(403));
+      expect(f.published[0]?.content).not.toContain(CHANGED);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
   it.each(["databricks"])(
     "forwards on goose's %s default when the agent names none",
     async (provider) => {
@@ -6069,6 +6567,37 @@ describe("goose turns through the agent gateway", () => {
       }
     },
   );
+
+  it("starts no process for a standalone turn that ends during the provider lookup", async () => {
+    const g = gateway();
+    const ended = new AbortController();
+    const f = setup({
+      forwarding: g.forwarding,
+      defaultProvider: async () => {
+        ended.abort(new Error("The timer expired"));
+        throw new Error("Too many processes are running");
+      },
+    });
+    try {
+      await expect(
+        f.runtime.runOnce({
+          delivery: {
+            agent: f.agent,
+            channelId: channel,
+            config: DEFAULT_CONFIG,
+            ...dispatched(),
+          },
+          key: "Timer",
+          signal: ended.signal,
+          prompt: async () => "Check in",
+        } as unknown as Parameters<GooseRuntime["runOnce"]>[0]),
+      ).resolves.toEqual({ ok: false, error: "The timer expired" });
+      expect(f.fake.geese).toEqual([]);
+      expect(g.opens).toEqual([]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
 
   it("runs a protected agent's dispatched turn inside its containment, as it would without the gateway", async () => {
     const g = gateway();
@@ -6410,6 +6939,11 @@ describe("goose turns through the agent gateway", () => {
       await f.deliver(root, dispatched());
       await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
       expect(f.runtime.sessionState(agent, place)).toBe("active");
+      // A steer goose has taken stops with the turn, as quietly.
+      await f.deliver(reply("2"), dispatched());
+      await vi.waitFor(() =>
+        expect(f.fake.geese[0]?.turns[0]?.steered).toHaveLength(1),
+      );
       await f.runtime.session(agent, place, "interrupt");
       await vi.waitFor(() => expect(g.calls).toContain("close 1"));
       expect(f.fake.geese[0]?.killed).toBe(true);
@@ -6417,6 +6951,130 @@ describe("goose turns through the agent gateway", () => {
         expect(f.runtime.sessionState(agent, place)).toBe("idle"),
       );
       expect(f.published).toEqual([]);
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("steers a running forwarded turn with a message in its thread", async () => {
+    const g = gateway();
+    const f = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      hold: true,
+    });
+    try {
+      // A watch in the thread started the turn; a mention still steers it.
+      await f.deliver(root, dispatched(enabled, "watch"));
+      await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
+      // A steer runs on the turn's own model: its route is never asked.
+      const steerRoute = vi.fn(async () => ({ model: "goose-model-c" }));
+      await f.deliver(reply("2", "@Gander also check the tests"), {
+        ...dispatched(),
+        route: steerRoute,
+      });
+      const turn = f.fake.geese[0]?.turns[0];
+      await vi.waitFor(() => expect(turn?.steered).toHaveLength(1));
+      expect(turn?.steered[0]).toContain("also check the tests");
+      expect(steerRoute).not.toHaveBeenCalled();
+      // One generation and one goose: the message joined the turn.
+      expect(g.opens).toHaveLength(1);
+      expect(f.fake.geese).toHaveLength(1);
+      // A message on another model waits for a turn of its own, and later
+      // ones wait behind it rather than pass it.
+      await f.deliver(reply("3", "@Gander redo it"), {
+        ...dispatched(),
+        model: "goose-model-b",
+      } as Partial<Delivery>);
+      await f.deliver(reply("4", "@Gander and the docs"), dispatched());
+      await flush(30);
+      expect(turn?.steered).toHaveLength(1);
+      turn?.finish();
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      await vi.waitFor(() => expect(f.fake.geese[1]?.turns).toHaveLength(1));
+      expect(f.fake.geese[1]?.turns[0]?.text).toContain("redo it");
+      // While 4 still waits, a later message neither steers 3's turn nor
+      // runs before 4.
+      await f.deliver(reply("5", "@Gander then ship it"), dispatched());
+      await flush(30);
+      expect(f.fake.geese[1]?.turns[0]?.steered).toEqual([]);
+      f.fake.geese[1]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(f.fake.geese[2]?.turns).toHaveLength(1));
+      expect(f.fake.geese[2]?.turns[0]?.text).toContain("and the docs");
+      expect(f.fake.geese[2]?.turns[0]?.text).not.toContain("then ship it");
+      f.fake.geese[2]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(f.fake.geese[3]?.turns).toHaveLength(1));
+      expect(f.fake.geese[3]?.turns[0]?.text).toContain("then ship it");
+      f.fake.geese[3]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(g.calls).toContain("close 4"));
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("reports once the failure of a forwarded turn a steer joined", async () => {
+    const g = gateway();
+    const f = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      hold: true,
+    });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
+      g.opens[0]?.onEvent({
+        type: "admitted",
+        request: 1,
+        class: "inference",
+        child: false,
+      });
+      const workingUntil = vi.fn<Delivery["workingUntil"]>();
+      await f.deliver(reply("2"), { ...dispatched(), workingUntil });
+      const turn = f.fake.geese[0]?.turns[0];
+      await vi.waitFor(() => expect(turn?.steered).toHaveLength(1));
+      // The model fails after goose took the steer: the turn says so, once.
+      turn?.finish("refusal");
+      await vi.waitFor(() => expect(f.published).toHaveLength(1));
+      expect(f.published[0]?.content).toContain("goose refused the request");
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      await flush(30);
+      expect(f.published).toHaveLength(1);
+      // The steered message failed with the turn; nobody stopped it.
+      await expect(workingUntil.mock.calls[0]?.[0]).resolves.toEqual({
+        ok: false,
+      });
+    } finally {
+      f.runtime.dispose();
+    }
+  });
+
+  it("gives a follow-up goose refuses as a steer a forwarded turn of its own, routed once", async () => {
+    const g = gateway();
+    const f = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      hold: true,
+    });
+    try {
+      await f.deliver(root, dispatched());
+      await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
+      const turn = f.fake.geese[0]?.turns[0];
+      // Another run took its place: goose refuses the steer.
+      if (turn) turn.runId = "run-elsewhere";
+      const route = vi.fn(async () => ({ model: "goose-model-b" }));
+      await f.deliver(reply("2"), {
+        ...dispatched(),
+        route,
+      } as Partial<Delivery>);
+      await flush(30);
+      expect(turn?.steered).toEqual([]);
+      turn?.finish();
+      await vi.waitFor(() => expect(f.fake.geese[1]?.turns).toHaveLength(1));
+      expect(f.fake.geese[1]?.turns[0]?.text).toContain("and the tests");
+      expect(f.fake.geese[0]?.turns).toHaveLength(1);
+      expect(route).toHaveBeenCalledTimes(1);
+      f.fake.geese[1]?.turns[0]?.finish();
+      await vi.waitFor(() => expect(g.calls).toContain("close 2"));
     } finally {
       f.runtime.dispose();
     }
@@ -6737,10 +7395,44 @@ describe("goose turns through the agent gateway", () => {
     const turn = standalone(f);
     await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
     expect(SHARED_POOL.size).toBe(before + 1);
+    expect(f.fake.servers[0]?.sharedSession).toBe(false);
     f.fake.geese[0]?.turns[0]?.finish();
     await turn;
     await vi.waitFor(() => expect(SHARED_POOL.size).toBe(before));
     f.runtime.dispose();
+  });
+
+  it("opens a fresh forwarded session with summon and shared MCP when Goose subagents are enabled", async () => {
+    const g = gateway();
+    const f = setup({
+      forwarding: g.forwarding,
+      provider: "databricks",
+      scope: "channel",
+    });
+    try {
+      await f.deliver(message("1", "First turn"), dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 1"));
+      expect(f.fake.servers[0]?.sharedSession).toBe(false);
+      expect(f.fake.geese[0]?.loaded).toEqual([]);
+
+      setGooseSubagentsPreference(true, f.storage);
+      await f.deliver(message("2", "Second turn"), dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 2"));
+      expect(f.fake.servers[1]?.sharedSession).toBe(true);
+      expect(f.fake.geese[1]?.loaded).toEqual([]);
+      expect(
+        (f.fake.geese[1]?.opened[0]?._meta as { enabledExtensions?: unknown[] })
+          ?.enabledExtensions,
+      ).toContainEqual({ type: "platform", name: "summon" });
+
+      // A follow-up turn with the same setting resumes that session with shared MCP.
+      await f.deliver(message("3", "Third turn"), dispatched());
+      await vi.waitFor(() => expect(g.calls).toContain("close 3"));
+      expect(f.fake.servers[2]?.sharedSession).toBe(true);
+      expect(f.fake.geese[2]?.loaded).toHaveLength(1);
+    } finally {
+      f.runtime.dispose();
+    }
   });
 
   it("gives up a forwarded message still waiting for its conversation at its deadline", async () => {

@@ -21,6 +21,8 @@ test("read broker accepts non-channel finite reads without relaxing filter budge
     [],
     Array(5).fill({ kinds: [0], limit: 1 }),
     [{ kinds: [0], limit: 501 }],
+    [{ kinds: [30360], authors: ["a".repeat(64)], limit: 1000 }],
+    [{ kinds: [30361], "#p": ["a".repeat(64)], limit: 1000 }],
     [{ kinds: [0], limit: 0 }],
     [{ kinds: [-1], limit: 1 }],
     [{ kinds: [65536], limit: 1 }],
@@ -41,6 +43,58 @@ test("broker signing is limited to bounded channel messages and canonical direct
     ],
   };
   assert.equal(validMessageTemplate(message), true);
+  // 10,922 3-byte CJK chars = 32,766 UTF-8 bytes (within 32 KiB outbox budget); +1 char exceeds it.
+  assert.equal(
+    validMessageTemplate({ ...message, content: "あ".repeat(10_922) }),
+    true,
+  );
+  assert.equal(
+    validMessageTemplate({ ...message, content: "あ".repeat(10_923) }),
+    false,
+  );
+  assert.equal(
+    validMessageTemplate({
+      kind: 40003,
+      content: "あ".repeat(10_922),
+      created_at: message.created_at,
+      tags: [
+        ["h", "channel"],
+        ["e", "a".repeat(64)],
+      ],
+    }),
+    true,
+  );
+  assert.equal(
+    validMessageTemplate({
+      kind: 40003,
+      content: "あ".repeat(10_923),
+      created_at: message.created_at,
+      tags: [
+        ["h", "channel"],
+        ["e", "a".repeat(64)],
+      ],
+    }),
+    false,
+  );
+  const edit = (...extra) => ({
+    kind: 40003,
+    content: "hello",
+    created_at: message.created_at,
+    tags: [["h", "channel"], ["e", "a".repeat(64)], ...extra],
+  });
+  // An author edit may claim or withdraw a thread title, and nothing else.
+  assert.equal(validMessageTemplate(edit(["thread-title", "1"])), true);
+  assert.equal(validMessageTemplate(edit(["thread-title", "0"])), true);
+  for (const extra of [
+    [["thread-title", "yes"]],
+    [["thread-title", "1", "extra"]],
+    [["thread-title"]],
+    [
+      ["thread-title", "1"],
+      ["thread-title", "0"],
+    ],
+  ])
+    assert.equal(validMessageTemplate(edit(...extra)), false);
   const reply = ["e", "a".repeat(64), "", "reply"];
   assert.equal(
     validMessageTemplate({ ...message, tags: [...message.tags, reply] }),
@@ -140,7 +194,7 @@ test("broker permits bounded replacement edits with exactly one canonical target
   assert.equal(validMessageTemplate(edit), true);
   for (const invalid of [
     { ...edit, content: " " },
-    { ...edit, content: "x".repeat(32001) },
+    { ...edit, content: "x".repeat(32 * 1024 + 1) },
     { ...edit, content: " padded " },
     { ...edit, created_at: NaN },
     { ...edit, kind: 5 },

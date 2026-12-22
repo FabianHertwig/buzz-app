@@ -3,6 +3,7 @@ import type {
   LocalDecline,
   LocalWork,
 } from "./local-activity";
+import { sameRequestState } from "./request-activity";
 import { activityPromptThread } from "./activity-transcript";
 import type { EventData } from "../relay/events";
 import { threadReference } from "../relay/thread-reference";
@@ -16,6 +17,11 @@ import {
 } from "./observer";
 import { controlResult, type ControlResult } from "./agent-control";
 import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
+import {
+  type Background,
+  backgroundLane,
+  foreground,
+} from "../relay/background-lane";
 
 export const ACTIVITY_RECORD_LIMIT = 200;
 export const ACTIVITY_BYTE_LIMIT = 2 * 1024 * 1024;
@@ -39,6 +45,12 @@ export type ActivityTurn = Readonly<{
   /** Retained independently of the bounded raw activity buffer. */
   outcome?: ReturnType<typeof terminalOutcome>;
   triggeringEventIds?: readonly string[];
+  /** Admitted triggers ordered by turn sequence for live presentation. */
+  triggerOrder?: readonly string[];
+  /** First trigger awaiting message admission, or null once all were checked. */
+  pendingTrigger?: string | null;
+  /** Whether the turn's channel is a confirmed flat conversation (DM or Solo). */
+  flat?: boolean;
   /** Multiple distinct starts reused this turn ID; request identity is ambiguous. */
   ambiguous?: boolean;
   /** Roots established from retained signed triggering messages, not typing. */
@@ -59,7 +71,7 @@ type Typing = Readonly<{
   expiresAt: number;
 }>;
 const TYPING_FRESH_MS = 8000;
-type Snapshot = Readonly<{
+export type ActivitySnapshot = Readonly<{
   status:
     | "unavailable"
     | "disabled"
@@ -88,6 +100,7 @@ const sameEntries = <T>(before: readonly T[], after: readonly T[]) =>
   before.every((value, index) => value === after[index]);
 const keepEntries = <T>(before: readonly T[], after: readonly T[]) =>
   sameEntries(before, after) ? before : freezeArray(after);
+const emptyLocal: readonly LocalWork[] = publishStable([]);
 const keepStable = <T>(before: readonly T[], after: readonly T[]) =>
   sameEntries(before, after) ? before : publishStable(after);
 function sameTypers(
@@ -99,9 +112,12 @@ function sameTypers(
   const entries = new Set(after);
   return before.every((value) => entries.has(value));
 }
-type Turn = Omit<ActivityTurn, "state" | "requests"> & {
+type TriggerSeq = Readonly<{ id: string; seq: number; order: number }>;
+type Turn = Omit<ActivityTurn, "state" | "requests" | "flat"> & {
   requests?: ActivityTurn["requests"];
   triggeringEventIds?: readonly string[];
+  triggerSeqs?: readonly TriggerSeq[];
+  triggerOrder?: readonly string[];
   ended: boolean;
   epoch: number;
   unresolvedTriggers?: readonly string[];
@@ -124,23 +140,67 @@ const starts = new Set([
   "session_resolved",
 ]);
 const ends = new Set(["turn_completed", "turn_error", "agent_panic"]);
-/** A start's or steer's messages join the turn's triggers; nothing removes one. */
+const triggerSeq = (value: unknown) =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : Number.MAX_SAFE_INTEGER;
+function orderedTriggers(
+  entries: readonly TriggerSeq[],
+  ids: readonly string[],
+) {
+  const ordered = [...entries]
+    .sort((a, b) => a.seq - b.seq || a.order - b.order)
+    .map((entry) => entry.id);
+  return sameEntries(ordered, ids) ? ids : freezeArray(ordered);
+}
+/** A start's or steer's messages join the turn's triggers; nothing removes one.
+ * Membership stays in arrival order; presentation order follows turn sequence. */
 function triggerFields(
   previous: Turn | undefined,
   added: readonly string[] | undefined,
+  seq: number,
 ): Required<
-  Pick<Turn, "triggeringEventIds" | "requests" | "unresolvedTriggers">
+  Pick<
+    Turn,
+    | "triggeringEventIds"
+    | "triggerSeqs"
+    | "triggerOrder"
+    | "requests"
+    | "unresolvedTriggers"
+  >
 > {
   const known = previous?.triggeringEventIds ?? [];
+  const priorSeqs = previous?.triggerSeqs ?? [];
   const fresh = freshTurnTriggers(known, added);
+  if (!fresh.length)
+    return {
+      triggeringEventIds: known,
+      triggerSeqs: priorSeqs,
+      triggerOrder: previous?.triggerOrder ?? known,
+      requests: previous?.requests ?? [],
+      unresolvedTriggers: previous?.unresolvedTriggers ?? [],
+    };
+  const triggeringEventIds = freezeArray([...known, ...fresh]);
+  const triggerSeqs = freezeArray([
+    ...priorSeqs,
+    ...fresh.map((id, offset) =>
+      Object.freeze({ id, seq, order: priorSeqs.length + offset }),
+    ),
+  ]);
   return {
-    triggeringEventIds: fresh.length ? [...known, ...fresh] : known,
+    triggeringEventIds,
+    triggerSeqs,
+    triggerOrder: orderedTriggers(triggerSeqs, triggeringEventIds),
     requests: previous?.requests ?? [],
     unresolvedTriggers: [...(previous?.unresolvedTriggers ?? []), ...fresh],
   };
 }
-function withTriggers(previous: Turn, added: readonly string[]): Turn {
-  const fields = triggerFields(previous, added);
+function withTriggers(
+  previous: Turn,
+  added: readonly string[],
+  seq: number,
+): Turn {
+  const fields = triggerFields(previous, added, seq);
   return fields.triggeringEventIds.length ===
     (previous.triggeringEventIds?.length ?? 0)
     ? previous
@@ -155,31 +215,51 @@ export function createAgentActivity(
   notify = (listener: () => void) => listener(),
   findMessage?: (id: string) => EventData | undefined,
   local?: { source: LocalAgentSource; scope: string },
+  /** Evidence for conversations not shown is folded at once but announced
+   * through the background lane, so background agents cost subscribers a
+   * fixed rate, not one call per frame. */
+  background: Background = foreground(),
+  /** Whether a channel is a confirmed flat conversation (DM or Solo). */
+  isFlatChannel: (channel: string) => boolean = () => false,
 ) {
   let closed = false,
     leases = 0,
     generation = 0,
     epoch = 0;
   const liveAgents = new Set<string>();
-  let status: Snapshot["status"] = available ? "disabled" : "unavailable";
+  let status: ActivitySnapshot["status"] = available
+    ? "disabled"
+    : "unavailable";
   let records: RawRecord[] = [],
+    recordIds = new Set<string>(),
     bytes = 0,
     trimmed = 0,
     evidenceFloor = 0;
   let turnsTrimmed = false;
   let timer: ReturnType<typeof setInterval> | undefined;
+  const lane = backgroundLane({ fold: refresh, announce }, background);
+  const publish = lane.now;
+  /** What the next announcement owes which subscribers. */
+  const owed = { all: false, working: false, channels: new Set<string>() };
   const turns = new Map<string, Turn>();
   const typing = new Map<string, Typing>();
   const listeners = new Set<() => void>();
   const workingListeners = new Set<() => void>();
   const controlListeners = new Set<(result: ControlResult) => void>();
-  const channelListeners = new Map<string, Set<() => void>>();
-  let channels = new Map<string, Snapshot>();
+  const channelListeners = new Map<
+    string,
+    {
+      all: Set<() => void>;
+      requests: Set<() => void>;
+      requestsChanged: boolean;
+    }
+  >();
+  let channels = new Map<string, ActivitySnapshot>();
   const projectedTurns = new WeakMap<Turn, ActivityTurn>();
   let nextExpiry = Infinity;
   let lastCheck = -Infinity;
   let workingChannels = "[]";
-  let snapshot: Snapshot = Object.freeze({
+  let snapshot: ActivitySnapshot = Object.freeze({
     status,
     records: [],
     turns: [],
@@ -190,7 +270,7 @@ export function createAgentActivity(
   function channelSnapshot(channelId: string) {
     return channels.get(channelId) ?? emptyChannel;
   }
-  function indexChannels(next: Snapshot) {
+  function indexChannels(next: ActivitySnapshot) {
     const evidence = new Map<string, ChannelEvidence>();
     function bucket(id: string) {
       let entry = evidence.get(id);
@@ -213,13 +293,13 @@ export function createAgentActivity(
     if (before.status !== next.status)
       emptyChannel = Object.freeze({ ...before, status: next.status });
     const previous = channels;
-    const indexed = new Map<string, Snapshot>();
+    const indexed = new Map<string, ActivitySnapshot>();
     const changed = new Set<string>();
     for (const [id, entry] of evidence) {
       const prior = channelSnapshot(id);
       const records = keepStable(prior.records, entry.records);
       const turns = keepStable(prior.turns, entry.turns);
-      const local = keepEntries(prior.local ?? [], entry.local);
+      const local = keepStable(prior.local ?? emptyLocal, entry.local);
       const declined = keepEntries(prior.declined ?? [], entry.declined);
       // Only remote request evidence uses these loss flags. Keep the exact
       // trim count on the global feed, where it is displayed.
@@ -256,6 +336,17 @@ export function createAgentActivity(
     if (before !== emptyChannel)
       for (const id of channelListeners.keys())
         if (!indexed.has(id)) changed.add(id);
+    // A read may fold several background updates before the next announcement.
+    // Keep a state change owed even if a later update is only progress.
+    for (const id of changed) {
+      const listeners = channelListeners.get(id);
+      if (listeners?.requests.size)
+        listeners.requestsChanged ||= !sameRequestState(
+          previous.get(id) ?? before,
+          channelSnapshot(id),
+          id,
+        );
+    }
     return changed;
   }
   function associate(turn: Turn) {
@@ -283,7 +374,7 @@ export function createAgentActivity(
     turn.unresolvedTriggers = unresolved;
     turn.requests = freezeArray(requests);
   }
-  function publish() {
+  function refresh() {
     const localWork =
       local && !closed
         ? local.source
@@ -307,6 +398,7 @@ export function createAgentActivity(
     if (fresh.length !== records.length) {
       trimmed += records.length - fresh.length;
       records = fresh;
+      recordIds = new Set(records.map((record) => record.id));
       bytes = records.reduce(
         (total, record) =>
           total + new TextEncoder().encode(record.plaintext).length,
@@ -347,10 +439,16 @@ export function createAgentActivity(
       }
       const previous = projectedTurns.get(turn);
       const requests = turn.triggeringEventIds ? turn.requests : undefined;
+      const pendingTrigger = turn.triggeringEventIds
+        ? (turn.unresolvedTriggers?.[0] ?? null)
+        : undefined;
+      const flat = !!turn.channelId && isFlatChannel(turn.channelId);
       if (
         previous &&
         previous.state === state &&
-        previous.requests === requests
+        previous.requests === requests &&
+        previous.pendingTrigger === pendingTrigger &&
+        !!previous.flat === flat
       )
         return previous;
       const value = Object.freeze({
@@ -359,13 +457,21 @@ export function createAgentActivity(
         ...(turn.sessionId ? { sessionId: turn.sessionId } : {}),
         ...(turn.threadRootId ? { threadRootId: turn.threadRootId } : {}),
         ...(turn.ambiguous ? { ambiguous: true } : {}),
+        ...(flat ? { flat: true } : {}),
         channelId: turn.channelId,
         timestamp: turn.timestamp,
         ...(turn.outcome ? { outcome: turn.outcome } : {}),
         ...(turn.triggeringEventIds
-          ? { triggeringEventIds: turn.triggeringEventIds }
+          ? {
+              triggeringEventIds: turn.triggeringEventIds,
+              ...(turn.triggerOrder &&
+              turn.triggerOrder !== turn.triggeringEventIds
+                ? { triggerOrder: turn.triggerOrder }
+                : {}),
+              requests: turn.requests ?? [],
+              pendingTrigger: pendingTrigger ?? null,
+            }
           : {}),
-        ...(turn.triggeringEventIds ? { requests: turn.requests ?? [] } : {}),
         state,
       });
       projectedTurns.set(turn, value);
@@ -407,21 +513,38 @@ export function createAgentActivity(
       status,
       records: publishStable(records),
       turns: publishStable(visible),
-      local: freezeArray(localWork),
+      local: publishStable(localWork),
       declined: freezeArray(declined),
       typing: freezeArray(typers),
       trimmed,
       turnsTrimmed,
     });
-    const changedChannels = indexChannels(snapshot);
+    owed.all = true;
+    for (const id of indexChannels(snapshot)) owed.channels.add(id);
+    if (workingChanged) owed.working = true;
+  }
+  function announce() {
+    if (!owed.all) return;
+    const changedChannels = [...owed.channels];
+    const workingChanged = owed.working;
+    owed.all = owed.working = false;
+    owed.channels.clear();
     for (const listener of listeners) notify(listener);
-    for (const id of changedChannels)
-      for (const listener of channelListeners.get(id) ?? []) notify(listener);
+    for (const id of changedChannels) {
+      const group = channelListeners.get(id);
+      if (!group) continue;
+      const requestsChanged = group.requestsChanged;
+      group.requestsChanged = false;
+      for (const listener of group.all) notify(listener);
+      if (requestsChanged)
+        for (const listener of group.requests) notify(listener);
+    }
     if (workingChanged)
       for (const listener of workingListeners) notify(listener);
   }
   function reset() {
     records = [];
+    recordIds = new Set();
     bytes = 0;
     trimmed = 0;
     evidenceFloor = 0;
@@ -461,30 +584,45 @@ export function createAgentActivity(
       item.kind === "turn_started" || item.kind === "turn_steered"
         ? turnTriggerIds(payload?.triggeringEventIds)
         : undefined;
+    const seq = triggerSeq(item.seq);
+    const root = payload?.threadRootEventId;
+    const validRoot =
+      typeof root === "string" && /^[0-9a-f]{64}$/.test(root)
+        ? root
+        : undefined;
     // Terminal evidence wins even when a delayed earlier heartbeat arrives later.
     if (
       previous?.ended ||
       (previous && previous.timestamp > timestamp && !ends.has(item.kind))
     ) {
       // Membership is not progress: a late start or steer still names the
-      // messages its turn ran for, without reviving or refreshing it. A late
-      // second start makes the turn ambiguous, as one in order would.
+      // messages its turn ran for (and fills a missing validated root) without
+      // reviving or refreshing it. A late second start makes the turn ambiguous,
+      // as one in order would.
       if (!added || !previous) return;
+      const fillRoot = (turn: Turn) =>
+        !turn.threadRootId && validRoot
+          ? { ...turn, threadRootId: validRoot }
+          : turn;
       let merged: Turn;
-      if (item.kind === "turn_steered") merged = withTriggers(previous, added);
+      if (item.kind === "turn_steered")
+        merged = fillRoot(withTriggers(previous, added, seq));
       else if (item.kind !== "turn_started") return;
       else if (previous.started)
         merged = previous.ambiguous
           ? previous
           : { ...previous, ambiguous: true };
-      else merged = { ...withTriggers(previous, added), started: true };
+      else
+        merged = {
+          ...fillRoot(withTriggers(previous, added, seq)),
+          started: true,
+        };
       if (merged === previous) return;
       associate(merged);
       turns.set(key, merged);
       return;
     }
     if (!previous && timestamp <= evidenceFloor) return;
-    const root = payload?.threadRootEventId;
     const legacyRoot =
       item.kind === "acp_write" && !previous?.threadRootId
         ? activityPromptThread(payload)
@@ -495,7 +633,7 @@ export function createAgentActivity(
         : item.sessionId;
     const turn: Turn = {
       ...(previous?.triggeringEventIds || added
-        ? triggerFields(previous, added)
+        ? triggerFields(previous, added, seq)
         : {}),
       ...(previous?.started || (item.kind === "turn_started" && added)
         ? { started: true }
@@ -506,8 +644,8 @@ export function createAgentActivity(
       (item.kind === "turn_started" && previous?.started)
         ? { ambiguous: true }
         : {}),
-      ...(typeof root === "string" && /^[0-9a-f]{64}$/.test(root)
-        ? { threadRootId: root }
+      ...(validRoot
+        ? { threadRootId: validRoot }
         : previous?.threadRootId
           ? { threadRootId: previous.threadRootId }
           : typeof legacyRoot === "string"
@@ -555,6 +693,16 @@ export function createAgentActivity(
       },
     );
   }
+  function channelIdsOf(raw: unknown, items: readonly unknown[]) {
+    return [
+      ...new Set(
+        [raw, ...items].flatMap((value) => {
+          const channelId = object(value)?.channelId;
+          return text(channelId) ? [channelId] : [];
+        }),
+      ),
+    ];
+  }
   /** An agent may ship its answer inside a batch with other telemetry. */
   function answer(agent: string, items: readonly unknown[]) {
     for (const item of items) {
@@ -585,8 +733,8 @@ export function createAgentActivity(
       answer(frame.agent, items);
       return;
     }
-    if (records.some((record) => record.id === frame.id)) {
-      publish();
+    if (recordIds.has(frame.id)) {
+      lane.touched(channelIdsOf(raw, items));
       return;
     }
     liveAgents.add(frame.agent);
@@ -599,33 +747,36 @@ export function createAgentActivity(
       plaintext: frame.plaintext,
       receivedAt,
       kind: text(envelope?.kind) ? envelope.kind : "unknown",
-      channelIds: freezeArray([
-        ...new Set(
-          [raw, ...items].flatMap((value) => {
-            const channelId = object(value)?.channelId;
-            return text(channelId) ? [channelId] : [];
-          }),
-        ),
-      ]),
+      channelIds: freezeArray(channelIdsOf(raw, items)),
     });
-    records = [...records, record].sort((a, b) => a.receivedAt - b.receivedAt);
+    const last = records.at(-1);
+    records = [...records, record];
+    // Receipt times only run backwards when the clock does.
+    if (last && last.receivedAt > receivedAt)
+      records.sort((a, b) => a.receivedAt - b.receivedAt);
+    recordIds.add(record.id);
     bytes += new TextEncoder().encode(frame.plaintext).length;
     while (
       records.length > ACTIVITY_RECORD_LIMIT ||
       bytes > ACTIVITY_BYTE_LIMIT
     ) {
       const first = records.shift();
-      if (first) bytes -= new TextEncoder().encode(first.plaintext).length;
+      if (first) {
+        bytes -= new TextEncoder().encode(first.plaintext).length;
+        recordIds.delete(first.id);
+      }
       trimmed++;
     }
-    publish();
+    lane.touched(record.channelIds);
   }
 
   const stopLocal = local?.source.subscribeWork(publish);
   return {
     queries: Object.freeze({
-      snapshot: (channelId?: string) =>
-        channelId === undefined ? snapshot : channelSnapshot(channelId),
+      snapshot: (channelId?: string) => {
+        lane.read();
+        return channelId === undefined ? snapshot : channelSnapshot(channelId);
+      },
       /** Owner-authorized status readback for an exact retained remote task.
        * Never invent raw telemetry or replace an already received terminal. */
       reconcile(turn: ActivityTurn, outcome: "ended" | "error" | "stopped") {
@@ -679,29 +830,45 @@ export function createAgentActivity(
         controlListeners.add(listener);
         return () => controlListeners.delete(listener);
       },
-      workingSnapshot: () => workingChannels,
+      workingSnapshot: () => {
+        lane.read();
+        return workingChannels;
+      },
       subscribeWorking(listener: () => void) {
         if (closed) return () => {};
         workingListeners.add(listener);
         return () => workingListeners.delete(listener);
       },
-      subscribe(listener: () => void, channelId?: string) {
+      /** With a channel, "requests" follows request membership and outcomes.
+       * Live steps, typing and Stop targets need the full subscription. */
+      subscribe(
+        listener: () => void,
+        channelId?: string,
+        changes?: "requests",
+      ) {
         if (closed) return () => {};
         if (channelId === undefined) {
           listeners.add(listener);
           return () => listeners.delete(listener);
         }
-        let subscriptions = channelListeners.get(channelId);
-        if (!subscriptions) {
-          subscriptions = new Set();
-          channelListeners.set(channelId, subscriptions);
+        let group = channelListeners.get(channelId);
+        if (!group) {
+          group = {
+            all: new Set(),
+            requests: new Set(),
+            requestsChanged: false,
+          };
+          channelListeners.set(channelId, group);
         }
+        const subscriptions =
+          changes === "requests" ? group.requests : group.all;
         subscriptions.add(listener);
         return () => {
           subscriptions.delete(listener);
           if (
-            !subscriptions.size &&
-            channelListeners.get(channelId) === subscriptions
+            !group.all.size &&
+            !group.requests.size &&
+            channelListeners.get(channelId) === group
           )
             channelListeners.delete(channelId);
         };
@@ -758,20 +925,30 @@ export function createAgentActivity(
     messagesChanged(events: readonly EventData[]) {
       if (closed || !leases) return;
       const ids = new Set(events.map((event) => event.id));
-      let changed = false;
+      const affected: (string | null)[] = [];
       for (const turn of turns.values()) {
         if (!turn.unresolvedTriggers?.some((id) => ids.has(id))) continue;
         associate(turn);
-        changed = true;
+        affected.push(turn.channelId);
       }
-      if (changed) publish();
+      if (affected.length) lane.touched(affected);
+    },
+    /** Channel metadata may confirm or change flat chat kind after turns start. */
+    channelsChanged(ids: readonly string[]) {
+      if (closed || !leases || !ids.length) return;
+      const changed = new Set(ids);
+      const affected: string[] = [];
+      for (const turn of turns.values())
+        if (turn.channelId && changed.has(turn.channelId))
+          affected.push(turn.channelId);
+      if (affected.length) lane.touched(affected);
     },
     /** Public typing is scope/freshness evidence only, never ownership evidence. */
     channelEvents(events: readonly EventData[]) {
       if (closed || !leases || status !== "listening") return;
       const known = liveAgents;
       const now = Date.now();
-      let changed = false;
+      const affected = new Set<string>();
       for (const event of events) {
         if (![9, 20002].includes(event.kind) || !known.has(event.pubkey))
           continue;
@@ -809,7 +986,7 @@ export function createAgentActivity(
                 timestamp <= previous.timestamp + 2000))
           )
             continue;
-          changed = true;
+          affected.add(channelId);
           typing.delete(key);
           const working = event.kind === 20002;
           const continued = previous?.entry.working && now < previous.expiresAt;
@@ -839,7 +1016,7 @@ export function createAgentActivity(
         }
       }
       // Expiry and freshness ride the publish timer; other traffic changes nothing.
-      if (changed) publish();
+      if (affected.size) lane.touched(affected);
     },
     state(live: LiveSnapshot) {
       if (closed || !available || !leases) return;
@@ -879,6 +1056,7 @@ export function createAgentActivity(
       observe(null);
       clearInterval(timer);
       restart();
+      lane.stop();
       listeners.clear();
       workingListeners.clear();
       controlListeners.clear();

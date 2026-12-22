@@ -25,7 +25,7 @@ test.use({
 test("hovering the sidebar Activity row previews recent conversations and opens one directly", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const history = app.histories.get("primary/alpha");
   const target = history.find(
     (event) => event.kind === 9 && event.pubkey === app.viewer,
@@ -157,11 +157,6 @@ test("hovering the sidebar Activity row previews recent conversations and opens 
         (element) => element.scrollWidth <= element.clientWidth,
       ),
     ).toBe(true);
-    await page.screenshot({
-      path: testInfo.outputPath(
-        `inbox-preview-${mode}-${width}-${fontSize}.png`,
-      ),
-    });
     // Leaving the row and card dismisses it.
     await page.mouse.move(width - 20, 880);
     await expect(card).toHaveCount(0);
@@ -222,9 +217,6 @@ test("hovering the sidebar Activity row previews recent conversations and opens 
   await inboxRow.hover();
   await expect(inboxRow).not.toHaveAttribute("title");
   await expect(card).toHaveCount(0);
-  await page.screenshot({
-    path: testInfo.outputPath("selected-inbox-row.png"),
-  });
 });
 
 test("hover turns a preview row's unread dot into Mark as read, which reads it in place", async ({

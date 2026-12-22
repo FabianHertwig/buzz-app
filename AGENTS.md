@@ -33,6 +33,15 @@ Never use `git stash`; worktrees share one stash list.
   plugin in [buzz-plugins](https://github.com/block/buzz-plugins). Bundling a
   plugin here needs a core maintainer's agreement each time. When changing a
   shipped plugin's default, follow [plugin defaults](docs/plugin-defaults.md).
+  [Plugin API design](docs/plugin-api-design.md) says what belongs in core.
+- **Plugin API.** When a plugin needs something the API can't do, add the
+  smallest generic host capability in its own PR, and keep the feature in the
+  plugin. Name and document it by what the host does (a row control, a message
+  action, a slot), never by one plugin's concept, unless the host already has
+  it. The plugin owns wording, policy and when things show. Make a slot that
+  several plugins could want a keyed list, ship a capability marker and a guide
+  entry, and name a second plausible consumer in the PR. Reviewers treat a
+  plugin-specific host API as a blocking finding.
 - **Help guide.** When a change makes a significant product change, update
   [the help guide](docs/buzz-help.md). Agents answer product questions from it,
   so keep it short.
@@ -102,7 +111,15 @@ The rule covers functionality, not only identifiers. Every feature here must be 
 
 Tests, fixtures, docs, and examples use example values (`example.org`, `example-org`, fictional names).
 
-The same goes for issues, PR text, commit messages and reviews: no quotes, links or attributions from internal discussions.
+These restrictions also apply to issues, PR text, commit messages and reviews. Keep quotes, attributions and links from internal discussions private except as described below.
+
+**Buzz citations.** As an exception to the rules above, public PR descriptions, GitHub comments and reviews, and checked-in documentation may cite Buzz messages, threads and artifacts using `buzz://` URLs containing only opaque IDs, such as channel UUIDs and event IDs. The citation may carry over when GitHub copies the PR description into a squash commit.
+
+If an artifact URL requires anything beyond opaque IDs, such as a project slug or community host, cite the Buzz message that shared it instead. Keep private content, internal hosts and access tokens out of citations. Show the full URL in inline code because GitHub strips `buzz://` destinations from Markdown links. Explain the relevant context for readers without access.
+
+The team discussed this exception in `buzz://message?channel=dcbc45d2-e9cc-45b3-940b-568dd06652ff&id=4ecc1e7d704937a87f45bc30935ba7a407f2ac16b2a73dc30db06dbf48fdb8a9`.
+
+**Commit identity.** The author and committer fields and the `Co-authored-by` and `Signed-off-by` trailers may carry an internal address, including a Buzz agent's `<pubkey>@<relay host>` on bb-block. See [Commits and PRs](#commits-and-prs).
 
 Reviewers treat a violation as a blocking finding.
 
@@ -117,13 +134,15 @@ This repository (`block/buzz-app`) holds the Buzz desktop and web app. Buzz's op
 | [block/buzz-mobile](https://github.com/block/buzz-mobile) | iOS and Android app |
 | [block/buzz-plugins](https://github.com/block/buzz-plugins) | Directory of publicly installable Buzz plugins |
 
-Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. File issues in the repo that holds the code.
+Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. Every NIP spec lives in block/buzz `docs/nips/`, and its formal models in `docs/formal/nip-<name>/`; never in block/buzz-app or block/buzz-mobile. File issues in the repo that holds the code.
 
 ## Commits and PRs
 
 Sign off every commit with `git commit --signoff`. An agent committing as its
 human adds a `Co-authored-by` trailer for itself, and an agent committing as
-itself credits its human.
+itself credits its human. A Buzz agent's trailer uses its Buzz identity:
+`Co-authored-by: <agent name> <<pubkey hex>@<relay host>>`. Other agents use
+their tool's usual co-author line.
 
 ## Inspect a live agent session
 

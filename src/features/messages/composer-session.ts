@@ -24,6 +24,8 @@ export type ComposerSession = Pick<
   RelaySession,
   "viewer" | "media" | "scope"
 > & {
+  /** The account's Bestie record, which seeds a chat with no history. */
+  mainAgent?: RelaySession["mainAgent"];
   /** Whose DM carries the relay's moderation notices; no one is added to it. */
   relayAuthor?: RelaySession["relayAuthor"];
   names?: import("../identity-names/service").IdentityNameView | undefined;
@@ -43,7 +45,12 @@ export type ComposerSession = Pick<
     | "matchPublic"
     | "openDirectory"
   > &
-    Partial<Pick<RelaySession["channels"], "subscribeWindow" | "window">>;
+    Partial<
+      Pick<
+        RelaySession["channels"],
+        "subscribeWindow" | "window" | "subscribeLatestOwn" | "latestOwn"
+      >
+    >;
   profiles: RelaySession["profiles"];
   /** GIF search in this session's community; absent where the host has none. */
   gifs?: import("../relay/gifs").CommunityGifs | undefined;

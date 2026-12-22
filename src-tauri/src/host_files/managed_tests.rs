@@ -30,9 +30,30 @@ impl Fixture {
             None,
         )
     }
+    /// The byte fixture plugin with exactly these host declarations.
+    pub(crate) fn with_host(host: serde_json::Value, registry: ManagedFiles) -> Self {
+        Self::declared(
+            host,
+            crate::identity::IdentityHost::fixture(),
+            registry,
+            None,
+        )
+    }
     fn configured(
         managed: bool,
         files: bool,
+        identity: crate::identity::IdentityHost,
+        registry: ManagedFiles,
+        control: Option<CommandControl>,
+    ) -> Self {
+        let host = serde_json::json!({
+            "managedFiles":managed,"files":files,"networkOrigins":["https://example.test"],
+            "processes":[{"id":"read","program":"cat"},{"id":"read-protected","program":"cat"}]
+        });
+        Self::declared(host, identity, registry, control)
+    }
+    fn declared(
+        host: serde_json::Value,
         identity: crate::identity::IdentityHost,
         registry: ManagedFiles,
         control: Option<CommandControl>,
@@ -44,11 +65,14 @@ impl Fixture {
         let source = base.join("source");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
-        std::fs::write(source.join("manifest.json"), serde_json::to_vec(&serde_json::json!({
-            "id":"example.bytes", "name":"Byte fixture", "apiVersion":1,
-            "host":{"managedFiles":managed,"files":files,"networkOrigins":["https://example.test"],
-                "processes":[{"id":"read","program":"cat"},{"id":"read-protected","program":"cat"}]}
-        })).unwrap()).unwrap();
+        std::fs::write(
+            source.join("manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "id":"example.bytes", "name":"Byte fixture", "apiVersion":1, "host":host
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         buzzodz_plugins::sign_release(&source, &nostr::key::SecretKey::generate().to_secret_hex())
             .unwrap();
         let catalog = manager.install(&source).unwrap();
@@ -69,6 +93,7 @@ impl Fixture {
             .manage(crate::host_process::HostProcesses::default())
             .manage(crate::agent_env::AgentEnvs::new())
             .manage(crate::claude_key::ClaudeKey::new())
+            .manage(crate::host_request::HostCalls::default())
             .manage(registry)
             .manage(identity)
             .invoke_handler(move |invoke| {
@@ -122,7 +147,7 @@ impl Fixture {
             .unwrap()
             .join("plugin-artifacts")
     }
-    fn start_ipc(
+    pub(crate) fn start_ipc(
         &self,
         command: &str,
         body: tauri::ipc::InvokeBody,
@@ -151,9 +176,18 @@ impl Fixture {
         body: tauri::ipc::InvokeBody,
         headers: reqwest::header::HeaderMap,
     ) -> Result<tauri::ipc::InvokeResponseBody, String> {
+        self.ipc_within(command, body, headers, std::time::Duration::from_secs(5))
+    }
+    pub(crate) fn ipc_within(
+        &self,
+        command: &str,
+        body: tauri::ipc::InvokeBody,
+        headers: reqwest::header::HeaderMap,
+        watchdog: std::time::Duration,
+    ) -> Result<tauri::ipc::InvokeResponseBody, String> {
         let result = self.start_ipc(command, body, headers);
         match result
-            .recv_timeout(std::time::Duration::from_secs(5))
+            .recv_timeout(watchdog)
             .expect("native fixture IPC watchdog")
         {
             tauri::ipc::InvokeResponse::Ok(body) => Ok(body),
@@ -195,7 +229,7 @@ impl Fixture {
     }
 }
 pub(crate) fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 // BYTE_WORK is process-wide, so fixtures that invoke an admitted command serialize.
@@ -324,6 +358,7 @@ fn invalid_input_hash_mismatch_and_deadline_leave_no_published_file() {
         revision: &f.revision,
         registry: None,
         consent: None,
+        retrieval: None,
     });
     assert!(result.err().unwrap().contains("expired"));
     assert_eq!(std::fs::read_dir(f.root()).unwrap().count(), 1);
@@ -337,6 +372,7 @@ fn invalid_input_hash_mismatch_and_deadline_leave_no_published_file() {
         revision: "stale",
         registry: None,
         consent: None,
+        retrieval: None,
     })
     .is_err());
 }
@@ -610,6 +646,7 @@ fn save_failure_at(boundary: SaveBoundary) {
                 revision: &revision,
                 registry: None,
                 consent: None,
+                retrieval: None,
             },
             |file, bytes| {
                 if boundary == SaveBoundary::BeforeWrite {
@@ -1022,6 +1059,7 @@ fn managed_deletes_queue_behind_a_held_save_and_each_other() {
                 revision: &revision,
                 registry: None,
                 consent: None,
+                retrieval: None,
             },
             |file, bytes| {
                 file.write_all(bytes)?;
@@ -1924,6 +1962,7 @@ fn host_release_identity_and_consent_busy_refuse_without_true_ack_or_adoption() 
         revision: &f.revision,
         registry: None,
         consent: Some(&consent),
+        retrieval: None,
     });
     assert!(result.is_err());
     assert!(held_map.is_empty());

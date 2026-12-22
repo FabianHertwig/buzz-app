@@ -175,10 +175,31 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
     gesture.last = event.timeStamp;
     return gesture.mouse;
   };
+  /** How far Virtua's corrections since the glide last wrote moved the content
+   * beyond how far they moved scrollTop. A correction counts from the offset
+   * Virtua has seen, which trails a glide write by a frame, so a layout clamp
+   * can make it undo the write's step; the content still moved by `delta`. */
+  let unmoved = 0;
+  /** scrollTop as of the glide's last write or Virtua's last correction. */
+  let seen = 0;
+  const corrected = (event: Event) => {
+    const { before, after, delta } = (event as CustomEvent).detail ?? {};
+    if (![before, after, delta].every(Number.isFinite)) return;
+    // A layout clamp to the shrunk range moved scrollTop before Virtua read
+    // `before`, but not the content: `delta` already covers that shrink.
+    const max = scroller.scrollHeight - scroller.clientHeight;
+    const clamped = seen > max && before >= max - 1;
+    unmoved += delta - (after - (clamped ? seen : before));
+    seen = after;
+  };
+  const written = (current: Glide) => {
+    current.written = seen = scroller.scrollTop;
+    unmoved = 0;
+  };
   /** The scroller's own corrections since the glide last wrote: Virtua's and
    * scroll-correction.ts in the timeline, reading corrections in a thread. */
   const drift = (current: Glide) => {
-    const moved = scroller.scrollTop - current.written;
+    const moved = scroller.scrollTop - current.written + unmoved;
     return Math.abs(moved) >= 1 ? moved : 0;
   };
   /** Carries those corrections instead of undoing them, so the glide's frames
@@ -189,7 +210,7 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
     current.position += moved;
     current.from += moved;
     current.to += moved;
-    current.written = scroller.scrollTop;
+    written(current);
   };
   const step = (now: number) => {
     const current = glide;
@@ -212,7 +233,7 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
     // Measured here, so a second notch in the same frame keeps it too.
     current.speed = current.position - positionAt(current, now - 1);
     scroller.scrollTop = current.position;
-    current.written = scroller.scrollTop;
+    written(current);
     if (progress >= 1) {
       glide = undefined;
       return;
@@ -256,7 +277,9 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
     // The notch lands within the scroll range, easing into an edge.
     const to = Math.max(0, Math.min(max, (glide?.to ?? top) + delta));
     if (glide) retarget(glide, to);
-    else
+    else {
+      unmoved = 0;
+      seen = top;
       glide = {
         from: top,
         to,
@@ -270,6 +293,7 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
         frame: requestAnimationFrame(step),
         intent: undefined,
       };
+    }
     glide.intent = undefined;
     notch = event;
     return true;
@@ -298,9 +322,11 @@ export function smoothWheel(scroller: HTMLElement, intent: () => number) {
       : undefined;
   targets.set(scroller, target);
   scroller.addEventListener("wheel", wheel, { passive: false });
+  scroller.addEventListener("virtua-scroll-correction", corrected);
   scroller.ownerDocument.addEventListener("wheel", handled, { passive: true });
   return () => {
     scroller.removeEventListener("wheel", wheel);
+    scroller.removeEventListener("virtua-scroll-correction", corrected);
     scroller.ownerDocument.removeEventListener("wheel", handled);
     if (targets.get(scroller) === target) targets.delete(scroller);
     stop();

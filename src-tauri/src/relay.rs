@@ -11,7 +11,7 @@ pub(crate) use agent::{
     relay_agent_observer, relay_agent_resolve,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use buzz_agent_controller::{ARTIFACT_CONTENT_BYTES, ARTIFACT_MAX_EVENT_BYTES};
+use buzz_agent_controller::ARTIFACT_MAX_EVENT_BYTES;
 pub(crate) use huddle::{huddle_close, huddle_open, huddle_pcm, huddle_touch, Huddles};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -31,20 +31,25 @@ pub(crate) use channel_writes::{
     relay_kit_prepare,
 };
 pub(crate) use kit::relay_kit_sign;
-mod media_blocks;
+pub(crate) mod media_blocks;
 mod media_cache;
 pub(crate) use media_cache::MediaCache;
 pub(crate) use media_cache::DIR as MEDIA_CACHE_DIR;
 pub(crate) mod media_preparation;
 mod media_spool;
 mod reminders;
-pub(crate) use reminders::{relay_decode_reminders, relay_sign_reminder};
+pub(crate) use reminders::{
+    relay_decode_reminders, relay_sign_reminder, relay_sign_reminder_deletion,
+};
+mod scheduled;
 mod upload_spool;
 pub(crate) use upload_spool::Spools;
 mod media_stream;
 pub(crate) use media_stream::{media_stream_base, MediaStream};
 mod project_git;
 pub(crate) use project_git::{relay_project_git, relay_project_git_cancel};
+mod validation;
+use validation::validate_event;
 type Result<T> = std::result::Result<T, String>;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
@@ -88,10 +93,16 @@ pub(crate) fn parse_origin(value: &str) -> Result<Url> {
 
 fn request_url(community: &str, path: &str, method: &str) -> Result<Url> {
     let allowed = match method {
-        "GET" => matches!(path, "/" | "/api/join-policy") || invite_list(path),
+        "GET" => {
+            matches!(path, "/" | "/api/join-policy")
+                || invite_list(path)
+                || activity_read(path)
+                || follows_read(path)
+        }
         "POST" => matches!(
             path,
             "/query"
+                | "/buzz/v1/me/read-state"
                 | "/events"
                 | "/api/invites"
                 | "/api/invites/revoke"
@@ -125,10 +136,60 @@ fn invite_list(path: &str) -> bool {
     })
 }
 
-/// Whether `relay_http` signs a request: every write, and the invite list,
-/// which is an owner/admin-only read.
+/// `GET /buzz/v1/me/activity` with the query this client sends: a page
+/// (`limit` and `before`, either optional) or a `since` read. The relay owns
+/// the cursor and marker; this bounds their syntax only.
+fn activity_read(path: &str) -> bool {
+    let Some(query) = path.strip_prefix("/buzz/v1/me/activity?") else {
+        return false;
+    };
+    let mut seen = Vec::new();
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return false;
+        };
+        if !activity_param(name, value) || seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+    }
+    let since_alone = !seen.contains(&"since") || seen.len() == 1;
+    !seen.is_empty() && since_alone
+}
+
+/// `GET /buzz/v1/me/follows?after=<position>&limit=<1-500>`, the one form this
+/// client sends.
+fn follows_read(path: &str) -> bool {
+    path.strip_prefix("/buzz/v1/me/follows?after=")
+        .and_then(|query| query.split_once("&limit="))
+        .is_some_and(|(after, limit)| {
+            (1..=16).contains(&after.len())
+                && after.bytes().all(|b| b.is_ascii_digit())
+                && activity_param("limit", limit)
+        })
+}
+
+/// One list-read parameter: a page size, an opaque base64url cursor, or a
+/// `since` marker of digits and dots.
+fn activity_param(name: &str, value: &str) -> bool {
+    let bounded = |max: usize, allowed: fn(u8) -> bool| {
+        (1..=max).contains(&value.len()) && value.bytes().all(allowed)
+    };
+    match name {
+        "limit" => {
+            bounded(3, |b| b.is_ascii_digit())
+                && (1..=500).contains(&value.parse::<u16>().unwrap_or(0))
+        }
+        "before" => bounded(512, |b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "since" => bounded(64, |b| b.is_ascii_digit() || b == b'.'),
+        _ => false,
+    }
+}
+
+/// Whether `relay_http` signs a request: every write, the invite list,
+/// which is an owner/admin-only read, and the viewer's own read state.
 fn signed_http(method: &str, path: &str) -> bool {
-    method == "POST" || invite_list(path)
+    method == "POST" || invite_list(path) || activity_read(path) || follows_read(path)
 }
 
 fn workflow_uuid(value: &str) -> bool {
@@ -295,6 +356,8 @@ fn signing_limit(kind: u16) -> Option<usize> {
         Some(ARTIFACT_MAX_EVENT_BYTES)
     } else if kind == 40100 {
         Some(CANVAS_MAX_EVENT_BYTES)
+    } else if kind == scheduled::INSTRUCTION_KIND {
+        Some(scheduled::MAX_EVENT_BYTES)
     } else {
         None
     }
@@ -313,6 +376,9 @@ pub(crate) async fn relay_sign(
     if event.kind == 30078 {
         return Err("Channel recipe or Canvas rejected".into());
     }
+    if event.kind == scheduled::INSTRUCTION_KIND {
+        scheduled::validate_signing(host.inner(), &community, &event).await?;
+    }
     let coordinate_delete = if event.kind == 5 {
         event
             .tags
@@ -325,6 +391,7 @@ pub(crate) async fn relay_sign(
     let complete_limit = match event.kind {
         45010 => Some(ARTIFACT_MAX_EVENT_BYTES),
         40100 => Some(CANVAS_MAX_EVENT_BYTES),
+        scheduled::INSTRUCTION_KIND => Some(scheduled::MAX_EVENT_BYTES),
         _ => None,
     };
     let signed = match signing_limit(event.kind) {
@@ -347,380 +414,6 @@ pub(crate) async fn relay_sign(
         return Err("Only the author can delete this event".into());
     }
     Ok(signed)
-}
-
-fn validate_event(community: &str, event: &EventTemplate) -> Result<()> {
-    let mut relay = origin(community)?;
-    if event.kind == 22242 {
-        relay.set_scheme("wss").map_err(|_| "Invalid relay")?;
-        let relay_tags: Vec<_> = event
-            .tags
-            .iter()
-            .filter(|t| t.first().map(String::as_str) == Some("relay"))
-            .collect();
-        let challenges: Vec<_> = event
-            .tags
-            .iter()
-            .filter(|t| t.first().map(String::as_str) == Some("challenge"))
-            .collect();
-        if !event.content.is_empty()
-            || event.tags.len() != 2
-            || relay_tags.len() != 1
-            || relay_tags[0].len() != 2
-            || Url::parse(&relay_tags[0][1]).ok().as_ref() != Some(&relay)
-            || challenges.len() != 1
-            || challenges[0].len() != 2
-            || challenges[0][1].is_empty()
-            || challenges[0][1].len() > 4096
-        {
-            return Err("Relay authentication does not match this community".into());
-        }
-    } else if event.kind == 5 {
-        if !valid_message_deletion(event)
-            && !valid_reaction_deletion(event)
-            && !valid_managed_agent_deletion(event)
-        {
-            validate_workflow_template(event)?;
-        }
-    } else if matches!(event.kind, 30620 | 46020) {
-        validate_workflow_template(event)?;
-    } else if event.kind == 9007 {
-        if !channel_writes::creation(event) {
-            return Err("Agent enrollment or channel operation unavailable or invalid".into());
-        }
-    } else if matches!(event.kind, 30175 | 30178) {
-        if !catalog::valid(event) {
-            return Err("Malformed catalog publication".into());
-        }
-    } else if event.kind == 40100 {
-        if !valid_canvas(event) {
-            return Err("Malformed Canvas save".into());
-        }
-    } else if event.kind == 45010 {
-        if event.content.len() > ARTIFACT_CONTENT_BYTES {
-            return Err("Relay event is too large".into());
-        }
-    } else if event.kind == 28936 {
-        crate::relay_policy::removable(community)?;
-        // A NIP-43 leave request revokes the signer's own membership: empty
-        // content and exactly the NIP-70 protected tag, nothing else.
-        if !event.content.is_empty() || event.tags != vec![vec!["-".to_string()]] {
-            return Err("A leave request carries no content or other tags".into());
-        }
-    } else if event.kind == 20002 {
-        let channel = |tag: &[String]| {
-            matches!(tag, [name, id] if name == "h" && !id.is_empty()
-                && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-'))
-        };
-        let reference = |tag: &[String], marker: &str| {
-            matches!(tag, [name, id, relay, role]
-                if name == "e" && hex_key(id) && relay.is_empty() && role == marker)
-        };
-        let scoped = match event.tags.as_slice() {
-            [h] => channel(h),
-            [h, reply] => channel(h) && reference(reply, "reply"),
-            [h, root, reply] => channel(h) && reference(root, "root") && reference(reply, "reply"),
-            _ => false,
-        };
-        if !event.content.is_empty() || !scoped {
-            return Err("Invalid typing indicator".into());
-        }
-    } else if event.kind == 48103 {
-        let body = serde_json::from_str::<serde_json::Value>(&event.content).ok();
-        let room = body
-            .as_ref()
-            .and_then(|body| body.get("ephemeral_channel_id"))
-            .and_then(|id| id.as_str());
-        let tags: Vec<_> = event
-            .tags
-            .iter()
-            .filter(|tag| !matches!(tag.first().map(String::as_str), Some("client-id" | "ms")))
-            .collect();
-        let valid = event
-            .tags
-            .iter()
-            .all(|tag| match tag.first().map(String::as_str) {
-                Some("client-id") => {
-                    matches!(tag.as_slice(), [_, id] if uuid::Uuid::parse_str(id).is_ok())
-                }
-                Some("ms") => {
-                    matches!(tag.as_slice(), [_, ms] if ms.parse::<u16>().is_ok_and(|ms| ms < 1000))
-                }
-                _ => true,
-            })
-            && matches!(tags.as_slice(), [tag] if matches!(tag.as_slice(), [name, parent]
-            if name == "h" && uuid::Uuid::parse_str(parent).is_ok()
-                && room.is_some_and(|room| room != parent && uuid::Uuid::parse_str(room).is_ok())))
-            && body
-                .as_ref()
-                .and_then(|body| body.as_object())
-                .is_some_and(|body| body.len() == 1);
-        if !valid {
-            return Err("Invalid Huddle ending".into());
-        }
-    } else if event.kind == 20003 {
-        // Owner presence for agents: a status and one `p` tag per agent; the
-        // relay keeps only the agents the signer owns.
-        if !matches!(event.content.as_str(), "online" | "offline")
-            || event.tags.is_empty()
-            || event.tags.len() > 256
-            || !event
-                .tags
-                .iter()
-                .all(|tag| matches!(tag.as_slice(), [name, key] if name == "p" && hex_key(key)))
-        {
-            return Err("Invalid agent presence".into());
-        }
-    } else if matches!(event.kind, 40010 | 40011) {
-        if !valid_pin_command(event) {
-            return Err("Invalid pin command".into());
-        }
-    } else if matches!(event.kind, 9030..=9032) {
-        if !valid_member_command(event) {
-            return Err("Invalid member change".into());
-        }
-    } else if !matches!(
-        event.kind,
-        0 | 7 | 9 | 1984 | 9000 | 9001 | 20001 | 30030 | 30177 | 30315 | 40003 | 42000
-    ) {
-        return Err("This event is not supported by the packaged relay connection".into());
-    }
-    Ok(())
-}
-
-/** Match the broker's NIP-43 member command shape (`memberCommand` in
- * `src/features/communities/admin-protocol.ts`); the relay decides authority. */
-fn valid_member_command(event: &EventTemplate) -> bool {
-    let target = |tag: &[String]| matches!(tag, [name, key] if name == "p" && hex_key(key));
-    let role = |tag: &[String]| matches!(tag, [name, role] if name == "role" && (role == "admin" || role == "member"));
-    event.content.is_empty()
-        && match (event.kind, event.tags.as_slice()) {
-            (9031, [p]) => target(p),
-            (9030 | 9032, [p, r]) => target(p) && role(r),
-            _ => false,
-        }
-}
-
-// Match the broker's purpose-bound Canvas admission, including legacy untagged retries.
-fn valid_canvas(event: &EventTemplate) -> bool {
-    event.content.len() <= LIVE_CANVAS_BYTES
-        && event
-            .tags
-            .iter()
-            .filter(|tag| tag.first().map(String::as_str) == Some("canvas-instructions"))
-            .count()
-            <= 1
-        && event
-            .tags
-            .iter()
-            .filter(|tag| tag.first().map(String::as_str) == Some("h"))
-            .count()
-            == 1
-        && event
-            .tags
-            .iter()
-            .filter(|tag| tag.first().map(String::as_str) == Some("expected-revision"))
-            .count()
-            <= 1
-        && event.tags.iter().all(|tag| {
-            if tag.len() != 2 {
-                return false;
-            }
-            match tag[0].as_str() {
-                "h" => channel_writes::uuid(&tag[1]),
-                "client-id" => tag[1].encode_utf16().count() <= 128,
-                "canvas-instructions" => tag[1] == "unapproved",
-                "expected-revision" => {
-                    tag[1] == "none"
-                        || (tag[1].len() == 64
-                            && tag[1]
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-                }
-                _ => false,
-            }
-        })
-}
-
-/** Only the owner's managed-agent coordinate may use this global kind-5 shape. */
-fn valid_managed_agent_deletion(event: &EventTemplate) -> bool {
-    if !event.content.is_empty()
-        // Signed events return to JavaScript; timestamps must fit Number.MAX_SAFE_INTEGER.
-        || event.created_at > 9_007_199_254_740_991
-        || event.tags.iter().any(|tag| {
-            tag.len() != 2
-                || tag[1].len() > 256
-                || !matches!(tag[0].as_str(), "a" | "k" | "client-id")
-        })
-        || event
-            .tags
-            .iter()
-            .enumerate()
-            .any(|(i, tag)| event.tags[..i].iter().any(|prior| prior[0] == tag[0]))
-        || event
-            .tags
-            .iter()
-            .any(|tag| tag[0] == "k" && tag[1] != "30177")
-    {
-        return false;
-    }
-    let Some(coordinate) = event.tags.iter().find(|tag| tag[0] == "a") else {
-        return false;
-    };
-    let mut parts = coordinate[1].split(':');
-    parts.next() == Some("30177")
-        && parts.next().is_some_and(hex_key)
-        && parts.next().is_some_and(hex_key)
-        && parts.next().is_none()
-}
-
-/** One reaction outside any channel, such as a star on a shared agent. Like
- * every kind-5 without `h`, the relay derives scope from the single target and
- * deletes it only for its author. */
-fn valid_reaction_deletion(event: &EventTemplate) -> bool {
-    event.kind == 5
-        && event.content.is_empty()
-        && event.created_at <= 9_007_199_254_740_991
-        && event
-            .tags
-            .iter()
-            .all(|tag| tag.len() == 2 && tag[1].len() <= 256)
-        && event
-            .tags
-            .iter()
-            .all(|tag| matches!(tag[0].as_str(), "e" | "k" | "client-id"))
-        && ["e", "k"]
-            .iter()
-            .all(|name| event.tags.iter().filter(|tag| tag[0] == *name).count() == 1)
-        && event
-            .tags
-            .iter()
-            .filter(|tag| tag[0] == "client-id")
-            .count()
-            <= 1
-        && event.tags.iter().any(|tag| tag[0] == "k" && tag[1] == "7")
-        && event
-            .tags
-            .iter()
-            .any(|tag| tag[0] == "e" && hex_key(&tag[1]))
-}
-
-/** A pin (40010) or unpin (40011): one channel and one message, as the
- * broker's `validPinCommand`; the relay decides who may pin what. */
-fn valid_pin_command(event: &EventTemplate) -> bool {
-    let tag = |name: &str| {
-        event
-            .tags
-            .iter()
-            .filter(|tag| tag.first().map(String::as_str) == Some(name))
-            .collect::<Vec<_>>()
-    };
-    event.content.is_empty()
-        && event
-            .tags
-            .iter()
-            .all(|tag| tag.len() == 2 && matches!(tag[0].as_str(), "h" | "e" | "client-id"))
-        && matches!(tag("h").as_slice(), [h] if !h[1].is_empty() && h[1].len() <= 256)
-        && matches!(tag("e").as_slice(), [e] if hex_key(&e[1]))
-        && tag("client-id").len() <= 1
-}
-
-/** Keep the shared kind-5 writer aligned with the broker's channel-local deletion shape. */
-fn valid_message_deletion(event: &EventTemplate) -> bool {
-    if event.kind != 5
-        || event.created_at > 9_007_199_254_740_991
-        || !event.content.is_empty()
-        || event.tags.len() > 106
-        || event
-            .tags
-            .iter()
-            .any(|tag| tag.len() != 2 || !matches!(tag[0].as_str(), "h" | "e" | "k" | "client-id"))
-    {
-        return false;
-    }
-    let channels: Vec<_> = event.tags.iter().filter(|tag| tag[0] == "h").collect();
-    let targets: Vec<_> = event.tags.iter().filter(|tag| tag[0] == "e").collect();
-    let kinds: Vec<_> = event.tags.iter().filter(|tag| tag[0] == "k").collect();
-    channels.len() == 1
-        && !channels[0][1].is_empty()
-        && channels[0][1].encode_utf16().count() <= 256
-        && (1..=100).contains(&targets.len())
-        && targets.iter().all(|tag| {
-            tag[1].len() == 64
-                && tag[1]
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        })
-        && targets
-            .iter()
-            .enumerate()
-            .all(|(i, tag)| targets[..i].iter().all(|prior| prior[1] != tag[1]))
-        && (1..=3).contains(&kinds.len())
-        && kinds
-            .iter()
-            .all(|tag| matches!(tag[1].as_str(), "7" | "9" | "40002"))
-}
-
-fn validate_workflow_template(event: &EventTemplate) -> Result<()> {
-    let expected = if event.kind == 5 { "a" } else { "d" };
-    if event.tags.len() > 8
-        || event.content.len() > 24_000
-        || (event.kind != 30620 && !event.content.is_empty())
-        || event.tags.iter().any(|tag| {
-            tag.len() != 2
-                || tag.iter().any(|value| value.len() > 256)
-                || !matches!(
-                    tag[0].as_str(),
-                    "h" | "d" | "a" | "expected-revision" | "client-id"
-                )
-        })
-        || event.tags.iter().filter(|tag| tag[0] == "h").count() != 1
-        || event.tags.iter().filter(|tag| tag[0] == expected).count() != 1
-        || event.tags.iter().any(|tag| {
-            (tag[0] == "d" && expected != "d")
-                || (tag[0] == "a" && expected != "a")
-                || (tag[0] == "expected-revision" && event.kind != 30620)
-        })
-        || event
-            .tags
-            .iter()
-            .enumerate()
-            .any(|(i, tag)| event.tags[..i].iter().any(|prior| prior[0] == tag[0]))
-    {
-        return Err("Malformed workflow command".into());
-    }
-    let coordinate = &event.tags.iter().find(|tag| tag[0] == expected).unwrap()[1];
-    let id = if event.kind == 5 {
-        let Some(("30620", owner, id)) = coordinate
-            .split_once(':')
-            .and_then(|(kind, rest)| rest.split_once(':').map(|(owner, id)| (kind, owner, id)))
-        else {
-            return Err("Malformed workflow command".into());
-        };
-        if owner.len() != 64
-            || !owner
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
-            return Err("Malformed workflow command".into());
-        }
-        id
-    } else {
-        coordinate.as_str()
-    };
-    if !workflow_uuid(id)
-        || !workflow_uuid(&event.tags.iter().find(|tag| tag[0] == "h").unwrap()[1])
-        || event.tags.iter().any(|tag| {
-            tag[0] == "expected-revision"
-                && (tag[1].len() != 64
-                    || !tag[1]
-                        .bytes()
-                        .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
-        })
-    {
-        return Err("Malformed workflow command".into());
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -914,15 +607,12 @@ pub(crate) struct SignatureClaim {
 /// BIP-340 checks off the webview's main thread; one result per claim, in order.
 #[tauri::command]
 pub(crate) async fn relay_verify_signatures(claims: Vec<SignatureClaim>) -> Result<Vec<bool>> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let secp = secp256k1::Secp256k1::verification_only();
-        claims.iter().map(|claim| signs(&secp, claim)).collect()
-    })
-    .await
-    .map_err(|_| "Signature verification could not complete".into())
+    tauri::async_runtime::spawn_blocking(move || claims.iter().map(signs).collect())
+        .await
+        .map_err(|_| "Signature verification could not complete".into())
 }
 
-fn signs(secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>, claim: &SignatureClaim) -> bool {
+fn signs(claim: &SignatureClaim) -> bool {
     let (Ok(id), Ok(pubkey), Ok(sig)) = (
         nostr::event::EventId::from_hex(&claim.id),
         claim.pubkey.parse::<secp256k1::XOnlyPublicKey>(),
@@ -930,7 +620,7 @@ fn signs(secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>, claim: &SignatureCl
     ) else {
         return false;
     };
-    secp.verify_schnorr(&sig, id.as_bytes(), &pubkey).is_ok()
+    sig.verify(id.as_bytes(), &pubkey).is_ok()
 }
 
 fn verify_signature(event: &serde_json::Value) -> Result<()> {
@@ -1012,13 +702,32 @@ const CANCELLED_READ: u16 = 499;
 /// Searches and reads the renderer may abandon. A dispatched write may already
 /// have reached the relay, so it is never cancelled. Mirrors `nativeRelayRequest`.
 fn cancellable_read(method: &str, path: &str) -> bool {
-    method == "POST" && matches!(path, "/query" | "/profiles/search" | "/gifs/search")
+    match method {
+        "POST" => matches!(path, "/query" | "/profiles/search" | "/gifs/search"),
+        "GET" => activity_read(path) || follows_read(path),
+        _ => false,
+    }
 }
 
 /// The upload registry's semantics: a cancel may overtake its read IPC.
+/// The renderer does not queue reads, so the limit sits far above any burst of
+/// reads or overtaking cancels; it only stops a misbehaving page growing the maps.
 fn read_cancels() -> &'static Uploads {
     static CANCELS: OnceLock<Uploads> = OnceLock::new();
-    CANCELS.get_or_init(Uploads::default)
+    CANCELS.get_or_init(|| Uploads::with_limit(4096))
+}
+
+/// Reads belong to the page that started them.
+pub(crate) fn cancel_reads() {
+    read_cancels().cancel_all();
+}
+
+/// Releases a registered read however it ends, including when its future is dropped.
+struct ReadEntry<'a>(&'a str);
+impl Drop for ReadEntry<'_> {
+    fn drop(&mut self) {
+        read_cancels().finish(self.0);
+    }
 }
 
 /// The relay narrows `kind` to `u16`, so 94472 would alias 28936 there:
@@ -1064,6 +773,9 @@ pub(crate) async fn relay_http(
         }
         if kind == Some(30300) {
             reminders::admit_reminder(host.inner(), &event).await?;
+        }
+        if kind == Some(u64::from(scheduled::INSTRUCTION_KIND)) {
+            scheduled::admit_schedule(host.inner(), &community, &event).await?;
         }
         if kind == Some(9007) {
             verify_owned_event(host.inner(), &event).await?;
@@ -1111,14 +823,13 @@ async fn cancellable(
     else {
         return Ok(cancelled_read());
     };
+    let _entry = ReadEntry(id);
     // Dropping the request future closes its connection.
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         _ = cancelled => Ok(cancelled_read()),
         result = request => result,
-    };
-    read_cancels().finish(id);
-    result
+    }
 }
 
 #[tauri::command]
@@ -1291,7 +1002,7 @@ async fn send_authorized(
     if authenticated {
         let payload = body
             .as_ref()
-            .map(|body| format!("{:x}", Sha256::digest(body.as_bytes())));
+            .map(|body| hex::encode(Sha256::digest(body.as_bytes())));
         let auth = host
             .sign(EventTemplate {
                 kind: 27235,
@@ -1475,12 +1186,27 @@ struct UploadState {
     active: HashMap<String, oneshot::Sender<()>>,
     pending: HashMap<String, Instant>,
 }
-#[derive(Default)]
-pub(crate) struct Uploads(std::sync::Mutex<UploadState>);
+pub(crate) struct Uploads {
+    state: std::sync::Mutex<UploadState>,
+    limit: usize,
+}
+
+impl Default for Uploads {
+    fn default() -> Self {
+        Self::with_limit(64)
+    }
+}
 
 impl Uploads {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            state: Default::default(),
+            limit,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, UploadState> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1494,7 +1220,7 @@ impl Uploads {
         if uploads.active.contains_key(id) {
             return Err("Upload is already in progress".into());
         }
-        if uploads.active.len() >= 64 {
+        if uploads.active.len() >= self.limit {
             return Err("Uploads are busy".into());
         }
         let (sender, receiver) = oneshot::channel();
@@ -1516,7 +1242,7 @@ impl Uploads {
             uploads.pending.insert(id.into(), now);
             return;
         }
-        if uploads.pending.len() >= 64 {
+        if uploads.pending.len() >= self.limit {
             // With independent IPC calls we cannot distinguish an old cancel
             // from one that overtook its upload. Retire an arbitrary old pending
             // ID so a new cancellation still has a bounded chance to win.
@@ -1627,7 +1353,11 @@ pub(crate) async fn relay_upload<R: tauri::Runtime>(
             Some(fi.inner()),
             url,
             spool,
-            (header("x-buzz-content-type"), header("x-buzz-preparation")),
+            (
+                header("x-buzz-content-type"),
+                header("x-buzz-preparation"),
+                header("x-buzz-upload-usage"),
+            ),
             progress,
             &mut cancelled,
         )
@@ -1644,7 +1374,7 @@ async fn process_spool(
     fi: Option<&FederatedIdentity>,
     url: Url,
     spool: upload_spool::Spool,
-    (kind, preparation): (Option<&str>, Option<&str>),
+    (kind, preparation, usage): (Option<&str>, Option<&str>, Option<&str>),
     progress: Option<UploadProgress>,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<RelayResponse> {
@@ -1668,9 +1398,14 @@ async fn process_spool(
             Err(error) => {
                 return Ok(RelayResponse {
                     status: error.status(),
-                    headers: BTreeMap::new(),
+                    // read_response only forwards allowlisted relay headers, so this
+                    // marker can only come from local preparation.
+                    headers: BTreeMap::from([(
+                        "x-buzz-preparation-error".into(),
+                        error.code().into(),
+                    )]),
                     body: serde_json::json!({"code": error.code()}).to_string(),
-                })
+                });
             }
         }
     } else {
@@ -1686,7 +1421,7 @@ async fn process_spool(
             .map_err(|_| "Upload hashing could not complete")??
     };
     tokio::select! {
-        result = upload_file(host, fi, url, kind, path, hash, progress) => result,
+        result = upload_file(host, fi, url, (kind, usage), path, hash, progress) => result,
         _ = &mut *cancelled => Err("Upload cancelled".into()),
     }
 }
@@ -1760,7 +1495,7 @@ async fn upload_file(
     host: &IdentityHost,
     fi: Option<&FederatedIdentity>,
     url: Url,
-    kind: Option<&str>,
+    (kind, usage): (Option<&str>, Option<&str>),
     path: std::path::PathBuf,
     (size, hash): (usize, String),
     progress: Option<UploadProgress>,
@@ -1775,7 +1510,7 @@ async fn upload_file(
                 assertion: assertion.as_ref(),
             },
             url,
-            kind,
+            (kind, usage),
             path,
             (size, hash),
             progress,
@@ -1789,11 +1524,23 @@ async fn upload_file(
     result
 }
 
+/// Tags for the upload's auth event. A known usage tells the relay which
+/// variant to build before its first request (block/buzz
+/// docs/nips/NIP-B7-labels.md); the allowlist mirrors `UPLOAD_USAGES` in
+/// src/features/relay/attachment-limits.ts.
+fn upload_tags(hash: &str, usage: Option<&str>) -> Vec<Vec<String>> {
+    let mut tags = vec![vec!["x".into(), hash.into()]];
+    if let Some(usage) = usage.filter(|usage| matches!(*usage, "emoji" | "attachment" | "avatar")) {
+        tags.push(vec!["usage".into(), usage.into()]);
+    }
+    tags
+}
+
 async fn upload_file_authorized(
     host: &IdentityHost,
     authorization: AuthorizationContext<'_>,
     url: Url,
-    kind: Option<&str>,
+    (kind, usage): (Option<&str>, Option<&str>),
     path: std::path::PathBuf,
     (size, hash): (usize, String),
     progress: Option<UploadProgress>,
@@ -1803,14 +1550,8 @@ async fn upload_file_authorized(
         .filter(|kind| valid_type(kind))
         .unwrap_or("application/octet-stream");
     let file = std::fs::File::open(path).map_err(upload_spool::storage_error)?;
-    let auth = blossom_auth(
-        host,
-        &url,
-        "upload",
-        "Upload attachment",
-        vec![vec!["x".into(), hash.clone()]],
-    )
-    .await?;
+    let tags = upload_tags(&hash, usage);
+    let auth = blossom_auth(host, &url, "upload", "Upload attachment", tags).await?;
     let mut request = client()?.put(url);
     if let Some(header) = authorization.assertion.and_then(Authorization::header) {
         request = request.header(HEADER, header);
@@ -1934,6 +1675,10 @@ pub(crate) fn media_protocol<R: tauri::Runtime>(
             response
                 .headers_mut()
                 .insert("Access-Control-Allow-Origin", origin);
+            response.headers_mut().insert(
+                "Access-Control-Expose-Headers",
+                tauri::http::HeaderValue::from_static("Content-Range"),
+            );
         }
         responder.respond(response);
     });
@@ -1945,14 +1690,18 @@ async fn serve_media_request(
     fi: Option<&FederatedIdentity>,
     request: MediaRequest,
 ) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
+    if request.cacheable && request.range.is_none() {
+        return cached_media(cache, host, fi, request).await;
+    }
     let MediaRequest {
         url,
         channel,
         range,
         cacheable,
+        ..
     } = request;
-    if cacheable && range.is_none() {
-        return cached_media(cache, host, fi, url, channel).await;
+    if let (true, Some(range)) = (cacheable, range) {
+        return cached_media_range(cache, host, fi, url, channel, range).await;
     }
     let (_, mut response) = serve_media(host, fi, url, range).await?;
     if !cacheable {
@@ -1964,6 +1713,36 @@ async fn serve_media_request(
     Ok(response)
 }
 
+/// The saved original, so a variant the relay can't serve, such as offline,
+/// still shows the image. Builds before variants loaded each image from its
+/// original URL and saved it under a plain name.
+async fn saved_original(
+    cache: &MediaCache,
+    original: Option<Url>,
+    channel: Option<String>,
+) -> Option<tauri::http::Response<Vec<u8>>> {
+    let original = original?;
+    let cache = cache.clone();
+    let saved = tauri::async_runtime::spawn_blocking(move || {
+        let channel = channel.as_deref();
+        cache
+            .get(&original, channel)
+            .or_else(|| cache.get_legacy(&original, channel))
+    })
+    .await
+    .ok()??;
+    saved_response(saved).ok()
+}
+
+fn saved_response(
+    (kind, body): (String, Vec<u8>),
+) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
+    media_headers(kind, false)
+        .status(200)
+        .body(body)
+        .map_err(|_| 502)
+}
+
 /// A whole image from disk, or from the relay and then saved to disk, with
 /// the channel whose message showed it, if any. Ranged reads (video and audio)
 /// and other types are never stored.
@@ -1971,37 +1750,140 @@ async fn cached_media(
     cache: &MediaCache,
     host: &IdentityHost,
     fi: Option<&FederatedIdentity>,
-    url: Url,
-    channel: Option<String>,
+    request: MediaRequest,
 ) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
-    let read = cache.clone();
-    let (key, from) = (url.clone(), channel.clone());
-    if let Ok(Some((kind, body))) =
-        tauri::async_runtime::spawn_blocking(move || read.get(&key, from.as_deref())).await
-    {
-        return media_headers(kind, false)
-            .status(200)
-            .body(body)
-            .map_err(|_| 502);
-    }
+    let MediaRequest {
+        url,
+        channel,
+        original,
+        ..
+    } = request;
+    // Taken first, so a purge at any point while this read waits keeps it from
+    // saving into the folder the purge dropped.
     let ticket = cache.ticket();
-    let (_, response) = serve_media(host, fi, url.clone(), None).await?;
+    // A saved image needs no turn, so a stalled fetch of it holds up nothing.
+    // A miss waits for the read already fetching it, which may have saved it.
+    let keys: Vec<Url> = std::iter::once(url.clone()).chain(fallback(&url)).collect();
+    let mut turn = None;
+    let mut saved = cache.read(&keys, channel.as_deref()).await;
+    if saved.is_none() {
+        turn = cache.turn(&url, channel.as_deref()).await;
+        saved = cache.read(&keys, channel.as_deref()).await;
+    }
+    if let Some(saved) = saved {
+        return saved_response(saved);
+    }
+    // Saved under the URL that served it, so a fallback original counts in the
+    // originals' budget and is found by the next read of the same variant.
+    let (url, response) = match serve_media(host, fi, url, None).await {
+        Ok(served) => served,
+        Err(status) => return saved_original(cache, original, channel).await.ok_or(status),
+    };
     if let Some(kind) = saved_kind(&response) {
         let cache = cache.clone();
         let body = response.body().clone();
         // A full or unwritable disk only costs the next launch a refetch.
+        // Reads waiting for this entry resume once it is saved, before any
+        // scan of the whole cache.
         tauri::async_runtime::spawn_blocking(move || {
-            let _ = cache.put(&url, channel.as_deref(), ticket, &kind, &body);
+            let scan = cache.put(&url, channel.as_deref(), ticket, &kind, &body);
+            drop(turn);
+            if scan.unwrap_or(false) {
+                cache.scan();
+            }
         });
     }
     Ok(response)
 }
 
+/// A byte range of a saved image, so checking an animated avatar's bytes reads
+/// the same disk entry the picture itself loads from. A range that turns out
+/// to hold a whole image is saved, so the picture that follows needs no second
+/// download.
+async fn cached_media_range(
+    cache: &MediaCache,
+    host: &IdentityHost,
+    fi: Option<&FederatedIdentity>,
+    url: Url,
+    channel: Option<String>,
+    range: (u64, u64),
+) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
+    let ticket = cache.ticket();
+    if let Some((kind, body)) = cache
+        .read(std::slice::from_ref(&url), channel.as_deref())
+        .await
+    {
+        return saved_range(kind, &body, range);
+    }
+    let (_, response) = serve_media(host, fi, url.clone(), Some(range)).await?;
+    if let Some(kind) = whole_range_kind(&response) {
+        let cache = cache.clone();
+        let body = response.body().clone();
+        // Saved before answering, so the picture loaded right after this check
+        // finds it on disk. A full or unwritable disk only costs a refetch.
+        let saved = tauri::async_runtime::spawn_blocking({
+            let cache = cache.clone();
+            move || cache.put(&url, channel.as_deref(), ticket, &kind, &body)
+        })
+        .await;
+        if matches!(saved, Ok(Ok(true))) {
+            tauri::async_runtime::spawn_blocking(move || cache.scan());
+        }
+    }
+    Ok(response)
+}
+
+/// The `start..=end` slice of a saved image, as the relay would send it.
+fn saved_range(
+    kind: String,
+    body: &[u8],
+    (start, end): (u64, u64),
+) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
+    let total = body.len() as u64;
+    if start >= total {
+        return tauri::http::Response::builder()
+            .status(416)
+            .header("Content-Range", format!("bytes */{total}"))
+            .body(Vec::new())
+            .map_err(|_| 502);
+    }
+    let last = end.min(total - 1);
+    media_headers(kind, false)
+        .status(206)
+        .header("Content-Range", format!("bytes {start}-{last}/{total}"))
+        .body(body[start as usize..=last as usize].to_vec())
+        .map_err(|_| 502)
+}
+
+/// The type to save a ranged relay response under: only a range that starts at
+/// the first byte and holds the whole image, under the same rules as a whole
+/// read.
+fn whole_range_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
+    if response.status() != 206 {
+        return saved_kind(response);
+    }
+    let total = response
+        .headers()
+        .get("content-range")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("bytes 0-"))
+        .and_then(|value| value.split_once('/'))
+        .and_then(|(_, total)| total.parse::<usize>().ok())?;
+    (total == response.body().len())
+        .then(|| image_kind(response))
+        .flatten()
+}
+
 /// The type to save a relay response under: only a complete image that renders
 /// inline and fits an entry. Attachments, including SVG, are never saved.
 fn saved_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
-    if response.status() != 200
-        || response.headers().contains_key("content-disposition")
+    (response.status() == 200)
+        .then(|| image_kind(response))
+        .flatten()
+}
+
+fn image_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
+    if response.headers().contains_key("content-disposition")
         || response.body().len() > media_cache::ENTRY_MAX
     {
         return None;
@@ -2014,6 +1896,22 @@ fn saved_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Forgets a community's saved images, from some channels or all of them,
+/// along with the blocks ranged reads share: those carry no channel, so all of
+/// the community's go. Nothing read before then is served, or saved again,
+/// without asking the relay.
+fn forget_media(
+    cache: &MediaCache,
+    origin: &Url,
+    channels: Option<media_cache::Channels>,
+) -> std::io::Result<()> {
+    media_blocks::clear(Some(origin));
+    match channels {
+        Some(channels) => cache.forget(origin, channels),
+        None => cache.clear(origin),
+    }
+}
+
 /// Forgets the images this device saved from some of a community's channels.
 #[tauri::command]
 pub(crate) async fn media_cache_forget(
@@ -2023,7 +1921,7 @@ pub(crate) async fn media_cache_forget(
 ) -> Result<()> {
     let origin = Url::parse(&community).map_err(|_| "Invalid community URL")?;
     let cache = cache.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || cache.forget(&origin, channels))
+    tauri::async_runtime::spawn_blocking(move || forget_media(&cache, &origin, Some(channels)))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("Couldn't forget saved media: {error}"))
@@ -2037,7 +1935,7 @@ pub(crate) async fn media_cache_clear(
 ) -> Result<()> {
     let origin = Url::parse(&community).map_err(|_| "Invalid community URL")?;
     let cache = cache.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || cache.clear(&origin))
+    tauri::async_runtime::spawn_blocking(move || forget_media(&cache, &origin, None))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("Couldn't clear saved media: {error}"))
@@ -2081,9 +1979,9 @@ pub(crate) fn download_target(source: &str) -> Option<Url> {
         || url.port().is_some()
         || !url.username().is_empty()
         || url.password().is_some()
-        || url
+        || !url
             .query_pairs()
-            .any(|(key, value)| key != "channel" && (key != "cache" || value != "no-store"))
+            .all(|(key, value)| media_param(&key, &value))
         || url.fragment().is_some()
     {
         return None;
@@ -2091,7 +1989,21 @@ pub(crate) fn download_target(source: &str) -> Option<Url> {
     let target = percent_encoding::percent_decode_str(url.path().strip_prefix('/')?)
         .decode_utf8()
         .ok()?;
-    media_url(&target)
+    let target = media_url(&target)?;
+    let originals = url
+        .query_pairs()
+        .filter(|(key, _)| key == "original")
+        .map(|(_, original)| media_url(&original).filter(|original| same_blob(original, &target)))
+        .collect::<Option<Vec<_>>>()?;
+    // Copy, lift and save act on the uploaded file, which every relay serves,
+    // rather than a variant an older relay can't build.
+    Some(originals.into_iter().next().unwrap_or(target))
+}
+
+/// The query `nativeMediaUrl` writes: a channel, a cache policy and a
+/// variant's original.
+fn media_param(key: &str, value: &str) -> bool {
+    key == "channel" || key == "original" || (key == "cache" && value == "no-store")
 }
 
 /// Never interpret untrusted attachment names as paths. A missing or invalid name
@@ -2236,7 +2148,7 @@ fn save_download(
 /// `image` bounds the WebP canvas but its VP8 decoder allocates Y/U/V planes
 /// from the embedded frame header before comparing that frame to the canvas.
 /// Inspect every embedded lossy frame (including ANMF subchunks) before decode.
-fn check_webp_vp8_frames(bytes: &[u8], max_bytes: usize) -> Result<()> {
+pub(crate) fn check_webp_vp8_frames(bytes: &[u8], max_bytes: usize) -> Result<()> {
     fn chunks(
         mut bytes: &[u8],
         max_bytes: usize,
@@ -2579,6 +2491,8 @@ struct MediaRequest {
     range: Option<(u64, u64)>,
     /// Draft previews have no channel to evict from (`?cache=no-store`).
     cacheable: bool,
+    /// The URL the message names, when `url` is a variant of it (`?original=`).
+    original: Option<Url>,
 }
 
 fn media_request(
@@ -2602,16 +2516,30 @@ fn media_request(
         .find(|(key, _)| key == "channel")
         .map(|(_, value)| value.into_owned())
         .filter(|channel| !channel.is_empty());
+    let original = query
+        .clone()
+        .find(|(key, _)| key == "original")
+        .and_then(|(_, value)| media_url(&value))
+        .filter(|original| same_blob(original, &url));
     Ok(MediaRequest {
+        cacheable: !query.any(|(key, value)| key == "cache" && value == "no-store"),
         url,
         channel,
         range,
-        cacheable: !query.any(|(key, value)| key == "cache" && value == "no-store"),
+        original,
     })
 }
 
-/// `url`'s blob, or an older upload's `.thumb.jpg` for its missing
-/// `.thumb.webp`, with the URL that served it.
+/// Variants a relay builds on first request (block/buzz
+/// `docs/media-handling.md`). While building it answers 503 with
+/// `Retry-After: 1`.
+const BUILT_VARIANTS: [&str; 3] = ["emoji.webp", "medium.webp", "large.webp"];
+/// Retries, a second apart, of a variant the relay is still building. Its two
+/// build slots work through a channel of new photos in a few seconds.
+const BUSY_RETRIES: u32 = 10;
+
+/// `url`'s blob, or its `fallback` when the relay has none, with the URL that
+/// served it.
 async fn serve_media(
     host: &IdentityHost,
     fi: Option<&FederatedIdentity>,
@@ -2620,9 +2548,9 @@ async fn serve_media(
 ) -> std::result::Result<(Url, tauri::http::Response<Vec<u8>>), u16> {
     match (
         serve_blob(host, fi, url.clone(), range).await,
-        jpeg_thumb(&url),
+        fallback(&url),
     ) {
-        (Err(404), Some(jpeg)) => Ok((jpeg.clone(), serve_blob(host, fi, jpeg, range).await?)),
+        (Err(404), Some(other)) => Ok((other.clone(), serve_blob(host, fi, other, range).await?)),
         (response, _) => Ok((url, response?)),
     }
 }
@@ -2639,13 +2567,27 @@ async fn serve_blob(
     }
 }
 
-/// Relays before WebP thumbnails, and images uploaded before them, have only
-/// the `.thumb.jpg` that every relay writes.
-fn jpeg_thumb(url: &Url) -> Option<Url> {
-    let stem = url.path().strip_suffix(".thumb.webp")?;
+/// What to load when the relay answers 404 for variant `url`. Relays before
+/// WebP thumbnails, and images uploaded before them, have only the
+/// `.thumb.jpg` that every relay writes. Relays before the other variants, and
+/// variants that can't be built, leave the original, which `/media/<sha256>`
+/// serves without its extension.
+fn fallback(url: &Url) -> Option<Url> {
+    let path = url.path();
+    let other = match path.strip_suffix(".thumb.webp") {
+        Some(stem) => format!("{stem}.thumb.jpg"),
+        None => built_variant(path)?.to_owned(),
+    };
     let mut url = url.clone();
-    url.set_path(&format!("{stem}.thumb.jpg"));
+    url.set_path(&other);
     Some(url)
+}
+
+/// The stem of `path` when it names a variant the relay builds on request.
+fn built_variant(path: &str) -> Option<&str> {
+    BUILT_VARIANTS
+        .iter()
+        .find_map(|variant| path.strip_suffix(variant)?.strip_suffix('.'))
 }
 
 /// Only relay-hosted blobs on an HTTPS origin; never an arbitrary URL.
@@ -2656,6 +2598,7 @@ fn media_url(target: &str) -> Option<Url> {
     let extension_ok = extension.is_empty()
         || extension == "thumb.jpg"
         || extension == "thumb.webp"
+        || BUILT_VARIANTS.contains(&extension)
         || (extension.len() <= 8
             && extension
                 .bytes()
@@ -2669,6 +2612,12 @@ fn media_url(target: &str) -> Option<Url> {
         && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && extension_ok)
         .then_some(url)
+}
+
+/// Both URLs name one blob on one relay.
+fn same_blob(a: &Url, b: &Url) -> bool {
+    let hash = |url: &Url| url.path().get(..71).map(str::to_owned);
+    a.origin() == b.origin() && hash(a) == hash(b)
 }
 
 /// One `bytes=START-[END]` range, bounded so a response fits one buffer.
@@ -2717,7 +2666,8 @@ async fn fetch_media_bounded(
     }
 }
 
-/// One freshly signed upstream GET; only a 200 or 206 is returned.
+/// A freshly signed upstream GET, repeated while the relay builds the variant
+/// `url` names; only a 200 or 206 is returned.
 async fn send_media(
     host: &IdentityHost,
     fi: Option<&FederatedIdentity>,
@@ -2725,23 +2675,29 @@ async fn send_media(
     url: Url,
     range: Option<&str>,
 ) -> std::result::Result<reqwest::Response, u16> {
-    let auth = blossom_auth(host, &url, "get", "Get buzz-media", Vec::new())
-        .await
-        .map_err(|_| 401u16)?;
-    let mut request = client()
-        .map_err(|_| 502u16)?
-        .get(url)
-        // Match the broker's whole-media deadline; large documents may take minutes.
-        .timeout(Duration::from_secs(600))
-        .header("Authorization", auth);
-    if let Some(range) = range {
-        request = request.header("Range", range);
-    }
-    admit(host, fi, assertion).await.map_err(|_| 401u16)?;
-    if let Some(header) = assertion.and_then(Authorization::header) {
-        request = request.header(HEADER, header);
-    }
-    let upstream = request.send().await.map_err(|_| 502u16)?;
+    let url = &url;
+    let send = move || async move {
+        let auth = blossom_auth(host, url, "get", "Get buzz-media", Vec::new())
+            .await
+            .map_err(|_| 401u16)?;
+        let mut request = client()
+            .map_err(|_| 502u16)?
+            .get(url.clone())
+            // Match the broker's whole-media deadline; large documents may take minutes.
+            .timeout(Duration::from_secs(600))
+            .header("Authorization", auth);
+        if let Some(range) = range {
+            request = request.header("Range", range);
+        }
+        admit(host, fi, assertion).await.map_err(|_| 401u16)?;
+        if let Some(header) = assertion.and_then(Authorization::header) {
+            request = request.header(HEADER, header);
+        }
+        request.send().await.map_err(|_| 502u16)
+    };
+    // A ranged read is of a video, which has no built variant.
+    let variant = range.is_none() && built_variant(url.path()).is_some();
+    let upstream = while_building(variant, send).await?;
     let status = upstream.status().as_u16();
     if status == 401 {
         if let (Some(fi), Some(assertion)) = (
@@ -2753,6 +2709,28 @@ async fn send_media(
     }
     if !matches!(status, 200 | 206) {
         return Err(status);
+    }
+    Ok(upstream)
+}
+
+/// `send`'s response, sent again a second later while it says a `variant` is
+/// still building. Only a build sends Retry-After; other 503s (auth or storage
+/// outages) answer at once.
+async fn while_building<F>(
+    variant: bool,
+    send: impl Fn() -> F,
+) -> std::result::Result<reqwest::Response, u16>
+where
+    F: std::future::Future<Output = std::result::Result<reqwest::Response, u16>>,
+{
+    let mut upstream = send().await?;
+    let retries = if variant { BUSY_RETRIES } else { 0 };
+    for _ in 0..retries {
+        if upstream.status() != 503 || !upstream.headers().contains_key("retry-after") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        upstream = send().await?;
     }
     Ok(upstream)
 }

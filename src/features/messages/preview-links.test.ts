@@ -41,6 +41,7 @@ describe("previewLinks", () => {
           "||[twist](https://plot.example.com/twist)|| and https://after.example.com",
           "before ||https://bare.example.com/hidden|| https://shown.example.com",
           "*||https://emphasis.example.com||* https://also.example.com",
+          "||**[answer](https://nested.example.com)**|| https://beside.example.com",
           "|| unclosed https://open.example.com",
         ].join("\n\n"),
       ),
@@ -48,6 +49,7 @@ describe("previewLinks", () => {
       "https://after.example.com/",
       "https://shown.example.com/",
       "https://also.example.com/",
+      "https://beside.example.com/",
       "https://open.example.com/",
     ]);
   });
@@ -81,9 +83,39 @@ describe("previewLinks", () => {
 });
 
 describe("previewCards", () => {
-  it("names no position for a link that has a label of its own", () => {
-    expect(previewCards("See [docs](https://a.example/)")).toEqual([
-      { url: "https://a.example/", at: undefined },
+  it("names the position of a labeled link and skips one in angle brackets", () => {
+    expect(
+      previewCards(
+        'See [docs](https://a.example/), [quiet](<https://b.example/>) and [titled](https://c.example/ "C")',
+      ),
+    ).toEqual([
+      { url: "https://a.example/", at: 4 },
+      { url: "https://c.example/", at: undefined },
     ]);
+  });
+
+  it("skips same-community HTTPS /open/ Buzz links while keeping other origins and non-/open/ pages", () => {
+    const origin = "https://community.example";
+    const id = "a".repeat(64);
+    const content = [
+      `${origin}/open/message?channel=general&id=${id}`,
+      `${origin}/open/channel/general`,
+      `${origin}/repos/demo`,
+      `https://other.example/open/message?channel=general&id=${id}`,
+    ].join(" ");
+    expect(previewLinks(content, [], origin)).toEqual([
+      `${origin}/repos/demo`,
+      `https://other.example/open/message?channel=general&id=${id}`,
+    ]);
+  });
+
+  it("keeps plugin page links, which only their plugin may draw, but no other Buzz link", () => {
+    const plugin =
+      "buzz://plugin?id=com.example.catalog&page=detail&route.slug=a";
+    expect(
+      previewCards(
+        `${plugin} buzz://channel/general buzz://settings?section=agents <${plugin}x>`,
+      ),
+    ).toEqual([{ url: plugin, at: 0 }]);
   });
 });

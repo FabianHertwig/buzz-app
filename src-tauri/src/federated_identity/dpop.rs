@@ -158,11 +158,21 @@ impl DeviceKey {
     ) -> Result<Self, &'static str> {
         use core_foundation::{
             base::{TCFType, ToVoid},
+            dictionary::CFDictionary,
             string::CFString,
         };
-        use security_framework_sys::item::{kSecAttrTokenID, kSecAttrTokenIDSecureEnclave};
-        let token = key
-            .attributes()
+        use security_framework_sys::{
+            item::{kSecAttrTokenID, kSecAttrTokenIDSecureEnclave},
+            key::SecKeyCopyAttributes,
+        };
+        // A key deleted after the search found it has no attributes, and
+        // `SecKey::attributes` panics on that NULL.
+        let attributes = unsafe { SecKeyCopyAttributes(key.as_concrete_TypeRef()) };
+        if attributes.is_null() {
+            return Err("device-key-unavailable");
+        }
+        let attributes: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(attributes) };
+        let token = attributes
             .find(unsafe { kSecAttrTokenID.to_void() })
             .map(|value| unsafe { CFString::wrap_under_get_rule(value.cast()) }.to_string());
         let enclave =
@@ -267,7 +277,16 @@ fn delete_key(handle: &str, mode: DpopMode) -> Result<(), &'static str> {
     match query.delete() {
         Ok(()) => Ok(()),
         Err(error) if error.code() == -25300 => Ok(()),
-        Err(_) => Err("device-key-cleanup-required"),
+        Err(error) => {
+            // Another delete of the same key, such as a detached revocation's,
+            // can remove it between this delete's search and its removal. The
+            // key is gone either way, which is all a caller asks for.
+            if query.load_attributes(true).search().err().map(|e| e.code()) == Some(-25300) {
+                return Ok(());
+            }
+            eprintln!("A device key was not deleted (OSStatus {})", error.code());
+            Err("device-key-cleanup-required")
+        }
     }
 }
 /// Deletes the key `handle` names for a stored session that is being wiped
@@ -279,11 +298,6 @@ pub(super) fn retire_stored(handle: &str, mode: DpopMode) -> Result<(), &'static
         return Ok(());
     }
     delete_key(handle, mode)
-}
-/// No key can have been created here, so none is stored.
-#[cfg(not(target_os = "macos"))]
-pub(super) fn retire_stored(_: &str, _: DpopMode) -> Result<(), &'static str> {
-    Ok(())
 }
 impl Drop for DeviceKey {
     /// Best effort for a key no stored record adopted. On an async runtime the

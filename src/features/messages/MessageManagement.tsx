@@ -45,7 +45,15 @@ import styles from "./Messages.module.css";
 // A channel tab and its thread can coexist, but unread state owns one visit.
 const visits = new WeakMap<
   RelaySession,
-  Map<string, { count: number; ready: Promise<void>; dispose: () => void }>
+  Map<
+    string,
+    {
+      count: number;
+      ready: Promise<void>;
+      show: () => () => void;
+      dispose: () => void;
+    }
+  >
 >();
 function enterVisit(session: RelaySession, channelId: string) {
   let channels = visits.get(session);
@@ -55,18 +63,29 @@ function enterVisit(session: RelaySession, channelId: string) {
   }
   let visit = channels.get(channelId);
   if (!visit) {
+    // The row sees the channel only while a timeline shows its loaded
+    // messages: leaving before then, or while offline, keeps it unread.
+    let shown = 0;
     const update = () =>
-      session.unread.setChannelActive(channelId, readingDocumentActive());
-    const ready = session.unread.enterChannel(
-      channelId,
-      readingDocumentActive(),
-    );
+      session.unread.setChannelActive(
+        channelId,
+        shown > 0 && readingDocumentActive(),
+      );
+    const ready = session.unread.enterChannel(channelId, false);
     window.addEventListener("focus", update);
     window.addEventListener("blur", update);
     document.addEventListener("visibilitychange", update);
     visit = {
       count: 0,
       ready,
+      show() {
+        shown++;
+        update();
+        return () => {
+          shown--;
+          update();
+        };
+      },
       dispose() {
         window.removeEventListener("focus", update);
         window.removeEventListener("blur", update);
@@ -124,6 +143,9 @@ type MessageVisit = Readonly<{
   active: boolean;
   ready: boolean;
   failed: boolean;
+  /** The timeline shows this visit's loaded messages: the row may see them
+   * until the returned function says it no longer does. */
+  show: () => (() => void) | undefined;
 }>;
 const MessageVisitContext = createContext<MessageVisit | undefined>(undefined);
 
@@ -158,19 +180,7 @@ export function useMessageKeyActions(session: RelaySession) {
   const editor = useMessageEditScope();
   return useMemo(() => {
     if (!management) return undefined;
-    const joined = (row: ChannelMessage) => {
-      const channel = session.channels
-        .list()
-        .channels.find((item) => item.id === row.channelId);
-      return channel &&
-        !channel.cached &&
-        (!channel.readOnly || channel.viewerRole === "guest") &&
-        !row.membership &&
-        !row.diff &&
-        (!row.delivery || ["accepted", "seen"].includes(row.delivery))
-        ? channel
-        : undefined;
-    };
+    const joined = (row: ChannelMessage) => joinedChannel(row, session);
     return {
       canDelete(row: ChannelMessage) {
         const channel = joined(row);
@@ -187,9 +197,7 @@ export function useMessageKeyActions(session: RelaySession) {
         management.remove(row, undefined, () => editor?.focusTarget() ?? null);
       },
       canMarkUnread(row: ChannelMessage) {
-        // Your own messages and coordination between agents are never unread,
-        // so they have no read state.
-        if (!readable(row, session) || !joined(row)) return false;
+        if (!canMarkMessageUnread(row, session)) return false;
         return !session.unread.attention(row.channelId, row.id).unread;
       },
       markUnread(row: ChannelMessage) {
@@ -214,10 +222,36 @@ export function useMessageKeyActions(session: RelaySession) {
 
 /** Your own messages and coordination between agents are never unread, so
  * they have no read state. A workflow you own posts as you but isn't you, so
- * its output keeps read state like anyone else's. */
+ * its output keeps read state like anyone else's, and so does your relay of
+ * your agent's message when unread counts it as that agent's mention. */
 const readable = (row: ChannelMessage, session: RelaySession) =>
   row.audience !== "agents" &&
-  (row.authorId !== session.viewer || !!row.workflowOwnerId);
+  (row.authorId !== session.viewer ||
+    !!row.workflowOwnerId ||
+    (!!row.relayedFrom?.verified &&
+      session.unread.attention(row.channelId, row.id).status === "eligible"));
+
+/** The listed channel of a delivered message the viewer can manage there. */
+function joinedChannel(row: ChannelMessage, session: RelaySession) {
+  const channel = session.channels
+    .list()
+    .channels.find((item) => item.id === row.channelId);
+  return channel &&
+    !channel.cached &&
+    (!channel.readOnly || channel.viewerRole === "guest") &&
+    !row.membership &&
+    !row.diff &&
+    (!row.delivery || ["accepted", "seen"].includes(row.delivery))
+    ? channel
+    : undefined;
+}
+
+/** Whether the viewer can mark `row` unread, whatever its read state now:
+ * someone else's delivered message in a channel they have joined. */
+export const canMarkMessageUnread = (
+  row: ChannelMessage,
+  session: RelaySession,
+) => readable(row, session) && !!joinedChannel(row, session);
 
 /** A failed or unconfirmed send is still this device's outbox intent. */
 const unsent = (row: ChannelMessage) =>
@@ -389,6 +423,10 @@ export function MessageManagement({
       active: !!visit.visitChannelId,
       ready: notice.visit === visit && notice.entryReady,
       failed: notice.visit === visit && notice.entryFailed,
+      show: () =>
+        visit.visitChannelId
+          ? visits.get(visit.session)?.get(visit.visitChannelId)?.show()
+          : undefined,
     }),
     [visit, notice.visit, notice.entryReady, notice.entryFailed],
   );

@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReadFilter, RelayEvent } from "./events";
 import {
   createReminders,
+  isReminderDeletion,
   parseNotBefore,
   parseReminder,
+  type ReminderDeletionIntent,
   type ReminderIntent,
 } from "./reminders";
 
@@ -46,6 +48,27 @@ describe("NIP-ER reminder parsing", () => {
     expect(
       parseReminder(tagged, { target, status: "pending", extra: 1 }),
     ).toBeDefined();
+    // Label ids mirror the native rule: 1-64 of `a-z`, `0-9` and `-`.
+    for (const label of [
+      "reply",
+      "0b8e2a3c-1d4f-4a5b-8c6d-7e8f9a0b1c2d",
+      "a".repeat(64),
+    ])
+      expect(
+        parseReminder(tagged, { target, status: "pending", label })?.label,
+      ).toBe(label);
+  });
+
+  it("rejects a due time it can't read rather than treat the item as undated", () => {
+    const content = { target, status: "pending" };
+    const due = (...values: string[]) =>
+      event([["d", "abc"], ...values.map((value) => ["not_before", value])]);
+    expect(parseReminder(due(), content)).toBeDefined();
+    expect(parseReminder(due(), content)).not.toHaveProperty("notBefore");
+    for (const raw of ["", "soon", "-1", "01", "1.5", "9".repeat(17)])
+      expect(parseReminder(due(raw), content)).toBeUndefined();
+    expect(parseReminder(due("100", "100"), content)).toBeUndefined();
+    expect(parseReminder(due("100", "200"), content)).toBeUndefined();
   });
 
   it("fails closed on off-shape plaintext", () => {
@@ -59,6 +82,15 @@ describe("NIP-ER reminder parsing", () => {
       { note: 3, status: "pending" },
       { target: { ...target, eventId: 1 }, status: "pending" },
       { target: { id: "x", a: "y", relays: [] }, status: "pending" },
+      ...[
+        "",
+        "a".repeat(65),
+        "Reply",
+        "0B8E2A3C-1D4F-4A5B-8C6D-7E8F9A0B1C2D",
+        "café",
+        null,
+        1,
+      ].map((label) => ({ target, status: "pending", label })),
     ])
       expect(parseReminder(tagged, content)).toBeUndefined();
     expect(
@@ -88,14 +120,19 @@ const wire = (
   createdAt: number,
   status: string,
   d = "r1",
+  label?: string,
+  notBefore?: number,
 ): RelayEvent =>
   ({
     id,
     pubkey: viewer,
     kind: 30300,
     created_at: createdAt,
-    tags: [["d", d]],
-    content: JSON.stringify({ target, status }),
+    tags: [
+      ["d", d],
+      ...(notBefore !== undefined ? [["not_before", String(notBefore)]] : []),
+    ],
+    content: JSON.stringify({ target, status, label }),
     sig: "",
   }) as unknown as RelayEvent;
 
@@ -111,12 +148,17 @@ function harness(history: RelayEvent[] = []) {
         events.map((e) => ({ eventId: e.id, content: JSON.parse(e.content) })),
       sign: async (intent) => {
         signed.push(intent);
-        return wire(
-          `e${signed.length}`,
-          intent.createdAt,
-          intent.content.status,
-          intent.d,
-        );
+        return {
+          ...wire(
+            `e${signed.length}`,
+            intent.createdAt,
+            intent.content.status,
+            intent.d,
+            intent.content.label,
+            intent.notBefore,
+          ),
+          content: JSON.stringify(intent.content),
+        };
       },
     },
     query: () => query(),
@@ -142,6 +184,19 @@ function harness(history: RelayEvent[] = []) {
   };
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+/** Answers the store's catch-up read of deletions with none, so a test of
+ * how it reads saved items counts only those reads. */
+const savedOnly =
+  (
+    query: (
+      filters: ReadFilter[],
+      signal: AbortSignal,
+    ) => Promise<RelayEvent[]>,
+  ) =>
+  (filters: ReadFilter[], signal: AbortSignal) =>
+    filters[0]?.kinds?.includes(5)
+      ? Promise.resolve([])
+      : query(filters, signal);
 
 describe("reminder writes and reconciliation", () => {
   afterEach(() => vi.useRealTimers());
@@ -173,19 +228,219 @@ describe("reminder writes and reconciliation", () => {
     expect(h.head()).toMatchObject({ eventId: "0000", status: "pending" });
   });
 
-  it("runs overlapping Done and Snooze one after the other", async () => {
+  it("runs overlapping Done and Snooze one after the other, keeping the label", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
-    const h = harness([wire("e0", 90, "pending")]);
+    const h = harness([wire("e0", 90, "pending", "r1", "bookmark")]);
     await h.model.capability.refresh();
     await Promise.all([
       h.model.capability.complete("r1"),
       h.model.capability.snooze("r1", 500),
     ]);
-    expect(h.signed.map((i) => [i.createdAt, i.content.status])).toEqual([
-      [100, "done"],
-      [101, "pending"],
+    expect(
+      h.signed.map((i) => [i.createdAt, i.content.status, i.content.label]),
+    ).toEqual([
+      [100, "done", "bookmark"],
+      [101, "pending", "bookmark"],
     ]);
-    expect(h.head()).toMatchObject({ createdAt: 101, status: "pending" });
+    expect(h.head()).toMatchObject({
+      createdAt: 101,
+      status: "pending",
+      label: "bookmark",
+    });
+  });
+
+  it("saves undated labeled items and keeps the due time across relabels", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+    const h = harness();
+    await h.model.capability.refresh();
+    await h.model.capability.create(target, undefined, undefined, "bookmark");
+    const [created] = h.signed;
+    expect(created).toMatchObject({
+      content: { target, status: "pending", label: "bookmark" },
+    });
+    expect(created).not.toHaveProperty("notBefore");
+    const id = created?.d ?? "";
+    await h.model.capability.snooze(id, 500);
+    await h.model.capability.relabel(id, "reply");
+    await h.model.capability.relabel(id, undefined);
+    await h.model.capability.snooze(id, undefined);
+    expect(
+      h.signed.slice(1).map((i) => [i.notBefore, i.content.label]),
+    ).toEqual([
+      [500, "bookmark"],
+      [500, "reply"],
+      [500, undefined],
+      [undefined, undefined],
+    ]);
+  });
+
+  it("applies a suggestion in one write, and only its label once the user has changed the item", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+    const h = harness();
+    await h.model.capability.refresh();
+    const revisionOf = (id: string) =>
+      h.model.capability.snapshot().reminders.find((r) => r.id === id)
+        ?.eventId ?? "";
+    const id = await h.model.capability.create(target);
+    const asked = revisionOf(id);
+    await h.model.capability.suggest(id, asked, {
+      label: "reply",
+      notBefore: 700,
+    });
+    expect(h.signed[1]).toMatchObject({
+      d: id,
+      notBefore: 700,
+      content: { status: "pending", label: "reply" },
+    });
+    // A second answer for the same save changes nothing.
+    await h.model.capability.suggest(id, asked, { label: "bookmark" });
+    expect(h.signed).toHaveLength(2);
+    // One that arrives after the user's edit files the label but keeps the
+    // edit's due time: one set, and one taken away.
+    const snoozed = await h.model.capability.create(target);
+    const asked1 = revisionOf(snoozed);
+    await h.model.capability.snooze(snoozed, 900);
+    await h.model.capability.suggest(snoozed, asked1, {
+      label: "reply",
+      notBefore: 1,
+    });
+    expect(h.signed[4]).toMatchObject({
+      d: snoozed,
+      notBefore: 900,
+      content: { label: "reply" },
+    });
+    const cleared = await h.model.capability.create(target, 900);
+    const before = revisionOf(cleared);
+    await h.model.capability.snooze(cleared, undefined);
+    await h.model.capability.suggest(cleared, before, {
+      label: "bookmark",
+      notBefore: 1,
+    });
+    expect(h.signed[7]).toMatchObject({
+      d: cleared,
+      content: { label: "bookmark" },
+    });
+    expect(h.signed[7]?.notBefore).toBeUndefined();
+    // Nor after another device's edit that only the relay has seen yet.
+    const elsewhere = await h.model.capability.create(target);
+    const asked2 = revisionOf(elsewhere);
+    h.setHistory([wire("other", 100_500, "cancelled", elsewhere)]);
+    await h.model.capability.suggest(elsewhere, asked2, { label: "reply" });
+    expect(h.signed).toHaveLength(9);
+    expect(revisionOf(elsewhere)).toBe("other");
+    h.setHistory([]);
+    // A dated save keeps its own due time.
+    const dated = await h.model.capability.create(target, 900);
+    await h.model.capability.suggest(dated, revisionOf(dated), {
+      label: "bookmark",
+      notBefore: 1,
+    });
+    expect(h.signed[10]).toMatchObject({
+      notBefore: 900,
+      content: { label: "bookmark" },
+    });
+  });
+
+  it("never applies a suggestion to a closed or labeled item, even at the revision it names", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+    const h = harness();
+    await h.model.capability.refresh();
+    const revisionOf = (id: string) =>
+      h.model.capability.snapshot().reminders.find((r) => r.id === id)
+        ?.eventId ?? "";
+    // Done or dismissed elsewhere while the save was in flight: the caller
+    // reads the newer head, so the revision matches.
+    const done = await h.model.capability.create(target);
+    await h.model.capability.complete(done);
+    const dismissed = await h.model.capability.create(target);
+    await h.model.capability.cancel(dismissed);
+    // Filed by hand before the answer arrived.
+    const labeled = await h.model.capability.create(target);
+    await h.model.capability.relabel(labeled, "keep");
+    const written = h.signed.length;
+    for (const id of [done, dismissed, labeled])
+      await h.model.capability.suggest(id, revisionOf(id), {
+        label: "to-do",
+        notBefore: 700,
+      });
+    expect(h.signed).toHaveLength(written);
+    expect(
+      [done, dismissed, labeled].map((id) => {
+        const item = h.model.capability
+          .snapshot()
+          .reminders.find((r) => r.id === id);
+        return [item?.status, item?.label];
+      }),
+    ).toEqual([
+      ["done", undefined],
+      ["cancelled", undefined],
+      ["pending", "keep"],
+    ]);
+  });
+
+  it("edits an item's due time and note in one write, reopening a closed one and keeping its label", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+    const h = harness([wire("e0", 90, "done", "r1", "reply")]);
+    await h.model.capability.refresh();
+    await h.model.capability.edit("r1", {
+      notBefore: 500,
+      note: "  Call back\nafter lunch ",
+    });
+    await h.model.capability.edit("r1", { notBefore: undefined, note: " " });
+    expect(h.signed).toEqual([
+      {
+        d: "r1",
+        createdAt: 100,
+        notBefore: 500,
+        content: {
+          target,
+          note: "Call back\nafter lunch",
+          status: "pending",
+          label: "reply",
+        },
+      },
+      {
+        d: "r1",
+        createdAt: 101,
+        content: { target, status: "pending", label: "reply" },
+      },
+    ]);
+  });
+
+  it("keeps a note on an item without a message", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+    const h = harness();
+    await h.model.capability.refresh();
+    const id = await h.model.capability.create(undefined, 400, "Buy milk");
+    await expect(
+      h.model.capability.edit(id, { notBefore: undefined, note: "" }),
+    ).rejects.toThrow("needs a message or a note");
+    await h.model.capability.edit(id, {
+      notBefore: undefined,
+      note: "Buy oat milk",
+    });
+    expect(h.signed).toHaveLength(2);
+    expect(
+      h.model.capability.snapshot().reminders.find((r) => r.id === id),
+    ).toMatchObject({ note: "Buy oat milk", status: "pending" });
+    expect(
+      h.model.capability.snapshot().reminders.find((r) => r.id === id),
+    ).not.toHaveProperty("notBefore");
+  });
+
+  it("restores a dismissed item as undated and pending", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100_000 });
+    const h = harness([wire("e0", 90, "cancelled", "r1", "reply")]);
+    await h.model.capability.refresh();
+    await h.model.capability.restore("r1");
+    expect(h.signed).toEqual([
+      expect.objectContaining({
+        d: "r1",
+        content: { target, status: "pending", label: "reply" },
+      }),
+    ]);
+    expect(h.signed[0]).not.toHaveProperty("expiration");
+    expect(h.head()).toMatchObject({ status: "pending", label: "reply" });
   });
 
   it("recovers after a failed write", async () => {
@@ -272,11 +527,11 @@ describe("reminder history paging", () => {
         },
         sign: async () => wire("e", 1, "pending", "d"),
       },
-      query: async ([filter]) => {
+      query: savedOnly(async ([filter]) => {
         if (!filter) return [];
         filters.push(filter);
         return serve(filter);
-      },
+      }),
       publish: async () => {},
     });
     model.capability.subscribe(() =>
@@ -515,7 +770,7 @@ describe("resume after a continuous membership replay", () => {
           throw new Error("unused");
         },
       },
-      query,
+      query: savedOnly(query),
       publish: async () => {},
     });
 
@@ -538,7 +793,7 @@ describe("resume after a continuous membership replay", () => {
           throw new Error("unused");
         },
       },
-      query,
+      query: savedOnly(query),
       publish: async () => {},
     });
     await model.recover();
@@ -599,7 +854,7 @@ describe("resume after a continuous membership replay", () => {
           throw new Error("unused");
         },
       },
-      query,
+      query: savedOnly(query),
       publish: async () => {},
     });
     await model.recover();
@@ -631,5 +886,452 @@ describe("resume after a continuous membership replay", () => {
     answer([wire("e1", 10, "pending")]);
     await read;
     expect(model.capability.snapshot().status).toBe("ready");
+  });
+});
+
+class NotSent extends Error {}
+const deletionOf = (
+  d: string,
+  createdAt: number,
+  tag: "a" | "e" = "a",
+  value = `30300:${viewer}:${d}`,
+): RelayEvent =>
+  ({
+    id: `del-${d}-${createdAt}`,
+    pubkey: viewer,
+    kind: 5,
+    created_at: createdAt,
+    tags: [
+      [tag, value],
+      ["k", "30300"],
+    ],
+    content: "",
+    sig: "",
+  }) as unknown as RelayEvent;
+
+function removalHarness(history: RelayEvent[]) {
+  const deletions: ReminderDeletionIntent[] = [];
+  const published: RelayEvent[] = [];
+  const failures: unknown[] = [];
+  const session = new AbortController();
+  let query = (_filters: ReadFilter[]) => Promise.resolve(history);
+  let signing: Promise<void> | undefined;
+  const model = createReminders({
+    viewer,
+    signal: session.signal,
+    host: {
+      decode: async (events) =>
+        events.map((e) => ({ eventId: e.id, content: JSON.parse(e.content) })),
+      sign: async () => {
+        throw new Error("unused");
+      },
+      signDeletion: async (intent) => {
+        deletions.push(intent);
+        await signing;
+        return deletionOf(intent.d, intent.createdAt);
+      },
+    },
+    query: (filters) => query(filters),
+    publish: async (event) => {
+      const failure = failures.shift();
+      if (failure) throw failure;
+      published.push(event);
+    },
+    isNotSent: (error) => error instanceof NotSent,
+  });
+  const visible = () =>
+    model.capability.snapshot().reminders.map((r) => [r.id, r.status]);
+  return {
+    model,
+    deletions,
+    published,
+    failNext: (...errors: unknown[]) => failures.push(...errors),
+    /** Holds every signing until the returned release is called. */
+    holdSigning() {
+      let release!: () => void;
+      signing = new Promise((resolve) => {
+        release = resolve;
+      });
+      return () => {
+        signing = undefined;
+        release();
+      };
+    },
+    setHistory(events: RelayEvent[]) {
+      query = () => Promise.resolve(events);
+    },
+    setQuery(next: (filters: ReadFilter[]) => Promise<RelayEvent[]>) {
+      query = next;
+    },
+    end: () => session.abort(),
+    visible,
+  };
+}
+
+describe("reminder removal", () => {
+  afterEach(() => vi.useRealTimers());
+  const history = () => [
+    wire("e1", 40, "done", "r1"),
+    wire("e2", 41, "cancelled", "r2"),
+    wire("e3", 42, "pending", "r3"),
+  ];
+
+  it("hides items at once, deletes them one at a time once the window ends", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const onCommit = vi.fn();
+    const removal = h.model.capability.scheduleRemoval(["r1", "r2", "r3"], {
+      onCommit,
+    });
+    // Pending items aren't removed; the closed ones leave on the same call.
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(h.deletions).toEqual([]);
+    expect(onCommit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onCommit).toHaveBeenCalledOnce();
+    expect(h.deletions.map((i) => i.d)).toEqual(["r1"]);
+    // Paced: the next deletion waits its turn.
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(h.deletions.map((i) => i.d)).toEqual(["r1"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(removal.done).resolves.toEqual({
+      deleted: ["r1", "r2"],
+      failed: [],
+      kept: [],
+    });
+    // Dated at or after the head each removes, and published as signed.
+    expect(h.deletions).toEqual([
+      { d: "r1", createdAt: 115 },
+      { d: "r2", createdAt: 117 },
+    ]);
+    expect(h.published.map((e) => e.tags[0])).toEqual([
+      ["a", `30300:${viewer}:r1`],
+      ["a", `30300:${viewer}:r2`],
+    ]);
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    // A later complete read can't bring them back from local state.
+    h.setHistory(history().slice(2));
+    await h.model.capability.refresh();
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    expect(removal.undo()).toBe(false);
+  });
+
+  it("keeps pacing when the wall clock steps back", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const signed: string[] = [];
+    const model = createReminders({
+      viewer,
+      signal: new AbortController().signal,
+      host: {
+        decode: async (events) =>
+          events.map((e) => ({
+            eventId: e.id,
+            content: JSON.parse(e.content),
+          })),
+        sign: async () => {
+          throw new Error("unused");
+        },
+        signDeletion: async (intent) => {
+          // A clock correction after wake, while the first deletion is out.
+          if (!signed.length) vi.setSystemTime(Date.now() - 60_000);
+          signed.push(intent.d);
+          return deletionOf(intent.d, intent.createdAt);
+        },
+      },
+      query: () => Promise.resolve(history()),
+      publish: async () => {},
+    });
+    await model.capability.refresh();
+    const removal = model.capability.scheduleRemoval(["r1", "r2"], {
+      delayMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(signed).toEqual(["r1", "r2"]);
+    await expect(removal.done).resolves.toMatchObject({
+      deleted: ["r1", "r2"],
+    });
+  });
+
+  it("brings everything back on undo, and never commits after it", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const onCommit = vi.fn();
+    const removal = h.model.capability.scheduleRemoval(["r1", "r2"], {
+      delayMs: 15_000,
+      onCommit,
+    });
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    expect(removal.undo()).toBe(true);
+    expect(removal.undo()).toBe(false);
+    removal.commitNow();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.visible()).toEqual([
+      ["r1", "done"],
+      ["r2", "cancelled"],
+      ["r3", "pending"],
+    ]);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(h.deletions).toEqual([]);
+    await expect(removal.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: [],
+    });
+  });
+
+  it("ends the window early once, and leaves out ids another removal holds", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const onCommit = vi.fn();
+    const first = h.model.capability.scheduleRemoval(["r1"], { onCommit });
+    const second = h.model.capability.scheduleRemoval(["r1", "r2", "gone"], {
+      delayMs: 0,
+    });
+    first.commitNow();
+    first.commitNow();
+    expect(onCommit).toHaveBeenCalledOnce();
+    expect(first.undo()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(first.done).resolves.toMatchObject({ deleted: ["r1"] });
+    await expect(second.done).resolves.toMatchObject({ deleted: ["r2"] });
+    expect(h.deletions.map((i) => i.d).sort()).toEqual(["r1", "r2"]);
+  });
+
+  it("keeps an item another device restored during the window, or while its deletion was signed", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const removal = h.model.capability.scheduleRemoval(["r1"]);
+    h.model.receive([wire("e9", 105, "pending", "r1")]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await expect(removal.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: ["r1"],
+    });
+    expect(h.deletions).toEqual([]);
+    expect(h.visible()).toContainEqual(["r1", "pending"]);
+    // A restore dated before the deletion, landing while the host signs it.
+    const release = h.holdSigning();
+    const second = h.model.capability.scheduleRemoval(["r2"]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.deletions.map((intent) => intent.d)).toEqual(["r2"]);
+    h.model.receive([wire("e10", 120, "pending", "r2")]);
+    await vi.advanceTimersByTimeAsync(0);
+    release();
+    await expect(second.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: ["r2"],
+    });
+    expect(h.published).toEqual([]);
+    expect(h.visible()).toContainEqual(["r2", "pending"]);
+  });
+
+  it("waits out a paused lane, and shows an item the relay refused again", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    h.failNext(new NotSent("Relay requests paused; retry in 6s"));
+    const paused = h.model.capability.scheduleRemoval(["r1"], { delayMs: 0 });
+    await vi.advanceTimersByTimeAsync(6_999);
+    expect(h.published).toEqual([]);
+    expect(h.visible()).not.toContainEqual(["r1", "done"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(paused.done).resolves.toMatchObject({ deleted: ["r1"] });
+    expect(h.deletions.map((i) => i.d)).toEqual(["r1", "r1"]);
+
+    h.failNext(new Error("blocked: not allowed"));
+    const refused = h.model.capability.scheduleRemoval(["r2"], { delayMs: 0 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(refused.done).resolves.toEqual({
+      deleted: [],
+      failed: ["r2"],
+      kept: [],
+    });
+    expect(h.visible()).toContainEqual(["r2", "cancelled"]);
+  });
+
+  it("settles at once when the session ends mid-backoff, and holds nothing after", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    h.failNext(new NotSent("Relay requests paused; retry in 50s"));
+    const cut = h.model.capability.scheduleRemoval(["r1"], { delayMs: 0 });
+    await vi.advanceTimersByTimeAsync(10);
+    h.end();
+    await expect(cut.done).resolves.toEqual({
+      deleted: [],
+      failed: ["r1"],
+      kept: [],
+    });
+    // A stale caller's retry ends at once, with nothing to undo.
+    const onCommit = vi.fn();
+    const retry = h.model.capability.scheduleRemoval(["r1", "r2"], {
+      onCommit,
+    });
+    expect(onCommit).toHaveBeenCalledOnce();
+    expect(retry.undo()).toBe(false);
+    await expect(retry.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: [],
+    });
+    expect(h.deletions).toHaveLength(1);
+    expect(h.visible()).toContainEqual(["r2", "cancelled"]);
+  });
+
+  it("fails every item when the host can't sign deletions", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const model = createReminders({
+      viewer,
+      signal: new AbortController().signal,
+      host: {
+        decode: async (events) =>
+          events.map((e) => ({
+            eventId: e.id,
+            content: JSON.parse(e.content),
+          })),
+        sign: async () => {
+          throw new Error("unused");
+        },
+      },
+      query: () => Promise.resolve(history()),
+      publish: async () => {},
+    });
+    await model.capability.refresh();
+    const removal = model.capability.scheduleRemoval(["r1"], { delayMs: 0 });
+    await expect(removal.done).resolves.toEqual({
+      deleted: [],
+      failed: ["r1"],
+      kept: [],
+    });
+    expect(model.capability.snapshot().reminders.map((r) => r.id)).toContain(
+      "r1",
+    );
+  });
+
+  it("applies the viewer's own deletions from another device", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = 1_797_588_000;
+    vi.setSystemTime(t0 * 1000);
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    // Too old for the head it names, or someone else's: no effect.
+    h.model.receive([
+      deletionOf("r1", 39),
+      { ...deletionOf("r2", 99), pubkey: "someone" } as RelayEvent,
+    ]);
+    await settle();
+    expect(h.visible()).toHaveLength(3);
+    h.model.receive([deletionOf("r1", 40), deletionOf("x", 99, "e", "e2")]);
+    await settle();
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    // Asleep from a minute in, it misses one sent ten minutes in, behind more
+    // of the viewer's other deletions than a page holds.
+    const others = Array.from(
+      { length: 201 },
+      (_, i) =>
+        ({
+          ...deletionOf(`m${i}`, t0 + 3_000),
+          id: `del-m${String(i).padStart(3, "0")}`,
+          tags: [
+            ["e", `message-${i}`],
+            ["k", "1"],
+          ],
+        }) as RelayEvent,
+    );
+    const held = [...others, deletionOf("r3", t0 + 600)].sort(
+      (a, b) =>
+        b.created_at - a.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+    const asked: ReadFilter[] = [];
+    h.setQuery(async ([filter]) => {
+      if (!filter?.kinds?.includes(5)) return history();
+      asked.push(filter);
+      // In the relay's order, from the cursor, up to the limit.
+      return held
+        .filter(
+          (e) =>
+            e.created_at >= (filter.since ?? 0) &&
+            (filter.until === undefined ||
+              e.created_at < filter.until ||
+              (e.created_at === filter.until &&
+                e.id > (filter.before_id ?? ""))),
+        )
+        .slice(0, filter.limit);
+    });
+    // It wakes two hours later, and only then notices the drop.
+    vi.setSystemTime((t0 + 7_200) * 1000);
+    h.model.stale();
+    await h.model.recover();
+    await settle();
+    expect(h.visible()).toEqual([]);
+    // From before the store started, by kind and author only, so a short page
+    // is the end.
+    expect(asked.map((filter) => (filter.since ?? 0) - t0)).toEqual([
+      -960, -960,
+    ]);
+    expect(asked.some((filter) => "#k" in filter)).toBe(false);
+    // A replay that resumed can stop short of them too; it reads from the
+    // last catch-up.
+    h.model.stale();
+    await h.model.resume();
+    await settle();
+    expect(asked.map((filter) => (filter.since ?? 0) - t0)).toEqual([
+      -960,
+      -960,
+      7_200 - 960,
+    ]);
+  });
+
+  it("keeps a deleted item gone when a read already under way returns it", async () => {
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    let answer: (events: RelayEvent[]) => void = () => {};
+    h.setQuery(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const read = h.model.capability.refresh();
+    // r4 is new in this read, so its deletion by event ID lands before the
+    // store holds it.
+    h.model.receive([
+      deletionOf("r1", 40),
+      deletionOf("r2", 99),
+      deletionOf("x", 99, "e", "e4"),
+    ]);
+    answer([...history(), wire("e4", 43, "done", "r4")]);
+    await read;
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    // A version written after the deletion shows again.
+    h.model.receive([wire("e9", 50, "pending", "r1")]);
+    await settle();
+    expect(h.visible()).toEqual([
+      ["r3", "pending"],
+      ["r1", "pending"],
+    ]);
+  });
+
+  it("recognizes only k-tagged reminder deletions", () => {
+    expect(isReminderDeletion(deletionOf("r1", 1))).toBe(true);
+    expect(
+      isReminderDeletion({
+        kind: 5,
+        tags: [
+          ["e", "x"],
+          ["k", "9"],
+        ],
+      }),
+    ).toBe(false);
+    expect(isReminderDeletion({ kind: 30300, tags: [["k", "30300"]] })).toBe(
+      false,
+    );
   });
 });

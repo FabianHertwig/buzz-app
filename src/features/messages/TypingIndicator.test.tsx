@@ -61,7 +61,9 @@ it("shows an incoming typing preview without invented details, retaining navigat
   const trigger = screen.getByRole("button", {
     name: "Activity: Agent working",
   });
-  expect(screen.getByRole("img", { name: "Agent" })).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "View Agent profile" }),
+  ).toBeVisible();
   expect(trigger.querySelector('[data-state="working"]')).not.toBeNull();
   expect(trigger).not.toHaveTextContent("Working");
   await user.hover(trigger);
@@ -946,7 +948,27 @@ it("groups an in-flow typing preview without repeating the preceding agent's byl
   ).toHaveAttribute("data-stack-previous", "true");
 });
 
-it("keeps a compact in-flow continuation's avatar as its name only, not a second group avatar", async () => {
+it("does not stack an in-flow typing preview when multiple agents are typing", () => {
+  const f = fixture();
+  f.update([
+    { pubkey: agent, channelId: "channel" },
+    { pubkey: other, channelId: "channel" },
+  ]);
+  const view = render(
+    <TypingIndicator
+      inFlow
+      previousAuthor={agent}
+      session={f.session}
+      channelId="channel"
+    />,
+  );
+  expect(
+    view.container.querySelector("[data-agent-response-preview]"),
+  ).not.toHaveAttribute("data-stack-previous");
+  expect(screen.getByText("Agent", { exact: true })).toBeVisible();
+});
+
+it("keeps an in-flow continuation's avatar as its name only in both densities", async () => {
   const f = fixture();
   f.update([{ pubkey: agent, channelId: "channel" }]);
   const root = document.documentElement;
@@ -969,7 +991,7 @@ it("keeps a compact in-flow continuation's avatar as its name only, not a second
     await waitFor(() =>
       expect(
         screen.getByRole("img", { name: "Agent" }).parentElement,
-      ).not.toHaveClass("sr-only"),
+      ).toHaveClass("sr-only"),
     );
   } finally {
     delete root.dataset.messageDensity;
@@ -1147,7 +1169,7 @@ it("keeps dots beside a local tool step", () => {
 });
 
 it.each([undefined, root])(
-  "lets history presenting a request's work be its one working cue, keeping other requests' cues, in scope %s",
+  "lets history cover follow-ups in the same session in scope %s",
   (threadRootId) => {
     const f = fixture();
     const work = {
@@ -1221,11 +1243,19 @@ it.each([undefined, root])(
     expect(
       screen.getByRole("button", { name: /Show activity history/ }),
     ).toContainElement(dots()[0] as HTMLElement);
-    // The same agent's other request here has no presentation of its own.
+    // A follow-up in this session shares its running indicator. If the
+    // harness reports progress there, the old history yields to that step.
+    const next = { ...work, messageId: "follow-up", startedAt: 2 };
+    f.update([], { local: [work, next] });
+    expect(cue()).toBeNull();
+    expect(dots()).toHaveLength(1);
     f.update([], {
-      local: [work, { ...work, messageId: "follow-up", startedAt: 2 }],
+      local: [work, { ...next, step: { tool: "Read", target: "new.txt" } }],
     });
-    expect(cue()).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Reading new.txt" }),
+    ).toBeVisible();
+    expect(dots()).toHaveLength(1);
     f.update([], { local: [work] });
     expect(cue()).toBeNull();
     // Without mounted history, the conversation shows the work again.

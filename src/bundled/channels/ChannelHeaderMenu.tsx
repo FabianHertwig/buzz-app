@@ -23,6 +23,7 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { lifecycleNoun } from "./ChannelLifecycleDialog";
+import { ThreadTitlePresentationMenuItems } from "./ThreadTitlePresentationMenuItems";
 
 /** Entry points only: editors and the sidebar retain dialog and mutation ownership. */
 export function ChannelHeaderMenu({
@@ -126,6 +127,13 @@ export function ChannelHeaderMenu({
       {readAction.state?.pending && <MenuNote role="status">Saving…</MenuNote>}
       {readAction.state?.error && (
         <MenuNote role="alert">{readAction.state.error}</MenuNote>
+      )}
+      {channel && (
+        <ThreadTitlePresentationMenuItems
+          scope={session.scope}
+          channelId={channel.id}
+          separator
+        />
       )}
       {lifecycle}
     </MenuPopup>

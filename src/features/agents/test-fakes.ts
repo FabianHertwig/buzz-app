@@ -21,8 +21,8 @@ export function memoryStorage(): Storage & AgentStore {
 
 /** Agent storage files that programs share. Each program loads its own copy
  * once, as the app does at start, and then saves into them, adding a key
- * only where none is, as the native files do. A held program's saves wait
- * until it is released. */
+ * only where none is and saving onto a key only over what it expects, as the
+ * native files do. A held program's saves wait until it is released. */
 export function sharedFiles(initial: Record<string, string> = {}) {
   const disk = new Map(Object.entries(initial));
   const open = (hold?: Promise<void>) =>
@@ -43,6 +43,13 @@ export function sharedFiles(initial: Record<string, string> = {}) {
       async (key) => disk.get(key) ?? null,
       async (prefix) =>
         Object.fromEntries([...disk].filter(([key]) => key.startsWith(prefix))),
+      async (key, value, expected) => {
+        await hold;
+        const current = disk.get(key) ?? null;
+        if (current !== expected) return { status: "changed", current };
+        disk.set(key, value);
+        return { status: "saved" };
+      },
     );
   return { disk, open };
 }

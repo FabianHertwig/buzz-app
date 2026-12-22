@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef, useState } from "react";
+import { createRef, type RefObject, useState } from "react";
 import {
   afterEach,
   beforeEach,
@@ -29,6 +29,7 @@ import {
 import type { ComposerFormat, ComposerInputElement } from "./composer-dom";
 import { composerDOMFixture } from "./composer-testing";
 import { composerMarkdown } from "./composer-markdown";
+import { composerSchema, projectComposerDocument } from "./composer-document";
 import { EMOTICONS } from "./composer-emoticons";
 import {
   followupDraft,
@@ -47,6 +48,7 @@ import {
 } from "./selection-copy";
 import { profileKey, profileTarget } from "../profiles/target";
 import { scanMarkdown } from "../relay/message-content";
+import { ProfileMention } from "./ReferenceText";
 
 composerDOMFixture();
 afterEach(cleanup);
@@ -99,17 +101,23 @@ function mount(
     acceptRecipient?: EditableInputProps["acceptRecipient"];
     onPastedMentions?: EditableInputProps["onPastedMentions"];
     onEditLink?: EditableInputProps["onEditLink"];
+    keepsAgent?: EditableInputProps["keepsAgent"];
+    currentTeam?: EditableInputProps["currentTeam"];
   } = {},
 ) {
   const ref = createRef<ComposerInputElement>();
   let draft: MentionDraft = mentionDraft(initial);
   let formats: readonly ComposerFormat[] = [];
   const text = draft.text;
-  function Editor() {
+  function Editor({
+    inputRef,
+  }: {
+    inputRef: RefObject<ComposerInputElement | null>;
+  }) {
     const [value, setValue] = useState(draft);
     return (
       <EditableInput
-        ref={ref}
+        ref={inputRef}
         draft={value}
         value={value.text}
         disabled={false}
@@ -134,17 +142,21 @@ function mount(
           ? { acceptRecipient: options.acceptRecipient }
           : {})}
         {...(options.onEditLink ? { onEditLink: options.onEditLink } : {})}
+        keepsAgent={options.keepsAgent}
+        currentTeam={options.currentTeam}
         onFormatsChange={(active) => {
           formats = active;
         }}
-        onDraftChange={(next) => {
+        onDraftChange={(next, kept) => {
           draft = next;
+          keptAgents = kept;
           setValue(next);
         }}
       />
     );
   }
-  render(<Editor />, { reactStrictMode: true });
+  let keptAgents: true | undefined;
+  const rendered = render(<Editor inputRef={ref} />, { reactStrictMode: true });
   const input = ref.current;
   if (!input) throw new Error("Editor did not mount");
   act(() => {
@@ -159,11 +171,19 @@ function mount(
   });
   return {
     input,
+    unmount: rendered.unmount,
+    replaceInputRef() {
+      const next = createRef<ComposerInputElement>();
+      rendered.rerender(<Editor inputRef={next} />);
+      return next.current;
+    },
     user: userEvent.setup(),
     markdown: () => composerMarkdown(draft),
     draft: () => draft,
     /** The formats last reported to the toolbar. */
     formats: () => formats,
+    /** Whether the last change was a clear that kept the leading agents. */
+    keptAgents: () => keptAgents,
   };
 }
 
@@ -1235,7 +1255,7 @@ describe("pasting a bare URL over a selection", () => {
     );
   });
 
-  it("keeps bold and mention tokens inside the new link", () => {
+  it("keeps bold inside the new link", () => {
     const bold = selectNotes();
     act(() => {
       bold.input.setSelectionRange(10, 17);
@@ -1246,17 +1266,116 @@ describe("pasting a bare URL over a selection", () => {
     expect(bold.markdown()).toBe(
       `Check the [**release** notes](${url}) before Friday`,
     );
+  });
 
-    const h = mount("Check the ");
+  // A linked "@Honey" reads as a mention but opens the URL, so the link
+  // leaves out mentions at the selection's edges and never covers one.
+  it.each([
+    ["the mention alone", 4, 10, `Ask ${url} today`, false],
+    [
+      "a mention and the text after it",
+      4,
+      16,
+      `Ask @Honey [today](${url})`,
+      true,
+    ],
+    ["text, a mention and a space", 0, 11, `[Ask](${url}) @Honey today`, true],
+    ["the text after a mention", 11, 16, `Ask @Honey [today](${url})`, true],
+  ])(
+    "never links a mention when %s is selected",
+    (_name, from, to, expected, kept) => {
+      const h = mount("Ask ");
+      const honey = { pubkey: "a".repeat(64), name: "Honey" };
+      act(() => h.input.insertText("", honey));
+      act(() => h.input.insertText("today"));
+      expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+      act(() => h.input.setSelectionRange(from, to));
+      paste(h.input, url);
+      expect(h.markdown()).toBe(expected);
+      expect(h.draft().recipients).toEqual(
+        kept ? [{ ...honey, start: 4, end: 10 }] : [],
+      );
+    },
+  );
+
+  it("pastes text over a mention between words, and keeps Cmd+K off mentions", () => {
+    const h = mount("Ask ");
     const honey = { pubkey: "a".repeat(64), name: "Honey" };
     act(() => h.input.insertText("", honey));
-    act(() => h.input.insertText("notes before Friday"));
-    const recipients = h.draft().recipients;
-    expect(recipients).toEqual([{ ...honey, start: 10, end: 16 }]);
-    act(() => h.input.setSelectionRange(10, 22));
+    act(() => h.input.insertText("today"));
+    act(() => h.input.setSelectionRange(4, 10));
+    expect(h.input.editLink()).toBeNull();
+    act(() => h.input.setSelectionRange(0, 16));
+    expect(h.input.editLink()).toBeNull();
     paste(h.input, url);
-    expect(h.markdown()).toBe(`Check the [@Honey notes](${url}) before Friday`);
-    expect(h.draft().recipients).toEqual(recipients);
+    expect(h.markdown()).toBe(`${url} `);
+  });
+
+  it("removes, but never re-targets, an older link that covers a mention", () => {
+    const honey = { pubkey: "a".repeat(64), name: "Honey" };
+    const link = [{ type: "literal" }, { type: "link", attrs: { href: url } }];
+    const h = mount({
+      text: "Ask @Honey today",
+      recipients: [{ ...honey, start: 4, end: 10 }],
+      document: {
+        version: 1,
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: "Ask " },
+                {
+                  type: "token",
+                  attrs: { source: "@Honey", recipient: honey },
+                  marks: link,
+                },
+                { type: "text", text: " today", marks: link },
+              ],
+            },
+          ],
+        },
+      },
+    } as never);
+    expect(h.markdown()).toBe(`Ask [@Honey today](${url})`);
+    act(() => h.input.setSelectionRange(12, 12));
+    const edit = h.input.editLink();
+    expect(edit?.existing).toBe(true);
+    act(() =>
+      expect(edit?.save("@Honey today", "https://other.example/")).toBe(false),
+    );
+    act(() => expect(h.input.editLink()?.remove()).toBe(true));
+    expect(h.markdown()).toBe("Ask @Honey today");
+    expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+  });
+
+  it("keeps a mention typed inside a link out of the link", () => {
+    const h = mount("Ask today", { links: true });
+    act(() => h.input.setSelectionRange(0, 9));
+    act(() => h.input.editLink()?.save("Ask today", url));
+    act(() => h.input.setSelectionRange(4, 4));
+    const honey = { pubkey: "a".repeat(64), name: "Honey" };
+    act(() => h.input.insertText("", honey));
+    expect(h.markdown()).toBe(`[Ask ](${url})@Honey[ today](${url})`);
+    expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+
+    // A typed mention the host settles later splits the link the same way.
+    const typed = mount("Ask today", { links: true });
+    act(() => typed.input.setSelectionRange(0, 9));
+    act(() => typed.input.editLink()?.save("Ask today", url));
+    act(() => typed.input.setSelectionRange(4, 4));
+    act(() => typed.input.insertText("@Honey"));
+    act(() => typed.input.setSelectionRange(10, 10));
+    let id: string | false = false;
+    act(() => {
+      id = typed.input.insertPendingMention("Honey", { start: 4, end: 10 });
+    });
+    act(() =>
+      expect(typed.input.settlePendingMention(id as string, honey)).toBe(true),
+    );
+    expect(typed.markdown()).toBe(`[Ask ](${url})@Honey[ today](${url})`);
+    expect(typed.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
   });
 
   it("re-targets a fully selected link and splits a partially selected one", () => {
@@ -1342,11 +1461,19 @@ describe("pasting a bare URL over a selection", () => {
     expect(inline.markdown()).toBe(`Check the \`${url} \` before`);
   });
 
-  it("falls back to the limit check when the link would exceed maxLength", () => {
-    const h = mount("Check the release notes before Friday", { maxLength: 60 });
+  it("falls back to the URL and counts its full source when typing up to the limit", async () => {
+    const expected = `Check the ${url} before Friday`;
+    const h = mount("Check the release notes before Friday", {
+      maxLength: expected.length + 1,
+      links: true,
+    });
     act(() => h.input.setSelectionRange(10, 23));
     paste(h.input, url);
-    expect(h.markdown()).toBe(`Check the ${url} before Friday`);
+    expect(h.markdown()).toBe(expected);
+    expect(h.input.querySelector("[data-link]")).not.toBeNull();
+    act(() => h.input.setSelectionRange(expected.length, expected.length));
+    await h.user.keyboard("!?");
+    expect(h.markdown()).toBe(`${expected}!`);
   });
 
   it("keeps inserting a URL at a collapsed caret with the trailing space", () => {
@@ -1628,6 +1755,184 @@ it.each([
     expect(h.markdown()).toBe(wire);
   },
 );
+
+// Block toggles format every whole line a selection touches, and only the
+// caret's own line of a multi-line paragraph, then toggle off to the original
+// text. One undo restores the draft each time, and the selection stays put.
+const blockLines = {
+  bullet_list: (lines: string[]) => lines.map((line) => `- ${line}`),
+  ordered_list: (lines: string[]) => lines.map((l, i) => `${i + 1}. ${l}`),
+  blockquote: (lines: string[]) => lines.map((line) => `> ${line}`),
+  code_block: (lines: string[]) => ["```", ...lines, "```"],
+};
+it.each(
+  (Object.keys(blockLines) as (keyof typeof blockLines)[]).flatMap((format) =>
+    (
+      [
+        ["a caret", 12, 12, [1]],
+        ["part of one line", 11, 13, [1]],
+        ["lines from mid-word to mid-word", 3, 14, [0, 1]],
+        ["lines selected backward", 14, 3, [0, 1]],
+        ["up to the next line's start", 3, 19, [0, 1]],
+        ["every line", 0, 30, [0, 1, 2]],
+      ] as const
+    ).map(
+      ([shape, anchor, head, touched]) =>
+        [format, shape, anchor, head, touched] as const,
+    ),
+  ),
+)("toggles %s on whole lines from %s", (format, _, anchor, head, touched) => {
+  const text = "alpha one\nbeta two\ngamma three";
+  const lines = text.split("\n");
+  const h = mount(text);
+  const [start, end] = [Math.min(anchor, head), Math.max(anchor, head)];
+  const selected = text.slice(start, end).replace(/\n$/, "");
+  act(() => {
+    h.input.setSelectionRange(
+      start,
+      end,
+      anchor > head ? "backward" : "forward",
+    );
+    h.input.toggleFormat(format);
+  });
+  const first = touched[0],
+    last = touched.at(-1) ?? first;
+  const expected = [
+    lines.slice(0, first).join("\n"),
+    blockLines[format](lines.slice(first, last + 1)).join("\n"),
+    lines.slice(last + 1).join("\n"),
+  ].filter(Boolean);
+  expect(h.markdown()).toBe(expected.join("\n\n"));
+  const { selectionStart, selectionEnd } = h.input;
+  expect(h.input.value.slice(selectionStart ?? 0, selectionEnd ?? 0)).toBe(
+    selected,
+  );
+  const formatted = h.markdown();
+  act(() => h.input.toggleFormat(format));
+  expect(h.markdown()).toBe(text);
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe(formatted);
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe(text);
+});
+
+// A list or quote the selection reaches joins the new block instead of
+// nesting inside it, whichever end of the selection it is at.
+it.each([
+  ["bullet_list", [[8, "bullet_list"]], "- one\n- two\n- three"],
+  ["bullet_list", [[0, "bullet_list"]], "- one\n- two\n- three"],
+  ["bullet_list", [[8, "ordered_list"]], "- one\n- two\n- three"],
+  [
+    "ordered_list",
+    [
+      [0, "ordered_list"],
+      [8, "ordered_list"],
+    ],
+    "1. one\n2. two\n3. three",
+  ],
+  ["blockquote", [[8, "blockquote"]], "> one\n> two\n> three"],
+] as const)(
+  "joins existing blocks when toggling %s over %j",
+  (format, existing, joined) => {
+    const h = mount("one\ntwo\nthree");
+    for (const [caret, block] of existing)
+      act(() => {
+        h.input.setSelectionRange(caret, caret);
+        h.input.toggleFormat(block);
+      });
+    const before = h.markdown();
+    act(() => {
+      h.input.setSelectionRange(1, 10);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe(joined);
+    act(() => h.input.undo(false));
+    expect(h.markdown()).toBe(before);
+    act(() => {
+      h.input.undo(true);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe("one\ntwo\nthree");
+  },
+);
+
+it("never lists only part of a selection holding a quote", () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 0);
+    h.input.toggleFormat("bullet_list");
+    h.input.setSelectionRange(4, 4);
+    h.input.toggleFormat("blockquote");
+  });
+  const before = h.markdown();
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("ordered_list");
+  });
+  expect(h.markdown()).toBe(before);
+});
+
+it("unquotes only the touched lines of a multi-line quote", () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("blockquote");
+    h.input.setSelectionRange(5, 6);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("> one\n\ntwo\n\n> three");
+  act(() => h.input.undo(false));
+  expect(h.markdown()).toBe("> one\n> two\n> three");
+  act(() => {
+    h.input.setSelectionRange(0, 0);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("one\n\n> two\n> three");
+});
+
+// A selection ending at the start of the line after a block, as Shift+Down
+// leaves it, selects only the block's lines, so the toolbar shows the block's
+// format and the toggle turns it off.
+it.each([
+  ["bullet_list", "- one\n- two\n\nthree"],
+  ["ordered_list", "1. one\n2. two\n\nthree"],
+  ["blockquote", "> one\n> two\n\nthree"],
+  ["code_block", "```\none\ntwo\n```\n\nthree"],
+] as const)(
+  "turns %s off over its lines up to the next line's start",
+  (format, formatted) => {
+    const h = mount("one\ntwo\nthree");
+    act(() => {
+      h.input.setSelectionRange(0, 7);
+      h.input.toggleFormat(format);
+    });
+    expect(h.markdown()).toBe(formatted);
+    act(() => h.input.setSelectionRange(0, h.input.value.indexOf("three")));
+    expect(h.formats()).toContain(format);
+    act(() => h.input.toggleFormat(format));
+    expect(h.markdown()).toBe("one\ntwo\nthree");
+  },
+);
+
+it("quotes or lists a list item's whole line and lists typed lines whole", async () => {
+  const h = mount("one\ntwo\nthree");
+  act(() => {
+    h.input.setSelectionRange(0, 13);
+    h.input.toggleFormat("bullet_list");
+    h.input.setSelectionRange(5, 6);
+    h.input.toggleFormat("blockquote");
+  });
+  expect(h.markdown()).toBe("- one\n\n> two\n\n- three");
+  const typed = mount();
+  await typed.user.keyboard(
+    "alpha{Shift>}{Enter}{/Shift}beta{Shift>}{Enter}{/Shift}gamma",
+  );
+  act(() => {
+    typed.input.setSelectionRange(2, 8);
+    typed.input.toggleFormat("ordered_list");
+  });
+  expect(typed.markdown()).toBe("1. alpha\n2. beta\n\ngamma");
+});
 
 it("switches an existing list in place, including a nested list's first item", async () => {
   const h = mount("one\ntwo\nthree");
@@ -2112,6 +2417,23 @@ it("starts an ordered list at the typed number and continues it with Shift+Enter
   act(() => h.input.reset(saved));
   expect(h.input.querySelector(":scope > ol")).toHaveAttribute("start", "3");
   expect(h.markdown()).toBe("3. third\n4. fourth\n\noutside");
+});
+
+it("takes an item out of its list with Backspace at its start instead of merging it into the item above", async () => {
+  for (const marker of ["- ", "1. "]) {
+    const h = mount();
+    await h.user.keyboard(`${marker}first{Shift>}{Enter}{/Shift}{Backspace}`);
+    expect(h.input.querySelectorAll("li")).toHaveLength(1);
+    expect(h.input.querySelector(":scope > p")).not.toBeNull();
+    await h.user.keyboard("outside");
+    expect(h.input.querySelector(":scope > p")).toHaveTextContent("outside");
+    expect(h.markdown()).toBe(`${marker}first\n\noutside`);
+  }
+  // A nested item moves out one level, to its parent list.
+  const nested = mount();
+  await nested.user.keyboard("- first{Shift>}{Enter}{/Shift}{Tab}{Backspace}");
+  expect(nested.input.querySelector("ul ul")).toBeNull();
+  expect(nested.input.querySelectorAll(":scope > ul > li")).toHaveLength(2);
 });
 
 it("opens a list from a marker typed on the second line, after the first line's paragraph", async () => {
@@ -3809,6 +4131,57 @@ it("holds a settle that lands during a composition until the composition ends", 
   expect(h.draft().recipients).toEqual([{ ...example, start: 3, end: 17 }]);
   expect(pendingChip(h)).toBeNull();
 });
+it("rejects pending edits when it releases a focused editor", async () => {
+  const h = mount("@example");
+  let id = "";
+  act(() => {
+    id = h.input.insertPendingMention("example", { start: 0, end: 8 }) || "";
+  });
+  expect(id).toBeTruthy();
+  fireEvent.compositionStart(h.input);
+  const held = h.input.settlePendingMention(id, example);
+  expect(held).toBeInstanceOf(Promise);
+  h.unmount();
+  expect(h.input).not.toBeInTheDocument();
+  expect(h.input).toHaveAttribute("contenteditable", "true");
+  expect(h.input.settlePendingMention(id, example)).toBe(false);
+  await expect(held).resolves.toBe(false);
+  expect(h.input).not.toHaveAttribute("contenteditable");
+  expect(h.draft().recipients).toEqual([]);
+});
+
+it("keeps the replacement editor editable when it reuses the same node", async () => {
+  const h = mount("@example");
+  let id = "";
+  act(() => {
+    id = h.input.insertPendingMention("example", { start: 0, end: 8 }) || "";
+  });
+  expect(id).toBeTruthy();
+  fireEvent.compositionStart(h.input);
+  const held = h.input.settlePendingMention(id, example);
+  expect(held).toBeInstanceOf(Promise);
+  const replacement = h.replaceInputRef();
+  expect(replacement).toBe(h.input);
+  await expect(held).resolves.toBe(false);
+  expect(h.input.settlePendingMention(id, example)).toBe(false);
+  expect(h.input).toHaveValue("@example ");
+  act(() => {
+    h.input.focus();
+    h.input.setSelectionRange(h.input.value.length, h.input.value.length);
+  });
+  await h.user.type(h.input, "@example", { skipClick: true });
+  act(() => {
+    const fresh = h.input.insertPendingMention("example", {
+      start: 9,
+      end: 17,
+    });
+    if (!fresh)
+      throw new Error("The replacement editor did not accept a mention");
+    expect(h.input.settlePendingMention(fresh, example)).toBe(true);
+  });
+  expect(h.input).toHaveValue("@example @Example Agent ");
+});
+
 it("applies a held settle after the composition's final text has been read", async () => {
   const h = mount("hi @example");
   let id = "";
@@ -4977,12 +5350,58 @@ it("pastes this app's HTML as identity Markdown and other HTML as its text/plain
   );
 });
 
+it("keeps a selection inside a pasted link when the paste's chips render", async () => {
+  const h = mount("", { links: true, onPasteTooLong: vi.fn() });
+  const text = `${"a".repeat(1000)} https://example.com/one https://example.com/two `;
+  paste(h.input, text);
+  const start = text.indexOf("example.com/one");
+  act(() => h.input.setSelectionRange(start, start + "example.com".length));
+  expect(h.input.querySelector("[data-source]")).toBeNull();
+  await waitFor(() =>
+    expect(h.input.querySelector("[data-source]")).not.toBeNull(),
+  );
+  await h.user.keyboard("X");
+  expect(h.markdown()).toBe(text.replace("example.com", "X"));
+  expect(
+    [...h.input.querySelectorAll("[data-source]")].map((chip) =>
+      chip.getAttribute("data-source"),
+    ),
+  ).toEqual(["https://example.com/two"]);
+});
+
+it("returns a partly selected mention to its chip when its code block is turned off", () => {
+  const h = mount({
+    text: "Ask @Mic now",
+    recipients: [{ pubkey: mic, name: "Mic", start: 4, end: 8 }],
+  });
+  act(() => h.input.toggleFormat("code_block"));
+  expect(h.input.querySelector("[data-mention]")).toBeNull();
+  act(() => h.input.setSelectionRange(5, 7));
+  act(() => h.input.toggleFormat("code_block"));
+  expect(h.input.querySelector("[data-mention]")).toHaveTextContent("@Mic");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: mic }]);
+});
+
+it("promotes an encoded identity link in a long paste", () => {
+  const h = mount("", {
+    links: true,
+    acceptRecipient: (pubkey) => ({ pubkey, name: "Mic Current" }),
+    onPasteTooLong: vi.fn(),
+  });
+  const text = "a".repeat(1000);
+  paste(h.input, `${text} ${micLink.replace("nostr:", "&#110;ostr:")} `);
+  expect(h.markdown()).toBe(`${text} @Mic Current `);
+  expect(h.draft().recipients).toMatchObject([{ pubkey: mic }]);
+});
+
 it("promotes pasted identity links the host accepts and keeps the rest as display chips", () => {
   const accept = vi.fn((pubkey: string) =>
     pubkey === mic ? { pubkey, name: "Mic Current" } : null,
   );
   const h = mount("", { links: true, acceptRecipient: accept });
-  paste(h.input, `Ping ${micLink}, ${honeyLink} and @Mic `);
+  // Markdown character references can spell the locator's scheme too.
+  const encoded = micLink.replace("nostr:", "&#110;ostr:");
+  paste(h.input, `Ping ${encoded}, ${honeyLink} and @Mic `);
   const promoted = `Ping @Mic Current, ${honeyLink} and @Mic `;
   expect(h.markdown()).toBe(promoted);
   expect(h.draft().recipients).toEqual([
@@ -5072,6 +5491,149 @@ it("falls back to plain text when external HTML has no supported link", () => {
   const h = mount();
   paste(h.input, "original text", '<a href="/relative">different text</a>');
   expect(h.markdown()).toBe("original text");
+});
+
+it("pastes an external table as a GFM table, and as copied text in code", () => {
+  const html =
+    "<table><tr><th>Run</th><th>Time</th></tr><tr><td><b>Fast</b></td><td>2:30</td></tr></table>";
+  const plain = "Run\tTime\nFast\t2:30";
+  const h = mount();
+  paste(h.input, plain, html);
+  expect(h.markdown()).toBe(
+    "| **Run** | **Time** |\n| --- | --- |\n| **Fast** | 2:30 |",
+  );
+  const code = mount();
+  act(() => code.input.toggleFormat("code_block"));
+  paste(code.input, plain, html);
+  expect(code.markdown()).toBe(`\`\`\`\n${plain}\n\`\`\``);
+});
+
+it("pastes an external table as its own block beside text, without the caret's marks", async () => {
+  const html =
+    "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
+  const plain = "A\tB\n1\t2";
+  const table = "| **A** | **B** |\n| --- | --- |\n| 1 | 2 |";
+  const h = mount("Results: after");
+  act(() => h.input.setSelectionRange(9, 9));
+  paste(h.input, plain, html);
+  expect(h.markdown()).toBe(`Results: \n\n${table}\n\nafter`);
+  for (const format of ["code", "bold", "italic", "strike"] as const) {
+    const marked = mount();
+    act(() => marked.input.toggleFormat(format));
+    paste(marked.input, plain, html);
+    expect(marked.markdown()).toBe(table);
+  }
+  const inside = mount("Results after");
+  act(() => {
+    inside.input.setSelectionRange(0, 13);
+    inside.input.toggleFormat("code");
+    inside.input.setSelectionRange(8, 8);
+  });
+  paste(inside.input, plain, html);
+  expect(inside.markdown()).toBe(`\`Results \`\n\n${table}\n\n\`after\``);
+  const replaced = mount("Results now after");
+  act(() => {
+    replaced.input.setSelectionRange(0, 17);
+    replaced.input.toggleFormat("code");
+    replaced.input.setSelectionRange(8, 11);
+  });
+  paste(replaced.input, plain, html);
+  expect(replaced.markdown()).toBe(`\`Results \`\n\n${table}\n\n\` after\``);
+});
+
+it("gives the caret back its marks when an unmarked table paste is declined", () => {
+  const html =
+    "<table><tr><td>A</td><td>B</td></tr><tr><td>1</td><td>2</td></tr></table>";
+  const h = mount("", { maxLength: 20 });
+  act(() => h.input.toggleFormat("bold"));
+  paste(h.input, "A\tB\n1\t2", html);
+  expect(h.markdown()).toBe("**A\tB\n1\t2**");
+});
+
+it("pastes a table cell whose handles differ from its copied text as that text, with its recipients", () => {
+  const table = (cell: string) =>
+    `<table><tr><td>Owner</td><td>Task</td></tr><tr><td>${cell}</td><td>Ship</td></tr></table>`;
+  const converted = (cell: string) =>
+    `| **Owner** | **Task** |\n| --- | --- |\n| ${cell} | Ship |`;
+  const onPastedMentions = vi.fn();
+  const h = mount("", { onPastedMentions });
+  paste(h.input, "Owner\tTask\n@ Robin\tShip", table("@Robin"));
+  expect(h.markdown()).toBe(converted("@ Robin"));
+  expect(h.draft().pending).toBeUndefined();
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // A cell's line break leaves no per-cell field, so the whole table is checked.
+  const multiline = mount("", { onPastedMentions });
+  const spread = "Owner\tTask\n@ Robin\tShip\nsoon";
+  paste(
+    multiline.input,
+    spread,
+    "<table><tr><td>Owner</td><td>Task</td></tr><tr><td>@Robin</td><td>Ship<br>soon</td></tr></table>",
+  );
+  expect(multiline.markdown()).toBe(spread);
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // Literal quotes keep the handle from mentioning anyone, as copied.
+  const quoted = mount("", { onPastedMentions });
+  paste(quoted.input, 'Owner\tTask\n"@Robin"\tShip', table('"@Robin"'));
+  expect(quoted.markdown()).toBe(converted('"@Robin"'));
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // Nor when the cells can't be matched, so the plain paste is kept.
+  const spanning = mount("", { onPastedMentions });
+  const across = 'Owner\tTask\n"@Robin\tShip"';
+  paste(
+    spanning.input,
+    across,
+    '<table><tr><td>Owner</td><td>Task</td></tr><tr><td>"@Robin</td><td>Ship"</td></tr></table>',
+  );
+  expect(spanning.markdown()).toBe(across);
+  const hidden = mount("", { onPastedMentions });
+  const shown = 'Owner\tTask\n"@Robin"\tShip';
+  paste(hidden.input, shown, table('"@Robin"<span class="sr-only">x</span>'));
+  expect(hidden.markdown()).toBe(shown);
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // A handle in code or a quote mentions no one, so it can't vouch for one.
+  const coded = mount("", { onPastedMentions });
+  const inCode = '`Ask @Robin`\tTask\n"@Robin\tShip"';
+  paste(
+    coded.input,
+    inCode,
+    '<table><tr><td>`Ask @Robin`</td><td>Task</td></tr><tr><td>"@Robin</td><td>Ship"</td></tr></table>',
+  );
+  expect(coded.markdown()).toBe(inCode);
+  const quote = mount("", { onPastedMentions });
+  const inQuote = "Owner\tTask\n> @Robin\tShip";
+  paste(
+    quote.input,
+    inQuote,
+    table('&gt; @Robin<span class="sr-only">x</span>'),
+  );
+  expect(quote.markdown()).toBe(inQuote);
+  expect(onPastedMentions).not.toHaveBeenCalled();
+  // Bold splitting @Robinson must not offer @Robin for it.
+  const chips = vi.fn();
+  const split = mount("", { onPastedMentions: chips });
+  paste(
+    split.input,
+    "Owner\tTask\n@Robinson @Robin\tShip",
+    table("@Robin<b>son</b> <b>@Robin</b>"),
+  );
+  expect(split.markdown()).toBe(converted("@Robinson @Robin"));
+  expect(chips.mock.calls.flat(2)).toEqual([
+    expect.objectContaining({ name: "Robinson" }),
+    expect.objectContaining({ name: "Robin" }),
+  ]);
+  // Italics would write `_Ask @Robin_` and offer `Robin_` for the first name.
+  const italic = vi.fn();
+  const asked = mount("", { onPastedMentions: italic });
+  paste(
+    asked.input,
+    "Owner\tTask\nAsk @Robin and @Robin_\tShip",
+    table("<em>Ask @Robin</em> and <b>@Robin_</b>"),
+  );
+  expect(asked.markdown()).toBe(converted("Ask @Robin and @Robin_"));
+  expect(italic.mock.calls.flat(2)).toEqual([
+    expect.objectContaining({ name: "Robin" }),
+    expect.objectContaining({ name: "Robin_" }),
+  ]);
 });
 
 it("keeps external linked text literal in code blocks and enforces the paste limit", () => {
@@ -5453,6 +6015,74 @@ it("leaves duplicate mentions and their positions unchanged for the same recipie
   expect(h.draft().recipients).toHaveLength(3);
 });
 
+it("removes every mention of a recipient from the draft as one undo step", () => {
+  const first = { pubkey: "a".repeat(64), name: "Honey" };
+  const second = { pubkey: "b".repeat(64), name: "Mary Jane" };
+  const text = "ask @Honey about @Mary Jane and @Honey";
+  const h = mount({
+    text,
+    recipients: [
+      { ...first, start: 4, end: 10 },
+      { ...second, start: 17, end: 27 },
+      { ...first, start: 32, end: 38 },
+    ],
+  });
+  act(() => h.input.removeRecipient(first.pubkey));
+  expect(h.input).toHaveValue("ask about @Mary Jane and ");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: second.pubkey }]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue(text);
+  expect(h.draft().recipients).toHaveLength(3);
+});
+
+it("keeps typing right after a removed mention out of the removal's undo step", async () => {
+  const first = { pubkey: "a".repeat(64), name: "Honey" };
+  const h = mount({
+    text: "@Honey ",
+    recipients: [{ ...first, start: 0, end: 6 }],
+  });
+  // History joins edits less than 500ms apart; hold the clock still.
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    act(() => h.input.removeRecipient(first.pubkey));
+    expect(h.input).toHaveValue("");
+    act(() => h.input.focus());
+    await h.user.keyboard("hi");
+    expect(h.input).toHaveValue("hi");
+  } finally {
+    now.mockRestore();
+  }
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("");
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("@Honey ");
+});
+
+it("keeps typing right after replaced recipients out of the replacement's undo step", async () => {
+  const bea = { pubkey: "b".repeat(64), name: "Bea" };
+  const h = mount({
+    text: "Ask @Bea ",
+    recipients: [{ ...bea, start: 4, end: 8 }],
+  });
+  // History joins edits less than 500ms apart; hold the clock still.
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    act(() => expect(h.input.replaceRecipients([])).toBe(true));
+    expect(h.input).toHaveValue("Ask ");
+    act(() => h.input.focus());
+    await h.user.keyboard("x");
+    expect(h.input).toHaveValue("Ask x");
+  } finally {
+    now.mockRestore();
+  }
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask ");
+  expect(h.draft().recipients).toEqual([]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("Ask @Bea ");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: bea.pubkey }]);
+});
+
 it("keeps retained recipients in place while adding and removing others", () => {
   const first = { pubkey: "a".repeat(64), name: "Honey" };
   const second = { pubkey: "b".repeat(64), name: "Mary Jane" };
@@ -5548,6 +6178,17 @@ describe("oversized paste feedback", () => {
     pasteRaw(h.input, "xx", "<p>x</p>");
     expect(onPasteTooLong).toHaveBeenCalledOnce();
     expect(h.markdown()).toBe("keep");
+  });
+
+  it("counts an escape added to an untouched pasted paragraph when editing the one before it", async () => {
+    const h = mount("", { maxLength: 12 });
+    paste(h.input, "", copyHtml("<p></p><p>    a*b<em>d</em></p>"));
+    expect(h.markdown()).toBe("\n    a*b*d*");
+    // The indented line is code until it continues a paragraph. Adding x
+    // would send x plus the extra backslash before the authored asterisk.
+    act(() => h.input.setSelectionRange(0, 0));
+    await h.user.keyboard("x");
+    expect(h.markdown()).toBe("\n    a*b*d*");
   });
 
   it("uses serialized length for copied blocks and falls back to plain when only recovered links exceed maxLength", () => {
@@ -5720,6 +6361,66 @@ describe("pasting while this device opts out of conversion", () => {
     paste(target.input, copied.text ?? "", copied.html);
     expect(target.draft().recipients).toMatchObject([{ pubkey: mic }]);
     expect(target.markdown()).toBe(h.markdown());
+    // A quiet name's source is a plain handle, so its copy keeps the chip
+    // instead of pasting a handle the paste would turn into a recipient.
+    const quiet = mount(
+      projectComposerDocument(
+        composerSchema.nodes.doc.create(
+          null,
+          composerSchema.nodes.paragraph.create(null, [
+            composerSchema.text("Ask "),
+            composerSchema.nodes.token.create({
+              source: "@Mic Fixture",
+              reference: { pubkey: mic, name: "Mic Fixture", quiet: true },
+            }),
+          ]),
+        ),
+      ).draft,
+    );
+    act(() => quiet.input.setSelectionRange(0, quiet.input.value.length));
+    const named = clipboard(quiet.input, "copy");
+    const pasted = mount("", {
+      links: true,
+      acceptRecipient: accept,
+      onPastedMentions: vi.fn(),
+    });
+    paste(pasted.input, named.text ?? "", named.html);
+    expect(pasted.draft()).toMatchObject({
+      text: "Ask @Mic Fixture",
+      recipients: [],
+      quiet: [{ pubkey: mic, start: 4, end: 16 }],
+    });
+    // So does a name a sent message only referenced, copied from the
+    // timeline as it draws that name.
+    const sent = render(
+      <p>
+        Ask{" "}
+        <ProfileMention
+          text="@Mic Fixture"
+          target={`${profileTarget(mic)}`}
+          reference
+          profiles={new Map()}
+          agents={[]}
+          viewer={undefined}
+          resolveName={(_key, fallback) => fallback}
+        />
+      </p>,
+    ).container;
+    const fromTimeline = mount("", {
+      links: true,
+      acceptRecipient: accept,
+      onPastedMentions: vi.fn(),
+    });
+    paste(
+      fromTimeline.input,
+      serializeNode(sent, "text"),
+      `<div data-buzz-copy="timeline">${serializeNode(sent, "html")}</div>`,
+    );
+    expect(fromTimeline.draft()).toMatchObject({
+      text: "Ask @Mic Fixture",
+      recipients: [],
+      quiet: [{ pubkey: mic, start: 4, end: 16 }],
+    });
   });
 
   it("keeps handles copied from code or a quote literal, even mid-line", () => {
@@ -5797,5 +6498,516 @@ describe("pasting while this device opts out of conversion", () => {
     paste(h.input, "https://example.com/spec");
     expect(h.input.querySelector("a")).toBeNull();
     expect(h.markdown()).toBe("read https://example.com/spec ");
+  });
+});
+
+describe("clearing a draft that starts with agents", () => {
+  const mic = { pubkey: "a".repeat(64), name: "Mic" };
+  const ada = { pubkey: "b".repeat(64), name: "Ada" };
+  const bob = { pubkey: "c".repeat(64), name: "Bob" };
+  const agents = new Set([mic.pubkey, ada.pubkey]);
+  const keepsAgent = (pubkey: string) => agents.has(pubkey);
+  /** `@Mic @Ada ` then `rest`, which may name Bob, a person. */
+  const tagged = (rest: string, people = [mic, ada]) => {
+    const draft = followupDraft(people);
+    const text = `${draft.text}${rest}`;
+    const at = text.indexOf("@Bob");
+    return mentionDraft({
+      text,
+      recipients: [
+        ...draft.recipients,
+        ...(at >= 0 ? [{ ...bob, start: at, end: at + 4 }] : []),
+      ],
+    });
+  };
+  const names = (draft: MentionDraft) =>
+    draft.recipients.map((person) => person.name);
+
+  it("keeps every agent at the start, with the caret after them, and one undo restores the draft", async () => {
+    const h = mount(tagged("hello @Bob"), { keepsAgent });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input).toHaveValue("@Mic @Ada ");
+    expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+    expect(h.keptAgents()).toBe(true);
+    await h.user.keyboard("next");
+    expect(h.markdown()).toMatch(/ next$/);
+    expect(h.input).toHaveValue("@Mic @Ada next");
+    act(() => h.input.undo(false));
+    act(() => h.input.undo(false));
+    expect(h.input).toHaveValue("@Mic @Ada hello @Bob");
+    expect(names(h.draft())).toEqual(["Mic", "Ada", "Bob"]);
+    expect(h.keptAgents()).toBeUndefined();
+  });
+
+  it("clears everything when the draft starts with text or a person", async () => {
+    for (const draft of [
+      mentionDraft({
+        text: "hi @Mic",
+        recipients: [{ ...mic, start: 3, end: 7 }],
+      }),
+      tagged("", [bob, mic]),
+    ]) {
+      const h = mount(draft, { keepsAgent });
+      await h.user.keyboard("{Control>}a{/Control}{Delete}");
+      expect(h.input).toHaveValue("");
+      cleanup();
+    }
+  });
+
+  it("removes the agents too when they are all the draft holds", async () => {
+    const h = mount(tagged(""), { keepsAgent });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input).toHaveValue("");
+  });
+
+  it("keeps an agent out of the list, quote or code block a clear removes", async () => {
+    for (const format of ["bullet_list", "blockquote", "code_block"] as const) {
+      const h = mount(tagged("item"), { keepsAgent });
+      act(() => h.input.toggleFormat(format));
+      expect(h.input.querySelector("ul, blockquote, pre")).not.toBeNull();
+      expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+      await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+      expect(h.input.querySelector("ul, blockquote, pre")).toBeNull();
+      expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+      expect(h.input).toHaveValue("@Mic @Ada ");
+      // Typing over the same selection edits inside the block instead.
+      act(() => h.input.undo(false));
+      await h.user.keyboard("{Control>}a{/Control}x");
+      expect(h.input.querySelector("ul, blockquote, pre")).not.toBeNull();
+      expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+      cleanup();
+    }
+  });
+
+  it("follows a selection that covers the draft, from Shift or a delete without a key", () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    act(() => h.input.setSelectionRange(0, h.input.value.length, "forward"));
+    act(() => {
+      fireEvent(
+        h.input,
+        new InputEvent("beforeinput", {
+          bubbles: true,
+          cancelable: true,
+          inputType: "deleteContentBackward",
+        }),
+      );
+    });
+    expect(h.input).toHaveValue("@Mic @Ada ");
+  });
+
+  it("shows as selected, and copies, only what a delete would remove", async () => {
+    const h = mount(tagged("hello @Bob"), { keepsAgent });
+    const selected = () =>
+      [...h.input.querySelectorAll("[data-editor-selected]")].map(
+        (chip) => chip.textContent,
+      );
+    await h.user.keyboard("{Control>}a{/Control}");
+    expect(selected()).toEqual([expect.stringContaining("Bob")]);
+    expect(clipboard(h.input, "copy").text).toBe("hello @Bob");
+    // With only agents left, a delete removes them, so they show as selected.
+    await h.user.keyboard("{Backspace}{Control>}a{/Control}");
+    expect(selected()).toHaveLength(2);
+    await h.user.keyboard("x");
+    expect(h.input).toHaveValue("x");
+  });
+
+  it("cuts only what follows the agents", () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    act(() => h.input.setSelectionRange(0, h.input.value.length));
+    expect(clipboard(h.input, "cut").text).toBe("hello");
+    expect(h.input).toHaveValue("@Mic @Ada ");
+  });
+
+  it("puts typed text after the agents, with one undo for both", async () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    await h.user.keyboard("{Control>}a{/Control}x");
+    expect(h.input).toHaveValue("@Mic @Ada x");
+    expect(h.input.selectionStart).toBe(h.input.value.length);
+    act(() => h.input.undo(false));
+    expect(h.input).toHaveValue("@Mic @Ada hello");
+  });
+
+  it("pastes after the agents, keeping a pasted name that may be someone else's", () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    act(() => h.input.setSelectionRange(0, h.input.value.length));
+    paste(h.input, "@Mic Two please");
+    expect(h.input).toHaveValue("@Mic @Ada @Mic Two please");
+    expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+  });
+
+  it.each([
+    ["a comma", ", hello"],
+    ["a list", "{Shift>}{Enter}{/Shift}- hello"],
+  ])(
+    "keeps the tag when %s right after it is replaced",
+    async (_kind, rest) => {
+      const h = mount(
+        mentionDraft({
+          text: "@Mic",
+          recipients: [{ ...mic, start: 0, end: 4 }],
+        }),
+        { keepsAgent },
+      );
+      act(() => h.input.setSelectionRange(4, 4));
+      await h.user.keyboard(rest);
+      const before = h.input.value;
+      await h.user.keyboard("{Control>}a{/Control}next");
+      expect(h.input).toHaveValue("@Mic next");
+      expect(names(h.draft())).toEqual(["Mic"]);
+      act(() => h.input.undo(false));
+      expect(h.input).toHaveValue(before);
+      await h.user.keyboard("{Control>}a{/Control}");
+      paste(h.input, "pasted");
+      expect(h.input).toHaveValue("@Mic pasted");
+      expect(names(h.draft())).toEqual(["Mic"]);
+      act(() => h.input.undo(false));
+      // Punctuation ends a tag by itself.
+      await h.user.keyboard("{Control>}a{/Control}, hi");
+      expect(h.input).toHaveValue("@Mic, hi");
+      await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+      expect(h.input).toHaveValue("@Mic ");
+      expect(h.keptAgents()).toBe(true);
+    },
+  );
+
+  it.each([
+    [
+      "every kept agent",
+      "@Mic @Ada hello",
+      "@Mic @Ada do this",
+      "@Mic @Ada do this",
+    ],
+    ["one with no space after it", "@Mic, hello", "@Mic two", "@Mic two"],
+  ])(
+    "tags %s once when a paste repeats it",
+    async (_kind, text, copied, left) => {
+      const people = [mic, ada].filter(({ name }) => text.includes(`@${name}`));
+      const drafted = (value: string) =>
+        mentionDraft({
+          text: value,
+          recipients: people.map((person) => {
+            const start = value.indexOf(`@${person.name}`);
+            return { ...person, start, end: start + person.name.length + 1 };
+          }),
+        });
+      const from = mount(drafted(copied));
+      act(() => from.input.setSelectionRange(0, from.input.value.length));
+      const { text: plain = "", html } = clipboard(from.input, "copy");
+      cleanup();
+      const h = mount(drafted(text), {
+        keepsAgent,
+        links: true,
+        acceptRecipient: (pubkey) =>
+          people.find((person) => person.pubkey === pubkey) ?? null,
+      });
+      await h.user.keyboard("{Control>}a{/Control}");
+      paste(h.input, plain, html);
+      expect(h.input).toHaveValue(left);
+      await h.user.keyboard("!");
+      expect(names(h.draft())).toEqual(people.map(({ name }) => name));
+    },
+  );
+
+  it("formats and breaks lines only after the agents", async () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    await h.user.keyboard("{Control>}a{/Control}");
+    act(() => h.input.toggleFormat("code"));
+    expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+    expect(h.input.querySelector("code")).toHaveTextContent(/^hello$/);
+    await h.user.keyboard("{Control>}a{/Control}{Shift>}{Enter}{/Shift}");
+    expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+    await h.user.keyboard("x");
+    expect(h.input).toHaveValue("@Mic @Ada \nx");
+  });
+
+  it("keeps the agents when a key follows a drag's release at once", () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    fireEvent.pointerDown(h.input);
+    act(() => h.input.setSelectionRange(0, h.input.value.length, "backward"));
+    expect(h.input.selectionStart).toBe(0);
+    fireEvent.pointerUp(h.input);
+    fireEvent.keyDown(h.input, { key: "Backspace" });
+    expect(h.input).toHaveValue("@Mic @Ada ");
+  });
+
+  it("restores each clear on redo, and not an edit that reads the same", async () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    // Clear to both, remove Ada, then clear to Mic alone.
+    await h.user.keyboard(
+      "{Control>}a{/Control}{Backspace}{Backspace}two{Control>}a{/Control}{Backspace}",
+    );
+    expect(h.input).toHaveValue("@Mic ");
+    while (h.input.value !== "@Mic @Ada hello") act(() => h.input.undo(false));
+    act(() => h.input.undo(true));
+    expect(h.input).toHaveValue("@Mic @Ada ");
+    expect(h.keptAgents()).toBe(true);
+    await h.user.keyboard("{Backspace}");
+    expect(h.input).toHaveValue("@Mic ");
+    cleanup();
+    // Undo past a clear to the draft it was typed after, which reads the same.
+    const typed = mount(tagged(""), { keepsAgent });
+    act(() => typed.input.setSelectionRange(10, 10));
+    await typed.user.keyboard("hi{Control>}a{/Control}{Backspace}");
+    act(() => typed.input.undo(false));
+    act(() => typed.input.undo(false));
+    expect(typed.input).toHaveValue("@Mic @Ada ");
+    expect(typed.keptAgents()).toBeUndefined();
+  });
+
+  it("leaves the quote when a chip is removed over the selection", async () => {
+    const h = mount(tagged("@Bob"), { keepsAgent });
+    act(() => h.input.toggleFormat("blockquote"));
+    await h.user.keyboard("{Control>}a{/Control}");
+    act(() => h.input.removeRecipient(bob.pubkey));
+    expect(names(h.draft())).toEqual(["Mic", "Ada"]);
+    expect(h.input.querySelector("blockquote")).not.toBeNull();
+    expect(h.keptAgents()).toBeUndefined();
+  });
+
+  it("removes one kept agent per Backspace after a clear, and two presses otherwise", async () => {
+    const h = mount(tagged("hello"), { keepsAgent });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}{Backspace}");
+    expect(h.input).toHaveValue("@Mic ");
+    await h.user.keyboard("{Backspace}");
+    expect(h.input).toHaveValue("");
+    cleanup();
+    const sent = mount(tagged(""), { keepsAgent });
+    await sent.user.keyboard("{Backspace}");
+    expect(sent.input).toHaveValue("@Mic @Ada");
+  });
+});
+
+describe("team chips", () => {
+  const mic = { pubkey: "a".repeat(64), name: "Mic", explicit: true as const };
+  const ada = { pubkey: "b".repeat(64), name: "Ada", explicit: true as const };
+  const crew = { name: "Crew", members: [mic, ada] };
+  const teamed = (draft: MentionDraft) =>
+    draft.recipients.map(({ name, team, start, end }) => ({
+      name,
+      team,
+      start,
+      end,
+    }));
+  const whole = [
+    { name: "Mic", team: "Crew", start: 0, end: 5 },
+    { name: "Ada", team: "Crew", start: 0, end: 5 },
+  ];
+
+  it("inserts one chip that tags every member, and its X removes the whole team", () => {
+    const h = mount();
+    act(() => {
+      h.input.insertText("", crew);
+      h.input.insertText("hi");
+    });
+    expect(h.input).toHaveValue("@Crew hi");
+    expect(teamed(h.draft())).toEqual(whole);
+    act(() => h.input.removeTeam(0));
+    expect(h.draft().recipients).toEqual([]);
+    expect(h.input.value).not.toContain("@Crew");
+  });
+
+  it("sends a member who shares a name with someone else by key, as single mentions do", () => {
+    const h = mount();
+    const otherMic = { pubkey: "d".repeat(64), name: "Mic" };
+    act(() => {
+      h.input.insertText("", crew);
+      h.input.insertText("", otherMic);
+    });
+    expect(composerMarkdown(h.draft()).trim()).toBe(
+      `@Mic (${mic.pubkey}) @Ada @Mic (${otherMic.pubkey})`,
+    );
+  });
+
+  const other = { pubkey: "c".repeat(64), name: "Other" };
+  const copiedCrew = () => {
+    const h = mount();
+    act(() => {
+      h.input.insertText("", crew);
+      h.input.insertText("hi");
+      h.input.setSelectionRange(0, h.input.value.length);
+    });
+    const copied = clipboard(h.input, "copy");
+    cleanup();
+    return { text: copied.text ?? "", html: copied.html ?? "" };
+  };
+  /** An editor that may tag `people`, whose saved team `Crew` is Mic and Ada. */
+  const receiver = (people: readonly { pubkey: string; name: string }[]) =>
+    mount("", {
+      acceptRecipient: (pubkey) =>
+        people.find((person) => person.pubkey === pubkey) ?? null,
+      currentTeam: (name, members) =>
+        name === "Crew" &&
+        [...members].sort().join() === [mic.pubkey, ada.pubkey].join(),
+    });
+
+  it("copies as one team chip that pastes back whole", () => {
+    const copied = copiedCrew();
+    expect(copied.text).toBe("@Mic @Ada hi");
+    expect(copied.html).toContain(">@Mic @Ada</span>");
+    const h = receiver([mic, ada, other]);
+    paste(h.input, copied.text, copied.html);
+    expect(h.input.value).toMatch(/^@Crew hi/);
+    expect(teamed(h.draft())).toEqual(whole);
+  });
+
+  it("pastes a team that isn't exactly a current one as the chips of whoever it tags, through undo and redo", () => {
+    const { text, html } = copiedCrew();
+    const solo = (name: string, start: number) => ({
+      name,
+      team: undefined,
+      start,
+      end: start + name.length + 1,
+    });
+    const cases = [
+      // Ada's key swapped for someone else the viewer may tag.
+      {
+        html: html.replaceAll(ada.pubkey, other.pubkey),
+        people: [mic, ada, other],
+        value: "@Mic @Other hi",
+        tags: [solo("Mic", 0), solo("Other", 5)],
+      },
+      // Ada may not be tagged here.
+      {
+        html,
+        people: [mic],
+        value: "@Mic hi",
+        tags: [solo("Mic", 0)],
+      },
+      // The same people under a name that isn't their team's.
+      {
+        html: html.replaceAll("Crew", "Boss"),
+        people: [mic, ada],
+        value: "@Mic @Ada hi",
+        tags: [solo("Mic", 0), solo("Ada", 5)],
+      },
+      { html, people: [], value: "@Crew hi", tags: [] },
+    ];
+    for (const { html, people, value, tags } of cases) {
+      const h = receiver(people);
+      paste(h.input, text, html);
+      const pasted = () => {
+        expect(h.input.value.trimEnd()).toBe(value);
+        expect(teamed(h.draft())).toEqual(tags);
+      };
+      pasted();
+      act(() => h.input.undo(false));
+      expect(h.input).toHaveValue("");
+      expect(h.draft().recipients).toEqual([]);
+      act(() => h.input.undo(true));
+      pasted();
+      cleanup();
+    }
+  });
+
+  it("pastes as plain text where nothing can be tagged", () => {
+    const { text, html } = copiedCrew();
+    const h = mount();
+    paste(h.input, text, html);
+    expect(h.input.value).toMatch(/^@Crew hi/);
+    expect(h.draft().recipients).toEqual([]);
+  });
+
+  it("counts its members' names, not its own, toward the length limit", () => {
+    const room = "@Mic @Ada ".length;
+    for (const [limit, fits] of [
+      [room, true],
+      [room - 1, false],
+    ] as const) {
+      const h = mount("", { maxLength: limit });
+      act(() => {
+        expect(h.input.insertText("", crew)).toBe(fits);
+      });
+      expect(h.draft().recipients).toHaveLength(fits ? 2 : 0);
+      cleanup();
+    }
+  });
+
+  it("turns back into text when typing extends its name, so no chip stays that tags no one", async () => {
+    const h = mount();
+    act(() => {
+      h.input.insertText("", crew);
+    });
+    await h.user.keyboard("{Backspace}_next");
+    expect(h.input.querySelector("[data-source], [data-mention]")).toBeNull();
+    expect(h.input).toHaveValue("@Crew_next");
+    expect(h.draft().recipients).toEqual([]);
+    act(() => h.input.undo(false));
+    expect(h.input.querySelector("[data-source]")).not.toBeNull();
+    expect(teamed(h.draft())).toEqual(whole);
+  });
+
+  it("keeps a leading team of agents through select all and delete, as single agents are kept", async () => {
+    const h = mount("", {
+      keepsAgent: (pubkey) => pubkey === mic.pubkey || pubkey === ada.pubkey,
+    });
+    act(() => {
+      h.input.insertText("", crew);
+      h.input.insertText("hello");
+    });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input).toHaveValue("@Crew ");
+    expect(teamed(h.draft())).toEqual(whole);
+    expect(h.keptAgents()).toBe(true);
+  });
+
+  it("becomes plain text that tags no one in code, while a person's chip stays tagged", async () => {
+    const formats: ((h: ReturnType<typeof mount>) => void)[] = [
+      (h) => {
+        h.input.setSelectionRange(0, h.input.value.length);
+        h.input.toggleFormat("code");
+      },
+      (h) => h.input.toggleFormat("code_block"),
+    ];
+    for (const format of formats) {
+      const h = mount();
+      act(() => {
+        h.input.insertText("", crew);
+        h.input.insertText("", mic);
+        format(h);
+      });
+      const code = [...h.input.querySelectorAll("code")];
+      expect(code.map((item) => item.textContent).join("")).toMatch(
+        /^@Crew @Mic/,
+      );
+      expect(teamed(h.draft())).toEqual([
+        { name: "Mic", team: undefined, start: 6, end: 10 },
+      ]);
+      // What an older build reads from the saved draft notifies no one else.
+      expect(JSON.stringify(h.draft().document)).not.toContain(ada.pubkey);
+      act(() => h.input.undo(false));
+      expect(teamed(h.draft())).toHaveLength(3);
+      cleanup();
+    }
+    const typed = mount();
+    act(() => {
+      typed.input.insertText("`");
+      typed.input.insertText("", crew);
+    });
+    await typed.user.keyboard("{Backspace}`");
+    expect(typed.input.querySelector("code")).toHaveTextContent("@Crew");
+    expect(typed.draft().recipients).toEqual([]);
+  });
+
+  it("picked inside code is plain text that tags no one", () => {
+    for (const format of ["code", "code_block"] as const) {
+      const h = mount();
+      act(() => {
+        h.input.toggleFormat(format);
+        h.input.insertText("", crew);
+      });
+      expect(h.input.value).toMatch(/^@Crew/);
+      expect(h.draft().recipients).toEqual([]);
+      cleanup();
+    }
+  });
+
+  it("in italics sends its members' names in one run", () => {
+    const h = mount();
+    act(() => {
+      h.input.insertText("", crew);
+      h.input.setSelectionRange(0, 5);
+      h.input.toggleFormat("italic");
+    });
+    expect(h.markdown()).toBe("*@Mic @Ada* ");
   });
 });

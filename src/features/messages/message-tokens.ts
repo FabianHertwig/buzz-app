@@ -5,6 +5,7 @@ import {
   type ComposerToken,
 } from "./composer-token";
 import type { MentionDraft } from "./mention-draft";
+import { teamMentionTags, type TeamMention } from "../relay/team-mentions";
 
 /** A message's chips, signed by the author's own composer. Readers trust them
  * only as far as they trust that author. */
@@ -41,29 +42,34 @@ export function messageTokenTags(tokens: readonly ComposerToken[]): string[][] {
   return [[MESSAGE_TOKENS_TAG, json]];
 }
 
-let signing: readonly ComposerToken[] = [];
+const unsigned = { tokens: [], teams: [] } as const;
+let signing: Readonly<{
+  tokens: readonly ComposerToken[];
+  teams: readonly TeamMention[];
+}> = unsigned;
 /** Host composers and `ctx.conversation.publish` only: the first message
- * `send` or `reply` that `publish` makes synchronously carries these chips. A
- * send made while it is queued, such as by an outbox subscriber, does not.
- * The public message API cannot add them. */
+ * `send` or `reply` that `publish` makes synchronously carries these chips,
+ * and a tag for each of `teams`. A send made while it is queued, such as by
+ * an outbox subscriber, does not. The public message API cannot add them. */
 export function signMessageTokens<T>(
   tokens: readonly ComposerToken[],
   publish: () => T,
+  teams: readonly TeamMention[] = [],
 ): T {
   const previous = signing;
-  signing = tokens;
+  signing = { tokens, teams };
   try {
     return publish();
   } finally {
     signing = previous;
   }
 }
-/** The tag for the chips `signMessageTokens` is publishing, if any. The first
- * caller takes them. */
+/** The tags for the chips and teams `signMessageTokens` is publishing, if
+ * any. The first caller takes them. */
 export function signedMessageTokenTags() {
-  const tokens = signing;
-  signing = [];
-  return messageTokenTags(tokens);
+  const { tokens, teams } = signing;
+  signing = unsigned;
+  return [...messageTokenTags(tokens), ...teamMentionTags(teams)];
 }
 
 /** Unknown versions are inert. Never recover chips from prose. */

@@ -208,6 +208,10 @@
     min-height: var(--size-control-sm);
     gap: var(--space-2);
   }
+  .buzz-choice[data-variant="toolbar"] > .buzz-choice-label {
+    @apply text-caption;
+    color: var(--text-subtle);
+  }
   .buzz-choice:is([data-variant="card"], [data-variant="tile"]) {
     padding: var(--space-4);
     border: 1px solid var(--border-standard);
@@ -718,5 +722,36 @@
   .buzz-calendar button:disabled {
     color: var(--text-unavailable);
     cursor: not-allowed;
+  }
+  /* A disabled calendar keeps showing its day, as a disabled checkbox keeps its
+   * check. */
+  .buzz-calendar .rdp-selected .rdp-day_button:disabled {
+    background: var(--affordance-disabled);
+    color: var(--text-unavailable);
+  }
+  .buzz-date-time-picker {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: stretch;
+  }
+  /* The calendar spans the picker, so its edges line up with the fields and
+   * text around it. */
+  .buzz-date-time-picker > .buzz-calendar {
+    width: auto;
+    padding: 0;
+  }
+  .buzz-date-time-picker > .buzz-calendar .rdp-month_grid {
+    width: 100%;
+  }
+  .buzz-date-time-picker > .buzz-calendar .rdp-day_button {
+    margin-inline: auto;
+  }
+  /* The day takes the wider column, for "Dec 17, 2026" beside "11:30 PM". */
+  .buzz-date-time-picker[data-layout="compact"] {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 0.8fr);
+  }
+  .buzz-date-time-options {
+    max-height: min(18rem, calc(var(--available-height) - var(--space-4)));
+    overflow-y: auto;
   }
 }

@@ -33,7 +33,7 @@ test("qualifies a whitespace namesake in Members and opens its exact profile", a
     exact: true,
   });
   await expect(panel.getByRole("heading", { name, exact: true })).toBeVisible();
-  await expect(panel.locator("code")).toHaveText(npub);
+  await expect(panel.locator("code")).toHaveAttribute("title", npub);
   await expect(panel.getByText("Mic biography", { exact: true })).toBeVisible();
   expect(
     await page.evaluate(() => window.profilesFixture.report.publications),
@@ -448,7 +448,7 @@ test("a Profile reopened before its close returns stays open with a fresh visit"
     await openReturnFixture(page);
   for (const activation of ["click", "Space"]) {
     await mention.click();
-    await expect(panel.locator("code")).toHaveText(npubs.mic);
+    await expect(panel.locator("code")).toHaveAttribute("title", npubs.mic);
     const closed = (await read()).id;
     const release = await holdCloseReturn(page);
     let held;
@@ -461,7 +461,7 @@ test("a Profile reopened before its close returns stays open with a fresh visit"
       await expect(closing).toHaveCount(1);
       if (activation === "click") await mention.click();
       else await mention.press(activation);
-      await expect(panel.locator("code")).toHaveText(npubs.mic);
+      await expect(panel.locator("code")).toHaveAttribute("title", npubs.mic);
       expect((await read()).id).toBe(closed);
     } finally {
       held = await release();
@@ -474,7 +474,7 @@ test("a Profile reopened before its close returns stays open with a fresh visit"
         return entry.id !== closed && entry.target.detail?.target;
       })
       .toBe(targets.mic);
-    await expect(panel.locator("code")).toHaveText(npubs.mic);
+    await expect(panel.locator("code")).toHaveAttribute("title", npubs.mic);
     await page.goBack();
     await expect.poll(async () => (await read()).id).toBe(channel);
     await expect(panel).toHaveCount(0);
@@ -494,7 +494,7 @@ test("a Profile opened after closing a thread and its Profile stays open with a 
   await page
     .getByRole("button", { name: "View Pinky profile", exact: true })
     .click();
-  await expect(panel.locator("code")).toHaveText(npubs.pinky);
+  await expect(panel.locator("code")).toHaveAttribute("title", npubs.pinky);
   const closed = (await read()).id;
   const tabs = page.getByRole("tablist", { name: "Panel tabs" });
   const release = await holdCloseReturn(page);
@@ -508,7 +508,7 @@ test("a Profile opened after closing a thread and its Profile stays open with a 
     await tabs.getByRole("button", { name: /^Close .* tab$/ }).click();
     await expect(closing).toHaveCount(1);
     await mention.click();
-    await expect(panel.locator("code")).toHaveText(npubs.mic);
+    await expect(panel.locator("code")).toHaveAttribute("title", npubs.mic);
     expect((await read()).id).toBe(closed);
   } finally {
     held = await release();
@@ -520,16 +520,116 @@ test("a Profile opened after closing a thread and its Profile stays open with a 
       return entry.id !== closed && entry.target.detail?.target;
     })
     .toBe(targets.mic);
-  await expect(panel.locator("code")).toHaveText(npubs.mic);
+  await expect(panel.locator("code")).toHaveAttribute("title", npubs.mic);
   await page.goBack();
   await expect.poll(async () => (await read()).id).toBe(channel);
   await expect(panel).toHaveCount(0);
   expect(errors.unexplained()).toEqual([]);
 });
 
+for (const placement of ["inline", "side", "dialog"]) {
+  test(`close enlarged profile photo in ${placement}`, async ({
+    page,
+    browserName,
+  }) => {
+    if (placement === "side")
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+    // Relay URLs need not reveal that the response is animated.
+    if (placement === "dialog")
+      await page.route("**/design-system/assets/avatar.png", (route) =>
+        route.fulfill({
+          path: "tests/fixtures/attachment-media/animated.gif",
+          contentType: "image/gif",
+        }),
+      );
+    await page.addInitScript(
+      (value) => localStorage.setItem("buzz-thread-placement.v1", value),
+      placement === "dialog" ? "inline" : placement,
+    );
+    await page.goto(
+      placement === "dialog"
+        ? "/tests/fixtures/profiles.html?long-channels"
+        : "/tests/fixtures/profiles.html?member-message",
+    );
+    await page
+      .getByRole("button", { name: "View Viewer profile", exact: true })
+      .click();
+    const enlarge = page.getByRole("button", { name: "Enlarge profile photo" });
+    await expect(enlarge).toBeEnabled();
+    if (placement === "dialog") {
+      const dialog = page.getByRole("dialog", { name: "Profile", exact: true });
+      await dialog.getByRole("tab", { name: "Channels" }).click();
+      await expect(
+        dialog.getByText("Shared channel 47", { exact: true }),
+      ).toBeAttached();
+      await expect
+        .poll(() =>
+          dialog.evaluate((node) => node.scrollHeight > node.clientHeight),
+        )
+        .toBe(true);
+    } else if (placement === "inline")
+      await expect(
+        page
+          .locator("[data-details-sheet-surface]")
+          .getByRole("button", { name: "Enlarge profile photo" }),
+      ).toBeVisible();
+    else
+      await expect(
+        page.getByRole("tab", { name: "Viewer", exact: true }),
+      ).toBeVisible();
+    const originals = () =>
+      page.evaluate(
+        () =>
+          window.profilesFixture.report.media.filter(
+            ([url, size]) => url === "https://images.test/avatar.png" && !size,
+          ).length,
+      );
+    expect(await originals()).toBe(0);
+    await enlarge.click();
+    await expect.poll(originals).toBeGreaterThan(0);
+    const expanded = page.getByRole("img", { name: "Viewer", exact: true });
+    await expect(expanded).toBeInViewport({ ratio: 0.9 });
+    if (placement === "dialog") {
+      await expect(
+        expanded.locator('canvas[data-loaded="true"]'),
+      ).toBeVisible();
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      await expect(expanded.locator("img")).toBeVisible();
+      await page.evaluate(() => {
+        localStorage.setItem("buzz-animate-avatars.v1", "off");
+        window.dispatchEvent(new Event("buzz-animate-avatars-changed"));
+      });
+      await expect(
+        expanded.locator('canvas[data-loaded="true"]'),
+      ).toBeVisible();
+    }
+    const closePhoto = page.getByRole("button", { name: "Close photo" });
+    const closeDialog = page.getByRole("button", {
+      name: "Close",
+      exact: true,
+    });
+    if (placement === "dialog") {
+      await expect(closePhoto).toBeFocused();
+      await page.keyboard.press(
+        browserName === "webkit" && process.platform === "darwin"
+          ? "Shift+Alt+Tab"
+          : "Shift+Tab",
+      );
+      await expect(closePhoto).toBeFocused();
+      await expect(closeDialog).toBeHidden();
+      await page.keyboard.press("Enter");
+    } else await closePhoto.click();
+    await expect(enlarge).toBeFocused();
+    if (placement === "dialog") {
+      await closeDialog.click();
+      await expect(enlarge).toBeHidden();
+    }
+  });
+}
+
 test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecycle and recovery", async ({
   page,
-}, testInfo) => {
+}) => {
   const errors = watchPageErrors(page);
   await page.goto("/tests/fixtures/profiles.html");
   const panel = page.getByRole("complementary", {
@@ -552,7 +652,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   );
   await avatar.focus();
   await avatar.press("Enter");
-  await expect(key).toHaveText(npubs.viewer);
+  await expect(key).toHaveAttribute("title", npubs.viewer);
   const viewerTab = page
     .getByRole("tablist", { name: "Panel tabs" })
     .getByRole("tab", { name: "Viewer", exact: true });
@@ -627,7 +727,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   await copy.click();
   await expect(copy).toHaveText("Couldn’t copy");
   await expect(announced(/^Couldn’t copy$/)).toHaveCount(1);
-  await expect(key).toHaveText(npubs.viewer);
+  await expect(key).toHaveAttribute("title", npubs.viewer);
   await page.clock.resume();
   await page.clock.install();
   await page.getByRole("region", { name: "Profile details" }).press("Escape");
@@ -646,7 +746,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
     await page.clock.runFor(600);
     await expect(preview).toBeVisible();
     await avatar.click();
-    await expect(key).toHaveText(npubs.viewer);
+    await expect(key).toHaveAttribute("title", npubs.viewer);
     if (pointerVisit !== "stationary") await page.mouse.move(0, 0);
     if (pointerVisit === "back") {
       // Profile pushes the avatar aside. Hover waits for it to settle, so the
@@ -682,7 +782,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
     exact: true,
   });
   await mention.click();
-  await expect(key).toHaveText(npubs.mic);
+  await expect(key).toHaveAttribute("title", npubs.mic);
   await expect(panel.getByText("📅 In a meeting")).toBeVisible();
   await expect(panel.locator("[data-avatar-shape]")).toHaveAttribute(
     "data-avatar-shape",
@@ -695,7 +795,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
     .click();
   await expect(mention).toBeFocused();
   await mention.press("Space");
-  await expect(key).toHaveText(npubs.mic);
+  await expect(key).toHaveAttribute("title", npubs.mic);
   await page.evaluate(() =>
     window.profilesFixture.change("disable", "buzz.profiles"),
   );
@@ -720,7 +820,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   });
   await expect(threadMention).toBeVisible();
   await threadMention.click();
-  await expect(key).toHaveText(npubs.pinky);
+  await expect(key).toHaveAttribute("title", npubs.pinky);
   await expect(panel.locator("[data-avatar-shape]")).toHaveAttribute(
     "data-avatar-shape",
     "squircle",
@@ -730,9 +830,11 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   ).toHaveAttribute("data-size", "fill");
   await expect(panel.getByText("Agent profile", { exact: true })).toBeVisible();
   const identity = panel.getByRole("region", { name: "Agent identity" });
-  await expect(identity).toContainText("Managed by");
+  await expect(identity).toContainText("Your agent");
   await expect(
-    identity.getByRole("button", { name: "Open owner profile: Viewer (you)" }),
+    identity.getByRole("button", {
+      name: "Your agent, open owner profile: Viewer (you)",
+    }),
   ).toBeVisible();
   // Existing navigation journey also proves keyboard copy in the host.
   await expect(panel.getByRole("tab", { name: "Memories" })).toHaveCount(0);
@@ -798,7 +900,7 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
     "squircle",
   );
   await unknownAvatar.click();
-  await expect(key).toHaveText(npubs.missing);
+  await expect(key).toHaveAttribute("title", npubs.missing);
   await expect(panel.getByText("Could not load this profile.")).toBeVisible();
   await expect(
     panel.getByRole("heading", { name: "Unknown agent", exact: true }),
@@ -842,9 +944,6 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
       expect(layout.padding).toBeGreaterThanOrEqual(16);
       expect(layout.overflow).toBe(false);
       expect(layout.keyOverflow).toBe(false);
-      await panel.screenshot({
-        path: testInfo.outputPath(`profile-${mode}-${width}.png`),
-      });
     }
   }
   const visit = await page.evaluate(() => {
@@ -1271,13 +1370,52 @@ test("opening a profile over a narrow conversation keeps the board in place", as
   expect(await page.evaluate(() => window.boardScrolls)).toBe(0);
 });
 
+test("chat status offers keyboard pause only for overflowing text", async ({
+  page,
+  browserName,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  for (const long of [false, true]) {
+    await page.goto(
+      `/tests/fixtures/profiles.html?${long ? "long-status" : "short-status"}`,
+    );
+    await page.mouse.move(0, 0);
+    await page
+      .getByRole("button", { name: "View Viewer profile", exact: true })
+      .hover();
+    const card = page.getByRole("dialog", { name: "Viewer profile preview" });
+    const ticker = card.locator(
+      long ? '[title*="Working EST"]' : '[title*="In a meeting"]',
+    );
+    await expect(ticker).toBeVisible();
+    if (!long) {
+      await ticker.focus();
+      await expect(ticker).not.toBeFocused();
+    } else {
+      const view = card.getByRole("button", { name: "View profile" });
+      await expect(view).toHaveAccessibleDescription(/Working EST/);
+      await ticker.click();
+      await expect(card).toBeVisible();
+      // macOS WebKit uses Option+Tab to include buttons in keyboard traversal.
+      const tab =
+        browserName === "webkit" && process.platform === "darwin"
+          ? "Alt+Tab"
+          : "Tab";
+      await ticker.focus();
+      await expect(ticker).toBeFocused();
+      await page.keyboard.press(tab);
+      await expect(view).toBeFocused();
+      await page.keyboard.press(tab);
+      await expect(ticker).not.toBeFocused();
+    }
+  }
+});
+
 // Browser-only: the preview paints in the native top layer, above any z-index,
 // so only a rendering engine shows whether its hints paint above it.
 test("profile preview names its status emoji above the card and stays open over the hint", async ({
   page,
 }) => {
-  // Hold the status ticker still under the pointer.
-  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/tests/fixtures/profiles.html?long-status");
   const avatar = page.getByRole("button", {
     name: "View Viewer profile",
@@ -1320,3 +1458,43 @@ test("profile preview names its status emoji above the card and stays open over 
   await page.clock.runFor(600);
   await expect(preview).toHaveAttribute("data-open", "");
 });
+
+// The real profile panel reads "archived" and "replaced by" from the relay's
+// archive snapshot, and the replacement link opens that key's profile.
+for (const replaced of [true, false]) {
+  test(`an archived profile ${replaced ? "links its replacement" : "shows the plain notice"}`, async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto(
+      `/tests/fixtures/profiles.html?archived${replaced ? "=replaced" : ""}`,
+    );
+    const panel = page.getByRole("complementary", {
+      name: "Profile",
+      exact: true,
+    });
+    await page
+      .getByRole("button", { name: "View Mic profile", exact: true })
+      .click();
+    await expect(panel.getByRole("heading", { name: "Mic" })).toBeVisible();
+    const notice = panel.getByTestId("profile-archived");
+    if (!replaced) {
+      await expect(notice).toHaveText(
+        "This key is archived in this community.",
+      );
+      expect(errors.unexplained()).toEqual([]);
+      return;
+    }
+    await expect(notice).toHaveText(
+      "The community archive lists Pinky as this key’s replacement.",
+    );
+    await notice
+      .getByRole("button", { name: "Open new key profile: Pinky" })
+      .click();
+    await expect(
+      panel.getByRole("heading", { name: "Pinky", exact: true }),
+    ).toBeVisible();
+    await expect(panel.getByTestId("profile-archived")).toHaveCount(0);
+    expect(errors.unexplained()).toEqual([]);
+  });
+}

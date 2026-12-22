@@ -3,7 +3,7 @@ import { test, expect } from "./source-fixture.mjs";
 
 test("create-time Thinking uses each provider control in the Agents shell", async ({
   page,
-}, info) => {
+}) => {
   await page.setViewportSize({ width: 1280, height: 950 });
   await page.goto("/tests/fixtures/agent-library.html?harness");
   await page.getByRole("button", { name: "New agent" }).click();
@@ -14,7 +14,6 @@ test("create-time Thinking uses each provider control in the Agents shell", asyn
   await expect(
     baselineDialog.getByRole("combobox", { name: "Thinking" }),
   ).toHaveCount(0);
-  await page.screenshot({ path: info.outputPath("thinking-before.png") });
 
   for (const provider of ["claude", "codex"]) {
     for (const dark of [false, true]) {
@@ -78,18 +77,6 @@ test("create-time Thinking uses each provider control in the Agents shell", asyn
         ).toBeFocused();
         await page.keyboard.press("Enter");
         await expect(thinking).toContainText("High");
-        if (
-          (provider === "claude" && dark === false && width === 1280) ||
-          (provider === "claude" && dark === true && width === 390) ||
-          (provider === "codex" && dark === false && width === 390) ||
-          (provider === "codex" && dark === true && width === 1280)
-        ) {
-          await page.screenshot({
-            path: info.outputPath(
-              `thinking-${provider}-${dark ? "dark" : "light"}-${width}.png`,
-            ),
-          });
-        }
       }
     }
   }
@@ -271,9 +258,6 @@ test("agent cards expose selection and creation preserves focus and avatar choic
     await expect(ada).toHaveCSS("outline-style", "solid");
     await expect(ada).toHaveCSS("outline-width", "2px");
     await expect(ada).toHaveCSS("outline-offset", "-2px");
-    await page.screenshot({
-      path: info.outputPath("selected-forced-colors.png"),
-    });
     // This isolated fixture has no app-root keyboard modality listener.
     await page.evaluate(() => {
       document.documentElement.dataset.keyboardNavigation = "";
@@ -312,9 +296,6 @@ test("agent cards expose selection and creation preserves focus and avatar choic
       name.evaluate((field) => getComputedStyle(field).borderBottomColor),
     )
     .not.toBe("rgba(0, 0, 0, 0)");
-  await page.screenshot({
-    path: info.outputPath("creation-pointer-focus.png"),
-  });
   for (const theme of ["light", "dark"]) {
     for (const width of [390, 768, 1280]) {
       await page.setViewportSize({ width, height: 950 });
@@ -368,9 +349,6 @@ test("agent cards expose selection and creation preserves focus and avatar choic
           ),
         )
         .not.toBe("rgba(0, 0, 0, 0)");
-      await page.screenshot({
-        path: info.outputPath(`creation-${theme}-${width}.png`),
-      });
     }
   }
   // An invalid field inside the scrollport may still be covered by sticky chrome.
@@ -438,8 +416,7 @@ test("agent cards expose selection and creation preserves focus and avatar choic
 
 test("owner profile keeps its pane and caret stable during inline name editing", async ({
   page,
-}, info) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
+}) => {
   await page.goto("/tests/fixtures/agent-library.html");
   await page.getByRole("gridcell", { name: "Ada", exact: true }).click();
   const profile = page.getByRole("region", {
@@ -506,7 +483,6 @@ test("owner profile keeps its pane and caret stable during inline name editing",
   await settings.click();
   await expect(settings).toHaveAttribute("aria-selected", "true");
   const before = await profile.boundingBox();
-  await page.screenshot({ path: info.outputPath("agent-profile.png") });
   await profile.getByRole("button", { name: "Agent profile actions" }).click();
   await page.getByRole("menuitem", { name: "Change name" }).click();
   const input = profile.getByRole("textbox", { name: "Agent name" });
@@ -520,9 +496,6 @@ test("owner profile keeps its pane and caret stable during inline name editing",
     .poll(() => input.evaluate((el) => [el.selectionStart, el.selectionEnd]))
     .toEqual([3, 3]);
   expect((await profile.boundingBox()).height).toBe(before.height);
-  await page.screenshot({
-    path: info.outputPath("name-edit-pointer-focus.png"),
-  });
   // This isolated fixture does not install the app's modality tracker.
   await page.evaluate(() => {
     document.documentElement.dataset.keyboardNavigation = "";

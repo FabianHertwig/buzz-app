@@ -6,7 +6,7 @@ import { PublishRejected } from "./outbox";
 import { isTransientFailure, readErrorKind } from "./errors";
 import { retryRead } from "./read-retry";
 import { yieldToHost } from "./yield";
-import { hasTag, newer, type RelayEvent } from "./events";
+import { hasTag, newer, type ReadFilter, type RelayEvent } from "./events";
 import { openMetadata } from "./discovery";
 import { FRESH_FOR } from "./store";
 import {
@@ -23,8 +23,17 @@ import {
 } from "./channel-lifecycle-protocol";
 import { freezeArray } from "../../shared/freeze-array.ts";
 
+/** The channel state the action relied on may be out of date; refreshing
+ * channels is the recovery. */
+export class ChannelLifecycleStale extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ChannelLifecycleStale";
+  }
+}
+
 /** No automatic or same-dialog retry after a request may have reached the relay. */
-export class ChannelLifecycleUnconfirmed extends Error {
+export class ChannelLifecycleUnconfirmed extends ChannelLifecycleStale {
   constructor(reason: unknown) {
     super(
       `The request may have taken effect. Refresh channels before trying again. ${reason instanceof Error ? reason.message : String(reason)}`,
@@ -37,6 +46,20 @@ export type DmVisibility = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   hidden: readonly string[];
   error?: string;
+  /** The error is one session recovery retries (see loadState). */
+  transient?: true;
+}>;
+/** A failure session recovery does not retry, so the person has to. */
+export const visibilityNeedsRetry = ({ status, transient }: DmVisibility) =>
+  status === "error" && !transient;
+export type RefreshVisibilityOptions = Readonly<{
+  ifStale?: boolean;
+  trailing?: boolean;
+  strong?: boolean;
+  consistency?: ReadFilter["consistency"];
+  /** Session recovery's retry: one background read. Any refresh reads the
+   * writer while a strong read that failed transiently is still owed. */
+  recovery?: boolean;
 }>;
 export interface ChannelLifecycleCapability {
   readonly available: boolean;
@@ -59,11 +82,12 @@ export interface ChannelLifecycleCapability {
   /** `ifStale` lets a read that succeeded within `FRESH_FOR` answer, for
    * triggers that only suggest visibility may have changed. `trailing` needs
    * a read that starts after this call: repeated calls during a pending read
-   * share one more read after it. `strong` reads from the relay's writer, for
-   * a trigger that follows a relay write the read must see. */
+   * share one more read after it. `strong` or `consistency: "strong"` reads
+   * the writer. An immediate strong refresh replaces a replica-backed one;
+   * a trailing strong refresh waits for it and reads the writer afterward. */
   refreshVisibility(
     signal?: AbortSignal,
-    options?: { ifStale?: boolean; trailing?: boolean; strong?: boolean },
+    options?: RefreshVisibilityOptions,
   ): Promise<void>;
   observeRemoval(listener: (channelId: string) => void): () => void;
 }
@@ -109,8 +133,13 @@ export function createChannelLifecycle({
   // The one read `trailing` refreshes queue behind a pending read.
   let trailing: Promise<void> | undefined;
   let trailingStrong = false;
+  // A queued caller without a signal: the read outlives every caller's.
+  let trailingOwned = false;
   // When this epoch's last visibility refresh succeeded.
   let refreshedAt: number | undefined;
+  let refreshStrong = false;
+  // A strong refresh failed transiently and none has succeeded since.
+  let owedStrong = false;
   const available = !!reader && !!writer;
   const emit = (next: DmVisibility) => {
     snapshot = Object.freeze(next);
@@ -154,6 +183,7 @@ export function createChannelLifecycle({
     signal: AbortSignal,
     member = false,
     strong = false,
+    priority: "foreground" | "background" = "foreground",
   ) {
     if (!reader)
       throw new Error("Channel actions are unavailable on this connection");
@@ -166,7 +196,7 @@ export function createChannelLifecycle({
         limit: 1,
         ...(member ? { "#p": [viewer] } : {}),
       })),
-      { signal, fresh: true, priority: "foreground" },
+      { signal, fresh: true, priority },
     );
     signal.throwIfAborted();
     if (events.some((event) => !kinds.includes(event.kind)))
@@ -196,9 +226,11 @@ export function createChannelLifecycle({
     // the channel's state allows and false skips the optional profile reads.
     need: OwnedAgentAction | "any" | false = "any",
     records?: readonly RelayEvent[],
+    strong = false,
   ) {
     assertAccess(id);
-    const events = records ?? (await read([39000, 39001, 39002], id, signal));
+    const events =
+      records ?? (await read([39000, 39001, 39002], id, signal, false, strong));
     assertAccess(id);
     const settings = lifecycleSettings(events, id, viewer, relayAuthor);
     const metadata = lifecycleRecord(events, 39000, id, relayAuthor);
@@ -239,6 +271,7 @@ export function createChannelLifecycle({
             reader.read(
               batch.map((pubkey) => ({
                 kinds: [0],
+                ...(strong ? { consistency: "strong" as const } : {}),
                 authors: [pubkey],
                 limit: 1,
               })),
@@ -282,13 +315,18 @@ export function createChannelLifecycle({
         : Object.freeze({ ...settings, deleteUnavailable: true });
     }
   }
-  async function readVisibility(signal: AbortSignal, strong = false) {
+  async function readVisibility(
+    signal: AbortSignal,
+    strong = false,
+    priority: "foreground" | "background" = "foreground",
+  ) {
     const events = await read(
       [DM_VISIBILITY_KIND],
       viewer,
       signal,
       true,
       strong,
+      priority,
     );
     const record = lifecycleRecord(
       events,
@@ -309,7 +347,8 @@ export function createChannelLifecycle({
         visibility = record;
         emit({ status: "ready", hidden: freezeArray([...new Set(hidden)]) });
       }
-    } else if (!visibility) emit({ status: "ready", hidden: freezeArray([]) });
+    } else if (!visibility && snapshot.hidden.length > 0)
+      emit({ status: "ready", hidden: freezeArray([]) });
     if (snapshot.status !== "ready")
       emit({ status: "ready", hidden: snapshot.hidden });
     return snapshot.hidden;
@@ -331,32 +370,49 @@ export function createChannelLifecycle({
     },
     refreshVisibility(
       caller?: AbortSignal,
-      options?: { ifStale?: boolean; trailing?: boolean; strong?: boolean },
+      options?: RefreshVisibilityOptions,
     ) {
       if (!reader || closed || caller?.aborted) return Promise.resolve();
+      const recovery = options?.recovery === true;
+      // A writer read still owed after a transient failure outranks every
+      // later trigger, so no replica can answer it first.
+      const strong =
+        options?.strong === true ||
+        options?.consistency === "strong" ||
+        owedStrong;
       if (refresh && !refreshSignal?.aborted) {
-        if (!options?.trailing) return refresh;
-        // The pending read may predate this call.
-        if (options.strong) trailingStrong = true;
-        if (!trailing) {
-          const started = epoch;
-          const next: Promise<void> = refresh.then(() => {
-            // A clear retired this read; its shared state is a newer one's.
-            if (trailing !== next || started !== epoch) return;
-            trailing = undefined;
-            const strong = trailingStrong;
-            trailingStrong = false;
-            return capability.refreshVisibility(
-              caller,
-              strong ? { strong } : undefined,
-            );
-          });
-          trailing = next;
+        // A replica-backed refresh can predate the write a strong one
+        // checks; retire it instead of joining it.
+        if (strong && !refreshStrong && !options?.trailing)
+          refreshController?.abort();
+        else {
+          if (!options?.trailing) return refresh;
+          // The pending read may predate this call.
+          if (strong) trailingStrong = true;
+          if (!caller) trailingOwned = true;
+          if (!trailing) {
+            const started = epoch;
+            const next: Promise<void> = refresh.then(() => {
+              // A clear retired this read; its shared state is a newer one's.
+              if (trailing !== next || started !== epoch) return;
+              trailing = undefined;
+              const strong = trailingStrong;
+              const owned = trailingOwned;
+              trailingStrong = false;
+              trailingOwned = false;
+              return capability.refreshVisibility(
+                owned ? undefined : caller,
+                strong ? { strong } : undefined,
+              );
+            });
+            trailing = next;
+          }
+          return trailing;
         }
-        return trailing;
       }
       if (
         options?.ifStale &&
+        !owedStrong &&
         snapshot.status === "ready" &&
         refreshedAt !== undefined &&
         Date.now() - refreshedAt < FRESH_FOR
@@ -370,22 +426,33 @@ export function createChannelLifecycle({
         ...(caller ? [caller] : []),
       ]);
       refreshSignal = signal;
+      refreshStrong = strong;
       emit({ status: "loading", hidden: snapshot.hidden });
-      // Exhausted errors omit `transient`, so session recovery cannot restart
-      // them. A read retired by another channel's access change (`cancelled`)
-      // retries within the same budget.
+      // A transient exhaustion is marked `transient`, so session recovery
+      // retries it, one read at a time, and on reconnect; other errors wait
+      // for the person. A read retired by another channel's access change
+      // (`cancelled`) retries within the same budget.
       const operation = retryRead(
         async () => {
-          await owned({ caller: signal }, (read) =>
-            readVisibility(read, options?.strong),
+          await owned({ caller: signal }, (signal) =>
+            readVisibility(
+              signal,
+              strong,
+              recovery ? "background" : "foreground",
+            ),
           );
-          if (started === epoch) refreshedAt = Date.now();
+          if (started === epoch) {
+            refreshedAt = Date.now();
+            if (strong) owedStrong = false;
+          }
         },
         signal,
-        isTransientFailure,
+        recovery ? () => false : isTransientFailure,
       )
         .catch((error: unknown) => {
-          if (started === epoch && !closed && refresh === operation)
+          if (started === epoch && !closed && refresh === operation) {
+            if (strong && !signal.aborted && isTransientFailure(error))
+              owedStrong = true;
             emit({
               status: signal.aborted
                 ? visibility
@@ -397,9 +464,13 @@ export function createChannelLifecycle({
                 ? {
                     error:
                       error instanceof Error ? error.message : String(error),
+                    ...(isTransientFailure(error) && {
+                      transient: true as const,
+                    }),
                   }
                 : {}),
             });
+          }
         })
         .finally(() => {
           if (refresh === operation) {
@@ -482,6 +553,8 @@ export function createChannelLifecycle({
             if (action === "join") return joined();
             if (action === "auto-join-on" || action === "auto-join-off")
               return flaggable();
+            // Read the writer: a refusal that sends the viewer to Refresh
+            // channels must not come from a replica older than that refresh.
             const settings = await load(
               id,
               signal,
@@ -490,6 +563,8 @@ export function createChannelLifecycle({
                 action === "delete"
                 ? action
                 : false,
+              undefined,
+              true,
             );
             if (settings.deleteUnavailable)
               throw new Error(
@@ -503,11 +578,11 @@ export function createChannelLifecycle({
               hide: settings.canHide,
             }[action];
             if (!permitted)
-              throw new Error(
-                action === "leave" && settings.leaveReason
-                  ? settings.leaveReason
-                  : "This action is no longer permitted. Refresh channel permissions.",
-              );
+              throw action === "leave" && settings.leaveReason
+                ? new Error(settings.leaveReason)
+                : new ChannelLifecycleStale(
+                    "This action is no longer permitted. Refresh channels to see what you can do now.",
+                  );
           };
           if (await authorize()) return;
           const fresh = lifecycleTemplate(action, id);
@@ -602,7 +677,7 @@ export function createChannelLifecycle({
             }
           }
           throw new Error(
-            "The relay accepted the request, but the change is not confirmed. Refresh channels before trying again.",
+            "The relay accepted the request, but the change is not confirmed.",
           );
         });
       } catch (error) {
@@ -633,6 +708,8 @@ export function createChannelLifecycle({
       refresh = undefined;
       trailing = undefined;
       trailingStrong = false;
+      trailingOwned = false;
+      owedStrong = false;
       refreshedAt = undefined;
       visibility = undefined;
       emit({ status: "idle", hidden: freezeArray([]) });

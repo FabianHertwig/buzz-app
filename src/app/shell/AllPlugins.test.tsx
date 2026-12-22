@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -19,7 +20,10 @@ import {
   type AllPluginsEntry,
 } from "./AllPlugins";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 const entry = (
   key: string,
@@ -37,6 +41,7 @@ const entry = (
 function setup(plugins: AllPluginsEntry[]) {
   const props = {
     onOpen: vi.fn(),
+    onExplore: vi.fn(),
     onPinnedChange: vi.fn(),
     onPinnedOrderChange: vi.fn(),
   };
@@ -49,6 +54,22 @@ async function openPopover() {
   await user.click(screen.getByRole("button", { name: "All plugins" }));
   return { user, popup: await screen.findByRole("dialog") };
 }
+
+it("can explore plugins by keyboard with no plugin pages", async () => {
+  const { onExplore } = setup([]);
+  const user = userEvent.setup();
+  screen.getByRole("button", { name: "All plugins" }).focus();
+  await user.keyboard("{Enter}");
+  const explore = await screen.findByRole("button", {
+    name: "Explore plugins",
+  });
+  await waitFor(() => expect(explore).toHaveFocus());
+  await user.keyboard("{Enter}");
+  expect(onExplore).toHaveBeenCalledOnce();
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+});
 
 it("keeps pinned plugins in the person's order and sorts the rest A–Z", () => {
   const { pinned, rest } = arrangePlugins([
@@ -240,36 +261,42 @@ function blurOnMove() {
   return () => spy.mockRestore();
 }
 
+function Reorderable() {
+  const [order, setOrder] = useState<readonly string[]>([
+    "alpha",
+    "bravo",
+    "charlie",
+  ]);
+  return (
+    <AllPlugins
+      plugins={[
+        ...order.map((key) => entry(key, { pinned: true })),
+        entry("delta"),
+      ]}
+      onOpen={vi.fn()}
+      onPinnedChange={vi.fn()}
+      onPinnedOrderChange={setOrder}
+    />
+  );
+}
+
+const pinnedLabels = (popup: HTMLElement) =>
+  within(popup)
+    .getAllByRole("button", { name: /^Reorder / })
+    .map((button) => button.getAttribute("aria-label"));
+
 it("keeps focus on the handle while reordering down with the arrow keys", async () => {
-  function Launcher() {
-    const [order, setOrder] = useState<readonly string[]>([
-      "alpha",
-      "bravo",
-      "charlie",
-    ]);
-    return (
-      <AllPlugins
-        plugins={[
-          ...order.map((key) => entry(key, { pinned: true })),
-          entry("delta"),
-        ]}
-        onOpen={vi.fn()}
-        onPinnedChange={vi.fn()}
-        onPinnedOrderChange={setOrder}
-      />
-    );
-  }
-  render(<Launcher />);
+  render(<Reorderable />);
   const { user, popup } = await openPopover();
   const restore = blurOnMove();
   try {
     within(popup).getByRole("button", { name: "Reorder Alpha" }).focus();
     await user.keyboard("{ArrowDown}{ArrowDown}");
-    expect(
-      within(popup)
-        .getAllByRole("button", { name: /^Reorder / })
-        .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["Reorder Bravo", "Reorder Charlie", "Reorder Alpha"]);
+    expect(pinnedLabels(popup)).toEqual([
+      "Reorder Bravo",
+      "Reorder Charlie",
+      "Reorder Alpha",
+    ]);
     expect(
       within(popup).getByRole("button", { name: "Reorder Alpha" }),
     ).toHaveFocus();
@@ -300,4 +327,45 @@ it("keeps focus on a plugin's row when a click on its pin moves it", async () =>
     within(popup).getByRole("button", { name: "Pin Alpha" }),
   ).toBeVisible();
   expect(within(popup).getByRole("button", { name: "Alpha" })).toHaveFocus();
+});
+
+it("drops a quickly dragged plugin where the pointer let go", async () => {
+  render(<Reorderable />);
+  // jsdom lays nothing out: stack the rows 40 px apart below a 40 px header.
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      const row = this.closest("[data-plugin-key]");
+      const rows = [...document.querySelectorAll("[data-plugin-key]")];
+      return row
+        ? new DOMRect(0, 40 + rows.indexOf(row) * 40, 200, 40)
+        : new DOMRect(0, 0, 200, 200);
+    },
+  );
+  const { popup } = await openPopover();
+  const pointer = (target: Element | Document, type: string, y: number) =>
+    target.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        isPrimary: true,
+        button: 0,
+        clientX: 100,
+        clientY: y,
+      }),
+    );
+  // One batch, as when a busy page gets the whole drag before React renders.
+  act(() => {
+    pointer(
+      within(popup).getByRole("button", { name: "Charlie" }),
+      "pointerdown",
+      140,
+    );
+    pointer(document, "pointermove", 42);
+    pointer(document, "pointerup", 42);
+  });
+  expect(pinnedLabels(popup)).toEqual([
+    "Reorder Charlie",
+    "Reorder Alpha",
+    "Reorder Bravo",
+  ]);
 });

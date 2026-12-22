@@ -12,6 +12,7 @@ import {
 } from "react";
 import { SmileyIcon } from "../../shared/design-system/icons";
 import { useReadyImage } from "../../shared/design-system/useReadyImage";
+import { useSharpImage } from "../../shared/design-system/useSharpImage";
 import { Button } from "../../shared/design-system/ui/Button";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { ReactionDelivery, ReactionTool } from "../conversation/ReactionTool";
@@ -27,7 +28,6 @@ import type {
 } from "../relay/contracts";
 import { isReactionShortcode, type CustomEmoji } from "../relay/emoji";
 import type { RelaySession } from "../relay/session";
-import type { OutgoingEvent } from "../relay/outbox";
 import { selectProfiles } from "../relay/profile-selection";
 import styles from "./Messages.module.css";
 import { isUnicodeEmojiOnly } from "./emoji-size";
@@ -56,12 +56,13 @@ function useReactionAction({ row, session, disabled }: Props) {
     },
     [],
   );
-  const blocksToggle = (item: OutgoingEvent) =>
-    (item.delivery === "sending" ||
-      item.delivery === "failed" ||
-      item.delivery === "unknown") &&
-    session.messages.reactionTarget(item.event) === row.id;
-  const isBusy = () => session.outbox?.snapshot?.().some(blocksToggle) ?? false;
+  const isBusy = () => {
+    const snapshot = session.outbox?.snapshot?.();
+    return (
+      !!snapshot &&
+      session.messages.unconfirmedReactions(snapshot, row.id).length > 0
+    );
+  };
   const busy = useSyncExternalStore(
     session.outbox?.subscribe ?? noSubscribe,
     isBusy,
@@ -75,8 +76,7 @@ function useReactionAction({ row, session, disabled }: Props) {
       )
       ?.events.filter((event) => event.authorId === session.viewer) ?? [];
   const toggle = (content: string, emoji?: CustomEmoji) => {
-    if (!active.current || session.outbox?.snapshot().some(blocksToggle))
-      return false;
+    if (!active.current || isBusy()) return false;
     try {
       const own = mine(content, emoji);
       if (own.length) session.messages.remove(own.map((event) => event.id));
@@ -135,7 +135,7 @@ function ReactionGlyph({
   session: RelaySession;
 }) {
   const emoji = useReactionEmoji(reaction, session);
-  const source = emoji ? session.media(emoji.url) : undefined;
+  const source = emoji ? session.media(emoji.url, "emoji") : undefined;
   return source ? (
     <ReactionImage key={source} source={source} reaction={reaction} />
   ) : (
@@ -150,7 +150,9 @@ function ReactionImage({
   source: string;
   reaction: MessageReaction;
 }) {
-  const { status, failing, image } = useReadyImage(source, "eager");
+  const ready = useReadyImage(source, "eager");
+  const { status, failing } = ready;
+  const image = useSharpImage(ready);
   // A source that failed keeps the placeholder until a retry loads.
   const placeholder = failing && status !== "loaded";
   return (

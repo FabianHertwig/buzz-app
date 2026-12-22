@@ -17,6 +17,8 @@ import {
 import { afterPresentation } from "./presentation";
 import {
   playNotificationSound,
+  createNotificationSoundPlayback,
+  SOUND_NAMES,
   resolveCategorySound,
   type SoundName,
 } from "./sound";
@@ -53,7 +55,26 @@ export type NotificationDockBadge = Readonly<{
    * precedence. Otherwise, badges are eligible only if one external plugin contributes. */
   order?: number;
 }>;
+type AudibleSound = Exclude<SoundName, "silent">;
+type SoundSelector = Readonly<{
+  id: string;
+  /** Pure and synchronous. Undefined, invalid values and throws decline. */
+  select(
+    input: Readonly<{ target: OpenTarget; category: string }>,
+  ): AudibleSound | undefined;
+}>;
 export interface Notifications {
+  /** Bundled, non-silent names accepted by soundSelector and previewSound. */
+  soundNames(): readonly AudibleSound[];
+  /** Select audio only, after OS acceptance and all existing eligibility and
+   * sound checks. First valid choice in code-unit contribution-key order wins.
+   * Selectors can observe targets/categories beyond their plugin's own alerts;
+   * purity is an author contract, not a sandbox. Removing or disabling selectors
+   * restores category defaults, including in-flight alerts. */
+  soundSelector(selector: SoundSelector): () => void;
+  /** User-initiated preview. Obeys master alerts/Sound, stops on account changes
+   * and plugin disposal; return value stops it on UI dismissal or replacement. */
+  previewSound(name: AudibleSound): () => void;
   register(
     category: NotificationCategoryDescriptor,
   ): Readonly<{ submit(input: NotificationInput): Promise<boolean> }>;
@@ -89,6 +110,8 @@ const categories = Object.freeze([
   { key: "agent", label: "Solo chat completions" },
   { key: OWN_AGENT_MESSAGES, label: "Messages from your agents" },
 ]);
+const builtIn = (category: string) =>
+  categories.some(({ key }) => key === category);
 const FRESH_MS = 120_000;
 export type NotificationSnapshot = Readonly<{
   viewer: string | undefined;
@@ -111,6 +134,7 @@ export class NotificationsService extends Service implements Notifications {
   readonly indicator = createUnreadIndicator();
   private readonly contributions;
   private readonly gates;
+  private readonly soundSelectors;
   private readonly dockBadges;
   private readonly listeners = new Set<() => void>();
   private readonly pending = new Set<Candidate>();
@@ -144,11 +168,13 @@ export class NotificationsService extends Service implements Notifications {
       typeof document !== "undefined" &&
       document.visibilityState === "visible" &&
       document.hasFocus(),
+    private readonly preview = createNotificationSoundPlayback,
   ) {
     super(ctx, "notifications");
     this.contributions =
       createContributions<NotificationCategoryDescriptor>(ctx);
     this.gates = createContributions<NotificationGate>(ctx);
+    this.soundSelectors = createContributions<SoundSelector>(ctx);
     this.dockBadges = createContributions<NotificationDockBadge>(ctx);
     this.state = Object.freeze({
       viewer: undefined,
@@ -444,6 +470,60 @@ export class NotificationsService extends Service implements Notifications {
       resolveCategorySound(this.state.preferences.sounds, category) !== "silent"
     );
   }
+  soundNames = () => Object.freeze([...SOUND_NAMES]);
+  soundSelector(selector: SoundSelector) {
+    if (
+      !selector ||
+      typeof selector.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(selector.id) ||
+      typeof selector.select !== "function"
+    )
+      throw new Error("A sound selector needs an id and select()");
+    return this.soundSelectors.register(this.ctx, selector);
+  }
+  private selectedSound(item: Candidate): SoundName {
+    for (const selector of [...this.soundSelectors.snapshot()].sort((a, b) =>
+      a.key < b.key ? -1 : a.key > b.key ? 1 : 0,
+    )) {
+      try {
+        const name = selector.select(
+          Object.freeze({ target: item.target, category: item.category }),
+        );
+        if (SOUND_NAMES.includes(name as AudibleSound))
+          return name as AudibleSound;
+      } catch {
+        // A broken plugin cannot block native delivery or its default sound.
+      }
+    }
+    return resolveCategorySound(this.state.preferences.sounds, item.category);
+  }
+  previewSound(name: AudibleSound): () => void {
+    const viewer = this.state.viewer;
+    const owner = this.ctx.pluginOwner;
+    const allowed = () =>
+      !this.closed &&
+      !!viewer &&
+      this.state.viewer === viewer &&
+      !!owner &&
+      this.ctx.pluginStatus.isActive(owner.id, owner.revision) &&
+      !this.state.developmentPaused &&
+      this.state.preferences.enabled &&
+      this.state.preferences.sound;
+    if (!SOUND_NAMES.includes(name) || !allowed()) return () => {};
+    const playback = this.preview(name);
+    if (!playback) return () => {};
+    const stop = this.ctx.effect(() => {
+      const unsubscribe = this.subscribe(() => {
+        if (!allowed()) void stop();
+      });
+      return () => {
+        unsubscribe();
+        playback.stop();
+      };
+    });
+    void playback.finished.then(() => stop());
+    return () => void stop();
+  }
   /** Whether every registered gate lets this target alert. */
   gated(target: OpenTarget) {
     return this.gates.snapshot().every((gate) => {
@@ -592,9 +672,7 @@ export class NotificationsService extends Service implements Notifications {
       "scope" in target && target.scope
         ? target.scope.communityOrigin
         : "local";
-    const source = categories.some((item) => item.key === category)
-      ? "message"
-      : category;
+    const source = builtIn(category) ? "message" : category;
     const key = JSON.stringify([scope, source, input.sourceKey]);
     const now = Date.now();
     this.revalidate();
@@ -697,7 +775,14 @@ export class NotificationsService extends Service implements Notifications {
             // owns current membership/channel access; admission's
             // selected-session gate must not turn a still-valid prior
             // notification into a dead click.
-            void this.navigation.open(item.target).catch(this.reportError);
+            // A message alert opens ready to reply; plugin targets keep
+            // their destination's default focus.
+            void this.navigation
+              .open(
+                item.target,
+                builtIn(item.category) ? { focus: "composer" } : undefined,
+              )
+              .catch(this.reportError);
           },
           (error) => {
             // Native failure can arrive before `show` resolves. Cancellation is
@@ -724,9 +809,7 @@ export class NotificationsService extends Service implements Notifications {
         this.allowed(item) &&
         item.eligible() === true
       )
-        this.playSound(
-          resolveCategorySound(this.state.preferences.sounds, item.category),
-        );
+        this.playSound(this.selectedSound(item));
     } catch (error) {
       this.pending.delete(item);
       this.reportError(error);

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { startingChatTitle } from "./chat-title";
+import { isStartingChatTitle, startingChatTitle } from "./chat-title";
 import { mentionDraft } from "../messages/mention-draft";
 import { typedDraft } from "../messages/composer-testing";
 
@@ -73,4 +73,50 @@ it("drops leading namesake tags with their full-key qualifiers", () => {
     mentionDraft({ text: "@Jitter @Jitter fix the build", recipients: [a, b] }),
   );
   expect(startingChatTitle(draft)).toBe("fix the build");
+});
+
+it("drops a leading team tag, which the sent text spells as its members' names", () => {
+  const member = (pubkey: string, name: string, team: string) => ({
+    pubkey: pubkey.repeat(64),
+    name,
+    team,
+    start: 0,
+    end: team.length + 1,
+  });
+  const title = (text: string, team: string) =>
+    startingChatTitle(
+      typedDraft(
+        mentionDraft({
+          text,
+          recipients: [member("a", "Ann", team), member("b", "Bo", team)],
+        }),
+      ),
+    );
+  expect(title("@crew do X", "crew")).toBe("do X");
+  expect(title("@Ann's team do X", "Ann's team")).toBe("do X");
+});
+
+it("strips leading same-community HTTPS /open/ links from titles while keeping other origins and matching legacy defaults", () => {
+  const origin = "https://community.example";
+  const sameMessage = `${origin}/open/message?channel=design&id=${"c".repeat(64)}`;
+  const sameChannel = `${origin}/open/channel/design`;
+  const otherMessage = `https://other.example/open/message?channel=design&id=${"c".repeat(64)}`;
+  expect(startingChatTitle(`${sameMessage} Summarize this`, origin)).toBe(
+    "Summarize this",
+  );
+  expect(
+    startingChatTitle(`${sameMessage}\n${sameChannel} Compare both`, origin),
+  ).toBe("Compare both");
+  expect(startingChatTitle(sameChannel, origin)).toBe("Chat");
+  // Other community origins stay literal title text.
+  expect(startingChatTitle(`${otherMessage} Summarize this`, origin)).toBe(
+    `${otherMessage} Summarize this`.slice(0, 80),
+  );
+  // Automatic naming accepts both stripped titles and older clients' unstripped defaults.
+  const prompt = `${sameMessage} Summarize this`;
+  expect(isStartingChatTitle("Summarize this", prompt, origin)).toBe(true);
+  expect(isStartingChatTitle(startingChatTitle(prompt), prompt, origin)).toBe(
+    true,
+  );
+  expect(isStartingChatTitle("Custom user title", prompt, origin)).toBe(false);
 });

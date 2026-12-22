@@ -1,6 +1,9 @@
 import type { ReactNode } from "react";
 import { AvatarArtworkContext } from "../../shared/design-system/ui/Avatar";
+import { ShouldFreezeContext } from "../../shared/design-system/ui/StillFrame";
+import { mayAnimate } from "../profiles/may-animate";
 import { agentAvatars } from "./avatar-packs";
+import { useAvatarsStill } from "./PackedAgentAvatar";
 
 const packsBySource = new Map(
   agentAvatars.flatMap((avatar) => [
@@ -28,7 +31,9 @@ export function AgentAvatarArtworkProvider({
 }) {
   return (
     <AvatarArtworkContext value={renderArtwork}>
-      {children}
+      <ShouldFreezeContext value={useAvatarsStill() ? mayAnimate : null}>
+        {children}
+      </ShouldFreezeContext>
     </AvatarArtworkContext>
   );
 }

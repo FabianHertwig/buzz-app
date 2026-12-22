@@ -16,9 +16,11 @@ import type {
   WriteOptions,
 } from "../features/agents/attention-objects";
 import type {
+  AttentionActivity,
   AttentionSpend,
   WatchSpend,
 } from "../features/agents/attention-spend";
+import type { Context } from "./client";
 import type { AgentAttention } from "../features/agents/service";
 import { WEEKDAYS } from "../features/agents/calendar";
 import { type BuzzToolName, TOOL_TITLES } from "./tool-titles";
@@ -40,6 +42,13 @@ const scope = {
   ...str,
   description: "The Interest you work for; another's object is wrong-scope.",
 };
+const reason = {
+  ...str,
+  description: "Optional short reason to keep in the removal history.",
+  maxLength: 240,
+};
+const HISTORY =
+  "history shows recent fires, completions and removals on this device, kept for up to seven days. started_turn says whether Buzz handed that fire to the agent harness. Times are Unix milliseconds.";
 const unbounded = {
   anyOf: [int, { type: "string", enum: ["unbounded"] }],
 } as const;
@@ -195,7 +204,7 @@ export const ATTENTION_TOOLS: readonly Tool[] = [
   ),
   tool(
     "interest_show",
-    `One Interest and its expected_state, and its current watches' last_7_days together. ${SPEND}`,
+    `One Interest and its expected_state, its own history and its watches' history. Recently removed Interests return result: removed with the removal metadata. The current watches' last_7_days are counted together. ${HISTORY} ${SPEND}`,
     { id },
     ["id"],
   ),
@@ -203,7 +212,7 @@ export const ATTENTION_TOOLS: readonly Tool[] = [
   tool(
     "interest_remove",
     'Remove an Interest that has no watches: once it has no remaining purpose, remove its watches, then it. Success returns result: "removed", or "absent" when nothing had that id (already removed, or no such id: check the id); both are success.',
-    { id, expected_state: token },
+    { id, expected_state: token, reason },
     ["id", "expected_state"],
   ),
   tool(
@@ -212,7 +221,7 @@ export const ATTENTION_TOOLS: readonly Tool[] = [
 
 Event watch: it hears the channels you may read: those you are a member of, and public channels you have not joined. "all" means all of those, but hears a public channel you have not joined only about 30 seconds late. A delivery channel must be one you are a member of; the relay decides where you may post. Creating or enabling a watch, adding listening channels or changing its delivery channel requires confirmed access. Removing or reordering an explicit listening list checks no unchanged channels; changing from all to an explicit list checks the full list. Other edits on active event watches and timers keep working while access is unconfirmed or lost. Event delivery still checks current access. Writing an enabled source starts a new run and requires confirmed destination membership. It sees events that arrive while it is on: an earlier since does not replay older ones. Each matching event watch runs independently. Prefer deterministic selectors for hard rules; use the classifier only for judgment. authors keeps only those authors, exclude_authors: ["OWNER_HEX"] drops the owner's own messages, and is_reply: false keeps only top-level messages (true: only thread replies). A watch has authors or exclude_authors, not both. When a watch reports to the owner, exclude the owner's messages unless they are the signal.
 
-Classifier, for noisy event watches or source subscriptions: Jev tests relevance after the normal filters. It sees one event or emitted source output, not history, and has no tools. Use named yes/no questions, for example {"questions":{"release_blocked":{"question":"Does the event say the release cannot proceed until something is fixed?","true":"It reports a release blocker, in any form: a question, an instruction or a status report.","false":"Routine release progress, or a problem that does not stop the release."}}}. Write questions for the facts the Interest needs, not for message types, and accept any phrasing of those facts. Ask one thing per question. The event passes when any question says yes, and each added question can add extra passes, so keep them few. For "A but not B", write one question that says so. Optional per question: true and false descriptions, guidance for examples and exclusions, and threshold (default 0.2; lower passes more). Change a threshold only when eval cases support it. Keep actions in the Interest. Pass uncertain cases. Errors pass events through. Every answer says classifier: available or unavailable. Classifiers can be saved either way and run once one is available; until then a classified watch's events pass unchecked, and the turn they start says so in a <watch-classifier> block.
+Classifier, for noisy event watches or source subscriptions: Jev tests relevance after the normal filters. It sees one event or emitted source output, not history, and has no tools. Use named yes/no questions, for example {"questions":{"release_blocked":{"question":"Does the event say the release cannot proceed until something is fixed?","true":"It reports a release blocker, in any form: a question, an instruction or a status report.","false":"Routine release progress, or a problem that does not stop the release."}}}. Write questions for the facts the Interest needs, not for message types, and accept any phrasing of those facts. Ask one thing per question. The event passes when any question says yes, and each added question can add extra passes, so keep them few. For "A but not B", write one question that says so. Optional per question: true and false descriptions, guidance for examples and exclusions, and threshold (default 0.2; lower passes more). Change a threshold only when eval cases support it. Keep actions in the Interest. Pass uncertain cases. Errors pass events through. When a classifier is available, an event with no text, other than a reaction (such as a deletion), skips it and passes only when the watch names its kind. Every answer says classifier: available or unavailable. Classifiers can be saved either way and run once one is available; until then a classified watch's events pass unchecked, and the turn they start says so in a <watch-classifier> block.
 
 All subscription types share delivery: channel and optional root continue that conversation; omit both for an independent turn with the Interest instructions. A root requires a channel. Source providers are supplied by plugins and own their configuration. Empty output starts no agent turn. Attention off or watch_disable cancels execution and queued output; watch_enable restarts a completed source. The address selects the execution conversation and default posting destination; explicit reporting instructions in the Interest take precedence. It grants no additional permission.
 
@@ -274,10 +283,17 @@ ${WRITES}`,
       ],
     ] as const
   ).map(([name, description]) =>
-    tool(name, description, { id, interest: scope, expected_state: token }, [
-      "id",
-      "expected_state",
-    ]),
+    tool(
+      name,
+      description,
+      {
+        id,
+        interest: scope,
+        expected_state: token,
+        ...(name === "watch_remove" && { reason }),
+      },
+      ["id", "expected_state"],
+    ),
   ),
   tool(
     "watch_rearm",
@@ -297,13 +313,13 @@ ${WRITES}`,
   ),
   tool(
     "watch_show",
-    `One watch and its expected_state; for a timer, its used occurrences, next_due and status. An addressed watch also reports held or blocked delivery when destination membership is unconfirmed or absent. ${SPEND}`,
+    `One watch and its expected_state; for a timer, its used occurrences, next_due and status. An addressed watch also reports held or blocked delivery when destination membership is unconfirmed or absent. Recently removed watches return result: removed with the removal metadata. ${HISTORY} ${SPEND}`,
     { id, interest: scope },
     ["id"],
   ),
   tool(
     "watch_list",
-    `Watch summaries, each with its last_7_days. status spent finds spent timers. ${SPEND}`,
+    `Watch summaries, each with its last_7_days. status spent finds spent timers. By default, a recently removed watch appears when its delivery address at removal matches this conversation. Use status removed to list removed watches across conversations and independent Interests, or watch_show to look one up by ID. A removed watch reports who removed it and when. ${SPEND}`,
     {
       interest: str,
       type: { type: "string", enum: ["event", "timer", "source"] },
@@ -316,6 +332,7 @@ ${WRITES}`,
           "inactive",
           "spent",
           "completed",
+          "removed",
         ],
       },
       search: { ...str, description: "Case-sensitive, in ids and names." },
@@ -350,11 +367,15 @@ export async function callAttentionTool(
   attention: AgentAttention,
   name: string,
   args: Args,
+  context?: Context,
 ) {
   const classifier = attention.classifier();
   try {
     return JSON.stringify(
-      { classifier, ...(await run(attention, name, args, classifier)) },
+      {
+        classifier,
+        ...(await run(attention, name, args, classifier, context)),
+      },
       null,
       1,
     );
@@ -370,6 +391,7 @@ async function run(
   name: string,
   args: Args,
   classifier: "available" | "unavailable",
+  context: Context | undefined,
 ): Promise<object> {
   const note = (object: ShownObject | null) =>
     classifier === "unavailable" &&
@@ -385,9 +407,7 @@ async function run(
       ...note(object),
     };
   };
-  /** A remove that succeeded says so: the show after it finds nothing, and
-   * an agent would read that "not-found" as a failure. "absent" says nothing
-   * was there, so a mistyped id is not taken for a removal. */
+  /** "absent" says nothing was there to remove in this call. */
   const removed = async (write: () => ReturnType<AgentAttention["write"]>) => {
     const { existed, expected_state } = await write();
     return { result: existed ? "removed" : "absent", expected_state };
@@ -395,6 +415,23 @@ async function run(
   /** The last week's spend, when this agent's attention reports it. */
   const spent = () => attention.spend?.();
   const scoped = text(args.interest);
+  const removal = () => {
+    const stated = text(args.reason)?.slice(0, reason.maxLength);
+    const root = context?.sourceRoot ?? context?.root;
+    return {
+      ...(context?.channel ? { channel: context.channel } : {}),
+      ...(root ? { root } : {}),
+      ...(context?.sourceRoot &&
+      context.root &&
+      context.root !== context.sourceRoot
+        ? { invocation_root: context.root }
+        : {}),
+      ...(!context?.channel && context?.session
+        ? { session: context.session.sessionKey }
+        : {}),
+      ...(stated ? { reason: stated } : {}),
+    };
+  };
   const watch = (key: string) => `watch/${required(args, key)}`;
   const options = () => ({
     expected: required(args, "expected_state"),
@@ -443,7 +480,13 @@ async function run(
     }
     case "interest_show": {
       const interest = required(args, "id");
-      const result = await attention.show(`interest/${interest}`);
+      const result = withHistory(
+        await attention.show(`interest/${interest}`),
+        (await recent(attention)).filter(
+          (entry) => entry.interest_id === interest,
+        ),
+        (entry) => entry.type === "interest",
+      );
       const spend = result.object && (await spent());
       if (!spend) return result;
       return {
@@ -462,6 +505,7 @@ async function run(
       return removed(() =>
         attention.write(`interest/${required(args, "id")}`, null, {
           expected: required(args, "expected_state"),
+          removal: removal(),
         }),
       );
     case "watch_add": {
@@ -571,9 +615,27 @@ async function run(
       );
     }
     case "watch_remove":
-      return removed(() => attention.write(watch("id"), null, options()));
+      return removed(() =>
+        attention.write(watch("id"), null, {
+          ...options(),
+          removal: removal(),
+        }),
+      );
     case "watch_show": {
-      const result = await shown(attention.show(watch("id"), scoped));
+      const found = await shown(attention.show(watch("id"), scoped));
+      const interest =
+        found.object && found.object.type !== "interest"
+          ? found.object.interest_id
+          : scoped;
+      const result = withHistory(
+        found,
+        (await recent(attention)).filter(
+          (entry) =>
+            entry.type !== "interest" &&
+            entry.id === args.id &&
+            (!interest || entry.interest_id === interest),
+        ),
+      );
       const spend = result.object && (await spent());
       return spend
         ? {
@@ -585,6 +647,7 @@ async function run(
     }
     case "watch_list": {
       const search = text(args.search);
+      const status = text(args.status);
       const list = attention
         .watches({
           ...(scoped ? { interest: scoped } : {}),
@@ -593,9 +656,7 @@ async function run(
           args.type === "source"
             ? { type: args.type }
             : {}),
-          ...(typeof args.status === "string"
-            ? { status: args.status as never }
-            : {}),
+          ...(status ? { status: status as never } : {}),
           ...(search ? { search } : {}),
         })
         .map((summary) =>
@@ -603,14 +664,36 @@ async function run(
             ? { ...summary, classifier: "unavailable" }
             : summary,
         );
+      // Delivery uses the calling address even when a harness shares a
+      // session across several threads.
+      const conversation =
+        !status && context?.channel
+          ? {
+              channel: context.channel,
+              root: context.topLevel ? undefined : context.root,
+            }
+          : undefined;
+      const removedSummaries =
+        status === "removed" || conversation
+          ? await removedWatches(
+              attention,
+              scoped,
+              text(args.type),
+              search,
+              conversation,
+            )
+          : [];
       const spend = list.length ? await spent() : undefined;
       return {
-        watches: spend
-          ? list.map((summary) => ({
-              ...summary,
-              last_7_days: spendOf(spend, summary.id),
-            }))
-          : list,
+        watches: [
+          ...(spend
+            ? list.map((summary) => ({
+                ...summary,
+                last_7_days: spendOf(spend, summary.id),
+              }))
+            : list),
+          ...removedSummaries,
+        ],
         ...(spend ? noted(spend) : {}),
       };
     }
@@ -621,11 +704,87 @@ async function run(
       });
     case "wake_cancel":
       return {
-        cancelled: attention.cancelWake(required(args, "wake"), scoped),
+        cancelled: attention.cancelWakeSaved
+          ? await attention.cancelWakeSaved(required(args, "wake"), scoped)
+          : attention.cancelWake(required(args, "wake"), scoped),
       };
     default:
       throw new Error(`No tool ${name}`);
   }
+}
+
+const recent = (attention: AgentAttention) =>
+  attention.recentActivity?.() ?? [];
+type Removal = Extract<AttentionActivity, { event: "removed" }>;
+const isRemoval = (entry: AttentionActivity): entry is Removal =>
+  entry.event === "removed";
+const reportedActivity = (entry: AttentionActivity) => {
+  if (!isRemoval(entry)) return entry;
+  const { delivery: _, ...activity } = entry;
+  return activity;
+};
+
+function withHistory<T extends { object: ShownObject | null; result: string }>(
+  result: T,
+  history: readonly AttentionActivity[],
+  current = (_entry: Removal) => true,
+) {
+  const removed = result.object
+    ? undefined
+    : history.find(
+        (entry): entry is Removal => isRemoval(entry) && current(entry),
+      );
+  if (!removed && !result.object) return result;
+  return {
+    ...result,
+    result: removed ? ("removed" as const) : result.result,
+    ...(removed && { removed: reportedActivity(removed) }),
+    ...(history.length && {
+      history: history.slice(0, 20).map(reportedActivity),
+    }),
+  };
+}
+
+async function removedWatches(
+  attention: AgentAttention,
+  interest?: string,
+  type?: string,
+  search = "",
+  conversation?: { channel: string; root: string | undefined },
+) {
+  const history = await recent(attention);
+  if (!history.some(isRemoval)) return [];
+  const seen = new Set(attention.watches().map(({ id }) => id));
+  return history
+    .flatMap((entry) => {
+      if (
+        !isRemoval(entry) ||
+        entry.type === "interest" ||
+        (interest && entry.interest_id !== interest) ||
+        seen.has(entry.id)
+      )
+        return [];
+      seen.add(entry.id);
+      if ((type && entry.type !== type) || !entry.id.includes(search))
+        return [];
+      if (
+        conversation &&
+        (entry.delivery?.channel !== conversation.channel ||
+          entry.delivery.root !== conversation.root)
+      )
+        return [];
+      const { id, interest_id, type: watchType } = entry;
+      return [
+        {
+          id,
+          interest_id,
+          type: watchType,
+          status: "removed",
+          removed: reportedActivity(entry),
+        },
+      ];
+    })
+    .slice(0, 100);
 }
 
 /** Watch `id`'s spend: no wakes when it has none recorded. */

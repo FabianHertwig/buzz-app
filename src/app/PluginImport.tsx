@@ -1,3 +1,5 @@
+import { usePluginReview } from "../features/marketplace/PluginProductDialog";
+import { checkoutDescription } from "./PluginCheckout";
 import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
 import { Field } from "../shared/design-system/ui/Field";
 import { Input } from "../shared/design-system/ui/Input";
@@ -23,6 +25,8 @@ import { FolderOpenIcon } from "../shared/design-system/icons/index";
 import {
   PluginAccessReview,
   PluginBatchAccessReview,
+  pluginAccessIncreases,
+  useAgentEnvReview,
 } from "./PluginAccessReview";
 import {
   sharedPluginUpdateChecks,
@@ -38,7 +42,7 @@ type ImportCandidate = ImportPreview["candidates"][number];
 import {
   pluginUpdateSource,
   updateSourceKey,
-  type GitUpdateSource,
+  type PluginUpdateSource,
 } from "../plugins/updates";
 import type { GitPluginSource } from "../features/navigation/targets";
 
@@ -160,16 +164,18 @@ export function PluginImport({
   onRequestEnded,
   holdReview,
   queuedUpdate,
+  productDialog,
 }: {
   initialGit?: GitPluginSource | undefined;
   updateAction?:
     | {
-        source: GitUpdateSource;
+        source: PluginUpdateSource;
         candidateRevision?: string;
         candidatePublisher?: string | null;
       }
     | undefined;
   requestSignal?: AbortSignal | undefined;
+  productDialog?: HTMLElement | undefined;
   initialUpdateAvailable?: boolean;
   updateChecks?: PluginUpdateChecks | undefined;
   plugins: PluginManager;
@@ -210,6 +216,7 @@ export function PluginImport({
 }) {
   const imports = plugins.imports;
   const [open, setOpen] = useState(!!initialGit);
+  usePluginReview(!!productDialog && open);
   const [dragging, setDragging] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const checkAgain = useRef<HTMLButtonElement>(null);
@@ -552,8 +559,12 @@ export function PluginImport({
                 : "an unknown source"
         }; remove it first to install it from ${sourceLabel(preview.source, candidate.path)}.`
       : null;
-  const constraint =
-    updateAction?.source ?? (bound ? bound.source : initialGit);
+  // A folder update reads its saved folder; only Git updates are pinned.
+  const updateGit =
+    updateAction && "repository" in updateAction.source
+      ? updateAction.source
+      : undefined;
+  const constraint = updateGit ?? (bound ? bound.source : initialGit);
   const linkConstrained = !bound && !!(constraint?.commit || constraint?.path);
   const pinned = bound
     ? requested
@@ -588,22 +599,33 @@ export function PluginImport({
     : requested && !conflict
       ? existing
       : undefined;
+  const releaseTarget = updateId ? currentPlugin : existing;
+  const increasesEffectiveAccess = (
+    next: ImportCandidate | undefined,
+    previous: PluginInfo | undefined,
+  ) =>
+    !!next &&
+    !!previous &&
+    pluginAccessIncreases(next.manifest, previous.manifest);
   const upToDate =
     !conflict &&
     !pinError &&
     !changesReference &&
-    // An identical package can still establish a missing source. Native keeps
-    // its enabled state and existing rollback target for the same revision.
+    // An identical package can still establish a missing source or grant
+    // previously stripped access (such as `agentEnv` after an upgrade). Native
+    // keeps its enabled state and existing rollback target for the same revision.
     !(updateId && !savedSource) &&
+    !increasesEffectiveAccess(candidate, releaseTarget) &&
     !!existing &&
-    samePluginRelease(candidate, updateId ? currentPlugin : existing);
+    samePluginRelease(candidate, releaseTarget);
   const updateAvailable =
     !error &&
     !(checkError && !preview) &&
     (preview
       ? !upToDate
       : checkedRelease !== undefined
-        ? !samePluginRelease(checkedRelease, currentPlugin)
+        ? !samePluginRelease(checkedRelease, currentPlugin) ||
+          increasesEffectiveAccess(sourceCheck?.candidate, currentPlugin)
         : initialUpdateAvailable);
   useEffect(() => {
     if (!reviewRequested || loading) return;
@@ -900,7 +922,7 @@ export function PluginImport({
     if (!imports) return;
     setOpen(true);
     if (savedSource && "root" in savedSource && updateId) {
-      void load(() => imports.previewFolder(updateId));
+      void load(() => imports.previewFolder(updateId), !!updateAction);
       return;
     }
     checkSavedSource(false);
@@ -923,7 +945,7 @@ export function PluginImport({
         signed?.repository ?? source.repository,
         source.reference,
         signed?.token,
-        ...gitScope(updateAction?.source.commit, source.path),
+        ...gitScope(updateGit?.commit, source.path),
       );
     };
     void load(acquire, !!updateAction, true);
@@ -1155,6 +1177,13 @@ export function PluginImport({
       }
     }
   }
+  const reviewPairs = batchReview
+    ? batchTargets.map((item) => [item.manifest, undefined] as const)
+    : ([[singleReviewTarget?.manifest, existing?.manifest]] as const);
+  const { deviceEnv, onRetryDeviceEnv, awaitingDeviceEnv } = useAgentEnvReview(
+    open && reviewing,
+    reviewPairs,
+  );
   if (!imports) return null;
   const addButton = (
     <Button
@@ -1274,6 +1303,10 @@ export function PluginImport({
       )}
       <Dialog
         open={open}
+        placement={productDialog ? "inline" : undefined}
+        closeVariant={productDialog ? "glass" : "subtle"}
+        container={productDialog}
+        motion={productDialog ? "none" : "default"}
         onOpenChange={(next) => {
           if (!next) void close();
         }}
@@ -1316,7 +1349,21 @@ export function PluginImport({
             "No plugins found"
           )
         }
-        description={
+        description={checkoutDescription(
+          productDialog &&
+            reviewing &&
+            !error &&
+            !showUnchanged &&
+            singleReviewTarget &&
+            preview
+            ? {
+                id: singleReviewTarget.manifest.id,
+                source: preview.source,
+                release: preview.commit
+                  ? { label: "Commit", value: preview.commit }
+                  : undefined,
+              }
+            : undefined,
           updateAction
             ? "Save unfinished forms and stop active plugin workers before you update. Updating an enabled plugin reloads it immediately."
             : error || showUnchanged
@@ -1331,12 +1378,14 @@ export function PluginImport({
                       ? "Select one or more plugins to review before installing."
                       : "Select a plugin to review before installing."
                     : "Try another folder or repository."
-                : "Load built plugins containing manifest.json and plugin.js. Buzz doesn’t build source code or run install scripts."
-        }
+                : "Load built plugins containing manifest.json and plugin.js. Buzz doesn’t build source code or run install scripts.",
+        )}
         size={
-          error || (reviewing && (updating || batchAllExisting))
-            ? "compact"
-            : "wide"
+          productDialog
+            ? "medium"
+            : error || (reviewing && (updating || batchAllExisting))
+              ? "compact"
+              : "wide"
         }
         footerGap={reviewing && updating ? "compact" : "default"}
         leadingActions={
@@ -1401,7 +1450,8 @@ export function PluginImport({
                       !(savedSource && "root" in savedSource)
                     ) {
                       setReviewing(false);
-                    } else void dismiss();
+                    } else if (productDialog) void close();
+                    else void dismiss();
                   }}
                 >
                   Back
@@ -1470,7 +1520,10 @@ export function PluginImport({
                     variant="prominent"
                     type="button"
                     disabled={
-                      blocked || retired || existing?.source === "bundled"
+                      blocked ||
+                      retired ||
+                      existing?.source === "bundled" ||
+                      awaitingDeviceEnv
                     }
                     onClick={() => void installCandidate()}
                   >
@@ -1514,6 +1567,8 @@ export function PluginImport({
             manifest={candidate.manifest}
             previousManifest={existing?.manifest}
             unchangedOnly
+            deviceEnv={deviceEnv}
+            onRetryDeviceEnv={onRetryDeviceEnv}
           />
         )}
         <div hidden={!!error || showUnchanged}>
@@ -1592,6 +1647,9 @@ export function PluginImport({
                         disabled={blocked}
                         readOnly={!!bound || linkConstrained}
                         placeholder="https://github.com/owner/repository"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         onChange={(event) => setRepository(event.target.value)}
                       />
                     </Field>
@@ -1608,6 +1666,9 @@ export function PluginImport({
                         disabled={blocked}
                         readOnly={!!bound || linkConstrained}
                         placeholder="Repository default"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         onChange={(event) => setReference(event.target.value)}
                       />
                     </Field>
@@ -1621,6 +1682,9 @@ export function PluginImport({
                         disabled={blocked}
                         readOnly={!!bound || linkConstrained}
                         placeholder="Whole repository"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         onChange={(event) => setFolder(event.target.value)}
                       />
                     </Field>
@@ -1875,14 +1939,17 @@ export function PluginImport({
                 {reviewing && updateError && error?.message !== updateError && (
                   <p className="m-0">{updateError}</p>
                 )}
-                {reviewing && (requested || pinned) && preview.commit && (
-                  <p className="m-0 break-all text-caption text-muted">
-                    Commit {shortCommit(preview.commit)}
-                    {pinned && !pinError
-                      ? ` (matches the requested commit, verified on ${constraint?.reference || "the repository default branch"})`
-                      : ""}
-                  </p>
-                )}
+                {reviewing &&
+                  !productDialog &&
+                  (requested || pinned) &&
+                  preview.commit && (
+                    <p className="m-0 break-all text-caption text-muted">
+                      Commit {shortCommit(preview.commit)}
+                      {pinned && !pinError
+                        ? ` (matches the requested commit, verified on ${constraint?.reference || "the repository default branch"})`
+                        : ""}
+                    </p>
+                  )}
                 {reviewing && conflict && <p className="m-0">{conflict}</p>}
                 {reviewing && updating && !updateId && !requested && (
                   <p>
@@ -1910,6 +1977,8 @@ export function PluginImport({
                 {batchReview && batchTargets.length > 1 && (
                   <PluginBatchAccessReview
                     manifests={batchTargets.map((item) => item.manifest)}
+                    deviceEnv={deviceEnv}
+                    onRetryDeviceEnv={onRetryDeviceEnv}
                   />
                 )}
                 {reviewing &&
@@ -1922,6 +1991,8 @@ export function PluginImport({
                       previousManifest={existing?.manifest}
                       unchangedTrigger={unchangedTrigger}
                       onShowUnchanged={() => setShowUnchanged(true)}
+                      deviceEnv={deviceEnv}
+                      onRetryDeviceEnv={onRetryDeviceEnv}
                     />
                   )}
                 {reviewing && existing?.source === "bundled" && !loading && (

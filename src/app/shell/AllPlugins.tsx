@@ -1,5 +1,4 @@
 import {
-  DndContext,
   DragOverlay,
   PointerSensor,
   pointerWithin,
@@ -8,6 +7,7 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
+import { DndContext } from "../../shared/DndContext";
 import {
   useCallback,
   useLayoutEffect,
@@ -17,9 +17,14 @@ import {
   type CSSProperties,
   type KeyboardEvent,
 } from "react";
-import { createPortal } from "react-dom";
-import type { CollisionDetection, DragMoveEvent } from "@dnd-kit/core";
+import { createPortal, flushSync } from "react-dom";
+import type {
+  CollisionDetection,
+  DragMoveEvent,
+  PointerSensorProps,
+} from "@dnd-kit/core";
 import {
+  GearIcon,
   GripVerticalIcon,
   PinFilledIcon,
   PinIcon,
@@ -58,6 +63,27 @@ export function pluginColumns(count: number) {
     MAX_PLUGIN_COLUMNS,
     Math.floor(count / ALL_PLUGINS_SEARCH_THRESHOLD) + 1,
   );
+}
+
+/** dnd-kit ends a drag on the last move React rendered, which a quick release
+ * outruns. This one renders where the pointer let go first. */
+class ReleasePointerSensor extends PointerSensor {
+  constructor(props: PointerSensorProps) {
+    super({
+      ...props,
+      onStart: (at) => {
+        // A move counts only once the start has rendered.
+        flushSync(() => props.onStart(at));
+        document.addEventListener(
+          "pointerup",
+          ({ clientX: x, clientY: y }) =>
+            flushSync(() => props.onMove({ x, y })),
+          // Capture runs before dnd-kit's own listener ends the drag.
+          { capture: true, once: true },
+        );
+      },
+    });
+  }
 }
 
 const byLabel = (a: AllPluginsEntry, b: AllPluginsEntry) =>
@@ -177,6 +203,8 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
 export function AllPlugins({
   plugins,
   onOpen,
+  onExplore,
+  exploring,
   onPinnedChange,
   onPinnedOrderChange,
 }: AllPluginsProps) {
@@ -245,7 +273,7 @@ export function AllPlugins({
     onPinnedOrderChange(pluginIds);
   };
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(ReleasePointerSensor, { activationConstraint: { distance: 4 } }),
   );
   const reorder = (from: string, to: string) => {
     const next = moveKey(pinnedOrder, from, to);
@@ -357,6 +385,9 @@ export function AllPlugins({
             ? true
             : (searchInput.current ??
               frame.current?.querySelector<HTMLElement>("[data-plugin-row]") ??
+              frame.current?.querySelector<HTMLElement>(
+                "[data-explore-plugins]",
+              ) ??
               true)
         }
         // Opening a plugin hands focus to its page, not back to this row.
@@ -396,6 +427,20 @@ export function AllPlugins({
                   }}
                 />
               </div>
+            )}
+            {onExplore && (
+              <IconButton
+                data-explore-plugins=""
+                aria-label="Explore plugins"
+                title="Explore plugins"
+                aria-current={exploring ? "page" : undefined}
+                icon={<GearIcon size={16} aria-hidden="true" />}
+                onClick={() => {
+                  opened.current = true;
+                  setOpen(false);
+                  onExplore();
+                }}
+              />
             )}
           </div>
           {/* biome-ignore lint/a11y/noStaticElementInteractions: arrow keys move between the rows' own buttons */}

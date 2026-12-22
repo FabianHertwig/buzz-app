@@ -1,5 +1,5 @@
 import { Context } from "@deepseek-ai/cordis";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { PluginRuntime } from "../../src/plugins/runtime";
 import { ConversationService } from "../../src/features/conversation/service";
@@ -88,7 +88,10 @@ const readPage = async (
   return (
     pages[url] ?? {
       status: 200,
-      preview: { title: `Page at ${new URL(url).hostname}` },
+      preview: {
+        title: `Page at ${new URL(url).hostname}`,
+        description: "A page with something to say.",
+      },
     }
   );
 };
@@ -173,12 +176,49 @@ const siteOverride: PluginModule = {
         </button>
       ),
     });
+    // Draws nothing until the test lands its read, after the cards beside it.
+    ctx.conversation.registerLinkPreview({
+      id: "late",
+      title: "Late notes",
+      matches: (url) => url.startsWith("https://late.example.org/"),
+      component: function Late({ open }) {
+        const [ready, setReady] = useState(false);
+        useEffect(() => {
+          const draw = () => setReady(true);
+          addEventListener("fixture:draw-late", draw);
+          return () => removeEventListener("fixture:draw-late", draw);
+        }, []);
+        return ready ? (
+          <button type="button" data-late-card onClick={open}>
+            Late note · drawn last
+          </button>
+        ) : null;
+      },
+    });
+  },
+};
+// A card that draws taller than the small slot.
+const tallCards: PluginModule = {
+  inject: ["conversation"],
+  apply(ctx) {
+    ctx.conversation.registerLinkPreview({
+      id: "tall",
+      title: "Tall card",
+      matches: (url) => url.startsWith("https://tall.example.org/"),
+      order: 0,
+      component: ({ url }) => (
+        <div data-tall-card style={{ height: 120, width: 200 }}>
+          {url}
+        </div>
+      ),
+    });
   },
 };
 const modules: Record<string, PluginModule> = {
   "buzz.links": links,
   "buzz.web-previews": webPreviews,
   "fixture.tracker": siteOverride,
+  "fixture.tall": tallCards,
 };
 const root = new Context();
 const runtime = new PluginRuntime(
@@ -200,6 +240,7 @@ function mode(override: boolean, previews: boolean) {
     plugin("buzz.links", "Links"),
     ...(previews ? [plugin("buzz.web-previews", "Link previews")] : []),
     ...(override ? [plugin("fixture.tracker", "Tracker")] : []),
+    ...(previews ? [plugin("fixture.tall", "Tall cards")] : []),
   ]);
 }
 mode(true, true);
@@ -247,6 +288,30 @@ const rows = [
     "Second level: https://support.customer-portal.help-center.example-shop.ne.jp/help",
   ),
   message("tight", "Tight: https://tight.example-company.com/guides/start"),
+  message(
+    "late",
+    "Drawn out of order: https://late.example.org/ https://f.example.org/ https://g.example.org/ https://h.example.org/",
+  ),
+  message("tall", "Tall card: https://tall.example.org/card"),
+  {
+    ...message("attached", "Notes: https://notes.example.org/"),
+    attachments: [
+      {
+        kind: "file",
+        url: "https://files.example.com/report.pdf",
+        name: "report.pdf",
+        size: 2048,
+      },
+    ],
+  },
+  message(
+    "own",
+    "Mine, with enough to say that the bubble grows wider than the card under it: https://mine.example.org/",
+  ),
+  message(
+    "own-wide",
+    "Mine, several: https://p.example.org/ https://q.example.org/ https://r.example.org/",
+  ),
 ];
 const profiles = new Map([["a".repeat(64), { name: "Morgan" }]]);
 const directory = { status: "ready", channels: [] };
@@ -338,9 +403,12 @@ function Preview() {
           <conversation.ui.Message
             row={row}
             session={session}
+            viewer={row.id.startsWith("own") ? row.authorId : undefined}
             scope={`https://preview.example:${"a".repeat(64)}`}
             profile={{ name: "Morgan" }}
-            media={() => undefined}
+            media={(url) =>
+              url.startsWith("https://files.example.com/") ? url : undefined
+            }
             onOpenLink={(url) => {
               // Buzz has no panel for an ordinary page, so the browser opens it.
               if (url === "https://a.example.org/") return false;

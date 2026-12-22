@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { type MediaSize, mediaUrl } from "../../features/relay/transport";
 import { CustomEmoji } from "./CustomEmoji";
 
 const emoji = { shortcode: "party", url: "https://emoji.test/party.png" };
@@ -77,7 +78,6 @@ it("gives a changed source its own retry budget and never requests denied media"
 it("paints a remounted emoji in its first frame", () => {
   const remounted = { ...emoji, url: "https://emoji.test/remount.png" };
   const first = render(<CustomEmoji emoji={remounted} media={media} />);
-  expect(first.getByRole("img")).toHaveAttribute("loading", "lazy");
   fireEvent.load(first.getByRole("img"));
   first.unmount();
   // WebKit re-requests a lazy custom-scheme image per element and paints a
@@ -89,4 +89,21 @@ it("paints a remounted emoji in its first frame", () => {
   const second = render(<CustomEmoji emoji={remounted} media={media} />);
   expect(second.getByRole("img")).toHaveAttribute("loading", "eager");
   expect(second.getByRole("img")).toHaveAttribute("decoding", "sync");
+});
+
+it("loads a relay emoji's 128px variant, and other hosts' artwork as given", () => {
+  const hash = "a".repeat(64);
+  const relay = (url: string, size?: MediaSize) =>
+    mediaUrl(url, (proxied) => proxied, "https://relay.test", size);
+  const hosted = {
+    shortcode: "wave",
+    url: `https://relay.test/media/${hash}.gif`,
+  };
+  const view = render(<CustomEmoji emoji={hosted} media={relay} />);
+  expect(image(view)).toHaveAttribute(
+    "src",
+    `https://relay.test/media/${hash}.emoji.webp`,
+  );
+  view.rerender(<CustomEmoji emoji={emoji} media={relay} />);
+  expect(image(view)).toHaveAttribute("src", emoji.url);
 });

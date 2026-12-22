@@ -1,5 +1,6 @@
 import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
 import { getLogger, setLogLevel } from "../developer/logging";
+import { runtimePerformance } from "../developer/runtime-performance";
 import {
   verifyEvent,
   type EventTemplate,
@@ -15,6 +16,7 @@ import {
   LIVE_RESTART_SPREAD_MS,
   liveReconnectDelay,
   LIVE_RESUME_LAG,
+  liveReplayLag,
   liveResumeSince,
   SETUP_TIMEOUT_MS,
   liveSlowRetryDelay,
@@ -175,6 +177,265 @@ describe("native live verification", () => {
     assert.exists(route);
     return route;
   };
+
+  it("reports page intake and view work in separate windows across native verification", async () => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { hidden: false }),
+    );
+    const lifetime = new AbortController();
+    const capture = () =>
+      runtimePerformance.capture(1000, () => () => {}, [lifetime.signal]);
+    const host = gate();
+    const h = setup([], undefined, undefined, undefined, host.check);
+    const relay = keypair();
+    const wire = scriptedTransport(h.key.pubkey, relay.pubkey);
+    const owner = createRelaySession({
+      ...wire.transport,
+      subscribe(callbacks) {
+        h.callbacks.receive.mockImplementation(callbacks.receive);
+        h.callbacks.state.mockImplementation(callbacks.state);
+        return h.owner;
+      },
+    });
+    try {
+      h.callbacks.receive([roster(relay, "a", [h.key.pubkey])]);
+      await h.first.auth();
+      const route = channelRequest(h.first);
+      const view = owner.session.observe(
+        [{ kinds: [9], "#h": ["a"], limit: 10 }],
+        {
+          passive: true,
+        },
+      );
+      const listener = vi.fn();
+      view.subscribe(listener);
+      const first = message(h.key, "a", "example body", 1700000000);
+      owner.session.thread("a", first.id);
+
+      const intake = capture();
+      void intake.catch(() => {});
+      const pending = h.first.receive(["EVENT", route[1], first]);
+      await vi.waitFor(() => expect(host.check).toHaveBeenCalledOnce());
+      await vi.advanceTimersByTimeAsync(1000);
+      const before = await intake;
+      expect(before.timeLedger.valid).toBe(true);
+      expect(before.timeLedger.groups).toMatchObject({
+        "relay.frame": { count: 1 },
+        "relay.prepare": { count: 1 },
+      });
+      expect(before.timeLedger.groups["relay.deliver"]).toBeUndefined();
+      expect(before.tallies["relay.intake"]).toEqual({
+        batches: 1,
+        frames: 1,
+        queued: 1,
+      });
+      expect(view.snapshot().events).toEqual([]);
+
+      const apply = capture();
+      void apply.catch(() => {});
+      host.release();
+      await pending;
+      expect(view.snapshot().events).toMatchObject([{ id: first.id }]);
+      expect(listener).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1000);
+      const after = await apply;
+      expect(after.timeLedger.valid).toBe(true);
+      expect(after.timeLedger.groups).toMatchObject({
+        "relay.deliver": { count: 1 },
+        "relay.apply": { count: 1 },
+        "events.reconcile.acceptors.recent": { count: 1 },
+        "events.reconcile.views": { count: 1 },
+        "access.local": { count: expect.any(Number) },
+        "view.observed": { count: 1 },
+        "view.observed.match": { count: 1 },
+        "view.observed.merge": { count: 1 },
+        "view.observed.retain": { count: 1 },
+        "view.refilter": { count: 1 },
+        "view.thread": { count: 1 },
+        "view.listeners": { count: 1 },
+      });
+      expect(after.missing).toContain("relay.transport");
+      expect(after.missing).not.toContain("relay.queueWait");
+      expect(after.missing).not.toContain("relay.apply");
+      expect(after.tallies["view.observed"]).toMatchObject({
+        events: 1,
+        matched: 1,
+      });
+      expect(JSON.stringify(after)).not.toContain(first.content);
+      expect(JSON.stringify(after)).not.toContain(first.id);
+
+      // The relay already reads clocks and updates maps. Count only calls
+      // made by the recorder during this recording-off delivery.
+      const clock = vi.spyOn(performance, "now");
+      const mapSet = vi.spyOn(Map.prototype, "set");
+      let clockReads = 0;
+      let mapWrites = 0;
+      const measure =
+        <Args extends unknown[], Result>(method: (...args: Args) => Result) =>
+        (...args: Args) => {
+          const reads = clock.mock.calls.length;
+          const writes = mapSet.mock.calls.length;
+          const result = method(...args);
+          clockReads += clock.mock.calls.length - reads;
+          mapWrites += mapSet.mock.calls.length - writes;
+          return result;
+        };
+      const begin = measure(runtimePerformance.begin);
+      vi.spyOn(runtimePerformance, "begin").mockImplementation(begin);
+      const end = measure(runtimePerformance.end);
+      vi.spyOn(runtimePerformance, "end").mockImplementation(end);
+      const tally = measure(runtimePerformance.tally);
+      vi.spyOn(runtimePerformance, "tally").mockImplementation(tally);
+      const tallyMax = measure(runtimePerformance.tallyMax);
+      vi.spyOn(runtimePerformance, "tallyMax").mockImplementation(tallyMax);
+      try {
+        const second = message(h.key, "a", "second example body", 1700000001);
+        await h.first.receive(["EVENT", route[1], second]);
+        expect(view.snapshot().events).toMatchObject([
+          { id: second.id },
+          { id: first.id },
+        ]);
+        expect(clockReads).toBe(0);
+        expect(mapWrites).toBe(0);
+        expect(
+          vi
+            .mocked(runtimePerformance.begin)
+            .mock.results.every((result) => result.value === undefined),
+        ).toBe(true);
+      } finally {
+        vi.mocked(runtimePerformance.tallyMax).mockRestore();
+        vi.mocked(runtimePerformance.tally).mockRestore();
+        vi.mocked(runtimePerformance.end).mockRestore();
+        vi.mocked(runtimePerformance.begin).mockRestore();
+        mapSet.mockRestore();
+        clock.mockRestore();
+      }
+    } finally {
+      lifetime.abort();
+      host.release();
+      owner.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("counts frames from an expired hold separately and skips the clock when recording is off", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "performance",
+      ],
+    });
+    vi.stubGlobal(
+      "document",
+      Object.assign(new EventTarget(), { hidden: false }),
+    );
+    const lifetime = new AbortController();
+    const h = setup(["a"]);
+    const fakeNow = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, "now");
+    try {
+      await h.first.auth();
+      const route = channelRequest(h.first);
+      const eose = ["EOSE", route[1]];
+      await h.first.receive(eose);
+
+      clock.mockClear();
+      await h.first.receive(eose);
+      expect(clock).not.toHaveBeenCalled();
+
+      const capture = (
+        options?: Parameters<typeof runtimePerformance.capture>[3],
+      ) => {
+        const report = runtimePerformance.capture(
+          1000,
+          () => () => {},
+          [lifetime.signal],
+          options,
+        );
+        void report.catch(() => {});
+        return report;
+      };
+      const initial = capture({
+        hold: { ms: 1000, lifetime: lifetime.signal },
+      });
+      vi.advanceTimersByTime(1000);
+      const { nextHold } = await initial;
+      assert.exists(nextHold);
+
+      const stale = h.first.receive(eose);
+      const encoded = JSON.stringify(eose);
+      assert.exists(h.first.onmessage);
+      const late = h.first.onmessage({
+        get data() {
+          // Parsing can cross the deadline before the hold timer can run.
+          clock.mockImplementation(() => fakeNow() + 1000);
+          return encoded;
+        },
+      });
+      clock.mockImplementation(fakeNow);
+      // Expire the hold before MessageChannel lets the queue drain.
+      vi.advanceTimersByTime(1000);
+      const previous = await capture({ holdId: nextHold.id });
+      expect(previous.hold?.expired).toBe(true);
+      expect(previous.tallies["relay.queueWait"]).toBeUndefined();
+
+      const unstamped = h.first.receive(eose);
+      const current = capture();
+      const first = h.first.receive(eose);
+      vi.advanceTimersByTime(10);
+      const second = h.first.receive(eose);
+      vi.advanceTimersByTime(20);
+      await Promise.all([unstamped, stale, late, first, second]);
+      vi.advanceTimersByTime(970);
+
+      const report = await current;
+      expect(report.tallies["relay.intake"]).toEqual({
+        queued: 2,
+        batches: 1,
+        frames: 5,
+      });
+      expect(report.tallies["relay.queueWait"]).toEqual({
+        samples: 2,
+        totalMs: 50,
+        maxMs: 30,
+        staleSamples: 1,
+      });
+
+      const next = capture({ hold: { ms: 1000, lifetime: lifetime.signal } });
+      vi.advanceTimersByTime(1000);
+      const { nextHold: drainHold } = await next;
+      assert.exists(drainHold);
+      const pending = h.first.receive(eose);
+      vi.advanceTimersByTime(995);
+      let now = fakeNow();
+      // Time can advance between clock reads within the same drain.
+      clock.mockImplementation(() => now++);
+      await pending;
+      clock.mockImplementation(fakeNow);
+      vi.advanceTimersByTime(5);
+
+      const finished = await capture({ holdId: drainHold.id });
+      const wait = finished.tallies["relay.queueWait"];
+      expect(wait).toEqual({
+        samples: 1,
+        totalMs: expect.any(Number),
+        maxMs: wait?.totalMs,
+      });
+      expect(wait?.totalMs).toBeGreaterThan(0);
+    } finally {
+      clock.mockRestore();
+      lifetime.abort();
+      h.owner.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("batches a burst without JS signatures and delivers valid events before EOSE and CLOSED", async () => {
     const host = gate();
@@ -414,6 +675,43 @@ describe("native live verification", () => {
       }
     },
   );
+  it("counts only what is still queued against the backlog cap while it drains", async () => {
+    const host = gate();
+    const h = setup(["a"], undefined, undefined, () => 0, host.check);
+    try {
+      await h.first.auth();
+      const route = channelRequest(h.first);
+      const event = message(h.key, "a", "first", 1700000000);
+      const pending = h.first.receive(["EVENT", route[1], event]);
+      await vi.waitFor(() => expect(host.check).toHaveBeenCalledOnce());
+      const frames = Array.from({ length: 32_000 }, () =>
+        h.first.receive(["EOSE", route[1]]),
+      );
+      host.release();
+      // Half way through, the delivered frames plus new ones exceed the cap,
+      // but only the 17,000 still queued and the new 10,000 count.
+      await frames[15_000];
+      frames.push(
+        ...Array.from({ length: 10_000 }, () =>
+          h.first.receive(["EOSE", route[1]]),
+        ),
+      );
+      await Promise.all([pending, ...frames]);
+      expect(h.callbacks.state.mock.lastCall?.[0].status).not.toBe("retrying");
+      expect(h.callbacks.receive).toHaveBeenCalledOnce();
+      // Behind the drained frames, a later event still arrives in order.
+      host.release();
+      await h.first.receive([
+        "EVENT",
+        route[1],
+        message(h.key, "a", "later", 1700000001),
+      ]);
+      expect(h.callbacks.receive).toHaveBeenCalledTimes(2);
+    } finally {
+      host.release();
+      h.owner.dispose();
+    }
+  }, 60_000);
 });
 /** The relay's member-added notice for `channel` on the viewer's membership
  * route: the one event that makes a live batch re-send its REQ. */
@@ -1355,6 +1653,8 @@ it("replaces a socket that looks open but does not answer a wake check", async (
     await vi.advanceTimersByTimeAsync(20_000);
     h.owner.check?.();
     expect(h.first.probes()).toHaveLength(1);
+    // Until it answers, `connected` is unproven.
+    expect(h.callbacks.state.mock.lastCall?.[0].checking).toBe(true);
     // A frame handled now may have waited through the sleep: it is no answer.
     await h.first.receive(["NOTICE", "queued before sleep"]);
     await vi.advanceTimersByTimeAsync(LIVE_CHECK_TIMEOUT_MS - 1);
@@ -1367,8 +1667,193 @@ it("replaces a socket that looks open but does not answer a wake check", async (
       status: "retrying",
       error: "Live connection did not answer a wake check",
     });
+    expect(h.callbacks.state.mock.lastCall?.[0].checking).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1000);
     expect(h.sockets).toHaveLength(2);
+  } finally {
+    h.owner.dispose();
+  }
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+describe("a probe sent before a sleep", () => {
+  async function asleep() {
+    vi.useFakeTimers();
+    const h = setup(["a"]);
+    await h.first.auth();
+    for (const [, id] of h.first.requests())
+      await h.first.receive(["EOSE", id]);
+    h.first.silent = true;
+    return h;
+  }
+  const state = (h: ReturnType<typeof setup>) =>
+    h.callbacks.state.mock.lastCall?.[0];
+
+  it("is no fresh answer when it answers after the sleep", async () => {
+    const h = await asleep();
+    try {
+      // A minute of silence leaves a probe outstanding as the lid closes.
+      await vi.advanceTimersByTimeAsync(120_000);
+      const [earlier] = h.first.probes();
+      assert.exists(earlier);
+      vi.setSystemTime(Date.now() + 60_000);
+      await h.first.receive(["EOSE", earlier[1]]);
+      h.owner.check?.();
+      expect(h.first.probes()).toHaveLength(2);
+      expect(state(h)?.checking).toBe(true);
+      const latest = h.first.probes().at(-1);
+      assert.exists(latest);
+      await h.first.receive(["EOSE", latest[1]]);
+      expect(state(h)?.checking).toBeUndefined();
+    } finally {
+      h.owner.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("probes once an AUTH OK buffered across a sleep arrives", async () => {
+    vi.useFakeTimers();
+    const h = setup(["a"]);
+    try {
+      // The lid closes after AUTH is sent; the wake check finds it pending.
+      h.first.silent = true;
+      h.owner.check?.(true);
+      vi.setSystemTime(Date.now() + 60_000);
+      await h.first.auth();
+      expect(state(h)?.status).toBe("connected");
+      expect(state(h)?.checking).toBe(true);
+      const probe = h.first.probes().at(-1);
+      assert.exists(probe);
+      await h.first.receive(["EOSE", probe[1]]);
+      expect(state(h)?.checking).toBeUndefined();
+    } finally {
+      h.owner.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("probes a reconnect whose AUTH OK was buffered across a second sleep", async () => {
+    const h = await asleep();
+    try {
+      h.first.close();
+      h.owner.retry();
+      const next = h.sockets[1];
+      assert.exists(next);
+      next.silent = true;
+      // The machine sleeps again with the reconnect's AUTH pending.
+      h.owner.check?.(true);
+      vi.setSystemTime(Date.now() + 60_000);
+      await next.auth();
+      expect(state(h)?.status).toBe("connected");
+      expect(state(h)?.checking).toBe(true);
+      const probe = next.probes().at(-1);
+      assert.exists(probe);
+      await next.receive(["EOSE", probe[1]]);
+      expect(state(h)?.checking).toBeUndefined();
+    } finally {
+      h.owner.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("probes when a buffered AUTH OK beats the wake check", async () => {
+    const h = await asleep();
+    try {
+      h.first.close();
+      h.owner.retry();
+      const next = h.sockets[1];
+      assert.exists(next);
+      next.silent = true;
+      await next.receive(["AUTH", "challenge"]);
+      const auth = next.sent.find((entry) => entry[0] === "AUTH")?.[1] as {
+        id: string;
+      };
+      // Asleep with AUTH sent; its OK arrives before anything checks.
+      vi.setSystemTime(Date.now() + 60_000);
+      await next.receive(["OK", auth.id, true]);
+      expect(state(h)?.status).toBe("connected");
+      expect(state(h)?.checking).toBe(true);
+      const probe = next.probes().at(-1);
+      assert.exists(probe);
+      await next.receive(["EOSE", probe[1]]);
+      expect(state(h)?.checking).toBeUndefined();
+    } finally {
+      h.owner.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("is no answer to a check when it arrives past the check's deadline", async () => {
+    const h = await asleep();
+    try {
+      await vi.advanceTimersByTimeAsync(20_000);
+      h.owner.check?.(true);
+      const [earlier] = h.first.probes();
+      assert.exists(earlier);
+      // Asleep before the deadline fired; the buffered answer comes first.
+      vi.setSystemTime(Date.now() + 20_000);
+      await h.first.receive(["EOSE", earlier[1]]);
+      expect(state(h)?.checking).toBe(true);
+      expect(h.first.probes()).toHaveLength(2);
+      const latest = h.first.probes().at(-1);
+      assert.exists(latest);
+      await h.first.receive(["EOSE", latest[1]]);
+      expect(state(h)?.checking).toBeUndefined();
+    } finally {
+      h.owner.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("is replaced when a wake check finds it pending", async () => {
+    const h = await asleep();
+    try {
+      await vi.advanceTimersByTimeAsync(20_000);
+      h.owner.check?.();
+      const [earlier] = h.first.probes();
+      assert.exists(earlier);
+      vi.setSystemTime(Date.now() + 60_000);
+      h.owner.check?.();
+      expect(h.first.probes()).toHaveLength(2);
+      await h.first.receive(["EOSE", earlier[1]]);
+      expect(state(h)?.checking).toBe(true);
+      const latest = h.first.probes().at(-1);
+      assert.exists(latest);
+      await h.first.receive(["EOSE", latest[1]]);
+      expect(state(h)?.checking).toBeUndefined();
+    } finally {
+      h.owner.dispose();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+it("keeps a cooldown's check waiting when an earlier probe answers", async () => {
+  vi.useFakeTimers();
+  const admission = createLiveAdmission();
+  const h = setup(["a"], admission);
+  try {
+    await h.first.auth();
+    for (const [, id] of h.first.requests())
+      await h.first.receive(["EOSE", id]);
+    // A minute of silence leaves a probe outstanding.
+    h.first.silent = true;
+    await vi.advanceTimersByTimeAsync(120_000);
+    const [earlier] = h.first.probes();
+    assert.exists(earlier);
+    h.first.silent = false;
+    admission.pause(10);
+    h.owner.check?.(true);
+    expect(h.callbacks.state.mock.lastCall?.[0].checking).toBe(true);
+    // The earlier probe's answer is no answer to the check still to come.
+    await h.first.receive(["EOSE", earlier[1]]);
+    expect(h.callbacks.state.mock.lastCall?.[0].checking).toBe(true);
+    expect(h.first.probes()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(h.first.probes()).toHaveLength(2);
+    await vi.waitFor(() =>
+      expect(h.callbacks.state.mock.lastCall?.[0].checking).toBeUndefined(),
+    );
   } finally {
     h.owner.dispose();
   }
@@ -1383,11 +1868,21 @@ it("keeps a socket that answers a wake check, and skips one it just heard", asyn
     await h.first.auth();
     for (const [, id] of h.first.requests())
       await h.first.receive(["EOSE", id]);
-    // Not yet admitted sockets and relay cooldowns send no probe.
+    // A relay cooldown sends no probe, but the socket stays unproven until
+    // the cooldown lets it ask: nothing may treat it as checked meanwhile.
     admission.pause(10);
     h.owner.check?.();
     expect(h.first.probes()).toHaveLength(0);
-    await vi.advanceTimersByTimeAsync(11_000);
+    expect(h.callbacks.state.mock.lastCall?.[0].checking).toBe(true);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(h.first.probes()).toHaveLength(0);
+    expect(h.callbacks.state.mock.lastCall?.[0].checking).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(h.first.probes()).toHaveLength(1);
+    // The same socket's answer proves it again.
+    await vi.waitFor(() =>
+      expect(h.callbacks.state.mock.lastCall?.[0].checking).toBeUndefined(),
+    );
     h.owner.check?.();
     expect(h.first.probes()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(LIVE_CHECK_TIMEOUT_MS);
@@ -2710,6 +3205,76 @@ it("reports a global route continuous only when it resumed from a cursor and its
       { route: "profiles", continuous: false },
       { route: "membership", continuous: true },
     ]);
+  } finally {
+    h.owner.dispose();
+  }
+});
+
+it("asks the membership route for the viewer's reminder deletions, and stays continuous when one replays", async () => {
+  vi.useFakeTimers({ now: 1_700_000_000_000 });
+  const h = setup([], undefined, undefined);
+  const globals = () =>
+    h.callbacks.established.mock.calls.flatMap(([channels, global]) =>
+      channels === undefined ? [global] : [],
+    );
+  const deletion = (tags: string[][]) =>
+    signed(h.key, {
+      kind: 5,
+      content: "",
+      tags,
+      created_at: Math.floor(Date.now() / 1000),
+    });
+  // Resumes from the last connection's cursor and replays one event.
+  const replay = async (socket: number, event: ReturnType<typeof signed>) => {
+    h.callbacks.established.mockClear();
+    h.sockets[socket - 1]?.close();
+    await vi.advanceTimersByTimeAsync(500);
+    const next = h.sockets[socket];
+    assert.exists(next);
+    await next.auth();
+    await vi.advanceTimersByTimeAsync(750);
+    const membership = next.requests().find((r) => !isProfiles(r));
+    assert.exists(membership);
+    for (const request of next.requests())
+      if (request !== membership) await next.receive(["EOSE", request[1]]);
+    await next.receive(["EVENT", membership[1], event]);
+    await next.receive(["EOSE", membership[1]]);
+    return globals().find((global) => global.route === "membership");
+  };
+  try {
+    age();
+    await establish(h.first);
+    const membership = h.first.requests().find((r) => !isProfiles(r));
+    assert.exists(membership);
+    // NIP-ER's hard delete. The relay takes at most 10 filters per REQ.
+    expect(filtersOf(membership)).toContainEqual({
+      kinds: [5],
+      authors: [h.key.pubkey],
+      "#k": ["30300"],
+      since: expect.any(Number),
+      limit: 500,
+    });
+    expect(filtersOf(membership).length).toBeLessThanOrEqual(10);
+    // A reminder deletion changes no channel, so it owes no repair read.
+    await expect(
+      replay(
+        1,
+        deletion([
+          ["a", `30300:${h.key.pubkey}:${"0".repeat(32)}`],
+          ["k", "30300"],
+        ]),
+      ),
+    ).resolves.toEqual({ route: "membership", continuous: true });
+    // Any other deletion still does.
+    await expect(
+      replay(
+        2,
+        deletion([
+          ["e", "f".repeat(64)],
+          ["k", "9"],
+        ]),
+      ),
+    ).resolves.toEqual({ route: "membership", continuous: false });
   } finally {
     h.owner.dispose();
   }
@@ -6045,7 +6610,7 @@ it("reserves the silence probe when a profile sync starts at channel capacity", 
       await h.first.receive(["EOSE", h.first.requests()[i]?.[1]]);
     assert.exists(h.owner.syncVerifiedProfiles);
     release = h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)])],
       { event() {}, eose() {}, closed() {} },
     );
     await Promise.resolve();
@@ -6081,7 +6646,7 @@ it("bounds profile syncs even without channel routes", async () => {
     const filter = verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]);
     for (let i = 0; i < VERIFIED_PROFILE_MAX_SYNCS; i++)
       release.push(
-        h.owner.syncVerifiedProfiles(filter, {
+        h.owner.syncVerifiedProfiles([filter], {
           event() {},
           eose() {},
           closed() {},
@@ -6089,7 +6654,7 @@ it("bounds profile syncs even without channel routes", async () => {
       );
     const refused = vi.fn();
     release.push(
-      h.owner.syncVerifiedProfiles(filter, {
+      h.owner.syncVerifiedProfiles([filter], {
         event() {},
         eose() {},
         closed: refused,
@@ -6124,7 +6689,7 @@ it("admits a full directory's profile syncs without refusing artifact views", as
     expect(VERIFIED_PROFILE_MAX_SYNCS).toBe(80);
     const filter = verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]);
     for (let i = 0; i < VERIFIED_PROFILE_MAX_SYNCS; i++)
-      release.push(h.owner.syncVerifiedProfiles(filter, sink));
+      release.push(h.owner.syncVerifiedProfiles([filter], sink));
     for (let i = 0; i < 32; i++)
       release.push(h.owner.syncArtifacts(artifact, sink));
     await Promise.resolve();
@@ -6166,7 +6731,7 @@ it("does not forward a relay CLOSED as local socket loss", async () => {
     assert.exists(h.owner.syncVerifiedProfiles);
     const closed = vi.fn();
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)])],
       { event() {}, eose() {}, closed },
     );
     await Promise.resolve();
@@ -6441,7 +7006,13 @@ it("keeps a planned renewal connected and skips catch-up for carried routes", as
     renew(h.first);
     const second = h.sockets[1];
     assert.exists(second);
+    // Still shown connected, but unproven until the replacement authenticates.
+    expect(h.callbacks.state.mock.lastCall?.[0]).toMatchObject({
+      status: "connected",
+      checking: true,
+    });
     await second.auth();
+    expect(h.callbacks.state.mock.lastCall?.[0].checking).toBeUndefined();
     await vi.advanceTimersByTimeAsync(750);
     const batch = second.requests().find((r) => scopeOf(r).includes("a"));
     assert.exists(batch);
@@ -6741,6 +7312,43 @@ it("ends a renewal's quiet state when an interest change replaces a carried batc
   }
 });
 
+it("sends a profile sync's two filters in one REQ and gives a live one's release a resume point", async () => {
+  vi.useFakeTimers();
+  const h = setup([]);
+  try {
+    await establish(h.first);
+    assert.exists(h.owner.syncVerifiedProfiles);
+    const sink = { event() {}, eose() {}, closed() {} };
+    const known = verifiedProfileFilter("a".repeat(64), ["b".repeat(64)], 1234);
+    const fresh = verifiedProfileFilter("a".repeat(64), ["c".repeat(64)]);
+    const live = h.owner.syncVerifiedProfiles([known, fresh], sink);
+    const unanswered = h.owner.syncVerifiedProfiles([fresh], sink);
+    await Promise.resolve();
+    const sent = h.first
+      .requests()
+      .filter((request) => request[1].startsWith("sync-"));
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.slice(2)).toEqual([known, fresh]);
+    await h.first.receive(["EOSE", sent[0]?.[1]]);
+    const heard = Math.floor(Date.now() / 1000);
+    const resume = live();
+    expect(resume?.since).toBeLessThanOrEqual(heard - LIVE_RESUME_LAG);
+    expect(resume?.since).toBeGreaterThanOrEqual(heard - LIVE_RESUME_LAG - 60);
+    // No EOSE: nothing proves it delivered every head.
+    expect(unanswered()).toBeUndefined();
+    // A second release is not a second resume.
+    expect(live()).toBeUndefined();
+    expect(() =>
+      h.owner.syncVerifiedProfiles?.(
+        [verifiedProfileFilter("d".repeat(64), ["b".repeat(64)]), fresh],
+        sink,
+      ),
+    ).toThrow("Invalid verified-profile subscription");
+  } finally {
+    h.owner.dispose();
+  }
+});
+
 it("gives a profile sync that reached EOSE its resume point, and resends its cursor", async () => {
   vi.useFakeTimers();
   const h = setup([]);
@@ -6752,11 +7360,11 @@ it("gives a profile sync that reached EOSE its resume point, and resends its cur
     const pending = vi.fn();
     const artifacts = vi.fn();
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)])],
       { event() {}, eose() {}, closed: live },
     );
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["c".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["c".repeat(64)])],
       { event() {}, eose() {}, closed: pending },
     );
     h.owner.syncArtifacts(
@@ -6790,7 +7398,7 @@ it("gives a profile sync that reached EOSE its resume point, and resends its cur
     const second = h.sockets[1];
     assert.exists(second);
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)], 1234),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)], 1234)],
       { event() {}, eose() {}, closed() {} },
     );
     await second.auth();
@@ -6828,7 +7436,7 @@ it("gives no resume point to a profile sync whose EOSE is still being verified",
     assert.exists(h.owner.syncVerifiedProfiles);
     const closed = vi.fn();
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter(h.key.pubkey, ["b".repeat(64)]),
+      [verifiedProfileFilter(h.key.pubkey, ["b".repeat(64)])],
       { event() {}, eose() {}, closed },
     );
     await Promise.resolve();
@@ -6983,4 +7591,23 @@ it("delivers a canonical sidebar event through the emitted wire into the real se
   } finally {
     owner.dispose();
   }
+});
+
+it("liveReplayLag reads send_later.limitation.release_window and floors at LIVE_RESUME_LAG", () => {
+  expect(liveReplayLag({})).toBeUndefined();
+  expect(
+    liveReplayLag({ scheduled_send: { limitation: { release_window: 3600 } } }),
+  ).toBeUndefined();
+  const sl = (release_window: number) => ({
+    supported_extensions: ["nip-sl"],
+    send_later: { limitation: { release_window } },
+  });
+  expect(liveReplayLag(sl(900))).toBe(LIVE_RESUME_LAG);
+  expect(liveReplayLag(sl(3600))).toBe(3660);
+  // Without NIP-SL listed, or past the bound, the window is ignored.
+  expect(
+    liveReplayLag({ send_later: { limitation: { release_window: 3600 } } }),
+  ).toBeUndefined();
+  expect(liveReplayLag(sl(86_401))).toBeUndefined();
+  expect(liveReplayLag(sl(Number.MAX_SAFE_INTEGER))).toBeUndefined();
 });

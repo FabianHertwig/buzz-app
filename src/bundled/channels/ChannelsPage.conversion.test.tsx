@@ -160,6 +160,7 @@ function fixture() {
   const visit = new AbortController();
   const navigation: PageNavigation = {
     entryId: "messages-visit",
+    openingId: "messages-visit",
     target: {
       version: 1,
       kind: "conversation",

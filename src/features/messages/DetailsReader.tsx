@@ -9,7 +9,14 @@ import { useListedChannel } from "../relay/listed-channel";
 import { useChannelWindow, useRowProfiles } from "../relay/react";
 import type { RelaySession } from "../relay/session";
 import { useComposerScope } from "./composer-overlay";
-import { MessageAttachments, useReaderAttachments } from "./MessageAttachments";
+import { LinkPreviews } from "./LinkPreviews";
+import { useAttachmentRenderers } from "../conversation/AttachmentView";
+import {
+  attachmentCards,
+  inRail,
+  MessageAttachments,
+  useReaderAttachments,
+} from "./MessageAttachments";
 import { MessageMarkdown } from "./MessageMarkdown";
 import { useReferenceDirectory } from "./ReferenceText";
 import styles from "./Messages.module.css";
@@ -70,7 +77,8 @@ function ReaderAttachments({
 }) {
   const { session, extensions, canOpenLink, onOpenMediaReview } =
     useConversation();
-  const { groups, drawn } = useReaderAttachments(
+  const renderers = useAttachmentRenderers(extensions?.attachments);
+  const { groups } = useReaderAttachments(
     message,
     extensions,
     !!onOpenMediaReview,
@@ -80,20 +88,40 @@ function ReaderAttachments({
     message.channelId,
     (channel) => !!channel?.cached,
   );
+  const media = (url: string, size?: "small") =>
+    session.media(url, size, message.channelId);
+  const cards = attachmentCards({
+    row: message,
+    attachments: groups.filter((group) => inRail(group, renderers)).flat(),
+    reader: true,
+    extensions,
+    renderers,
+    media,
+    onOpenLink,
+  });
   return (
-    <MessageAttachments
-      reader
-      row={message}
-      groups={groups}
-      drawn={drawn}
-      session={session}
-      extensions={extensions}
-      media={(url, size) => session.media(url, size, message.channelId)}
-      onOpenLink={onOpenLink}
-      canOpenLink={canOpenLink}
-      cached={cached}
-      onOpenMediaReview={onOpenMediaReview}
-    />
+    <>
+      {cards.length > 0 && (
+        <LinkPreviews
+          links={[]}
+          messageId={message.id}
+          registry={undefined}
+          onOpenLink={onOpenLink}
+          attachments={cards}
+        />
+      )}
+      <MessageAttachments
+        reader
+        row={message}
+        groups={groups.filter((group) => !inRail(group, renderers))}
+        session={session}
+        media={media}
+        onOpenLink={onOpenLink}
+        canOpenLink={canOpenLink}
+        cached={cached}
+        onOpenMediaReview={onOpenMediaReview}
+      />
+    </>
   );
 }
 

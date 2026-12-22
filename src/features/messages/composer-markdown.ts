@@ -2,6 +2,8 @@ import { spoilerMarkdown } from "./remark-spoilers";
 import {
   toMarkdown,
   defaultHandlers,
+  type Attention,
+  type AttentionInfo,
   type Handle,
 } from "mdast-util-to-markdown";
 import { fromMarkdown } from "mdast-util-from-markdown";
@@ -10,7 +12,7 @@ import {
   gfmStrikethroughToMarkdown,
 } from "mdast-util-gfm-strikethrough";
 import { gfmStrikethrough } from "micromark-extension-gfm-strikethrough";
-import type { Emphasis, PhrasingContent, Root, Text } from "mdast";
+import type { Emphasis, Parents, PhrasingContent, Root, Text } from "mdast";
 import { parseCommonMark } from "../markdown/parse-cache";
 import type { MentionDraft } from "./mention-draft";
 import { prepareMarkdown } from "./markdown-preparation";
@@ -22,29 +24,11 @@ import {
 import {
   composerSchema,
   readComposerDocument,
+  splitTeams,
   type SourceRange,
 } from "./composer-document";
 
 const strikethrough = gfmStrikethroughToMarkdown();
-const deleteHandler = strikethrough.handlers?.delete;
-// GFM's serializer omits the attention flanking hint supplied by CommonMark's
-// strong/emphasis handlers. Punctuation-only strike needs the same surrounding
-// letter encoding (x~~!~~y otherwise renders as literal tildes).
-const strike: Handle & { peek?: Handle } = (node, parent, state, info) => {
-  if (!deleteHandler)
-    throw new Error("GFM strikethrough serializer is required");
-  const value = deleteHandler(node, parent, state, info);
-  const needsEncoding = (outside: string, inside: string) =>
-    !!outside &&
-    !/[\s\p{P}\p{S}]/u.test(outside) &&
-    /[\p{P}\p{S}]/u.test(inside);
-  state.attentionEncodeSurroundingInfo = {
-    before: needsEncoding(info.before.slice(-1), value.slice(2, 3)),
-    after: needsEncoding(info.after.slice(0, 1), value.slice(-3, -2)),
-  };
-  return value;
-};
-strike.peek = () => "~";
 
 export type ComposerMarkdownMode = "chat" | "document";
 
@@ -54,7 +38,8 @@ export const EMPTY_TASK_LABEL = "&nbsp;";
 /** Plain portions are authored Markdown, not rich-editor literal text. Keeping
  * their source verbatim avoids normalizing formats this slice does not edit.
  * Marked content uses CommonMark/GFM delimiter escaping and flanking rules.
- * A chip is its label as literal text in place. Copy passes `authored` to keep
+ * A chip is its label as literal text in place, and a team's is the names of
+ * its members, each as its own mention. Copy passes `authored` to keep
  * the typed source without the namesake qualifiers a send adds. */
 export function composerMarkdown(
   draft: MentionDraft,
@@ -63,17 +48,64 @@ export function composerMarkdown(
     mode = "chat",
   }: { authored?: boolean; mode?: ComposerMarkdownMode } = {},
 ): string {
+  return serialize(draft, mode, authored, paragraphMarkdown);
+}
+
+/** Length checks run on each edit, including the preflight and transaction
+ * for the same paste. Keep one pass per editor, never a history of drafts.
+ * Compare paragraphs after restoration, chip projection and qualification:
+ * a namesake elsewhere can change even an untouched paragraph's wire text. */
+export function createChatDraftSerializer(maxLength: number) {
+  type Entry = { block: EditorNode; markdown: string };
+  let previous: (Entry | undefined)[] = [];
+  let last: { draft: MentionDraft; markdown: string } | undefined;
+  return (draft: MentionDraft) => {
+    if (draft === last?.draft) return last.markdown;
+    const next: typeof previous = [];
+    const markdown = serialize(draft, "chat", false, (block, literals) => {
+      const hit = previous[next.length];
+      if (hit?.block.eq(block)) {
+        next.push(hit);
+        return hit.markdown;
+      }
+      // Authored Markdown literals can span several paragraphs. Never reuse a
+      // result that consulted that context, even when the paragraph is equal.
+      let local = true;
+      const value = paragraphMarkdown(block, () => {
+        local = false;
+        return literals?.() ?? [];
+      });
+      next.push(local ? { block, markdown: value } : undefined);
+      return value;
+    });
+    // An oversized paste is rejected. Don't keep its clipboard content.
+    if (markdown.length <= maxLength) {
+      previous = next;
+      last = { draft, markdown };
+    }
+    return markdown;
+  };
+}
+
+function serialize(
+  draft: MentionDraft,
+  mode: ComposerMarkdownMode,
+  authored: boolean,
+  paragraph: typeof paragraphMarkdown,
+): string {
   const project = (node: EditorNode): EditorNode =>
     node.type.name === "token" && node.attrs.semantic
       ? node.mark(composerSchema.marks.literal.create().addToSet(node.marks))
       : node.isLeaf
         ? node
         : node.copy(Fragment.fromArray(node.content.content.map(project)));
-  const doc = project(readComposerDocument(draft, [], mode));
+  // A draft saved without a document still has its teams' spans.
+  const teams = draft.recipients.filter((item) => item.team !== undefined);
+  const doc = project(splitTeams(readComposerDocument(draft, teams, mode)));
   const wire = (body: EditorNode) =>
     [
       ...(draft.chatCards ?? []),
-      blocksMarkdown(body, mode, !authored && mode === "chat"),
+      blocksMarkdown(body, mode, !authored && mode === "chat", paragraph),
       ...(draft.gifs ?? []),
     ]
       .filter(Boolean)
@@ -86,20 +118,28 @@ export function composerMarkdown(
   return prepareMarkdown(sent).kind === "plain" ? wire(doc) : sent;
 }
 
-/** Unmarked chat paragraphs send their source with a newline between them. */
+/** Unmarked chat paragraphs send their source with a newline between them.
+ * Display tokens send their exact source too, not the single position they
+ * occupy in the editor. Teams expand to their members, and namesakes
+ * and semantic chips also need the serializer. */
 export function plainChatLength(doc: EditorNode): number | undefined {
   let length = doc.childCount - 1;
   for (const block of doc.content.content) {
-    if (
-      block.type !== composerSchema.nodes.paragraph ||
-      !block.content.content.every(
-        (node) =>
-          !node.marks.length &&
-          (node.isText || node.type === composerSchema.nodes.hard_break),
+    if (block.type !== composerSchema.nodes.paragraph) return undefined;
+    for (const node of block.content.content) {
+      if (node.marks.length) return undefined;
+      if (node.isText || node.type === composerSchema.nodes.hard_break)
+        length += node.nodeSize;
+      else if (
+        node.type === composerSchema.nodes.token &&
+        !node.attrs.recipient &&
+        !node.attrs.team &&
+        !node.attrs.reference &&
+        !node.attrs.semantic
       )
-    )
-      return undefined;
-    length += block.content.size;
+        length += node.attrs.source.length;
+      else return undefined;
+    }
   }
   return length;
 }
@@ -142,6 +182,7 @@ function qualifyNamesakes(
     node?: EditorNode,
   ): { pubkey: string; name: string } | undefined =>
     node?.attrs.recipient ??
+    node?.attrs.reference ??
     composerSchema.marks.recipient.isInSet(node?.marks ?? [])?.attrs;
   const keys = new Map<string, Set<string>>();
   doc.descendants((node) => {
@@ -217,6 +258,7 @@ function blocksMarkdown(
   container: EditorNode,
   mode: ComposerMarkdownMode,
   exits: boolean,
+  paragraph: typeof paragraphMarkdown,
 ): string {
   const doc = exits ? withoutCodeBlockExits(container) : container;
   const blocks: string[] = [];
@@ -267,7 +309,7 @@ function blocksMarkdown(
         { fences: true },
       ).slice(0, -1);
     } else if (block.type.name === "blockquote") {
-      output = blocksMarkdown(block, mode, exits)
+      output = blocksMarkdown(block, mode, exits, paragraph)
         .split("\n")
         .map((line) => (line ? `> ${line}` : ">"))
         .join("\n");
@@ -282,7 +324,7 @@ function blocksMarkdown(
             : alternate
               ? "* "
               : "- ";
-        const lines = blocksMarkdown(item, mode, exits).split("\n");
+        const lines = blocksMarkdown(item, mode, exits, paragraph).split("\n");
         const task =
           mode === "document" && item.attrs.checked !== null
             ? `[${item.attrs.checked ? "x" : " "}] `
@@ -301,7 +343,7 @@ function blocksMarkdown(
       output = items.join(
         mode === "document" && block.attrs.spread ? "\n\n" : "\n",
       );
-    } else output = paragraphMarkdown(block, authored.get(offset), mode);
+    } else output = paragraph(block, authored.get(offset), mode);
     const setextHeading =
       block.type.name === "heading" && /\n(?:=+|-+)$/.test(output);
     const previousType = previous?.type.name;
@@ -355,7 +397,7 @@ function authoredLiteralRanges(doc: EditorNode, mode: ComposerMarkdownMode) {
           ? "\n"
           : node.attrs.source;
       context.source +=
-        node.marks.length || node.attrs.recipient
+        node.marks.length || node.attrs.recipient || node.attrs.reference
           ? value.replace(/\S/g, "a")
           : value;
     });
@@ -452,6 +494,7 @@ function paragraphMarkdown(
       literals.push({ start, end: text.length });
     if (
       node.attrs.recipient ||
+      node.attrs.reference ||
       composerSchema.marks.recipient.isInSet(node.marks)
     )
       recipients.push({ start, end: text.length });
@@ -702,7 +745,7 @@ function paragraphMarkdown(
       const starBefore = info.before.endsWith("*");
       // Emphasis.peek advertises _ even when the handler later chooses *.
       const delimiterAfter = /^[*_]/.test(info.after);
-      if (starBefore || delimiterAfter) {
+      if ((starBefore || delimiterAfter) && /[\\*]/.test(value)) {
         const range = raw.get(node);
         // Raw prose includes authored Markdown and exact recipient names, not
         // just literal characters. Only text outside those spans may be escaped.
@@ -813,24 +856,17 @@ function paragraphMarkdown(
       ? value.replace(/[:.@]/g, (char) => `&#${char.charCodeAt(0)};`)
       : value;
   };
-  // The stock handler reads its marker from the serializer options, so swap
-  // the option for the span being written rather than reimplementing its
-  // flanking encoding. `info` carries the wire neighbours: the character the
-  // serializer wrote last and the one the next node will start with, so a
-  // delimiter another span emits between the emphasis and the prose counts as
-  // punctuation, exactly as the stock handler classifies it. A span touching a
-  // word character there takes *, since _ cannot open or close intraword and
-  // the stock handler would encode both neighbours as character references
+  // The serializer verifies that attention forms and encodes characters around
+  // a span as references where its marker cannot, so each span only lists the
+  // markers it may use, in order of preference. A span touching a word
+  // character takes *, since _ cannot open or close intraword and would
+  // encode both neighbours as character references
   // (fo&#x6F;_&#x62;a&#x72;_&#x62;az); * forms there as typed, so agents and
   // the CLI reading the raw event see foo*bar*baz.
   // A matched authored delimiter is not a literal star to escape. Use the
   // alternate marker only at that boundary, keeping ordinary intraword source
   // readable and leaving signed recipient spans on their bindable * form.
-  const touchesAuthored = (
-    node: Parameters<Handle>[0],
-    parent: Parameters<Handle>[1],
-  ) => {
-    if (!parent || !("children" in parent)) return false;
+  const touchesAuthored = (node: Emphasis, parent: Parents) => {
     const index = parent.children.findIndex((child) => child === node);
     return [parent.children[index - 1], parent.children[index + 1]].some(
       (sibling, side) =>
@@ -844,24 +880,64 @@ function paragraphMarkdown(
         ),
     );
   };
-  const emphasis: Handle & { peek?: Handle } = (node, parent, state, info) => {
-    const previous = state.options.emphasis;
-    state.options.emphasis =
-      asterisk.has(node) ||
-      (!touchesAuthored(node, parent) &&
-        (word(info.before.slice(-1)) || word(info.after.slice(0, 1))))
-        ? "*"
-        : "_";
-    try {
-      return defaultHandlers.emphasis(node, parent, state, info);
-    } finally {
-      state.options.emphasis = previous;
+  // Only text can start or end with a word character, every other sibling
+  // writes a delimiter or bracket at the edge. The parser classifies UTF-16
+  // code units, so an astral symbol such as an emoji is a word character to it.
+  const touchesWord = (node: Emphasis, parent: Parents) => {
+    const index = parent.children.findIndex((child) => child === node);
+    const before = parent.children[index - 1];
+    const after = parent.children[index + 1];
+    return (
+      (before?.type === "text" && word(before.value.slice(-1))) ||
+      (after?.type === "text" && word(after.value.slice(0, 1)))
+    );
+  };
+  const markers = new WeakMap<Emphasis, string[]>();
+  const chooseMarkers = (parent: Parents) => {
+    for (const child of parent.children) {
+      if (child.type === "emphasis")
+        markers.set(
+          child,
+          asterisk.has(child)
+            ? ["*"]
+            : touchesAuthored(child, parent)
+              ? ["_"]
+              : touchesWord(child, parent)
+                ? ["*"]
+                : ["_", "*"],
+        );
+      if ("children" in child) chooseMarkers(child);
     }
   };
+  // The serializer reads attention from the handler, not from this function.
+  const emphasis: Handle & { attention?: Attention; peek?: Handle } = (
+    node,
+    parent,
+    state,
+    info,
+  ) => defaultHandlers.emphasis(node, parent, state, info);
+  emphasis.attention = (node: Emphasis): AttentionInfo => ({
+    construct: "emphasis",
+    markers: markers.get(node) ?? ["_", "*"],
+    sizes: [1],
+  });
   // The peek only tells the preceding node which character follows it, and
   // both markers are punctuation to every rule that reads it, so the wire
   // neighbours need not be known here.
   emphasis.peek = (node) => (asterisk.has(node) ? "*" : "_");
+  // Strong stays on **: the timeline reads _ as a word character, so a signed
+  // recipient beside __ would stop binding, and rawText escapes only *.
+  const strong: Handle & { attention?: Attention } = (
+    node,
+    parent,
+    state,
+    info,
+  ) => defaultHandlers.strong(node, parent, state, info);
+  strong.attention = (): AttentionInfo => ({
+    construct: "strong",
+    markers: ["*"],
+    sizes: [2],
+  });
   const tree: Root = {
     type: "root",
     children: [
@@ -874,14 +950,15 @@ function paragraphMarkdown(
         : { type: "paragraph", children: content(0, text.length, 0, false) },
     ],
   };
+  chooseMarkers(tree);
   // Root adds exactly one final line ending; authored trailing newlines stay.
   return toMarkdown(tree, {
     extensions: [strikethrough],
     unsafe: [{ character: "|", inConstruct: "spoiler" }],
     handlers: {
       text: rawText,
-      delete: strike,
       emphasis,
+      strong,
       spoiler: spoilerMarkdown,
     },
     strong: "*",

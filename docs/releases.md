@@ -66,6 +66,52 @@ only newer releases. When publishing a Beta build, follow the
 An unsupported or unreadable saved choice pauses checks until the user selects
 a supported channel. A failed save keeps the previous choice and shows an error.
 
+### Automatic installs
+
+To install Beta updates without a click, launch Buzz with
+`BUZZ_AUTOMATIC_APP_UPDATES=beta`. The value lists channel IDs separated by
+commas with no spaces, and only a configured channel with the ID `beta`
+qualifies; other listed channels keep the click. An unset or empty value, or one
+with an item that names no configured channel, turns this off. Release builds
+with `BUZZ_UPDATER_CHANNELS` read it at launch, and the restart after an update
+keeps it. Fixed-feed builds ignore it. Linux deb and rpm installs ignore it too,
+because their updates ask for an administrator password; they keep the click. So
+does a macOS app this user cannot move out of its folder, such as one an
+administrator put in `/Applications`, checked when Buzz starts.
+
+When Beta is the selected channel, the hourly check downloads a newer release
+as usual, and Buzz installs it with the same signature check and restart as
+**Install and restart**. It installs the release already downloaded; a newer
+one replaces it at the next hourly check. The install waits while a local agent
+has a turn or queued work, a call is connected, unsent drafts would have nothing
+to list them after the restart, a voice note is being recorded, a message with files is
+still sending, a sent message is not yet saved on this device, an open composer or a saved draft holds a file that is not
+uploaded or not saved, a failed send keeps files that its draft could not take
+back, a composer is editing a sent or scheduled message or shows edits it could not
+save, or a terminal session is open. Typed text that waits to be saved is saved
+first, and its composer holds the restart if that save fails. A refused New chat
+holds it from the refusal until its message is back in New chat, or until its
+Retry notice is dismissed. The file checks cover every community
+that holds a session, not only the open one. Unlike the daily
+install schedule, it never stops a working agent, because the restart loses work
+an agent started for a watch, timer or plugin; only turns started by a mention
+can resume. No terminal can start from the moment Buzz commits to the install
+until the install ends, or during the final check before the restart. A refusal
+or failure lets terminals start again. The
+other conditions are checked again right before the install, and from then until
+the restart agents start no queued work. If work queued during the install, the
+restart waits until agents are idle again; the installed update shows as waiting
+to restart and is not installed again. While it waits, terminals can open; Buzz
+takes the terminal hold again and rechecks every condition before it restarts.
+Reloading the window gives the hold back too. Right before the restart, agents
+refuse new wakes and keep live relay events for catch-up, and Buzz saves the
+mention catch-up point so the relaunched app reads again from there. If the
+restart does not happen, agents take work again. On Windows the installer
+closes Buzz itself, so agents refuse new wakes and Buzz saves the catch-up
+point before the installer starts. An older release is never installed this
+way. A failed install waits for the next check to find the release again; a
+failed restart leaves the installed update for the next launch.
+
 Older builds that only support interval timers can lose calendar timer wake
 history when they save an agent record. Buzz offers an older release only when
 the feed has a top-level JSON field `"preservesCalendarTimerHistory": true`.
@@ -179,6 +225,12 @@ A repository admin does these before the first release:
   Tauri key up outside Actions. Losing or rotating it strands every installed
   app, so rotate only with a plan to reinstall by hand. The macOS signing
   role's OIDC trust must accept `refs/tags/v*` as well as `main`.
+- **Optional `MACOS_PROVISIONING_PROFILE` secret:** the base64 of a Developer ID
+  provisioning profile for `EYF346PHUG.xyz.block.buzz.desktop`. When set, the
+  macOS build embeds it and signs with `entitlements.secure-enclave.plist`, which
+  Secure Enclave device keys need. When unset, the build is unchanged. Do not set
+  it until the signing service is confirmed to keep the profile and the
+  entitlements.
 - **Stable tag ruleset:** include `refs/tags/v*`, **exclude
   `refs/tags/v*-preview.*`**, restrict create, update and delete, block force
   pushes, and allow only the admin role to bypass. Without the exclusion every
