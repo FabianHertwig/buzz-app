@@ -5,7 +5,7 @@ Shows messages posted by a community's integrations as cards, so an incident or 
 ## Getting started
 
 1. When an integration posts a PagerDuty incident or a Datadog monitor alert, it appears as a card with its status, title and details.
-2. Choose the card's title or one of its actions to open it at the source. Hover to see the destination.
+2. Choose a title or action marked ↗ to open it at the source. Hover to see the destination. When a simple alert's only action repeats the title link, its label appears in the title's hover hint.
 
 Other integrations can post their own cards by describing a layout of headers, text, fields and actions.
 

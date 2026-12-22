@@ -5,7 +5,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { ArrowUpRightIcon } from "../../shared/design-system/icons";
 import { Badge } from "../../shared/design-system/ui/Badge";
+import { Button } from "../../shared/design-system/ui/Button";
+import { ContentCardSection } from "../../shared/design-system/ui/ContentCard";
 import { ActionButton } from "./ActionButton";
 import {
   type Accent,
@@ -52,19 +55,31 @@ const cardIcons: Record<
 
 const PreviewMode = createContext(false);
 
-function LinkedText({ text, url }: { text: string; url?: string | undefined }) {
+type LinkedTextProps = {
+  text: string;
+  url?: string | undefined;
+  actionLabel?: string | undefined;
+};
+
+function LinkedText({
+  text,
+  url,
+  actionLabel,
+  children,
+}: LinkedTextProps & { children?: ReactNode }) {
   const preview = useContext(PreviewMode);
-  return url ? (
+  if (!url) return text;
+  const host = new URL(url).hostname;
+  return (
     <a
       href={preview ? undefined : url}
-      title={new URL(url).hostname}
+      title={actionLabel ? `${host} · ${actionLabel}` : host}
       target="_blank"
       rel="noopener noreferrer"
     >
       {text}
+      {children}
     </a>
-  ) : (
-    text
   );
 }
 
@@ -80,15 +95,15 @@ function CardFrame({
   children?: ReactNode | undefined;
 }) {
   return (
-    <section
-      className={styles.card}
-      aria-label={label}
-      data-tone={tone}
-      data-settled={settled || undefined}
-      data-buzz-ui=""
-    >
-      {children}
-    </section>
+    <ContentCardSection aria-label={label}>
+      <div
+        className={styles.card}
+        data-tone={tone}
+        data-settled={settled || undefined}
+      >
+        {children}
+      </div>
+    </ContentCardSection>
   );
 }
 
@@ -108,39 +123,45 @@ function CardHeader({
   const images = icon && cardIcons[icon];
   return (
     <header className={styles.header}>
-      {images && (
-        <img
-          className={styles.icon}
-          data-icon={icon}
-          data-icon-mode={images.dark ? "light" : undefined}
-          src={images.light}
-          alt=""
-        />
-      )}
-      {images?.dark && (
-        <img
-          className={styles.icon}
-          data-icon={icon}
-          data-icon-mode="dark"
-          src={images.dark}
-          alt=""
-        />
-      )}
-      <span className={styles.provider}>{text}</span>
-      {reference && <span className={styles.reference}>{reference}</span>}
+      <div className={styles.source}>
+        {images && (
+          <img
+            className={styles.icon}
+            data-icon={icon}
+            data-icon-mode={images.dark ? "light" : undefined}
+            src={images.light}
+            alt=""
+          />
+        )}
+        {images?.dark && (
+          <img
+            className={styles.icon}
+            data-icon={icon}
+            data-icon-mode="dark"
+            src={images.dark}
+            alt=""
+          />
+        )}
+        <span>{text}</span>
+      </div>
       {status && (
         <span className={styles.status}>
-          <Badge tone={tone ?? "neutral"}>{status}</Badge>
+          <Badge tone={tone ?? "neutral"} truncate title={status}>
+            {status}
+          </Badge>
         </span>
       )}
+      {reference && <span className={styles.reference}>{reference}</span>}
     </header>
   );
 }
 
-function Title({ text, url }: { text: string; url?: string | undefined }) {
+function Title(props: LinkedTextProps) {
   return (
     <p className={styles.title}>
-      <LinkedText text={text} url={url} />
+      <LinkedText {...props}>
+        <ArrowUpRightIcon size={16} aria-hidden="true" />
+      </LinkedText>
     </p>
   );
 }
@@ -156,15 +177,15 @@ function ExpandableText({ text }: { text: string }) {
         {expanded || !truncated ? text : `${preview}…`}
       </div>
       {truncated && (
-        <button
-          className={styles.toggle}
-          type="button"
+        <Button
+          variant="link"
+          size="text"
           aria-expanded={expanded}
           aria-controls={descriptionId}
           onClick={() => setExpanded((value) => !value)}
         >
           {expanded ? "Show less" : "Show more"}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -274,13 +295,50 @@ export type RunUserAction = (
   action: UserAction,
 ) => Promise<ActionFailure | undefined> | false;
 
+function ActionLink({ label, url }: { label: string; url: string }) {
+  const preview = useContext(PreviewMode);
+  const content = (
+    <>
+      <span className={styles.actionLabel}>{label}</span>
+      <ArrowUpRightIcon size={16} aria-hidden="true" />
+    </>
+  );
+  return (
+    <div className={styles.actionLink}>
+      {preview ? (
+        <Button size="sm" disabled>
+          {content}
+        </Button>
+      ) : (
+        <Button
+          size="sm"
+          nativeButton={false}
+          role="link"
+          render={
+            <a
+              href={url}
+              title={new URL(url).hostname}
+              target="_blank"
+              rel="noopener noreferrer"
+            />
+          }
+        >
+          {content}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 function LayoutBlock({
   block,
+  titleAction,
   tone,
   message,
   run,
 }: {
   block: CardBlock;
+  titleAction?: string | undefined;
   tone?: Tone | undefined;
   message: Message;
   run?: RunUserAction | undefined;
@@ -298,7 +356,9 @@ function LayoutBlock({
         />
       );
     case "title":
-      return <Title text={block.text} url={block.url} />;
+      return (
+        <Title text={block.text} url={block.url} actionLabel={titleAction} />
+      );
     case "text":
       return <ExpandableText key={block.text} text={block.text} />;
     case "fields":
@@ -312,17 +372,12 @@ function LayoutBlock({
         <div className={styles.actions}>
           {block.items.map((item, index) =>
             "url" in item ? (
-              <a
+              <ActionLink
                 // biome-ignore lint/suspicious/noArrayIndexKey: Actions have no identity beyond position.
                 key={index}
-                className={styles.action}
-                href={preview ? undefined : item.url}
-                title={new URL(item.url).hostname}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                {item.label}
-              </a>
+                label={item.label}
+                url={item.url}
+              />
             ) : (
               <ActionButton
                 // biome-ignore lint/suspicious/noArrayIndexKey: Actions have no identity beyond position.
@@ -341,23 +396,44 @@ function LayoutBlock({
   }
 }
 
+// A simple notification can repeat its title URL as its only action. Keep the
+// action's wording on the link and give keyboard users one stop for the incident.
+function titleActionLabel(blocks: readonly CardBlock[]) {
+  const [header, title] = blocks;
+  const actions = blocks.at(-1);
+  if (
+    header?.type !== "header" ||
+    title?.type !== "title" ||
+    !title.url ||
+    !blocks.slice(2, -1).every((block) => block.type === "fields") ||
+    actions?.type !== "actions" ||
+    actions.items.length !== 1
+  )
+    return;
+  const [link] = actions.items;
+  if (link && "url" in link && link.url === title.url) return link.label;
+}
+
 export function layoutMessage(run?: RunUserAction) {
   return function LayoutMessage({ message }: { message: Message }) {
     const layout = parseCardLayout(message);
     if (!layout) return null;
     const header = layout.blocks.find((block) => block.type === "header");
     const tone = layout.accent && accentTones[layout.accent];
+    const titleAction = titleActionLabel(layout.blocks);
+    const blocks = titleAction ? layout.blocks.slice(0, -1) : layout.blocks;
     return (
       <CardFrame
         label={layout.label ?? header?.text ?? "Integration card"}
         tone={tone}
         settled={layout.settled}
       >
-        {layout.blocks.map((block, index) => (
+        {blocks.map((block, index) => (
           <LayoutBlock
             // biome-ignore lint/suspicious/noArrayIndexKey: Blocks have no identity beyond position.
             key={index}
             block={block}
+            titleAction={titleAction}
             tone={tone}
             message={message}
             run={run}

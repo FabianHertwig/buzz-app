@@ -1045,31 +1045,43 @@
     color: inherit;
   }
 
-  /* A card in content that opens one destination: the panel surface with a
-     hairline edge and no lift, so it reads as its own object without
-     competing with the messages around it. */
+  /* The panel surface and a hairline edge separate a card from nearby
+     messages. Only a card that opens one destination reacts to hover. */
   .buzz-content-card {
-    --content-card-inner-radius: calc(var(--radius-container) - var(--space-2));
+    --content-card-inset: var(--space-2);
+    --content-card-inner-radius: calc(
+      var(--radius-container) -
+      var(--content-card-inset)
+    );
     display: block;
     box-sizing: border-box;
     width: 24rem;
     max-width: 100%;
-    padding: var(--space-2);
+    padding: var(--content-card-inset);
     border: 1px solid var(--border-standard);
     border-radius: var(--radius-container);
     background: var(--surface-panel);
     color: var(--text-standard);
+  }
+  section.buzz-content-card {
+    --content-card-inset: var(--space-3);
+    width: fit-content;
+  }
+  a.buzz-content-card {
     text-decoration: none;
     cursor: pointer;
   }
 
   @media (hover: hover) and (pointer: fine) {
-    .buzz-content-card:hover {
+    a.buzz-content-card:hover {
       background: var(--affordance-subtle-hover);
     }
   }
 
-  html[data-keyboard-navigation] .buzz-content-card:focus-visible {
+  html[data-keyboard-navigation] a.buzz-content-card:focus-visible,
+  html[data-keyboard-navigation]
+    section.buzz-content-card
+    a:not([data-buzz-ui]):focus-visible {
     outline: 2px solid var(--border-focus);
     outline-offset: 2px;
   }

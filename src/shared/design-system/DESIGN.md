@@ -39,6 +39,7 @@ and token in both themes.
 | A form value | `Select`; `Combobox` when it needs search |
 | A hint on a control | `Tooltip`, or `title` on `Button`/`IconButton` |
 | A preview of an object | `PreviewCard` |
+| A card in content with independent links or controls | `ContentCardSection` around the controls |
 | A card under a message for a link | `SmallCard` in the preview rail; see [Preview rail](#preview-rail) |
 | A row of items that scrolls sideways | `ScrollRow`; it snaps, drags and keeps the next item peeking past the edge |
 | An introduction that opens on its own, such as a tour | Ask the `tours` service for a turn; see [Introductions](#introductions) |

@@ -118,7 +118,10 @@ import { Panel } from "../../../../src/shared/design-system/ui/Panel";
 import { FullPageSurface } from "../../../../src/shared/design-system/ui/FullPageSurface";
 import { PreviewCard } from "../../../../src/shared/design-system/ui/PreviewCard";
 import { ScrollRow } from "../../../../src/shared/design-system/ui/ScrollRow";
-import { ContentCard } from "../../../../src/shared/design-system/ui/ContentCard";
+import {
+  ContentCard,
+  ContentCardSection,
+} from "../../../../src/shared/design-system/ui/ContentCard";
 import type { ChipAddress } from "../../../../src/shared/design-system/chips/address";
 import { chipFaces } from "../../../../src/shared/design-system/chips/faceResolver";
 import { ComposerSpecimen } from "./ComposerSpecimen";
@@ -2691,12 +2694,22 @@ export const COMPONENT_SPECIMENS: Record<string, () => ReactNode> = {
   "shimmer-text": ShimmerTextSpecimen,
   "typing-dots": TypingDotsSpecimen,
   "content-card": () => (
-    <ContentCard href="https://example.com/article">
-      <span className="flex flex-col gap-0.5">
-        <span className="text-body-sm">A page title</span>
-        <span className="text-caption text-subtle">example.com</span>
-      </span>
-    </ContentCard>
+    <div className="component-specimen-stack">
+      <ContentCard href="https://example.com/article">
+        <span className="flex flex-col gap-0.5">
+          <span className="text-body-sm">A page title</span>
+          <span className="text-caption text-subtle">example.com</span>
+        </span>
+      </ContentCard>
+      <ContentCardSection aria-label="Build">
+        <div className="flex items-center gap-3">
+          <a href="https://example.org/build" className="text-card-title">
+            Build #42
+          </a>
+          <Button size="xs">Retry</Button>
+        </div>
+      </ContentCardSection>
+    </div>
   ),
   "scroll-row": () => (
     <ScrollRow className="gap-2" style={{ width: "20rem" }}>

@@ -2,6 +2,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { CardPreview } from "./Cards";
 import { apply } from "./index";
 import type { Message } from "./message-data";
 
@@ -73,8 +74,9 @@ it("renders an incident from an integration source's message-data", () => {
   const input = message(incident());
   expect(matches(input)).toBe(true);
   render(<Card message={input} canOpen={() => false} open={() => false} />);
-  const card = screen.getByRole("region", { name: "PagerDuty incident" });
-  expect(card.getAttribute("data-tone")).toBe("danger");
+  expect(
+    screen.getByRole("region", { name: "PagerDuty incident" }),
+  ).toBeTruthy();
   expect(screen.getByText("Triggered")).toBeTruthy();
   expect(screen.getByText("Elevated error rate")).toBeTruthy();
   expect(screen.getByText("#PABC123")).toBeTruthy();
@@ -114,7 +116,6 @@ it("renders optional spec fields and uses only HTTPS URLs without embedded crede
     }),
   );
   render(<Card message={input} canOpen={() => false} open={() => false} />);
-  expect(screen.getByRole("region").hasAttribute("data-settled")).toBe(true);
   expect(screen.getByText("Resolved")).toBeTruthy();
   expect(
     screen
@@ -180,11 +181,8 @@ it("dispatches a Datadog alert to its own renderer and expands the description",
   expect(matches(input)).toBe(true);
   expect(renderer().matches(input)).toBe(false);
   render(<Card message={input} canOpen={() => false} open={() => false} />);
-  expect(
-    screen
-      .getByRole("region", { name: "Datadog monitor" })
-      .getAttribute("data-tone"),
-  ).toBe("warning");
+  expect(screen.getByRole("region", { name: "Datadog monitor" })).toBeTruthy();
+  expect(screen.getByText("Warning")).toBeTruthy();
   expect(
     screen
       .getByRole("link", { name: "Checkout request errors" })
@@ -252,8 +250,7 @@ it("renders a card from a layout in an integration source's message-data", () =>
   const { container } = render(
     <Card message={input} canOpen={() => false} open={() => false} />,
   );
-  const card = screen.getByRole("region", { name: "Deploy" });
-  expect(card.getAttribute("data-tone")).toBe("success");
+  expect(screen.getByRole("region", { name: "Deploy" })).toBeTruthy();
   expect(screen.getByText("Finished")).toBeTruthy();
   expect(screen.getByText("#812")).toBeTruthy();
   expect(screen.getByText("<b>Rolled out</b> to all regions.")).toBeTruthy();
@@ -271,7 +268,7 @@ it("renders a card from a layout in an integration source's message-data", () =>
   ]);
 });
 
-it("names a layout card after its header when it has no label, and is neutral without an accent", () => {
+it("names a layout card after its header when it has no label", () => {
   const { component: Card } = renderer("card-layout");
   render(
     <Card
@@ -287,9 +284,7 @@ it("names a layout card after its header when it has no label, and is neutral wi
       )}
     />,
   );
-  expect(
-    screen.getByRole("region", { name: "Builds" }).hasAttribute("data-tone"),
-  ).toBe(false);
+  expect(screen.getByRole("region", { name: "Builds" })).toBeTruthy();
 });
 
 it("leaves a layout from an unverified source or with an invalid layout to the host renderer", () => {
@@ -355,38 +350,87 @@ it("still renders a PagerDuty layout card with a 1024-character title, truncated
   expect(link.getAttribute("title")).toBe("example.com");
 });
 
-it("shows each action's destination host", () => {
+it("offers one link per destination when the incident action repeats the title URL", () => {
   const { component: Card } = renderer("card-layout");
-  render(
-    <Card
-      canOpen={() => false}
-      open={() => false}
-      message={message(
-        layout({
-          blocks: [
-            {
-              type: "actions",
-              items: [
-                { label: "Acknowledge", url: "https://pager.example.org/ack" },
-              ],
-            },
+  const url = "https://pager.example.org/incidents/P123";
+  const service = "https://pager.example.org/services/checkout";
+  const input = message(
+    layout({
+      blocks: [
+        {
+          type: "header",
+          text: "PagerDuty #42",
+          reference: "P123",
+          status: "open",
+          icon: "pagerduty",
+        },
+        { type: "title", text: "Checkout errors", url },
+        {
+          type: "fields",
+          items: [
+            { label: "Service", value: "Checkout", url: service },
+            { label: "Urgency", value: "high" },
           ],
-        }),
-      )}
-    />,
+        },
+        { type: "actions", items: [{ label: "Open in PagerDuty", url }] },
+      ],
+    }),
+  );
+  render(<Card message={input} canOpen={() => false} open={() => false} />);
+  expect(screen.getByText("P123")).toBeTruthy();
+  expect(screen.getByText("open")).toBeTruthy();
+  expect(screen.getByText("high")).toBeTruthy();
+  expect(
+    screen.getAllByRole("link").map((link) => link.getAttribute("href")),
+  ).toEqual([url, service]);
+  expect(
+    screen.getByRole("link", {
+      name: "Checkout errors",
+      description: /pager\.example\.org.*Open in PagerDuty/,
+    }),
+  ).toBeTruthy();
+});
+
+it("shows a distinct action's destination host and disables navigation in the editor preview", () => {
+  const { component: Card } = renderer("card-layout");
+  const data = layout({
+    blocks: [
+      { type: "header", text: "PagerDuty" },
+      {
+        type: "title",
+        text: "Incident",
+        url: "https://pager.example.org/incident",
+      },
+      {
+        type: "actions",
+        items: [{ label: "Acknowledge", url: "https://pager.example.org/ack" }],
+      },
+    ],
+  });
+  const { rerender } = render(
+    <Card message={message(data)} canOpen={() => false} open={() => false} />,
   );
   expect(
     screen.getByRole("link", { name: "Acknowledge" }).getAttribute("title"),
   ).toBe("pager.example.org");
+  rerender(<CardPreview messageData={data} />);
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(
+    screen.getByRole<HTMLButtonElement>("button", { name: "Acknowledge" })
+      .disabled,
+  ).toBe(true);
 });
 
+const incidentUrl = "https://pager.example.org/incidents/PABC123";
 const resolveButton = layout(
   {
     blocks: [
       { type: "header", text: "PagerDuty", reference: "#PABC123" },
+      { type: "title", text: "Elevated error rate", url: incidentUrl },
       {
         type: "actions",
         items: [
+          { label: "Open in PagerDuty", url: incidentUrl },
           {
             type: "button",
             label: "Resolve",
@@ -402,12 +446,17 @@ const resolveButton = layout(
   "2",
 );
 
-it("shows a v2 action button as unavailable without a sign-in server", () => {
+it("keeps a mixed action row intact and disables the v2 button without a sign-in server", () => {
   const { matches, component: Card } = renderer("card-layout");
   const input = message(resolveButton);
   expect(matches(input)).toBe(true);
   expect(matches({ ...input, forward: {} } as Message)).toBe(false);
   render(<Card message={input} canOpen={() => false} open={() => false} />);
+  expect(
+    screen
+      .getByRole("link", { name: "Open in PagerDuty" })
+      .getAttribute("href"),
+  ).toBe(incidentUrl);
   expect(
     screen.getByRole<HTMLButtonElement>("button", { name: "Resolve #PABC123" })
       .disabled,

@@ -779,11 +779,10 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
   {
     slug: "content-card",
     name: "ContentCard",
-    purpose:
-      "A card inside content, such as a link preview under a message, that opens one destination.",
+    purpose: "A card inside content, such as a link preview or an incident.",
     behavior:
-      "A native link; the card owns surface, edge, hover and focus, and the caller owns its content. Nested corners take --content-card-inner-radius.",
-    variants: ["default"],
+      "ContentCard opens one destination. ContentCardSection groups independent controls and sizes to its content. Both own the surface and edge. Nested corners take --content-card-inner-radius.",
+    variants: ["link", "section"],
     status: "proposed",
     collection: "components",
     owner: "desktop-new Messages",
