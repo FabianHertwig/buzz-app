@@ -10995,6 +10995,213 @@ it("follows a plugin's later answers in its own untouched prefill", () => {
   expect(h.input()).toHaveValue("@Bea thanks");
 });
 
+it("withdraws an untouched thread prefill when the thread's seed changes to one that tags no one", () => {
+  const h = mount({
+    threadRootId: "channel-id",
+    threadSeed: startedSeed([first.pubkey]),
+  });
+  h.setProfiles(new Map([[first.pubkey, { name: "Honey", isAgent: true }]]));
+  expect(h.input()).toHaveValue("@Honey ");
+  h.retarget({ threadSeed: { id: "channel-id:other", mentions: [] } });
+  expect(h.input()).toHaveValue("");
+  h.retarget({ threadSeed: startedSeed([first.pubkey]) });
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("drops the agent Buzz tagged, and keeps the typed text, when the reply moves to someone else's message", async () => {
+  const h = mount({
+    threadRootId: "root",
+    replyParentId: "honey",
+    threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+  });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  expect(h.input().value).toContain("@Honey");
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  const [, , text, mentions, , parent] = h.messages.reply.mock.calls[0] ?? [];
+  expect({ text: String(text).trim(), mentions, parent }).toEqual({
+    text: "thanks",
+    mentions: [],
+    parent: "bob",
+  });
+});
+
+const sentReply = (h: ReturnType<typeof mount>) => {
+  const [, , text, mentions, , parent] = h.messages.reply.mock.calls[0] ?? [];
+  return { text: String(text).trim(), mentions, parent };
+};
+it("drops the agent Buzz tagged from a typed draft restored when the thread is reopened on its saved rows", async () => {
+  writeView("scope", "draft:channel:thread:root", {
+    text: "@Honey thanks",
+    recipients: [
+      {
+        pubkey: first.pubkey,
+        name: "Honey",
+        start: 0,
+        end: 6,
+        seeded: true,
+      },
+    ],
+  });
+  // A reopened thread shows its saved rows first, which tag no one.
+  const h = mount({
+    threadRootId: "root",
+    threadSeed: { id: "root:", mentions: [] },
+  });
+  h.setProfiles(honeyAgent);
+  h.retarget({ threadSeed: { id: "root", mentions: [first.pubkey] } });
+  expect(h.input().value).toContain("@Honey");
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sentReply(h)).toEqual({ text: "thanks", mentions: [], parent: "bob" });
+});
+
+it("keeps a restored tag Buzz did not add, though the viewer's last message mentioned them, when the reply moves to someone else's message", async () => {
+  writeView("scope", "draft:channel:thread:root", {
+    text: "@Honey thanks",
+    recipients: [{ pubkey: first.pubkey, name: "Honey", start: 0, end: 6 }],
+  });
+  const h = mount({
+    threadRootId: "root",
+    threadSeed: editableMessage({ mentions: [first.pubkey] }),
+  });
+  h.setProfiles(honeyAgent);
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sentReply(h)).toMatchObject({
+    mentions: [first.pubkey],
+    parent: "bob",
+  });
+});
+
+it("keeps a team the viewer tagged, and drops only the agent Buzz tagged, when the reply moves to someone else's message", async () => {
+  writeView("scope", "draft:channel:thread:root", {
+    text: "@Honey @Crew thanks",
+    recipients: [
+      {
+        pubkey: first.pubkey,
+        name: "Honey",
+        start: 0,
+        end: 6,
+        seeded: true,
+      },
+      { ...second, team: "Crew", start: 7, end: 12 },
+    ],
+  });
+  const h = mount({
+    threadRootId: "root",
+    threadSeed: { id: "root", mentions: [first.pubkey] },
+  });
+  h.setProfiles(honeyAgent);
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  expect(h.input()).toHaveValue("@Crew thanks");
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sentReply(h)).toMatchObject({
+    mentions: [second.pubkey],
+    parent: "bob",
+  });
+});
+
+it("keeps the tag Buzz added once the viewer cuts and pastes it back, when the reply moves to someone else's message", async () => {
+  const h = mount({
+    threadRootId: "root",
+    replyParentId: "honey",
+    threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+  });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  const copied = new Map<string, string>();
+  act(() => h.input().setSelectionRange(0, h.input().value.length));
+  act(() => {
+    fireEvent.cut(h.input(), {
+      clipboardData: {
+        setData: (type: string, value: string) => copied.set(type, value),
+      },
+    });
+  });
+  expect(h.input()).toHaveValue("");
+  act(() => {
+    fireEvent.paste(h.input(), {
+      clipboardData: {
+        items: [],
+        getData: (type: string) => copied.get(type) ?? "",
+      },
+    });
+  });
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sentReply(h)).toMatchObject({
+    mentions: [first.pubkey],
+    parent: "bob",
+  });
+});
+
+it("keeps an agent the viewer tagged again after removing Buzz's tag, when the reply moves to someone else's message", async () => {
+  const h = mount({
+    threadRootId: "root",
+    replyParentId: "honey",
+    threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+  });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  removeHoney();
+  act(() => {
+    h.commands().insertMention(first);
+  });
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sentReply(h)).toMatchObject({
+    mentions: [first.pubkey],
+    parent: "bob",
+  });
+});
+
+it.each(["idle", "loading", "error"] as const)(
+  "withdraws the tagged agent for a reply to someone else's message while the agent list is %s",
+  async (status) => {
+    const h = mount({
+      threadRootId: "root",
+      replyParentId: "honey",
+      threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+    });
+    h.setLibrary([], status);
+    h.setProfiles(honeyAgent);
+    expect(h.input()).toHaveValue("@Honey ");
+    h.retarget({
+      replyParentId: "bob",
+      threadSeed: { id: "root:bob", mentions: [] },
+    });
+    expect(h.input()).toHaveValue("");
+    await h.user.type(h.input(), "thanks");
+    await h.user.click(screen.getByRole("button", { name: "Send message" }));
+    const [, , text, mentions, , parent] = h.messages.reply.mock.calls[0] ?? [];
+    expect({ text, mentions, parent }).toEqual({
+      text: "thanks",
+      mentions: [],
+      parent: "bob",
+    });
+  },
+);
+
 it("starts a workspace's thread composer addressed to its composerDefault, whoever the viewer's latest reply tagged", () => {
   const h = mount({
     threadRootId: "channel-id",
@@ -11550,11 +11757,12 @@ it.each(["reopened", "left open"])(
 );
 
 it.each([
-  ["a set suggested", true],
-  ["the viewer named", false],
+  ["not one a set suggested", { automatic: true as const }],
+  ["one the viewer named", {}],
+  ["one Buzz tagged from the history", { seeded: true as const }],
 ])(
-  "at Send, adds an absent agent tagged in the text only if %s it",
-  async (_who, automatic) => {
+  "at Send, brings an absent agent tagged in the text into the chat: %s",
+  async (_who, mark) => {
     const text = "@Ada please look";
     writeView(
       "scope",
@@ -11568,7 +11776,7 @@ it.each([
               name: "Ada",
               start: 0,
               end: 4,
-              ...(automatic ? { automatic: true } : {}),
+              ...mark,
             },
           ],
         }),
@@ -11606,7 +11814,7 @@ it.each([
       ).toBeEnabled(),
     );
     h.submit();
-    if (automatic) {
+    if ("automatic" in mark) {
       expect(await screen.findByRole("alert")).toHaveTextContent(
         "Tag an agent to send.",
       );
@@ -11625,6 +11833,107 @@ it("leaves a latest-message set empty in a thread only an agent wrote in, where 
   h.setWorkspaceDefault({ source: "latest-message" });
   expect(h.input()).toHaveValue("");
   h.setWorkspaceDefault(undefined);
+  expect(h.input()).toHaveValue("@Ada ");
+});
+
+it.each(["before", "after"] as const)(
+  "drops the last target's agent when the target is cancelled while the thread is loading, typed %s",
+  async (typed) => {
+    const h = mount({
+      threadRootId: "root",
+      replyParentId: "honey",
+      threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+    });
+    h.setProfiles(honeyAgent);
+    expect(h.input()).toHaveValue("@Honey ");
+    if (typed === "before") await h.user.type(h.input(), "thanks");
+    // Nothing says yet, or ever if the read fails, whom the thread tags.
+    h.retarget({ replyParentId: undefined, threadSeed: undefined });
+    if (typed === "after") await h.user.type(h.input(), "thanks");
+    await h.user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(sentReply(h)).toMatchObject({ text: "thanks", mentions: [] });
+  },
+);
+
+it("tags the agent again when its message is chosen again after a cancel while the thread is loading", () => {
+  const honey = {
+    replyParentId: "honey",
+    threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+  };
+  const h = mount({ threadRootId: "root", ...honey });
+  h.setProfiles(honeyAgent);
+  h.retarget({ replyParentId: undefined, threadSeed: undefined });
+  expect(h.input()).toHaveValue("");
+  h.retarget(honey);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it.each(["untouched", "typed after a send"] as const)(
+  "keeps a workspace's composerDefault through choosing and cancelling a reply target, %s",
+  async (draft) => {
+    const h = mount({ threadRootId: "channel-id" });
+    h.setProfiles(new Map([[second.pubkey, { name: "Bea", isAgent: true }]]));
+    h.setWorkspaceDefault(second.pubkey);
+    if (draft !== "untouched") {
+      h.holdReplies(false);
+      await h.user.type(h.input(), "first");
+      await h.user.click(screen.getByRole("button", { name: "Send message" }));
+      await h.user.type(h.input(), "thanks");
+    }
+    const text = draft === "untouched" ? "@Bea " : "@Bea thanks";
+    expect(h.input()).toHaveValue(text);
+    h.retarget({ replyParentId: "bob" });
+    expect(h.input()).toHaveValue(text);
+    h.retarget({ replyParentId: undefined });
+    expect(h.input()).toHaveValue(text);
+  },
+);
+
+it("tags the thread's agent once its seed arrives after a target cancelled while loading", () => {
+  const h = mount({
+    threadRootId: "root",
+    replyParentId: "honey",
+    threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+  });
+  h.setProfiles(honeyAgent);
+  h.retarget({ replyParentId: undefined, threadSeed: undefined });
+  expect(h.input()).toHaveValue("");
+  h.retarget({ threadSeed: { id: "root", mentions: [first.pubkey] } });
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("withdraws the agent Buzz tagged from a typed draft when the reply moves to someone else's message while a set is on", async () => {
+  const h = mount({
+    threadRootId: "root",
+    replyParentId: "honey",
+    threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+  });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  h.setWorkspaceDefault({ source: "latest-message" });
+  expect(h.input().value).toContain("@Honey");
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(sentReply(h)).toEqual({ text: "thanks", mentions: [], parent: "bob" });
+});
+
+it("keeps a latest-message set on the viewer's own message when the reply targets someone else's", () => {
+  const h = mount({
+    threadRootId: "root",
+    replyParentId: "bob",
+    threadSeed: {
+      id: "root:bob",
+      mentions: [],
+      standIn: true,
+      latest: { mentions: [first.pubkey] },
+    },
+  });
+  h.setProfiles(new Map([[first.pubkey, { name: "Ada", isAgent: true }]]));
+  expect(h.input()).toHaveValue("");
+  h.setWorkspaceDefault({ source: "latest-message" });
   expect(h.input()).toHaveValue("@Ada ");
 });
 

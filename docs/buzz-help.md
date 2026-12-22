@@ -301,6 +301,12 @@ if that desktop app is up and running.
   them, and a copied name that wasn't notified pastes back as `@.Name`.
   Copies from other apps that contain handles inside code, quotes or links may
   keep all handles literal. Use Paste as plain text to keep all pasted handles literal.
+  A reply box can start with agents already mentioned. Choosing **Reply** on
+  a message from one of your agents mentions that agent. Otherwise a thread
+  starts with the agents your last message there mentioned or, before you've
+  written in it, your agent that started the thread. Replying to someone
+  else's message mentions no one. Remove the mention to drop it, or turn
+  this off with **Remember mentioned agents** in Settings.
 - **Pasted tables.** A table of up to 1,000 cells copied on its own from a web
   page, spreadsheet or chat app pastes as a Markdown table, keeping bold,
   italics, code and links. Its header cells are bold. Larger tables, and Paste
@@ -469,6 +475,12 @@ if that desktop app is up and running.
   only). To have **New channel** start with Private on, turn on **Start new
   channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
+- **Managed membership.** Some channels have a membership manager. It decides
+  who joins, leaves, changes role or is removed. There, **Join**, **Leave** or a
+  member change can come back as **Requested**: **Requested** means the request
+  was sent. The manager decides whether to apply the change. Membership stays
+  as it was until then. The receipt lasts while the channel stays open;
+  reopening it offers **Join** again.
 - **Workspaces.** Drag conversations in, or use **Move to**: it lists
   Favorites, then your workspaces in sidebar order, with the current place
   filled, and **Remove from** sends a conversation back. A workspace can
@@ -742,6 +754,12 @@ if that desktop app is up and running.
   itself. If you quit Buzz first, it is treated like any request the app
   stopped when you open Buzz again, so with that setting on Buzz tries it
   once, even if you are still signed out.
+- When an agent's request fails within two minutes of Buzz losing its
+  connection or getting it back, or while it is down, Buzz keeps it and asks
+  whether to resume it once the connection has held for a while. With that
+  setting on it resumes it by itself, once. If it fails again, or a newer
+  request in the same conversation has started since, Buzz asks. A request you
+  stopped never comes back.
 - **Settings → Agent setup → Base instructions** shows the instructions Buzz
   gives agents on this device. Open a section to read it. For editable
   sections, use **Save** or **Cancel**. **Options** lets you disable or enable

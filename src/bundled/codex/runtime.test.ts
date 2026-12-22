@@ -3099,6 +3099,28 @@ it.each([
   );
 });
 
+it.each([
+  [
+    "its stream dropped",
+    { responseStreamDisconnected: { httpStatusCode: null } },
+    true,
+  ],
+  [
+    "the provider answered 503",
+    { httpConnectionFailed: { httpStatusCode: 503 } },
+    false,
+  ],
+])("says whether the connection was lost when %s", async (_, info, lost) => {
+  const f = fixture();
+  const workingUntil = vi.fn();
+  await f.runtime.run({ ...f.delivery("first"), workingUntil });
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  failTurn(f, "stream disconnected", info);
+  const result = await workingUntil.mock.calls[0]?.[0];
+  expect(result).toMatchObject({ ok: false });
+  expect("connectionLost" in result).toBe(lost);
+});
+
 it("keeps a remote Codex session open across a provider update until its turn ends", async () => {
   const lifetime = new AbortController();
   let f!: ReturnType<typeof fixture>;

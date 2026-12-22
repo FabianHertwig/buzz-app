@@ -167,6 +167,22 @@ export function Tooltip({
           details.cancel();
           return;
         }
+        // Modified Escape chords (such as Shift+Escape for Mark all as read)
+        // are shortcuts, not Escape dismissal; let them reach window listeners.
+        if (
+          !next &&
+          details.reason === "escape-key" &&
+          details.event &&
+          "shiftKey" in details.event &&
+          (details.event.shiftKey ||
+            details.event.ctrlKey ||
+            details.event.altKey ||
+            details.event.metaKey)
+        ) {
+          details.cancel();
+          details.allowPropagation();
+          return;
+        }
         setLocalOpen(next);
         onOpenChange?.(next);
       }}

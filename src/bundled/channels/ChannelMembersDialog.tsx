@@ -11,6 +11,7 @@ import { NeedsHistoryChoice } from "../../features/relay/direct-messages";
 import { Button as BaseButton } from "@base-ui/react/button";
 import referenceStyles from "../../shared/InlineReference.module.css";
 import { SEARCH_MIN_CHARS } from "../../shared/search-debounce";
+import { RequestedReceipt } from "../../shared/RequestedReceipt";
 import { npubEncode } from "nostr-tools/nip19";
 import {
   memo,
@@ -893,6 +894,9 @@ export function ChannelMembersDialog({
       if (item.error) refuse(key, item.error, key);
   }
   const [notice, setNotice] = useState("");
+  // A change the channel's membership authority has yet to decide. Unlike
+  // `notice`, whose result shows in the roster, this is all the person sees.
+  const [requestedReceipt, setRequestedReceipt] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const copyFailure = copyStatus && copyStatus !== "Link copied";
   const [rosterReadError, setRosterReadError] = useState("");
@@ -1064,6 +1068,7 @@ export function ChannelMembersDialog({
     messagePending.current = false;
     setOpeningMessage(false);
     setMessageError("");
+    setRequestedReceipt("");
     return () => {
       controller.abort();
       lifetime.current = undefined;
@@ -1776,23 +1781,28 @@ export function ChannelMembersDialog({
       (changeError?.session === session &&
         changeError.channelId === channelId &&
         changeError.message));
-  // A confirmed change's own error appears above the list and shortens it.
-  // When the change settles, keep its member's Actions in view, unless focus
-  // or the list has moved since the return.
+  // A confirmed change's own error, or the receipt of a requested one, appears
+  // above the list and shortens it. When the change settles and that line has
+  // rendered, keep its member's Actions in view, unless focus or the list has
+  // moved since the return.
   const operationStatus = memberPending
     ? "pending"
     : administration.operation?.status;
   useLayoutEffect(() => {
     const kept = keepInView.current;
     if (!kept || operationStatus === "pending") return;
+    // The receipt renders just after the request settles; its line is what
+    // pushes the row. A host that applies changes itself shows none.
+    if (operationStatus === "requested" && !requestedReceipt && !memberActions)
+      return;
     keepInView.current = undefined;
     if (
-      administrationError &&
+      (administrationError || requestedReceipt) &&
       document.activeElement === kept.button &&
       scrollport.current?.scrollTop === kept.scrollTop
     )
       kept.button.scrollIntoView({ block: "nearest" });
-  }, [administrationError, operationStatus]);
+  }, [administrationError, operationStatus, requestedReceipt, memberActions]);
   const refreshMembers = () => {
     if (refreshing || mutationPending) return;
     setChangeError(undefined);
@@ -1913,6 +1923,9 @@ export function ChannelMembersDialog({
         setChangingMember(true);
       }
       setChangeError(undefined);
+      // The next change retires the last receipt, so it never sits beside a
+      // later failure.
+      setRequestedReceipt("");
       try {
         if (memberActions) {
           if (change.expectedRole === "absent") {
@@ -1926,7 +1939,22 @@ export function ChannelMembersDialog({
             );
           }
           await memberActions.change(change, signal);
-        } else await session.memberAdministration.run(channelId, change);
+        } else {
+          await session.memberAdministration.run(channelId, change);
+          // The channel's membership authority decides; nothing changed yet.
+          if (
+            !signal.aborted &&
+            session.memberAdministration.snapshot(channelId).operation
+              ?.status === "requested"
+          )
+            setRequestedReceipt(
+              change.role === "remove"
+                ? "Removal requested."
+                : change.expectedRole === "absent"
+                  ? "Addition requested."
+                  : "Role change requested.",
+            );
+        }
         return !signal.aborted;
       } catch (error) {
         if (!signal.aborted)
@@ -1951,6 +1979,7 @@ export function ChannelMembersDialog({
       if (!signal || memberPending || (memberActions && !memberActions.canAdd))
         return;
       setNotice("");
+      setRequestedReceipt("");
       if (memberActions) {
         // Plugin writes disable Add. Hand off before the dialog trap can queue
         // a recovery that would overwrite a later deliberate focus move.
@@ -2080,6 +2109,7 @@ export function ChannelMembersDialog({
       const signal = lifetime.current?.signal;
       if (!signal || memberActions || memberPending) return;
       setNotice("");
+      setRequestedReceipt("");
       const added = await Promise.allSettled(
         keys.map((key) => session.memberAdditions.add(channelId, key)),
       );
@@ -2605,6 +2635,11 @@ export function ChannelMembersDialog({
               {administrationError}
             </p>
           )}
+          {/* Above the list, not in it: a request leaves the roster as it was,
+              so the result must show wherever the list is scrolled to. */}
+          <RequestedReceipt className="shrink-0">
+            {requestedReceipt}
+          </RequestedReceipt>
           {(refusals.size > 0 ||
             openingMessage ||
             messageError ||

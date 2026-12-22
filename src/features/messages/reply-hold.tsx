@@ -280,7 +280,7 @@ function withoutSuggestions(
   ]);
   const source = projectComposerDocument(doc);
   const drop = (person: MentionRecipient) =>
-    !!person.automatic && !keep(person.pubkey);
+    (!!person.automatic || !!person.seeded) && !keep(person.pubkey);
   if (!source.draft.recipients.some(drop)) return held;
   const tr = EditorState.create({ doc }).tr;
   for (const person of [...source.draft.recipients].reverse()) {

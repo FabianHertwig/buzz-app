@@ -15,6 +15,7 @@ import { CATCH_UP_KEY, CATCH_UP_PREFIX } from "./catch-up";
 import { INTERRUPTED_PREFIX } from "./interrupted";
 import { AUTO_RESUME_KEY, AUTO_RESUMED_PREFIX } from "./auto-resume";
 import { CONVERSATION_SECTIONS_PREFIX } from "./conversation-sections";
+import { TURN_FAILURES_PREFIX } from "./lost-connection";
 import { PROMPT_SECTIONS_KEY } from "./prompt-sections";
 import { PROMPTS_PREFIX } from "./session-prompts";
 import { SYNCED_TEAMS_KEY } from "./team-config";
@@ -50,6 +51,7 @@ export function isAgentKey(key: string) {
     // Whether those resume without asking, and which did.
     key === AUTO_RESUME_KEY ||
     key.startsWith(AUTO_RESUMED_PREFIX) ||
+    key.startsWith(TURN_FAILURES_PREFIX) ||
     key.startsWith(RECORD_PREFIX) ||
     key.startsWith(WAKES_PREFIX) ||
     key.startsWith("buzz.agent.execution.v1:") ||

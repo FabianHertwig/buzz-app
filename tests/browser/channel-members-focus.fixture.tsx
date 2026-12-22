@@ -38,6 +38,10 @@ const administration =
 const rejectRemoval = new URLSearchParams(location.search).has(
   "reject-removal",
 );
+// The channel's membership authority decides: the relay stores the request.
+const pendingRemoval = new URLSearchParams(location.search).has(
+  "pending-removal",
+);
 const lateArchives = new URLSearchParams(location.search).has("late-archives");
 let releaseArchives = () => {};
 const archivesReady = new Promise<void>((resolve) => {
@@ -306,6 +310,8 @@ const { session: sharedSession } = createRelaySession(
               } else await held;
               if (rejectRemoval)
                 throw new PublishRejected("Permission changed");
+              if (pendingRemoval)
+                return "pending: stored for the channel's membership authority";
               // A removal takes the member it names off the roster.
               if (event.kind === 9001) {
                 const at = members.indexOf(

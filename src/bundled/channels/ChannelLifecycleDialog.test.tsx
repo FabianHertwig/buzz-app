@@ -19,6 +19,7 @@ import { ApiPaused } from "../../features/relay/http-admission";
 import { PublishNotSent } from "../../features/relay/outbox";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { ChannelLifecycleDialog } from "./ChannelLifecycleDialog";
+import { idleJoin } from "../../features/relay/channel-join";
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
@@ -36,6 +37,9 @@ function capability() {
     snapshot: () => ({ status: "ready", hidden: [] }),
     subscribe: () => () => {},
     observeRemoval: () => () => {},
+    joinState: () => idleJoin,
+    join() {},
+    watchJoin: () => () => {},
     refreshVisibility: async () => {},
   } satisfies ChannelLifecycleCapability;
 }
@@ -267,3 +271,16 @@ it.each([
     );
   },
 );
+
+it("reports a leave the relay stored for the channel's membership authority as requested", async () => {
+  const lifecycle = capability();
+  lifecycle.run.mockResolvedValueOnce("requested");
+  const { close, completed, failed } = mount(lifecycle, "leave");
+  fireEvent.click(screen.getByRole("button", { name: "Leave channel" }));
+  await flush();
+  expect(screen.getByText("Leave requested: Fixture")).toBeInTheDocument();
+  // Still a member until the authority decides: nothing departs.
+  expect(completed).not.toHaveBeenCalled();
+  expect(failed).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledOnce();
+});
