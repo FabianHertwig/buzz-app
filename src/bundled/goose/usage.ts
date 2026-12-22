@@ -43,6 +43,8 @@ const RELIST_MS = 30 * 60_000;
  * a session goose changed in a way the listing by last message cannot show,
  * such as one forked with old messages, counts within a day. */
 const RELIST_ALL_MS = 24 * 3_600_000;
+/** How often a read under way gives the sessions it has so far. */
+const PARTIAL_MS = 1_000;
 
 const object = (value: unknown): Json | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -383,25 +385,52 @@ export async function readUsage(
   signal: AbortSignal,
   folders: readonly string[] = [],
   usage?: UsageCache,
+  partial?: (sessions: readonly SessionUsage[]) => void,
 ): Promise<SessionUsage[]> {
   signal.throwIfAborted();
   // A member before any wait, so a read already under way keeps its sessions.
   join(workspaceOf(history, workspace), usage, agent);
-  const read = (key: string, paths: readonly string[]) =>
-    listing(history, key, paths, since, signal, agent, usage);
   // A folder that is the workspace itself is in the shared listing already.
   const own = await abortable(history.elsewhere(workspace, folders), signal);
-  const states = await Promise.all([
-    read(workspace, [workspace]),
-    ...(own.length ? [read(JSON.stringify([workspace, agent]), own)] : []),
-  ]);
-  // By id: a session the two listings both name is one.
-  const sessions = new Map<string, SessionUsage>();
-  for (const state of states)
-    for (const { owner, session } of state.reads.values())
-      if (owner === agent && session && session.lastAt >= since)
-        sessions.set(session.id, session);
-  return [...sessions.values()].sort((a, b) => b.lastAt - a.lastAt);
+  const listings: [key: string, paths: readonly string[]][] = [
+    [workspace, [workspace]],
+    ...(own.length
+      ? [[JSON.stringify([workspace, agent]), own] as [string, string[]]]
+      : []),
+  ];
+  const found = () => {
+    // By id: a session the two listings both name is one.
+    const sessions = new Map<string, SessionUsage>();
+    for (const [key] of listings)
+      for (const { owner, session } of workspaceOf(history, key).reads.values())
+        if (owner === agent && session && session.lastAt >= since)
+          sessions.set(session.id, session);
+    return [...sessions.values()].sort((a, b) => b.lastAt - a.lastAt);
+  };
+  // What the usage cache and the read so far gave, whenever it has more.
+  let shown: readonly SessionUsage[] = [];
+  const timer =
+    partial &&
+    setInterval(() => {
+      const sessions = found();
+      if (
+        sessions.length === shown.length &&
+        sessions.every((session, index) => session === shown[index])
+      )
+        return;
+      shown = sessions;
+      partial(sessions);
+    }, PARTIAL_MS);
+  try {
+    await Promise.all(
+      listings.map(([key, paths]) =>
+        listing(history, key, paths, since, signal, agent, usage),
+      ),
+    );
+  } finally {
+    clearInterval(timer);
+  }
+  return found();
 }
 
 /** The listing kept under `key`, of goose's sessions in `paths`, once the read

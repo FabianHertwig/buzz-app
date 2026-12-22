@@ -1339,7 +1339,8 @@ it("stops goose when a read is cancelled while an export is pending", async () =
   expect(goose.geese[0]?.killed).toBe(true);
 });
 
-it("keeps the sessions a stopped read exported, so the next exports only the rest", async () => {
+it("keeps the sessions a stopped read exported, shown first by the next while it exports the rest", async () => {
+  vi.useFakeTimers();
   const export_ = "_goose/unstable/session/export";
   const history = Array.from(
     { length: 12 },
@@ -1356,6 +1357,7 @@ it("keeps the sessions a stopped read exported, so the next exports only the res
     goose: ReturnType<typeof fakeSpawn>,
     signal: AbortSignal,
     saved = () => {},
+    partial?: Parameters<typeof readUsage>[7],
   ) =>
     readUsage(
       new GooseHistory(goose),
@@ -1372,6 +1374,7 @@ it("keeps the sessions a stopped read exported, so the next exports only the res
           saved();
         },
       },
+      partial,
     );
   const exports = (goose: ReturnType<typeof fakeSpawn>) =>
     (goose.geese[0]?.received ?? []).filter(({ method }) => method === export_);
@@ -1388,9 +1391,23 @@ it("keeps the sessions a stopped read exported, so the next exports only the res
   const kept = entries.size;
   expect(kept).toBeLessThan(history.length);
 
-  const second = fakeSpawn({ home: "/home/test", history });
-  expect(await read(second, new AbortController().signal)).toHaveLength(12);
-  expect(exports(second)).toHaveLength(history.length - kept);
+  const second = fakeSpawn({
+    home: "/home/test",
+    history,
+    silent: ["session/list"],
+  });
+  const partial = vi.fn();
+  const again = new AbortController();
+  const waiting = read(second, again.signal, undefined, partial);
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(partial).toHaveBeenCalledOnce();
+  expect(partial.mock.lastCall?.[0]).toHaveLength(kept);
+  again.abort(new Error("left the page"));
+  await expect(waiting).rejects.toThrow("left the page");
+
+  const third = fakeSpawn({ home: "/home/test", history });
+  expect(await read(third, new AbortController().signal)).toHaveLength(12);
+  expect(exports(third)).toHaveLength(history.length - kept);
 });
 
 it("reads anew when a read starts as every earlier one is cancelled", async () => {
