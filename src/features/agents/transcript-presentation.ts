@@ -1,7 +1,9 @@
+import { RESUMED_PROMPT } from "../../buzz-mcp/prompt";
 import { parsePatch } from "../../shared/diffs/parse";
 import { plainText, shortText } from "../markdown/plain-text";
 import {
   buzzToolTitle,
+  promptEventIds,
   type ToolDiff,
   type ToolItem,
   type TranscriptItem,
@@ -770,11 +772,11 @@ export function quietAutomatedTurnPreview(
   turn: TranscriptTurn,
   headerPrompt: Extract<TranscriptItem, { type: "prompt" }> | undefined,
   state: "working" | "unknown" | "ended",
+  interrupted = false,
 ): string | undefined {
   if (
     !headerPrompt ||
-    turnStatus(turn, state).status !== "completed" ||
-    turn.stopReason === "interrupted" ||
+    turnStatus(turn, state, interrupted).status !== "completed" ||
     turn.stopReason === "stopped"
   ) {
     return undefined;
@@ -1044,11 +1046,64 @@ export function segmentTurn(
   };
 }
 
+type Asked = Readonly<{ ids: readonly string[]; again: boolean }>;
+/** Kept by turn, so a live refresh reads only the turns it changed. */
+const askedOf = new WeakMap<TranscriptTurn, readonly Asked[]>();
+/** The messages each of a turn's prompts gave, and whether Buzz gave them
+ * again (`RESUMED_PROMPT`); its opening prompt, not a steer, comes first. */
+function asked(turn: TranscriptTurn) {
+  const kept = askedOf.get(turn);
+  if (kept) return kept;
+  const prompts = turn.items.flatMap((item) =>
+    item.type === "prompt"
+      ? {
+          ids: promptEventIds(item.sections),
+          // Text outside any section is Buzz's own: messages are quoted.
+          again: item.sections.some(
+            ({ tag, body }) => tag === "text" && body.includes(RESUMED_PROMPT),
+          ),
+        }
+      : [],
+  );
+  askedOf.set(turn, prompts);
+  return prompts;
+}
+
+/** The turns Buzz gave again after they stopped partway, and the stopped ones
+ * they carry on: each the last turn before that was given the same message. */
+export function resumedTurns(turns: readonly TranscriptTurn[]) {
+  const resumed = new Set<string>();
+  const interrupted = new Set<string>();
+  const latest = new Map<string, string>();
+  for (const turn of turns) {
+    const { turnId } = turn;
+    const prompts = asked(turn);
+    if (prompts[0]?.again) resumed.add(turnId);
+    for (const { ids, again } of prompts)
+      for (const id of ids) {
+        const before = latest.get(id);
+        if (again && before && before !== turnId) interrupted.add(before);
+        latest.set(id, turnId);
+      }
+  }
+  return { resumed, interrupted };
+}
+
+export type TurnStatus =
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "interrupted"
+  | "working"
+  | "unknown";
+
 export function turnStatus(
   turn: TranscriptTurn,
   state: "working" | "unknown" | "ended",
+  /** A later turn carries it on. */
+  interrupted = false,
 ): {
-  status: "completed" | "failed" | "stopped" | "working" | "unknown";
+  status: TurnStatus;
   label: string;
 } {
   const status =
@@ -1056,24 +1111,29 @@ export function turnStatus(
       ? "failed"
       : turn.outcome === "stopped"
         ? "stopped"
-        : turn.outcome === "unknown"
-          ? "unknown"
-          : turn.outcome === "ended"
-            ? "completed"
-            : state === "working"
-              ? "working"
-              : turn.endedAt
-                ? "completed"
-                : "unknown";
+        : interrupted ||
+            (turn.stopReason === "interrupted" && state !== "working")
+          ? "interrupted"
+          : turn.outcome === "unknown"
+            ? "unknown"
+            : turn.outcome === "ended"
+              ? "completed"
+              : state === "working"
+                ? "working"
+                : turn.endedAt
+                  ? "completed"
+                  : "unknown";
   const label =
     status === "failed"
       ? "Failed"
       : status === "stopped"
         ? "Stopped"
-        : status === "working"
-          ? "Working"
-          : status === "completed"
-            ? "Completed"
-            : "Status unknown";
+        : status === "interrupted"
+          ? "Interrupted"
+          : status === "working"
+            ? "Working"
+            : status === "completed"
+              ? "Completed"
+              : "Status unknown";
   return { status, label };
 }

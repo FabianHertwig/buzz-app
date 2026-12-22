@@ -17,8 +17,9 @@ import { ActivityTranscript, TranscriptFocus } from "./ActivityTranscript";
 import { PaneShownScope } from "../panels/pane-shown";
 import { readerInputs } from "../profiles/target";
 import type { ToolItem, TranscriptTurn } from "./activity-transcript";
-import { activityTranscript } from "./activity-transcript";
+import { activityTranscript, promptSections } from "./activity-transcript";
 import { withSessionPrompts } from "./session-prompts";
+import { RESUMED_PROMPT } from "../../buzz-mcp/prompt";
 import { eventBody } from "../agent-harness/turn-records";
 import { codexTurns } from "../../bundled/codex/transcript";
 import { restoreRecordedTools } from "../../bundled/codex/recorded-tools";
@@ -1901,6 +1902,80 @@ it("keeps automated turns expanded when they post, edit, fail, have a running to
       "true",
     );
   }
+});
+
+it("shows which turn a restart interrupted, which one carries it on, and what never finished", () => {
+  const eventId = "a".repeat(64);
+  const request = (id: string, resumed = false) => {
+    const framed = `<buzz-event>\n${JSON.stringify({ id: eventId, kind: 9, content: "Fix it" })}\n</buzz-event>`;
+    return {
+      id,
+      at: LIVE_AT,
+      type: "prompt" as const,
+      text: "Fix it",
+      sections: promptSections(
+        resumed ? `${framed}\n\n${RESUMED_PROMPT}` : framed,
+      ),
+      steer: false,
+    };
+  };
+  const cut = mkTool("cut", { status: "in_progress" });
+  const stopped = mkTurn([request("p1"), cut], {
+    turnId: "t-stopped",
+    endedAt: LIVE_AT + 1000,
+  });
+  const show = (turns: TranscriptTurn[], working = false) => (
+    <ActivityTranscript
+      transcript={{ turns }}
+      agentName="Atlas"
+      state={() => (working ? "working" : undefined)}
+    />
+  );
+  const turn = (id: string) => {
+    const article = document.querySelector<HTMLElement>(
+      `article[data-entry="turn:${id}"]`,
+    );
+    if (!article) throw new Error(`No turn ${id}`);
+    return within(article);
+  };
+
+  // Nothing says why it ended, only that the command has no result.
+  const { rerender } = render(show([stopped]));
+  expect(turn("t-stopped").getByText("Completed")).toBeInTheDocument();
+  expect(turn("t-stopped").getByText("No result")).toBeVisible();
+
+  // Asked again without the resume note: a retry, not a resumed turn.
+  const again = mkTurn(
+    [request("p2"), mkTool("live", { status: "in_progress" })],
+    { turnId: "t-again" },
+  );
+  rerender(show([stopped, again], true));
+  expect(screen.queryByText("Interrupted")).toBeNull();
+  expect(screen.queryByText("Resumed")).toBeNull();
+
+  const resumed = {
+    ...again,
+    items: [request("p2", true), ...again.items.slice(1)],
+  };
+  rerender(show([stopped, resumed], true));
+  // The turn and its command.
+  expect(turn("t-stopped").getAllByText("Interrupted")).toHaveLength(2);
+  expect(turn("t-stopped").queryByText("Completed")).toBeNull();
+  expect(turn("t-again").getByText("Resumed")).toBeVisible();
+  expect(turn("t-again").getByText("Running")).toBeVisible();
+
+  // ACP replays date the latest turn's end while it still works.
+  rerender(show([stopped, { ...resumed, endedAt: LIVE_AT + 9000 }], true));
+  expect(turn("t-again").getByText("Running")).toBeVisible();
+
+  // A quiet automated turn the message had joined does not fold away.
+  const joined = { ...request("p3"), steer: true };
+  const timer = mkTurn([timerPrompt("p-t"), joined], {
+    turnId: "t-timer",
+    endedAt: LIVE_AT + 1000,
+  });
+  rerender(show([timer, resumed], true));
+  expect(turn("t-timer").getByText("Interrupted")).toBeVisible();
 });
 
 it("keeps an opened trailing note mounted and visible when a new tool starts", async () => {

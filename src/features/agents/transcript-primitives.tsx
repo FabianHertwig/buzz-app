@@ -133,6 +133,10 @@ export function CodePanel({
   );
 }
 
+/** What a tool left without a result shows once its turn is over; undefined
+ * while it may still be running. */
+export const NoResultLabel = createContext<string | undefined>(undefined);
+
 /** The reader's last choice to show or fold every reply and person's prompt;
  * each choice is a new object. */
 export const RepliesShown = createContext<{ open: boolean } | undefined>(

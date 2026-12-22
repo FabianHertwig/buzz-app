@@ -597,7 +597,9 @@ if that desktop app is up and running.
   in turns that arrive while you watch; everything else starts collapsed, with
   edited-file summaries, origin badges (**Timer**, **Watch**, **Handoff**,
   **Wake**, **Compaction**) and inline failure excerpts. Open any row to inspect
-  its full details, or fold a prompt or reply you've read. In a
+  its full details, or fold a prompt or reply you've read. A turn that stopped
+  partway, such as when Buzz restarted, reads **Interrupted**, and the turn that
+  carries it on reads **Resumed**. In a
   transcript's header, **Show all replies** opens every loaded prompt and reply,
   and **Fold replies** closes them.
 - **Harness** in an agent's settings moves a local agent to another harness

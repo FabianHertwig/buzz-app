@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, type ReactNode } from "react";
+import { memo, useCallback, useContext, useMemo, type ReactNode } from "react";
 import {
   BulbIcon,
   EyeIcon,
@@ -34,6 +34,7 @@ import {
   Disclosure,
   duration,
   known,
+  NoResultLabel,
   Stamp,
 } from "./transcript-primitives";
 
@@ -245,7 +246,10 @@ export const ToolRow = memo(function ToolRow({
   const ownFailed = isToolOwnFailure(item);
   const isEdit = item.kind === "edit";
   const failedKids = countFailedChildren(item);
-  const statusLabel = STATUS_BADGE[item.status];
+  const noResult = useContext(NoResultLabel);
+  const running = isToolRunning(item) && !noResult;
+  const statusLabel =
+    isToolRunning(item) && noResult ? noResult : STATUS_BADGE[item.status];
   const failure = useMemo(
     () => (ownFailed ? extractFailureSummary(item) : undefined),
     [ownFailed, item],
@@ -284,11 +288,7 @@ export const ToolRow = memo(function ToolRow({
         size={15}
         aria-hidden="true"
         className={
-          ownFailed
-            ? "text-danger"
-            : isToolRunning(item)
-              ? "text-accent"
-              : "text-secondary"
+          ownFailed ? "text-danger" : running ? "text-accent" : "text-secondary"
         }
       />
       <span className={styles.stepText}>

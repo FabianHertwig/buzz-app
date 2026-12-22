@@ -27,6 +27,7 @@ import {
   FileCodeIcon,
   FileTextIcon,
   ListChecksIcon,
+  PauseIcon,
   QuestionIcon,
   XCircleIcon,
 } from "../../shared/design-system/icons/index";
@@ -73,12 +74,14 @@ import {
   isToolRunning,
   previewText,
   quietAutomatedTurnPreview,
+  resumedTurns,
   segmentTurn,
   summarizeEditedFiles,
   turnStatus,
   walkItems,
   type PromptOrigin,
   type TurnSegment,
+  type TurnStatus,
 } from "./transcript-presentation";
 import {
   Caret,
@@ -87,6 +90,7 @@ import {
   Disclosure,
   duration,
   known,
+  NoResultLabel,
   RepliesShown,
   Stamp,
   time,
@@ -524,6 +528,10 @@ export function ActivityTranscript({
     () => firstTurnReadInFull(transcript.turns),
     [transcript.turns],
   );
+  const { resumed, interrupted } = useMemo(
+    () => resumedTurns(transcript.turns),
+    [transcript.turns],
+  );
 
   return (
     <PeopleContext.Provider value={peopleContext}>
@@ -554,8 +562,17 @@ export function ActivityTranscript({
                   <MemoizedTurn
                     turn={turn}
                     newest={index >= fullFrom}
+                    resumed={resumed.has(turn.turnId)}
+                    interrupted={interrupted.has(turn.turnId)}
+                    // Some harnesses date a turn's end while it still works.
+                    latestWorking={
+                      index === transcript.turns.length - 1 &&
+                      state(turn.turnId) === "working"
+                    }
                     state={
-                      turn.endedAt || turn.outcome
+                      turn.endedAt ||
+                      turn.outcome ||
+                      interrupted.has(turn.turnId)
                         ? "ended"
                         : (state(turn.turnId) ?? "unknown")
                     }
@@ -575,12 +592,21 @@ export function ActivityTranscript({
 function Turn({
   turn,
   newest,
+  resumed,
+  interrupted,
+  latestWorking,
   state,
   agentName,
   openConversation,
 }: {
   turn: TranscriptTurn;
   newest: boolean;
+  /** Buzz gave it again after it stopped partway. */
+  resumed: boolean;
+  /** It stopped partway, and a later turn carries it on. */
+  interrupted: boolean;
+  /** The agent is working and no later turn is shown. */
+  latestWorking: boolean;
   state: TurnState;
   agentName: string;
   openConversation?: AgentViewProps["openConversation"];
@@ -597,9 +623,17 @@ function Turn({
       : undefined;
 
   const { status, label } = useMemo(
-    () => turnStatus(turn, state),
-    [turn, state],
+    () => turnStatus(turn, state, interrupted),
+    [turn, state, interrupted],
   );
+  const noResult =
+    latestWorking || state === "working"
+      ? undefined
+      : status === "interrupted"
+        ? "Interrupted"
+        : state === "ended"
+          ? "No result"
+          : undefined;
   const durationMs =
     turn.endedAt && turn.startedAt && turn.endedAt >= turn.startedAt
       ? turn.endedAt - turn.startedAt
@@ -626,8 +660,8 @@ function Turn({
     Boolean(turn.context);
 
   const quietPreview = useMemo(
-    () => quietAutomatedTurnPreview(turn, headerPrompt, state),
-    [turn, headerPrompt, state],
+    () => quietAutomatedTurnPreview(turn, headerPrompt, state, interrupted),
+    [turn, headerPrompt, state, interrupted],
   );
   const quietContainsFocused = useMemo(() => {
     if (!quietPreview || !focused || focused === `turn:${turn.turnId}`)
@@ -646,6 +680,7 @@ function Turn({
           <div className={styles.turnTopRow}>
             <div className={styles.metaCluster}>
               {headerPrompt && <PromptOriginHeader item={headerPrompt} />}
+              {resumed && <Badge tone="neutral">Resumed</Badge>}
               {state !== "working" && (
                 <StatusIndicator
                   status={status}
@@ -788,7 +823,9 @@ function Turn({
           ) : null
         }
       >
-        <ReadsInFull value={readsInFull}>{turnContent}</ReadsInFull>
+        <ReadsInFull value={readsInFull}>
+          <NoResultLabel value={noResult}>{turnContent}</NoResultLabel>
+        </ReadsInFull>
       </Disclosure>
     </article>
   );
@@ -801,7 +838,7 @@ function StatusIndicator({
   label,
   durationMs,
 }: {
-  status: "completed" | "failed" | "stopped" | "working" | "unknown";
+  status: TurnStatus;
   label: string;
   durationMs?: number | undefined;
 }) {
@@ -810,7 +847,9 @@ function StatusIndicator({
       ? CheckCircleIcon
       : status === "failed"
         ? XCircleIcon
-        : QuestionIcon;
+        : status === "interrupted"
+          ? PauseIcon
+          : QuestionIcon;
   // Completed is the expected outcome, so it shows as a quiet check and the
   // duration; its name stays available to assistive technology.
   const quiet = status === "completed";
