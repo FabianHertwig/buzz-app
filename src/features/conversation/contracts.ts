@@ -818,7 +818,7 @@ export type ComposerAnnotator = Readonly<{
   component: ComponentType<ComposerAnnotatorProps>;
 }>;
 
-/** One line of text a suggester predicts the person will type next. The host
+/** One line of text a suggester offers after the caret. The host
  * draws it dimmed after the caret, outside the draft; Tab inserts it in one
  * undo step and calls `onAccept`, Escape hides it until the draft changes and
  * calls `onDismiss`. `text` is 1 to 500 characters with no line break. */
@@ -837,7 +837,7 @@ export type InlineSuggestionProps = CompletionContext &
      * is collapsed at the end of the draft and no completion list is open. */
     publish(suggestion: InlineSuggestion): (() => void) | false;
   }>;
-/** A headless component that predicts text after the caret of the focused
+/** A headless component that offers inline text after the caret of the focused
  * composer. The host draws one suggestion at a time, from the suggester with
  * the lowest `order` (default 0), then by contribution key, and owns Tab and
  * Escape; Enter still sends. */

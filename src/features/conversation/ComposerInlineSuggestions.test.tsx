@@ -31,7 +31,10 @@ async function suggesterPlugin(
     order?: number;
     /** Withdraw each suggestion when the observation changes (default). */
     withdraws?: boolean;
-    answer(text: string): string | Promise<string | undefined> | undefined;
+    answer(
+      text: string,
+      props: InlineSuggestionProps,
+    ): string | Promise<string | undefined> | undefined;
     onPublish?(result: ReturnType<InlineSuggestionProps["publish"]>): void;
   }>[]
 ) {
@@ -48,7 +51,7 @@ async function suggesterPlugin(
         // biome-ignore lint/correctness/useExhaustiveDependencies: One answer per observation and publisher.
         useEffect(() => {
           seen.push(props);
-          const result = answer(observation.text);
+          const result = answer(observation.text, props);
           if (!result) return;
           const send = (text: string) => {
             const withdraw = publish({
@@ -125,7 +128,12 @@ async function suggesterPlugin(
 
 const session = {} as ComposerSession;
 
-function mount(service: ConversationService, initial = "", maxLength = 16000) {
+function mount(
+  service: ConversationService,
+  initial = "",
+  maxLength = 16000,
+  channelId = "channel",
+) {
   const input: { current: ComposerInputElement | null } = { current: null };
   function Composer() {
     const [draft, setDraft] = useState(() => mentionDraft(initial));
@@ -147,10 +155,10 @@ function mount(service: ConversationService, initial = "", maxLength = 16000) {
           registry={service.inlineSuggestions}
           input={input}
           enabled
-          epoch="channel"
+          epoch={channelId}
           session={session}
           scope="test"
-          channelId="channel"
+          channelId={channelId}
         />
       </>
     );
@@ -475,4 +483,52 @@ it("refreshes observation identity on refocus after blur while keeping Escape di
     await Promise.resolve();
   });
   expect(suggested(h.input)).toBeNull();
+});
+
+it("serves unrelated consumers together: a channel-scoped snippet expander ahead of a general continuation suggester", async () => {
+  const { service, events } = await suggesterPlugin(
+    {
+      id: "saved-replies",
+      order: -1,
+      answer: (text, props) =>
+        props.channelId === "incidents" && text === "status: "
+          ? "investigating now, next update in 15m"
+          : undefined,
+    },
+    {
+      id: "continuation",
+      answer: (text) =>
+        text === "status: "
+          ? "looks good"
+          : text === "can"
+            ? " you take a look?"
+            : undefined,
+    },
+  );
+
+  const incidents = mount(service, "", 16000, "incidents");
+  incidents.type("status: ");
+  expect(suggested(incidents.input)).toBe(
+    "investigating now, next update in 15m",
+  );
+  expect(incidents.press("Tab")).toBe(true);
+  expect(incidents.input.value).toBe(
+    "status: investigating now, next update in 15m",
+  );
+  expect(events).toEqual(["accept saved-replies"]);
+
+  cleanup();
+
+  const general = mount(service, "", 16000, "general");
+  general.type("status: ");
+  expect(suggested(general.input)).toBe("looks good");
+  expect(general.press("Tab")).toBe(true);
+  expect(general.input.value).toBe("status: looks good");
+  expect(events).toEqual(["accept saved-replies", "accept continuation"]);
+
+  cleanup();
+
+  const fallback = mount(service, "", 16000, "incidents");
+  fallback.type("can");
+  expect(suggested(fallback.input)).toBe(" you take a look?");
 });
