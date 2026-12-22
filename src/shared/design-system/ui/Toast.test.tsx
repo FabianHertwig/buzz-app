@@ -528,6 +528,11 @@ const appToasts = () =>
   screen.getByRole("region", { name: "App notifications" });
 const boxUpdates = () =>
   screen.getByRole("region", { name: "Message box updates" });
+const spoken = () => screen.getByRole("status").textContent;
+const inBox = async (text: string) =>
+  within(
+    await screen.findByRole("region", { name: "Message box updates" }),
+  ).findByText(text);
 function pendingScout() {
   let refuse: (reason: unknown) => void = () => {};
   let settle = () => {};
@@ -544,7 +549,9 @@ function pendingScout() {
   };
 }
 function composerItem(text: string) {
-  const item = screen.getByText(text).closest("[data-sonner-toast]");
+  const item = within(boxUpdates())
+    .getByText(text)
+    .closest("[data-sonner-toast]");
   if (!item) throw new Error("Composer toast missing");
   return item;
 }
@@ -580,6 +587,7 @@ it("a composer toast holds while its action runs, says it worked in its words wi
     1000,
   );
   await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(spoken()).toBe("Added Scout to #designRemove");
   const remove = screen.getByRole("button", { name: "Remove" });
   remove.focus();
   fireEvent.click(remove);
@@ -614,32 +622,80 @@ it("a composer toast's failure replaces its words, announced, without the action
   const remove = await screen.findByRole("button", { name: "Remove" });
   remove.focus();
   fireEvent.click(remove);
-  expect(
-    await screen.findByText("Couldn't remove Scout. Offline."),
-  ).toBeInTheDocument();
+  expect(await inBox("Couldn't remove Scout. Offline.")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Dismiss notification" }),
     ).toHaveFocus(),
   );
-  expect(
-    screen
-      .getByText("Couldn't remove Scout. Offline.")
-      .closest("[aria-live='polite']"),
-  ).toHaveAccessibleName("Message box updates");
+  expect(spoken()).toBe("Couldn't remove Scout. Offline.");
 });
+
+it("a composer toast is spoken once, from a status there before its words", async () => {
+  render(<ComposerHarness />);
+  const status = screen.getByRole("status");
+  expect(status).toBeEmptyDOMElement();
+  addedScout(() => undefined);
+  fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+  // The same status, with the toast's own region silent.
+  expect(screen.getByRole("status")).toBe(status);
+  expect(boxUpdates()).toHaveAttribute("aria-live", "off");
+  await inBox("Removed Scout from #design");
+  expect(spoken()).toBe("Removed Scout from #design");
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss notification" }));
+  expect(status).toBeEmptyDOMElement();
+});
+
+it.each(["Escape", "its X", "time"])(
+  "a composer toast closed by %s gives focus back, unless it has moved on",
+  async (how) => {
+    vi.useFakeTimers();
+    render(
+      <>
+        <button type="button">Before</button>
+        <ComposerHarness />
+        <input />
+      </>,
+    );
+    const before = screen.getByRole("button", { name: "Before" });
+    const close = async (item: HTMLElement) => {
+      if (how === "Escape") fireEvent.keyDown(item, { key: "Escape" });
+      else if (how === "its X")
+        fireEvent.click(
+          within(item).getByRole("button", { name: "Dismiss notification" }),
+        );
+      else {
+        fireEvent.click(within(item).getByRole("button", { name: "Remove" }));
+        await act(() => vi.advanceTimersByTimeAsync(3000));
+      }
+      await act(() => vi.advanceTimersByTimeAsync(1500));
+    };
+    for (const movedOn of [false, true]) {
+      before.focus();
+      addedScout(() => undefined);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      const item = composerItem("Added Scout to #design") as HTMLElement;
+      // Tabbing forward lands on the toast itself, then its buttons.
+      act(() => item.focus());
+      act(() => within(item).getByRole("button", { name: "Remove" }).focus());
+      if (movedOn) act(() => screen.getByRole("textbox").focus());
+      await close(item);
+      expect(movedOn ? screen.getByRole("textbox") : before).toHaveFocus();
+    }
+  },
+);
 
 it("a composer toast leaves on Escape or its X", async () => {
   render(<ComposerHarness />);
   addedScout(() => undefined);
-  const title = await screen.findByText("Added Scout to #design");
+  const title = await inBox("Added Scout to #design");
   const item = composerItem("Added Scout to #design");
   fireEvent.keyDown(title, { key: "Escape" });
   await waitFor(() => expect(item).toHaveAttribute("data-removed", "true"));
   act(() => composerShow("Added Ivy to #design", "success"));
   const next = composerItem(
-    (await screen.findByText("Added Ivy to #design")).textContent ?? "",
+    (await inBox("Added Ivy to #design")).textContent ?? "",
   );
   fireEvent.click(
     within(next as HTMLElement).getByRole("button", {
@@ -654,7 +710,7 @@ it("a failure after its composer toast has gone comes as an app toast", async ()
   const removal = pendingScout();
   fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
   await act(async () => {});
-  fireEvent.keyDown(screen.getByText("Added Scout to #design"), {
+  fireEvent.keyDown(within(boxUpdates()).getByText("Added Scout to #design"), {
     key: "Escape",
   });
   await act(async () => removal.refuse("Offline."));
@@ -734,7 +790,7 @@ it("the composer edge holds one toast: a newer one replaces it, and a failure it
     await within(appToasts()).findByText("Couldn't remove Scout. Offline."),
   ).toBeInTheDocument();
   const ivy = composerItem(
-    (await screen.findByText("Added Ivy to #design")).textContent ?? "",
+    (await inBox("Added Ivy to #design")).textContent ?? "",
   );
   fireEvent.click(
     within(ivy as HTMLElement).getByRole("button", { name: "Remove" }),

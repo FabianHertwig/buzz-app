@@ -615,12 +615,13 @@ const COMPOSER_TOASTER_LINGER_MS = 1000;
 
 /**
  * Toasts about what an action in a composer just did, on its top edge.
- * `element` is null while there is nothing to show, so an idle composer adds
- * nothing to the page. Mount it in a zero-height, positioned line on that
- * edge, before the composer, so the composer covers the tucked part. A toast
- * rises from behind the edge and slides back down; hover or focus holds it,
- * and its X or Escape sends it away. The edge holds one toast: a newer one
- * replaces it.
+ * Always mount `element`: while there is nothing to show it's an empty status,
+ * there first because screen readers speak only changes to a region they
+ * already know. Mount it in a zero-height, positioned line on that edge, before
+ * the composer, so the composer covers the tucked part. A toast rises from
+ * behind the edge and slides back down; hover or focus holds it, and its X or
+ * Escape sends it away. Focus inside it goes back where it came from. The edge
+ * holds one toast: a newer one replaces it.
  *
  * When an action works, the toast's words say so, its button goes, and the
  * toast stays a moment to show it. A failure replaces the toast's words. A
@@ -638,6 +639,9 @@ export function useComposerToast({ presented }: { presented: boolean }) {
   // The toast on the edge, which can step aside for a newer one.
   const current = useRef<{ id: string; leave(): void } | undefined>(undefined);
   const [open, setOpen] = useState(false);
+  const [spoken, setSpoken] = useState<Spoken>();
+  const edge = useRef<HTMLDivElement>(null);
+  const cameFrom = useRef<HTMLElement | undefined>(undefined);
   const alive = useRef(false);
   const hosted = useRef(false);
   // Toasts published before their toaster subscribes would be lost.
@@ -693,8 +697,19 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         if (closed) return;
         closed = true;
         if (current.current?.id === id) current.current = undefined;
+        setSpoken(undefined);
+        // Unless the person, or the action, has moved on already.
+        if (edge.current?.contains(document.activeElement))
+          cameFrom.current?.focus({ preventScroll: true });
+        cameFrom.current = undefined;
         retire();
       };
+      const speak = () =>
+        setSpoken({
+          id: crypto.randomUUID(),
+          title: content.title,
+          action: content.action?.label,
+        });
       const dismiss = () => {
         close();
         toast.dismiss(id);
@@ -725,6 +740,7 @@ export function useComposerToast({ presented }: { presented: boolean }) {
                 action: undefined,
               };
               render(Infinity, button.contains(document.activeElement));
+              speak();
               // It leaves on time even under the pointer or focus that just
               // pressed it: the result is shown and announced.
               setTimeout(() => {
@@ -748,6 +764,7 @@ export function useComposerToast({ presented }: { presented: boolean }) {
               const focused = button.contains(document.activeElement);
               content = { title: words, tone: "error", action: undefined };
               render(COMPOSER_QUIET_MS, focused);
+              speak();
             },
           );
       };
@@ -788,22 +805,57 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         );
       }
       hostThen(() => {
-        if (!closed)
-          render(
-            action ? (action.timeout ?? COMPOSER_ACTION_MS) : COMPOSER_QUIET_MS,
-          );
+        if (closed) return;
+        render(
+          action ? (action.timeout ?? COMPOSER_ACTION_MS) : COMPOSER_QUIET_MS,
+        );
+        speak();
       });
     },
     [toasterId, hostThen, retire],
   );
-  const element = open ? <ComposerToaster id={toasterId} host={host} /> : null;
+  const element = (
+    <>
+      <div className="sr-only" role="status">
+        {spoken && (
+          <div key={spoken.id}>
+            <p>{spoken.title}</p>
+            {spoken.action && <p>{spoken.action}</p>}
+          </div>
+        )}
+      </div>
+      {open && (
+        // biome-ignore lint/a11y/noStaticElementInteractions: it only notes where focus came from, which Sonner forgets when focus lands on a toast that can't be swiped.
+        <div
+          ref={edge}
+          onFocus={({ currentTarget, relatedTarget }) => {
+            if (
+              relatedTarget instanceof HTMLElement &&
+              !currentTarget.contains(relatedTarget)
+            )
+              cameFrom.current = relatedTarget;
+          }}
+        >
+          <ComposerToaster id={toasterId} host={host} />
+        </div>
+      )}
+    </>
+  );
   return { show, element };
 }
+
+/** What the composer's status says; a new id says the same words again. */
+type Spoken = { id: string; title: string; action: string | undefined };
+
+/** The composer's status speaks for its toasts, so Sonner's region doesn't. */
+const unspoken = (region: HTMLElement | null) =>
+  region?.setAttribute("aria-live", "off");
 
 function ComposerToaster({ id, host }: { id: string; host(): () => void }) {
   useEffect(host, [host]);
   return (
     <Toaster
+      ref={unspoken}
       id={id}
       position="bottom-center"
       offset={0}

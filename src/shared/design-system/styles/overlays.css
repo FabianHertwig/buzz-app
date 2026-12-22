@@ -831,7 +831,8 @@ html[data-keyboard-navigation]
   transition: transform var(--motion-edge-small);
 }
 .buzz-composer-toaster[data-sonner-toaster]
-  [data-sonner-toast][data-removed="true"] {
+  [data-sonner-toast][data-removed="true"][data-swipe-out="false"] {
+  /* Outranks Sonner's own exit, which hides the toast at once. */
   opacity: 1;
   pointer-events: none;
   transition: transform var(--motion-leaving-small);
