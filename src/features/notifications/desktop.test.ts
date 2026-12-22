@@ -17,6 +17,7 @@ const sdk = vi.hoisted(() => ({
   bannerRequest: vi.fn(async () => "granted"),
   indicator: vi.fn(async (_args: unknown) => {}),
   openSettings: vi.fn(async () => {}),
+  silence: vi.fn(async (_args: unknown) => {}),
 }));
 const native = vi.hoisted(() => ({ value: true }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -29,6 +30,7 @@ vi.mock("@tauri-apps/api/core", () => ({
     if (command === "request_notification_access") return sdk.bannerRequest();
     if (command === "unread_indicator_set") return sdk.indicator(args);
     if (command === "open_notification_settings") return sdk.openSettings();
+    if (command === "notification_silence") return sdk.silence(args);
     throw new Error(`Unexpected native command: ${command}`);
   },
   Channel: class {
@@ -119,6 +121,45 @@ it("the default service sends desktop banners via the native bridge and shared p
   await flush();
   expect(sdk.show).toHaveBeenCalledTimes(1);
 });
+
+it.each<[string, (service: NotificationsService) => void]>([
+  ["signing out", (service) => service.selectViewer(undefined)],
+  [
+    "switching accounts and back",
+    (service) => {
+      service.selectViewer("b".repeat(64));
+      service.selectViewer("a".repeat(64));
+    },
+  ],
+  [
+    "turning Sound off and on",
+    (service) => {
+      service.updatePreferences({ sound: false });
+      service.updatePreferences({ sound: true });
+    },
+  ],
+])(
+  "%s while macOS is still being handed an alert silences it",
+  async (_name, revoke) => {
+    const { service, submit } = setup();
+    await flush();
+    let handedOff!: () => void;
+    sdk.show.mockImplementationOnce(
+      () => new Promise((resolve) => (handedOff = () => resolve(null))),
+    );
+    await submit("held");
+    await flush();
+    const id = (sdk.show.mock.calls[0]?.[1] as { id: string } | undefined)?.id;
+    expect(sdk.silence).not.toHaveBeenCalled();
+    revoke(service);
+    expect(sdk.silence).toHaveBeenCalledExactlyOnceWith({ id });
+    handedOff();
+    await flush();
+    // Once macOS has the alert, its sound is out of Buzz's hands.
+    service.updatePreferences({ sound: false });
+    expect(sdk.silence).toHaveBeenCalledOnce();
+  },
+);
 
 it("macOS banner permission reads the native authorization independently of Dock badge setting", async () => {
   const { service, submit } = setup();

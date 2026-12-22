@@ -25,7 +25,7 @@ afterEach(async () => {
 function setup(
   options: {
     requestsAutomatically?: boolean;
-    playsSound?: boolean;
+    systemSound?: boolean;
     permission?: NotificationPermissionState;
     values?: Map<string, string>;
   } = {},
@@ -59,7 +59,7 @@ function setup(
   const platform: NotificationPlatform = {
     label: "Test",
     ...(options.requestsAutomatically ? { requestsAutomatically: true } : {}),
-    ...(options.playsSound ? { playsSound: true } : {}),
+    ...(options.systemSound ? { silence: vi.fn() } : {}),
     // As macOS 27 does: an unanswered request reads as denied, not as not yet
     // asked.
     permission: vi.fn(async () => (asking ? "denied" : permission)),
@@ -1227,7 +1227,7 @@ it("plays the selected per-category sound once delivery is accepted", async () =
   expect(t.plays).toEqual(["ping", "flutter"]);
 });
 it("a platform that plays sound gets it with the banner, and Buzz plays nothing itself", async () => {
-  const t = setup({ playsSound: true });
+  const t = setup({ systemSound: true });
   const { sounds } = t.service.snapshot().preferences;
   t.service.updatePreferences({ sounds: { ...sounds, mention: "ping" } });
   await t.submit("one");

@@ -1105,6 +1105,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         title_bar_double_click,
         notification_show,
         #[cfg(target_os = "macos")]
+        notifications::macos::notification_silence,
+        #[cfg(target_os = "macos")]
         notifications::macos::notification_permission_state,
         #[cfg(target_os = "macos")]
         notifications::macos::request_notification_access,

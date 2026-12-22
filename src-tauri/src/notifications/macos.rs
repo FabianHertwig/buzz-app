@@ -1,7 +1,7 @@
 //! One process-lifetime notification delegate owns click routing. Submission
 //! completion only reports errors; it does not prove a notification was displayed.
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -33,6 +33,8 @@ struct Registry(Mutex<Entries>);
 struct Entries {
     active: HashMap<String, Arc<Pending>>,
     order: VecDeque<String>,
+    /// May name a request before it is registered: IPC calls can overtake.
+    silenced: HashSet<String>,
 }
 
 impl Registry {
@@ -51,6 +53,7 @@ impl Registry {
     fn finish(&self, id: &str, outcome: Outcome) {
         let pending = self.0.lock().ok().and_then(|mut entries| {
             entries.order.retain(|current| current != id);
+            entries.silenced.remove(id);
             entries.active.remove(id)
         });
         if let Some(pending) = pending {
@@ -62,9 +65,20 @@ impl Registry {
             .lock()
             .is_ok_and(|entries| entries.active.contains_key(id))
     }
+    fn silence(&self, id: String) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.silenced.insert(id);
+        }
+    }
+    fn silenced(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|entries| entries.silenced.contains(id))
+    }
     fn retire_oldest(&self, withdraw: impl FnOnce(&str)) -> Option<String> {
         let retired = self.0.lock().ok().and_then(|mut entries| {
             let id = entries.order.pop_front()?;
+            entries.silenced.remove(&id);
             entries.active.remove(&id).map(|pending| (id, pending))
         });
         let (id, pending) = retired?;
@@ -207,25 +221,25 @@ pub(super) fn show(
     body: String,
     sound: Option<String>,
     pending: Arc<Pending>,
-) {
+) -> Option<tauri::async_runtime::JoinHandle<()>> {
     if !crate::dock::bundled() {
         pending.finish(Outcome::Failed(
             "macOS notifications are unavailable when Buzz is not running from an app bundle"
                 .into(),
         ));
-        return;
+        return None;
     }
     let Some(registry) = REGISTRY.get().cloned() else {
         pending.finish(Outcome::Failed(
             "macOS notification delegate unavailable".into(),
         ));
-        return;
+        return None;
     };
     if let Err(error) = registry.insert(id.clone(), pending.clone()) {
         pending.finish(Outcome::Failed(error));
-        return;
+        return None;
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    Some(tauri::async_runtime::spawn_blocking(move || {
         match notification_permission() {
             Ok(Permission::Granted) => {}
             Ok(permission) => {
@@ -240,12 +254,6 @@ pub(super) fn show(
         if !registry.contains(&id) {
             return;
         }
-        let content = content(&title, &body, sound.as_deref());
-        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-            &NSString::from_str(&id),
-            &content,
-            None,
-        );
         let callback_registry = registry.clone();
         let callback_id = id.clone();
         let completion = RcBlock::new(move |error: *mut NSError| {
@@ -262,10 +270,32 @@ pub(super) fn show(
             return;
         };
         if registry.contains(&id) {
+            let sound = sound.filter(|_| !registry.silenced(&id));
+            let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                &NSString::from_str(&id),
+                &content(&title, &body, sound.as_deref()),
+                None,
+            );
             UNUserNotificationCenter::currentNotificationCenter()
                 .addNotificationRequest_withCompletionHandler(&request, Some(&completion));
         }
-    });
+    }))
+}
+
+/// Takes the sound off a notification not yet handed to macOS; its banner stays.
+#[tauri::command]
+pub(crate) fn notification_silence<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    id: String,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Desktop notifications belong to the main window".into());
+    }
+    super::validate(&id, "", "", None)?;
+    if let Some(registry) = REGISTRY.get() {
+        registry.silence(id);
+    }
+    Ok(())
 }
 
 const NOTIFICATIONS_NOT_ALLOWED: &str = "macOS did not allow this app to send notifications. Enable Buzz in System Settings → Notifications. Development builds also need a stable Code Signing certificate configured as BUZZ_DEV_SIGNING_IDENTITY.";
@@ -402,6 +432,21 @@ mod tests {
         }
         assert_eq!(*retired.lock().unwrap(), super::super::MAX_ACTIVE * 2);
         assert_eq!(*notifications.0.lock().unwrap(), super::super::MAX_ACTIVE);
+    }
+    #[test]
+    fn a_silenced_request_stays_silent_until_it_finishes() {
+        let registry = Registry::default();
+        let notifications = super::super::Notifications::default();
+        // The silence can overtake the request it is for.
+        registry.silence("one".into());
+        for id in ["one", "two"] {
+            let pending = notifications.reserve(Box::new(|_| {})).unwrap();
+            registry.insert(id.into(), pending).unwrap();
+        }
+        assert!(registry.silenced("one"));
+        assert!(!registry.silenced("two"));
+        registry.finish("one", Outcome::Closed);
+        assert!(!registry.silenced("one"));
     }
     #[test]
     fn registry_routes_once_and_releases_capacity() {

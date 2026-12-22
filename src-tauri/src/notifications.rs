@@ -170,10 +170,15 @@ pub(crate) async fn notification_show<R: tauri::Runtime>(
     }))?;
     // Admission returns promptly. Submission errors arrive on the pre-registered
     // channel; no platform's return value is claimed as proof of a visible banner.
+    // Resolves once macOS has the request: until then the sound can still be
+    // taken off with `notification_silence`.
     #[cfg(target_os = "macos")]
     {
-        macos::show(request_id, title, body, sound, pending);
+        let submission = macos::show(request_id, title, body, sound, pending);
         drop(admission);
+        if let Some(submission) = submission {
+            let _ = submission.await;
+        }
     }
     #[cfg(not(target_os = "macos"))]
     show(app, request_id, title, body, pending);

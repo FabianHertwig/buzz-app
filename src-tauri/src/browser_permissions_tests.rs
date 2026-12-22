@@ -265,6 +265,8 @@ fn native_command_permissions_isolate_webviews() {
         "title_bar_double_click",
         "notification_show",
         #[cfg(target_os = "macos")]
+        "notification_silence",
+        #[cfg(target_os = "macos")]
         "notification_permission_state",
         #[cfg(target_os = "macos")]
         "request_notification_access",

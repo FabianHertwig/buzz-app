@@ -355,6 +355,7 @@ fn main() {
             "speech_connect",
             "title_bar_double_click",
             "notification_show",
+            "notification_silence",
             "notification_permission_state",
             "request_notification_access",
             "open_notification_settings",

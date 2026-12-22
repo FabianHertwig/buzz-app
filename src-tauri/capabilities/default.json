@@ -261,6 +261,7 @@
 
     "allow-title-bar-double-click",
     "allow-notification-show",
+    "allow-notification-silence",
     "allow-notification-permission-state",
     "allow-request-notification-access",
     "allow-open-notification-settings",
