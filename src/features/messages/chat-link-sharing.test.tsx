@@ -188,7 +188,11 @@ async function fixture(
   const key = `draft:${destination}${thread ? `:thread:${root}` : ""}`;
   writeView(owner.session.scope, key, {
     privateReaders:
-      options.destinationType === "dm" ? undefined : members.get(destination),
+      options.destinationType === "dm"
+        ? undefined
+        : options.destinationVisibility === "public"
+          ? "public"
+          : members.get(destination),
     recipients: [],
     text:
       options.draft ??

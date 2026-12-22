@@ -1302,6 +1302,42 @@ it("does not send an edit the wider-audience confirmation didn't show", async ()
   expect(screen.queryByRole("alertdialog")).toBeNull();
 });
 
+it("holds a private message while the chat's membership authority changes", async () => {
+  const h = mount();
+  const chat = {
+    id: "channel",
+    name: "General",
+    channelType: "stream" as const,
+    visibility: "private" as const,
+    members: [first.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  let status: "settled" | "transition" = "transition";
+  h.retarget({
+    session: {
+      ...h.session,
+      channels: {
+        ...h.session.channels,
+        list: () => list,
+        membership: () => ({ signer: first.pubkey, status }),
+      },
+      channelWrites: {
+        ...h.session.channelWrites,
+        refreshMembership: async () => chat,
+      },
+    },
+  });
+  h.fill("For Honey");
+  h.submit();
+  expect(
+    await screen.findAllByText(/Can’t verify who can read this message/),
+  ).not.toEqual([]);
+  expect(h.messages.send).not.toHaveBeenCalled();
+  status = "settled";
+  h.submit();
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+});
+
 it("holds a message whose audience grows while its file uploads", async () => {
   const members = [first.pubkey];
   const h = await mountUploadComposer({ sourcePrivacy: "private", members });
@@ -11946,7 +11982,14 @@ it.each(["reopened", "left open"])(
     const addAgents = vi.fn();
     const chat = () => ({
       status: "ready" as const,
-      channels: [{ id: "channel", channelType: "solo" as const, members }],
+      channels: [
+        {
+          id: "channel",
+          channelType: "solo" as const,
+          visibility: "private" as const,
+          members,
+        },
+      ],
     });
     const join = (next: readonly string[], listed = next) => {
       members = [...listed];
@@ -12014,6 +12057,7 @@ it.each([
       typedDraft(
         mentionDraft({
           text,
+          privateReaders: [second.pubkey],
           recipients: [
             {
               pubkey: first.pubkey,
@@ -12034,6 +12078,7 @@ it.each([
         {
           id: "channel",
           channelType: "solo" as const,
+          visibility: "private" as const,
           members: [second.pubkey],
         },
       ],
@@ -20189,6 +20234,37 @@ function mountSoloChat(
 const pillNamed = (names: string) =>
   screen.getByRole("status", { name: `Sending to ${names}. Change agents` });
 
+it("keeps a personal draft if the only suggested agent leaves during import", async () => {
+  const { agents } = oldBuzzAgents([first]);
+  const h = mount({}, undefined, undefined, agents);
+  h.setLibrary([first, second]);
+  h.setProfiles(new Map([[first.pubkey, { name: "Honey", isAgent: true }]]));
+  const chat = {
+    id: "channel",
+    channelType: "stream" as const,
+    visibility: "private" as const,
+    members: [first.pubkey, second.pubkey],
+  };
+  const list = { status: "ready" as const, channels: [chat] };
+  h.retarget({
+    personalConversation: true,
+    session: {
+      ...h.session,
+      channels: { ...h.session.channels, list: () => list },
+    } as unknown as RelaySession,
+  });
+  h.setWorkspaceDefault([first.pubkey]);
+  h.fill("Keep this");
+  await choicesLoaded();
+  h.submit();
+  await screen.findByRole("dialog", { name: "Import Honey?" });
+  chat.members = [second.pubkey];
+  fireEvent.click(screen.getByRole("button", { name: "Import and send" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Choose an agent");
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("Keep this");
+});
+
 it("keeps a personal follow-up in the draft if a toolbar team includes a nonmember", async () => {
   const h = mount();
   h.setLibrary([first, second]);
@@ -20335,7 +20411,12 @@ it.each([
     const list = {
       status: "ready" as const,
       channels: [
-        { id: "channel", channelType: "solo" as const, members: [...members] },
+        {
+          id: "channel",
+          channelType: "solo" as const,
+          visibility: "private" as const,
+          members: [...members],
+        },
       ],
     };
     h.retarget({

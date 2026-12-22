@@ -188,6 +188,7 @@ import {
   draftAudience,
   draftBaseline,
   editedAudience,
+  membershipMoving,
   widerAudienceThan,
   unverifiedAudience,
 } from "../solo/private-history";
@@ -4642,8 +4643,12 @@ function Composer({
       const original = replaced || submission ? undefined : originalReaders();
       const audienceChat = original && mentionChannel(session, channelId);
       // A promotion may already be on the relay while its live update is in flight.
-      // Only private rosters with posting-only members need this extra read.
-      if (audienceChat?.readers && audienceChat.visibility === "private") {
+      // Only private rosters with posting-only members, or whose authority is
+      // changing, need this extra read.
+      if (
+        audienceChat?.visibility === "private" &&
+        (audienceChat.readers || membershipMoving(session, audienceChat))
+      ) {
         setSending(true);
         await session.channelWrites.refreshMembership(
           channelId,
@@ -4814,6 +4819,18 @@ function Composer({
             !notYours(agent.pubkey) || fresh.members?.includes(agent.pubkey),
         );
       }
+      if (personalConversation && old.length) {
+        // An absent suggestion or toolbar pick won't receive this message.
+        // Only an explicit tag in the text can invite an absent agent.
+        const members = mentionChannel(session, channelId)?.members;
+        old = old.filter(
+          ({ pubkey }) =>
+            members?.includes(pubkey) ||
+            captured.recipients.some(
+              (tag) => tag.pubkey === pubkey && !tag.automatic,
+            ),
+        );
+      }
       let declinedImports: readonly string[] = [];
       if (old.length) {
         setSending(true);
@@ -4881,6 +4898,9 @@ function Composer({
           (key) => channel?.members && !channel.members.includes(key),
         );
         recipients = recipients.filter((key) => !absent.includes(key));
+        // The only suggested agent can leave while an older one is looked up.
+        if (needsRecipient && !recipients.length)
+          throw new Error(recipientHint);
         // A restored toolbar pick is neither an invitation nor a reference
         // in the text. Don't silently drop part of the selected audience.
         if (personalConversation && fromPill) {

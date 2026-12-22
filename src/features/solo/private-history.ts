@@ -25,6 +25,9 @@ export function draftBaseline(
 type LabelSupport = {
   channels: Pick<RelaySession["channels"], "channelIdentity">;
 };
+type AudienceSupport = {
+  channels: Pick<RelaySession["channels"], "channelIdentity" | "membership">;
+};
 
 /** NIP-29 lets a relay leave a public channel unmarked, or send no metadata at
  * all. Relays with chat labels mark every channel, so there an unmarked one is
@@ -43,10 +46,15 @@ function unmarkedChannel(session: LabelSupport, chat: ChannelSummary) {
   );
 }
 
+export const membershipMoving = (
+  session: AudienceSupport,
+  chat: ChannelSummary,
+) => session.channels.membership?.(chat.id)?.status === "transition";
+
 /** Who can read the chat now, or undefined while that is unknown. Nothing is
  * wider than an `original` of everyone, so that needs no current metadata. */
 export function draftAudience(
-  session: LabelSupport,
+  session: AudienceSupport,
   chat: ChannelSummary | undefined,
   original?: Audience,
 ) {
@@ -54,7 +62,9 @@ export function draftAudience(
   const visibility = currentVisibility(chat);
   if (visibility === "public" || unmarkedChannel(session, chat))
     return "public" as const;
-  if (visibility === "private") return chat.readers ?? chat.members;
+  // While membership moves to another authority, the roster held is the old one.
+  if (visibility === "private" && !membershipMoving(session, chat))
+    return chat.readers ?? chat.members;
   return original === "public" ? original : undefined;
 }
 

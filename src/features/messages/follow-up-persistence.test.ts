@@ -149,6 +149,7 @@ function fixture(
   };
   let rosterStatus = "ready";
   let channelVisible = true;
+  let membership: "settled" | "transition" = "settled";
   const channelListeners = new Set<() => void>();
   const refresh = vi.fn(async () => channel);
   const messages = createMessages(
@@ -169,6 +170,7 @@ function fixture(
         status: rosterStatus,
         channels: channelVisible ? [channel] : [],
       }),
+      membership: () => ({ signer: viewer, status: membership }),
       subscribeList: (listener: () => void) => {
         channelListeners.add(listener);
         return () => channelListeners.delete(listener);
@@ -268,6 +270,9 @@ function fixture(
       complete = ready;
       selectable = keys.map((pubkey) => ({ pubkey }));
       for (const listener of listeners) listener();
+    },
+    membership(status: typeof membership) {
+      membership = status;
     },
     access(change: Partial<typeof channel>) {
       channel = { ...channel, ...change };
@@ -1361,6 +1366,30 @@ it("asks before an earlier release's saved message goes to anyone but the owner 
   expect(shared.send).not.toHaveBeenCalled();
   shared.queue.sendNow(id);
   await vi.waitFor(() => expect(shared.send).toHaveBeenCalledOnce());
+});
+
+it("checks readers again when membership changes hands during a queued release", async () => {
+  fixture().enqueue();
+  const restored = fixture();
+  restored.finish();
+  const id = restored.queue.snapshot()[0]?.id ?? "missing";
+  // The handoff arrives just after the release read the roster.
+  restored.refresh.mockImplementationOnce(async () => {
+    const before = restored.session.channels.list().channels[0];
+    restored.membership("transition");
+    return before as never;
+  });
+  restored.queue.sendNow(id);
+  await vi.waitFor(() =>
+    expect(restored.queue.snapshot()[0]?.error).toContain("Can’t verify"),
+  );
+  restored.membership("settled");
+  restored.access({ members: [viewer, agent, "c".repeat(64)] });
+  restored.queue.sendNow(id);
+  await vi.waitFor(() =>
+    expect(restored.queue.snapshot()[0]?.error).toContain("More people"),
+  );
+  expect(restored.send).not.toHaveBeenCalled();
 });
 
 it("sends a restored message queued while its chat was already public", async () => {
