@@ -155,13 +155,13 @@ it("crosses each edge once in a pixel sweep either way", () => {
   let flips = 0;
   for (let width = full + 20; width >= 100; width -= 1) {
     const next = settle(state, width).state;
-    if (next.hidden !== state.hidden) flips += 1;
+    if (next.hidden.join() !== state.hidden.join()) flips += 1;
     state = next;
   }
   const down = flips;
   for (let width = 100; width <= full + 20; width += 1) {
     const next = settle(state, width).state;
-    if (next.hidden !== state.hidden) flips += 1;
+    if (next.hidden.join() !== state.hidden.join()) flips += 1;
     state = next;
   }
   // The pair, seven more controls and two steps: ten edges each way.
