@@ -1,13 +1,24 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useRef, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { AgentsContext } from "../agents/react";
 import type { Agents, Models } from "../agents/service";
 import type { ProfileQueries } from "../relay/profile-directory";
-import { ComposerModels, type DraftPicks } from "./ComposerModels";
+import {
+  ComposerModels,
+  useComposerModels,
+  type DraftPicks,
+} from "./ComposerModels";
 import { ComposerToolMenu } from "./ComposerToolMenu";
 
 afterEach(() => {
@@ -144,4 +155,49 @@ it("leaves focus in the draft when a reset from the menu removes the control", a
   );
   await closed();
   expect(screen.getByRole("textbox", { name: "Draft" })).toHaveFocus();
+});
+
+it("follows and looks up nothing while a composer addresses nobody", async () => {
+  const list = vi.fn(async () => ({
+    current: "one",
+    models: [model("one"), model("two")],
+  }));
+  const { agents, update } = agentsWith(list);
+  const input = {
+    pubkeys: [] as readonly string[],
+    profiles,
+    media,
+    value: {},
+    onChange: () => {},
+    onResolved: () => {},
+    startsThread: false,
+    place,
+  };
+  const draws = vi.fn();
+  const { rerender, result } = renderHook(
+    (given: Parameters<typeof useComposerModels>[0]) => {
+      draws();
+      return useComposerModels(given);
+    },
+    {
+      initialProps: { ...input, enabled: false },
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <AgentsContext.Provider value={agents}>
+          {children}
+        </AgentsContext.Provider>
+      ),
+    },
+  );
+  await act(async () => {});
+  await act(async () => update());
+  expect(draws).toHaveBeenCalledOnce();
+  expect(list).not.toHaveBeenCalled();
+
+  // Addressing an agent looks its models up, and follows it again.
+  rerender({ ...input, pubkeys: [pubkey], enabled: true });
+  await waitFor(() =>
+    expect(result.current.choices[0]?.models).toHaveLength(2),
+  );
+  await act(async () => update());
+  expect(list).toHaveBeenCalledTimes(2);
 });

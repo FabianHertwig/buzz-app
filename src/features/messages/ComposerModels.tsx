@@ -102,7 +102,7 @@ export function useComposerModels({
 }) {
   const agents = useContext(AgentsContext);
   // Read again as agents change, such as one switching to or from Automatic.
-  const agentSnapshot = useAgentsSnapshot(agents);
+  const agentSnapshot = useAgentsSnapshot(enabled ? agents : undefined);
   // An agent on Automatic (Recommended) runs on the recommendation, so it
   // offers only its session controls, and a pick saved for it before it
   // switched is left out of what is sent.
