@@ -673,6 +673,12 @@ it.each(["Escape", "X", "timeout", "timeout after moving on"])(
     const movedOn = how === "timeout after moving on";
     const input = screen.getByRole("textbox");
     if (movedOn) act(() => input.focus());
+    if (how === "Escape" || how === "X") {
+      expect(before).toHaveFocus();
+      // jsdom doesn't enforce inert. The whole toast must be out of the
+      // Tab order, from the item itself through the X before the editor.
+      expect(item).toHaveAttribute("inert");
+    }
     await act(() => vi.advanceTimersByTimeAsync(4500));
     expect(item).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
@@ -767,6 +773,7 @@ it("the composer edge holds one toast: a newer one replaces it, and a failure it
   const ivy = composerItem(
     (await inBox("Added Ivy to #design")).textContent ?? "",
   );
+  expect(ivy.closest("[inert]")).toBeNull();
   fireEvent.click(
     within(ivy as HTMLElement).getByRole("button", { name: "Remove" }),
   );

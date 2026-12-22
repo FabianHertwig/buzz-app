@@ -697,9 +697,14 @@ export function useComposerToast({ presented }: { presented: boolean }) {
         closed = true;
         if (current.current?.id === id) current.current = undefined;
         setSpoken(undefined);
-        // Unless the person, or the action, has moved on already.
+        // Sonner's item is itself a Tab stop. Making it inert while it
+        // still holds focus would send focus to the page.
+        const item = edge.current?.querySelector(
+          "[data-sonner-toast]:not([inert])",
+        );
         if (edge.current?.contains(document.activeElement))
           cameFrom.current?.focus({ preventScroll: true });
+        item?.setAttribute("inert", "");
         cameFrom.current = undefined;
         retire();
       };
