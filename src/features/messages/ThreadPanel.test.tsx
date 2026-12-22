@@ -218,9 +218,16 @@ function messagesHarness(
   const ensure = vi.fn(async () => {});
   const profiles = new Map();
   const agents = { snapshot: readyAgentChoices([]) };
+  let incoming: Parameters<RelaySession["subscribeIncoming"]>[0] | undefined;
   const session = {
     viewer,
     thread,
+    subscribeIncoming(listener: typeof incoming) {
+      incoming = listener;
+      return () => {
+        incoming = undefined;
+      };
+    },
     profiles: { ensure, snapshot: () => profiles, subscribe: () => () => {} },
     agentChoices: {
       ...createAgentLibrary(undefined).queries,
@@ -309,11 +316,23 @@ function messagesHarness(
     get element() {
       return element;
     },
-    render(strict = false) {
+    render(strict = false, live?: ChannelMessage) {
       act(() => {
         published = { ...snapshot };
         for (const view of views)
           for (const listener of view.listeners) listener();
+        if (live)
+          incoming?.([
+            {
+              channelId: live.channelId,
+              threadRootId: live.threadRootId ?? row.id,
+              messageId: live.id,
+              authorId: live.authorId,
+              createdAt: live.createdAt,
+              previewContent: live.content,
+              ...(live.relayedFrom && { relayedFrom: live.relayedFrom.agent }),
+            },
+          ]);
       });
       if (!mounted) {
         const panel = tree();
@@ -4836,17 +4855,22 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
       content: "Nested branch relay",
       relayedFrom: { agent: "nova", verified: true },
     };
-    h.snapshot.status = "loading";
-    h.snapshot.readKind = "refresh";
+    const earlier = { ...threadReply("0", row.id), createdAt: 1 };
+    h.snapshot.replies = [earlier, branchParent, nestedRelay];
     h.render();
-    h.snapshot.status = "ready";
-    h.snapshot.readKind = undefined;
-    h.snapshot.replies = [topRelay1];
+    // A reconnect can fill a gap without changing the thread's ready status.
+    h.snapshot.replies = [earlier, topRelay1, branchParent, nestedRelay];
     h.render();
     expect(screen.queryByText(/First relayed reply/)).toBeNull();
 
-    h.snapshot.replies = [topRelay1, topRelay2, branchParent, nestedRelay];
-    h.render();
+    h.snapshot.replies = [
+      earlier,
+      topRelay1,
+      topRelay2,
+      branchParent,
+      nestedRelay,
+    ];
+    h.render(false, topRelay2);
 
     // First-level replyless relays fold into ONE gutter mark while reply-bearing and nested relays stay visible inline.
     const mark = screen.getByRole("button", { name: "2 updates" });
@@ -4884,6 +4908,17 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
     fireEvent.keyDown(replyButton, { key: "Escape" });
     expect(mark).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Relayed parent with child")).toBeVisible();
+
+    h.scroll(1000);
+    const whileReading = {
+      ...topRelay2,
+      id: "5".repeat(64),
+      createdAt: 6,
+      content: "Newer report",
+    };
+    h.snapshot.replies = [...h.snapshot.replies, whileReading];
+    h.render(false, whileReading);
+    expect(screen.queryByText("Newer report")).toBeNull();
   } finally {
     HTMLElement.prototype.showPopover = showPopover;
     h.unmount();

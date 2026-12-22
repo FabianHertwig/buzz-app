@@ -1501,21 +1501,63 @@ function ThreadMessages({
     [foldedGutterRuns],
   );
   const density = useMessageDensity();
+  const previewArrivals =
+    titlePresentation === "gutter" &&
+    !body &&
+    (composerShown ?? active ?? true);
+  // A background repair can add history to an already ready thread. Only
+  // live deliveries and local sends can start a preview. The folded runs
+  // still decide verification, grouping and which messages are visible.
+  const incomingRelays = useRef(new Set<string>());
+  const sourceRoot = snapshot.root?.threadRootId ?? resolvedRoot;
+  useLayoutEffect(() => {
+    if (!previewArrivals || !sourceRoot) return;
+    const pending = incomingRelays.current;
+    const stop = session.subscribeIncoming?.((messages) => {
+      for (const message of messages) {
+        if (
+          message.channelId === channelId &&
+          message.threadRootId === sourceRoot &&
+          message.relayedFrom
+        )
+          pending.add(message.messageId);
+      }
+    });
+    return () => {
+      stop?.();
+      pending.clear();
+    };
+  }, [previewArrivals, session, channelId, sourceRoot]);
+  const arrivalRows = useMemo(
+    () =>
+      previewArrivals
+        ? snapshot.replies.filter(
+            (reply) =>
+              !previousReplies.current.ids.has(reply.id) &&
+              (reply.delivery || incomingRelays.current.has(reply.id)),
+          )
+        : [],
+    [previewArrivals, snapshot.replies],
+  );
   const arrival = useGutterArrivalPreview({
-    enabled:
-      titlePresentation === "gutter" &&
-      !body &&
-      (composerShown ?? active ?? true),
+    enabled: previewArrivals,
     runs: foldedGutterRuns,
-    // Track every reply so a later verification or regrouping isn't an arrival.
-    rows: snapshot.replies,
+    rows: arrivalRows,
     windowStatus: countsArrivals(snapshot) ? "ready" : "loading",
     awaitingHead: !!snapshot.recovering,
     loadingOlder:
       snapshot.readKind === "older" && snapshot.status === "loading",
     detached: showJumpToLatest,
     scrollerRef: scroller,
-    isAtBottom: () => positioned.current && follow.current,
+    isAtBottom: () => {
+      // Toggling a tray stops following. A thread too short to scroll
+      // never gets a scroll event to resume it.
+      const size = resizePosition.current;
+      return (
+        positioned.current &&
+        (follow.current || (!!size && size.contentHeight <= size.height))
+      );
+    },
     viewer: session.viewer,
     compact: density === "compact",
     expandedIds: expandedActivity,
@@ -2354,6 +2396,7 @@ function ThreadMessages({
     [scope, videoOwner, videoAttachment, onOpenMediaReview, openRootMedia],
   );
   useLayoutEffect(() => {
+    incomingRelays.current.clear();
     const previous = previousReplies.current;
     const complete = countsArrivals(snapshot);
     // Initial traversal has no baseline. Once complete, retain the last
