@@ -3255,7 +3255,7 @@ it("lists a team's members missing from the owner's agents, so each can be remov
     members: [ada.pubkey, bo.pubkey, deleted, left],
     revision: "1",
   };
-  const { agents } = setup([ada, bo], { teams: [team] });
+  const { agents, change } = setup([ada, bo], { teams: [team] });
   agents.memberships.mockImplementation((pubkey) =>
     pubkey === left
       ? [{ key: left, origin: "https://other.example", connected: true }]
@@ -3269,6 +3269,9 @@ it("lists a team's members missing from the owner's agents, so each can be remov
   ).not.toBeInTheDocument();
   const gone = screen.getAllByRole("checkbox", { name: /^npub/ });
   expect(gone).toHaveLength(2);
+  // Not said to be missing until the community is connected.
+  expect(screen.queryByText("Not in your agents list")).not.toBeInTheDocument();
+  act(() => change({ syncsTeams: true }));
   for (const member of gone) {
     expect(member).toBeChecked();
     expect(member).toHaveAccessibleDescription("Not in your agents list");

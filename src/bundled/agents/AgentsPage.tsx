@@ -2930,7 +2930,9 @@ function TeamEditor({
         )
       : [];
   const labels = publicKeyLabels(unlisted);
-  const known = agents.snapshot().agents;
+  // Until this community is connected, its agents aren't listed, so none is
+  // said to be missing.
+  const { agents: known, syncsTeams } = agents.snapshot();
   const rows = [
     ...choices.map((agent) => ({
       pubkey: agent.pubkey,
@@ -2950,7 +2952,7 @@ function TeamEditor({
           ) : (
             labels.get(pubkey)
           )),
-        note: agent ? undefined : "Not in your agents list",
+        note: agent || !syncsTeams ? undefined : "Not in your agents list",
       };
     }),
   ];
