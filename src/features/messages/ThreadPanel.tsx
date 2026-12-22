@@ -1528,17 +1528,20 @@ function ThreadMessages({
       pending.clear();
     };
   }, [previewArrivals, session, channelId, sourceRoot]);
-  const arrivalRows = useMemo(
-    () =>
-      previewArrivals
-        ? snapshot.replies.filter(
-            (reply) =>
-              !previousReplies.current.ids.has(reply.id) &&
-              (reply.delivery || incomingRelays.current.has(reply.id)),
-          )
-        : [],
-    [previewArrivals, snapshot.replies],
-  );
+  const arrivalRows = useMemo(() => {
+    if (!previewArrivals || !snapshot.root) return [];
+    // Anchor the hook's history cutoff at the root. Two live deliveries
+    // can arrive in reverse timestamp order.
+    const rows = [snapshot.root];
+    for (const reply of snapshot.replies) {
+      if (
+        !previousReplies.current.ids.has(reply.id) &&
+        (reply.delivery || incomingRelays.current.has(reply.id))
+      )
+        rows.push(reply);
+    }
+    return rows;
+  }, [previewArrivals, snapshot.root, snapshot.replies]);
   const arrival = useGutterArrivalPreview({
     enabled: previewArrivals,
     runs: foldedGutterRuns,
