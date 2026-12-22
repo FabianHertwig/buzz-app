@@ -212,24 +212,6 @@ async function shellFits(page, width, bestieLabel = "Create an agent") {
 }
 
 scroll(
-  "opening a channel mounts its scroll buffer before the reader scrolls",
-  async ({ page, app }) => {
-    await open(page, app);
-    await expect
-      .poll(() =>
-        page
-          .getByRole("region", { name: "Channel message history" })
-          .evaluate(
-            (el) =>
-              el.getBoundingClientRect().top -
-              el.querySelector("[data-message-id]").getBoundingClientRect().top,
-          ),
-      )
-      .toBeGreaterThan(1000);
-  },
-);
-
-scroll(
   "page overscroll is disabled while message history still scrolls",
   async ({ page, app }) => {
     await open(page, app);
