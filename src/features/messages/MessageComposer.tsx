@@ -217,7 +217,6 @@ import {
   MAX_DRAFT_GIFS,
   mentionBoundary,
   mentionDraft,
-  seededFor,
   editorMention,
   draftAgentsKey,
   authoredDraft,
@@ -1188,13 +1187,7 @@ function Composer({
     const applied = seedEvidenceSettled(session, source)
       ? seedKey(source)
       : undefined;
-    const found = seedMentions(session, source);
-    const seed = {
-      ...found,
-      recipients: found.recipients.map((item) =>
-        seededFor(item, replyParentId),
-      ),
-    };
+    const seed = seedMentions(session, source, replyParentId);
     return seed.recipients.length
       ? { value: seed, applied, automatic: true }
       : { value: saved, applied, automatic: false };
@@ -1210,9 +1203,11 @@ function Composer({
     initial.automatic ? JSON.stringify(initial.value) : undefined,
   );
   const seedTarget = useRef(replyParentId);
-  // The seeds whose tag the viewer removed, until the composer is shown
-  // again: such a seed does not tag again, whatever was seeded in between.
-  const seedDeclined = useRef(new Set<string>());
+  // The agents whose seeded tag the viewer removed, by reply target ("" for
+  // the thread's own box): that target's seed does not tag them again,
+  // whatever was seeded in between. It lasts until a send, until the composer
+  // is shown again, or, for a message, until Reply is chosen on it again.
+  const seedDeclined = useRef(new Map<string, Set<string>>());
   // Set once Buzz itself swapped the tags it seeded in a draft the viewer
   // typed in, even for no one: a later target may tag again. `pending` while
   // that target's seed was not final. The viewer removing a seeded tag ends it.
@@ -3455,14 +3450,23 @@ function Composer({
     )
       return false;
     const admitted = admits();
+    const wanted = next.filter((person) => admitted(person.pubkey));
+    // Already as asked: the editor, its undo history and an open suggestion
+    // are left alone, however often a seed that is not final asks again.
+    const tags = (list: readonly MentionRecipient[]) =>
+      list
+        .filter((item) => item.seeded)
+        .map((item) => `${item.pubkey} ${item.seededFor ?? ""}`)
+        .sort()
+        .join();
+    if (
+      wanted.every((item) => item.seeded) &&
+      tags(wanted) === tags(valueRef.current.recipients)
+    )
+      return true;
     swapping.current = true;
     try {
-      if (
-        !input.current.replaceSeeded(
-          next.filter((person) => admitted(person.pubkey)).map(editorMention),
-        )
-      )
-        return false;
+      if (!input.current.replaceSeeded(wanted.map(editorMention))) return false;
     } finally {
       swapping.current = false;
     }
@@ -3472,7 +3476,7 @@ function Composer({
   function draftMention(recipient: MentionRecipient): MentionRecipient {
     const mention = editorMention(recipient);
     if (!recipientSet || !seeding.current || recipient.quiet) return mention;
-    const { seeded: _seeded, ...person } = mention;
+    const { seeded: _seeded, seededFor: _seededFor, ...person } = mention;
     return { ...person, automatic: true };
   }
   function replaceRecipientsIfEmpty(recipients: readonly MentionRecipient[]) {
@@ -3732,10 +3736,12 @@ function Composer({
       seededRoute.current = key;
       if (routedKey(routed) !== key)
         setRouted(
-          agents.map(({ seeded: _seeded, ...agent }) => ({
-            ...agent,
-            automatic: true,
-          })),
+          agents.map(
+            ({ seeded: _seeded, seededFor: _seededFor, ...agent }) => ({
+              ...agent,
+              automatic: true,
+            }),
+          ),
         );
     };
     const suggested = () =>
@@ -3999,6 +4005,11 @@ function Composer({
       }
     }
   });
+  // Choosing Reply on a message asks for its tag afresh, though the viewer
+  // removed it there before. Cancelling back to the thread's box does not.
+  useEffect(() => {
+    if (replyParentId) seedDeclined.current.delete(replyParentId);
+  }, [replyParentId]);
   // The seed's message or the evidence classifying its agents may arrive
   // after mount (the window or thread page lands; mentioned profiles are
   // ensured on open; the library is idle until a chooser runs), and each send
@@ -4051,9 +4062,30 @@ function Composer({
       replyParentId;
     // A page or plugin default stands in for the seed, whatever the target.
     const seedAwaited = !seedSource && !seedMention;
+    // An agent whose tag the viewer removed is left out of that seed, in a
+    // typed draft or an untouched box alike: the seed's other agents are still
+    // tagged, and what Buzz tagged for another target still goes.
+    const declined = seedDeclined.current.get(replyParentId ?? "");
+    const seedFound = (source: Pick<ChannelMessage, "mentions">) =>
+      seedMentions(
+        session,
+        declined?.size
+          ? {
+              mentions: source.mentions.filter(
+                (pubkey) => !declined.has(pubkey),
+              ),
+            }
+          : source,
+        replyParentId,
+      );
+    // With every agent it names declined, a seed has no one left to wait for.
+    const seedFinal = (source: Pick<ChannelMessage, "mentions">) =>
+      seedEvidenceSettled(session, source) ||
+      (!!declined?.size &&
+        source.mentions.every((pubkey) => declined.has(pubkey)));
     const typed = !untouchedDraft(valueRef.current) && !automatic;
     // A file is the viewer's content too: a new target swaps under it.
-    if (typed || (retargeted && attachments.items.length > 0)) {
+    if (typed || attachments.items.length > 0) {
       if (typed && !setActive) seedClosed.current = true;
       // The viewer's text stays, and so do the tags they picked and a page
       // default's own. A new reply target still answers someone else, so the
@@ -4076,7 +4108,7 @@ function Composer({
         // With no seed yet, no one is known to be tagged for this target. A
         // set decides whom to add: only an agent already tagged stays.
         const next = (
-          seedSource ? seedMentions(session, seedSource).recipients : []
+          seedSource ? seedFound(seedSource).recipients : []
         ).filter(
           (item) =>
             !recipients.some(
@@ -4085,16 +4117,16 @@ function Composer({
             (!setActive || stale.some((other) => other.pubkey === item.pubkey)),
         );
         if (
-          swapSeeded(
-            [
-              ...recipients.filter((item) => item.seeded && stays(item)),
-              ...next,
-            ].map((item) => seededFor(item, replyParentId)),
-          )
+          swapSeeded([
+            ...recipients
+              .filter((item) => item.seeded && stays(item))
+              .map((item) => ({ ...item, seededFor: replyParentId ?? "" })),
+            ...next,
+          ])
         ) {
           seedTarget.current = replyParentId;
           seedSwapped.current = {
-            pending: !seedSource || !seedEvidenceSettled(session, seedSource),
+            pending: !seedSource || !seedFinal(seedSource),
           };
         }
       }
@@ -4124,7 +4156,7 @@ function Composer({
     )
       return;
     const key = seedKey(seedSource);
-    if (seedApplied.current === key || seedDeclined.current.has(key)) return;
+    if (seedApplied.current === key) return;
     if (!rememberAgentsPreference()) {
       // Opting out changes future prefills, not the current draft.
       seedApplied.current = key;
@@ -4134,14 +4166,8 @@ function Composer({
     // now and is replaced as names resolve, final once the evidence settles.
     // An empty seed waits for settled evidence before ending a prefilled
     // chain; settled, it ends one whether the message tagged people or no one.
-    const found = seedMentions(session, seedSource);
-    const seed = {
-      ...found,
-      recipients: found.recipients.map((item) =>
-        seededFor(item, replyParentId),
-      ),
-    };
-    const settled = seedEvidenceSettled(session, seedSource);
+    const seed = seedFound(seedSource);
+    const settled = seedFinal(seedSource);
     if (settled) seedApplied.current = key;
     // A message that tagged no one has nothing to wait for.
     if (!seed.recipients.length && !settled && seedSource.mentions.length)
@@ -4924,7 +4950,7 @@ function Composer({
       // Alone with agents, the toolbar keeps the agents; the next draft starts empty.
       const next = routing
         ? mentionDraft("")
-        : rememberedMentions(session, captured, recipients);
+        : rememberedMentions(session, captured, recipients, replyParentId);
       // Only agents this message still addresses are asked for a model or effort.
       const addressedNow = sessionTargets(recipients);
       const sentPicks: MentionPicks = Object.fromEntries(
@@ -5480,6 +5506,8 @@ function Composer({
       // addresses no one is tagged for it again.
       autoTagged.current =
         pluginDefault && !followUp.recipients.length ? undefined : draftKey;
+      // What the viewer removed was for the message sent: the next starts over.
+      seedDeclined.current.clear();
       adoptPrefill(followUp);
       if (id) onSend?.(id);
       if (replaced) {
@@ -6275,16 +6303,28 @@ function Composer({
                     // elsewhere, still seeds.
                     if (seedSource) seedApplied.current = seedKey(seedSource);
                     // A seeded tag the viewer took out is declined: its seed
-                    // does not tag again, nor does a later target.
-                    const seeded = (draft: MentionDraft) =>
-                      draft.recipients.filter((item) => item.seeded).length;
-                    if (
-                      !swapping.current &&
-                      seeded(next) < seeded(valueRef.current)
-                    ) {
-                      if (seedSource)
-                        seedDeclined.current.add(seedKey(seedSource));
-                      seedSwapped.current = undefined;
+                    // does not tag again, nor does a later target. Putting it
+                    // back, as by undo, accepts the seed again.
+                    if (!swapping.current) {
+                      const seeded = (draft: MentionDraft) =>
+                        new Set(
+                          draft.recipients.flatMap((item) =>
+                            item.seeded ? [item.pubkey] : [],
+                          ),
+                        );
+                      const before = seeded(valueRef.current);
+                      const after = seeded(next);
+                      const removed = [...before].filter(
+                        (pubkey) => !after.has(pubkey),
+                      );
+                      if (removed.length) seedSwapped.current = undefined;
+                      const key = replyParentId ?? "";
+                      const declined =
+                        seedDeclined.current.get(key) ?? new Set<string>();
+                      for (const pubkey of removed) declined.add(pubkey);
+                      for (const pubkey of after)
+                        if (!before.has(pubkey)) declined.delete(pubkey);
+                      seedDeclined.current.set(key, declined);
                     }
                     automaticTag.current = undefined;
                     viewerEdited.current = draftKey;

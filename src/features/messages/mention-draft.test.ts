@@ -70,8 +70,15 @@ it("legacy prose and malformed persisted metadata never infer recipients", () =>
 it("followup drafts deduplicate exact keys, preserve namesakes, and enforce draft bounds", () => {
   expect(followupDraft([first, second, first])).toEqual({
     text: "@Honey @Honey ",
-    recipients: [first, second].map((item) => ({ ...item, seeded: true })),
+    recipients: [first, second].map((item) => ({
+      ...item,
+      seeded: true,
+      seededFor: "",
+    })),
   });
+  expect(followupDraft([first], "honey").recipients).toMatchObject([
+    { seeded: true, seededFor: "honey" },
+  ]);
   const many = Array.from({ length: 33 }, (_, i) => ({
     pubkey: i.toString(16).padStart(64, "0"),
     name: `Agent ${i}`,

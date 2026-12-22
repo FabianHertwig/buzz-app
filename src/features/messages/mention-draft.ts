@@ -70,17 +70,6 @@ export function editorMention({
   };
 }
 
-/** A seeded tag, marked with the reply target it was added for; the thread's
- * own reply box is the empty target. */
-export function seededFor<T extends MentionRecipient>(
-  recipient: T,
-  target: string | undefined,
-): T {
-  return recipient.seeded
-    ? { ...recipient, seededFor: target ?? "" }
-    : recipient;
-}
-
 export const hasHumanMentionSelection = () => humanMentionSelection;
 /** `text` without the spans `recipients` cover; a team's span counts once. */
 export function withoutSpans(
@@ -363,6 +352,7 @@ export function addressingOnly(value: MentionDraft): boolean {
  * Whoever a set suggested stays suggested, unless the viewer tagged them too. */
 export function followupDraft(
   recipients: readonly MentionRecipient[],
+  target = "",
 ): MentionDraft {
   const next: MentionDraft = { text: "", recipients: [] };
   const spans: DraftRecipient[] = [];
@@ -380,7 +370,10 @@ export function followupDraft(
       name,
       start,
       end: next.text.length - 1,
-      ...(automatic ? { automatic } : { seeded: true as const }),
+      // Every seeded tag is made here, so each records its reply target.
+      ...(automatic
+        ? { automatic }
+        : { seeded: true as const, seededFor: target }),
     });
   }
   return mentionDraft({ text: next.text, recipients: spans });

@@ -10,6 +10,7 @@ export function rememberedMentions(
   session: ComposerSession,
   draft: MentionDraft,
   notified: readonly string[],
+  target?: string,
 ): MentionDraft {
   const agents = knownAgentPubkeys(
     session.profiles.snapshot(),
@@ -24,6 +25,7 @@ export function rememberedMentions(
             !archivedMention(session, item.pubkey),
         )
       : [],
+    target,
   );
 }
 
@@ -35,6 +37,7 @@ export function rememberedMentions(
 export function seedMentions(
   session: ComposerSession,
   seed: Pick<ChannelMessage, "mentions">,
+  target?: string,
 ): MentionDraft {
   const profiles = session.profiles.snapshot();
   const choices = session.agentChoices.snapshot().identities;
@@ -44,7 +47,12 @@ export function seedMentions(
       choices.find((agent) => agent.pubkey === pubkey)?.name;
     return name ? [{ pubkey, name }] : [];
   });
-  return rememberedMentions(session, followupDraft(candidates), seed.mentions);
+  return rememberedMentions(
+    session,
+    followupDraft(candidates),
+    seed.mentions,
+    target,
+  );
 }
 
 /** Whether the evidence classifying a message's tagged keys has settled: the

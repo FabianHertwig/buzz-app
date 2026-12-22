@@ -11122,6 +11122,133 @@ it("leaves a tag the viewer removed out after a reply to someone else's message 
   expect(h.input()).toHaveValue("");
 });
 
+const onBea = {
+  replyParentId: "bea",
+  threadSeed: { id: "root:bea", mentions: [second.pubkey] },
+};
+const twoAgents: ReadonlyMap<string, Profile> = new Map([
+  [first.pubkey, { name: "Honey", isAgent: true }],
+  [second.pubkey, { name: "Bea", isAgent: true }],
+]);
+
+it("tags no one once a reply to another agent's message is cancelled, after the viewer removed the thread's tag", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  h.retarget(onBea);
+  expect(h.input()).toHaveValue("@Bea ");
+  h.retarget(onThread);
+  expect(h.input()).toHaveValue("");
+  await h.user.type(h.input(), "thanks");
+  expect(await sendDraft(h)).toMatchObject({ text: "thanks", mentions: [] });
+});
+
+it("tags no one in a draft typed before a reply to another agent's message is cancelled, after the viewer removed the thread's tag", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  h.retarget(onBea);
+  await h.user.type(h.input(), "thanks");
+  h.retarget(onThread);
+  expect(await sendDraft(h)).toMatchObject({ text: "thanks", mentions: [] });
+});
+
+it("tags only the agent the viewer kept once a reply to someone else's message is cancelled", async () => {
+  const h = mount({
+    threadRootId: "root",
+    threadSeed: { id: "root", mentions: [first.pubkey, second.pubkey] },
+  });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  await h.user.type(h.input(), "thanks");
+  h.retarget(onBob);
+  h.retarget({
+    replyParentId: undefined,
+    threadSeed: { id: "root", mentions: [first.pubkey, second.pubkey] },
+  });
+  expect(await sendDraft(h)).toMatchObject({ mentions: [second.pubkey] });
+});
+
+it("tags no one after the viewer undoes and redoes removing the thread's tag", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  act(() => h.input().undo(false));
+  expect(h.input()).toHaveValue("@Honey ");
+  act(() => h.input().undo(true));
+  h.retarget(onBea);
+  h.retarget(onThread);
+  await h.user.type(h.input(), "thanks");
+  expect(await sendDraft(h)).toMatchObject({ text: "thanks", mentions: [] });
+});
+
+it("tags the thread's agent again once the viewer undoes removing its tag", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  act(() => h.input().undo(false));
+  h.retarget(onBea);
+  h.retarget(onThread);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+const noTarget = {
+  replyParentId: undefined,
+  threadSeed: { id: "root:", mentions: [] },
+};
+
+it("tags an agent again when Reply is chosen on its message again, though the viewer removed its tag there", () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  h.retarget(noTarget);
+  h.retarget(onHoney);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("tags an agent when Reply is chosen on its message, though the viewer removed its tag from the thread's box", () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  h.retarget(onBea);
+  h.retarget(onHoney);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("tags an agent in the reply after one sent with its tag removed", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  await h.user.type(h.input(), "fyi");
+  await sendDraft(h);
+  expect(h.input()).toHaveValue("");
+  await h.user.type(h.input(), "hi");
+  await h.user.clear(h.input());
+  h.retarget(noTarget);
+  h.retarget(onHoney);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it.each(["loading", "error", "page default"] as const)(
+  "offers mentions in a typed draft after its reply moved to someone else's message (%s)",
+  async (state) => {
+    const h = mountTypeahead();
+    h.retarget({ threadRootId: "root", ...onHoney });
+    h.setProfiles(twoAgents);
+    await h.user.type(h.input(), "thanks");
+    if (state === "page default") h.setWorkspaceDefault(second.pubkey);
+    else h.setLibrary([], state);
+    h.retarget(onBob);
+    expect(h.input().value).not.toContain("@Honey");
+    h.input().focus();
+    h.fill("thanks @h");
+    expect(h.rows()).toEqual(["Honey h"]);
+    // Undo takes the viewer's typing back, not a swap of Buzz's.
+    act(() => h.input().undo(false));
+    expect(h.input().value).not.toContain("@");
+  },
+);
+
 it("leaves a tag the viewer removed out when the thread's seed is read again", () => {
   const h = mount({ threadRootId: "root", ...onThread });
   h.setProfiles(honeyAgent);
@@ -11275,6 +11402,101 @@ it("drops the agent Buzz tagged from a typed draft restored after its reply targ
   expect(await sendDraft(reopened)).toMatchObject({
     text: "thanks",
     mentions: [],
+  });
+});
+
+const withUploads = (h: ReturnType<typeof mount>) =>
+  h.retarget({
+    session: {
+      ...h.session,
+      attachments: { upload: vi.fn(async () => uploadDescriptor("notes")) },
+    } as unknown as RelaySession,
+  });
+
+it("tags the thread's agent again in a draft holding only a file once a reply to someone else's message is cancelled", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(honeyAgent);
+  withUploads(h);
+  attachByPaste(h.input());
+  await screen.findByText("notes.txt");
+  h.retarget(onBob);
+  expect(h.input().value).not.toContain("@Honey");
+  h.retarget(onThread);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("undoes the viewer's typing after the reply moved to someone else's message, without bringing Buzz's tag back", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "hello");
+  h.retarget(onBob);
+  expect(h.input()).toHaveValue("hello");
+  act(() => h.input().undo(false));
+  expect(h.input()).toHaveValue("");
+  act(() => h.input().undo(false));
+  expect(h.input()).toHaveValue("");
+});
+
+it("drops the agent Buzz kept tagged after a send from a typed draft restored for a reply to someone else's message", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "one");
+  await sendDraft(h);
+  expect(h.input()).toHaveValue("@Honey ");
+  await h.user.type(h.input(), "second");
+  act(() => h.input().blur());
+  h.unmount();
+  const reopened = mount({ threadRootId: "root", ...onBob });
+  reopened.setProfiles(honeyAgent);
+  expect(await sendDraft(reopened)).toMatchObject({
+    text: "second",
+    mentions: [],
+    parent: "bob",
+  });
+});
+
+it("follows a typed draft through moving, cancelling, removing the tag, and moving and cancelling again", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(twoAgents);
+  await h.user.type(h.input(), "hi");
+  h.retarget(onBob);
+  expect(h.input()).toHaveValue("hi");
+  h.retarget(onThread);
+  expect(h.input()).toHaveValue("@Honey hi");
+  removeHoney();
+  h.retarget(onBea);
+  h.retarget(onThread);
+  expect(await sendDraft(h)).toMatchObject({ text: "hi", mentions: [] });
+});
+
+it("follows a draft holding a file through moving away, back, typing and cancelling", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(twoAgents);
+  withUploads(h);
+  attachByPaste(h.input());
+  await screen.findByText("notes.txt");
+  h.retarget(onBob);
+  expect(h.input()).toHaveValue("");
+  h.retarget(onBea);
+  expect(h.input()).toHaveValue("@Bea ");
+  await h.user.type(h.input(), "x");
+  h.retarget(noTarget);
+  const sent = await sendDraft(h);
+  expect(sent).toMatchObject({ mentions: [] });
+  expect(sent?.text).not.toContain("@");
+});
+
+it("tags the agent whose message Reply is chosen on in a typed draft, after the viewer removed the thread's tag and undid that", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(twoAgents);
+  removeHoney();
+  act(() => h.input().undo(false));
+  await h.user.type(h.input(), "hi");
+  h.retarget(onBea);
+  expect(await sendDraft(h)).toMatchObject({
+    text: "@Bea hi",
+    mentions: [second.pubkey],
+    parent: "bea",
   });
 });
 

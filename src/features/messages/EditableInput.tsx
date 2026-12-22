@@ -1824,7 +1824,7 @@ export function EditableInput({
       const before = editor.state;
       editor.dispatch(tr);
       if (editor.state === before) return false;
-      separateHistory = true;
+      if (tr.getMeta("addToHistory") !== false) separateHistory = true;
       return true;
     };
     /** The chip's X: the mention leaves the draft, not just its tag. A team
@@ -1875,7 +1875,11 @@ export function EditableInput({
         const tr = editor.state.tr;
         for (const { node, from } of source.tokens)
           if (node.attrs.recipient && !node.attrs.recipient.automatic) {
-            const { seeded: _seeded, ...person } = node.attrs.recipient;
+            const {
+              seeded: _seeded,
+              seededFor: _seededFor,
+              ...person
+            } = node.attrs.recipient;
             tr.setNodeAttribute(from, "recipient", {
               ...person,
               automatic: true,
@@ -1928,7 +1932,10 @@ export function EditableInput({
     const replaceSeeded = (recipients: readonly MentionRecipient[]) => {
       if (!editable() || composing.current || editor.composing) return false;
       const source = projection();
-      const tr = closeHistory(editor.state.tr);
+      // Buzz's own swap is no step of the viewer's: outside undo history, their
+      // edits undo across it, and undo never brings back a tag for a target
+      // the reply has left.
+      const tr = editor.state.tr.setMeta("addToHistory", false);
       const staying = new Set<string>();
       // Later tags first: earlier positions stay valid.
       for (const span of [...source.draft.recipients].reverse()) {
