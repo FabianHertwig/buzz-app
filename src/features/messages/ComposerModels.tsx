@@ -54,6 +54,7 @@ import {
   MenuRadioItem,
 } from "../../shared/design-system/ui/Menu";
 import { useComposerMenu } from "../conversation/composer-menu";
+import { useFinalFocusUnlessMoved } from "../../shared/design-system/ui/finalFocus";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import { ShimmerText } from "../../shared/design-system/ui/ShimmerText";
 import styles from "./ComposerModels.module.css";
@@ -422,10 +423,17 @@ export function ComposerModelsControl({
   useLayoutEffect(() => {
     if (!restoreComposerFocusAfterReset.current || open) return;
     restoreComposerFocusAfterReset.current = false;
-    // From the menu, the row stays while the control is shown.
+    // From the menu, the row stays while the control is shown. The popup's
+    // unmount in this commit queued its own focus return; go after it.
     if (!(menu ? models.shown : trigger.current?.isConnected))
-      focusAfterPickerRemoval();
+      queueMicrotask(focusAfterPickerRemoval);
   }, [open, focusAfterPickerRemoval, menu, models.shown]);
+  // From the menu, focus goes back to the menu's button unless it moved on,
+  // to the draft for one.
+  const focus = useFinalFocusUnlessMoved(
+    menu ? () => menu.anchor() ?? true : undefined,
+    undefined,
+  );
   if (!models.shown) return null;
   return (
     <Popover.Root open={open && !disabled} onOpenChange={setOpen}>
@@ -495,10 +503,11 @@ export function ComposerModelsControl({
           collisionPadding={8}
         >
           <Popover.Popup
+            ref={focus.ref}
             className={styles.popup}
             aria-label={label}
             initialFocus={thumb}
-            {...(menu && { finalFocus: () => menu.anchor() ?? true })}
+            finalFocus={focus.finalFocus}
           >
             <div
               className="sr-only"
