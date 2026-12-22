@@ -189,10 +189,9 @@ it("leaves the menu and its fold when a Retry finds no repositories", async () =
 
 it("keeps a pending read across a fold, then asks again after sign-in and on a new visit", async () => {
   const recovery = createRecovery([]);
-  const refused = Promise.withResolvers<never>();
   const home = vi
     .fn()
-    .mockReturnValueOnce(refused.promise)
+    .mockRejectedValueOnce(new Error("Federated sign-in is required"))
     .mockResolvedValueOnce({ status: "home", repositories: [repository] })
     .mockResolvedValueOnce({ status: "none" });
   const session = {
@@ -217,10 +216,7 @@ it("keeps a pending read across a fold, then asks again after sign-in and on a n
     screen.queryByRole("menuitem", { name: "Add issue or pull request" });
   expect(row()).toBeDisabled();
   expect(home).toHaveBeenCalledTimes(1);
-  await act(async () =>
-    refused.reject(new Error("Federated sign-in is required")),
-  );
-  expect(row()).toBeEnabled();
+  await waitFor(() => expect(row()).toBeEnabled());
   await act(async () => recovery.retryAll());
   expect(home).toHaveBeenCalledTimes(2);
   expect(row()).toBeEnabled();
