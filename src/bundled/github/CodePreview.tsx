@@ -257,12 +257,13 @@ function RailCard({
           <span className={styles.railTitle}>{title}</span>
           <span className={styles.railWhere}>{where}</span>
         </span>
-        {/* Code is a picture inside the link: no tab stop or region of its
-            own. A notice stays in the link's name, to say why there's none. */}
+        {/* Code scrolls sideways inside the link, with no tab stop or region
+            of its own, and stays out of the link's name. A notice stays in
+            it, to say why there's no code. */}
         <span
           className={styles.railCode}
           data-more={more > 0 || undefined}
-          inert={Boolean(read && shown && lines.start <= count)}
+          aria-hidden={(read && shown && lines.start <= count) || undefined}
         >
           {code instanceof Error ? (
             <span className={styles.notice}>{code.message}</span>
@@ -273,6 +274,7 @@ function RailCard({
               contents={`${read.text.split("\n").slice(0, shown.end).join("\n")}\n`}
               label={`${read.path} ${span(shown)}`}
               lines={shown}
+              nested
             />
           ) : read ? (
             <span className={styles.notice}>
