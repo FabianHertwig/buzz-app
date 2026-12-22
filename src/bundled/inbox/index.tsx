@@ -4,6 +4,7 @@ import { InboxBadge } from "./InboxBadge";
 import { InboxPage } from "./InboxPage";
 import { InboxPreview } from "./InboxPreview";
 import { inboxRouteTarget, isInboxRoute, type InboxRoute } from "./route";
+import { markReadTool } from "./tools";
 export const inject = [
   "pages",
   "relay",
@@ -16,6 +17,10 @@ export const apply: PluginModule["apply"] = (ctx) => {
   const relay = ctx.relay;
   const navigator = ctx.navigation;
   const threads = threadClaims(ctx.pages, navigator);
+  // Where agents run here, they can mark what their owner answered as read.
+  ctx.inject(["agents"], ({ agents }) => {
+    agents.addTool(markReadTool((key) => agents.relay(key)));
+  });
   // Slack's chords for jumping to a filtered Activity view, including from the composer.
   const open = (
     id: string,

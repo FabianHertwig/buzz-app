@@ -13,6 +13,7 @@ it("opens the Activity page with filters from four chords, including from the co
     relay: {},
     navigation: { open },
     shortcuts,
+    inject: vi.fn(),
   } as unknown as Parameters<typeof apply>[0]);
   const registered = shortcuts.register.mock.calls.map(([item]) => item);
   const cases = [
