@@ -584,7 +584,14 @@ if that desktop app is up and running.
 - **An agent's page** has its identity and instructions, settings, **Memory**,
   **Activity** (its past sessions) and plugin tabs such as **Attention**.
   Local Claude and Codex transcripts can open on recent activity. Choose
-  **Load earlier activity** to see more history.
+  **Load earlier activity** to see more history. People's prompts and
+  replies posted to Buzz read in full in the three newest turns that have one, and
+  in turns that arrive while you watch; everything else starts collapsed, with
+  edited-file summaries, origin badges (**Timer**, **Watch**, **Handoff**,
+  **Wake**, **Compaction**) and inline failure excerpts. Open any row to inspect
+  its full details, or fold a prompt or reply you've read. In a
+  transcript's header, **Show all replies** opens every loaded prompt and reply,
+  and **Fold replies** closes them.
 - **Harness** in an agent's settings moves a local agent to another harness
   when you save. Saving stops whatever it is working on, in every community,
   and Buzz asks whether to resume the requests it stopped: **Resume** gives each
@@ -729,7 +736,8 @@ if that desktop app is up and running.
   interrupted agents automatically** (off by default, this device) resumes them
   without asking and shows which did. It still asks about a request older than
   a day, one from someone who can no longer direct the agent, and one it
-  already resumed this way that was interrupted again. Turning it on does not
+  already resumed this way that was interrupted again; the agent's other
+  requests still resume. Turning it on does not
   answer a question Buzz is already asking.
 - When a Claude Code agent's request fails because Claude is signed out,
   Buzz keeps it and asks whether to resume it, the same way, once Claude

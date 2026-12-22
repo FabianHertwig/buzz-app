@@ -1,6 +1,6 @@
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { cachedRoster } from "./testing";
+import { cachedRoster, writableRoster } from "./testing";
 import { assert, afterEach, describe, expect, it, vi } from "vitest";
 import { huddleDescription } from "../huddle/lifecycle";
 import { ReadError } from "./errors";
@@ -2286,6 +2286,88 @@ it("saves complete omissions immediately and retries them after a failed write",
     await refresh;
     await vi.advanceTimersByTimeAsync(500);
     expect(savedRosters).toEqual([["a", "b"], ["a"], ["a"]]);
+  } finally {
+    owner.dispose();
+    vi.useRealTimers();
+  }
+});
+it("retries a removal whose write failed, so a revoked grant is not restored after a restart", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const saved = writableRoster(relay.pubkey);
+  const attempts: string[][] = [];
+  let failNext = false;
+  const failingRoster = {
+    ...saved,
+    async write(...args: Parameters<typeof saved.write>) {
+      attempts.push([...(args[2]?.keys() ?? [])]);
+      if (failNext) {
+        failNext = false;
+        throw new Error("Quota exceeded");
+      }
+      return saved.write(...args);
+    },
+  };
+  let live!: LiveCallbacks;
+  const owner = createRelaySession(
+    {
+      ...wire.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      prepared: true,
+      persistence: {
+        read: async () => [],
+        write: async () => {},
+        remove: async () => {},
+        retain: async () => {},
+        clear: async () => {},
+        close: () => {},
+        roster: failingRoster,
+      },
+    },
+  );
+  try {
+    live.receive([
+      roster(relay, "a", [viewer.pubkey]),
+      metadata(relay, "a", "Alpha"),
+    ]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await saved.read(relay.pubkey, Date.now())).toBeDefined();
+    // The relay removes the viewer, but the write that records it fails.
+    failNext = true;
+    live.receive([roster(relay, "a", [alice.pubkey], 1_700_000_100)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempts.at(-1)).toEqual(["a"]);
+    expect(owner.session.channels.get?.("a")).toBeUndefined();
+    // The next save carries the removal again.
+    live.receive([roster(relay, "b", [viewer.pubkey])]);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(attempts.at(-1)).toEqual(["a"]);
+    // A restart restores no grant for the channel.
+    const reopened = createRelaySession(wire.transport, {
+      prepared: true,
+      persistence: {
+        read: async () => [],
+        write: async () => {},
+        remove: async () => {},
+        retain: async () => {},
+        clear: async () => {},
+        close: () => {},
+        roster: saved,
+      },
+    });
+    try {
+      await reopened.restore();
+      expect(
+        reopened.session.channels.list().channels.map(({ id }) => id),
+      ).toEqual(["b"]);
+    } finally {
+      reopened.dispose();
+    }
   } finally {
     owner.dispose();
     vi.useRealTimers();

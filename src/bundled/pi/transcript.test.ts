@@ -529,3 +529,43 @@ it("keeps a run's answers, tools and steers on its own turn when a noted wake fa
   expect(turns[0]?.endedAt).toBe(6);
   expect(turns[1]?.endedAt).toBe(3);
 });
+
+it("populates structured diffs for pi edit and write calls", () => {
+  const [turn] = piTurns(
+    [
+      user(1, event("edit files")),
+      assistant(2, [
+        {
+          type: "toolCall",
+          id: "e1",
+          name: "edit",
+          arguments: {
+            path: "src/a.ts",
+            edits: [
+              { oldText: "a", newText: "b" },
+              { oldText: "gone", newText: "" },
+            ],
+          },
+        },
+        {
+          type: "toolCall",
+          id: "w1",
+          name: "write",
+          arguments: { path: "src/b.ts", content: "hello\n" },
+        },
+      ]),
+      result(3, "e1", "ok"),
+      result(4, "w1", "ok"),
+    ],
+    PLACE,
+    false,
+  );
+  const tools = turn?.items.filter((item) => item.type === "tool") ?? [];
+  expect(tools.map((t) => t.diffs)).toEqual([
+    [
+      { path: "src/a.ts", oldText: "a", newText: "b" },
+      { path: "src/a.ts", oldText: "gone", newText: "" },
+    ],
+    [{ path: "src/b.ts", newText: "hello\n" }],
+  ]);
+});

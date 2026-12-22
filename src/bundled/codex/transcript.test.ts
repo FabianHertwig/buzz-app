@@ -1121,3 +1121,97 @@ it("treats a thread Codex no longer has as missing, and other failures as errors
     readTranscript(broken.spawn, broken.files, saved, signal),
   ).rejects.toThrow("database is locked");
 });
+
+it("formats added and deleted Codex file changes as unified hunks even when content contains hunk headers", () => {
+  const [mapped] = codexTurns(
+    [
+      turn({
+        items: [
+          {
+            type: "fileChange",
+            id: "fc-multi",
+            status: "completed",
+            changes: [
+              {
+                path: "empty.ts",
+                kind: { type: "add" },
+                diff: "",
+              },
+              {
+                path: "empty-gone.ts",
+                kind: { type: "delete" },
+                diff: "",
+              },
+              {
+                path: "moved-only.ts",
+                kind: { type: "update", move_path: "moved-dest.ts" },
+                diff: "Moved to: moved-dest.ts\n",
+              },
+              {
+                path: "fix.patch",
+                kind: { type: "add" },
+                diff: "@@ -1 +1 @@\n-old\n+new\n",
+              },
+              {
+                path: "gone.ts",
+                kind: { type: "delete" },
+                diff: "export const gone = true;\n",
+              },
+              {
+                path: "mod.ts",
+                kind: { type: "update" },
+                diff: "@@ -1 +1 @@\n-a\n+b\n",
+              },
+              {
+                path: "old.ts",
+                kind: { type: "update", move_path: "new.ts" },
+                diff: "@@ -1 +1 @@\n-x\n+y\n\nMoved to: new.ts\n",
+              },
+            ],
+          },
+        ],
+      }),
+    ],
+    conversation,
+  );
+  const tool = mapped?.items[0];
+  expect(tool?.type).toBe("tool");
+  if (tool?.type !== "tool") return;
+  expect(tool.output).toBe(
+    [
+      "diff --git a/empty.ts b/empty.ts",
+      "new file mode 100644",
+      "diff --git a/empty-gone.ts b/empty-gone.ts",
+      "deleted file mode 100644",
+      "diff --git a/moved-only.ts b/moved-dest.ts",
+      "rename from moved-only.ts",
+      "rename to moved-dest.ts",
+      "diff --git a/fix.patch b/fix.patch",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/fix.patch",
+      "@@ -0,0 +1,3 @@",
+      "+@@ -1 +1 @@",
+      "+-old",
+      "++new",
+      "diff --git a/gone.ts b/gone.ts",
+      "deleted file mode 100644",
+      "--- a/gone.ts",
+      "+++ /dev/null",
+      "@@ -1,1 +0,0 @@",
+      "-export const gone = true;",
+      "diff --git a/mod.ts b/mod.ts",
+      "--- a/mod.ts",
+      "+++ b/mod.ts",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/old.ts b/new.ts",
+      "--- a/old.ts",
+      "+++ b/new.ts",
+      "@@ -1 +1 @@",
+      "-x",
+      "+y",
+    ].join("\n"),
+  );
+});

@@ -239,6 +239,34 @@ export function hasDraftContent(value: MentionDraft, files = 0): boolean {
     (!!value.text.trim() && !legacyFollowupDraft(value))
   );
 }
+/** One draft with everything in both: `first`, then `second`, unless one's
+ * text only continues the other's. */
+export function joinDrafts(
+  first: MentionDraft,
+  second: MentionDraft,
+): MentionDraft {
+  const document = (draft: MentionDraft) =>
+    readComposerDocument(draft, [...draft.recipients, ...(draft.quiet ?? [])]);
+  const start = document(first);
+  const joined = second.text.startsWith(first.text)
+    ? second
+    : first.text.startsWith(second.text)
+      ? first
+      : projectComposerDocument(
+          start.copy(start.content.append(document(second).content)),
+        ).draft;
+  const forward = second.forward ?? first.forward;
+  const chatCards = [
+    ...new Set([...(first.chatCards ?? []), ...(second.chatCards ?? [])]),
+  ];
+  const gifs = [...new Set([...(first.gifs ?? []), ...(second.gifs ?? [])])];
+  return {
+    ...joined,
+    ...(forward ? { forward } : {}),
+    ...(chatCards.length ? { chatCards } : {}),
+    ...(gifs.length ? { gifs } : {}),
+  };
+}
 /** A remembered-agent follow-up that a release through preview.177.1 saved
  * as the draft: selected recipients and nothing else, without the editor
  * snapshot every typed draft carries. Relay history seeds it now. */

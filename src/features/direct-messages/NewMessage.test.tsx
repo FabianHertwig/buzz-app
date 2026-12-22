@@ -34,7 +34,7 @@ import type { PageNavigation } from "../navigation/service";
 import userEvent from "@testing-library/user-event";
 import type { ChannelSummary, Profile } from "../relay/contracts";
 import type { VerifiedProfile } from "../relay/verified-profile";
-import type { OutgoingEvent } from "../relay/outbox";
+import { OLD_EVENT_NOT_FOUND, type OutgoingEvent } from "../relay/outbox";
 import {
   pickerText,
   readSearchUsage,
@@ -184,6 +184,15 @@ function setup({
       notifyOutbox();
     }),
   };
+  /** Refuses every retry of the held send, as one past the relay's age limit. */
+  const refuseAsTooOld = () => {
+    operations = operations.map((item) => ({
+      ...item,
+      delivery: "unknown",
+      error: OLD_EVENT_NOT_FOUND,
+    }));
+    notifyOutbox();
+  };
   const sidebarPreferences = { setStar: vi.fn(async () => []) };
   const session = {
     viewer: "f".repeat(64),
@@ -327,6 +336,7 @@ function setup({
     directMessages,
     messages,
     outbox,
+    refuseAsTooOld,
     sidebarPreferences,
     onOpenThread,
     onStarted,
@@ -516,6 +526,42 @@ it("offers only local agents in this community, including cached searches after 
   expect(
     await screen.findByRole("option", { name: "Person 2, Agent" }),
   ).toBeVisible();
+});
+
+it("shows whether each person is around before they are picked", async () => {
+  const t = setup();
+  const [first, second] = people;
+  assert(first && second);
+  const presence = new Map([
+    [first.pubkey, "online"],
+    [second.pubkey, "away"],
+  ]);
+  const listeners = new Set<() => void>();
+  Object.assign(t.session, {
+    presence: {
+      status: (pubkey: string) => presence.get(pubkey) ?? "unknown",
+      subscribe: (_pubkey: string, listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+  });
+  t.mount();
+  const online = await screen.findByRole("option", { name: "Person 1" });
+  expect(online).toHaveAccessibleDescription("Presence: online");
+  expect(
+    screen.getByRole("option", { name: "Person 2, Agent" }),
+  ).toHaveAccessibleDescription("Presence: away");
+  // Nothing known about a person leaves their row as it was.
+  expect(
+    screen.getByRole("option", { name: "Person 3" }),
+  ).not.toHaveAccessibleDescription();
+
+  presence.set(first.pubkey, "offline");
+  act(() => {
+    for (const listener of listeners) listener();
+  });
+  expect(online).toHaveAccessibleDescription("Presence: offline");
 });
 
 it("appends background pages without reshuffling and ranks new search results", async () => {
@@ -3498,5 +3544,87 @@ describe("channels in To", () => {
     await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
     expect(t.messages.send).toHaveBeenCalledOnce();
     expect(t.onStarted).toHaveBeenCalledWith("general", "d".repeat(64));
+  });
+
+  describe("a held message too old to retry", () => {
+    async function held(t: ReturnType<typeof setup>, to: "general" | "Person") {
+      const view = t.mount();
+      await ready();
+      t.directMessages.delivery.mockReturnValue("unknown");
+      t.directMessages.delivered.mockRejectedValueOnce(new Error("Uncertain"));
+      if (to === "general") await t.user.type(recipient(), "#gen");
+      await t.user.click(
+        to === "general"
+          ? await channelOption("general")
+          : await screen.findByRole("option", { name: "Person 1" }),
+      );
+      await t.user.type(screen.getByRole("textbox"), "Hold this");
+      await t.user.click(send());
+      await screen.findByRole("alert");
+      return view;
+    }
+
+    it("unlocks when it is to a channel, which Send posts to anew", async () => {
+      const t = withChannels();
+      const view = await held(t, "general");
+      act(() => t.refuseAsTooOld());
+      view.unmount();
+      t.mount();
+      expect(await screen.findByText(/too old to retry/)).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Remove general" }),
+      ).toBeEnabled();
+      expect(screen.getByRole("textbox")).toHaveTextContent(/^Hold this$/);
+      await t.user.click(send());
+      await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+      expect(t.outbox.dismiss).toHaveBeenCalledOnce();
+      expect(t.directMessages.open).not.toHaveBeenCalled();
+      expect(
+        t.messages.send.mock.calls.map(([to, text]) => [to, text]),
+      ).toEqual([
+        ["general", "Hold this"],
+        ["general", "Hold this"],
+      ]);
+    });
+
+    it("stays the channel's draft when a new message is opened", async () => {
+      const t = withChannels();
+      const view = await held(t, "general");
+      // As when saving the draft failed, so only the send holds it.
+      writeView(scope, "direct-message:channel-draft:general", null);
+      view.unmount();
+      act(() => t.refuseAsTooOld());
+      t.mount(undefined, []);
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "Remove general" }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(screen.getByRole("textbox")).toHaveTextContent(/^$/);
+      expect(
+        mentionDraft(
+          readView(scope, "direct-message:channel-draft:general", null),
+        ).text,
+      ).toBe("Hold this");
+      expect(
+        mentionDraft(readView(scope, "direct-message:new-draft", null)).text,
+      ).toBe("");
+    });
+
+    it("gives way to a draft opened to a channel", async () => {
+      const t = withChannels();
+      const view = await held(t, "Person");
+      act(() => t.refuseAsTooOld());
+      view.readdress([], Date.now() + 5, "general");
+      expect(
+        await screen.findByRole("button", { name: "Remove general" }),
+      ).toBeEnabled();
+      expect(screen.getByRole("textbox")).toHaveTextContent(/^$/);
+      expect(
+        mentionDraft(
+          readView(scope, `direct-message:draft:${people[0]?.pubkey}`, null),
+        ).text,
+      ).toBe("Hold this");
+    });
   });
 });
