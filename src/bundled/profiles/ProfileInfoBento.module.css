@@ -103,3 +103,23 @@
 :where(:not(p)) + .aboutFacts > :first-child > .tile {
   padding-block-start: 0;
 }
+
+@container (max-width: 18rem) {
+  .keyRow {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: var(--space-1);
+    justify-items: start;
+  }
+  .keyRow > button {
+    grid-column: 1 / -1;
+  }
+}
+@container (max-width: 10rem) {
+  .keyRow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .keyRow .icon {
+    display: none;
+  }
+}

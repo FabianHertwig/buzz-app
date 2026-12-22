@@ -69,7 +69,7 @@ export function ProfileCopyField({
   );
   if (agentKey)
     return (
-      <div className={styles.tile}>
+      <div className={`${styles.tile} ${styles.keyRow}`}>
         <span className={styles.icon}>
           <KeyIcon size={24} />
         </span>
