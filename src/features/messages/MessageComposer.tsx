@@ -403,6 +403,17 @@ function wellFormedRecipient(
     !!name.trim()
   );
 }
+/** Toolbar agents without the suggested ones known to be outside the chat. */
+function presentAgents(
+  agents: readonly MentionRecipient[],
+  members: readonly string[] | undefined,
+) {
+  return members && agents.some((agent) => agent.automatic)
+    ? agents.filter(
+        (agent) => !agent.automatic || members.includes(agent.pubkey),
+      )
+    : agents;
+}
 /** Why a pending mention returned to prose, as the send it held tells it. */
 const pendingRefusals = {
   unresolved: "could not be confirmed as one person or agent",
@@ -1437,7 +1448,14 @@ function Composer({
   // Solo, alone with agents: the toolbar holds who hears the message unless
   // its text opens with a tag, and keeps at least one agent unless a tag
   // addresses the draft.
-  const [routed, setRouted] = useState<readonly MentionRecipient[]>([]);
+  const [route, setRouted] = useState<readonly MentionRecipient[]>([]);
+  // A set's suggestion (`automatic`) counts only while it is in the chat:
+  // sending adds an absent agent, which takes the viewer's own pick.
+  const chatMembers = mentionChannel(session, channelId)?.members;
+  const routed = useMemo(
+    () => presentAgents(route, chatMembers),
+    [route, chatMembers],
+  );
   // Removing the toolbar's last agent while tags address the draft sets the
   // remembered agents aside for it: the main agent stands in if the tags go.
   const [replacedKey, setReplacedKey] = useState<string>();
@@ -1990,7 +2008,9 @@ function Composer({
     if (JSON.stringify(saved) !== JSON.stringify(next))
       writeView(scope, pillKey, next);
   }
-  const choose = (people: readonly MentionRecipient[]) => {
+  const choose = (picked: readonly MentionRecipient[]) => {
+    // Editing a suggestion makes what is left the viewer's own.
+    const people = picked.map(({ automatic: _automatic, ...person }) => person);
     seededRoute.current = undefined;
     setReplacedKey(undefined);
     setRouted(people);
@@ -3627,7 +3647,8 @@ function Composer({
     const showRoute = (agents: readonly MentionRecipient[]) => {
       const key = routedKey(agents);
       seededRoute.current = key;
-      if (routedKey(routed) !== key) setRouted(agents);
+      if (routedKey(routed) !== key)
+        setRouted(agents.map((agent) => ({ ...agent, automatic: true })));
     };
     const suggested = () =>
       recipientSetRecipients(seedSource, rememberAgentHistory);
@@ -3635,10 +3656,13 @@ function Composer({
      * still takes the set. Once nothing answers, the ordinary rules resume,
      * but a box the viewer emptied stays empty while shown. */
     const leave = () => {
+      const pick = readView<unknown>(scope, pillKey, null);
       const unpicked =
         routing &&
         !replaced &&
-        readView<unknown>(scope, pillKey, null) === null;
+        (pick === null ||
+          (automaticAgents(pick) &&
+            !presentAgents(pick as MentionRecipient[], chatMembers).length));
       if (recipientSet) {
         recipientSetActive.current = true;
         if (unpicked && !routed.length) {
@@ -3749,14 +3773,20 @@ function Composer({
         }
         writeView(scope, pillKey, null);
       }
-      const kept = Array.isArray(chosen)
-        ? chosen
-            .filter(wellFormedRecipient)
-            .map(({ pubkey, name }) => ({ pubkey, name }))
-        : [];
+      const suggestion = automaticAgents(chosen);
+      const kept = presentAgents(
+        Array.isArray(chosen)
+          ? chosen.filter(wellFormedRecipient).map(({ pubkey, name }) => ({
+              pubkey,
+              name,
+              ...(suggestion ? { automatic: true as const } : {}),
+            }))
+          : [],
+        chatMembers,
+      );
       if (kept.length) {
         setRouted(kept);
-        if (automaticAgents(chosen)) seededRoute.current = routedKey(kept);
+        if (suggestion) seededRoute.current = routedKey(kept);
         return;
       }
       if (recipientSet || recipientSetActive.current) return;
@@ -4019,10 +4049,15 @@ function Composer({
     !addressed.length &&
     !value.pending?.length;
   async function prepareRecipients(
-    explicit: readonly string[],
+    requested: readonly string[],
     fromPill = false,
+    suggested: readonly string[] = [],
   ) {
     const channel = await session.channelWrites.refreshMembership(channelId);
+    // A suggestion that left the chat since it was shown is not added back.
+    const explicit = requested.filter(
+      (key) => !suggested.includes(key) || channel.members?.includes(key),
+    );
     if (!currentAdmission())
       throw new Error("The session changed. Review its channel and retry.");
     // The pill stands in only while the chat is the viewer and agents; a
@@ -4599,6 +4634,17 @@ function Composer({
         ({ recipients, references } = await prepareRecipients(
           recipients,
           fromPill,
+          routing
+            ? routed
+                .filter(
+                  (agent) =>
+                    agent.automatic &&
+                    !captured.recipients.some(
+                      (person) => person.pubkey === agent.pubkey,
+                    ),
+                )
+                .map((agent) => agent.pubkey)
+            : [],
         ));
       } else if (recipients.length) {
         const channel = session.channels
@@ -5221,7 +5267,11 @@ function Composer({
         const heard = capturedRecipients.filter((person) =>
           recipients.includes(person.pubkey),
         );
-        setRouted(heard);
+        setRouted(
+          recipientSet
+            ? heard.map((person) => ({ ...person, automatic: true as const }))
+            : heard,
+        );
         // As in a channel, an active set decides who the next message is for.
         if (recipientSet) seededRoute.current = routedKey(heard);
         setReplacedKey(undefined);

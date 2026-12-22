@@ -11246,6 +11246,57 @@ it("fills a set over the follow-up an earlier release saved", () => {
   expect(h.input()).toHaveValue("@Ada ");
 });
 
+it.each(["reopened", "left open"])(
+  "never adds a suggested agent that left the chat back to it (%s)",
+  async (how) => {
+    const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+    let members = [first.pubkey, second.pubkey];
+    const addAgents = vi.fn();
+    const chat = () => ({
+      status: "ready" as const,
+      channels: [{ id: "channel", channelType: "solo" as const, members }],
+    });
+    const join = (next: readonly string[], listed = next) => {
+      members = [...listed];
+      const list = chat();
+      h.retarget({
+        session: {
+          ...h.session,
+          channels: { ...h.session.channels, list: () => list },
+          channelWrites: {
+            refreshMembership: async () => ({ id: "channel", members: next }),
+            addAgents,
+          },
+        } as unknown as RelaySession,
+      });
+    };
+    join(members);
+    h.setWorkspaceDefault([first.pubkey]);
+    h.fill("Unsent words");
+    expect(pillNamed("Ada")).toBeInTheDocument();
+    if (how === "reopened") {
+      join([second.pubkey]);
+      h.remount();
+      expect(pillNamed("")).toBeInTheDocument();
+    } else {
+      // The chat list has not caught up; the send reads the members again.
+      join([second.pubkey], [first.pubkey, second.pubkey]);
+    }
+    h.submit();
+    await act(async () => {});
+    expect(addAgents).not.toHaveBeenCalled();
+    expect(h.messages.send).not.toHaveBeenCalled();
+    expect(h.input()).toHaveValue("Unsent words");
+    // The viewer's own pick still joins.
+    act(() =>
+      h.commands().audience?.only([{ pubkey: first.pubkey, name: "Ada" }]),
+    );
+    h.submit();
+    await waitFor(() => expect(addAgents).toHaveBeenCalledOnce());
+    expect(addAgents.mock.calls[0]?.[1]).toEqual([first.pubkey]);
+  },
+);
+
 it("carries a Solo set's agents with the text of a released hold", () => {
   const { h } = mountSoloChat([first.pubkey, second.pubkey]);
   h.setWorkspaceDefault([first.pubkey]);
