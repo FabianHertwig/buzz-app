@@ -6643,6 +6643,7 @@ function Composer({
                   }}
                   activeFormats={activeFormats}
                   toggleFormat={(format) => input.current?.toggleFormat(format)}
+                  focusDraft={() => input.current?.focus()}
                   editLink={() => {
                     const edit = input.current?.editLink();
                     if (edit) setLinkEdit(edit);

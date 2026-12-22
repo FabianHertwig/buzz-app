@@ -67,7 +67,8 @@ const ToolGroup = forwardRef<HTMLDivElement, ComponentProps<typeof motion.div>>(
 export type FoldedFormatting = Readonly<{
   disabled: boolean;
   /** Opens the formatting options; `keyboard` moves focus to their close
-   * button, as the toggle does. */
+   * button, as the toggle does. Otherwise it goes to the draft, since the
+   * menu's button that had it leaves the row. */
   open(keyboard: boolean): void;
   /** The control focus returns to when formatting closes from the keyboard:
    * the one that opened the menu. */
@@ -81,6 +82,7 @@ export function ComposerFormattingTools({
   activeFormats,
   toggleFormat,
   editLink,
+  focusDraft,
   trailing,
   folded = false,
   persistent = false,
@@ -106,6 +108,8 @@ export function ComposerFormattingTools({
   activeFormats: readonly ComposerFormat[];
   toggleFormat(format: ComposerFormat): void;
   editLink(): void;
+  /** Returns typing to the draft after a pointer opens folded formatting. */
+  focusDraft?(): void;
 }) {
   const supportedOptions =
     markdownMode === "document"
@@ -144,7 +148,10 @@ export function ComposerFormattingTools({
     folded && formatting && !persistent
       ? {
           disabled,
-          open: (keyboard) => change(true, keyboard),
+          open: (keyboard) => {
+            change(true, keyboard);
+            if (!keyboard) focusDraft?.();
+          },
           returnFocus: closedToggle,
         }
       : undefined;

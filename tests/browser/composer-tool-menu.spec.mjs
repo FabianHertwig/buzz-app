@@ -101,6 +101,17 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
   await page.keyboard.press("Enter");
   await expect(more).toBeFocused();
 
+  // With the mouse, typing goes on in the draft.
+  await more.click();
+  await menu.getByRole("menuitem", { name: "Formatting" }).click();
+  await expect(toolbar("Close formatting")).toBeVisible();
+  await page.keyboard.type(" today");
+  await expect(page.getByRole("textbox", { name: /^Message/ })).toHaveText(
+    "Ship notes today",
+  );
+  await toolbar("Close formatting").click();
+  await expect(more).toBeVisible();
+
   // An open menu holds the fold until it closes.
   await more.click();
   await width(900);
