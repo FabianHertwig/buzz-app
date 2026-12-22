@@ -626,16 +626,29 @@ it("live message wiring supplies the signed author and body, resolving names at 
         release = resolve;
       }),
   );
-  const row = h.make("**Hello** [Wes](https://example.com/private)");
+  const row = message(
+    h.peer,
+    "room",
+    "**Hello** [Wes](https://example.com/private) @Pinky @Ada",
+    Math.floor(Date.now() / 1000),
+    [
+      ["p", h.viewer.pubkey],
+      ["mention", h.peer.pubkey],
+      ["buzz:team", "Crew", h.peer.pubkey, h.viewer.pubkey],
+    ],
+  );
   h.emit([row], "live");
   await vi.waitFor(() => expect(release).toBeTypeOf("function"));
   // Profile can arrive from the existing shared stream while permission is pending.
-  h.emit([profile(h.peer, { display_name: "Pinky" })]);
+  h.emit([
+    profile(h.peer, { display_name: "Pinky" }),
+    profile(h.viewer, { display_name: "Ada" }),
+  ]);
   release("granted");
   await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
   expect(h.show.mock.calls[0]?.[0]).toMatchObject({
     title: "Pinky mentioned you in #Room",
-    body: "Hello Wes",
+    body: "Hello Wes @Crew",
   });
   // The one profile read is the sender check (person or whose agent); names
   // add none.

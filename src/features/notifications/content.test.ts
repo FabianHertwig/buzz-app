@@ -239,3 +239,35 @@ it("keeps shared scanMarkdown trees immutable when spoilerText redacts spoilers"
   expect(spoilerText(source, "<\uE000>")).toBe("Before [Spoiler] after");
   expect(JSON.stringify(scanMarkdown(source).tree)).toBe(before);
 });
+
+it("names a tagged team instead of listing its members, once it has all their names", () => {
+  const members = Array.from({ length: 12 }, (_, index) =>
+    index.toString(16).repeat(64),
+  );
+  const named = new Map(
+    members.map((key, index) => [
+      key,
+      { name: `Assistant number ${index + 1}` },
+    ]),
+  );
+  const listed = members.map((key) => `@${named.get(key)?.name}`).join(" ");
+  const body = (profiles: Map<string, { name: string }>) =>
+    messageNotificationText(
+      {
+        ...message,
+        previewContent: `${listed} can you **look**?`,
+        teams: {
+          mentions: members,
+          teamMentions: [{ name: "R&D *Crew*", members }],
+        },
+      },
+      "mention",
+      undefined,
+      undefined,
+      undefined,
+      profiles,
+    ).body;
+  expect(body(named)).toBe("@R&D *Crew* can you look?");
+  named.delete(members[5] as string);
+  expect(body(named)).toBe(messagePreview(listed));
+});

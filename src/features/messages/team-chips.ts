@@ -1,7 +1,7 @@
 import { profileKey } from "../profiles/target";
 import type { ChannelMessage } from "../relay/contracts";
 import type { TeamMention } from "../relay/team-mentions";
-import type { renderedProfileMentionParts } from "./profile-mentions";
+import { renderedProfileMentionParts } from "./profile-mentions";
 
 type Part = ReturnType<typeof renderedProfileMentionParts>[number];
 /** A run of bound mentions shown as one chip for `team`. `text` is still the
@@ -44,10 +44,16 @@ export function collapseTeams(
 ): readonly TeamPart[] {
   const teams = (row.teamMentions ?? []).slice(0, MAX_TEAMS);
   if (!teams.length) return parts;
-  const written = showRuns(parts, teams, row, true);
+  // A long message names the same few people many times: decode each once.
+  const decoded = new Map<string, string | undefined>();
+  const keyOf = ({ target }: Part) => {
+    if (target && !decoded.has(target)) decoded.set(target, profileKey(target));
+    return target && decoded.get(target);
+  };
+  const written = showRuns(parts, teams, row, keyOf, true);
   const shown = new Set(written.map((part) => part.team));
   const rest = teams.filter((team) => !shown.has(team));
-  return rest.length ? showRuns(written, rest, row, false) : written;
+  return rest.length ? showRuns(written, rest, row, keyOf, false) : written;
 }
 
 /** `parts` with runs of `teams` as chips. Where runs overlap, the choice is the
@@ -57,26 +63,37 @@ function showRuns(
   parts: readonly TeamPart[],
   teams: readonly TeamMention[],
   row: Row,
+  keyOf: (part: Part) => string | undefined,
   ordered: boolean,
 ): readonly TeamPart[] {
+  const keys = parts.map(keyOf);
+  // The teams, by place in `teams`, whose run can start with each member.
+  const starts = new Map<string, number[]>();
+  for (const [order, { members }] of teams.entries())
+    for (const key of new Set(ordered ? members.slice(0, 1) : members))
+      starts.set(key, [...(starts.get(key) ?? []), order]);
   const ends: number[] = [];
   for (const part of parts) ends.push((ends.at(-1) ?? 0) + part.text.length);
   const runsAt = (index: number) =>
-    parts[index]?.target
-      ? teams.map((team): Run | undefined => {
-          const run = parts.slice(index, index + team.members.length * 2 - 1);
-          const names = runNames(run, team, ordered);
-          if (!names) return undefined;
-          const end = ends[index + run.length - 1] as number;
-          const text = run.map((part) => part.text).join("");
-          // Attachment removal must not join text the author wrote apart.
-          return row.attachmentSeams?.some(
-            (seam) => end - text.length < seam && seam < end,
-          )
-            ? undefined
-            : { team, names, text, length: run.length };
-        })
-      : [];
+    (starts.get(keys[index] ?? "") ?? []).flatMap(
+      (order): (readonly [number, Run])[] => {
+        const team = teams[order] as TeamMention;
+        const names = runNames(parts, keys, index, team, ordered);
+        if (!names) return [];
+        const length = team.members.length * 2 - 1;
+        const end = ends[index + length - 1] as number;
+        const text = parts
+          .slice(index, index + length)
+          .map((part) => part.text)
+          .join("");
+        // Attachment removal must not join text the author wrote apart.
+        return row.attachmentSeams?.some(
+          (seam) => end - text.length < seam && seam < end,
+        )
+          ? []
+          : [[order, { team, names, text, length }]];
+      },
+    );
 
   // From the end back: the best choice for each part, by how far into `teams`
   // the ones already shown reach.
@@ -89,11 +106,10 @@ function showRuns(
   for (let index = parts.length - 1; index >= 0; index--) {
     const later = best[index + 1] as readonly Choice[];
     const runs = runsAt(index);
-    best[index] = runs.some(Boolean)
+    best[index] = runs.length
       ? later.map((skip, reached) => {
           let choice: Choice | undefined;
-          for (const [order, run] of runs.entries()) {
-            if (!run) continue;
+          for (const [order, run] of runs) {
             const next = best[index + run.length]?.[
               Math.max(reached, order + 1)
             ] as Choice;
@@ -130,16 +146,25 @@ const beats = (a: Choice, b: Choice) =>
   (a.introduced - b.introduced || a.covered - b.covered || b.chips - a.chips) >
   0;
 
-/** What `run` calls each member of `team`, when it names exactly them. */
-function runNames(run: readonly Part[], team: TeamMention, ordered: boolean) {
-  if (run.length < team.members.length * 2 - 1) return;
+/** What the parts from `start` on call each member of `team`, when they name
+ * exactly them. */
+function runNames(
+  parts: readonly Part[],
+  keys: readonly (string | undefined)[],
+  start: number,
+  team: TeamMention,
+  ordered: boolean,
+) {
+  const length = team.members.length * 2 - 1;
+  if (start + length > parts.length) return;
   const names = new Map<string, string>();
-  for (const [index, { text, target }] of run.entries()) {
+  for (let index = 0; index < length; index++) {
+    const { text, target } = parts[start + index] as Part;
     if (index % 2) {
       if (target || text !== " ") return;
       continue;
     }
-    const key = target && profileKey(target);
+    const key = keys[start + index];
     if (
       !key ||
       names.has(key) ||
@@ -149,6 +174,28 @@ function runNames(run: readonly Part[], team: TeamMention, ordered: boolean) {
     names.set(key, text.slice(1).replace(/ \([0-9a-f]{64}\)$/i, ""));
   }
   return Object.fromEntries(names);
+}
+
+/** `row`'s Markdown with each team it shows written as `@` and the team's name,
+ * for text that can't hold a chip. A team with a member these names don't
+ * include stays as written. */
+export function teamNamesText(
+  row: Parameters<typeof renderedProfileMentionParts>[0] & Row,
+  profiles: Parameters<typeof renderedProfileMentionParts>[1],
+  agents?: Parameters<typeof renderedProfileMentionParts>[2],
+) {
+  if (!row.teamMentions?.length) return row.content;
+  const parts = collapseTeams(
+    renderedProfileMentionParts(row, profiles, agents),
+    row,
+  );
+  if (!parts.some((part) => part.team)) return row.content;
+  return parts
+    .map(({ team, text }) =>
+      // A name is text, never Markdown.
+      team ? `@${team.name.replace(/[!-/:-?[-`{-~]/g, "\\$&")}` : text,
+    )
+    .join("");
 }
 
 /** A team chip in copied HTML: the team it is, for this app's paste to vet.

@@ -347,6 +347,8 @@ export function bindMessageNotifications(
                   .channels.find((item) => item.id === message.channelId)
                   ?.members ?? [],
               ),
+              owned.profiles.snapshot(),
+              owned.agentLibrary.snapshot().identities,
             ),
         );
       }

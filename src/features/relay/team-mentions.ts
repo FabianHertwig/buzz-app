@@ -40,19 +40,26 @@ export function teamMentionTags(teams: readonly TeamMention[]): string[][] {
   });
 }
 
+/** Everyone a message names, notified (`p`) or not (`mention`). */
+export const taggedKeys = (
+  tags: readonly (readonly string[])[],
+): readonly string[] => [
+  ...new Set(
+    tags.flatMap(([name, value]) =>
+      (name === "p" || name === "mention") && value && HEX64.test(value)
+        ? [value]
+        : [],
+    ),
+  ),
+];
+
 /** The teams a message tags. A member counts only when the same message also
  * tags them with `p` or `mention`, so a team tag can't name anyone the message
  * didn't; a team left with none, or a second tag for a name, is dropped. */
 export function readTeamMentions(
   tags: readonly (readonly string[])[],
 ): readonly TeamMention[] {
-  const tagged = new Set(
-    tags.flatMap(([name, value]) =>
-      (name === "p" || name === "mention") && value && HEX64.test(value)
-        ? [value]
-        : [],
-    ),
-  );
+  const tagged = new Set(taggedKeys(tags));
   const teams = new Map<string, TeamMention>();
   for (const [kind, name, ...members] of tags) {
     if (kind !== TEAM_MENTION_TAG || !chipLabel(name) || teams.has(name))
