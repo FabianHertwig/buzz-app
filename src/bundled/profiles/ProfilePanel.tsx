@@ -665,6 +665,9 @@ function ProfileDetails({
     profile?.name ??
       (displayAgent ? "Unknown agent" : (formatPublicKey(pubkey) ?? pubkey)),
   );
+  const [identityOpen, setIdentityOpen] = useState(false);
+  const compactIdentity = !displayAgent && !!profile?.verified;
+  const showIdentity = !compactIdentity || identityOpen;
   const otherName =
     profile?.verified &&
     (otherVerifiedName(verifiedLabel(profile.verified), profile.verified) ??
@@ -947,7 +950,7 @@ function ProfileDetails({
               {displayAgent && <RobotIcon className={styles.agentIcon} />}
               {name}
             </h2>
-            {profile?.verified && (
+            {displayAgent && profile?.verified && (
               <p
                 className={`${styles.verifiedName} text-body-sm text-secondary`}
               >
@@ -960,7 +963,7 @@ function ProfileDetails({
                 )}
               </p>
             )}
-            {profile?.verified && (
+            {displayAgent && profile?.verified && (
               <p className="text-body-sm text-secondary">
                 {profile.verified.status === "checked"
                   ? `Name verified by ${profile.verified.issuerLabel}`
@@ -975,7 +978,7 @@ function ProfileDetails({
               canOpen={context && ((link) => context.canOpen(link))}
               open={context && (context.push ?? context.open)}
             />
-            {presenceLabel && (
+            {displayAgent && presenceLabel && (
               <span className="text-body-sm text-secondary">
                 {presenceLabel}
               </span>
@@ -1052,8 +1055,28 @@ function ProfileDetails({
                       />
                     )}
                     {displayAgent && <ProfileTimeRows timeZone={profile?.tz} />}
-                    {profile?.verified && (
+                    {compactIdentity && (
+                      <Button
+                        size="sm"
+                        variant="subtle"
+                        aria-expanded={identityOpen}
+                        onClick={() => setIdentityOpen((open) => !open)}
+                      >
+                        {profile?.verified?.status === "cached"
+                          ? "Cached verification"
+                          : "Identity details"}
+                      </Button>
+                    )}
+                    {showIdentity && !displayAgent && presenceLabel && (
+                      <p className="text-body-sm text-secondary">
+                        {presenceLabel}
+                      </p>
+                    )}
+                    {showIdentity && profile?.verified && (
                       <SettingsGroup>
+                        {!displayAgent && otherName && (
+                          <PreferenceRow title={otherName} />
+                        )}
                         <PreferenceRow
                           title={`Name verified by ${profile.verified.issuerLabel}`}
                           subtitle={
@@ -1090,15 +1113,17 @@ function ProfileDetails({
                         />
                       </div>
                     )}
-                    <ProfileCopyField
-                      label="Public key"
-                      value={npub}
-                      copyLabel="Copy npub"
-                    >
-                      <code className={styles.keyValue} title={npub}>
-                        {abbreviatedPublicKey(pubkey) ?? npub}
-                      </code>
-                    </ProfileCopyField>
+                    {showIdentity && (
+                      <ProfileCopyField
+                        label="Public key"
+                        value={npub}
+                        copyLabel="Copy npub"
+                      >
+                        <code className={styles.keyValue} title={npub}>
+                          {abbreviatedPublicKey(pubkey) ?? npub}
+                        </code>
+                      </ProfileCopyField>
+                    )}
                     {knownAgent && verifiedOwner && (
                       <ProfileAgentIdentity
                         key={verifiedOwner}

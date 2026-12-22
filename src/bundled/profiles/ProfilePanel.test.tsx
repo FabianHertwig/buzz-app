@@ -132,7 +132,7 @@ it("updates a mounted profile from the shared name view without replacing its id
       screen.getByRole("img", { name: `${name} avatar, online` }),
     ).toBeTruthy();
     expect(screen.queryByRole("img", { name: /^Presence:/ })).toBeNull();
-    expect(screen.getByText("Online", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
     await user.click(screen.getByRole("tab", { name: "Info" }));
     expect(screen.queryByRole("img", { name: /^Presence:/ })).toBeNull();
     expect(screen.getByText("Online", { exact: true })).toBeVisible();
@@ -1335,11 +1335,8 @@ it("shows historical verification time and issuer, discloses cache, and hides di
       sink?.eose();
     });
     expect(await screen.findByRole("heading", { name: "Alice" })).toBeVisible();
-    expect(screen.getByText(/Name verified by Example.*@alice/)).toBeVisible();
-    expect(screen.getByText("Alice Example")).toBeVisible();
-    expect(
-      screen.getByText("Alice Example").closest("p")?.querySelector("svg"),
-    ).not.toBeNull();
+    expect(screen.queryByText("Alice Example")).toBeNull();
+    expect(screen.queryByText(/Name verified by/)).toBeNull();
     const user = userEvent.setup();
     await user.click(screen.getByRole("tab", { name: "Info" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
@@ -1370,14 +1367,15 @@ it("shows historical verification time and issuer, discloses cache, and hides di
     expect(
       screen.getByRole("region", { name: "Profile details" }),
     ).toHaveFocus();
+    expect(screen.queryByRole("button", { name: "Copy npub" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Identity details" }));
+    expect(screen.getByText("Alice Example")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy npub" })).toBeVisible();
     expect(screen.getByText("Name verified by Example")).toBeVisible();
     expect(screen.getByText(/Last verified/)).toHaveTextContent(/1970/);
     expect(screen.getByText(/current issuer endorsement/)).toBeVisible();
     act(() => live.state({ status: "connecting", routes: [] }));
     expect(await screen.findByText(/Cached verification/)).toBeVisible();
-    expect(
-      screen.getByText("Alice Example").closest("p")?.querySelector("svg"),
-    ).toBeNull();
     expect(screen.getByText(/Cached evidence/)).toBeVisible();
     await act(async () => live.state({ status: "connected", routes: [] }));
     await waitFor(() =>

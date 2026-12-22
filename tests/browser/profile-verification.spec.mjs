@@ -1,6 +1,6 @@
 import { test, expect } from "./source-fixture.mjs";
 
-test("profile verification checkmark follows the verified username when no full name is set", async ({
+test("verified profiles keep the public key available behind identity details", async ({
   page,
 }) => {
   await page.goto("/tests/fixtures/profiles.html?verified-name&no-full-name");
@@ -8,10 +8,13 @@ test("profile verification checkmark follows the verified username when no full 
     .getByRole("button", { name: "View Viewer profile", exact: true })
     .click();
   const panel = page.getByRole("region", { name: "Profile details" });
-  const name = panel.getByText("@viewer", { exact: true });
-  const label = name.locator("..");
-  const issuer = panel.getByText("Name verified by Example", { exact: true });
-  await expect(name).toBeVisible();
-  await expect(label.locator("svg")).toHaveCount(1);
-  await expect(issuer.locator("svg")).toHaveCount(0);
+  const key = panel.getByRole("button", { name: "Copy npub" });
+  const details = panel.getByRole("button", { name: "Identity details" });
+  await expect(details).toBeVisible();
+  await expect(key).toBeHidden();
+  await details.click();
+  await expect(key).toBeVisible();
+  await expect(panel.getByText("Name verified by Example")).toBeVisible();
+  await details.click();
+  await expect(key).toBeHidden();
 });
