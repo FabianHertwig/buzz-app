@@ -2116,7 +2116,8 @@ describe("AgentSessions held work", () => {
 });
 
 it("asks for the variables of the local agent it runs, and none for no agent", async () => {
-  const agent = { pubkey: "a".repeat(64), relay: "wss://relay.test" };
+  const pubkey = "a".repeat(64);
+  const agent = { key: pubkey, pubkey, relay: "wss://relay.test" };
   const fake = fakeSpawn();
   const own = new AgentProcess(fake, fake.serve, undefined, () => agent);
   const none = new AgentProcess(fake, fake.serve);

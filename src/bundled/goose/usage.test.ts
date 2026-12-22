@@ -5,7 +5,8 @@ import { REQUEST_TIMEOUT_MS } from "./goose";
 import { type FakeSession, fakeSpawn } from "./goose-testing";
 import { standalonePrompt } from "./runtime";
 import { GooseHistory, marked } from "./transcript";
-import { readUsage, sessionUsage } from "./usage";
+import { onUsageReport } from "../../features/agents/session-usage";
+import { readUsage, reportReplies, sessionUsage } from "./usage";
 
 const agent = "c".repeat(64);
 const other = "d".repeat(64);
@@ -112,6 +113,44 @@ it("observes each reply's tokens and goose's price", () => {
   // Not a Buzz prompt: the person's own goose session.
   expect(sessionUsage("s", [user("hi"), reply(start, tokens(1, 0, 0))])).toBe(
     undefined,
+  );
+});
+
+it("reports a running reply as its saved session will record it", () => {
+  const reported = vi.fn();
+  const stop = onUsageReport(reported);
+  let tell: Parameters<
+    Parameters<typeof reportReplies>[0]["onNotification"]
+  >[0];
+  reportReplies(
+    {
+      onNotification(listener) {
+        tell = listener;
+        return () => {};
+      },
+      replays: (session) => session === "loading",
+    },
+    agent,
+  );
+  const usage = tokens(100, 900, 50, 0.02);
+  const update = { sessionUpdate: "message_usage", messageId: "m1", usage };
+  // biome-ignore lint/style/noNonNullAssertion: set above
+  tell!("_goose/unstable/session/update", { sessionId: "s", update });
+  // A session it loads tells its saved replies again.
+  // biome-ignore lint/style/noNonNullAssertion: set above
+  tell!("_goose/unstable/session/update", { sessionId: "loading", update });
+  stop();
+  const saved = sessionUsage("s", [
+    user(ask()),
+    { ...reply(start, usage), id: "m1" },
+  ])?.observations[0];
+  expect(reported).toHaveBeenCalledExactlyOnceWith(
+    agent,
+    expect.objectContaining({
+      requestId: "m1",
+      tokens: saved?.tokens,
+      cost: saved?.cost,
+    }),
   );
 });
 

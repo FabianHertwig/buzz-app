@@ -1,7 +1,8 @@
 import { relayOrigin } from "../communities/destination";
 import { createCacheDatabase } from "../relay/cache-idb";
 import { relayPartition } from "../relay/partition";
-import type { Agent, SessionUsage } from "./service";
+import type { AgentKey } from "./membership";
+import type { Agent, SessionUsage, UsageObservation } from "./service";
 
 /** `session` with its revision: a digest of all it reports, so two reads that
  * saw the same usage get the same one. */
@@ -16,6 +17,21 @@ export async function withRevision(
     byte.toString(16).padStart(2, "0"),
   ).join("");
   return { ...session, revision };
+}
+
+type UsageListener = (agent: AgentKey, request: UsageObservation) => void;
+const usageListeners = new Set<UsageListener>();
+/** Tells of a model request as an agent's running harness reports it, before
+ * its type's `usage` can read it. That read is the record: this is only what
+ * to show until then, so a harness may report less here, never more. */
+export function reportUsage(agent: AgentKey, request: UsageObservation) {
+  for (const listener of usageListeners) listener(agent, request);
+}
+export function onUsageReport(listener: UsageListener) {
+  usageListeners.add(listener);
+  return () => {
+    usageListeners.delete(listener);
+  };
 }
 
 type Kept<T> = Readonly<{ inputs: readonly unknown[]; value: Promise<T> }>;

@@ -6,6 +6,7 @@
 // message since the last listing the app made while running, so it pages
 // through goose's history once per start and then about once a day, not on
 // every read.
+import { abortable } from "../../features/agent-harness/acp/agent-sessions";
 import {
   promptMessage,
   promptSections,
@@ -15,10 +16,11 @@ import type {
   UsageObservation,
 } from "../../features/agents/service";
 import {
+  reportUsage,
   type UsageCache,
   withRevision,
 } from "../../features/agents/session-usage";
-import { abortable } from "./sessions";
+import type { GooseProcess } from "./goose";
 import {
   type GooseHistory,
   type GooseSessionRow,
@@ -83,8 +85,64 @@ function buzzStart(messages: readonly Message[]) {
   };
 }
 
-/** A session's model requests. goose counts a reply's cached prompt tokens in
- * its input, and prices the replies it can. */
+/** What goose recorded of a reply's use. It counts a reply's cached prompt
+ * tokens in its input, and prices the replies it can. */
+function spent(usage: Json): Pick<UsageObservation, "tokens" | "cost"> {
+  const prompt = count(usage.inputTokens);
+  const cacheRead = count(usage.cacheReadTokens);
+  const cacheWrite = count(usage.cacheWriteTokens);
+  const output = count(usage.outputTokens);
+  const cost = usage.cost;
+  return {
+    tokens: {
+      // The uncached input is known only with both cache counts; keep the
+      // prompt total when either is absent so models that do not price the
+      // missing count still price every prompt token.
+      ...(prompt !== undefined &&
+      cacheRead !== undefined &&
+      cacheWrite !== undefined
+        ? { input: Math.max(0, prompt - cacheRead - cacheWrite) }
+        : prompt !== undefined
+          ? { prompt }
+          : {}),
+      ...(output !== undefined ? { output } : {}),
+      ...(cacheRead !== undefined ? { cacheRead } : {}),
+      ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+    },
+    ...(typeof cost === "number" && Number.isFinite(cost)
+      ? { cost: { usd: cost, source: str(usage.costSource) || "goose" } }
+      : {}),
+  };
+}
+
+/** Reports the use of each reply `goose` makes for `agent` as it is made. */
+export function reportReplies(
+  goose: Pick<GooseProcess, "onNotification" | "replays">,
+  agent: string,
+) {
+  goose.onNotification((method, params) => {
+    const update = object(params.update);
+    const usage = object(update?.usage);
+    if (
+      method !== "_goose/unstable/session/update" ||
+      update?.sessionUpdate !== "message_usage" ||
+      !usage ||
+      goose.replays(str(params.sessionId))
+    )
+      return;
+    const requestId = str(update.messageId);
+    // Without one, such as a compaction's, no saved reply records it.
+    if (requestId)
+      reportUsage(agent, {
+        requestId,
+        at: Date.now(),
+        model: "goose",
+        ...spent(usage),
+      });
+  });
+}
+
+/** A session's model requests. */
 export function sessionUsage(
   id: string,
   messages: readonly Message[],
@@ -97,11 +155,6 @@ export function sessionUsage(
     const usage = object(message.metadata?.usage);
     if (message.role !== "assistant" || !usage) continue;
     const inference = object(message.metadata?.inference);
-    const prompt = count(usage.inputTokens);
-    const cacheRead = count(usage.cacheReadTokens);
-    const cacheWrite = count(usage.cacheWriteTokens);
-    const output = count(usage.outputTokens);
-    const cost = usage.cost;
     observations.push({
       ...(message.id ? { requestId: message.id } : {}),
       at: message.created * 1000,
@@ -109,24 +162,7 @@ export function sessionUsage(
         str(inference?.requestedModel) ||
         str(inference?.resolvedModel) ||
         "goose",
-      tokens: {
-        // The uncached input is known only with both cache counts; keep the
-        // prompt total when either is absent so models that do not price the
-        // missing count still price every prompt token.
-        ...(prompt !== undefined &&
-        cacheRead !== undefined &&
-        cacheWrite !== undefined
-          ? { input: Math.max(0, prompt - cacheRead - cacheWrite) }
-          : prompt !== undefined
-            ? { prompt }
-            : {}),
-        ...(output !== undefined ? { output } : {}),
-        ...(cacheRead !== undefined ? { cacheRead } : {}),
-        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
-      },
-      ...(typeof cost === "number" && Number.isFinite(cost)
-        ? { cost: { usd: cost, source: str(usage.costSource) || "goose" } }
-        : {}),
+      ...spent(usage),
     });
   }
   return {
