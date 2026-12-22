@@ -933,7 +933,7 @@ it("updates a tool outside the working tail and resumes polling after a late sen
       ),
     );
     const tool = document.querySelector<HTMLDetailsElement>(
-      '[data-entry="item:calls:0"] details',
+      'details[data-entry="item:calls:0"]',
     );
     if (!tool) throw new Error("Missing original tool row");
     expect(tool).toHaveAttribute("data-status", "in_progress");
@@ -995,7 +995,10 @@ it("marks a prior-batch send as posted when its full read returns", async () => 
   const finish = startCompaction();
   try {
     const report = () =>
-      screen.getByText("Sample report", transcriptSummary).closest("summary");
+      screen
+        .getByText("Sample report")
+        .closest("details")
+        ?.querySelector(":scope > summary");
     await vi.waitFor(() => expect(report()).toBeVisible());
     const read = holdNextFileProcess("read");
     try {
@@ -1009,10 +1012,7 @@ it("marks a prior-batch send as posted when its full read returns", async () => 
       read.release();
     }
     await vi.waitFor(() => expect(report()).toHaveTextContent("Posted"));
-    expectTurnStatus(
-      screen.getByText("Sample report", transcriptSummary),
-      "Working",
-    );
+    expectTurnStatus(screen.getByText("Sample report"), "Working");
   } finally {
     vi.useRealTimers();
     await act(finish);
@@ -1257,11 +1257,10 @@ it("retries each focused opening once after Load earlier fails", async () => {
   try {
     rerender(page({ ...focus }));
     await waitFor(() => expect(focus.done).toHaveBeenCalled());
-    expect(
-      screen
-        .getByText("earlier", { selector: "summary span" })
-        .closest("details"),
-    ).toHaveProperty("open", true);
+    expect(screen.getByText("earlier").closest("details")).toHaveProperty(
+      "open",
+      true,
+    );
   } finally {
     Reflect.deleteProperty(Element.prototype, "scrollIntoView");
   }
@@ -1309,9 +1308,8 @@ it("retries a missing transcript on focus and reuses successfully loaded history
   Element.prototype.scrollIntoView = () => {};
   try {
     rerender(page(focus));
-    const row = await screen.findByText("restored", {
-      selector: "summary span",
-    });
+    const row = await screen.findByText("restored");
+    expect(row.closest("details")).toHaveProperty("open", true);
     await waitFor(() => expect(focus.done).toHaveBeenCalled());
     const before = fileReads().length;
     const second = { ...focus, done: vi.fn() };
@@ -1392,9 +1390,7 @@ it.each(["on open", "after preview"])(
         ).toBeNull();
         rerender(page(true));
       }
-      const earlier = await screen.findByText("earlier", {
-        selector: "summary span",
-      });
+      const earlier = await screen.findByText("earlier");
       expect(earlier.closest("details")).toHaveProperty("open", true);
       expect(focus.done).toHaveBeenCalled();
     } finally {

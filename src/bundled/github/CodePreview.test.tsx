@@ -101,6 +101,14 @@ it("shows a range's first lines with their own numbers in a large card, counts t
   expect(await drawnLines(container)).toEqual(
     Array.from({ length: RAIL_LINES }, (_, i) => String(12 + i)),
   );
+  // The code scrolls inside the link, so it opts out of the tab order that
+  // Chromium otherwise gives a scroller.
+  expect(
+    container
+      .querySelector("diffs-container")
+      ?.shadowRoot?.querySelector("code")
+      ?.getAttribute("tabindex"),
+  ).toBe("-1");
   expect(screen.getByText("a.ts:12–30")).toBeTruthy();
   expect(screen.getByText("example-org/sample · main")).toBeTruthy();
   // The lines cut from the card are counted, in the link's own name.

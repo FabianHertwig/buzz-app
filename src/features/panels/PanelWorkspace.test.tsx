@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { StrictMode, useRef, useState } from "react";
+import { memo, StrictMode, useMemo, useRef, useState } from "react";
 import {
   act,
   cleanup,
@@ -14,7 +14,11 @@ import { afterEach, expect, test, vi } from "vitest";
 import closeRequest from "../../../src-tauri/src/close-request.js?raw";
 import switchTabRequest from "../../../src-tauri/src/switch-tab-request.js?raw";
 import { Context } from "@deepseek-ai/cordis";
-import { PanelWorkspace, usePanelTabTitle } from "./PanelWorkspace";
+import {
+  PanelWorkspace,
+  usePanelTabHost,
+  usePanelTabTitle,
+} from "./PanelWorkspace";
 import { PanelsService } from "./service";
 import { PanelSubview } from "./PanelSubview";
 import { PanelDock } from "./PanelDock";
@@ -1222,4 +1226,41 @@ test("native Close from the main conversation leaves focus to a side tab that as
   act(() => expect(requestClose()).toBe("handled"));
   expect(close).toHaveBeenCalledTimes(2);
   expect(composer).toHaveFocus();
+});
+
+test("switching tabs does not re-render a memoized usePanelTabHost caller in a covered tab", async () => {
+  const user = userEvent.setup();
+  let coveredRenders = 0;
+  const CoveredBody = memo(function CoveredBody() {
+    usePanelTabHost();
+    coveredRenders++;
+    return <p>Covered body</p>;
+  });
+
+  function Harness() {
+    const [selected, setSelected] = useState("a");
+    const items = useMemo(
+      () => [
+        { id: "a", label: "Tab A", content: <p>A</p> },
+        { id: "b", label: "Tab B", content: <p>B</p> },
+        { id: "c", label: "Tab C", content: <CoveredBody /> },
+      ],
+      [],
+    );
+    return (
+      <PanelWorkspace
+        focusOnMount={false}
+        items={items}
+        value={selected}
+        select={setSelected}
+      />
+    );
+  }
+
+  render(<Harness />);
+  const initialRenders = coveredRenders;
+  await user.click(screen.getByRole("tab", { name: "Tab B" }));
+  await user.click(screen.getByRole("tab", { name: "Tab A" }));
+  await user.click(screen.getByRole("tab", { name: "Tab B" }));
+  expect(coveredRenders).toBe(initialRenders);
 });
