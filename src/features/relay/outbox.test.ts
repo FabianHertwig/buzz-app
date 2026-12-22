@@ -2030,11 +2030,17 @@ it("fails a send whose hold never settles at its delivery deadline", async () =>
   });
   expect(h.publish).not.toHaveBeenCalled();
 });
-async function restoredHeld() {
+async function restoredHeld(waits: boolean) {
   const storage = memoryStorage();
   const first = setup(storage);
   await first.open();
-  const id = heldSend(first, () => Promise.reject(new Error("Not ready")));
+  const send = waits
+    ? first.outbox.sendHeldWaitingWithReceipt
+    : first.outbox.sendHeldWithReceipt;
+  assert.exists(send);
+  const { id } = send({ kind: 9, content: "held", tags: [["h", "c"]] }, () =>
+    Promise.reject(new Error("Not ready")),
+  );
   await first.signNext();
   await flush();
   expect(first.outbox.snapshot()[0]?.delivery).toBe("failed");
@@ -2047,32 +2053,57 @@ async function restoredHeld() {
   });
   return { id, second };
 }
-it("refuses a plain retry of a held entry restored after reload", async () => {
-  const { id, second } = await restoredHeld();
-  expect(() => second.outbox.retry(id)).toThrow(HELD_RETRY_REFUSED);
-  await flush();
-  expect(second.outbox.snapshot()[0]?.delivery).toBe("failed");
-  expect(second.sign).not.toHaveBeenCalled();
-  expect(second.publish).not.toHaveBeenCalled();
-});
-it("publishes a restored held entry only after the hold its retry passes", async () => {
-  const { id, second } = await restoredHeld();
+it.each([false, true])(
+  "restored held send (waits: %s) needs a new hold on retry",
+  async (waits) => {
+    const { id, second } = await restoredHeld(waits);
+    expect(() => second.outbox.retry(id)).toThrow(HELD_RETRY_REFUSED);
+    await flush();
+    expect(second.outbox.snapshot()[0]?.delivery).toBe("failed");
+    expect(second.sign).not.toHaveBeenCalled();
+    expect(second.publish).not.toHaveBeenCalled();
+
+    let release = () => {};
+    const hold = vi.fn(
+      (_id: string) =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    second.outbox.retry(id, undefined, hold);
+    await flush();
+    expect(hold).toHaveBeenCalledExactlyOnceWith(id);
+    expect(second.publish).not.toHaveBeenCalled();
+    release();
+    await flush();
+    // The retry reuses the saved signed event.
+    expect(second.sign).not.toHaveBeenCalled();
+    expect(second.publications.map(({ event }) => event.id)).toEqual([id]);
+  },
+);
+it("can dismiss a waiting send while its hold is pending", async () => {
+  const storage = memoryStorage();
+  const h = setup(storage);
+  await h.open();
+  assert.exists(h.outbox.sendHeldWaitingWithReceipt);
   let release = () => {};
-  const hold = vi.fn(
-    (_id: string) =>
-      new Promise<void>((resolve) => {
-        release = resolve;
-      }),
+  const hold = () =>
+    new Promise<void>((resolve) => {
+      release = resolve;
+    });
+  const recovery = { key: "report:1", value: "saved" };
+  const { id, persisted } = h.outbox.sendHeldWaitingWithReceipt(
+    { kind: 9, content: "Report ready", tags: [["h", "c"]] },
+    hold,
+    recovery,
   );
-  second.outbox.retry(id, undefined, hold);
-  await flush();
-  expect(hold).toHaveBeenCalledExactlyOnceWith(id);
-  expect(second.publish).not.toHaveBeenCalled();
+  await persisted;
+  await h.signNext();
+  await h.outbox.dismiss(id, recovery);
   release();
   await flush();
-  // The retry reuses the saved signed event.
-  expect(second.sign).not.toHaveBeenCalled();
-  expect(second.publications.map(({ event }) => event.id)).toEqual([id]);
+  expect(h.publish).not.toHaveBeenCalled();
+  expect(await storage.load()).toEqual([]);
 });
 it("restores an entry saved before held sends existed and retries it as before", async () => {
   const event = signed(viewer, {

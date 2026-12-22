@@ -257,8 +257,8 @@ function createHarness(options?: {
       `https://media.example.org/thumb?src=${encodeURIComponent(url)}`,
   });
   owners.push(owner);
-  if (options?.gutterMode !== false) {
-    setThreadTitlePresentation(SCOPE, CHANNEL, "gutter");
+  if (options?.gutterMode === false) {
+    setThreadTitlePresentation(SCOPE, CHANNEL, "rows");
   }
   const initialRows = options?.initialRows ?? [
     makeMessage("seed-1", { createdAt: 1792152000, content: "Earlier chat" }),

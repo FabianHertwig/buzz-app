@@ -183,7 +183,11 @@ import {
   MenuSubmenuTrigger,
 } from "../../shared/design-system/ui/Menu";
 import { useReportMessage } from "./ReportMessageDialog";
-import { messageCopyLink, messageCopyText } from "./message-copy";
+import {
+  messageCopyHtml,
+  messageCopyLink,
+  messageCopyText,
+} from "./message-copy";
 import { avatarMedia, identityPicture } from "../../shared/avatar-source";
 import { useSavedThreadDraft, useThreadDraft } from "./draft-places";
 import { useMissingThreadRoot } from "./missing-thread-roots";
@@ -1239,7 +1243,6 @@ function MessageRowContent({
     : undefined;
   const attachmentList = {
     row,
-    drawn,
     session,
     extensions,
     // A message's images are saved with its channel, so losing the channel
@@ -1453,6 +1456,7 @@ function MessageRowContent({
       viewer={viewer}
       name={name}
       picture={picture}
+      avatarSource={profile?.picture}
       pubkey={row.authorId}
       agent={avatarShape === "squircle"}
       session={session}
@@ -1530,6 +1534,9 @@ function MessageRowContent({
       link={messageCopyLink(row, scope)}
       copyText={() =>
         messageCopyText(row, directory.profiles, directory.agents)
+      }
+      copyHtml={() =>
+        messageCopyHtml(row, directory.profiles, directory.agents)
       }
       toolbarItems={
         <RowActions

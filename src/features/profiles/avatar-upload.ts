@@ -1,6 +1,14 @@
 import { prepareAttachment } from "../messages/prepare-attachment";
+import {
+  cleanPng,
+  cleanWebp,
+  headerDimensions,
+  pngChunks,
+  readGif,
+  webpChunks,
+} from "../messages/image-metadata";
 import { mediaUrl } from "../relay/transport";
-import type { UploadProgress } from "../relay/attachments";
+import { UploadError, type UploadProgress } from "../relay/attachments";
 import { nativeIdentityEnabled } from "../identity/service";
 import { nativeMediaUrl } from "../relay/native";
 import { connectCommunityTransport } from "../communities/connection";
@@ -8,7 +16,19 @@ import {
   communityDestination,
   RelayPolicyError,
 } from "../communities/destination";
-import { avatarSource, legacyEmojiPicture } from "../../shared/avatar-source";
+import {
+  animatedAvatarPicture,
+  avatarSource,
+  legacyEmojiPicture,
+} from "../../shared/avatar-source";
+import {
+  IMAGE_MAX_PIXELS,
+  imageType,
+  mediaByteLimit,
+} from "../relay/attachment-limits";
+import { avatarAnimationFit } from "./avatar-animation";
+
+const malformed = () => new Error("Image container is malformed.");
 
 /** Shared save policy; display-only inherited artwork may still fail validation. */
 export function avatarPictureError(value: string): string | undefined {
@@ -78,6 +98,163 @@ export async function uploadAvatar(
   if (!result.type.startsWith("image/") || !avatarSource(result.url))
     throw new Error("The server did not return an avatar image.");
   return result.url;
+}
+
+type AnimatedAvatarFiles = { poster: File; animation: File };
+
+/** Prepare an animation and the still used in small avatars and reduced motion. */
+export async function readAnimatedAvatarImage(
+  file: File,
+  signal: AbortSignal,
+): Promise<AnimatedAvatarFiles | "still-only" | undefined> {
+  // The bytes decide the type, so a mislabelled animation meets the same
+  // limits as any other.
+  const type = imageType(new Uint8Array(await file.slice(0, 32).arrayBuffer()));
+  if (type !== "image/gif" && type !== "image/webp" && type !== "image/png")
+    return;
+  if (!file.size || file.size > mediaByteLimit(type))
+    throw new UploadError("size");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  signal.throwIfAborted();
+  const gif = type === "image/gif" ? readGif(bytes) : undefined;
+  // One frame is a still, and uploads as one.
+  const frames = gif
+    ? gif.frames
+    : type === "image/png"
+      ? pngFrames(bytes)
+      : webpChunks(bytes).filter(({ kind }) => kind === "ANMF").length;
+  if (frames < 2) return;
+  const clean = gif
+    ? gif.toBlob()
+    : type === "image/png"
+      ? cleanPng(bytes, undefined, true)
+      : cleanWebp(bytes, true);
+  // What's uploaded must pass the check it meets again before it plays. Only
+  // a readable animation over the budget is offered as a still, and only if
+  // its still can be made.
+  const cleaned = new Uint8Array(await clean.arrayBuffer());
+  const fit = avatarAnimationFit(cleaned);
+  if (fit === "malformed") throw malformed();
+  if (fit === "too-large") {
+    assertStillSize(cleaned);
+    return "still-only";
+  }
+  signal.throwIfAborted();
+  const poster = await prepareAvatarStill(clean, signal);
+  return { poster, animation: new File([clean], file.name, { type }) };
+}
+
+/** Save an animated image's default frame as a regular avatar. */
+export async function prepareAvatarStill(
+  source: Blob,
+  signal: AbortSignal,
+): Promise<File> {
+  signal.throwIfAborted();
+  // Checked from the header before decoding, as any image upload is.
+  assertStillSize(new Uint8Array(await source.arrayBuffer()));
+  signal.throwIfAborted();
+  const image = await createImageBitmap(source).catch(() => {
+    throw malformed();
+  });
+  const canvas = document.createElement("canvas");
+  try {
+    signal.throwIfAborted();
+    const scale = Math.min(1, 512 / Math.max(image.width, image.height));
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Could not prepare the avatar preview.");
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const poster = await new Promise<Blob>((resolve, reject) =>
+      canvas.toBlob(
+        (value) =>
+          value
+            ? resolve(value)
+            : reject(new Error("Could not prepare the avatar preview.")),
+        "image/png",
+      ),
+    );
+    signal.throwIfAborted();
+    return new File([poster], "avatar.png", { type: "image/png" });
+  } finally {
+    image.close();
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+/** How many frames an animated PNG holds; 0 for a still one. */
+function pngFrames(bytes: Uint8Array) {
+  const chunks = pngChunks(bytes);
+  return chunks.some(({ kind }) => kind === "acTL")
+    ? chunks.filter(({ kind }) => kind === "fcTL").length
+    : 0;
+}
+
+function assertStillSize(bytes: Uint8Array) {
+  const size = stillSize(bytes);
+  if (!size?.width || !size.height) throw malformed();
+  if (size.width * size.height > IMAGE_MAX_PIXELS)
+    throw new UploadError("dimensions");
+}
+
+/** An image's canvas from its container, including a GIF or WebP frame larger
+ * than it; undefined for a type this can't read. */
+function stillSize(bytes: Uint8Array) {
+  const type = imageType(bytes);
+  if (type === "image/gif") return readGif(bytes);
+  if (type === "image/png") return headerDimensions(type, pngChunks(bytes));
+  if (type !== "image/webp") return undefined;
+  const chunks = webpChunks(bytes);
+  const size = headerDimensions(type, chunks);
+  if (!size) return undefined;
+  for (const { kind, payload } of chunks) {
+    if (kind !== "ANMF" || payload.length < 16) continue;
+    // Each side is 24 bits, less one, at bytes 6 and 9.
+    const frame = new DataView(payload.buffer, payload.byteOffset);
+    size.width = Math.max(
+      size.width,
+      (frame.getUint32(6, true) & 0xffffff) + 1,
+    );
+    size.height = Math.max(size.height, (frame.getUint32(8, true) >>> 8) + 1);
+  }
+  return size;
+}
+
+/** Upload both parts using the existing owner-signed picker upload. */
+export async function uploadAnimatedAvatar(
+  parts: AnimatedAvatarFiles,
+  community: string,
+  signal: AbortSignal,
+  progress?: UploadProgress,
+): Promise<string> {
+  const transport = await connectCommunityTransport(
+    communityDestination(community).id,
+    signal,
+  );
+  if (!transport.uploadAttachment)
+    throw new Error("Image uploads are unavailable on this connection.");
+  const poster = await prepareAttachment(parts.poster, signal, true);
+  // Each upload reports its own bytes, so give each part a fixed share.
+  const share =
+    (start: number, size: number): UploadProgress =>
+    (sent, total) =>
+      progress?.(start + size * Math.min(1, total ? sent / total : 0), 1);
+  const moving = await transport.uploadAttachment(
+    parts.animation,
+    signal,
+    progress && share(0, 0.9),
+  );
+  signal.throwIfAborted();
+  const still = await transport.uploadAttachment(
+    poster,
+    signal,
+    progress && share(0.9, 0.1),
+  );
+  signal.throwIfAborted();
+  if (moving.type !== parts.animation.type || !still.type.startsWith("image/"))
+    throw new Error("The server did not return an animated avatar.");
+  return animatedAvatarPicture(still.url, moving.url);
 }
 
 /** The emoji's longer side as a share of the image: by default the square

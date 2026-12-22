@@ -837,15 +837,13 @@ it.each([false, true])(
     } else {
       expect(screen.queryByRole("menuitem", { name: "Archive" })).toBeNull();
     }
-    expect(
-      await screen.findByText("Thread titles and agent relays"),
-    ).toBeVisible();
+    expect(await screen.findByText("Minimized messages")).toBeVisible();
     const compact = screen.getByRole("menuitemradio", { name: "Compact rows" });
     const gutter = screen.getByRole("menuitemradio", { name: "Gutter marks" });
-    expect(compact).toHaveAttribute("aria-checked", "true");
-    await user.click(gutter);
-    // Stored under PageTabs's scope + primaryChannel.id.
     expect(gutter).toHaveAttribute("aria-checked", "true");
+    await user.click(compact);
+    // Stored under PageTabs's scope + primaryChannel.id.
+    expect(compact).toHaveAttribute("aria-checked", "true");
     // Re-render a fresh workspace with the same scope to confirm persistence.
     cleanup();
     render(
@@ -862,7 +860,7 @@ it.each([false, true])(
       screen.getByRole("button", { name: "Conversation actions" }),
     );
     expect(
-      await screen.findByRole("menuitemradio", { name: "Gutter marks" }),
+      await screen.findByRole("menuitemradio", { name: "Compact rows" }),
     ).toHaveAttribute("aria-checked", "true");
     localStorage.clear();
   },

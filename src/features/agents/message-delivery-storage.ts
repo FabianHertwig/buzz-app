@@ -4,21 +4,52 @@ import type { MessageDeliveryRow } from "./message-delivery";
 type Key = MessageDeliveryRow["key"];
 type DueEntry = { operation: Key };
 type DueIndex = "due" | "address-due";
+type Address = Pick<
+  MessageDeliveryRow["route"],
+  "channel" | "root" | "replyTo"
+>;
+type Registration = { route: Address; expiresAt: number };
 // Plugin collections always use a JSON tuple as their name. Stable clears
 // all artifact metadata for the removed scope, including this host journal.
 const collection = "host:agent-messages";
 const MAX_PENDING = 64;
 const DRAIN_BATCH = 4;
+const MAX_ADDRESS_RECOVERIES = 16;
+const ADDRESS_RECOVERY_MS = 2 * 60_000;
 
 const operationKey = ([scope, ...operation]: Key): [
   string,
   string,
   string[],
 ] => [scope, collection, ["operation", ...operation]];
-const addressKey = (
+const addressKey = (scope: string, { channel, root, replyTo }: Address) => [
+  scope,
+  collection,
+  ["address", channel, root ?? "", replyTo ?? ""],
+];
+const registrationKey = (
   scope: string,
-  { channel, root, replyTo }: MessageDeliveryRow["route"],
-) => [scope, collection, ["address", channel, root ?? "", replyTo ?? ""]];
+  { channel, root, replyTo }: Address,
+) => [
+  scope,
+  collection,
+  ["address-recovery", channel, root ?? "", replyTo ?? ""],
+];
+const registrationRange = (scope: string) =>
+  IDBKeyRange.bound(
+    [scope, collection, ["address-recovery"]],
+    [scope, collection, ["address-recovery", []]],
+  );
+
+function saveAddress(store: IDBObjectStore, scope: string, route: Address) {
+  store.put({
+    scope,
+    collection,
+    key: addressKey(scope, route)[2],
+    value: true,
+  });
+  store.delete(registrationKey(scope, route));
+}
 // Stable can read queued receipts but must not drain messages without proof.
 const dueKey = ({
   key: [, ...operation],
@@ -55,12 +86,7 @@ function saveRow(
     !row.receipt.waitingForAddress &&
     (!previous || previous.receipt.waitingForAddress)
   )
-    store.put({
-      scope,
-      collection,
-      key: addressKey(scope, row.route)[2],
-      value: true,
-    });
+    saveAddress(store, scope, row.route);
 }
 
 function admitPending(
@@ -157,10 +183,86 @@ function messageTransactions(factory: IDBFactory) {
 function agentMessageStorage(factory: IDBFactory) {
   const transaction = messageTransactions(factory);
   return {
-    hasAddress: (scope: string, route: MessageDeliveryRow["route"]) =>
+    hasAddress: (scope: string, route: Address) =>
       transaction<boolean>("readonly", (store, finish) => {
         const request = store.get(addressKey(scope, route));
         request.onsuccess = () => finish(request.result?.value === true);
+      }),
+    registerAddress: (
+      scope: string,
+      route: Address,
+      verified: boolean,
+      current: () => boolean,
+    ) =>
+      transaction<"registered" | "needs-recovery" | "unavailable">(
+        "readwrite",
+        (store, finish) => {
+          if (!current()) return finish("unavailable");
+          if (verified) {
+            saveAddress(store, scope, route);
+            return finish("registered");
+          }
+          const saved = store.get(addressKey(scope, route));
+          saved.onsuccess = () => {
+            if (!current()) return finish("unavailable");
+            if (saved.result?.value === true) return finish("registered");
+            const pending = store.getAll(
+              registrationRange(scope),
+              MAX_ADDRESS_RECOVERIES,
+            );
+            pending.onsuccess = () => {
+              if (!current()) return finish("unavailable");
+              const now = Date.now();
+              const key = registrationKey(scope, route);
+              let count = 0;
+              for (const { value } of pending.result as {
+                value: Registration;
+              }[]) {
+                if (value.expiresAt <= now) {
+                  store.delete(registrationKey(scope, value.route));
+                  continue;
+                }
+                if (factory.cmp(key, registrationKey(scope, value.route)) === 0)
+                  return finish("needs-recovery");
+                count++;
+              }
+              if (count >= MAX_ADDRESS_RECOVERIES) return finish("unavailable");
+              store.put({
+                scope,
+                collection,
+                key: key[2],
+                value: { route, expiresAt: now + ADDRESS_RECOVERY_MS },
+              });
+              finish("needs-recovery");
+            };
+          };
+        },
+      ),
+    addressRecoveries: (scope: string) =>
+      transaction<Registration[]>("readonly", (store, finish) => {
+        const request = store.getAll(
+          registrationRange(scope),
+          MAX_ADDRESS_RECOVERIES,
+        );
+        request.onsuccess = () =>
+          finish(request.result.map(({ value }) => value));
+      }),
+    settleAddressRecovery: (
+      scope: string,
+      { route, expiresAt }: Registration,
+      verified: boolean,
+      current: () => boolean,
+    ) =>
+      transaction<void>("readwrite", (store) => {
+        const key = registrationKey(scope, route);
+        const request = store.get(key);
+        request.onsuccess = () => {
+          if (!current() || request.result?.value?.expiresAt !== expiresAt)
+            return;
+          if (verified && expiresAt > Date.now())
+            saveAddress(store, scope, route);
+          else store.delete(key);
+        };
       }),
     get: (key: Key) =>
       transaction<MessageDeliveryRow | undefined>(
@@ -203,6 +305,14 @@ function agentMessageStorage(factory: IDBFactory) {
   };
 }
 
-let journal: ReturnType<typeof agentMessageStorage> | undefined;
-export const messageJournal = () =>
-  (journal ??= agentMessageStorage(indexedDB));
+type Journal = ReturnType<typeof agentMessageStorage>;
+let journal: Journal | undefined;
+const storage = () => (journal ??= agentMessageStorage(indexedDB));
+export const messageJournal = (): Pick<
+  Journal,
+  "hasAddress" | "get" | "change" | "due"
+> => storage();
+export const messageAddressRegistrations = (): Pick<
+  Journal,
+  "registerAddress" | "addressRecoveries" | "settleAddressRecovery"
+> => storage();

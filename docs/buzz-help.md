@@ -113,7 +113,7 @@ if that desktop app is up and running.
   yourself. Your change is saved as the agent, and Buzz won't save over a
   change the agent made after you opened the memory. `core` can be edited but
   not deleted, and hosted agents' memory stays read-only.
-- **Attention**: lets agents follow things with Interests, watches and timers. A timer repeats on a time interval or at a specific time.
+- **Attention**: lets agents follow things with Interests, watches and timers. A timer repeats on a time interval or at a specific time. After a desktop restart, Buzz can run a reminder that was still waiting to reach its harness. If the timer says **Delivery uncertain**, after a restart or after another copy of Buzz took over the agent, check the conversation. Buzz leaves that occurrence alone. A reminder that can't start is retried, at most 5 minutes apart, until it starts or you cancel its wake; cancelling skips that occurrence, and the next one starts on time.
 - **Huddles**: voice calls in a channel or DM, which your own agents can join.
 - **Workflows**: automations that run in a channel on a message, reaction,
   schedule or webhook.
@@ -263,8 +263,8 @@ if that desktop app is up and running.
   identity. Never paste a private key into a chat.
 - **More communities.** Use **Join a community** in the community picker with an
   invite link or address. To bring people in, use **Invite to community** there
-  or in **Membership**. An invite's expiry can be **Never expires** on relays
-  that support it.
+  or in **Membership**; a channel's **Share access** links there too. An
+  invite's expiry can be **Never expires** on relays that support it.
 - **Phone.** **Settings → Mobile app** signs the phone in with the same account,
   or pairs it with a QR code.
 
@@ -277,10 +277,18 @@ if that desktop app is up and running.
   can be added in place the same way, but people can't. An agent you add sees
   the DM's full history. A DM adds no people, and neither does a Solo chat:
   someone outside it is named but not notified, and the composer says so.
+  To name someone without notifying them, type **@.** and pick them, as in
+  `@.Ada`. The message shows their name but doesn't notify them, unless you
+  also mention them normally. In a one-to-one DM, the other person gets every
+  message anyway, so the picker doesn't offer them.
+  A dashed outline means the person won't be notified, in the draft and in
+  the sent message.
   Mentioning a team mentions each member. Pasted `@handles` become mention chips
   when they exactly match one member's name or verified username. Unknown or
   ambiguous handles, code, links and quotes stay literal. Sending waits for pending
   handles; if one cannot be resolved, that send keeps the draft for you to check.
+  Pasted `@.handles` work the same way but name the person without notifying
+  them, and a copied name that wasn't notified pastes back as `@.Name`.
   Copies from other apps that contain handles inside code, quotes or links may
   keep all handles literal. Use Paste as plain text to keep all pasted handles literal.
 - **Pasted tables.** A table of up to 1,000 cells copied on its own from a web
@@ -314,8 +322,8 @@ if that desktop app is up and running.
   direct reply to show it in the channel as well as in the thread.
   Ask an agent, in a request or a standing instruction, to also send its reply
   to the channel and it can do the same. Agents don't do this on their own.
-- **Thread titles and agent relays.** In a channel or conversation **…**
-  menu, choose **Compact rows** (the default) or **Gutter marks** for
+- **Minimized messages.** In a channel or conversation **…**
+  menu, choose **Gutter marks** (the default) or **Compact rows** for
   title-only thread roots and verified agent relays (including first-level
   thread replies). This choice is local to your device and channel. In **Gutter
   marks**, adjacent titles and relays share one mark with a combined count.
@@ -334,11 +342,12 @@ if that desktop app is up and running.
   show its rows inline, or press Escape to dismiss it. Previews appear while
   Buzz is visible, even when another window has focus. Arrivals settle straight
   into their mark when you scroll up, hide the conversation, or load history.
-  Messages with screenshots or files can also be shown as compact rows; open
-  the thread to view the message and its attachments.
-  Ask an agent, in a request or a standing instruction, to post a message as
-  a compact row and it can send a one-line title this way, or make one of its
-  messages compact or full again. Agents don't do this on their own.
+  Thread titles, including those posted by agents or containing screenshots
+  or files, appear as gutter marks or compact rows according to your choice.
+  Open the thread to see the full message and its attachments.
+  You can ask an agent to post a one-line thread title or switch one of its
+  own messages between a title and a full message. Agents do this only if
+  you explicitly ask in a request or standing instruction.
 - **Message links** open the message in Channels by default. An enabled plugin
   can open a message it recognizes in its own page after Buzz checks access.
   A plugin that asks for them can also open a thread you open from a
@@ -366,13 +375,17 @@ if that desktop app is up and running.
   pasting or dragging them in. Audio files (WAV, MP3, FLAC, M4A and others)
   convert to AAC `.m4a` and play inline; the original file isn't kept.
   Markdown formats as you type. Backspace on an empty last line of a quote
-  makes it a plain line.
+  makes it a plain line. Editing a sent, queued or scheduled message opens it
+  formatted the same way; headings, tables and task lists stay as Markdown.
   **Settings → Appearance → Disable formatting while typing** leaves the
   Markdown as plain characters until you send and hides the formatting toolbar.
   An emoticon typed as its own word, such as `:D`, `;)` or `<3`, becomes its
   emoji when you press Space or Enter. ⌘Z brings back what you typed.
   Emoticons in code and links stay as typed. Turn this off in
   **Settings → Appearance → Convert emoticons to emoji**.
+  In a new message, ⌘A (Ctrl+A) leaves out the agents tagged at its start, so
+  you can clear the text without tagging them again. Backspace then removes
+  them one at a time.
   Clicking the empty space around the message box or its toolbar puts you back
   in it so you can keep typing; ⌘L (Ctrl+L) does the same from anywhere.
 - **Schedule send.** Where the community supports it, the clock button beside
@@ -410,8 +423,11 @@ if that desktop app is up and running.
   A message with several images has **Download all images** in its **More
   message actions (⋯)** menu, which saves each one to Downloads.
 - **Chats** are **Ongoing** or **Temporary**, which archive after a while
-  without messages. The model picker beside Send changes the model for that
-  chat. Sharing a chat with a channel shares its whole history.
+  without messages. A temporary chat's header always shows a clock after its
+  name; hover it to see the time left, rounded down to whole days, hours or
+  minutes. A clock also appears beside it in the sidebar when it's within
+  three days of archiving. The model picker beside Send changes the model for
+  that chat. Sharing a chat with a channel shares its whole history.
   If Buzz chooses an automatic title while you’re renaming the chat in the
   same session, you can still save the name you typed.
 - **Link a PR to a chat.** With the GitHub plugin on, open a PR message's
@@ -426,7 +442,8 @@ if that desktop app is up and running.
 - **Review a PR’s files.** In the GitHub panel’s **Changes** tab, use a file’s
   chevron to collapse or expand it. **Viewed** saves your review progress to
   GitHub and collapses the file. If a push changes the file, it opens for
-  review again.
+  review again. With `gh` signed in, a link to a file or lines in a PR’s diff
+  opens straight to that file on **Changes** and highlights the linked lines.
 - **Channels** are open (anyone can find and join them) or private (invite
   only). To have **New channel** start with Private on, turn on **Start new
   channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
@@ -450,7 +467,8 @@ if that desktop app is up and running.
   Open **Chat settings and draft location** to read the full path.
 - **Activity** collects your mentions, DMs, chat replies and reactions.
   Each conversation shows its latest message and who sent its other unread
-  messages.
+  messages. Right-click one to mark it read or unread, or to follow or
+  unfollow its thread.
   **Mute** on a conversation silences everything but mentions.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply
@@ -543,13 +561,43 @@ if that desktop app is up and running.
 - **Harness** in an agent's settings moves a local agent to another harness
   when you save. Saving stops whatever it is working on, in every community,
   and Buzz asks whether to resume the requests it stopped: **Resume** gives each
-  one to the new harness again in its conversation.
+  one to the new harness again in its conversation. Switching between built-in
+  harnesses (Claude Code, Codex, Goose and Pi) continues to share an agent's own
+  saved environment variables; switching to, from, or between external harness
+  plugins keeps them saved for their previous harness without sharing them with
+  the new harness until you share or clear them in **Environment variables**
+  (switching back restores them).
   If settings change elsewhere while you’re reviewing a switch, choose
   **Reload settings**, then pick the harness again to review the updated preview.
+- **Animated picture**: a built-in animated avatar, or one you add: in an
+  agent's avatar picker choose **Upload image** and pick an animated GIF, WebP
+  or PNG. It plays once, for a few seconds, then fades back to its still: when
+  the agent's details page or Attention opens, when its profile preview opens
+  from a conversation, and in the picker's preview. After that, point at the
+  avatar in details, Attention or the profile preview to play it again. An
+  agent's card plays while you point at it or tab to it. Shared agents play the
+  same way. Avatars beside messages stay still. It keeps its transparent
+  background, and the still stays visible while an animation loads or if it
+  can't load. An uploaded animation can be up to 512 × 512 pixels, 3.5 MB and
+  64 frames at full size (smaller ones can have up to 300 frames); a larger
+  WebP or PNG, or a GIF up to 10 MB, can be used as a still picture. GIF and
+  WebP avatars saved earlier play too, without uploading them again. Turning
+  off **Settings → Appearance → Animate avatars** keeps every avatar still, and
+  so does Reduce motion.
 - **Settings → Agent details → Environment variables** sets variables one local
-  Claude Code, Codex, Goose or Pi agent starts with, such as API keys. They're
-  kept in the OS credential store on this computer, never synced, and values
-  aren't shown again after saving. Protected agents don't get them, and a
+  Claude Code, Codex, Goose, Pi or approved external agent plugin starts with,
+  such as API keys. They're kept in the OS credential store on this computer,
+  never synced, and values aren't shown again after saving. External agent
+  plugins declare `agentEnv` on a process: installs and updates from **Settings**
+  show the grant (along with the names of saved device-wide variables it can
+  receive) for you to review, while a signed managed policy that installs and
+  enables a plugin automatically or an operator's CLI live reload authorizes it
+  under administrator or operator authority. A plugin installed before Buzz
+  disclosed this grant needs an update review in **Settings** (or reinstalling
+  from its install link for a standalone URL install, or an operator's CLI live
+  reload) before the editor and variables turn on, and an approved plugin can
+  read those variables through its spawned process. Protected agents don't get
+  them, and a
   harness's own variables win, except that a saved `ANTHROPIC_API_KEY` wins over
   the shared Claude key. Names that choose a model, provider or endpoint,
   `PATH`, and `BUZZ_*`/`NOSTR_*` are refused. A save applies to agent processes
@@ -558,15 +606,19 @@ if that desktop app is up and running.
   starts them with the saved list. It asks first, and it's refused while the
   agent is answering or in a call. A Codex or Pi agent with its own list runs in
   its own process. Removing the agent from its last community on this computer
-  deletes its list.
+  deletes its list; switching between built-in harnesses continues to share the
+  list, while switching to, from, or between external harness plugins keeps the
+  list saved for its previous harness without sharing it until you explicitly
+  share or clear it here.
 - **Delete** on a hosted agent archives it, then asks its provider to remove
   it. If the provider can't (for example, it's signed in elsewhere) or an
   unfinished setup's provider isn't installed, Delete shows the provider's
   error and offers **Remove from Buzz anyway**. That takes the agent out of
   Buzz only, so its provider may still hold it.
 - **Settings → Agent setup → Environment variables**, below **Harness
-  defaults**, is one list every local agent on this device except custom ACP
-  agents starts with. An
+  defaults**, is one list every local bundled agent (except custom ACP agents)
+  and every approved external agent plugin with `agentEnv` on this device starts
+  with. An
   agent's own list wins over it for a variable with the same name. **Restart
   agents** asks first, then reloads Buzz, which ends calls and turns in
   progress, so every local agent's next message starts it with the saved list.
@@ -754,24 +806,37 @@ workflow being enabled, so turning it on again is a separate choice.
 
 ## Plugins
 
-Open **All plugins** and choose the **Explore plugins** gear beside **Your plugins**
-to browse Core plugins. Each category
-previews up to five plugins. Choose **Show more** to see the full category,
-or use search or alphabetical order to see all matches.
-**Settings → Manage plugins** opens **All**, where you can browse categories,
-turn plugins on or off, and review recommendations. Select **Installed** to
-check for updates, manage local plugins, or add one from Git or a local folder.
-Select a row to open plugin details and local controls.
-When a repository or folder contains multiple plugins, you can select
-several (or choose **Select all**) to review and install them together. Don't assume an
-optional plugin is on. Agents can ask to install or enable one, which you
-approve or decline.
+Open **All plugins** and choose the **Explore plugins** gear beside **Your plugins**.
+**Settings → Manage plugins** and **Profile → Plugins** also open **All**.
+Choose **Installed**, where you can turn plugins off, update them, or add a plugin
+from a Git repository or a local folder. This view shows plugins you added and
+bundled plugins you have on. When a repository or folder contains multiple plugins, you can select
+several (or choose **Select all**) to review and install them together. Agents can ask to install or enable a plugin, which
+you approve or decline.
 
-The Community Marketplace is a bundled plugin, off by default. Turn it on in
-**Manage plugins**, then open it from the top bar to browse open plugins from
-public Git repositories and add one with **Add to Buzz**. It also lists plugins
-members keep in the community's git repositories. It connects only to
-`api.github.com` and `raw.githubusercontent.com`.
+Without a marketplace, **All** lists every bundled plugin directly. Sort by
+category or alphabetically. When a publisher catalog is configured, **All** keeps category shortcuts at the top, followed
+by preview cards grouped by source and then by category.
+Previews skip installed plugins and show each remaining plugin at most once.
+Choose **Explore all** to see the full list, including installed plugins. Core lists put Essentials first unless you
+choose alphabetical order. Search across sources from **All**.
+Groups, search results, and **Installed** show rows with actions for each
+plugin. Sort publisher listings by **Most adopted**, **Alphabetical**, **Newest**,
+or **Recently updated**. Select a card or row to open its details.
+On desktop, a Marketplace listing opens its product page, with the README and
+demos when available. A publisher listing link or artifact install link opens
+the overview over your current view. To share a listing, select the **Copy link**
+icon beside the close button. For Core plugins, the link opens the details
+sheet even when the plugin is off. Opening a link never enables a plugin.
+Choose **Install** to review permissions. Nothing installs until you confirm.
+The confirmation shows setup steps when available. Choose **Close** or
+**View plugin details**. To revisit setup, choose **Review setup steps**
+from the plugin’s actions menu.
+
+Community Marketplace is a separate bundled plugin, off by default. Enable it
+in **All**, then open it from the top bar to browse public plugins and plugins
+in your community’s Git repositories. Choose **Add to Buzz** to review a plugin.
+It connects to `api.github.com` and `raw.githubusercontent.com` for public listings.
 
 The Notes reader is no longer bundled. When it becomes available in the
 Marketplace, install and enable it on desktop to restore **Shared notes**.
@@ -786,14 +851,28 @@ review says whether it pins the plugin to the commit or follows the branch. A
 request that follows the branch installs only while the branch is still at the
 reviewed commit, and it can unpin a pinned plugin, also with unchanged code.
 
-**Installed** shows **Update** as soon as the background check finds a newer version, and the top bar shows an **Update** button for it (one menu when several plugins have updates). Hover the button and choose its **×** to hide it until Buzz restarts or a newer version arrives; it stays in **Installed**. Buzz checks plugins that support updates, whether installed from a folder or Git, at startup and hourly while the app is visible; turn this off per plugin with **Check for updates automatically** in its menu. Saved folders are checked offline too. Opening Settings or returning to the window does not start a separate check. Automatic checks require update support; Git sources also need a network connection. To check a saved folder or Git source yourself, open the plugin’s details and choose **Check for updates**. Choosing **Update** opens a review before installing anything. A new plugin update appears in the top bar at most once per interval: every 2 hours by default, or the choice in **Installed → Top bar update notices**. **Installed** and the profile menu’s **Plugins** list show every available update at any time. Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
+On desktop, the **Installed** tab shows the update count. Plugins with updates
+come first under **Added by you**. **Core** lists
+the bundled plugins you have on. Choose **Check for plugin updates** beside
+**Added by you** to refresh the publisher catalog and check eligible Git and
+folder sources. If a check fails, retry before assuming every plugin is current.
 
-If your desktop plugin catalog offers **Select updates…**, Buzz opens one review
-for supported package updates. Check the ones you want. **Select all** checks
-only those with no new declared access and no change of package URL origin;
-select other eligible updates individually after reviewing the change. Choose
-**Update N plugins** once. Unchecked updates stay pending, and each plugin can
-still be updated on its own.
+Choose **Update** to review a single release. **Select updates…** lets you review
+publisher packages together. **Select all** skips packages that request new
+access or change download origin. Select those individually to include them.
+Select a plugin row to open its details. The **…** menu there includes
+**Review access**, **Delete**, and **Reinstall** for matching publisher
+releases. Review the download before confirming.
+
+**Installed** shows **Update** as soon as the background check finds a newer version, and the top bar shows an **Update** button for it (one menu when several plugins have updates). Hover the button and choose its **×** to hide it until Buzz restarts or a newer version arrives; it stays in **Installed**. Buzz checks plugins that support updates, whether installed from a folder or Git, at startup and hourly while the app is visible; turn this off per plugin with **Check for updates automatically** in its menu. Saved folders are checked offline too. Opening Settings or returning to the window does not start a separate check. Automatic checks require update support; Git sources also need a network connection. To check a saved folder or Git source yourself, open the plugin’s details and choose **Check for updates**. Choosing **Update** opens a review before installing anything.
+
+By default, the top bar shows new plugin update notices at most once every 2
+hours. To change that interval, open **Installed** and choose **…** beside
+**Added by you**, then pick a frequency under **Top bar update notices**.
+Manage plugins and the profile menu’s **Plugins** list show every available
+update at any time.
+
+Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
 
 A plugin runs with the same reach as Buzz itself, with no sandbox. Install
 one only if you trust its author with your account and your computer. An optional
@@ -825,8 +904,7 @@ data folder and build.
 ## Docs
 
 Docs is a bundled plugin for live Markdown documents shared with people and
-agents. It’s off by default. Enable **Docs** in **Settings → Plugins → Manage
-plugins**, then open it from the dock. Auto-save waits until you pause typing.
+agents. It’s off by default. Enable **Docs** in **Plugins → All plugins → Explore plugins**, then open it from the dock. Auto-save waits until you pause typing.
 You can keep editing while a save is in progress. If a save fails, use Retry save.
 Unsaved drafts survive browsing within the connected session and are cleared
 when you restart the app.
@@ -958,6 +1036,14 @@ does an item filed under a label this version doesn't offer; change its label
 from the chip on its row. Saved items are stored encrypted on your relay so only
 you can read them, and sync across your devices.
 
+Under **Completed**, **⋯ → Delete** on a row deletes that item, and **Delete
+all** in the list's heading deletes every one. Each shows **Undo** for 15
+seconds before anything is sent to your relay. Closing that notice sends the
+delete right away; quitting Buzz before then deletes nothing. Once sent, a
+delete is permanent, and your other devices stop showing the item. If one
+fails, its item comes back with **Try again**. Only done and dismissed items
+can be deleted.
+
 ## Smart routing
 
 Smart routing is a bundled plugin, off by default. Turn it on in **Settings →
@@ -1010,6 +1096,7 @@ off or quit Buzz to end access.
 ### Buzz asks for FFmpeg when I upload a file
 
 On macOS or Windows, select **Install** when a video, voice note or audio file needs FFmpeg.
+If FFmpeg can’t start on macOS, select **Repair** to reinstall it with Homebrew and retry the upload.
 For a HEIC photo, select **Install or update** to get FFmpeg 8 or newer.
 Buzz uses Homebrew on macOS and Windows App Installer (winget) on Windows. Approve any system prompt. When installation
 finishes, Buzz retries the selected file automatically.
@@ -1059,6 +1146,9 @@ computer running Buzz, then select **Retry upload**.
   in a conversation that is still loading and on Messages with nothing
   selected, when those can't load. Buzz keeps retrying on its own, and saved
   conversations stay readable meanwhile.
+- **Hidden conversations could not be refreshed**: the community refused to
+  say which conversations you hid. The last list stays in use; choose
+  **Retry** in the line above the message box to ask again.
 - **Refused by a community**: the notice says what to do, such as sign in,
   switch accounts, or ask an admin for access.
 - **Asked to sign in again after a wake or a short outage**: if Buzz couldn't

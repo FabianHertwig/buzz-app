@@ -1260,6 +1260,13 @@
     background: transparent;
   }
 
+  /* A cutout play hides the initials under it, and their fill with them. */
+  .buzz-avatar[data-artwork-surface="transparent"]:has(
+    > img[data-avatar-animation]:not([data-ending])
+  ) {
+    background: transparent;
+  }
+
   /* Matches reply-stack artwork inside its 24px slot and 1.5px ring. */
   .buzz-avatar[data-size="compact"] {
     @apply text-caption;
@@ -1295,7 +1302,7 @@
     border-radius: inherit;
   }
 
-  .buzz-avatar img {
+  .buzz-avatar :is(img, canvas) {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -1304,10 +1311,47 @@
     opacity: 0;
   }
 
-  .buzz-avatar img[data-loaded="true"] {
+  .buzz-avatar :is(img, canvas)[data-loaded="true"] {
     opacity: var(--avatar-artwork-opacity, 1);
     transition: opacity var(--avatar-transition-duration, 0ms)
       var(--easing-state);
+  }
+
+  /* One play of an animated picture, over its still. The play mounts already
+     decoded and the still hides in the same frame, so a transparent animation
+     never shows the still through it; at the end the two crossfade. */
+  .buzz-avatar img[data-avatar-animation] {
+    opacity: var(--avatar-artwork-opacity, 1);
+    transition: opacity var(--duration-settle) var(--easing-enter);
+  }
+
+  .buzz-avatar img[data-avatar-animation][data-ending] {
+    opacity: 0;
+  }
+
+  .buzz-avatar:has(> img[data-avatar-animation]:not([data-ending]))
+    > img[data-loaded="true"]:not([data-avatar-animation]),
+  .buzz-avatar:has(> img[data-avatar-animation]:not([data-ending]))
+    > [data-avatar-fallback] {
+    opacity: 0;
+    transition: none;
+  }
+
+  .buzz-avatar:has(> img[data-avatar-animation][data-ending])
+    > img[data-loaded="true"]:not([data-avatar-animation]),
+  .buzz-avatar:has(> img[data-avatar-animation][data-ending])
+    > [data-avatar-fallback] {
+    transition: opacity var(--duration-settle) var(--easing-enter);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .buzz-avatar img[data-avatar-animation],
+    .buzz-avatar:has(> img[data-avatar-animation][data-ending])
+      > img[data-loaded="true"]:not([data-avatar-animation]),
+    .buzz-avatar:has(> img[data-avatar-animation][data-ending])
+      > [data-avatar-fallback] {
+      transition: none;
+    }
   }
 
   .buzz-avatar-status {

@@ -2,7 +2,7 @@ import { isStableArray, publishStable } from "../../shared/freeze-array.ts";
 import { channelAt } from "../relay/list-index";
 import { checkedHandle } from "./profile-mentions";
 import { useChannelIdentityNames } from "../identity-names/react";
-import { useMemo, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { AtIcon, RobotIcon } from "../../shared/design-system/icons/index";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -93,6 +93,7 @@ export function ProfileMention({
   signed = false,
   reference = false,
   handles,
+  hideAvatar,
   media,
 }: {
   text: string;
@@ -108,7 +109,9 @@ export function ProfileMention({
   viewer: string | undefined;
   resolveName: (pubkey: string, fallback: string) => string;
   onOpen?: ((target: string) => unknown) | undefined;
-  /** Without it the chip keeps its icon. */
+  /** Suppress even inline pictures in text-only previews. */
+  hideAvatar?: boolean;
+  /** Resolves remote avatars. Inline pictures need no media lookup. */
   media?: ((url: string, size: "small") => string | undefined) | undefined;
 }) {
   const key = profileKey(target);
@@ -146,9 +149,10 @@ export function ProfileMention({
               ? (profiles.get(key)?.name ?? shown)
               : shown,
         );
-  const avatar = key
-    ? avatarMedia(profiles.get(key)?.picture, media)
-    : undefined;
+  const avatar =
+    key && !hideAvatar
+      ? avatarMedia(profiles.get(key)?.picture, media)
+      : undefined;
   const Mention = onOpen ? "button" : "span";
   // Selection copy reads the identity and the whole label (selection-copy.ts).
   return (
@@ -156,7 +160,8 @@ export function ProfileMention({
       type={onOpen ? "button" : undefined}
       className={styles.link}
       data-mention-kind={agent ? "agent" : "person"}
-      data-mention-self={key && key === viewer ? "" : undefined}
+      // A name that wasn't notified reads as not notified, you included.
+      data-mention-self={key && key === viewer && !reference ? "" : undefined}
       data-mention-reference={reference ? "" : undefined}
       title={reference ? `${label} wasn't notified` : undefined}
       data-profile-target={target}
@@ -484,6 +489,7 @@ export function ReferenceText({
   scope,
   channelId,
   interactive = true,
+  previewLink,
 }: {
   text: string;
   mentions: readonly string[];
@@ -495,6 +501,7 @@ export function ReferenceText({
   scope?: string | undefined;
   channelId?: string | undefined;
   interactive?: boolean;
+  previewLink?: ((url: string, label: ReactNode) => ReactNode) | undefined;
 }) {
   const resolveName = useChannelIdentityNames(session, channelId);
   const references = messageReferences(
@@ -514,7 +521,7 @@ export function ReferenceText({
       </span>,
     );
     const avatar =
-      reference.kind === "channel"
+      reference.kind === "channel" || previewLink
         ? undefined
         : avatarMedia(
             directory.profiles.get(reference.id)?.picture,
@@ -524,19 +531,26 @@ export function ReferenceText({
       reference.kind === "channel"
         ? reference.label.slice(1)
         : resolveName(reference.id, reference.label.slice(1));
+    const url = `buzz://channel/${encodeURIComponent(reference.id)}`;
     parts.push(
       reference.kind === "channel" ? (
-        <MessageLink
-          key={reference.start}
-          url={`buzz://channel/${encodeURIComponent(reference.id)}`}
-          label={reference.label}
-          registry={extensions?.links}
-          onOpenLink={onOpenLink}
-          session={session}
-          scope={scope}
-          interactive={interactive}
-          channelPrivate={!!reference.private}
-        />
+        previewLink ? (
+          <Fragment key={reference.start}>
+            {previewLink(url, reference.label)}
+          </Fragment>
+        ) : (
+          <MessageLink
+            key={reference.start}
+            url={url}
+            label={reference.label}
+            registry={extensions?.links}
+            onOpenLink={onOpenLink}
+            session={session}
+            scope={scope}
+            interactive={interactive}
+            channelPrivate={!!reference.private}
+          />
+        )
       ) : (
         <span
           key={reference.start}

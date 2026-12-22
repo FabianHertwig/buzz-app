@@ -379,6 +379,31 @@ it("keeps chips beside a repaired wrapped link", () => {
   );
 });
 
+it("draws the message's custom emoji as its conversation does and leaves other shortcodes as text", () => {
+  const body =
+    ":party: https://example.org/pull/1 `:party:` :unknown: and @tomb";
+  const view = render(
+    <PreviewText
+      text={messagePreview(body)}
+      mentions={{
+        content: body,
+        mentions: [tomb],
+        emoji: [{ shortcode: "party", url: "https://example.org/party.png" }],
+      }}
+      session={{ ...session, media: (url: string) => url } as RelaySession}
+      channelId="room"
+    />,
+  );
+  expect(view.getByRole("img", { name: ":party:" })).toHaveAttribute(
+    "src",
+    "https://example.org/party.png",
+  );
+  expect(chips(view.container)).toEqual(["tomb"]);
+  expect(view.container).toHaveTextContent(
+    "https://example.org/pull/1 :party: :unknown: and tomb",
+  );
+});
+
 it("does not prepare a body without signed mentions or channel links", () => {
   vi.mocked(renderedProfileMentionParts).mockClear();
   const body = `**${"x ".repeat(5000)}** @tomb https://example.org/buzz`;

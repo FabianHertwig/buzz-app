@@ -207,8 +207,9 @@ pub struct HostProcess {
     /// bundled plugin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed: Option<ManagedCopy>,
-    /// The process runs a local agent, so it may ask for the environment
-    /// variables local agents start with. Honored only in a bundled plugin.
+    /// The process runs a local agent, so it may ask for the device-wide agent
+    /// environment variables and, for an unprotected local agent of this
+    /// plugin's type, that agent's own variables.
     #[serde(
         default,
         rename = "agentEnv",
@@ -993,7 +994,7 @@ fn bundled_enabled(registry: &Registry, id: &str) -> bool {
             .copied()
             .unwrap_or_else(|| enabled_by_default(id))
 }
-fn is_bundled(id: &str) -> bool {
+pub fn is_bundled(id: &str) -> bool {
     bundled_manifests().iter().any(|manifest| manifest.id == id)
 }
 fn is_reserved(id: &str) -> bool {
@@ -1430,6 +1431,7 @@ fn same_source_listed() -> BTreeSet<String> {
     listed
 }
 type CatalogSlots = BTreeMap<String, (String, Vec<secret_slots::SecretSlot>)>;
+type CatalogAgentEnv = BTreeMap<String, (String, bool)>;
 
 #[derive(Clone)]
 pub struct Manager {
@@ -1452,6 +1454,8 @@ pub struct Manager {
     buzz_version: Option<BuzzVersion>,
     /// Only the current revision per plugin. Never used to authorize a request.
     catalog_slots: std::sync::Arc<std::sync::Mutex<CatalogSlots>>,
+    /// Only the current revision per plugin. Never used to authorize a request.
+    catalog_agent_env: std::sync::Arc<std::sync::Mutex<CatalogAgentEnv>>,
 }
 /// The `(slot, policy)` pairs a manifest's credential slots authorize.
 fn slot_policies(manifest: &Manifest) -> Vec<(String, String)> {
@@ -1499,6 +1503,7 @@ impl Manager {
             forgot: None,
             buzz_version: None,
             catalog_slots: Default::default(),
+            catalog_agent_env: Default::default(),
         })
     }
     /// Refuse to install a plugin, or update, reload or roll one back, when its
@@ -1530,7 +1535,22 @@ impl Manager {
             self.policy_signer.as_deref(),
             catalog,
         );
-        if let managed::Managed::Ready { automatic, .. } = &mut managed {
+        if let managed::Managed::Ready {
+            plugins, automatic, ..
+        } = &mut managed
+        {
+            for entry in plugins.iter_mut() {
+                if entry.state != managed::ManagedState::Current {
+                    continue;
+                }
+                if let Some(installed) = catalog.plugins.iter().find(|plugin| {
+                    plugin.manifest.id == entry.plugin.id && plugin.source == "external"
+                }) {
+                    if self.needs_agent_env_review(installed) {
+                        entry.state = managed::ManagedState::Outdated;
+                    }
+                }
+            }
             *automatic = self.automatic.changes();
         }
         managed
@@ -1791,6 +1811,7 @@ impl Manager {
             if let Some(host) = installed.manifest.host.as_mut() {
                 host.agent_instruction_reads =
                     self.instruction_reads_path(id, &installed.current).exists();
+                self.strip_unreviewed_agent_env(id, &installed.current, host);
             }
         }
         Ok(r)
@@ -1829,6 +1850,78 @@ impl Manager {
             .join("artifacts")
             .join(id)
             .join(format!("{revision}.agent-instruction-reads"))
+    }
+    /// Migration marker for external artifacts whose `host.processes[].agentEnv`
+    /// was written by a Buzz build that discloses it; pre-existing installs lack
+    /// this regular file and have `agentEnv` stripped until reinstalled/reloaded.
+    fn agent_env_path(&self, id: &str, revision: &str) -> PathBuf {
+        self.root
+            .join("artifacts")
+            .join(id)
+            .join(format!("{revision}.agent-env"))
+    }
+    fn has_agent_env_marker(&self, id: &str, revision: &str) -> bool {
+        fs::symlink_metadata(self.agent_env_path(id, revision)).is_ok_and(|meta| meta.is_file())
+    }
+    fn strip_unreviewed_agent_env(&self, id: &str, revision: &str, host: &mut HostGrants) {
+        if !self.has_agent_env_marker(id, revision) {
+            for process in &mut host.processes {
+                process.agent_env = false;
+            }
+        }
+    }
+    /// Whether the hash-verified artifact at `(id, revision)` declares
+    /// `host.processes[].agentEnv`, cached once per content hash so catalog
+    /// polling never re-reads or re-hashes artifacts.
+    fn artifact_declares_agent_env(&self, id: &str, revision: &str) -> bool {
+        if let Ok(cache) = self.catalog_agent_env.lock() {
+            if let Some((saved, declared)) = cache.get(id) {
+                if saved == revision {
+                    return *declared;
+                }
+            }
+        }
+        let Ok(artifact) = self.read_raw_artifact(id, revision) else {
+            return false;
+        };
+        let declared = artifact
+            .manifest
+            .host
+            .is_some_and(|host| host.processes.iter().any(|process| process.agent_env));
+        if let Ok(mut cache) = self.catalog_agent_env.lock() {
+            cache.insert(id.to_owned(), (revision.to_owned(), declared));
+        }
+        declared
+    }
+    /// Whether an installed external plugin's hash-verified artifact declared
+    /// `host.processes[].agentEnv` but lacks the per-revision migration marker,
+    /// so managed entries at the current pin still offer a Settings review even
+    /// after later registry saves persist the stripped grant.
+    fn needs_agent_env_review(&self, installed: &PluginInfo) -> bool {
+        if installed
+            .manifest
+            .host
+            .as_ref()
+            .is_none_or(|host| host.processes.is_empty())
+        {
+            return false;
+        }
+        if self.has_agent_env_marker(&installed.manifest.id, &installed.revision) {
+            return false;
+        }
+        self.artifact_declares_agent_env(&installed.manifest.id, &installed.revision)
+    }
+    /// Writes the per-revision migration marker when an install or reload accepts
+    /// a manifest with `host.processes[].agentEnv`.
+    fn save_agent_env_marker(&self, manifest: &Manifest, revision: &str) -> Result<()> {
+        if manifest
+            .host
+            .as_ref()
+            .is_some_and(|host| host.processes.iter().any(|process| process.agent_env))
+        {
+            atomic_write(&self.agent_env_path(&manifest.id, revision), b"")?;
+        }
+        Ok(())
     }
     fn save_min_buzz_version(&self, manifest: &Manifest, revision: &str) -> Result<()> {
         // An artifact's revision is its hash, so an existing file is already right.
@@ -1874,7 +1967,7 @@ impl Manager {
         self.trust().check(publisher.as_deref(), own_publisher)?;
         Ok(artifact)
     }
-    fn read_artifact(&self, id: &str, revision: &str) -> Result<Artifact> {
+    fn read_raw_artifact(&self, id: &str, revision: &str) -> Result<Artifact> {
         valid_id(id)?;
         valid_hash(revision)?;
         let text = read_limited(&self.artifact_path(id, revision))?;
@@ -1887,6 +1980,13 @@ impl Manager {
         a.manifest.validate()?;
         if a.manifest.id != id {
             return Err("Artifact identity mismatch".into());
+        }
+        Ok(a)
+    }
+    fn read_artifact(&self, id: &str, revision: &str) -> Result<Artifact> {
+        let mut a = self.read_raw_artifact(id, revision)?;
+        if let Some(host) = a.manifest.host.as_mut() {
+            self.strip_unreviewed_agent_env(id, revision, host);
         }
         Ok(a)
     }
@@ -1937,6 +2037,15 @@ impl Manager {
         }
         drop(lock);
         self.catalog_slots
+            .lock()
+            .map_err(err)?
+            .retain(|id, (revision, _)| {
+                registry
+                    .installed
+                    .get(id)
+                    .is_some_and(|p| p.current == *revision)
+            });
+        self.catalog_agent_env
             .lock()
             .map_err(err)?
             .retain(|id, (revision, _)| {
@@ -2116,7 +2225,7 @@ impl Manager {
             manifest.id.clone(),
             Installed {
                 manifest,
-                current: revision,
+                current: revision.clone(),
                 current_signature: release.signature.clone(),
                 current_source: source,
                 previous,
@@ -2130,6 +2239,7 @@ impl Manager {
             },
         );
         self.save(&registry)?;
+        self.save_agent_env_marker(&artifact.manifest, &revision)?;
         committed()?;
         Ok(true)
     }
@@ -2393,7 +2503,7 @@ impl Manager {
             atomic_write(&self.artifact_path(&manifest.id, &revision), &release.bytes)?;
             self.save_min_buzz_version(&manifest, &revision)?;
             plugin.manifest = manifest;
-            plugin.current = revision;
+            plugin.current = revision.clone();
             plugin.current_signature = release.signature;
             plugin.current_source = Some(source);
             plugin.previous = previous;
@@ -2403,6 +2513,7 @@ impl Manager {
             plugin.icon_png_revision = icon_png_revision;
             plugin.icon_jpg_revision = icon_jpg_revision;
             self.save(&registry)?;
+            self.save_agent_env_marker(&artifact.manifest, &revision)?;
         }
         self.catalog()
     }
@@ -3695,6 +3806,13 @@ mod tests {
             artifact_from_text(&manifest.to_string(), "export const x = 1".into()).unwrap(),
             artifact_from_text(&managed.to_string(), "export const x = 1".into()).unwrap()
         );
+        // Retrieval reaches only declared origins; there is no wider grant.
+        let mut public = managed.clone();
+        public["host"]["publicFiles"] = serde_json::json!(true);
+        let error = artifact_from_text(&public.to_string(), "export const x = 1".into())
+            .err()
+            .unwrap();
+        assert!(error.contains("unknown field `publicFiles`"), "{error}");
         managed["host"]["managedFiles"] = serde_json::json!("true");
         assert!(serde_json::from_value::<Manifest>(managed).is_err());
         assert!(!old.host.as_ref().unwrap().public_images);
@@ -4661,6 +4779,429 @@ mod tests {
         reopened.change("disable", "example.page").unwrap();
         reopened.reload("example.page").unwrap();
         assert!(read(&reopened));
+    }
+
+    #[test]
+    fn pre_existing_external_agent_env_stays_disabled_until_affirmatively_reviewed() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        let manifest_text = r#"{"id":"example.harness","name":"Harness","apiVersion":1,"host":{"processes":[{"id":"agent","program":"example-agent","agentEnv":true}]}}"#;
+        fs::write(source.join("manifest.json"), manifest_text).unwrap();
+        sign_source(&source);
+        manager.install(&source).unwrap();
+        manager.change("enable", "example.harness").unwrap();
+
+        let installed = |manager: &Manager| {
+            manager
+                .catalog()
+                .unwrap()
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.manifest.id == "example.harness")
+                .unwrap()
+        };
+        let info = installed(&manager);
+        let revision = info.revision.clone();
+        assert!(info.manifest.host.as_ref().unwrap().processes[0].agent_env);
+        assert!(
+            manager
+                .host_grants("example.harness", &revision)
+                .unwrap()
+                .processes[0]
+                .agent_env
+        );
+
+        // Simulate an install made on an older host that never wrote the migration marker.
+        let marker = manager.agent_env_path("example.harness", &revision);
+        fs::remove_file(&marker).unwrap();
+        let unreviewed = installed(&manager);
+        assert!(!unreviewed.manifest.host.as_ref().unwrap().processes[0].agent_env);
+        assert!(
+            !manager
+                .host_grants("example.harness", &revision)
+                .unwrap()
+                .processes[0]
+                .agent_env
+        );
+
+        // A directory at the marker path (e.g. from a process cwd) must not activate agentEnv.
+        fs::create_dir(&marker).unwrap();
+        assert!(
+            !installed(&manager)
+                .manifest
+                .host
+                .as_ref()
+                .unwrap()
+                .processes[0]
+                .agent_env
+        );
+        assert!(
+            !manager
+                .host_grants("example.harness", &revision)
+                .unwrap()
+                .processes[0]
+                .agent_env
+        );
+        fs::remove_dir(&marker).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = temp.path().join("decoy-marker");
+            fs::write(&target, b"").unwrap();
+            std::os::unix::fs::symlink(&target, &marker).unwrap();
+            assert!(
+                !installed(&manager)
+                    .manifest
+                    .host
+                    .as_ref()
+                    .unwrap()
+                    .processes[0]
+                    .agent_env
+            );
+            assert!(
+                !manager
+                    .host_grants("example.harness", &revision)
+                    .unwrap()
+                    .processes[0]
+                    .agent_env
+            );
+            fs::remove_file(&marker).unwrap();
+        }
+
+        // Silent updates and non-review reloads must refuse until the user reviews agentEnv.
+        let candidate = crate::imports::Candidate {
+            path: ".".into(),
+            manifest: serde_json::from_str(manifest_text).unwrap(),
+            revision: revision.clone(),
+            publisher: unreviewed.publisher.clone(),
+            readme_revision: None,
+            icon_png_revision: None,
+            icon_jpg_revision: None,
+        };
+        assert!(!crate::automatic::keeps_access_and_publisher(
+            &candidate,
+            &unreviewed
+        ));
+        manager.change("disable", "example.harness").unwrap();
+        let err = manager.reload("example.harness").err().unwrap();
+        assert!(err.contains("Host access changed"), "{err}");
+
+        // Re-installing through the review path writes the marker and enables agentEnv.
+        manager.install(&source).unwrap();
+        manager.change("enable", "example.harness").unwrap();
+        let reviewed = installed(&manager);
+        assert!(reviewed.manifest.host.as_ref().unwrap().processes[0].agent_env);
+        assert!(
+            manager
+                .host_grants("example.harness", &revision)
+                .unwrap()
+                .processes[0]
+                .agent_env
+        );
+        assert!(crate::automatic::keeps_access_and_publisher(
+            &candidate, &reviewed
+        ));
+
+        // Reading an unmigrated artifact that fails minBuzzVersion must not write the marker.
+        let gated_dir = temp.path().join("gated-harness");
+        fs::create_dir(&gated_dir).unwrap();
+        fs::write(gated_dir.join("plugin.js"), "export function apply() {}").unwrap();
+        fs::write(
+            gated_dir.join("manifest.json"),
+            r#"{"id":"example.gated","name":"Gated","apiVersion":1,"minBuzzVersion":"1.4.0","host":{"processes":[{"id":"agent","program":"echo","args":["ok"],"agentEnv":true}]}}"#,
+        )
+        .unwrap();
+        sign_source(&gated_dir);
+        let newer = Manager::open(Some(temp.path().into()), "test", false)
+            .unwrap()
+            .with_buzz_version("1.4.0");
+        newer.install(&gated_dir).unwrap();
+        newer.change("enable", "example.gated").unwrap();
+        let gated_rev = newer
+            .catalog()
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|p| p.manifest.id == "example.gated")
+            .unwrap()
+            .revision;
+        let gated_marker = newer.agent_env_path("example.gated", &gated_rev);
+        fs::remove_file(&gated_marker).unwrap();
+        let older = Manager::open(Some(temp.path().into()), "test", false)
+            .unwrap()
+            .with_buzz_version("1.3.0");
+        assert!(older.host_grants("example.gated", &gated_rev).is_err());
+        assert!(!gated_marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_registry_save_does_not_write_agent_env_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        fs::write(
+            source.join("manifest.json"),
+            r#"{"id":"example.harness","name":"Harness","apiVersion":1,"minBuzzVersion":"1.0.0","host":{"processes":[{"id":"agent","program":"example-agent","agentEnv":true}]}}"#,
+        )
+        .unwrap();
+        sign_source(&source);
+
+        manager.install(&source).unwrap();
+        manager.change("enable", "example.harness").unwrap();
+        let revision = manager
+            .catalog()
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.harness")
+            .unwrap()
+            .revision;
+        let root = manager.storage_root().to_path_buf();
+        let artifacts = root.join("artifacts").join("example.harness");
+        let marker = manager.agent_env_path("example.harness", &revision);
+        let min_version = manager.min_buzz_version_path("example.harness", &revision);
+        fs::remove_file(&marker).unwrap();
+        assert!(
+            !manager
+                .host_grants("example.harness", &revision)
+                .unwrap()
+                .processes[0]
+                .agent_env
+        );
+
+        let original_root = fs::metadata(&root).unwrap().permissions();
+        let original_artifacts = fs::metadata(&artifacts).unwrap().permissions();
+
+        for label in ["install", "reload_live"] {
+            if min_version.exists() {
+                fs::remove_file(&min_version).unwrap();
+            }
+            fs::set_permissions(&artifacts, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+            let result = if label == "install" {
+                manager.install(&source)
+            } else {
+                manager.reload_live("example.harness")
+            };
+            fs::set_permissions(&root, original_root.clone()).unwrap();
+            fs::set_permissions(&artifacts, original_artifacts.clone()).unwrap();
+
+            assert!(
+                result.is_err(),
+                "{label} should fail when registry.json cannot be saved"
+            );
+            assert!(
+                min_version.exists(),
+                "{label} should reach artifact writes before registry save fails"
+            );
+            assert!(
+                !marker.exists(),
+                "{label} must not write the agentEnv marker before registry.json saves"
+            );
+            assert!(
+                !manager
+                    .host_grants("example.harness", &revision)
+                    .unwrap()
+                    .processes[0]
+                    .agent_env,
+                "{label} must keep agentEnv disabled on the already-enabled revision"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_url_and_git_pins_without_agent_env_marker_report_outdated_until_reviewed() {
+        use crate::{managed, prepare_artifact, GitSource, InstallSource, UrlSource};
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+
+        let url_src = temp.path().join("url-harness");
+        fs::create_dir(&url_src).unwrap();
+        fs::write(url_src.join("plugin.js"), "export function apply() {}").unwrap();
+        fs::write(
+            url_src.join("manifest.json"),
+            r#"{"id":"example.managed.url","name":"Managed URL","apiVersion":1,"host":{"processes":[{"id":"agent","program":"echo","args":["ok"],"agentEnv":true}]}}"#,
+        )
+        .unwrap();
+        sign_source(&url_src);
+        manager.install(&url_src).unwrap();
+
+        let git_src = temp.path().join("git-harness");
+        fs::create_dir(&git_src).unwrap();
+        fs::write(git_src.join("plugin.js"), "export function apply() {}").unwrap();
+        fs::write(
+            git_src.join("manifest.json"),
+            r#"{"id":"example.managed.git","name":"Managed Git","apiVersion":1,"host":{"processes":[{"id":"agent","program":"echo","args":["ok"],"agentEnv":true}]}}"#,
+        )
+        .unwrap();
+        sign_source(&git_src);
+        manager.install(&git_src).unwrap();
+
+        let plain_src = temp.path().join("plain-harness");
+        fs::create_dir(&plain_src).unwrap();
+        fs::write(plain_src.join("plugin.js"), "export function apply() {}").unwrap();
+        fs::write(
+            plain_src.join("manifest.json"),
+            r#"{"id":"example.managed.plain","name":"Managed Plain","apiVersion":1,"host":{"processes":[{"id":"agent","program":"echo","args":["ok"]}]}}"#,
+        )
+        .unwrap();
+        sign_source(&plain_src);
+        manager.install(&plain_src).unwrap();
+
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let repo = "https://github.com/acme/plugins";
+        let mut registry = manager.read().unwrap();
+        let url_rev = registry.installed["example.managed.url"].current.clone();
+        let git_rev = registry.installed["example.managed.git"].current.clone();
+        let plain_rev = registry.installed["example.managed.plain"].current.clone();
+        registry
+            .installed
+            .get_mut("example.managed.url")
+            .unwrap()
+            .current_source = Some(InstallSource::Url(UrlSource {
+            url: "https://plugins.example/url-harness.zip".into(),
+            sha256: url_rev.clone(),
+        }));
+        registry
+            .installed
+            .get_mut("example.managed.git")
+            .unwrap()
+            .current_source = Some(InstallSource::Git(GitSource {
+            repository: repo.into(),
+            reference: "v1".into(),
+            path: ".".into(),
+            commit: Some(commit.into()),
+        }));
+        registry
+            .installed
+            .get_mut("example.managed.plain")
+            .unwrap()
+            .current_source = Some(InstallSource::Url(UrlSource {
+            url: "https://plugins.example/plain-harness.zip".into(),
+            sha256: plain_rev.clone(),
+        }));
+        manager.save(&registry).unwrap();
+
+        let policy = format!(
+            r#"{{"version":2,"source":"Acme IT","plugins":[
+                {{"id":"example.managed.url","url":"https://plugins.example/url-harness.zip","sha256":"{url_rev}"}},
+                {{"id":"example.managed.git","repository":"{repo}","reference":"v1","commit":"{commit}","path":"."}},
+                {{"id":"example.managed.plain","url":"https://plugins.example/plain-harness.zip","sha256":"{plain_rev}"}}
+            ]}}"#
+        );
+        fs::write(temp.path().join(managed::FILE_NAME), policy).unwrap();
+
+        let states =
+            |manager: &Manager| -> std::collections::HashMap<String, managed::ManagedState> {
+                let catalog = manager.catalog().unwrap();
+                let managed::Managed::Ready { plugins, .. } = manager.managed(&catalog) else {
+                    panic!("expected ready managed policy");
+                };
+                plugins
+                    .into_iter()
+                    .map(|entry| (entry.plugin.id, entry.state))
+                    .collect()
+            };
+
+        // With markers present, all pins are current, including a managed pin with no agentEnv and no marker.
+        assert!(!manager
+            .agent_env_path("example.managed.plain", &plain_rev)
+            .exists());
+        let initial = states(&manager);
+        assert_eq!(
+            initial["example.managed.url"],
+            managed::ManagedState::Current
+        );
+        assert_eq!(
+            initial["example.managed.git"],
+            managed::ManagedState::Current
+        );
+        assert_eq!(
+            initial["example.managed.plain"],
+            managed::ManagedState::Current
+        );
+
+        // Removing the migration markers simulates pre-upgrade installs: both surface as outdated,
+        // even after a subsequent registry save persists the stripped grant, while plain stays current.
+        fs::remove_file(manager.agent_env_path("example.managed.url", &url_rev)).unwrap();
+        fs::remove_file(manager.agent_env_path("example.managed.git", &git_rev)).unwrap();
+        manager.change("enable", "example.managed.url").unwrap();
+        manager.change("disable", "example.managed.url").unwrap();
+        let unreviewed = states(&manager);
+        assert_eq!(
+            unreviewed["example.managed.url"],
+            managed::ManagedState::Outdated
+        );
+        assert_eq!(
+            unreviewed["example.managed.git"],
+            managed::ManagedState::Outdated
+        );
+        assert_eq!(
+            unreviewed["example.managed.plain"],
+            managed::ManagedState::Current
+        );
+        // Once cached per content hash, subsequent polls do not re-read the artifact file.
+        let plain_artifact = manager.artifact_path("example.managed.plain", &plain_rev);
+        let url_artifact = manager.artifact_path("example.managed.url", &url_rev);
+        let plain_bytes = fs::read(&plain_artifact).unwrap();
+        let url_bytes = fs::read(&url_artifact).unwrap();
+        fs::remove_file(&plain_artifact).unwrap();
+        fs::remove_file(&url_artifact).unwrap();
+        let cached = states(&manager);
+        assert_eq!(
+            cached["example.managed.plain"],
+            managed::ManagedState::Current
+        );
+        assert_eq!(
+            cached["example.managed.url"],
+            managed::ManagedState::Outdated
+        );
+        fs::write(&plain_artifact, plain_bytes).unwrap();
+        fs::write(&url_artifact, url_bytes).unwrap();
+
+        // Re-approving via the install path writes the markers, restores agentEnv, and returns both pins to current.
+        let url_source = InstallSource::Url(UrlSource {
+            url: "https://plugins.example/url-harness.zip".into(),
+            sha256: url_rev.clone(),
+        });
+        let git_source = InstallSource::Git(GitSource {
+            repository: repo.into(),
+            reference: "v1".into(),
+            path: ".".into(),
+            commit: Some(commit.into()),
+        });
+        manager
+            .install_artifact(&prepare_artifact(&url_src).unwrap(), Some(url_source))
+            .unwrap();
+        manager
+            .install_artifact(&prepare_artifact(&git_src).unwrap(), Some(git_source))
+            .unwrap();
+        let reviewed = states(&manager);
+        assert_eq!(
+            reviewed["example.managed.url"],
+            managed::ManagedState::Current
+        );
+        assert_eq!(
+            reviewed["example.managed.git"],
+            managed::ManagedState::Current
+        );
+        let catalog = manager.catalog().unwrap();
+        for id in ["example.managed.url", "example.managed.git"] {
+            let plugin = catalog
+                .plugins
+                .iter()
+                .find(|p| p.manifest.id == id)
+                .unwrap();
+            assert!(plugin.manifest.host.as_ref().unwrap().processes[0].agent_env);
+        }
     }
 
     #[test]

@@ -230,6 +230,25 @@ function useLines(
 const when = (createdAt: number) =>
   formatItemTimestamp(createdAt, { withTime: true });
 
+/** Where a preview scrolls for its hit: only as far as the hit's bottom
+ * needs, and no further than the hit's top less its scroll margin, so a hit
+ * taller than the view starts at its own top with the last line of the one
+ * before it above. A hit first in its lines sits just below the heading. */
+function hitScroll(view: HTMLElement) {
+  const hit = view.querySelector<HTMLElement>("[data-hit]");
+  if (!hit?.previousElementSibling) return 0;
+  const rect = hit.getBoundingClientRect();
+  const top =
+    rect.top -
+    view.getBoundingClientRect().top -
+    view.clientTop +
+    view.scrollTop;
+  const pad = Number.parseFloat(getComputedStyle(view).paddingBottom) || 0;
+  const sliver = Number.parseFloat(getComputedStyle(hit).scrollMarginTop) || 0;
+  const reveal = top + rect.height + pad - view.clientHeight;
+  return Math.max(0, Math.min(reveal, top - sliver));
+}
+
 /** A short look at the highlighted row: enough to tell it is the right one
  * without opening it. */
 export function SearchPreview({
@@ -266,26 +285,41 @@ export function SearchPreview({
   const lines = read.lines?.filter(readable);
   const { failed } = read;
   const card = useRef<HTMLDivElement>(null);
-  // Each row's preview opens at its top, then scrolls only as far as the hit
-  // needs: a hit taller than the view starts at its own top, the last line of
-  // the one before it above.
+  // Lines keep settling after they first lay out: chips bind, names and
+  // pictures arrive. While a line rebinds the content is briefly shorter, and
+  // a layout then clamps the scroll without any size change left to observe,
+  // so a scroll the viewer didn't make puts the hit back too. The hit keeps
+  // its place until the viewer scrolls or focuses the preview.
   // biome-ignore lint/correctness/useExhaustiveDependencies: Re-anchor when the row or its lines change.
   useLayoutEffect(() => {
-    const view = card.current?.parentElement;
-    if (!view) return;
-    view.scrollTop = 0;
-    const hit = view.querySelector<HTMLElement>("[data-hit]");
-    // A hit first in its lines already sits just below the heading.
-    if (!hit?.previousElementSibling) return;
-    const box = view.getBoundingClientRect();
-    const rect = hit.getBoundingClientRect();
-    const pad = Number.parseFloat(getComputedStyle(view).paddingBottom) || 0;
-    const sliver =
-      Number.parseFloat(getComputedStyle(hit).scrollMarginTop) || 0;
-    const edge = view.clientTop;
-    const past = rect.bottom + pad + edge - box.bottom;
-    if (past > 0)
-      view.scrollTop = Math.min(past, rect.top - box.top - edge - sliver);
+    const content = card.current;
+    const view = content?.parentElement;
+    if (!content || !view) return;
+    const place = () => {
+      view.scrollTop = hitScroll(view);
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(view);
+    observer.observe(content);
+    view.addEventListener("scroll", place, { passive: true });
+    // Keys release before they scroll, and focus before it scrolls a control
+    // into view.
+    const inputs = [
+      "wheel",
+      "touchstart",
+      "pointerdown",
+      "keydown",
+      "focusin",
+    ] as const;
+    const release = () => {
+      observer.disconnect();
+      view.removeEventListener("scroll", place);
+      for (const input of inputs) view.removeEventListener(input, release);
+    };
+    for (const input of inputs)
+      view.addEventListener(input, release, { passive: true, once: true });
+    return release;
   }, [target && keyOf(target), read.lines, failed]);
   if (!row) return <p className="search-peek-empty">Nothing highlighted</p>;
   const message = target?.kind === "message" ? target : undefined;

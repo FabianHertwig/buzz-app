@@ -1418,7 +1418,9 @@ describe("Markdown inline extensions", () => {
         media: () => "https://media.test/emoji.png",
       });
       expect(html.match(/<button/g)).toHaveLength(3);
-      expect(html.match(/<img/g)).toHaveLength(name === "Agent2" ? 2 : 3);
+      expect(html.match(/data-copy-emoji/g)).toHaveLength(
+        name === "Agent2" ? 2 : 3,
+      );
     },
   );
 
@@ -1428,9 +1430,7 @@ describe("Markdown inline extensions", () => {
       extensions,
       media: () => "https://media.test/emoji.png",
     });
-    expect(html).toContain("<strong><img");
-    expect(html).toContain('src="https://media.test/emoji.png"');
-    expect(html).toContain('alt=":party_parrot:"');
+    expect(html).toMatch(/<strong><[^>]*data-copy-emoji=":party_parrot:"/);
     expect(html).toContain("<mark>PLUGIN</mark>");
     expect(html).toContain('aria-label="View Mic profile"');
   });
@@ -1539,8 +1539,8 @@ describe("Markdown inline extensions", () => {
       ...options,
       media: () => "https://media.test/emoji.png",
     });
-    expect(html).toContain(
-      `class="${styles.text}" data-single-emoji="true"><img`,
+    expect(html).toMatch(
+      /data-single-emoji="true"><[^>]*data-copy-emoji=":party_parrot:"/,
     );
     expect(html).not.toContain("<div");
     expect(render(":party_parrot:", options)).toContain(
@@ -2394,6 +2394,46 @@ it("marks a mention the message named only as a reference, since it notified nob
   });
   expect(copy).toContain("data-mention-kind");
   expect(copy).not.toContain("data-mention-reference");
+  // A profile link is a name, not a recipient: it notified someone only
+  // when the message also tagged them, so it reads as the draft did.
+  const link = `[@Sam](${profileTarget(other)}) can you look`;
+  const linked = render(link, {
+    participantProfiles: profiles,
+    patch: { mentions: [] },
+  });
+  expect(linked).toContain("Sam wasn&#x27;t notified");
+  expect(
+    render(link, {
+      participantProfiles: profiles,
+      patch: { mentions: [other] },
+    }),
+  ).not.toContain("wasn&#x27;t notified");
+  // An edit carries no tags, so the original recipients stay notified.
+  const edited = (mentions: string[]) =>
+    render(link, {
+      participantProfiles: profiles,
+      patch: { mentions, edited: true },
+    });
+  expect(edited([other])).not.toContain("wasn&#x27;t notified");
+  expect(edited([])).toContain("Sam wasn&#x27;t notified");
+});
+
+it("tells the viewer a name of theirs the message didn't tag wasn't notified", () => {
+  const session = { ...createRelaySession(null).session, viewer: smith };
+  const view = renderDom(
+    <MessageMarkdown
+      {...props("@Mic Smith and @Mic", {
+        session,
+        patch: { mentions: [mic], mentionReferences: [smith] },
+      })}
+    />,
+  );
+  expect(
+    view.getByRole("button", { name: "View Mic Smith profile" }),
+  ).toHaveAccessibleDescription("Mic Smith wasn't notified");
+  expect(
+    view.getByRole("button", { name: "View Mic profile" }),
+  ).not.toHaveAccessibleDescription();
 });
 
 it("renders frozen forwarded mention labels without source profiles or notifications", () => {

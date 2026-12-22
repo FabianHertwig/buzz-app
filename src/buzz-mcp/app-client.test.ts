@@ -120,8 +120,12 @@ it.each(["call", "route"])(
       read: vi.fn(),
       memories: async () => ({ entries: [], partial: false }),
       signal: route.signal,
+      normalCompletionReason: "Completed normally",
       ...(scope === "call" ? { callSignal: call.signal } : {}),
     });
+    expect(client.normalCompletionReason).toBe(
+      scope === "call" ? "Completed normally" : undefined,
+    );
     const reason = new Error("Tool stopped");
     (scope === "call" ? call : route).abort(reason);
     expect(() => client.signal?.throwIfAborted()).toThrow(reason);

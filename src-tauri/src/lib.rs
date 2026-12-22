@@ -134,9 +134,9 @@ use relay::{
     relay_direct_message, relay_git_authorization, relay_http, relay_http_cancel, relay_kit_decode,
     relay_kit_prepare, relay_kit_sign, relay_project_git, relay_project_git_cancel,
     relay_publish_read_state, relay_publish_thread_follows, relay_sign, relay_sign_read_state,
-    relay_sign_reminder, relay_sign_sidebar, relay_sign_thread_follows, relay_upload,
-    relay_upload_begin, relay_upload_cancel, relay_upload_chunk, relay_verify_signatures,
-    relay_workflow_runs,
+    relay_sign_reminder, relay_sign_reminder_deletion, relay_sign_sidebar,
+    relay_sign_thread_follows, relay_upload, relay_upload_begin, relay_upload_cancel,
+    relay_upload_chunk, relay_verify_signatures, relay_workflow_runs,
 };
 use relay::{huddle_close, huddle_open, huddle_pcm, huddle_touch, Huddles};
 mod terminal;
@@ -171,7 +171,8 @@ use host_process::{
 };
 use host_request::{
     plugin_host_call_context, plugin_host_post_bytes, plugin_host_read_page, plugin_host_request,
-    plugin_host_request_bytes, plugin_host_upload, plugin_host_upload_bytes_once, HostCalls,
+    plugin_host_request_bytes, plugin_host_retrieve_file, plugin_host_upload,
+    plugin_host_upload_bytes_once, HostCalls,
 };
 use host_secrets::{
     plugin_host_secret_cancel, plugin_host_secret_clear, plugin_host_secret_entry_context,
@@ -934,6 +935,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         relay_sign_sidebar,
         relay_decode_reminders,
         relay_sign_reminder,
+        relay_sign_reminder_deletion,
         relay_agent_resolve,
         relay_agent_log_proof,
         relay_archive,
@@ -976,6 +978,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_import_discard,
         plugin_catalog,
         plugin_managed_refresh,
+        packaged_plugins::plugin_marketplace_catalog,
         plugin_change,
         plugin_reload,
         plugin_module,
@@ -996,6 +999,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_host_read_page,
         plugin_host_upload_bytes_once,
         plugin_host_save_bytes,
+        plugin_host_retrieve_file,
         plugin_host_delete_managed_file,
         plugin_host_upload,
         plugin_host_process_spawn,
@@ -1095,6 +1099,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         agent_state::app_agent_state_entry,
         agent_state::app_agent_take_page_recovery,
         agent_state::app_agent_state_set,
+        agent_state::app_agent_state_set_if,
         decisions::decide,
         speech::speech_connect,
         title_bar_double_click,
@@ -1624,6 +1629,8 @@ pub fn run() {
             if host_secrets::is_entry(window.label()) && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<HostSecrets>().entry_closed(&window.state::<IdentityHost>(), window.label()); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::CloseRequested { .. }) { window.state::<HostSecrets>().retire(buzzodz_plugins::Retire::All); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<HostSecrets>().stop(); }
+            // A file retrieval from the closed page refuses to save.
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<HostCalls>().page_load(); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<pairing::Pairing>().cancel_all(); }
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); relay::cancel_reads(); }
             // The plugin updates its cached geometry here, for its next file save.

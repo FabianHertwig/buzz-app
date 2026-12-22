@@ -23,6 +23,7 @@ pub(super) enum PreparationError {
     Size,
     Capacity,
     Ffmpeg,
+    BrokenFfmpeg,
     Image,
     Video,
     Io,
@@ -35,6 +36,7 @@ impl PreparationError {
             Self::Size => "size",
             Self::Capacity => "capacity",
             Self::Ffmpeg => "ffmpeg",
+            Self::BrokenFfmpeg => "broken_ffmpeg",
             Self::Image => "image",
             Self::Video => "video",
             Self::Io => "io",
@@ -46,7 +48,7 @@ impl PreparationError {
         match self {
             Self::Size => 413,
             Self::Capacity => 429,
-            Self::Ffmpeg => 503,
+            Self::Ffmpeg | Self::BrokenFfmpeg => 503,
             _ => 400,
         }
     }
@@ -385,7 +387,9 @@ async fn prepare_file_with_program(
         Some(program) => program,
         None => {
             selected =
-                crate::ffmpeg_install::program(&crate::host_command::effective_path(), image).await;
+                crate::ffmpeg_install::program(&crate::host_command::effective_path(), image)
+                    .await
+                    .ok_or(PreparationError::BrokenFfmpeg)?;
             &selected
         }
     };

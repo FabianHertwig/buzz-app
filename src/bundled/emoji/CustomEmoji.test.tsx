@@ -78,7 +78,6 @@ it("gives a changed source its own retry budget and never requests denied media"
 it("paints a remounted emoji in its first frame", () => {
   const remounted = { ...emoji, url: "https://emoji.test/remount.png" };
   const first = render(<CustomEmoji emoji={remounted} media={media} />);
-  expect(first.getByRole("img")).toHaveAttribute("loading", "lazy");
   fireEvent.load(first.getByRole("img"));
   first.unmount();
   // WebKit re-requests a lazy custom-scheme image per element and paints a

@@ -422,6 +422,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
                 spawn,
                 readFile,
                 readFilePage: ctx.host.readFilePage?.bind(ctx.host),
+                stat: ctx.host.stat?.bind(ctx.host),
                 usage: usageCache(agent),
               },
               agent,

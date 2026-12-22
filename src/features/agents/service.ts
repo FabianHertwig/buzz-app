@@ -214,6 +214,7 @@ import { npubEncode } from "nostr-tools/nip19";
 import { bytesToHex } from "nostr-tools/utils";
 import {
   createContributions,
+  createReservations,
   type Contribution,
 } from "../../plugins/contributions";
 import { channelTemplates, templateAgents } from "../channel-templates/local";
@@ -241,7 +242,11 @@ import {
   prepareRemoteAgentAuthorization,
   type NipOaAuthorization,
 } from "../host/service";
-import { avatarSource } from "../../shared/avatar-source";
+import {
+  animatedAvatar,
+  animatedAvatarPicture,
+  avatarSource,
+} from "../../shared/avatar-source";
 import { publicKeyLabels } from "../../shared/identity/public-key";
 import {
   eventDto,
@@ -272,7 +277,7 @@ import {
   type MissingFolderFallback,
 } from "./turn-folder-fallback";
 import { INVOCATION_INTENT_VERSION } from "../relay/contracts";
-import { parseSlug, type AttentionObject } from "./attention";
+import { parseSlug, type AttentionObject, type TimerState } from "./attention";
 import type { ClassifierAvailability } from "./attention-objects";
 import { excerpt, mentionFacts, type ClassifierContext } from "./classifier";
 import type { Decisions, DecisionProviderStatus } from "../decisions/service";
@@ -289,6 +294,20 @@ import {
   readArchiveUnchecked,
   readRecords,
   recordKey,
+  sameTimerState,
+  savedTimerMoved,
+  type SaveOnto,
+  type SavedTimer,
+  asSaved,
+  timerSavedIn,
+  keptRecord,
+  runMoved,
+  timerIn,
+  timerMoved,
+  withTimerOnto,
+  StaleWrite,
+  withSavedHistory,
+  withSavedRuns,
   recordText,
   readTeams,
   readUnfinished,
@@ -303,6 +322,7 @@ import {
   withProgress,
   type AgentRecord,
   type AttentionEntry,
+  type AttentionHistory,
   type TimerProgress,
   type Team,
   type Unfinished,
@@ -474,6 +494,8 @@ const PRESENCE_MS = 60_000;
 /** The most agents one presence event names. */
 const PRESENCE_BATCH = 256;
 const EMPTY = Object.freeze({});
+/** Each saved timers object as shown, kept so the snapshot stays stable. */
+const shownTimers = new WeakMap<object, NonNullable<AgentRecord["timers"]>>();
 const blank = (key: AgentKey): AgentRecord => ({
   pubkey: key,
   attention: EMPTY,
@@ -890,6 +912,9 @@ export class AgentsService extends Service implements Agents {
       ...this.executions.inUse(),
     ]),
   ];
+  /** Lets a replaced plugin's open execution sessions finish on the old
+   * revision (runtime.ts `drainReplaced`). */
+  readonly drainExecutions = (id: string) => this.executions.drain(id);
   async bindExecution(
     key: AgentKey,
     binding: Readonly<{ id: string; config?: JsonValue }>,
@@ -975,10 +1000,10 @@ export class AgentsService extends Service implements Agents {
   private sortedAvatarSources: readonly RegisteredAgentAvatarSource[] = [];
   private readonly attentionControls;
   private readonly addedTools;
-  private readonly operationNames = new Set<string>();
+  private readonly operationNames = createReservations();
   private readonly addedInstructions;
   /** Every added tool's name, its plugin active or still starting. */
-  private readonly toolNames = new Set<string>();
+  private readonly toolNames = createReservations();
   private readonly attentionSources;
   private readonly sourceTails = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
@@ -1352,6 +1377,7 @@ export class AgentsService extends Service implements Agents {
         if (identity) this.followType(identity);
         this.notify();
       },
+      timerHandoffsChanged: () => this.update(),
       ready: (key) => this.ready(key),
       reloading: (key) => this.reloading(key),
       // Without a binding there is no discovery left to decide it.
@@ -1578,26 +1604,59 @@ export class AgentsService extends Service implements Agents {
         if (!member) throw new Error("No such agent on this device");
         return this.recordOf(member);
       },
-      change: async (key, apply, checked, revision, removal) => {
-        const record = await this.change(
+      change: (key, apply, checked, revision, removal) =>
+        this.agentChange(key, apply, checked, revision, undefined, removal),
+      changeTimer: (key, slug, apply, current, revision, removal) => {
+        // Without a durable handoff no other copy shares the file, and saves
+        // this copy couldn't make leave it behind, so this copy's record is
+        // saved as it is.
+        if (!this.storage.durableTimerHandoff)
+          return this.agentChange(
+            key,
+            (record) => (current() ? apply(record) : record),
+            undefined,
+            revision,
+            undefined,
+            removal,
+          );
+        // The timer as this copy has it when the change applies, which its
+        // own earlier writes saved.
+        let seen: SavedTimer | undefined;
+        let relay = false;
+        return this.agentChange(
           key,
-          () => {
-            const member = this.liveMember(key);
-            if (!member) throw new Error("No such agent on this device");
-            // In turn, so this is the newest saved record.
-            return apply(this.recordOf(member));
+          (record) => {
+            seen = timerIn(asSaved(record), slug);
+            relay = record.attentionStorage === "relay";
+            return apply(record);
           },
           undefined,
-          "agent",
-          checked,
           revision,
+          // Only this timer is saved onto what another copy may have saved
+          // since; this copy still holding it is checked last. On the relay,
+          // attention is the relay's, so only the run state is compared.
+          (saved, value) => {
+            if (
+              seen?.object &&
+              (relay
+                ? runMoved(timerSavedIn(saved, key, slug).state, seen.state)
+                : timerMoved(saved, key, slug, seen))
+            )
+              return false;
+            if (!current()) return false;
+            return withTimerOnto(saved, key, slug, value) ?? value;
+          },
           removal,
         );
-        if (!record) throw new Error("No such agent on this device");
-        return record;
       },
       changing: (key) => this.changing.has(key),
+      adoptSavedTimer: (key, slug, seen, current) =>
+        this.adoptSavedTimer(key, slug, seen, current),
+      adoptSavedWording: (key, slug) => this.adoptSavedWording(key, slug),
+      ownHandoffSaved: (key, slug, due, next, current) =>
+        this.ownHandoffSaved(key, slug, due, next, current),
       revision: (key, slug) => this.attentionRevision(key, slug),
+      durableTimerHandoff: this.storage.durableTimerHandoff === true,
       timers: (key) => this.timersOf(key),
       progress: (key, ran) => this.progress(key, ran),
       start: async (agent) => {
@@ -2228,8 +2287,14 @@ export class AgentsService extends Service implements Agents {
           this.ownModels.delete(key);
       });
     }
+    const owner = this.ctx.pluginOwner;
+    const { agentEnv: _ignored, ...declared } = type as AgentType<Config> & {
+      agentEnv?: unknown;
+    };
+    const agentEnv = isIssuedOwner(owner) && owner?.agentEnv === true;
     this.contributions.register(this.ctx, {
-      ...type,
+      ...declared,
+      ...(agentEnv && { agentEnv: true as const }),
       ...(skillFolders && { skillFolders }),
       ...(own && {
         models: async (agent: Agent<Config>) => {
@@ -2745,13 +2810,10 @@ export class AgentsService extends Service implements Agents {
       );
     // Reserved from registration, not activation: plugins starting together
     // are not active yet, and the second to take a name must fail.
-    if (this.toolNames.has(tool.name))
+    if (this.toolNames.held(this.ctx, tool.name))
       throw new Error(`Another plugin adds agent tool ${tool.name}`);
     this.addedTools.register(this.ctx, { ...tool, id: tool.name });
-    this.ctx.effect(() => {
-      this.toolNames.add(tool.name);
-      return () => this.toolNames.delete(tool.name);
-    });
+    this.toolNames.reserve(this.ctx, tool.name);
   }
   createToolOperation(id: string): AgentToolProvider {
     const ctx = this.ctx;
@@ -2759,15 +2821,14 @@ export class AgentsService extends Service implements Agents {
     if (!owner || !/^[a-z][a-z0-9_-]{0,63}$/.test(id))
       throw new Error("An installed plugin must name its agent operation");
     const name = `${owner.id}/${id}`;
-    if (this.operationNames.has(name))
+    if (this.operationNames.held(ctx, name))
       throw new Error(`Agent operation already registered: ${name}`);
+    this.operationNames.reserve(ctx, name);
     let active = false;
     ctx.effect(() => {
-      this.operationNames.add(name);
       active = true;
       return () => {
         active = false;
-        this.operationNames.delete(name);
       };
     });
     return createToolOperation(name, (client, context, tool) => {
@@ -3107,22 +3168,43 @@ export class AgentsService extends Service implements Agents {
     void this.queued(key, async () => {
       const record = this.records[key];
       if (!record || record.attention[object.slug] !== object) return;
-      const { output, ...prior } = record.attentionHistory?.[object.slug] ?? {};
-      const kept = recentEntries([...(prior.events ?? []), ...events]);
-      // Entries replace the one string a watch kept before them.
-      const entry = {
-        ...prior,
-        ...(lastWokeAt !== undefined ? { lastWokeAt } : {}),
-        ...(kept.length
-          ? { events: kept }
-          : output !== undefined
-            ? { output }
-            : {}),
+      const added = (history: AttentionHistory | undefined) => {
+        const { output, ...prior } = history ?? {};
+        const kept = recentEntries([...(prior.events ?? []), ...events]);
+        // Entries replace the one string a watch kept before them.
+        return {
+          ...prior,
+          ...(lastWokeAt !== undefined ? { lastWokeAt } : {}),
+          ...(kept.length
+            ? { events: kept }
+            : output !== undefined
+              ? { output }
+              : {}),
+        };
       };
-      await this.commit(key, record, {
-        ...record,
-        attentionHistory: { ...record.attentionHistory, [object.slug]: entry },
-      });
+      // Added to the history and reminders as saved, which another copy
+      // may have changed since.
+      const onto: SaveOnto | undefined = this.storage.durableTimerHandoff
+        ? (text, value) => {
+            const runs = withSavedRuns(text, key, value, () => true) ?? value;
+            if (runs === false) return false;
+            return (
+              withSavedHistory(text, key, runs, object.slug, added) ?? runs
+            );
+          }
+        : undefined;
+      await this.commit(
+        key,
+        record,
+        {
+          ...record,
+          attentionHistory: {
+            ...record.attentionHistory,
+            [object.slug]: added(record.attentionHistory?.[object.slug]),
+          },
+        },
+        onto,
+      );
       this.update();
     }).catch((error) => console.warn("Attention history was not saved", error));
   }
@@ -5252,6 +5334,9 @@ export class AgentsService extends Service implements Agents {
         undefined,
         own.attention || own.watchEnabled ? "owner" : undefined,
         true,
+        undefined,
+        undefined,
+        own.restart,
       );
     const picture =
       change.picture === undefined ? undefined : change.picture || null;
@@ -7248,6 +7333,39 @@ export class AgentsService extends Service implements Agents {
           if (!image?.data) throw new Error("Not an image an agent can show");
           const { url } = await native.upload(joined, image.data, image.type);
           await native.setPicture(joined, url);
+          // The avatar's animation comes too, with one retry for a
+          // transient failure; failing that, it shows still and says so.
+          const animated = animatedAvatar(media);
+          const copyAnimation = async (animation: string) => {
+            const motion = await native.media(source, animation);
+            if (
+              !motion.data ||
+              !["image/png", "image/gif", "image/webp"].includes(motion.type)
+            )
+              throw new Error("Not an animation an agent can show");
+            const moved = await native.upload(joined, motion.data, motion.type);
+            await native.setPicture(
+              joined,
+              animatedAvatarPicture(url, moved.url),
+            );
+          };
+          if (animated)
+            try {
+              // Only a quick failure retries; a stalled relay already took
+              // its full timeout once.
+              const started = performance.now();
+              await copyAnimation(animated.animation).catch(
+                (error: unknown) => {
+                  if (performance.now() - started > 5_000) throw error;
+                  return copyAnimation(animated.animation);
+                },
+              );
+            } catch (error) {
+              console.warn(`Agent ${name} animation was not copied`, error);
+              notes.push(
+                `${name}'s animation didn't come over, so it shows still. Upload its animated avatar again in settings.`,
+              );
+            }
         } catch (error) {
           console.warn(`Agent ${name} picture was not copied`, error);
           notes.push(
@@ -8222,6 +8340,9 @@ export class AgentsService extends Service implements Agents {
     writer?: "agent" | "owner",
     checked?: boolean,
     revision?: Revision,
+    until?: SaveOnto,
+    /** Reminders the change explicitly restarts. */
+    restarted?: readonly string[],
     removal?: RemovalSource,
   ): Promise<AgentRecord | null> {
     // An unreadable record is removed only at the revision shown when the
@@ -8342,13 +8463,16 @@ export class AgentsService extends Service implements Agents {
             }, WRITTEN_MS);
           }
         }
-        await this.commit(key, base, next);
-        if (!onRelay && source && base && next && next !== base)
+        // As saved, which may keep what another copy saved since.
+        const committed = await this.commit(key, base, next, until, restarted);
+        // Only what this change removed and the saved record no longer has.
+        if (!onRelay && source && base && next && committed !== base)
           for (const slug of Object.keys(base.attention))
-            if (!next.attention[slug]) await recordRemoval(slug);
-        saved?.(next);
+            if (!next.attention[slug] && !committed?.attention[slug])
+              await recordRemoval(slug);
+        saved?.(committed);
         this.update();
-        return next;
+        return committed;
       } finally {
         const left = (this.changing.get(key) ?? 1) - 1;
         if (left) this.changing.set(key, left);
@@ -8388,6 +8512,186 @@ export class AgentsService extends Service implements Agents {
       }
     });
   }
+  /** A change the agent's runner makes to its record, applied in turn to
+   * the newest one saved here. */
+  private async agentChange(
+    key: AgentKey,
+    apply: (record: AgentRecord) => AgentRecord | Promise<AgentRecord>,
+    checked?: boolean,
+    revision?: Revision,
+    until?: SaveOnto,
+    removal?: RemovalSource,
+  ) {
+    const record = await this.change(
+      key,
+      () => {
+        const member = this.liveMember(key);
+        if (!member) throw new Error("No such agent on this device");
+        // In turn, so this is the newest saved record.
+        return apply(this.recordOf(member));
+      },
+      undefined,
+      "agent",
+      checked,
+      revision,
+      until,
+      undefined,
+      removal,
+    );
+    if (!record) throw new Error("No such agent on this device");
+    return record;
+  }
+  /** Takes a timer as saved, with its Interest and run state, when another
+   * program changed it from how this one has it, with `seen` as its run
+   * state, as another copy of the app that held the agent does by running,
+   * spending, removing, editing, pausing or rearming it; resolves with
+   * whether it did. Rejects when the saved record can't be read. Only this
+   * program's copy of that timer changes: nothing is written, so that
+   * program's edits stay as saved. */
+  private adoptSavedTimer(
+    key: AgentKey,
+    slug: string,
+    seen: TimerState,
+    current?: () => boolean,
+  ) {
+    return this.queued(key, async () => {
+      const record = this.records[key];
+      const shown = record?.timers?.[slug];
+      if (!record || (shown && !sameTimerState(shown, seen))) return false;
+      const saved = await savedTimerMoved(this.storage, key, slug, {
+        ...timerIn(asSaved(record), slug),
+        state: seen,
+      });
+      // Its turn came after a change to it here, which now decides, or this
+      // program stopped holding the agent while it read.
+      if (!saved || this.records[key] !== record || current?.() === false)
+        return false;
+      // The relay decides attention on the relay; the file adds only the
+      // run state another copy saved.
+      if (record.attentionStorage === "relay") {
+        if (!saved.state || !runMoved(saved.state, seen)) return false;
+        this.records = {
+          ...this.records,
+          [key]: {
+            ...record,
+            timers: { ...record.timers, [slug]: saved.state },
+          },
+        };
+        this.update();
+        return true;
+      }
+      const { [slug]: _object, ...kept } = record.attention;
+      const attention: Record<string, AttentionObject> = kept;
+      const { [slug]: _state, ...timers } = record.timers ?? {};
+      const { object, interest, state } = saved;
+      if (object?.value.type === "timer") {
+        const parent = `interest/${object.value.interest_id}`;
+        delete attention[parent];
+        if (interest) attention[parent] = interest;
+        attention[slug] = object;
+      }
+      this.records = {
+        ...this.records,
+        [key]: {
+          ...record,
+          attention,
+          timers: state ? { ...timers, [slug]: state } : timers,
+        },
+      };
+      this.update();
+      return true;
+    });
+  }
+  /** Takes `next`, a handoff from `due` whose save reported failure, into
+   * this program's record once the file shows exactly it saved and this
+   * program still has `due`, or has taken `next` as saved meanwhile, so the
+   * occurrence is the one handed off, and `current` still holds after the
+   * read; resolves with the record then, or undefined when it isn't. */
+  private ownHandoffSaved(
+    key: AgentKey,
+    slug: string,
+    due: TimerState,
+    next: TimerState,
+    current: () => boolean,
+  ) {
+    return this.queued(key, async () => {
+      const { state } = timerSavedIn(
+        await this.storage.read(recordKey(key)),
+        key,
+        slug,
+      );
+      const record = this.records[key];
+      if (!record || !current()) return undefined;
+      if (
+        !record.attention[slug] ||
+        (runMoved(record.timers?.[slug], due) &&
+          runMoved(record.timers?.[slug], next)) ||
+        // A copy that opened meanwhile may have saved it as uncertain.
+        !state?.delivery ||
+        state.armedAt !== next.armedAt ||
+        state.used !== next.used ||
+        state.nextDue !== next.nextDue
+      )
+        return undefined;
+      const saved = {
+        ...record,
+        timers: { ...record.timers, [slug]: next },
+      };
+      this.records = { ...this.records, [key]: saved };
+      this.update();
+      return saved;
+    });
+  }
+  /** Takes another program's edit to only the timer's prompt or its
+   * Interest's instructions as saved, keeping this program's run state and
+   * everything else; resolves with whether there was one. Nothing is
+   * written. */
+  private adoptSavedWording(key: AgentKey, slug: string) {
+    return this.queued(key, async () => {
+      const record = this.records[key];
+      // The relay decides the wording of attention on the relay.
+      if (!record || record.attentionStorage === "relay") return false;
+      const ours = timerIn(asSaved(record), slug);
+      const saved = timerSavedIn(
+        await this.storage.read(recordKey(key)),
+        key,
+        slug,
+      );
+      if (this.records[key] !== record) return false;
+      const { object, interest } = saved;
+      if (
+        !object ||
+        !ours.object ||
+        saved.state?.armedAt !== ours.state?.armedAt ||
+        saved.state?.used !== ours.state?.used ||
+        saved.state?.nextDue !== ours.state?.nextDue
+      )
+        return false;
+      const without = (
+        value: AttentionObject["value"] | undefined,
+        field: "prompt" | "instructions",
+      ) => {
+        if (!value) return value;
+        const { [field]: _, ...rest } = value as Record<string, unknown>;
+        return JSON.stringify(rest);
+      };
+      const same = (a?: AttentionObject, b?: AttentionObject) =>
+        JSON.stringify(a?.value) === JSON.stringify(b?.value);
+      if (
+        without(object.value, "prompt") !==
+          without(ours.object.value, "prompt") ||
+        without(interest?.value, "instructions") !==
+          without(ours.interest?.value, "instructions") ||
+        (same(object, ours.object) && same(interest, ours.interest))
+      )
+        return false;
+      const attention = { ...record.attention, [slug]: object };
+      if (interest) attention[interest.slug] = interest;
+      this.records = { ...this.records, [key]: { ...record, attention } };
+      this.update();
+      return true;
+    });
+  }
   /** Runs `step` after the agent's earlier changes have settled. */
   private queued<T>(key: AgentKey, step: () => Promise<T>) {
     const run = (this.changes.get(key) ?? Promise.resolve()).then(step);
@@ -8401,27 +8705,111 @@ export class AgentsService extends Service implements Agents {
     });
     return run;
   }
-  /** Saves `next` over `base` in the membership's own key, then keeps it.
-   * Only this key: others may be another program's to change. A record
-   * other than the agent's home record keeps no config, which is the
-   * agent's, never one community's. */
+  /** Saves `next` over `base` in the membership's own key, then keeps it
+   * and returns it as kept. Only this key: others may be another program's
+   * to change. A record other than the agent's home record keeps no config,
+   * which is the agent's, never one community's. */
   private async commit(
     key: AgentKey,
     base: AgentRecord | undefined,
     given: AgentRecord | null,
-  ) {
-    if (given === base) return;
+    until?: SaveOnto,
+    restarted: readonly string[] = [],
+  ): Promise<AgentRecord | null> {
+    if (given === base) return given;
     const next = given && key !== pubkeyOf(key) ? ownRecord(key, given) : given;
-    if (next) await writeRecord(this.storage, next);
-    else {
+    // A change that leaves a reminder and its run state as they were saves
+    // them as saved, as the copy holding the agent may have run, spent or
+    // removed it since.
+    const untouched = (slug: string) =>
+      base?.timers?.[slug] === given?.timers?.[slug] &&
+      base?.attention[slug] === given?.attention[slug];
+    // Refused as another copy moved a reminder it changes on since, it then
+    // shows the record as saved, to be changed again from there.
+    let refused: string | null | undefined;
+    const onto: SaveOnto | undefined =
+      until ??
+      (this.storage.durableTimerHandoff && base && next
+        ? (text, value) => {
+            const runs = withSavedRuns(text, key, value, untouched, {
+              base,
+              restarted,
+            });
+            if (runs === false) refused = text;
+            return runs ?? value;
+          }
+        : undefined);
+    // A change that leaves the record as it was, as a fresh copy of it or a
+    // value that normalizes to the saved one, saves nothing: saved onto the
+    // file, it would only write this copy's older view over another copy's.
+    // A write with its own condition still saves, to recover what it must.
+    const unchanged =
+      !until && !!base && !!next && recordText(next) === recordText(base);
+    // A conditional write may save onto what another copy saved, which
+    // this copy then keeps.
+    if (next && !unchanged)
+      await writeRecord(this.storage, next, onto).catch((error: unknown) => {
+        if (refused !== undefined && error instanceof StaleWrite) {
+          const { [key]: _, ...others } = this.records;
+          const shown = base && keptRecord(refused, key, base);
+          this.records = shown ? { ...others, [key]: shown } : others;
+          this.update();
+        }
+        throw error;
+      });
+    else if (!next) {
       if (this.storage.get(recordKey(key)) !== null)
         await removeRecord(this.storage, key);
       await removeSessionPrompts(this.storage, key);
       await removeStandaloneSessions(this.storage, key);
       await removeAttentionWakes(this.storage, key);
     }
+    // Unwritten, it shows the file as read now.
+    const text =
+      unchanged && onto
+        ? await this.storage.read(recordKey(key)).catch(() => undefined)
+        : this.storage.get(recordKey(key));
+    const saved =
+      next && onto && text !== undefined ? keptRecord(text, key, next) : next;
+    // Attention on the relay stays as the relay has it, not as a copy's
+    // mirror in the file does.
+    const kept =
+      saved && next?.attentionStorage === "relay"
+        ? { ...saved, attention: next.attention }
+        : saved;
     const { [key]: _, ...others } = this.records;
-    this.records = next ? { ...others, [key]: next } : others;
+    this.records = kept ? { ...others, [key]: kept } : others;
+    return kept ?? null;
+  }
+  /** The agent's timers as shown: a handoff no turn here is still running or
+   * settling has an unknown outcome, as it has after a restart (readRecord).
+   * Only the view changes; the saved state stays as it is. */
+  private timersShown(timers: AgentRecord["timers"] = EMPTY) {
+    const runners = runnersOf(this);
+    const unknown = Object.entries(timers).filter(
+      ([, state]) =>
+        state.delivery === "handing-off" && !runners.handoffActive(state),
+    );
+    if (!unknown.length) return timers;
+    // A handoff that stopped settling never starts again, so a shown copy
+    // stays right until another one stops.
+    const prior = shownTimers.get(timers);
+    if (
+      prior &&
+      unknown.every(([slug]) => prior[slug]?.delivery === "uncertain")
+    )
+      return prior;
+    const shown = Object.freeze({
+      ...timers,
+      ...Object.fromEntries(
+        unknown.map(([slug, state]) => [
+          slug,
+          { ...state, delivery: "uncertain" as const },
+        ]),
+      ),
+    });
+    shownTimers.set(timers, shown);
+    return shown;
   }
   /** The agent's timers' run state as its timers go by: saved, with the
    * progress still being saved. */
@@ -8826,7 +9214,7 @@ export class AgentsService extends Service implements Agents {
       ...(executionBinding ? { executionBinding } : {}),
       attention: record.attention,
       skipped: record.skipped ?? EMPTY,
-      timers: record.timers ?? EMPTY,
+      timers: this.timersShown(record.timers),
       ...(record.sourceRuns ? { sourceRuns: record.sourceRuns } : {}),
       attentionHistory: record.attentionHistory,
       attentionEnabled: this.attentionRuns(identity.key, record),
@@ -9819,7 +10207,7 @@ export class AgentsService extends Service implements Agents {
             JSON.stringify(this.executions.read(identity.key)) &&
           prior.attention === record.attention &&
           prior.skipped === (record.skipped ?? EMPTY) &&
-          prior.timers === (record.timers ?? EMPTY) &&
+          prior.timers === this.timersShown(record.timers) &&
           prior.sourceRuns === record.sourceRuns &&
           prior.attentionHistory === record.attentionHistory &&
           prior.attentionEnabled === this.attentionRuns(identity.key, record) &&

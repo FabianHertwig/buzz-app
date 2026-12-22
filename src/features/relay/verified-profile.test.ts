@@ -1882,6 +1882,41 @@ it("asks a rebuilt batch only for changes to the subjects its live predecessor a
   }
 });
 
+it("counts only fresh subjects against a rebuilt batch's full answer", async () => {
+  const h = harness();
+  const active = () => h.subscriptions.filter((item) => !item.stopped);
+  const carol = keypair().pubkey;
+  try {
+    h.directory.ensure([alice.pubkey]);
+    await Promise.resolve();
+    const first = active()[0];
+    assert(first);
+    first.sink.event(projection(10));
+    first.sink.eose();
+    h.wire.live = { since: 700 };
+    h.directory.ensure([bob.pubkey, carol]);
+    await Promise.resolve();
+    const rebuilt = active()[0];
+    assert(rebuilt && rebuilt !== first);
+    expect(rebuilt.fresh).toEqual([bob.pubkey, carol]);
+    // Alice changed after the cursor and Bob has a first profile. Carol's
+    // absence is a real answer only if Alice's event took none of the two
+    // fresh slots.
+    rebuilt.sink.event(projection(701, alice.pubkey, [], "Alice Two"));
+    rebuilt.sink.event(projection(10, bob.pubkey, [], "Bob", "bob"));
+    rebuilt.sink.eose();
+    expect(h.directory.snapshot().get(alice.pubkey)?.displayName).toBe(
+      "Alice Two",
+    );
+    expect(h.directory.snapshot().get(bob.pubkey)?.status).toBe("checked");
+    expect(h.directory.checked()).toEqual(
+      new Set([alice.pubkey, bob.pubkey, carol]),
+    );
+  } finally {
+    h.directory.dispose();
+  }
+});
+
 it("re-requests in full only the new subjects as people arrive, at any size", async () => {
   const key = (n: number) => n.toString(16).padStart(64, "0");
   // Single arrivals, and the group arrivals reviewers found costly at the

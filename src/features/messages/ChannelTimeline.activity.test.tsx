@@ -625,6 +625,7 @@ it("keeps a restored lone relay visible when late owner verification folds it in
 });
 
 it("keeps stopped-turn notices on their request or direct reply when an unrelated cross-chat verified relay arrives", async () => {
+  setThreadTitlePresentation("stopped-relay-check", "c", "rows");
   const viewer = keypair(),
     relay = keypair(),
     nova = keypair();

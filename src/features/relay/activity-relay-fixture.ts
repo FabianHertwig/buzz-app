@@ -81,10 +81,13 @@ export type Sent = Readonly<{ path: string; body: unknown }>;
 
 /** Answers each request with the next scripted answer for its kind (`read`
  * or `write`); a missing answer is a 500. `sent` logs every request. */
-export function scriptedRelay() {
+export function scriptedRelay(
+  options: { carryState?: boolean | undefined } = {},
+) {
   const sent: Sent[] = [];
   const answers = { read: [] as Answer[], write: [] as Answer[] };
   const host: ActivityApiHost = {
+    ...(options.carryState ? { carryState: true } : {}),
     async request(path, body) {
       sent.push({ path, body });
       const answer = answers[body === undefined ? "read" : "write"].shift();

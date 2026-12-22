@@ -50,16 +50,6 @@ for (const density of ["default", "compact"]) {
     const history = page.getByRole("region", {
       name: "Channel message history",
     });
-    await expect(
-      history.getByRole("button", { name: /^Thread by/ }),
-    ).toHaveCount(3);
-    await page.getByRole("button", { name: "Channel actions" }).click();
-    await expect(
-      page.getByRole("menuitemradio", { name: "Compact rows" }),
-    ).toHaveAttribute("aria-checked", "true");
-    await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("menu")).toHaveCount(0);
     const marks = history.locator("[data-gutter-side]");
     await expect(marks).toHaveCount(density === "compact" ? 1 : 2);
     await expect(

@@ -28,6 +28,7 @@ const test = base.extend({
   diagnostics: [false, { scope: "worker" }],
   installOnlyRecommendations: [[], { scope: "worker" }],
   relayPolicy: [undefined, { scope: "worker" }],
+  publisherCatalog: [null, { scope: "worker" }],
   compiledApp: [buildApp, { scope: "worker" }],
   directorySize: [35, { option: true }],
   app: async ({ compiledApp, page, context, directorySize }, use) => {

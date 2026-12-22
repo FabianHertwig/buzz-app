@@ -124,6 +124,7 @@ vi.mock("./MessageComposer", () => ({
 }));
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -1352,6 +1353,7 @@ it("decides the line once a hidden reader is shown, and again for each ordinary 
   expect(h.element.scrollTop).toBe(300);
 });
 it("keeps the day divider above a relayed group that starts a day, open or closed", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness();
   const { reply } = unreadReplies(h);
   const later = row.createdAt + 2 * 86_400;
@@ -1377,6 +1379,7 @@ it("keeps the day divider above a relayed group that starts a day, open or close
   expect(dividers()).toEqual(closed);
 });
 it("a kept line still splits relayed replies while a late navigation decides it again", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness();
   const { reply, unread } = unreadReplies(h);
   const relayed = ["a", "b", "c", "d"].map((name, index) => ({
@@ -1407,6 +1410,7 @@ it("a kept line still splits relayed replies while a late navigation decides it 
   expect(groups()).toHaveLength(2);
 });
 it("an opening's line keeps its place when relayed replies around it fold later", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness(ordinaryNavigation());
   const { reply, unread } = unreadReplies(h);
   const relayed = (verified: boolean) =>
@@ -2747,6 +2751,7 @@ it("never reads a held root in view, and reads it once the oldest reply shows it
 });
 
 it("a closed relayed group at the bottom catches up through its latest reply, same-second ties included", async () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   vi.useFakeTimers();
   const h = messagesHarness();
   // Sent in the same second, so the id breaks the tie as the rows are shown.
@@ -3343,6 +3348,7 @@ it("a retained reader reveals its exact selected message, again for each new req
 });
 
 it("an open relayed group stays open when paging adds an earlier member", async () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness();
   const relayed = ["d", "e", "f"].map((id, index) => ({
     ...row,
@@ -3544,6 +3550,7 @@ it.each([
 });
 
 it("Back to a place inside a folded relayed group reopens that group at it", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const { places, visit } = visitPlaces();
   const relayed = ["d", "e", "f"].map((id, index) => ({
     ...threadReply(id, row.id),
@@ -3571,6 +3578,7 @@ it("Back to a place inside a folded relayed group reopens that group at it", () 
 });
 
 it("Back keeps a restored reply shown when it joins a relayed group later", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const { places, visit } = visitPlaces();
   const relayed = (verified: boolean) =>
     ["d", "e", "f"].map((id, index) => ({
@@ -3668,6 +3676,7 @@ it("Back keeps a restored reply's place when its group opens around it later", (
 });
 
 it("Back shows a reply saved as a tall row that is a group's line by now", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const { places, visit } = visitPlaces();
   const relayed = ["d", "e", "f"].map((id, index) => ({
     ...threadReply(id, row.id),
