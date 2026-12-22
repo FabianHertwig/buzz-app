@@ -17,7 +17,7 @@ import {
   roster,
   threadWindowPage,
 } from "../../features/relay/testing";
-import { ConversationWorkspace } from "./PageTabs";
+import { ConversationWorkspace, PageTabs } from "./PageTabs";
 
 const channelId = "example";
 const origin = "https://relay.example";
@@ -169,6 +169,15 @@ async function setup() {
     />
   );
   return {
+    host,
+    scope,
+    session: owner.session,
+    archive: () =>
+      traffic.receive([
+        metadata(relay, channelId, "Example", 1_700_000_002, [
+          ["archived", "true"],
+        ]),
+      ]),
     oldRoot,
     newRoot,
     relayReply,
@@ -270,3 +279,35 @@ it.each(["same target", "moved target"])(
     expect(screen.queryByText(confirmed.content)).not.toBeInTheDocument();
   },
 );
+
+it("does not request a preview thread archived while the page was away", async () => {
+  const { host, scope, session, archive, oldRoot, pending } = await setup();
+  const target = { channelId, threadId: oldRoot.id };
+  const view = (
+    <PageTabs
+      id="preview"
+      session={session}
+      scope={scope}
+      label="Results"
+      host={host}
+      dismissArchivedPreview
+    >
+      {(open, _close, isOpen) => (
+        <button type="button" onClick={() => open(target)}>
+          {isOpen(target) ? "Open thread" : "Preview thread"}
+        </button>
+      )}
+    </PageTabs>
+  );
+  const page = render(view);
+  act(() => screen.getByRole("button", { name: "Preview thread" }).click());
+  await waitFor(() => expect(pending).toHaveLength(1));
+  page.rerender(null);
+  await act(flush);
+  act(archive);
+  expect(session.channels.get?.(channelId)?.archived).toBe(true);
+  page.rerender(view);
+  await act(flush);
+  expect(screen.getByRole("button", { name: "Preview thread" })).toBeVisible();
+  expect(pending).toHaveLength(1);
+});

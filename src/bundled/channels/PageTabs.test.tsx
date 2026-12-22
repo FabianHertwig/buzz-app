@@ -54,7 +54,6 @@ const panelLinkMessage: ChannelMessage = {
 };
 
 // The tab's own conversation has its mounted suite; this owner places it.
-const readerMounted = vi.fn();
 vi.mock("./ConversationTab", async () => {
   const { LayerReader } = await import("../../features/messages/LayerReader");
   const { ComposerScopeProvider } = await import(
@@ -95,9 +94,6 @@ vi.mock("./ConversationTab", async () => {
       sheet?: import("react").ReactNode;
     }) => (
       <div
-        ref={(node) => {
-          if (node) readerMounted(tab.id);
-        }}
         data-tab={tab.id}
         data-message={tab.messageId}
         data-reveal={tab.revealRequest}
@@ -280,7 +276,7 @@ function fixture(visits?: boolean, previewHistory = false) {
     link = (channelId, rootId) => !!linked?.(channelId, rootId, rootId);
     return null;
   }
-  const view = (
+  render(
     <PageTabs
       id="switchboard"
       session={session}
@@ -315,12 +311,9 @@ function fixture(visits?: boolean, previewHistory = false) {
           </>
         );
       }}
-    </PageTabs>
+    </PageTabs>,
   );
-  const { rerender } = render(view);
   return {
-    leave: () => rerender(null),
-    returnToPage: () => rerender(view),
     showPage() {
       const [showPage] = returns;
       if (!showPage) throw new Error("Missing showPage callback");
@@ -528,19 +521,6 @@ it.each(["archive", "return"])(
     ).toHaveFocus();
   },
 );
-
-it("skips the reader when a preview was archived while the page was away", () => {
-  const page = fixture(false, true);
-  const target = { channelId: "alpha", threadId: "root" };
-  page.open(target);
-  expect(readerMounted).toHaveBeenCalledWith("thread:alpha:root");
-  page.leave();
-  page.archiveAlpha();
-  readerMounted.mockClear();
-  page.returnToPage();
-  expect(readerMounted).not.toHaveBeenCalled();
-  expect(page.isOpen(target)).toBe(false);
-});
 
 it("focuses a new tab opened by the page as a preview is archived", () => {
   const page = fixture(false, true);
