@@ -516,6 +516,37 @@ it("an agents-only audience pill replaces the mention button and never inserts a
   test.library.dispose();
 });
 
+it("counts the agents the composer's faces leave out inside the pill, naming everyone", () => {
+  const test = setup();
+  const recipients = ["c", "d", "e", "f"].map((letter, index) => ({
+    pubkey: letter.repeat(64),
+    name: `Agent ${index + 1}`,
+  }));
+  const view = render(
+    <MentionPicker
+      scope="scope"
+      session={test.session}
+      channelId="parent"
+      disabled={false}
+      audience={{
+        recipients,
+        named: false,
+        overflow: 2,
+        only: vi.fn(),
+        toggle: vi.fn(),
+      }}
+      select={vi.fn(() => true)}
+      focusDraft={vi.fn()}
+    />,
+  );
+  const pill = screen.getByRole("button", {
+    name: "Sending to Agent 1, Agent 2, Agent 3, Agent 4. Change agents",
+  });
+  expect(pill).toHaveTextContent("+2");
+  view.unmount();
+  test.library.dispose();
+});
+
 it("clicking an agent row in the pill menu toggles that agent and keeps the menu open", async () => {
   const test = setup(),
     user = userEvent.setup(),

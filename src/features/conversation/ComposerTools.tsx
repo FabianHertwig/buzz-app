@@ -55,12 +55,24 @@ export const ComposerTools = memo(function ComposerTools({
         ),
     [tools, placement],
   );
+  // Only bundled tools get the faces' overflow count.
+  const { audience } = props;
+  const sharedAudience = useMemo(() => {
+    if (!audience || audience.overflow === undefined) return audience;
+    const { overflow: _overflow, ...rest } = audience;
+    return rest;
+  }, [audience]);
   const render = (tool: Contribution<ComposerTool>) => (
     <ContributionBoundary
       key={contributionKey(tool)}
       fallback={<span role="status">{tool.title} unavailable</span>}
     >
-      <OwnedTool tool={tool} registry={registry} {...props} />
+      <OwnedTool
+        tool={tool}
+        registry={registry}
+        {...props}
+        audience={isBundledContribution(tool) ? audience : sharedAudience}
+      />
     </ContributionBoundary>
   );
   if (!renderLeading) return sorted.map(render);

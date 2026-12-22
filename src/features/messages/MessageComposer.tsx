@@ -5728,7 +5728,12 @@ function Composer({
     disabled: editingDisabled,
     inviteAgents: agentChoices && !editing.target,
     recipients,
-    audience,
+    audience: audience && {
+      ...audience,
+      overflow: severalAddressed
+        ? facesShown - recipientFaces(facesShown, facesFloor)
+        : 0,
+    },
     ...toolCommands,
   };
   const disclosure =

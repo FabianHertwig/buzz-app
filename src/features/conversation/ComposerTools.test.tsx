@@ -117,3 +117,37 @@ it("gives a bundled tool alone the team insert, until the tool goes", () => {
   expect(insert?.(crew, "Crew")).toBe(false);
   expect(insertTeam).toHaveBeenCalledOnce();
 });
+
+it("tells only a bundled tool how many faces are left out", () => {
+  const draw =
+    (id: string) =>
+    ({ audience }: { audience?: { overflow?: number } }) => (
+      <button type="button">
+        {`${id}${audience?.overflow ? ` +${audience.overflow}` : ""}`}
+      </button>
+    );
+  const ours = {
+    ...tool("example.stickers", "Stickers"),
+    component: draw("Stickers"),
+  };
+  bundledContribution(ours);
+  const theirs = {
+    ...tool("example.polls", "Polls"),
+    component: draw("Polls"),
+  };
+  const listed = [ours, theirs];
+  render(
+    <ComposerTools
+      {...props}
+      registry={{ snapshot: () => listed as never, subscribe: () => () => {} }}
+      audience={{
+        recipients: [],
+        named: false,
+        overflow: 2,
+        only: () => {},
+        toggle: () => {},
+      }}
+    />,
+  );
+  expect(names()).toEqual(["Polls", "Stickers +2"]);
+});

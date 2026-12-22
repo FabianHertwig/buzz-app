@@ -46,6 +46,10 @@ export type ComposerToolProps = Readonly<{
         recipients: readonly Readonly<{ pubkey: string; name: string }>[];
         /** True while inline mentions alone decide, as when the draft opens with one, so picks edit them. */
         named: boolean;
+        /** Bundled plugins only: how many of `recipients` the host's faces
+         * leave out, for the tool to count where it opens the full list.
+         * Absent or 0 when every one shows, and for other plugins. */
+        overflow?: number | undefined;
         only(
           recipients: readonly Readonly<{ pubkey: string; name: string }>[],
         ): void;
