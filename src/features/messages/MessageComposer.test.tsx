@@ -24020,6 +24020,10 @@ describe("the card about clearing keeping agents", () => {
     h.user.keyboard("{Control>}a{/Control}{Backspace}");
   const card = () =>
     screen.queryByRole("heading", { name: "Your agents stay tagged" });
+  const switchedBack = async () =>
+    within(
+      await screen.findByRole("region", { name: "Message box updates" }),
+    ).findByText("Your agents stay tagged again.");
 
   it("shows once a clear keeps an agent, and Keep it leaves the new way on", async () => {
     const t = fakeTours();
@@ -24059,7 +24063,7 @@ describe("the card about clearing keeping agents", () => {
     expect(keepAgentsPreference()).toBe(false);
     expect(h.input().value.trim()).toBe("");
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await screen.findByText("Your agents stay tagged again.");
+    await switchedBack();
     expect(keepAgentsPreference()).toBe(true);
     expect(h.input()).toHaveValue("@Honey ");
   });
@@ -24072,7 +24076,7 @@ describe("the card about clearing keeping agents", () => {
     fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
     expect(h.input()).toHaveValue("@Honey new words");
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await screen.findByText("Your agents stay tagged again.");
+    await switchedBack();
     expect(h.input()).toHaveValue("@Honey new words");
   });
 
@@ -24086,7 +24090,7 @@ describe("the card about clearing keeping agents", () => {
       h.commands().insertText("typed since");
     });
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await screen.findByText("Your agents stay tagged again.");
+    await switchedBack();
     expect(h.input().value.replace(/\s+/g, " ")).toBe("@Honey typed since");
   });
 
@@ -24122,7 +24126,7 @@ describe("the card about clearing keeping agents", () => {
 
   const undo = async () => {
     fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
-    await screen.findByText("Your agents stay tagged again.");
+    await switchedBack();
     expect(keepAgentsPreference()).toBe(true);
   };
 

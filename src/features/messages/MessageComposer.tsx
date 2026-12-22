@@ -5472,11 +5472,11 @@ function Composer({
           )}
         {/* Not tied to presentation, so a retained conversation keeps its
             toasts while another is shown. */}
-        {!submission && notice.element ? (
+        {!submission && (
           <div className={toastLine.line} data-composer-toast-line="">
             {notice.element}
           </div>
-        ) : null}
+        )}
         {active &&
           !editing.target &&
           !replacing &&
