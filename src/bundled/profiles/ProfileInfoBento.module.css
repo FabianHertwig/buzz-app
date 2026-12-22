@@ -1,0 +1,101 @@
+.grid {
+  display: flex;
+  flex-direction: column;
+  gap: calc(var(--space-4) + var(--space-3));
+  min-width: 0;
+}
+.tile {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-panel-inset);
+  min-width: 0;
+  width: 100%;
+}
+.icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  flex: none;
+  color: var(--text-secondary);
+}
+.grid h3 {
+  font-size: var(--text-lg, 1.125rem);
+}
+
+.content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-half);
+  min-width: 0;
+  flex: 1;
+}
+.label {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  color: var(--text-primary);
+}
+.value {
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.copyTile {
+  border-radius: calc(var(--radius-row) / 2);
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+}
+.copyAction {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.aboutFacts > * + * {
+  position: relative;
+}
+.aboutFacts > * + *::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  border-top: 1px solid var(--border-standard);
+  pointer-events: none;
+}
+.aboutFacts .tile {
+  padding-inline: 0;
+  padding-block: calc(var(--space-panel-inset) - var(--space-half));
+  column-gap: calc(var(--space-4) - var(--space-half));
+}
+.aboutFacts .icon {
+  justify-items: start;
+}
+.aboutFacts .copyTile {
+  column-gap: var(--space-2);
+}
+.aboutFacts .copyAction {
+  margin-inline-start: auto;
+}
+.aboutFacts .copyTile .icon {
+  margin-inline-end: var(--space-1h);
+}
+.aboutFacts .label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.aboutFacts .value {
+  color: var(--text-primary);
+}
+
+.copyTile:not(:hover, :focus-visible) .copyAction[data-idle] {
+  visibility: hidden;
+}
+
+:where(:not(p)) + .aboutFacts > :first-child:is(.tile),
+:where(:not(p)) + .aboutFacts > :first-child > .tile {
+  padding-block-start: 0;
+}

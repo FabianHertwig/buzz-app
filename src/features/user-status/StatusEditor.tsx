@@ -4,7 +4,10 @@ import {
   statusDuration,
 } from "./status-duration";
 import { useEffect, useId, useRef, useState, type RefObject } from "react";
-import { EmojiPicker } from "../../bundled/emoji/EmojiPicker";
+import {
+  EmojiPicker,
+  preloadEmojiPicker,
+} from "../../bundled/emoji/EmojiPicker";
 import { SmileyIcon } from "../../shared/design-system/icons";
 import { Input } from "../../shared/design-system/ui/Input";
 import { FieldButton } from "../../shared/design-system/ui/FieldButton";
@@ -240,6 +243,8 @@ export function StatusEditor({
                   aria-expanded={pickerOpen}
                   aria-haspopup="dialog"
                   aria-controls={pickerOpen ? pickerId : undefined}
+                  onPointerEnter={preloadEmojiPicker}
+                  onFocus={preloadEmojiPicker}
                   onClick={() => {
                     void session.emoji.ensure();
                     setPickerOpen(true);

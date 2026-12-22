@@ -3,7 +3,7 @@ import {
   type ActivityRow,
   type ActivityTarget,
 } from "./activity-api";
-import { cachedByteSize } from "./budget";
+import { cachedByteSize, listByteSize } from "./budget";
 import { channelRowChannel, channelRowKind, viewerMember } from "./membership";
 import type { ProfileQueries } from "./profile-directory";
 import { workflowOwner } from "./workflow-attribution";
@@ -34,6 +34,7 @@ import type { ReadJournal } from "./read-state-storage";
 import { markMessage } from "./read-state-retention";
 import { LIVE_RESUME_LAG } from "./live";
 import type { Priority, RelayReader } from "./reader";
+import { eventVisibility } from "./event-access";
 import { foldMessages, deletionApplies, messageAuthor } from "./fold";
 import { reactionTarget } from "./reaction-target";
 import { compareIds, eventMs } from "./message-order";
@@ -55,7 +56,12 @@ import {
 } from "./quiet-agents";
 
 /** One active member channel evaluated by `unread.planCarryover`. */
-export type CarryoverChannel = Readonly<{ id: string; dm: boolean }>;
+export type CarryoverChannel = Readonly<{
+  id: string;
+  dm: boolean;
+  /** A Solo chat started here that the relay has not confirmed yet. */
+  pending?: true;
+}>;
 
 /** Engine-owned carryover plan result:
  * - `wait`: passive wait for engine signals (`subscribeEvidence`, roster, sync)
@@ -419,6 +425,8 @@ const REPAIR_OVERLAP = LIVE_RESUME_LAG;
 const REPAIR_LIMIT = 500;
 const MESSAGES_LIMIT = 200;
 const MESSAGES_MAX = 500;
+const DELETION_EVENTS = 1024;
+const DELETION_BYTES = 1024 * 1024;
 /** Retained evidence bounds. A full window drops its oldest rows down to the
  * low-water marks, so eviction runs once per quarter-window of arrivals. */
 const EVIDENCE_EVENTS = 4096;
@@ -456,9 +464,11 @@ const rowPreviewMentions = (row: ChannelMessage): PreviewMentions => ({
   ...(row.mentionReferences && !row.diff
     ? { mentionReferences: row.mentionReferences }
     : {}),
+  ...(row.teamMentions && !row.diff ? { teamMentions: row.teamMentions } : {}),
   ...(row.edited ? { edited: true as const } : {}),
   ...(row.attachmentSeams ? { attachmentSeams: row.attachmentSeams } : {}),
   ...(row.sentFromThread ? { sentFromThread: row.sentFromThread } : {}),
+  ...(row.emoji?.length && !row.diff ? { emoji: row.emoji } : {}),
 });
 const sameList = (a?: readonly unknown[], b?: readonly unknown[]) =>
   a === b ||
@@ -472,7 +482,16 @@ const samePreviewMentions = (a?: PreviewMentions, b?: PreviewMentions) =>
     a.sentFromThread === b.sentFromThread &&
     sameList(a.mentions, b.mentions) &&
     sameList(a.mentionReferences, b.mentionReferences) &&
-    sameList(a.attachmentSeams, b.attachmentSeams));
+    sameList(a.attachmentSeams, b.attachmentSeams) &&
+    // Each fold builds new entries, so compare what they map.
+    sameList(
+      a.teamMentions?.flatMap(({ name, members }) => [name, ...members]),
+      b.teamMentions?.flatMap(({ name, members }) => [name, ...members]),
+    ) &&
+    sameList(
+      a.emoji?.flatMap(({ shortcode, url }) => [shortcode, url]),
+      b.emoji?.flatMap(({ shortcode, url }) => [shortcode, url]),
+    ));
 
 /** Folded Inbox preview and verified thread root for one retained message. */
 export type InboxMessageProjection = Readonly<{
@@ -613,6 +632,7 @@ export function createUnread({
   quietAgents,
   notify = (listener) => listener(),
   follows = memoryThreadFollows(),
+  followTaggedThreads = false,
   incrementalInbox = true,
   foldTiming,
 }: {
@@ -628,6 +648,9 @@ export function createUnread({
   quietAgents?: QuietAgentView;
   notify?: (listener: () => void) => void;
   follows?: ThreadFollowStorage;
+  /** When relay Activity is on, a non-quiet reply tagging the viewer
+   * automatically follows the thread unless the relay lists it muted. */
+  followTaggedThreads?: boolean;
   /** Off, every Inbox projection rebuilds all channels. */
   incrementalInbox?: boolean;
   /** Durations of uncached channel folds, for shadow diagnostics. */
@@ -698,6 +721,8 @@ export function createUnread({
    * only what channel windows and live traffic delivered. A later repair only
    * adds evidence, so this stays set while it runs. */
   let sampled = false;
+  /** Repairs that finished, so evidence listeners can tell one from a lookup. */
+  let repairs = 0;
   /** Channels whose last repair batch filled its limit, with the oldest
    * message that batch returned: older rows of each may be missing. */
   const capped = new Map<string, number>();
@@ -1061,8 +1086,20 @@ export function createUnread({
   const own = new Map<string, string>();
   const joined = new Set<string>();
   // `channel:root` of every thread the viewer wrote or replied in, from
-  // retained messages and lookup witnesses: the automatic follow.
+  // retained messages and lookup witnesses: the permanent automatic follow.
   const ownThreads = new Set<string>();
+  // `channel:root` of every thread where a retained non-quiet reply explicitly
+  // tagged the viewer (when `followTaggedThreads` is on). Kept separate from
+  // `ownThreads` so relay mutes override it and Mark as unread still saves an
+  // explicit follow.
+  const taggedThreads = new Set<string>();
+  /** Threads the relay lists as muted, by `channel:root`; undefined until the
+   * relay's list is read. Suppresses tag-only automatic follows, all of them
+   * while undefined, keeping direct mentions and own participation. */
+  let mutedThreads: ReadonlySet<string> | undefined;
+  const autoFollows = (key: string) =>
+    ownThreads.has(key) ||
+    (taggedThreads.has(key) && mutedThreads?.has(key) === false);
   // Relay lookups for parents the sampled window cannot decide. They are kept
   // apart from counted evidence: fetched events never count, never fill the
   // window and survive its overflow reset, because whether the viewer wrote or
@@ -1221,20 +1258,27 @@ export function createUnread({
   function indexContent(event: RelayEvent) {
     const channel = channelOf(event);
     if (!channel) return;
-    const reference = threadReference(event);
-    const parentId = reference?.parentId;
+    const entry = evidenceOf(event, channel);
+    const { parentId, threadRootId } = entry;
     if (event.pubkey === viewer) {
       own.set(event.id, channel);
-      ownThreads.add(conversationKey(channel, reference?.rootId ?? event.id));
+      ownThreads.add(conversationKey(channel, threadRootId ?? event.id));
       if (parentId) {
         joined.add(`${channel}:${parentId}`);
         // A later reply of the viewer outlives the window that showed it.
         const lookup = lookups.get(conversationKey(channel, parentId));
         if (lookup?.done) witness(lookup, event);
       }
+    } else if (
+      followTaggedThreads &&
+      threadRootId !== undefined &&
+      entry.mentioned &&
+      !entry.quiet &&
+      (!entry.agentQuiet || agentMention(entry))
+    ) {
+      taggedThreads.add(conversationKey(channel, threadRootId));
     }
     const rows = byChannel.get(channel) ?? [];
-    const entry = evidenceOf(event, channel);
     rows.push(entry);
     byChannel.set(channel, rows);
     byId.set(event.id, entry);
@@ -1272,6 +1316,7 @@ export function createUnread({
     own.clear();
     joined.clear();
     ownThreads.clear();
+    taggedThreads.clear();
     for (const event of events.values()) {
       markReferenced(event);
       indexFoldInput(event);
@@ -1366,11 +1411,13 @@ export function createUnread({
       : choices().get(conversationKey(channelId, threadRootId));
   /** The reply is in a conversation the viewer is part of in its own channel:
    * the viewer follows its thread, or (without an explicit choice) wrote or
-   * replied anywhere in that thread, wrote the parent, or also replied to the
-   * same parent. Undecided parents are not members until their lookup finishes.
-   * A finished lookup counts only through `ownThreads`, under the root its
-   * witness names, so the reply's own root decides it and the label and the
-   * effect read one set even if replies to one parent disagree on its root. */
+   * replied anywhere in that thread, was explicitly tagged in an unmuted thread
+   * (when `followTaggedThreads` is on), wrote the parent, or also replied to
+   * the same parent. Undecided parents are not members until their lookup
+   * finishes. A finished lookup counts only through `ownThreads`, under the
+   * root its witness names, so the reply's own root decides it and the label
+   * and the effect read one set even if replies to one parent disagree on its
+   * root. */
   const conversation = (entry: Evidence) => {
     const { parentId, channelId, threadRootId } = entry;
     if (!parentId) return false;
@@ -1378,7 +1425,7 @@ export function createUnread({
     if (explicit !== undefined) return explicit;
     return (
       (threadRootId !== undefined &&
-        ownThreads.has(conversationKey(channelId, threadRootId))) ||
+        autoFollows(conversationKey(channelId, threadRootId))) ||
       own.get(parentId) === channelId ||
       joined.has(conversationKey(channelId, parentId))
     );
@@ -3069,6 +3116,7 @@ export function createUnread({
       return;
     }
     const changed = new Set<string>();
+    let participationChanged = false;
     for (const [channelId, rows] of byChannel) {
       const named = quietAgents.names(channelId);
       if (!named && !listChanged) continue;
@@ -3077,6 +3125,7 @@ export function createUnread({
         if (entry.agentQuiet) {
           if (!listChanged || !entry.mentioned) continue;
           changed.add(channelId);
+          if (entry.threadRootId !== undefined) participationChanged = true;
           // Remember how mentions count while the conversation is listed.
           const mentions = named
             ? quietAgents.match(channelId, quietRoot(entry.event))?.mentions
@@ -3085,9 +3134,12 @@ export function createUnread({
         } else if (named && quietAgent(entry.event, channelId)) {
           entry.agentQuiet = true;
           changed.add(channelId);
+          if (entry.mentioned && entry.threadRootId !== undefined)
+            participationChanged = true;
         }
       }
     }
+    if (followTaggedThreads && participationChanged) indexed = false;
     if (changed.size) publish(changed);
   }
   const stopQuietAgents = quietAgents?.subscribe(() =>
@@ -3131,6 +3183,10 @@ export function createUnread({
       if (!allowed(channelOf(event) ?? "")) lookupEvents.delete(id);
     for (const [id, event] of previewEvents)
       if (!allowed(channelOf(event) ?? "")) previewEvents.delete(id);
+    for (const [id, event] of sentDeletions) {
+      const channel = channelOf(event);
+      if (channel !== undefined && !allowed(channel)) forgetDeletion(id);
+    }
     for (const [id, ch] of receiptHomes)
       if (!allowed(ch)) receiptHomes.delete(id);
     emptyPreviews.clear();
@@ -3158,8 +3214,10 @@ export function createUnread({
     const owners = channelOwnership((targetId) => retained.get(targetId));
     for (const [id, event] of retained) {
       const channels = owners(event);
-      if (!channels || [...channels].some((channel) => !allowed(channel)))
+      if (!channels || [...channels].some((channel) => !allowed(channel))) {
         events.delete(id);
+        unedited.delete(id);
+      }
     }
     pruneRoots();
     indexed = false;
@@ -3307,7 +3365,9 @@ export function createUnread({
     lookupEvents.clear();
     queued.clear();
     retracted.clear();
+    forgetDeletions();
     witnesses.clear();
+    unedited.clear();
     failures = 0;
     if (retry) clearTimeout(retry);
     retry = undefined;
@@ -3542,14 +3602,74 @@ export function createUnread({
       resolving = false;
     }
   }
+  /** Held messages a repair or `retain` added, until their edits are read. */
+  const unedited = new Set<string>();
+  let evictions = 0;
+  /** `evictions` when the last successful repair began. */
+  let settledEvictions = 0;
+  /** The page of edits being read; aborted when a message read needs its slot. */
+  let editPage: AbortController | undefined;
+  /** Reads their edits: the relay honors `include_aux` only on window and
+   * thread reads. One page at a time, and only while no message read needs the
+   * slot. The original text stays if a page fails, or if its edits would push
+   * messages out of a full window; the pages after it wait for the next pass,
+   * as does a page that was stopped or whose access changed. */
+  async function readEdits() {
+    if (editPage) return;
+    try {
+      // After a failed repair, edits would mark its partial sample as observed.
+      // After an eviction they wait for a repair that evicts nothing, so a full
+      // window does not fetch the same ones every time.
+      while (
+        !closed &&
+        !refresh &&
+        !retaining &&
+        !owing &&
+        evictions === settledEvictions
+      ) {
+        const generation = epoch;
+        const ids = [...unedited].slice(0, 500);
+        if (!ids.length) return;
+        for (const id of ids) unedited.delete(id);
+        const page = new AbortController();
+        editPage = page;
+        const found = await reader
+          .read([{ kinds: [40003], "#e": ids, limit: 500 }], {
+            signal: AbortSignal.any([lookupSignal(), page.signal]),
+            priority: "background",
+          })
+          .catch((cause) => {
+            if (!page.signal.aborted && generation === epoch) throw cause;
+          });
+        if (!found || closed || owing || generation !== epoch) {
+          for (const id of ids) if (events.has(id)) unedited.add(id);
+          continue;
+        }
+        const edits = withDeletions(
+          found.filter(eventVisibility(allowed, (id) => events.get(id))),
+        );
+        if (
+          events.size + edits.length > EVIDENCE_EVENTS ||
+          bytes + listByteSize(edits) > EVIDENCE_BYTES
+        )
+          return;
+        admit(edits);
+      }
+    } catch {
+    } finally {
+      editPage = undefined;
+    }
+  }
   async function repair(priority: Priority = "foreground") {
     requested = true;
     if (closed) return;
     if (refresh) return refresh;
+    editPage?.abort();
     repairAgain = false;
     inboxLoading = true;
     const generation = epoch;
     const reset = resets;
+    const evictedBefore = evictions;
     const current = () => !closed && generation === epoch && reset === resets;
     refresh = (async () => {
       await reads.ensure();
@@ -3570,7 +3690,7 @@ export function createUnread({
         return;
       }
       try {
-        // The relay caps aggregate explicit #h values at 128 per request.
+        // The relay caps #h values at 2048 per request; each batch asks for 128.
         // Keep roster scope: an unscoped read also includes unjoined open channels.
         // Each bounded batch owns its queue-inclusive deadline after marker sync;
         // optional profiles must not block the initial user-visible observation.
@@ -3615,7 +3735,7 @@ export function createUnread({
             else capped.set(id, cut);
           // Accepting notifies subscribers (the Inbox after its window), and one
           // may refresh from there.
-          if (!accept(result) || !current()) return;
+          if (!accept(result, unedited) || !current()) return;
           // The mark is anchored on what the relay returned, not the clock: a
           // skewed clock or a future-dated event cannot move the window past
           // unseen history. Only a read that returned fewer than its limit saw
@@ -3634,8 +3754,11 @@ export function createUnread({
         }
         freshness = "observed";
         owing = false;
+        settledEvictions = evictedBefore;
         error = undefined;
         sampled = true;
+        repairs++;
+        retained = new Set();
         publish();
         notifyEvidence();
         void findHomes(generation);
@@ -3653,6 +3776,7 @@ export function createUnread({
       inboxLoading = false;
       publish();
       if (!closed && repairAgain) void repair();
+      void readEdits();
     });
     publish();
     return refresh;
@@ -3786,6 +3910,7 @@ export function createUnread({
       events.size < EVIDENCE_LOW_EVENTS && bytes + size <= EVIDENCE_LOW_BYTES;
     const drop = (event: RelayEvent) => {
       if (!events.delete(event.id)) return;
+      unedited.delete(event.id);
       bytes -= eventBytes(event);
       if (contentKind(event)) {
         const channel = channelOf(event);
@@ -3825,7 +3950,71 @@ export function createUnread({
         bytes -= eventBytes(event);
       }
   }
-  function accept(batch: readonly RelayEvent[]) {
+  /** Deletions as the relay sent them, by id and by target. The session drops
+   * one whose target it does not hold, but a read sent before the deletion, or
+   * answered by a lagging replica, can still return that target. */
+  const sentDeletions = new Map<string, RelayEvent>();
+  const deletionsByTarget = new Map<string, Set<RelayEvent>>();
+  let deletionBytes = 0;
+  const deletionTargets = (event: RelayEvent) =>
+    event.tags.flatMap(([name, id]) => (name === "e" && id ? [id] : []));
+  function forgetDeletion(id: string) {
+    const event = sentDeletions.get(id);
+    if (!event) return;
+    sentDeletions.delete(id);
+    deletionBytes -= eventBytes(event);
+    for (const target of deletionTargets(event)) {
+      const held = deletionsByTarget.get(target);
+      held?.delete(event);
+      if (!held?.size) deletionsByTarget.delete(target);
+    }
+  }
+  function forgetDeletions() {
+    sentDeletions.clear();
+    deletionsByTarget.clear();
+    deletionBytes = 0;
+  }
+  function rememberDeletions(sent: readonly RelayEvent[]) {
+    for (const event of sent) {
+      if (event.kind !== 5 && event.kind !== 9005) continue;
+      const targets = deletionTargets(event);
+      if (!targets.length) continue;
+      // One sent again becomes the newest.
+      forgetDeletion(event.id);
+      sentDeletions.set(event.id, event);
+      deletionBytes += eventBytes(event);
+      for (const target of targets) {
+        const held = deletionsByTarget.get(target) ?? new Set();
+        deletionsByTarget.set(target, held.add(event));
+      }
+      for (const oldest of sentDeletions.keys()) {
+        if (
+          sentDeletions.size <= DELETION_EVENTS &&
+          deletionBytes <= DELETION_BYTES
+        )
+          break;
+        forgetDeletion(oldest);
+      }
+    }
+  }
+  /** `received` and the remembered deletions of its events. */
+  function withDeletions(received: readonly RelayEvent[]) {
+    const incoming = new Map(received.map((event) => [event.id, event]));
+    const visible = eventVisibility(
+      allowed,
+      (id) => incoming.get(id) ?? events.get(id),
+    );
+    for (const { id } of received)
+      for (const deletion of deletionsByTarget.get(id) ?? [])
+        if (visible(deletion)) incoming.set(deletion.id, deletion);
+    return [...incoming.values()];
+  }
+  /** `added` collects the messages this adds. */
+  function accept(received: readonly RelayEvent[], added?: Set<string>) {
+    return admit(withDeletions(received), added);
+  }
+  /** Adds exactly `batch`, so a caller can check first that it fits. */
+  function admit(batch: readonly RelayEvent[], added?: Set<string>) {
     if (closed) return false;
     retract(batch);
     const changed = new Set<string>();
@@ -3843,6 +4032,7 @@ export function createUnread({
       const size = eventBytes(event);
       if (size > EVIDENCE_BYTES) {
         events.clear();
+        unedited.clear();
         verifiedRoots.clear();
         rootChannels.clear();
         indexed = false;
@@ -3868,9 +4058,11 @@ export function createUnread({
             pendingRoots.set(pending.id, found);
         }
         evictOldest(size);
+        evictions++;
         evicted = true;
       }
       events.set(event.id, event);
+      if (contentKind(event)) added?.add(event.id);
       const pendingRoot = pendingRoots.get(event.id);
       if (pendingRoot !== undefined) recordRoot(event, pendingRoot);
       bytes += size;
@@ -4163,8 +4355,9 @@ export function createUnread({
       if (explicit !== undefined) return explicit;
       indexEvidence();
       // The reference's automatic follow, which `conversation` applies to
-      // every reply under the root: the viewer wrote or replied in the thread.
-      return ownThreads.has(key);
+      // every reply under the root: the viewer wrote or replied in the thread,
+      // or was tagged in an unmuted thread when `followTaggedThreads` is on.
+      return autoFollows(key);
     },
     async follow(channelId, rootId, following) {
       if (closed || !allowed(channelId) || !/^[0-9a-f]{64}$/i.test(rootId))
@@ -4927,17 +5120,23 @@ export function createUnread({
       );
       endCoveredLocal();
       // A reply in a thread you don't follow would never show as unread, so
-      // marking it follows the thread, as replying would.
+      // marking it follows the thread, as replying would. Save an explicit
+      // follow when only a temporary tag (not an explicit choice or own
+      // participation) follows the thread, so deleting or evicting the tag
+      // keeps the reminder visible.
       const root =
         target.kind === "message"
           ? byId.get(target.messageId)?.rootId
           : undefined;
       const rootEvent = root ? events.get(root) : undefined;
+      indexEvidence();
+      const lastingFollow = (key: string) =>
+        choices().get(key) ?? ownThreads.has(key);
       if (
         root &&
         !isDm(target.channelId) &&
         !(rootEvent && agentAudience(rootEvent)) &&
-        !capability.following(target.channelId, root)
+        !lastingFollow(conversationKey(target.channelId, root.toLowerCase()))
       )
         // The mark is saved; a follow that fails to save leaves it standing.
         void capability
@@ -5213,6 +5412,67 @@ export function createUnread({
       onBatch(fetched, batch);
     }
     return true;
+  }
+  type Retained = readonly Readonly<{ channelId: string; messageId: string }>[];
+  let retaining = false;
+  /** The newest `retain` call not yet started. */
+  let toRetain: Retained | undefined;
+  /** What the last successful pass covered, found or not. */
+  let retained: ReadonlySet<string> = new Set();
+  /** Reads messages the repair's newest sample missed into evidence, one pass
+   * at a time. Until the next repair, a pass asks only for messages the last
+   * one did not cover. Does nothing until the first sample is in. */
+  async function retain(targets: Retained): Promise<void> {
+    if (closed || !sampled) return;
+    toRetain = targets;
+    if (retaining) return;
+    retaining = true;
+    try {
+      while (toRetain) {
+        const ids = new Set(
+          toRetain.flatMap(({ channelId, messageId }) =>
+            allowed(channelId) ? [messageId] : [],
+          ),
+        );
+        toRetain = undefined;
+        const missing = [...ids].filter(
+          (id) => !retained.has(id) && !events.has(id),
+        );
+        if (missing.length) editPage?.abort();
+        const repair = repairs;
+        if (
+          (await readIdsInBatches(missing, contentKinds, true, (found) =>
+            accept(found, unedited),
+          )) &&
+          repair === repairs
+        )
+          retained = ids;
+      }
+    } finally {
+      retaining = false;
+      void readEdits();
+    }
+  }
+  /** Replaces the threads the relay lists as muted; undefined when its list
+   * isn't read yet. */
+  function setMutedThreads(
+    threads: readonly Readonly<{ channelId: string; id: string }>[] | undefined,
+  ) {
+    if (closed) return;
+    indexEvidence();
+    const before = new Set([...taggedThreads].filter(autoFollows));
+    mutedThreads =
+      threads &&
+      new Set(
+        threads.map(({ channelId, id }) =>
+          conversationKey(channelId, id.toLowerCase()),
+        ),
+      );
+    const changed = new Set<string>();
+    for (const key of taggedThreads)
+      if (before.has(key) !== autoFollows(key))
+        changed.add(key.slice(0, key.indexOf(":")));
+    if (changed.size) followsChanged(changed);
   }
   async function resolvePreviewsForCarryover(
     targets: readonly Readonly<{
@@ -6051,6 +6311,10 @@ export function createUnread({
       });
     },
     accept,
+    retain,
+    repairs: () => repairs,
+    rememberDeletions,
+    setMutedThreads,
     purge,
     /** `covered`: the membership route's replay was continuous, so read state
      * resumes from it instead of reading its snapshot again. */

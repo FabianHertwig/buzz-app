@@ -1,5 +1,6 @@
 import { canonicalDetailsName } from "./channel-details-protocol";
 import { exactLifecycleTag } from "./channel-lifecycle-protocol";
+import { metadataMembershipAuthority } from "./membership-authority";
 import { channelIdentityUnsupported, channelLabelTags } from "./channel-labels";
 import { SOLO_NAMED_LABEL, SOLO_LABEL } from "../solo/labels";
 import type { Outbox, OutboxRecovery } from "./outbox";
@@ -39,6 +40,17 @@ function pause(ms: number, signal: AbortSignal) {
     signal.addEventListener("abort", done, { once: true });
   });
 }
+
+/** Who else can act for a channel an identity owns: whether it is the only
+ * owner, and the viewer's own role there. */
+type ChannelOwnership = Readonly<{
+  sole: boolean;
+  viewerRole: string | undefined;
+}>;
+
+/** The role a kind:39002 gives `pubkey`: `["p", key, relay, role]`. */
+const rosterRole = (roster: Pick<RelayEvent, "tags">, pubkey: string) =>
+  roster.tags.find(([name, key]) => name === "p" && key === pubkey)?.[3];
 
 /** The most channels in one strict roster read. */
 const ROSTER_BATCH = 32;
@@ -592,7 +604,10 @@ export function createChannelWrites(
   /** Unarchived channels among `candidates` and those whose relay-signed
    * roster lists `pubkey`, as far as this viewer may read, with each one's
    * name and whether its roster lists the viewer too (assumed for a candidate
-   * without a roster here, as the viewer's own loaded channel). The relay refuses
+   * without a roster here, as the viewer's own loaded channel). `ownership` is
+   * who owns it when `pubkey` does, only where the relay signs the roster of an
+   * ordinary channel: roles in a DM, a system channel or another key's list
+   * aren't the relay's to change on an owner's word. The relay refuses
    * membership changes in an archived channel, where a membership is inert.
    * Throws rather than return a possibly truncated set. */
   async function memberChannels(
@@ -624,11 +639,13 @@ export function createChannelWrites(
       throw new Error("Too many channels to confirm. Retry later.");
     const ids = new Set(candidates);
     const outsiders = new Set<string>();
+    const rosters = new Map<string, RelayEvent>();
     const names = (event: RelayEvent) =>
       event.kind === 39002 &&
       event.tags.some(([name, value]) => name === "p" && value === pubkey);
     const list = (id: string, roster: RelayEvent) => {
       ids.add(id);
+      rosters.set(id, roster);
       const viewer = agents?.viewer;
       if (
         viewer &&
@@ -714,6 +731,7 @@ export function createChannelWrites(
     }
     if (!ids.size) return { channels: [], unchecked: [...unchecked] };
     const labels = new Map<string, string>();
+    const ownership = new Map<string, ChannelOwnership>();
     const metadata = await discovery.read(
       [
         {
@@ -736,6 +754,25 @@ export function createChannelWrites(
         if (exactLifecycleTag(event, "archived") === "true") ids.delete(id);
         const name = event.tags.find(([tag]) => tag === "name")?.[1];
         if (name) labels.set(id, name);
+        const roster = rosters.get(id);
+        const type = event.tags.find(([tag]) => tag === "t")?.[1];
+        const authority = metadataMembershipAuthority(event);
+        if (
+          roster?.pubkey === relayAuthor &&
+          (!authority || authority === relayAuthor) &&
+          type !== "dm" &&
+          type !== "system" &&
+          rosterRole(roster, pubkey) === "owner"
+        )
+          ownership.set(id, {
+            sole:
+              roster.tags.filter(
+                ([tag, , , role]) => tag === "p" && role === "owner",
+              ).length === 1,
+            viewerRole: agents?.viewer
+              ? rosterRole(roster, agents.viewer)
+              : undefined,
+          });
       }
     }
     return {
@@ -743,6 +780,7 @@ export function createChannelWrites(
         id,
         name: labels.get(id),
         viewerMember: !outsiders.has(id),
+        ownership: ownership.get(id),
       })),
       unchecked: [...unchecked],
     };
@@ -750,6 +788,16 @@ export function createChannelWrites(
   /** Whether this channel's current relay-signed roster lists `pubkey`. Throws
    * when no roster is readable, so missing evidence never counts as absence. */
   async function listsMember(id: string, pubkey: string, caller: AbortSignal) {
+    return (await currentRoster(id, caller)).tags.some(
+      ([name, value]) => name === "p" && value === pubkey,
+    );
+  }
+  /** The role this channel's current roster gives `pubkey`, read as
+   * `listsMember` reads it. */
+  async function memberRole(id: string, pubkey: string, caller: AbortSignal) {
+    return rosterRole(await currentRoster(id, caller), pubkey);
+  }
+  async function currentRoster(id: string, caller: AbortSignal) {
     if (!relayAuthor) throw new Error("Channel membership is unavailable.");
     const asked = AbortSignal.any([signal, caller]);
     // NIP-MA: the roster is the one its settled signer publishes, and the
@@ -809,10 +857,7 @@ export function createChannelWrites(
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
       );
-    if (!membershipAuthority)
-      return roster.tags.some(
-        ([name, value]) => name === "p" && value === pubkey,
-      );
+    if (!membershipAuthority) return roster;
     // Judged from what discovery holds after taking the read, not from what
     // the read returned: a newer list from the same signer may have reached
     // it meanwhile, and the older response must not outvote it.
@@ -841,7 +886,7 @@ export function createChannelWrites(
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
       );
-    return held.tags.some(([name, value]) => name === "p" && value === pubkey);
+    return held;
   }
   async function addAgents(
     id: string,
@@ -1124,6 +1169,7 @@ export function createChannelWrites(
     refreshMembership,
     cancelPendingRosterReads,
     memberChannels,
+    memberRole,
     listsMember,
     prepareOpening,
     createChannel(

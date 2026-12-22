@@ -137,3 +137,15 @@ export function longMentionDraft(people: readonly MentionRecipient[]) {
   });
   return typedDraft(mentionDraft({ text, recipients }));
 }
+
+/** A saved draft as a build without recipient sets reads it: it drops the
+ * fields it doesn't know. */
+export function readByEarlierBuild(saved: unknown): MentionDraft {
+  return mentionDraft(
+    JSON.parse(JSON.stringify(saved), (key, value) =>
+      key === "suggestion" || key === "generated" || key === "automatic"
+        ? undefined
+        : value,
+    ),
+  );
+}

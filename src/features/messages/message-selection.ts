@@ -14,6 +14,8 @@ export type MessageList = Readonly<{
   row(id: string): ChannelMessage | undefined;
   /** The conversation's newest message, rendered or not. */
   newest(): string | undefined;
+  /** Viewport Y where a trailing card starts covering messages. */
+  coveredFrom?: (() => number | undefined) | undefined;
   canEdit(row: ChannelMessage): boolean;
   edit(row: ChannelMessage): void;
   /** Your own messages, through the menu's delete confirmation. */
@@ -70,10 +72,14 @@ export function messageListOf(node: Node) {
   return element && list ? { element, list } : undefined;
 }
 
-export function selectMessage(row: HTMLElement) {
-  const target = focusTarget(row);
+function focusMessage(target: HTMLElement) {
   if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
   focusWithKeyboard(target);
+}
+
+export function selectMessage(row: HTMLElement) {
+  const target = focusTarget(row);
+  focusMessage(target);
   target.scrollIntoView?.({ block: "nearest" });
 }
 
@@ -104,6 +110,27 @@ export function selectNewestMessage(list: HTMLElement | null | undefined) {
   if (!row) return false;
   selectMessage(row);
   return true;
+}
+
+/** Enter the thread where the reader is, without scrolling to a buffered row. */
+export function selectLastVisibleMessage(list: HTMLElement) {
+  const viewport = list.getBoundingClientRect();
+  // Focusing a message even partly behind a grown card can collapse the card.
+  const cardTop = lists.get(list)?.coveredFrom?.();
+  for (const row of rowsIn(list).reverse()) {
+    const target = focusTarget(row);
+    const box = target.getBoundingClientRect();
+    if (
+      box.height > 0 &&
+      box.top < viewport.bottom &&
+      box.bottom > viewport.top &&
+      (cardTop === undefined || box.bottom <= cardTop)
+    ) {
+      focusMessage(target);
+      return true;
+    }
+  }
+  return false;
 }
 
 export type SelectedMessage = Readonly<{

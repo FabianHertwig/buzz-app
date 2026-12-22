@@ -533,6 +533,7 @@ it("also rereads DM visibility from the writer after an unconfirmed Hide", async
   // Whether the DM was hidden is in its visibility, not the channel list.
   expect(h.refreshVisibility).toHaveBeenCalledExactlyOnceWith(undefined, {
     consistency: "strong",
+    trailing: true,
   });
 });
 

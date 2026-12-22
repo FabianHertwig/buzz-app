@@ -434,11 +434,19 @@ export function useConversationTabs({
               ((entry.channelContext || entry.panel.keepOpen) &&
                 (!selected || panelTabId(entry) !== panelTabId(selected))),
           );
-      const updated = retarget
-        ? retained.map((entry) => (entry === existing ? retarget : entry))
-        : selected && !existing
-          ? [...retained, selected]
-          : retained;
+      // A version address and its bare profile share a tab. Reopening
+      // from a thread must preserve its position and unrelated tabs.
+      const replace = retarget
+        ? existing
+        : append && selected && !existing
+          ? retained.find((entry) => panelTabId(entry) === panelTabId(selected))
+          : undefined;
+      const updated =
+        replace && selected
+          ? retained.map((entry) => (entry === replace ? selected : entry))
+          : selected && !existing
+            ? [...retained, selected]
+            : retained;
       entryList.current = updated;
       if (selected && historyPanel(selected))
         panelHistory.current.onVisitPanel?.(selected);

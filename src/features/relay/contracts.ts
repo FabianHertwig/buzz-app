@@ -223,6 +223,9 @@ export type ChannelMessage = Readonly<{
   mentions: readonly string[];
   /** Signed two-field mention tags bind display only; never notification recipients. */
   mentionReferences?: readonly string[];
+  /** Saved teams the message was written to, with the members tagged at send
+   * time that it also tags. Display only: the body names each member. */
+  teamMentions?: readonly import("./team-mentions").TeamMention[];
   /** Frozen display labels inside a forwarded copy; never notification intent. */
   mentionLabels?: readonly {
     id: string;
@@ -506,8 +509,14 @@ export interface ChannelQueries {
     listener: () => void,
     options?: Readonly<{ traffic?: boolean }>,
   ): () => void;
+  /** Recent successful history reads in this session, sampled at the next open. */
+  windowLatencyMs?(): number | undefined;
   window(channelId: string): ChannelWindow;
   subscribeWindow(channelId: string, listener: () => void): () => void;
+  /** The viewer's latest top-level message in this channel. Subscribing looks
+   * it up when the loaded window holds none of theirs. */
+  latestOwn?(channelId: string): import("./own-messages").LatestOwn;
+  subscribeLatestOwn?(channelId: string, listener: () => void): () => void;
   ensureList(): void;
   ensure(channelId: string): void;
   /** Read the next older page of `rows` top-level rows (default 20, at most

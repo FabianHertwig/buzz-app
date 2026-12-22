@@ -52,6 +52,9 @@ export class Oversized extends Error {
   }
 }
 
+// Codex can inline a generated image or a large diff in one JSONL notification.
+const outputLimit = { bytes: 128 * 1024 * 1024, error: () => new Oversized() };
+
 /** One request owner for the JSONL app-server connection. No Node sidecar. */
 export class AppServer {
   private next = 0;
@@ -65,7 +68,7 @@ export class AppServer {
   >();
   private process?: HostProcess;
   private failure?: Error;
-  private stdout = new LineBuffer();
+  private stdout = new LineBuffer(outputLimit);
   private stderr = "";
   private listeners = new Set<(message: Wire) => void>();
   private readonly unconfirmedReleases = new Set<string>();
@@ -143,7 +146,6 @@ export class AppServer {
     delete this.failure;
     this.closing = undefined;
     this.gone = false;
-    this.stdout = new LineBuffer();
     this.stderr = "";
     this.unconfirmedReleases.clear();
     this.contexts.clear();
@@ -186,7 +188,6 @@ export class AppServer {
     // a throwing consumer; otherwise the final exit event can be stranded.
     try {
       for (const line of this.stdout.lines(data)) {
-        if (line.length > 4 * 1024 * 1024) throw new Oversized();
         if (!line.trim()) continue;
         const message: Wire = JSON.parse(line);
         const waiter =
@@ -232,7 +233,6 @@ export class AppServer {
           this.emit(message);
         }
       }
-      if (this.stdout.length > 4 * 1024 * 1024) throw new Oversized();
     } catch (error) {
       this.fail(error instanceof Error ? error : new Error(String(error)));
       void this.close();
@@ -269,6 +269,8 @@ export class AppServer {
   private fail(error: Error) {
     if (this.failure) return;
     this.failure = error;
+    // Release any partial frame even if the process takes time to exit.
+    this.stdout = new LineBuffer(outputLimit);
     for (const waiter of this.pending.values()) {
       clearTimeout(waiter.timer);
       waiter.reject(error);

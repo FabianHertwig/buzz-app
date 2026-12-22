@@ -72,7 +72,7 @@ const expectProfile = async (page, agent) => {
     name: "Profile details",
     exact: true,
   });
-  await expect(profile.locator("code").first()).toHaveText(npubEncode(agent));
+  await expect(profile).toHaveAttribute("data-profile-npub", npubEncode(agent));
   return profile;
 };
 const activity = (kind, channelId, turnId, payload) => ({

@@ -58,10 +58,12 @@ import type { RelaySession } from "../relay/session";
 import styles from "./ForwardMessage.module.css";
 import { MessageComposer } from "./MessageComposer";
 import { composerMarkdown } from "./composer-markdown";
+import { signMessageTokens } from "./message-tokens";
 import { ComposerScopeProvider } from "./composer-overlay";
 import { DraftMentionRoster } from "./draft-mention-roster";
 import { reserveDirectMessageMentions } from "./mention-admission";
 import {
+  draftTeams,
   hostComposerProvenance,
   mentionDraft,
   type MentionDraft,
@@ -78,7 +80,6 @@ const ForwardMessageContext = createContext<
 const ForwardOwnerContext = createContext(false);
 export const useForwardMessage = () => useContext(ForwardMessageContext);
 const noSubscribe = () => () => {};
-const noSnapshot = () => undefined;
 const emptyOperations: readonly OutgoingEvent[] = [];
 const noOperations = () => emptyOperations;
 
@@ -200,19 +201,7 @@ export function ForwardMessageProvider({
     noOperations,
   );
   const pending = pendingForward(operations, session.viewer);
-  const snapshot = useSyncExternalStore(
-    navigation?.subscribe ?? noSubscribe,
-    navigation?.snapshot ?? noSnapshot,
-  );
-  const target = snapshot?.entry.target;
   const parts = splitPartition(scope);
-  const navigated =
-    target?.kind === "conversation" &&
-    target.forward &&
-    target.scope.viewer === session.viewer &&
-    target.scope.communityOrigin === parts?.communityOrigin
-      ? (target as Source)
-      : undefined;
   // Non-conversation pages (such as Activity) cannot carry `?forward=` on their
   // route target, so a dialog owner mounted on one keeps the dialog local to
   // that visit instead of navigating the user away to Channels.
@@ -220,14 +209,26 @@ export function ForwardMessageProvider({
     source: Source;
     entryId: string | undefined;
   }>();
-  const requested =
-    navigated ??
-    (local &&
-    local.entryId === snapshot?.entry.id &&
-    local.source.scope.viewer === session.viewer &&
-    local.source.scope.communityOrigin === parts?.communityOrigin
-      ? local.source
-      : undefined);
+  const requested = useSyncExternalStore(
+    navigation?.subscribe ?? noSubscribe,
+    () => {
+      const snapshot = navigation?.snapshot?.();
+      const target = snapshot?.entry.target;
+      if (
+        target?.kind === "conversation" &&
+        target.forward &&
+        target.scope.viewer === session.viewer &&
+        target.scope.communityOrigin === parts?.communityOrigin
+      )
+        return target as Source;
+      return local &&
+        local.entryId === snapshot?.entry.id &&
+        local.source.scope.viewer === session.viewer &&
+        local.source.scope.communityOrigin === parts?.communityOrigin
+        ? local.source
+        : undefined;
+    },
+  );
   const locked = useRef(false);
   const [source, setSource] = useState(requested);
   if (
@@ -670,33 +671,39 @@ function ForwardMessageDialog({
         if (!forwardRow)
           throw new Error("Couldn’t load this message. Try again.");
         sent = saved ?? {
-          id: session.messages.forward(
-            channelId,
-            forwardRow,
-            authorName,
-            note,
-            {
-              key: recoveryKey,
-              value: JSON.stringify({
-                source: {
-                  channelId: source.channelId,
-                  forward: source.forward,
-                },
-                people: people.map(recipientView),
-                // The picker's summary carries the roster, which can exceed
-                // the outbox's recovery budget in large channels.
-                channel: channel && {
-                  id: channel.id,
-                  name: channel.name,
-                  private: channel.private,
-                  ...(channel.kind ? { kind: channel.kind } : {}),
-                },
+          // A team chip in the note tags its team, as the composer's do.
+          id: signMessageTokens(
+            [],
+            () =>
+              session.messages.forward(
+                channelId,
+                forwardRow,
+                authorName,
                 note,
-              }),
-            },
-            tagged.length || references.length
-              ? { mentions, references }
-              : undefined,
+                {
+                  key: recoveryKey,
+                  value: JSON.stringify({
+                    source: {
+                      channelId: source.channelId,
+                      forward: source.forward,
+                    },
+                    people: people.map(recipientView),
+                    // The picker's summary carries the roster, which can exceed
+                    // the outbox's recovery budget in large channels.
+                    channel: channel && {
+                      id: channel.id,
+                      name: channel.name,
+                      private: channel.private,
+                      ...(channel.kind ? { kind: channel.kind } : {}),
+                    },
+                    note,
+                  }),
+                },
+                tagged.length || references.length
+                  ? { mentions, references }
+                  : undefined,
+              ),
+            draftTeams(current),
           ),
           channelId,
           people,

@@ -143,6 +143,7 @@ async function channelsPage({
   root = true,
   cached = false,
   holdHead = false,
+  prepared = false,
 } = {}) {
   const { viewer, authority, reply, newer, channels } = fixture;
   const alpha = [...(root ? [fixture.root] : []), reply, ...newer];
@@ -172,6 +173,7 @@ async function channelsPage({
   const outboxStorage = { load: () => [], save: () => {} };
   const owner = createRelaySession(transport, {
     outboxStorage,
+    prepared,
     ...(cached && {
       prepared: true,
       cachedOnly: true,
@@ -339,6 +341,39 @@ const latest = (channelId: string) => renders(channelId).at(-1);
 const timeline = (channelId: string) =>
   document.querySelector(`[data-channel-timeline="${channelId}"]`);
 
+it.each([undefined, 40, 120])(
+  "uses recent relay reads for cold channel feedback (%s ms)",
+  async (latency) => {
+    const h = await channelsPage({ holdHead: true, prepared: true });
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      if (latency !== undefined) {
+        // A click joins the sidebar hover's read near the end. Count the
+        // relay response once, even when the click itself waited only 5 ms.
+        h.session.channels.prepare?.("beta");
+        vi.advanceTimersByTime(latency - 5);
+        h.session.channels.ensure("beta");
+        vi.advanceTimersByTime(5);
+        await flush();
+      }
+      vi.useFakeTimers({
+        toFake: ["performance", "setTimeout", "clearTimeout"],
+      });
+      h.go(h.visit(h.target("alpha"), "visit"));
+      expect(h.held).toHaveLength(1);
+      if (latency === 40) {
+        act(() => vi.advanceTimersByTime(149));
+        expect(screen.queryByText(/Loading messages/)).toBeNull();
+        act(() => vi.advanceTimersByTime(1));
+      }
+      expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+    } finally {
+      vi.useRealTimers();
+      if (h.held.length) await h.release();
+    }
+  },
+);
+
 it("holds the list from the visit's start, then reveals the root beside the thread", async () => {
   const h = await channelsPage();
   const first = h.visit(h.inChannel(), "visit");
@@ -386,14 +421,22 @@ it("opens a reply's thread from its hint without waiting for the channel's head"
 });
 
 it("shows a thread's root in its channel with the thread closed, from the thread's channel link", async () => {
-  const h = await channelsPage();
+  const h = await channelsPage({ holdHead: true, prepared: true });
   const first = h.visit(h.rootInChannel(), "visit");
-  h.go(first);
-  await vi.waitFor(() => expect(h.held).toHaveLength(1));
+  vi.useFakeTimers({ toFake: ["performance"] });
   try {
+    h.go(first);
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+    // A fast first response must not restart the quiet period while
+    // the same opening continues to seek the root on the next page.
+    vi.advanceTimersByTime(40);
+    await h.release();
+    expect(h.held).toHaveLength(1);
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
     expect(renders("alpha").every((body) => body.holding)).toBe(true);
     expect(timeline("alpha")).toBeNull();
   } finally {
+    vi.useRealTimers();
     await h.release();
   }
   // The timeline reveals the root as it does any exact message: the visit is
@@ -450,6 +493,15 @@ it("opens the timeline at its usual place when an older page fails", async () =>
   expect(h.session.channels.window("alpha").error).toBeDefined();
   expect(latest("alpha")?.inlineTarget).toBeUndefined();
   expect(timeline("alpha")).not.toBeNull();
+});
+
+it("announces an empty channel while the cached session connects", async () => {
+  const h = await channelsPage({ cached: true });
+  h.go(h.visit(h.target("beta"), "connecting"));
+  expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+  h.go(h.visit(h.target("alpha"), "saved"));
+  await vi.waitFor(() => expect(timeline("alpha")).not.toBeNull());
+  expect(screen.queryByText(/Loading messages/)).toBeNull();
 });
 
 it("shows a cached session's rows, then seeks beside them once it connects", async () => {

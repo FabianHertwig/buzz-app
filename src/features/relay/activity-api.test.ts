@@ -7,6 +7,7 @@ import {
   parseActivityPage,
   parseIntentResponse,
   parseIntentWire,
+  readStateSignalSupported,
 } from "./activity-api";
 
 const channel = "a5f83450-f4a9-41a6-8190-73d99d534a8e";
@@ -256,6 +257,9 @@ test("only version 2 at /buzz/v1 turns the API on", () => {
     activityApiSupported(info({ version: 2, base_path: "/buzz/v2" })),
   ).toBe(false);
   expect(activityApiSupported({ name: "older relay" })).toBe(false);
+  const listed = { supported_extensions: ["buzz-v1-read-state-signal"] };
+  expect(readStateSignalSupported(listed)).toBe(true);
+  expect(readStateSignalSupported({ supported_extensions: [] })).toBe(false);
   expect(activityQuery({})).toBe("/me/activity?limit=500");
   expect(activityQuery({ before: "MTc5Ng" })).toBe(
     "/me/activity?limit=500&before=MTc5Ng",
@@ -288,7 +292,21 @@ test("hosts accept only exact version 2 intents, without extra fields", () => {
   };
   const carriedMute = parseIntentWire(carryMute);
   expect(carriedMute && intentWire(carriedMute)).toEqual(carryMute);
+  const thread = { channel_id: channel, root_id: root };
+  const follow = {
+    type: "set_follow",
+    target: thread,
+    follow: "unfollowed",
+    at: 1796742805,
+  };
+  const followed = parseIntentWire(follow);
+  expect(followed && intentWire(followed)).toEqual(follow);
   for (const rejected of [
+    { ...follow, target },
+    { ...follow, follow: "auto" },
+    { ...follow, at: undefined },
+    { ...follow, at: 2 ** 32 },
+    { ...follow, state: "muted" },
     { type: "mark_read", target },
     { type: "mark_through", target, message_id: "short" },
     { type: "set_state", target, state: "loud" },

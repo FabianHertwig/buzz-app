@@ -286,6 +286,7 @@ export function activityPresentation(
   /** The whole loaded conversation, when rows are one displayed level of it:
    * a signed claim may name a request loaded at another level. */
   loaded: readonly ChannelMessage[] = rows,
+  exclude?: ReadonlySet<string>,
 ) {
   if (
     !rows.some(
@@ -417,7 +418,7 @@ export function activityPresentation(
   );
   const bubbleAnchors = new Set<string>();
   const byRow = new Map<string, ActivityRowPresentation>();
-  for (const run of activityRuns(rows, requests)) {
+  for (const run of activityRuns(rows, requests, exclude)) {
     const end = run.at(-1);
     const failure = end && neighbor(end.id, 1);
     const history =
@@ -464,6 +465,7 @@ export function activityPresentation(
     const anchor = neighbor(first.id, -1);
     const standalone =
       !anchor ||
+      exclude?.has(anchor.id) ||
       !!anchor.membership ||
       anchor.audience === "agents" ||
       anchor.authorId !== first.authorId ||
@@ -556,11 +558,21 @@ export function useActivityPresentation(
   activity: Activity | undefined,
   agents: ReadonlySet<string> | undefined,
   rootId?: string,
+  exclude?: ReadonlySet<string>,
 ) {
   const snapshot = useActivityHistorySnapshot(activity, rows[0]?.channelId);
   return useMemo(
-    () => activityPresentation(rows, snapshot, agents, rootId),
-    [rows, snapshot, agents, rootId],
+    () =>
+      activityPresentation(
+        rows,
+        snapshot,
+        agents,
+        rootId,
+        undefined,
+        rows,
+        exclude,
+      ),
+    [rows, snapshot, agents, rootId, exclude],
   );
 }
 

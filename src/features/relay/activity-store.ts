@@ -12,9 +12,11 @@ import {
   ACTIVITY_PAGE_LIMIT,
   activityQuery,
   activityRowWire,
+  followsQuery,
   intentWire,
   isActivityChannelUuid,
   parseActivityPage,
+  parseFollowPage,
   parseIntentResponse,
   type ActivityApiHost,
   type ActivityPage,
@@ -90,12 +92,15 @@ export const POST_WRITE_SYNC_DEBOUNCE_MS = 1_000;
 /** Longest wait before an own-message-from-elsewhere check fires during a
  * stream, as a multiple of `postWriteSyncDebounceMs`. */
 const CHECK_MAX_WAIT_FACTOR = 1.5;
+/** Signals of this client's latest writes it remembers, so it can tell them
+ * from another device's; forgetting one costs one extra read. */
+export const OWN_SIGNALS_MAX = 16;
 const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 
 export const activityRowKey = (row: Pick<ActivityRow, "kind" | "id">) =>
   `${row.kind}:${row.id}`;
 
-class ActivityReadError extends Error {
+export class ActivityReadError extends Error {
   constructor(
     readonly status: number,
     readonly retryAfterMs: number,
@@ -478,14 +483,15 @@ function retryDelay(error: unknown, failures: number, random: () => number) {
   return Math.max(capped, backoff * (0.5 + random() / 2));
 }
 
-/** Fixed-size summary of live `observe()` updates to one row while a read is
- * in flight, preserving newer previews, unread state, and totals. */
+/** Fixed-size summary of live `observe()` updates and marks to one row while a
+ * read is in flight, preserving newer previews, unread state, and totals. */
 type LiveRowUpdate = {
-  /** Unread state before the first live update during this read, matching what
+  /** Unread state before the first update during this read, matching what
    * `page.totals` was computed against for rows omitted from `page.rows`. */
   startUnread: boolean;
-  /** Latest live preview and receipt `at` applied locally during this read. */
-  preview: Readonly<{
+  /** Latest live preview and receipt `at` applied locally during this read.
+   * Undefined if only marks were. */
+  preview?: Readonly<{
     id: string;
     pubkey: string;
     createdAt: number;
@@ -496,7 +502,13 @@ type LiveRowUpdate = {
    * from elsewhere arrived. */
   definite?:
     | Readonly<{ state: "read" }>
-    | Readonly<{ state: "unread"; messageId: string }>;
+    | Readonly<{ state: "unread"; messageId: string }>
+    /** A mark on the row while it showed that message, applied after it. */
+    | Readonly<{
+        state: "marked";
+        unread: boolean;
+        messageId: string | undefined;
+      }>;
 };
 
 export class ActivityStore {
@@ -523,6 +535,9 @@ export class ActivityStore {
   /** Monotonic sequence incremented whenever any GET (`since` or `fill`)
    * starts, so a POST echo can tell a read that began after its dispatch. */
   private readSeq = 0;
+  /** The latest read whose answer applied or will: a check's can be dropped,
+   * so a check counts once applied. */
+  private covering = 0;
   /** Bumped by `clear`, so a read or write begun before it is dropped. */
   private epoch = 0;
   private refreshed = false;
@@ -577,6 +592,8 @@ export class ActivityStore {
   // Only the reading handle retains the marks whose outcomes it needs.
   private readonly appliedThrough = new WeakSet<ReadIntent>();
 
+  private ownSignals: readonly string[] = [];
+  private sendingFollows: Promise<unknown> = Promise.resolve();
   private readonly inFlight = new Set<ReadIntent>();
   /** Intents already counted once toward `writeOutcomes.unknown` so backoff
    * retries during an outage never multiply `unknown` counts. */
@@ -707,6 +724,33 @@ export class ActivityStore {
     return this.host.carryState === true;
   }
 
+  get supportsFollowSync() {
+    return this.host.followSync === true;
+  }
+
+  /** The viewer's thread follows that changed after `after`. */
+  readFollows = async (after: number) =>
+    parseFollowPage(await this.request(followsQuery(after)));
+
+  /** Sends follows beside the mark queue, so neither waits for the other. The
+   * rows they change are left to the caller's next `refresh()`. */
+  sendFollows = (intents: readonly ReadIntent[]) => {
+    const sent = this.write(intents);
+    this.sendingFollows = sent;
+    return sent;
+  };
+
+  /** Whether the relay advertised `buzz-v1-read-state-signal` in NIP-11. */
+  get supportsReadStateSignal() {
+    return this.host.readStateSignal === true;
+  }
+
+  /** Whether this client's own write sent the read-state signal with this
+   * content. The read after every write already covers it. */
+  sentSignal(content: string) {
+    return this.ownSignals.includes(content);
+  }
+
   /** Whether a `carry_state` import was already saved, here or by another
    * window; if so, the carried mutes still pending in shared storage become the
    * only import list, so a restart or stale window resumes just those. */
@@ -826,8 +870,23 @@ export class ActivityStore {
     });
   }
 
+  /** List reads that succeeded. Unlike `healthVersion`, writes and failed reads
+   * leave it alone. */
+  get listReads() {
+    return this.readCounts.since + this.readCounts.fill;
+  }
+
   get sinceReadStarted() {
     return this.sinceStarted;
+  }
+
+  get lastReadStarted() {
+    return this.readSeq;
+  }
+
+  /** The latest `lastReadStarted` whose answer is not dropped. */
+  get coveringRead() {
+    return this.covering;
   }
 
   get sinceReadCompleted() {
@@ -1027,18 +1086,25 @@ export class ActivityStore {
   }
 
   private mergeRow(pageRow: ActivityRow, update: LiveRowUpdate): ActivityRow {
-    if (pageRow.preview?.id === update.preview.id) return pageRow;
-    const { id, pubkey, createdAt, at } = update.preview;
-    let unread = pageRow.muted ? false : pageRow.unread;
-    if (update.definite?.state === "read") {
-      unread = false;
-    } else if (
-      update.definite?.state === "unread" &&
-      pageRow.preview?.id !== update.definite.messageId
-    ) {
-      unread = !pageRow.muted;
-    }
-    return { ...pageRow, preview: { id, pubkey, createdAt }, at, unread };
+    const { preview, definite } = update;
+    const marked = definite?.state === "marked";
+    const pageId = pageRow.preview?.id;
+    // Under a mark alone, a page row with another message is the newer one.
+    if (
+      preview
+        ? preview.id === pageId && !marked
+        : !marked || definite.messageId !== pageId
+    )
+      return pageRow;
+    let unread = pageRow.unread;
+    if (marked) unread = definite.unread;
+    else if (definite?.state === "read") unread = false;
+    else if (definite?.state === "unread" && pageId !== definite.messageId)
+      unread = true;
+    const merged = { ...pageRow, unread: unread && !pageRow.muted };
+    if (!preview) return merged;
+    const { id, pubkey, createdAt, at } = preview;
+    return { ...merged, preview: { id, pubkey, createdAt }, at };
   }
 
   /** Applies a `since` page beneath any fixed-size per-row live updates
@@ -1066,6 +1132,7 @@ export class ActivityStore {
             }),
           )
         : undefined;
+    const { marker } = list;
     list.apply(page, false);
     const inPage = new Set(page.rows.map(activityRowKey));
     for (const [key, update] of live) {
@@ -1075,6 +1142,14 @@ export class ActivityStore {
         const merged = this.mergeRow(current, update);
         const baseline = prevUnread?.get(key) ?? current.unread;
         list.rows.set(key, merged);
+        // The page may hold a newer change than the mark, made elsewhere: the
+        // read that follows the mark asks for it again. A newer message needs no
+        // help: the relay repeats recent ones.
+        if (
+          update.definite?.state === "marked" &&
+          merged.unread !== current.unread
+        )
+          list.marker = marker;
         list.adjustTotal(merged.kind, Number(merged.unread) - Number(baseline));
       } else if (page.totals !== null) {
         list.adjustTotal(
@@ -1087,18 +1162,19 @@ export class ActivityStore {
   }
 
   /** The list after one read: `list` with a `since` page applied, or a
-   * fresh one from page one (`page` undefined). Only own-message checks merge
-   * live updates observed while the read is in flight, since any write drops
-   * the check reply instead of racing it. When `shouldDrop` turns true before
-   * applying, leaves `list` and its marker untouched. */
+   * fresh one from page one (`page` undefined). Live updates observed while the
+   * read is in flight are merged, as its answer can predate them. When
+   * `shouldDrop` turns true before applying, leaves `list` and its marker
+   * untouched. */
   private async readOnce(
     list: ActivityList,
     isCheck: boolean,
     shouldDrop: () => boolean,
   ) {
     const readSeq = ++this.readSeq;
-    const live = isCheck ? new Map<string, LiveRowUpdate>() : undefined;
-    if (live) this.liveDuringRead = live;
+    if (!isCheck) this.covering = readSeq;
+    const live = new Map<string, LiveRowUpdate>();
+    this.liveDuringRead = live;
     try {
       if (list.marker !== null) {
         const sinceSeq = ++this.sinceStarted;
@@ -1106,8 +1182,7 @@ export class ActivityStore {
         if (shouldDrop())
           return { list, sinceSeq, readSeq, page, dropped: true as const };
         if (!page.reset) {
-          if (live) this.applyPageWithLive(list, page, live);
-          else list.apply(page);
+          this.applyPageWithLive(list, page, live);
           return { list, sinceSeq, readSeq, page, dropped: false as const };
         }
         this.readCounts.reset++;
@@ -1121,10 +1196,12 @@ export class ActivityStore {
           page: undefined,
           dropped: true as const,
         };
-      if (live?.size) {
+      if (live.size) {
         for (const [key, update] of live) {
           const current = filled.rows.get(key);
-          if (!current) continue;
+          // The page may hold a newer change than a mark, made elsewhere. The
+          // read that follows the mark brings it if the page is older.
+          if (!current || update.definite?.state === "marked") continue;
           filled.put(this.mergeRow(current, update), true);
         }
         filled.trim();
@@ -1137,7 +1214,7 @@ export class ActivityStore {
         dropped: false as const,
       };
     } finally {
-      if (live && this.liveDuringRead === live) this.liveDuringRead = undefined;
+      if (this.liveDuringRead === live) this.liveDuringRead = undefined;
     }
   }
 
@@ -1191,6 +1268,7 @@ export class ActivityStore {
       }
       this.firstReadyKind ??= page ? "since" : "fill";
       this.list = list;
+      this.covering = readSeq;
       for (const [channelId, applied] of this.appliedStates)
         if (readSeq > applied.readSeq) this.appliedStates.delete(channelId);
         else this.restate(applied);
@@ -1262,6 +1340,20 @@ export class ActivityStore {
   /** Reads `since` (or page one with no marker). Concurrent calls share one
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => this.startSync(false);
+
+  /** `sync()` in place of the read scheduled after a write, unless your own
+   * message from elsewhere still needs time to settle on the relay. */
+  syncNow = (): Promise<void> => {
+    if (this.checkSettleAt <= this.now()) this.clearPendingSyncTimer();
+    return this.sync();
+  };
+
+  /** Reads the rows a carry or a follow changed. That covers the read a mark
+   * scheduled too, but not a check still settling. */
+  refresh = () => {
+    this.checkDueOnWriteFailure = false;
+    void this.syncNow();
+  };
 
   /** Runs `sync()` immediately when no successful read landed within
    * `minAgeMs`; otherwise schedules one trailing read at floor expiry so
@@ -1441,6 +1533,10 @@ export class ActivityStore {
         }),
         intents.length,
       );
+      if (parsed.signal !== undefined)
+        this.ownSignals = [...this.ownSignals, parsed.signal].slice(
+          -OWN_SIGNALS_MAX,
+        );
       parsed.outcomes.forEach((outcome, at) => {
         if (outcome === "unknown") countUnknown(intents[at]);
         else this.writeOutcomes[outcome]++;
@@ -1465,6 +1561,7 @@ export class ActivityStore {
           invalid ? ("invalid" as const) : ("unknown" as const),
         ),
         rows: [],
+        follows: [],
         retryAfterMs: terminal ? 0 : Math.min(RETRY_AFTER_MAX_MS, asked),
         failed: true,
         terminal,
@@ -1477,7 +1574,28 @@ export class ActivityStore {
   }
 
   /** Resolves once every dispatched write currently in flight has settled. */
-  whenFlushed = (): Promise<void> => this.writing.then(() => {});
+  whenFlushed = async (): Promise<void> => {
+    await Promise.all([this.writing, this.sendingFollows]);
+  };
+
+  /** Resolves once the running reads, if any, have settled. */
+  whenRead = async (): Promise<void> => this.reading?.catch(() => {});
+
+  /** Keeps a mark that just changed `previous` into `row` over the answer of a
+   * read in flight, unless a live message arrived after what it covers. */
+  private keepMark(
+    previous: ActivityRow | undefined,
+    row: ActivityRow | undefined,
+  ) {
+    const live = this.liveDuringRead;
+    if (!live || !previous || !row) return;
+    const key = activityRowKey(row);
+    const update = live.get(key) ?? { startUnread: previous.unread };
+    const messageId = row.preview?.id;
+    if (update.preview && update.preview.id !== messageId) return;
+    update.definite = { state: "marked", unread: row.unread, messageId };
+    live.set(key, update);
+  }
 
   /** Applies echoed rows from a POST response unless a `since`/`fill` read
    * started after dispatch already updated that row. */
@@ -1490,7 +1608,9 @@ export class ActivityStore {
       const key = activityRowKey(row);
       const lastSeq = this.rowReadSeq.get(key) ?? 0;
       if (lastSeq > readSeqAtDispatch) continue;
+      const previous = this.list.rows.get(key);
       this.list.put(row, true);
+      this.keepMark(previous, row);
       // Writes can keep deferring the list read that clears these timestamps.
       this.echoedAt.delete(key);
       this.echoedAt.set(key, this.now());
@@ -1572,7 +1692,10 @@ export class ActivityStore {
               laterThrough.has(scopeKeyOf(entry.intent.target))
             )
               return;
-            this.list.intend(entry.intent);
+            this.keepMark(
+              this.list.intend(entry.intent),
+              this.list.rowFor(entry.intent),
+            );
             applied.push(entry.intent);
           });
           this.held.unshift(...retry);
@@ -1770,11 +1893,7 @@ export class ActivityStore {
     const settled = await result;
     if (!settled.failed) {
       const refresh = () => {
-        if (!this.closed && epoch === this.epoch) {
-          this.checkDueOnWriteFailure = false;
-          if (this.checkSettleAt <= this.now()) this.clearPendingSyncTimer();
-          void this.sync();
-        }
+        if (!this.closed && epoch === this.epoch) this.refresh();
       };
       if (deferred) deferred.refresh = refresh;
       else refresh();

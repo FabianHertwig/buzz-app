@@ -73,7 +73,14 @@ export function NavigationHistoryControls({
   navigation: Navigation;
   forwardRef: Ref<HTMLButtonElement>;
 }) {
-  const state = useSyncExternalStore(navigation.subscribe, navigation.snapshot);
+  const canGoBack = useSyncExternalStore(
+    navigation.subscribe,
+    () => navigation.snapshot().canGoBack,
+  );
+  const canGoForward = useSyncExternalStore(
+    navigation.subscribe,
+    () => navigation.snapshot().canGoForward,
+  );
   return (
     <nav
       className="flex shrink-0 items-center gap-0"
@@ -85,7 +92,7 @@ export function NavigationHistoryControls({
         variant="ghost"
         aria-label="Go back"
         title="Go back"
-        disabled={!state.canGoBack}
+        disabled={!canGoBack}
         onClick={navigation.back}
         icon={<ArrowLeftIcon size={16} aria-hidden="true" />}
       />
@@ -96,7 +103,7 @@ export function NavigationHistoryControls({
         ref={forwardRef}
         aria-label="Go forward"
         title="Go forward"
-        disabled={!state.canGoForward}
+        disabled={!canGoForward}
         onClick={navigation.forward}
         icon={<ArrowRightIcon size={16} aria-hidden="true" />}
       />

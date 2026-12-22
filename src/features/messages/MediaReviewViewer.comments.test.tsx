@@ -633,6 +633,11 @@ it.each(["pointer", "keyboard"] as const)(
 
     expect(composer).toHaveFocus();
     expect(pause).toHaveBeenCalledOnce();
+
+    // The user can enter a comment before a slow clip has metadata.
+    const play = vi.spyOn(video, "play").mockClear();
+    fireEvent.loadedMetadata(video);
+    expect(play).not.toHaveBeenCalled();
   },
 );
 

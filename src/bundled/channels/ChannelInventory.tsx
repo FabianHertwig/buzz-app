@@ -42,8 +42,10 @@ import {
   type Ref,
   type RefObject,
 } from "react";
+import { createPortal } from "react-dom";
 import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { lifecycleNoun } from "./ChannelLifecycleDialog";
+import { visibilityNeedsRetry } from "../../features/relay/channel-lifecycle";
 import type { ChannelLifecycleAction } from "../../features/relay/channel-lifecycle-protocol";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
 import {
@@ -859,8 +861,8 @@ export function ChannelInventory({
   );
   const visibilityFailed = useSyncExternalStore(
     lifecycle.subscribe,
-    () => lifecycle.snapshot().status === "error",
-    () => lifecycle.snapshot().status === "error",
+    () => visibilityNeedsRetry(lifecycle.snapshot()),
+    () => visibilityNeedsRetry(lifecycle.snapshot()),
   );
   const visibilityRequest = useRef<AbortController | undefined>(undefined);
   // Roster commits join an in-flight refresh; only unmount or a new lifecycle
@@ -3181,20 +3183,16 @@ export function ChannelInventory({
             </Button>
           </ToastNotice>
         ))}
-        {!cached && visibilityFailed && (
-          <div role="alert">
-            Hidden conversations could not be refreshed.{" "}
-            <Button
-              onClick={() =>
-                void lifecycle.refreshVisibility(
-                  visibilityRequest.current?.signal,
-                )
-              }
-            >
-              Retry hidden conversations
-            </Button>
-          </div>
-        )}
+        {/* Says once what HiddenConversationsNotice shows; in the body, so a
+              closed sidebar does not hide it. */}
+        {!cached &&
+          visibilityFailed &&
+          createPortal(
+            <p role="alert" className="sr-only">
+              Hidden conversations could not be refreshed.
+            </p>,
+            document.body,
+          )}
       </>
     ),
     team: (children) => (

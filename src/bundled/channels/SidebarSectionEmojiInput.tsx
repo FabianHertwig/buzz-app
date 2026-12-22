@@ -8,7 +8,7 @@ import {
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
 import { CUSTOM_REACTION } from "../../features/relay/emoji";
-import { EmojiPicker } from "../emoji/EmojiPicker";
+import { EmojiPicker, preloadEmojiPicker } from "../emoji/EmojiPicker";
 import { SmileyIcon } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { InputGroup } from "../../shared/design-system/ui/InputGroup";
@@ -58,6 +58,8 @@ export function SidebarSectionEmojiInput({
             aria-haspopup="dialog"
             aria-expanded={pickerOpen && !disabled}
             aria-controls={pickerOpen && !disabled ? pickerId : undefined}
+            onPointerEnter={preloadEmojiPicker}
+            onFocus={preloadEmojiPicker}
             disabled={disabled}
             onClick={() => {
               if (pickerOpen) return close();

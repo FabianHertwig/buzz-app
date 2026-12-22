@@ -539,6 +539,12 @@ it("bindRelayActivity sends a confirmed mute after a failed preferences refresh"
     sentHere: () => false,
     store,
     source,
+    follows: {
+      entries: () => new Map(),
+      own: () => new Map(),
+      setRelay: () => {},
+      subscribe: () => () => {},
+    },
     followerMuted: () => new Set(mutedIds),
     subscribeRoster: () => () => {},
     subscribeMuted: (listener) => {

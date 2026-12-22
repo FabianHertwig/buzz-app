@@ -1,1 +1,4 @@
-export { PackedAgentAvatar } from "../../features/agents/PackedAgentAvatar";
+export {
+  PackedAgentAvatar,
+  PackedAvatarsTogether,
+} from "../../features/agents/PackedAgentAvatar";
