@@ -1,5 +1,11 @@
 import { SEARCH_DEBOUNCE_MS } from "../../shared/search-debounce";
 import type { ConversationHostServices } from "../conversation/ConversationHost";
+import type {
+  ComposerCompletion,
+  ConversationExtensions,
+} from "../conversation/contracts";
+import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { composerDOMFixture } from "../messages/composer-testing";
@@ -43,6 +49,8 @@ import { keypair, profile, signed } from "../relay/testing";
 import { eventDto } from "../relay/events";
 import { NewMessage } from "./NewMessage";
 import { readView, writeView } from "../../shared/view-state";
+import { signedMessageTokenTags } from "../messages/message-tokens";
+import { QUIET_LIMIT } from "../messages/quiet-mentions";
 import { mentionDraft } from "../messages/mention-draft";
 import { createAgentChoices } from "../agents/choices";
 import type { LocalAgentsSnapshot } from "../agents/local";
@@ -107,7 +115,10 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
-function setup({ archived = [] as string[] } = {}) {
+function setup({
+  archived = [] as string[],
+  extensions = undefined as ConversationExtensions | undefined,
+} = {}) {
   const empty: never[] = [];
   const emoji = { status: "ready", entries: empty };
   const profiles = new Map();
@@ -264,6 +275,7 @@ function setup({ archived = [] as string[] } = {}) {
           : { to: typeof to === "string" ? [to] : to, at }
       }
       starred={starred}
+      extensions={extensions}
       channels={channels.channels}
       host={
         {
@@ -1219,12 +1231,13 @@ it("keeps each person's draft while another, or a new message, is shown", async 
   );
 });
 
-it("sends someone named outside the new DM as a reference", async () => {
-  const t = setup();
-  const [first, , third] = people;
-  if (!first || !third) throw new Error("No people");
+it("sends someone named outside the new DM, or after @., as a reference", async () => {
+  const t = setup({ extensions: await bundledMentionExtensions() });
+  const [first, , third, , fifth] = people;
+  if (!first || !third || !fifth) throw new Error("No people");
   t.profiles.set(first.pubkey, { name: first.name });
   t.profiles.set(third.pubkey, { name: third.name });
+  t.profiles.set(fifth.pubkey, { name: fifth.name });
   const text = "@Person 1 meet @Person 3";
   writeView(scope, `direct-message:draft:${first.pubkey}`, {
     text,
@@ -1245,12 +1258,152 @@ it("sends someone named outside the new DM as a reference", async () => {
     "Person 3 isn't in this DM and won't be notified.",
   );
   expect(notice).not.toHaveTextContent("Person 1");
+  // A name picked after @. is named, not notified: a reference too. The one
+  // person in To isn't offered, since the DM it starts notifies them.
+  await t.user.type(screen.getByRole("textbox"), " and @.Person ");
+  expect(
+    await screen.findByRole("option", { name: /Person 5.*won't be notified/ }),
+  ).toBeVisible();
+  expect(screen.queryByRole("option", { name: /Person 1(?!\d)/ })).toBeNull();
+  await t.user.type(screen.getByRole("textbox"), "5", { skipClick: true });
+  await t.user.click(
+    await screen.findByRole("option", { name: /Person 5.*won't be notified/ }),
+  );
   await t.user.click(send());
   await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
   const [, , mentions, , , references] = t.messages.send.mock.calls[0] ?? [];
   expect(mentions).toEqual([first.pubkey]);
-  expect(references).toEqual([third.pubkey]);
+  expect(references).toEqual([third.pubkey, fifth.pubkey]);
 });
+
+it("sends a team picked in New message as its members' names and one tag", async () => {
+  const t = setup();
+  const [first, , third] = people;
+  if (!first || !third) throw new Error("No people");
+  for (const person of [first, third])
+    t.profiles.set(person.pubkey, { name: person.name });
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text: "@Crew hello",
+    recipients: [first, third].map(({ pubkey, name }) => ({
+      pubkey,
+      name,
+      team: "Crew",
+      start: 0,
+      end: 5,
+    })),
+  });
+  let signed: string[][] = [];
+  const deliver = t.messages.send.getMockImplementation();
+  t.messages.send.mockImplementation((...args) => {
+    signed = signedMessageTokenTags();
+    return deliver?.(...args) ?? "";
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("@Crew hello"),
+  );
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  expect(t.messages.send.mock.calls[0]?.[1]).toBe(
+    `@${first.name} @${third.name} hello`,
+  );
+  expect(signed).toEqual([["buzz:team", "Crew", first.pubkey, third.pubkey]]);
+});
+
+it("refuses to name the one person in To without notifying them, since the DM it starts notifies them", async () => {
+  const t = setup();
+  const [first] = people;
+  if (!first) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  // A draft that named them quietly before they were the only recipient.
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text: "ask @Person 1",
+    recipients: [],
+    quiet: [
+      {
+        pubkey: first.pubkey,
+        name: first.name,
+        start: 4,
+        end: 13,
+        quiet: true,
+      },
+    ],
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("ask @Person 1"),
+  );
+  await t.user.click(send());
+  expect(
+    await screen.findByText(
+      "Person 1 already gets every message in this DM, so you can't name them without notifying them.",
+    ),
+  ).toBeVisible();
+  expect(t.messages.send).not.toHaveBeenCalled();
+});
+
+it("refuses a first message naming more than 32 people without notifying them before it opens the DM", async () => {
+  const t = setup();
+  const [first, , third] = people;
+  if (!first || !third) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  // 32 quiet names, the most a draft holds, and someone tagged outside the
+  // DM, whom the message names without notifying too.
+  let text = "ask";
+  const span = (name: string) => {
+    const start = text.length + 1;
+    text += ` @${name}`;
+    return { start, end: text.length };
+  };
+  const quiet = Array.from({ length: 32 }, (_, index) => ({
+    pubkey: keypair().pubkey,
+    name: `Q${index}`,
+    quiet: true as const,
+    ...span(`Q${index}`),
+  }));
+  const outside = { ...third, ...span(third.name) };
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text,
+    recipients: [outside],
+    quiet,
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent(/Person 3$/),
+  );
+  await t.user.click(send());
+  expect(await screen.findByText(QUIET_LIMIT)).toBeVisible();
+  expect(t.directMessages.open).not.toHaveBeenCalled();
+  expect(t.messages.send).not.toHaveBeenCalled();
+});
+
+/** The bundled mentions plugin's own completions, `@name` and `@.name`. */
+async function bundledMentionExtensions() {
+  const { apply } = await import("../../bundled/mentions");
+  const completions: Contribution<ComposerCompletion>[] = [];
+  apply({
+    conversation: {
+      registerCompletion: (completion: ComposerCompletion & { id: string }) => {
+        const entry = {
+          ...completion,
+          key: `buzz.mentions/${completion.id}`,
+          pluginId: "buzz.mentions",
+          revision: "1",
+        };
+        bundledContribution(entry);
+        completions.push(entry);
+      },
+      registerTool: () => {},
+    },
+  } as never);
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  return {
+    tools: none,
+    inline: none,
+    completions: { snapshot: () => completions, subscribe: () => () => {} },
+  } as unknown as ConversationExtensions;
+}
 
 it("keeps a draft for whom it was while its recipient is replaced", async () => {
   const t = setup();

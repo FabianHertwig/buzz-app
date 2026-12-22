@@ -1,0 +1,229 @@
+{
+  "now": 1800000000000,
+  "viewer": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+  "rows": {
+    "lapsed": {
+      "id": "bbde506664aa0ef37d8229fce220a8276534171e0289a389346ef6750690a2bb",
+      "lane": "channel:lapsed",
+      "class": "content",
+      "state": "expired",
+      "rev": 4,
+      "attempts": 1,
+      "nextAttemptAt": 1800000001000,
+      "deadline": 1800000001000,
+      "event": {
+        "id": "bbde506664aa0ef37d8229fce220a8276534171e0289a389346ef6750690a2bb",
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "kind": 9,
+        "created_at": 1799999161,
+        "content": "sent, never confirmed, then out of time",
+        "tags": [
+          ["h", "lapsed"],
+          ["client-id", "00000000-0000-4000-8000-000000000001"],
+          ["ms", "1"]
+        ]
+      },
+      "signed": {
+        "id": "bbde506664aa0ef37d8229fce220a8276534171e0289a389346ef6750690a2bb",
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "sig": "773a3e358f287b7f9233d394c4d2f836033eabdf324514135789fd3e9e7919eab88a8d70135e7370ceafda08fe5befcd0a59f56987f9be85fd9351d325471f20",
+        "created_at": 1799999161,
+        "kind": 9,
+        "content": "sent, never confirmed, then out of time",
+        "tags": [
+          ["h", "lapsed"],
+          ["client-id", "00000000-0000-4000-8000-000000000001"],
+          ["ms", "1"]
+        ]
+      },
+      "dispatched": true,
+      "createdAt": 1799999161001,
+      "error": "Not sent. Retry sends it again as a new message.",
+      "v": 1
+    },
+    "refused": {
+      "id": "bc00006e2e8770be59dbe1d901a5060393b02ebf0b87cd9e39bb4a3410cbf8cd",
+      "lane": "channel:refused",
+      "class": "content",
+      "state": "failed",
+      "rev": 3,
+      "attempts": 1,
+      "nextAttemptAt": 0,
+      "deadline": 1800000841000,
+      "event": {
+        "id": "bc00006e2e8770be59dbe1d901a5060393b02ebf0b87cd9e39bb4a3410cbf8cd",
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "kind": 9,
+        "created_at": 1800000001,
+        "content": "the relay refused this",
+        "tags": [
+          ["h", "refused"],
+          ["client-id", "00000000-0000-4000-8000-000000000002"],
+          ["ms", "2"]
+        ]
+      },
+      "signed": {
+        "id": "bc00006e2e8770be59dbe1d901a5060393b02ebf0b87cd9e39bb4a3410cbf8cd",
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "sig": "042d9a23c262d928fe64ec0a5f4b5c138b25e5f6fb0f68cb031bd30c37de20475d56a15a7e53605e9427a4c6c9fcc5a9d46324480ae0239caedac7764f45177b",
+        "created_at": 1800000001,
+        "kind": 9,
+        "content": "the relay refused this",
+        "tags": [
+          ["h", "refused"],
+          ["client-id", "00000000-0000-4000-8000-000000000002"],
+          ["ms", "2"]
+        ]
+      },
+      "createdAt": 1800000001002,
+      "error": "blocked: you cannot post here",
+      "refused": true,
+      "v": 1
+    },
+    "uncertain": {
+      "id": "37c4db71affbd442489dfd77cf55c7add1b5a777739688376efcbfe8e8bf0c7f",
+      "lane": "channel:uncertain",
+      "class": "content",
+      "state": "pending",
+      "rev": 3,
+      "attempts": 1,
+      "nextAttemptAt": 1800000002000,
+      "deadline": 1800000841000,
+      "event": {
+        "id": "37c4db71affbd442489dfd77cf55c7add1b5a777739688376efcbfe8e8bf0c7f",
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "kind": 9,
+        "created_at": 1800000001,
+        "content": "sent, not yet confirmed",
+        "tags": [
+          ["h", "uncertain"],
+          ["client-id", "00000000-0000-4000-8000-000000000003"],
+          ["ms", "3"]
+        ]
+      },
+      "signed": {
+        "id": "37c4db71affbd442489dfd77cf55c7add1b5a777739688376efcbfe8e8bf0c7f",
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "sig": "2cd7a1c749567d9934d68e143d0377904fd11201f4facaedf4950a23972ca7144dbf866aa608a9688f5d419348624e9c2b034e4944fc18f5e2f500badfe24221",
+        "created_at": 1800000001,
+        "kind": 9,
+        "content": "sent, not yet confirmed",
+        "tags": [
+          ["h", "uncertain"],
+          ["client-id", "00000000-0000-4000-8000-000000000003"],
+          ["ms", "3"]
+        ]
+      },
+      "createdAt": 1800000001003,
+      "dispatched": true,
+      "v": 1
+    },
+    "stale": {
+      "id": "49ec23173683a37e75ef34bacf8957f440ff43eff8be22b5af47b3a397511ca3",
+      "lane": "channel:stale",
+      "class": "content",
+      "state": "expired",
+      "rev": 1,
+      "attempts": 0,
+      "nextAttemptAt": 0,
+      "deadline": 1799997240000,
+      "event": {
+        "id": "49ec23173683a37e75ef34bacf8957f440ff43eff8be22b5af47b3a397511ca3",
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "kind": 9,
+        "created_at": 1799996400,
+        "content": "too old before it was ever sent",
+        "tags": [
+          ["h", "stale"],
+          ["client-id", "00000000-0000-4000-8000-000000000004"],
+          ["ms", "4"]
+        ]
+      },
+      "createdAt": 1799996400004,
+      "error": "Not sent. Retry sends it again as a new message.",
+      "v": 1
+    },
+    "unsent": {
+      "id": "a86e9c69709b03ea79bce4a59a794ff167e5e3947ca65bc624d724302ede47fc",
+      "lane": "channel:chat",
+      "class": "content",
+      "state": "pending",
+      "rev": 0,
+      "attempts": 0,
+      "nextAttemptAt": 0,
+      "deadline": 1800000841000,
+      "event": {
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "kind": 9,
+        "created_at": 1800000001,
+        "content": "typed while offline",
+        "tags": [
+          ["h", "chat"],
+          ["client-id", "00000000-0000-4000-8000-000000000005"],
+          ["ms", "5"]
+        ],
+        "id": "a86e9c69709b03ea79bce4a59a794ff167e5e3947ca65bc624d724302ede47fc"
+      },
+      "createdAt": 1800000001005,
+      "v": 1
+    },
+    "edit": {
+      "id": "dafa5460a7d794a82a4936387f59781cf5a3e1afe5a85a78a3070eded4f91ffc",
+      "lane": "channel:chat",
+      "class": "content",
+      "state": "pending",
+      "rev": 0,
+      "attempts": 0,
+      "nextAttemptAt": 0,
+      "deadline": 1800000841000,
+      "event": {
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "kind": 40003,
+        "created_at": 1800000001,
+        "content": "typed while offline, edited",
+        "tags": [
+          ["h", "chat"],
+          [
+            "e",
+            "a86e9c69709b03ea79bce4a59a794ff167e5e3947ca65bc624d724302ede47fc"
+          ],
+          ["client-id", "00000000-0000-4000-8000-000000000006"],
+          ["ms", "6"]
+        ],
+        "id": "dafa5460a7d794a82a4936387f59781cf5a3e1afe5a85a78a3070eded4f91ffc"
+      },
+      "createdAt": 1800000001006,
+      "dependsOn": "a86e9c69709b03ea79bce4a59a794ff167e5e3947ca65bc624d724302ede47fc",
+      "v": 1
+    },
+    "removal": {
+      "id": "f07d32d0097e6206270f2a7f1410bfd1cdcf483a4ea70124a63b7e58c826dbcd",
+      "lane": "channel:chat",
+      "class": "content",
+      "state": "pending",
+      "rev": 0,
+      "attempts": 0,
+      "nextAttemptAt": 0,
+      "deadline": 1800000841000,
+      "event": {
+        "pubkey": "c5fc228bde61e1779c8e38a2e73e1de7912fad352359c01cb634759262cb4e3e",
+        "kind": 5,
+        "created_at": 1800000001,
+        "content": "",
+        "tags": [
+          ["h", "chat"],
+          [
+            "e",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          ],
+          ["k", "9"],
+          ["client-id", "00000000-0000-4000-8000-000000000007"],
+          ["ms", "7"]
+        ],
+        "id": "f07d32d0097e6206270f2a7f1410bfd1cdcf483a4ea70124a63b7e58c826dbcd"
+      },
+      "createdAt": 1800000001007,
+      "v": 1
+    }
+  }
+}

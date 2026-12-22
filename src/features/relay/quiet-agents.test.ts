@@ -99,6 +99,8 @@ function setup(
     activity?: (channelIds: readonly string[]) => Promise<RelayEvent[]>;
     /** Messages a read by id finds, as a background lookup asks. */
     stored?: readonly RelayEvent[];
+    /** Enable relay Activity mode so local tags auto-follow threads. */
+    relayActivity?: boolean;
   } = {},
 ) {
   const viewer = keypair(),
@@ -120,6 +122,21 @@ function setup(
           filters.some((filter) => filter.ids?.includes(event.id)),
         ),
       media: () => undefined,
+      ...(options.relayActivity
+        ? {
+            activityApi: {
+              request: async () =>
+                Response.json({
+                  rows: [],
+                  removed: [],
+                  totals: { channel: 0, dm: 0, solo: 0, thread: 0, mention: 0 },
+                  next: null,
+                  marker: "1.0",
+                  reset: false,
+                }),
+            },
+          }
+        : {}),
       ...(options.activity ? { channelActivity: options.activity } : {}),
       readState: {
         decode: async () => [],
@@ -136,6 +153,7 @@ function setup(
     },
     {
       readStateFloor: () => 0,
+      ...(options.relayActivity ? { activityMode: "on" as const } : {}),
       quietAgents: lists.registry,
       readStateStorage: {
         capture: async () => journal && readJournal(journal, viewer.pubkey),
@@ -353,6 +371,35 @@ it("agent mentions stay quiet unless an overlapping list counts them, then count
   countList.remove();
   quietList.mentions("quiet");
   expect(h.count("room")).toBe(0);
+});
+
+it("reclassifying a tagging agent as quiet drops its automatic thread follow", async () => {
+  const h = setup({ relayActivity: true });
+  await vi.waitFor(() =>
+    expect(h.session.relayActivity?.snapshot().status).toBe("ready"),
+  );
+  const root = message(h.person, "room", "thread root", 10);
+  const tag = message(h.agent, "room", "@you from an agent", 11, [
+    ["e", root.id, "", "root"],
+    ["e", root.id, "", "reply"],
+    ["p", h.viewer.pubkey],
+  ]);
+  const later = message(h.person, "room", "untagged follow-up", 12, [
+    ["e", root.id, "", "root"],
+    ["e", root.id, "", "reply"],
+  ]);
+  const list = h.lists.add("example-ci", [{ channelId: "room" }]);
+  h.emit([root, tag, later]);
+  // Before the agent's profile loads, its tag follows the thread.
+  expect(h.unread.following("room", root.id)).toBe(true);
+  // Once the profile loads and marks the agent quiet, the follow turns off.
+  await h.profiles();
+  expect(h.unread.following("room", root.id)).toBe(false);
+  // Turning mentions to count restores the follow, then quiet drops it again.
+  list.mentions("count");
+  expect(h.unread.following("room", root.id)).toBe(true);
+  list.mentions("quiet");
+  expect(h.unread.following("room", root.id)).toBe(false);
 });
 
 it("the host ignores a listed DM: an agent's messages there count as usual", async () => {

@@ -2730,7 +2730,7 @@ it.each(["bot", "member"])(
       "own",
     );
     await screen.findByRole("button", {
-      name: "Open owner profile: Carl (you)",
+      name: "Your agent, open owner profile: Carl (you)",
     });
     await t.user.click(
       screen.getByRole("button", { name: /^Actions for Morgan$/ }),

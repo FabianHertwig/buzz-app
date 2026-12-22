@@ -1,4 +1,5 @@
-import { hostComposerProvenance } from "../messages/mention-draft";
+import { MAX_QUIET, QUIET_LIMIT } from "../messages/quiet-mentions";
+import { draftTeams, hostComposerProvenance } from "../messages/mention-draft";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import { linkedDraftKey, readLinkedChat, type LinkedChat } from "./linked-chat";
 import {
@@ -536,6 +537,17 @@ function SoloDraftEditor({
       }
       const recipients = tagged.filter((key) => !references.includes(key));
       if (!recipients.length) throw new Error("Tag an agent to send.");
+      // Names typed with `@.` are references too, unless also tagged.
+      references = [
+        ...new Set([
+          ...references,
+          ...(draft.quiet ?? [])
+            .map((person) => person.pubkey)
+            .filter((key) => !recipients.includes(key)),
+        ]),
+      ];
+      // Before the chat exists, so a refused send leaves nothing behind.
+      if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
       // The workspace's agents join in the create with the tagged ones.
       const members = [...new Set([...recipients, ...(setup?.agents ?? [])])];
       // The agents already listed decide at once; only an unknown one waits
@@ -700,28 +712,31 @@ function SoloDraftEditor({
         recipients,
       );
       try {
-        signMessageTokens(draftTokens(draft), () =>
-          sendWithOwnerMentions(
-            session,
-            explicitRecipientIds?.filter((id) => recipients.includes(id)),
-            () =>
-              references.length || Object.keys(firstPicks).length
-                ? session.messages.send(
-                    channelId,
-                    text,
-                    recipients,
-                    uploaded,
-                    undefined,
-                    references,
-                    firstPicks,
-                  )
-                : session.messages.send(
-                    channelId,
-                    text,
-                    recipients,
-                    ...(uploaded.length ? [uploaded] : []),
-                  ),
-          ),
+        signMessageTokens(
+          draftTokens(draft),
+          () =>
+            sendWithOwnerMentions(
+              session,
+              explicitRecipientIds?.filter((id) => recipients.includes(id)),
+              () =>
+                references.length || Object.keys(firstPicks).length
+                  ? session.messages.send(
+                      channelId,
+                      text,
+                      recipients,
+                      uploaded,
+                      undefined,
+                      references,
+                      firstPicks,
+                    )
+                  : session.messages.send(
+                      channelId,
+                      text,
+                      recipients,
+                      ...(uploaded.length ? [uploaded] : []),
+                    ),
+            ),
+          draftTeams(draft),
         );
         files.clear();
         writeView(

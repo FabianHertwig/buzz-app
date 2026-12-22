@@ -17,6 +17,21 @@ import {
 } from "./calendar";
 
 export const ATTENTION_SCHEMA = "agent-attention/v1";
+/** v1 plus calendar timers (a timer's `schedule`). */
+export const ATTENTION_SCHEMA_V2 = "agent-attention/v2";
+
+/** The schema the relay stores `value` under (NIP-AP, "Schemas"): v2 only
+ * for a calendar timer, so a host that reads only v1 keeps running every
+ * other object. */
+export const attentionSchema = (value: unknown) =>
+  isCalendarTimer(value) ? ATTENTION_SCHEMA_V2 : ATTENTION_SCHEMA;
+
+/** A timer with a `schedule`. */
+export const isCalendarTimer = (value: unknown) =>
+  !!value &&
+  typeof value === "object" &&
+  (value as { type?: unknown }).type === "timer" &&
+  (value as { schedule?: unknown }).schedule !== undefined;
 
 export type Interest = Readonly<{
   type: "interest";
@@ -401,7 +416,11 @@ export function validateObject(
       destination(object);
       validateClassifier(object.classifier);
     } else fail('A watch/ value has type "event", "timer" or "source"');
-    const body = JSON.stringify({ schema: ATTENTION_SCHEMA, slug, value });
+    const body = JSON.stringify({
+      schema: attentionSchema(value),
+      slug,
+      value,
+    });
     if (bytes(body) > BODY_LIMIT)
       fail("The object is larger than 65,535 bytes");
     return undefined;

@@ -308,7 +308,8 @@ test.describe("Inline", () => {
     await page
       .getByRole("dialog", { name: "Activity in Alpha" })
       .getByRole("region", { name: "Unread threads" })
-      .getByRole("button", { name: /^Open unread thread.*Nested reply$/ })
+      .getByRole("button", { name: /^Open unread thread from / })
+      .filter({ hasText: "Nested reply" })
       .click();
     await expect(thread(page)).toBeVisible();
     await expect(

@@ -615,7 +615,10 @@ it("settles a signed old addressed edit after 500 newer ordinary rows without op
     status: "ready",
     incomplete: [],
   });
-  expect(filters.filter((filter) => filter["#e"])).toEqual([
+  // The unread repair's own edit read asks for no deletions.
+  expect(
+    filters.filter((filter) => filter["#e"] && filter.kinds?.includes(5)),
+  ).toEqual([
     { kinds: [40003, 5, 9005], "#e": [old.id], limit: 500 },
     {
       kinds: [40003, 5, 9005],

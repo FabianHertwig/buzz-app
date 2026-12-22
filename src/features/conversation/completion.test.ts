@@ -177,6 +177,32 @@ it("keeps the agent mark only when a bundled provider sets it to true", () => {
   ).toEqual([undefined, undefined, undefined]);
 });
 
+it("keeps a name-without-notifying choice only from a bundled provider", () => {
+  const published = {
+    items: [
+      {
+        id: "quiet",
+        label: "Fizz",
+        edit: {
+          mention: { pubkey: "a".repeat(64), name: "Fizz", quiet: true },
+        },
+      },
+    ],
+  };
+  const quiet = (entry: Contribution<ComposerCompletion>) => {
+    const edit = completionResult(published, entry).items[0]?.edit;
+    // The bundled plugin's flag is host-internal, not part of the contract.
+    return edit && "mention" in edit
+      ? (edit.mention as { quiet?: true }).quiet
+      : "missing";
+  };
+  const people = provider("people", 0, 3);
+  bundledContribution(people);
+  expect(quiet(people)).toBe(true);
+  // A plugin could otherwise keep the person it names from being notified.
+  expect(quiet(provider("plugin", 0, 3))).toBeUndefined();
+});
+
 it("copies and freezes batch recipients without allowing malformed or oversized edits", () => {
   const carl = { pubkey: "a".repeat(64), name: "Carl" };
   const recipients = [carl, { pubkey: "b".repeat(64), name: "Donut" }];
@@ -380,8 +406,28 @@ it("every bundled completion provider declares the style it is drawn in", () => 
   expect(styles).toEqual({
     "buzz.emoji/typeahead": "emoji",
     "buzz.mentions/typeahead": "mention",
+    "buzz.mentions/quiet": "mention",
     "buzz.mentions/folders": "mention",
     "buzz.mentions/skills": "mention",
     "buzz.channels/channel-typeahead": "channel",
   });
+});
+
+it("keeps a team chip's name only from a bundled provider, and only when it can be a chip", () => {
+  const mentions = [{ pubkey: "a".repeat(64), name: "Carl" }];
+  const team = (entry: Contribution<ComposerCompletion>, name: string) =>
+    completionResult(
+      {
+        items: [{ id: "crew", label: "Crew", edit: { mentions, team: name } }],
+      },
+      entry,
+    ).items[0]?.edit;
+  const people = provider("teams", 0, 3);
+  bundledContribution(people);
+  expect(team(people, "Crew")).toEqual({ mentions, team: "Crew" });
+  // A name that can't be one chip tags the members one by one.
+  for (const name of ["", " ", "crew\n\n# Title", "\u202ecrew"])
+    expect(team(people, name)).toEqual({ mentions });
+  // A plugin could otherwise claim a team the person never picked.
+  expect(team(provider("plugin", 0, 3), "Crew")).toEqual({ mentions });
 });

@@ -11,7 +11,7 @@ import type { ChannelMessage } from "../relay/contracts";
 import { useChannelActivitySubscription } from "../agents/use-channel-agent-activity";
 import type { RelaySession } from "../relay/session";
 import { sameRequestState } from "../agents/request-activity";
-import { requestWork, isSettledWork } from "../agents/request-work";
+import { indicatorWork, isSettledWork } from "../agents/request-work";
 import { continuesMessageGroup } from "./message-grouping";
 import { activityRuns, effectiveMessageAuthor } from "./activity-groups";
 
@@ -29,7 +29,7 @@ export type ActivityPresentation = ActivityRun & {
   /** Retires the live treatment only; coordination history remains readable. */
   retired: boolean;
   outcomes: Pick<
-    ReturnType<typeof requestWork>[number],
+    ReturnType<typeof indicatorWork>[number],
     "agent" | "state" | "reason"
   >[];
   /** Only the latest update run for an agent/request owns live work and Stop. */
@@ -131,7 +131,7 @@ function activityStatus(
             const link = causes.get(row.id) ?? row.replyParentId;
             return [row.id, ...(link ? [link] : [])];
           });
-        return requestWork(snapshot, latest.channelId, ids).filter(
+        return indicatorWork(snapshot, latest.channelId, ids).filter(
           (entry) => entry.agent === agent,
         );
       })
@@ -140,7 +140,7 @@ function activityStatus(
   // completion for an unlinked update. Keep those two evidence paths separate.
   const pending =
     snapshot && requestId
-      ? requestWork(snapshot, latest.channelId, requestId).filter(
+      ? indicatorWork(snapshot, latest.channelId, requestId).filter(
           (entry) =>
             participants.includes(entry.agent) && !isSettledWork(entry),
         )
@@ -286,6 +286,7 @@ export function activityPresentation(
   /** The whole loaded conversation, when rows are one displayed level of it:
    * a signed claim may name a request loaded at another level. */
   loaded: readonly ChannelMessage[] = rows,
+  exclude?: ReadonlySet<string>,
 ) {
   if (
     !rows.some(
@@ -417,7 +418,7 @@ export function activityPresentation(
   );
   const bubbleAnchors = new Set<string>();
   const byRow = new Map<string, ActivityRowPresentation>();
-  for (const run of activityRuns(rows, requests)) {
+  for (const run of activityRuns(rows, requests, exclude)) {
     const end = run.at(-1);
     const failure = end && neighbor(end.id, 1);
     const history =
@@ -464,6 +465,7 @@ export function activityPresentation(
     const anchor = neighbor(first.id, -1);
     const standalone =
       !anchor ||
+      exclude?.has(anchor.id) ||
       !!anchor.membership ||
       anchor.audience === "agents" ||
       anchor.authorId !== first.authorId ||
@@ -556,11 +558,21 @@ export function useActivityPresentation(
   activity: Activity | undefined,
   agents: ReadonlySet<string> | undefined,
   rootId?: string,
+  exclude?: ReadonlySet<string>,
 ) {
   const snapshot = useActivityHistorySnapshot(activity, rows[0]?.channelId);
   return useMemo(
-    () => activityPresentation(rows, snapshot, agents, rootId),
-    [rows, snapshot, agents, rootId],
+    () =>
+      activityPresentation(
+        rows,
+        snapshot,
+        agents,
+        rootId,
+        undefined,
+        rows,
+        exclude,
+      ),
+    [rows, snapshot, agents, rootId, exclude],
   );
 }
 

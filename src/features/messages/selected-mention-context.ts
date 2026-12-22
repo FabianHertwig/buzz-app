@@ -7,3 +7,7 @@ export const SelectedMentionContext = createContext<
 /** The agents a send from this composer addresses, as its session controls
  * show them; empty while editing. Host-internal. */
 export const AddressedAgentsContext = createContext<readonly string[]>([]);
+/** The agents a Solo chat's toolbar sends this composer's message to. The
+ * send notifies them whatever the text says, so they can't be named without
+ * notifying them. Host-internal. */
+export const ToolbarAgentsContext = createContext<readonly string[]>([]);

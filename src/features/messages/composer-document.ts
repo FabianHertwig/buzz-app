@@ -1,6 +1,7 @@
 import {
   Fragment,
   Schema,
+  Mark,
   Slice,
   type Node as EditorNode,
 } from "prosemirror-model";
@@ -10,11 +11,13 @@ import { scanMarkdown } from "../relay/message-content";
 import { DOCUMENT_DRAFT_LENGTH } from "../markdown/document-profile";
 import type {
   MentionDraft,
+  MentionRecipient,
   DraftRecipient,
   PendingMention,
 } from "./mention-draft";
 import type { ComposerResource } from "../conversation/contracts";
 import {
+  chipLabel,
   composerToken,
   composerTokenText,
   foreignToken,
@@ -174,6 +177,14 @@ export const composerSchema = new Schema<
       attrs: {
         source: {},
         recipient: { default: null },
+        /** `{ name, members }`: one chip for a saved team. `source` is
+         * `@name`, `recipient` stays null, and each member is notified. A
+         * saved draft keeps it as its members' chips; see `splitTeams`. */
+        team: { default: null },
+        /** A person named with `@.`: a reference, never a recipient. Kept apart
+         * from `recipient` so a build without quiet mentions, which drops
+         * attributes it doesn't know, reads the chip as its plain text. */
+        reference: { default: null },
         /** Host-owned `{ uri, label }`; valid only while `source` is its link. */
         resource: { default: null },
         /** A `ComposerToken` whose label is `source`; never a recipient. */
@@ -289,6 +300,206 @@ export function markdownRanges(text: string) {
   return { literal };
 }
 
+export type ComposerTeam = Readonly<{
+  name: string;
+  members: readonly MentionRecipient[];
+}>;
+const memberKey = /^[0-9a-f]{64}$/;
+/** A team chip's attribute as the editor may trust it: a name its `source`
+ * is `@name` of, and 1 to 32 distinct, well-formed members. Anything else is
+ * prose. */
+export function composerTeam(value: unknown, source: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const { name, members } = value as Record<string, unknown>;
+  if (
+    !chipLabel(name) ||
+    source !== `@${name}` ||
+    !Array.isArray(members) ||
+    !members.length ||
+    members.length > 32 ||
+    members.some(
+      (member) =>
+        !member ||
+        typeof member.pubkey !== "string" ||
+        !memberKey.test(member.pubkey) ||
+        typeof member.name !== "string" ||
+        !member.name.trim(),
+    ) ||
+    new Set(members.map((member) => member.pubkey)).size < members.length
+  )
+    return null;
+  return value as ComposerTeam;
+}
+/** The team a copied chip says it is; anyone can write one, so paste vets it. */
+export function readCopiedTeam(copied: string | null) {
+  try {
+    const team = JSON.parse(copied ?? "");
+    return composerTeam(team, `@${team?.name}`);
+  } catch {
+    return null;
+  }
+}
+/** `team` with only the members `keep` admits: itself when it loses none,
+ * `null` when none are left. */
+export function teamKeeping(
+  team: ComposerTeam,
+  keep: (pubkey: string) => boolean,
+) {
+  const members = team.members.filter((member) => keep(member.pubkey));
+  if (members.length === team.members.length) return team;
+  return members.length ? { name: team.name, members } : null;
+}
+/** A member chip's mark in a saved draft: which team it is one of, and how
+ * many members that team has, so the list is stored once, not per member. */
+const savedTeam = (value: unknown) => {
+  if (!value || typeof value !== "object") return;
+  const { name, size } = value as Record<string, unknown>;
+  return chipLabel(name) &&
+    Number.isInteger(size) &&
+    (size as number) >= 1 &&
+    (size as number) <= 32
+    ? { name, size: size as number }
+    : undefined;
+};
+/** `doc` with each team chip as its members' chips, a space between, as a
+ * draft saves it. A build without teams reads them as one chip per member,
+ * each still picked, as the team's were. */
+export function splitTeams(doc: EditorNode) {
+  const chips: { from: number; to: number; node: EditorNode }[] = [];
+  doc.descendants((node, from) => {
+    if (
+      node.type.name === "token" &&
+      composerTeam(node.attrs.team, node.attrs.source)
+    )
+      chips.push({ from, to: from + node.nodeSize, node });
+  });
+  return chips.reduceRight((next, { from, to, node }) => {
+    const { name, members }: ComposerTeam = node.attrs.team;
+    const size = members.length;
+    return next.replace(
+      from,
+      to,
+      new Slice(
+        Fragment.from(
+          members.flatMap((member, index) => [
+            ...(index ? [composerSchema.text(" ", node.marks)] : []),
+            composerSchema.nodes.token.create(
+              {
+                source: `@${member.name}`,
+                recipient: member,
+                team: { name, size },
+                editAsText: false,
+              },
+              null,
+              node.marks,
+            ),
+          ]),
+        ),
+        0,
+        0,
+      ),
+    );
+  }, doc);
+}
+/** The team chip a saved run of member chips at `index` of `parent` stands
+ * for, and the index after it. A run that no longer matches stays its
+ * members' chips. */
+function teamRun(parent: EditorNode, index: number) {
+  const first = parent.child(index);
+  const saved = first.type.name === "token" && savedTeam(first.attrs.team);
+  if (!saved) return;
+  const members: MentionRecipient[] = [];
+  for (let i = 0; i < saved.size; i++) {
+    const chip = parent.maybeChild(index + i * 2);
+    const space = i ? parent.maybeChild(index + i * 2 - 1) : undefined;
+    const kept = chip && savedTeam(chip.attrs.team);
+    const recipient = chip?.attrs.recipient as MentionRecipient | null;
+    if (
+      chip?.type.name !== "token" ||
+      !kept ||
+      kept.name !== saved.name ||
+      kept.size !== saved.size ||
+      !recipient ||
+      chip.attrs.source !== `@${recipient.name}` ||
+      !Mark.sameSet(chip.marks, first.marks) ||
+      (i > 0 &&
+        (space?.text !== " " || !Mark.sameSet(space.marks, first.marks)))
+    )
+      return;
+    members.push(recipient);
+  }
+  const team = composerTeam({ name: saved.name, members }, `@${saved.name}`);
+  if (!team) return;
+  return {
+    chip: composerSchema.nodes.token.create(
+      { source: `@${team.name}`, team, editAsText: false },
+      null,
+      first.marks,
+    ),
+    next: index + saved.size * 2 - 1,
+  };
+}
+/** `doc` with each saved run of member chips one team chip again. */
+function regroupTeams(node: EditorNode): EditorNode {
+  if (node.isLeaf) return node;
+  const children: EditorNode[] = [];
+  for (let index = 0; index < node.childCount; ) {
+    const run = node.inlineContent ? teamRun(node, index) : undefined;
+    if (run) {
+      children.push(run.chip);
+      index = run.next;
+      continue;
+    }
+    const child = node.child(index++);
+    children.push(
+      child.isInline
+        ? child.type.name === "token" &&
+          child.attrs.team &&
+          savedTeam(child.attrs.team)
+          ? child.type.create({ ...child.attrs, team: null }, null, child.marks)
+          : child
+        : regroupTeams(child),
+    );
+  }
+  return node.copy(Fragment.fromArray(children));
+}
+/** A source token's mention attributes from the draft's recipients on its
+ * range: a team when they name one, else the one recipient. */
+export function tokenRecipients(
+  recipients: readonly DraftRecipient[],
+  source: string,
+  range: { start: number; end: number },
+) {
+  const on = recipients.filter(
+    (item) => item.start === range.start && item.end === range.end,
+  );
+  const name = on.find((item) => item.team !== undefined)?.team;
+  if (name === undefined) return { recipient: on[0] ?? null, team: null };
+  return {
+    recipient: null,
+    team: composerTeam(
+      {
+        name,
+        members: [
+          ...new Map(
+            on
+              .filter((item) => item.team === name)
+              .map(({ pubkey, name, explicit, agent }) => [
+                pubkey,
+                {
+                  pubkey,
+                  name,
+                  ...(explicit ? { explicit } : {}),
+                  ...(agent ? { agent } : {}),
+                },
+              ]),
+          ).values(),
+        ],
+      },
+      source,
+    ),
+  };
+}
 /** Draft text stays the editing/completion coordinate space. Formatting metadata
  * is local authoring state; message publication serializes it separately. */
 export function readComposerDocument(
@@ -304,14 +515,33 @@ export function readComposerDocument(
     const content = (node: EditorNode, position: number): EditorNode => {
       const start = source.source(position),
         end = source.source(position + node.nodeSize);
-      const valid = (identity: { pubkey: string; name: string }) =>
-        draft.recipients.some(
+      const valid = (
+        identity: { pubkey: string; name: string },
+        list: readonly DraftRecipient[] = draft.recipients,
+      ) =>
+        list.some(
           (item) =>
             item.pubkey === identity.pubkey &&
             item.name === identity.name &&
             item.start <= start &&
             item.end >= end,
         );
+      /** Every member of a team, on this span, under the team's name. */
+      const validTeam = (value: unknown, text: string) => {
+        const team = composerTeam(value, text);
+        return team?.members.every((member) =>
+          draft.recipients.some(
+            (item) =>
+              item.pubkey === member.pubkey &&
+              item.name === member.name &&
+              item.team === team.name &&
+              item.start <= start &&
+              item.end >= end,
+          ),
+        )
+          ? team
+          : null;
+      };
       const marks = node.marks.filter(
         (mark) =>
           mark.type !== composerSchema.marks.recipient ||
@@ -330,6 +560,7 @@ export function readComposerDocument(
           );
         const resource = composerResource(node.attrs.resource);
         const semantic = composerToken(node.attrs.semantic);
+        const team = validTeam(node.attrs.team, node.attrs.source);
         return node.type.create(
           {
             ...node.attrs,
@@ -338,8 +569,15 @@ export function readComposerDocument(
                 ? semantic
                 : null,
             recipient:
-              node.attrs.recipient && valid(node.attrs.recipient)
+              !team && node.attrs.recipient && valid(node.attrs.recipient)
                 ? node.attrs.recipient
+                : null,
+            team,
+            reference:
+              !team &&
+              node.attrs.reference &&
+              valid(node.attrs.reference, draft.quiet ?? [])
+                ? node.attrs.reference
                 : null,
             resource:
               resource &&
@@ -371,14 +609,20 @@ export function readComposerDocument(
   while (offset < draft.text.length) {
     const token = tokens.find((token) => token.start === offset);
     if (token) {
+      const source = draft.text.slice(token.start, token.end);
+      const recipients = tokenRecipients(draft.recipients, source, token);
       nodes.push(
         composerSchema.nodes.token.create({
-          source: draft.text.slice(token.start, token.end),
+          source,
           editAsText: !!token.editAsText,
-          recipient:
-            draft.recipients.find(
-              (item) => item.start === token.start && item.end === token.end,
-            ) ?? null,
+          ...recipients,
+          reference:
+            !recipients.recipient && !recipients.team
+              ? (draft.quiet?.find(
+                  (item) =>
+                    item.start === token.start && item.end === token.end,
+                ) ?? null)
+              : null,
         }),
       );
       offset = token.end;
@@ -503,8 +747,10 @@ const projections = new WeakMap<EditorNode, ReturnType<typeof project>>();
 function project(doc: EditorNode) {
   let text = "";
   let hasBlock = false;
+  let teamed = false;
   const positions = new Array<number>(doc.content.size + 1).fill(0);
   const recipients: DraftRecipient[] = [];
+  const quiet: DraftRecipient[] = [];
   const pending: PendingMention[] = [];
   const carets: number[] = [];
   const blocks: { from: number; to: number; start: number; code: boolean }[] =
@@ -591,8 +837,28 @@ function project(doc: EditorNode) {
         node,
         editAsText: node.attrs.editAsText,
       });
-      if (node.attrs.recipient)
+      const team = composerTeam(node.attrs.team, node.attrs.source);
+      teamed ||= !!team;
+      if (team)
+        for (const { pubkey, name, explicit, agent } of team.members)
+          recipients.push({
+            pubkey,
+            name,
+            team: team.name,
+            ...(explicit === true ? { explicit: true as const } : {}),
+            ...(agent === true ? { agent: true as const } : {}),
+            start,
+            end: text.length,
+          });
+      else if (node.attrs.recipient)
         recipients.push({ ...node.attrs.recipient, start, end: text.length });
+      else if (node.attrs.reference)
+        quiet.push({
+          ...node.attrs.reference,
+          quiet: true,
+          start,
+          end: text.length,
+        });
       if (node.attrs.pending)
         pending.push({ ...node.attrs.pending, start, end: text.length });
     }
@@ -604,8 +870,12 @@ function project(doc: EditorNode) {
     draft: {
       text,
       recipients,
+      ...(quiet.length ? { quiet } : {}),
       ...(pending.length ? { pending } : {}),
-      document: { version: 1, content: doc.toJSON() },
+      document: {
+        version: 1,
+        content: (teamed ? splitTeams(doc) : doc).toJSON(),
+      },
     } satisfies MentionDraft,
     positions,
     tokens,
@@ -757,6 +1027,8 @@ function read(
             ? composerTokenText(token) !== node.attrs.source
             : !foreignToken(node.attrs.semantic) || !node.attrs.source) ||
           ("recipient" in node.attrs && node.attrs.recipient) ||
+          ("team" in node.attrs && node.attrs.team) ||
+          ("reference" in node.attrs && node.attrs.reference) ||
           ("resource" in node.attrs && node.attrs.resource) ||
           ("pending" in node.attrs && node.attrs.pending)
         )
@@ -771,7 +1043,7 @@ function read(
     }
   }
   try {
-    const doc = composerSchema.nodeFromJSON(value.content);
+    const doc = regroupTeams(composerSchema.nodeFromJSON(value.content));
     if (doc.type !== composerSchema.nodes.doc) return;
     doc.check();
     return doc;

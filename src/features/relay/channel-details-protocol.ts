@@ -261,6 +261,19 @@ export function channelTtl(event: RelayEvent): number | undefined {
   }
 }
 
+/** When the relay last set the channel to archive, in Unix seconds: on
+ * creation, a lifetime change or unarchive. Later activity moves the relay's
+ * deadline without republishing it, so this is a floor, not the deadline. */
+export function channelTtlDeadline(event: RelayEvent): number | undefined {
+  try {
+    const value = exactLifecycleTag(event, "ttl_deadline");
+    const ms = value === undefined ? Number.NaN : Date.parse(value);
+    return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Legacy absence means Member; malformed explicit defaults fail closed to Guest. */
 export function channelJoinRole(event: RelayEvent): "member" | "guest" {
   const tags = event.tags.filter(([key]) => key === "join_role");

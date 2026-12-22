@@ -1,7 +1,11 @@
 import { useSyncExternalStore } from "react";
 import { type Contribution, resolveMatch } from "../../plugins/contributions";
 import type { ChannelMessage } from "../relay/contracts";
-import type { ContributionReader, GutterMark } from "./contracts";
+import type {
+  ContributionReader,
+  GutterMark,
+  MessageRenderer,
+} from "./contracts";
 import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
 import { ThreadIcon } from "../../shared/design-system/icons";
 
@@ -27,12 +31,57 @@ export function matchingGutterMark(
   return resolveMatch(entries, message);
 }
 
-type Mark = Contribution<GutterMark> | undefined;
-export function GutterMarkBadge({ mark }: { mark: Mark }) {
-  if (!mark) return <ThreadIcon />;
+export function gutterPreviewLabel({
+  inline,
+  relayed,
+  mark,
+  name,
+  title,
+  chatLabel,
+}: {
+  inline: boolean;
+  relayed: boolean;
+  mark: GutterMark | undefined;
+  name: string;
+  title: string;
+  chatLabel?: string | undefined;
+}) {
+  if (inline || relayed) {
+    const author = chatLabel ? `${name} from ${chatLabel}` : name;
+    return `${mark?.open ? mark.title : "Show message"}: ${author}: ${title}`;
+  }
+  return `${mark?.open ? mark.title : "Open thread"}: ${title} by ${name}`;
+}
+
+export function GutterMarkBadge({
+  mark,
+  message,
+  renderer,
+}: {
+  mark: Contribution<GutterMark> | undefined;
+  message: ChannelMessage;
+  renderer?: MessageRenderer | undefined;
+}) {
+  const fallback = mark ? (
+    <ContributionBoundary
+      key={contributionKey(mark)}
+      resetIdentity={message}
+      fallback={<ThreadIcon />}
+    >
+      <mark.badge message={message} />
+    </ContributionBoundary>
+  ) : (
+    <ThreadIcon />
+  );
+  const Badge = renderer?.minimized?.badge;
+  if (!renderer || !Badge) return fallback;
   return (
-    <ContributionBoundary key={contributionKey(mark)} fallback={<ThreadIcon />}>
-      <mark.badge />
+    <ContributionBoundary
+      key={contributionKey(renderer)}
+      resetIdentity={message}
+      fallback={fallback}
+    >
+      <Badge message={message} />
     </ContributionBoundary>
   );
 }
