@@ -11,6 +11,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { StrictMode, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -45,6 +46,10 @@ import type {
   ChannelSummary,
 } from "../relay/contracts";
 import { formatPublicKey } from "../../shared/identity/public-key";
+import {
+  createJoinRequests,
+  idleJoin,
+} from "../../features/relay/channel-join";
 
 // Real React owns effects, refs and subscriptions. Only independent child UI is
 // reduced here; MessageRow/MessageComposer retain their own mounted suites.
@@ -3004,7 +3009,14 @@ it.each([
         get: () => channel,
         subscribeList: () => () => {},
       },
-      channelLifecycle: { available: true, run: vi.fn() },
+      channelLifecycle: {
+        available: true,
+        run: vi.fn(),
+        joinState: () => idleJoin,
+        join() {},
+        watchJoin: () => () => {},
+        subscribe: () => () => {},
+      },
     });
     h.render();
     expect(
@@ -3060,7 +3072,14 @@ it("replaces an archived member thread composer and restores it on unarchive", (
         return () => listeners.delete(listener);
       },
     },
-    channelLifecycle: { available: true, run: vi.fn() },
+    channelLifecycle: {
+      available: true,
+      run: vi.fn(),
+      joinState: () => idleJoin,
+      join() {},
+      watchJoin: () => () => {},
+      subscribe: () => () => {},
+    },
   });
   h.render();
   expect(screen.getByRole("region", { name: "Composer" })).toBeInTheDocument();
@@ -3102,7 +3121,14 @@ it("keeps guest threads readable without a reply composer or Join action across 
         return () => listeners.delete(listener);
       },
     },
-    channelLifecycle: { available: true, run: vi.fn() },
+    channelLifecycle: {
+      available: true,
+      run: vi.fn(),
+      joinState: () => idleJoin,
+      join() {},
+      watchJoin: () => () => {},
+      subscribe: () => () => {},
+    },
   });
   h.render();
   expect(
@@ -3144,6 +3170,15 @@ it("keeps a thread preview until membership arrives, with failed joins retryable
     .fn()
     .mockRejectedValueOnce(new Error("Try again."))
     .mockResolvedValue(undefined);
+  const joinListeners = new Set<() => void>();
+  const joins = createJoinRequests({
+    run: (channelId, signal) => run("join", channelId, signal),
+    unconfirmed: () => false,
+    listed: () => false,
+    notify: () => {
+      for (const listener of joinListeners) listener();
+    },
+  });
   Object.assign(h.session, {
     channels: {
       list: () => list,
@@ -3153,7 +3188,17 @@ it("keeps a thread preview until membership arrives, with failed joins retryable
         return () => listeners.delete(listener);
       },
     },
-    channelLifecycle: { available: true, run },
+    channelLifecycle: {
+      available: true,
+      run,
+      joinState: joins.state,
+      join: joins.join,
+      watchJoin: joins.watch,
+      subscribe: (listener: () => void) => {
+        joinListeners.add(listener);
+        return () => joinListeners.delete(listener);
+      },
+    },
   });
   h.render();
   fireEvent.click(screen.getByRole("button", { name: "Join" }));
@@ -3173,6 +3218,122 @@ it("keeps a thread preview until membership arrives, with failed joins retryable
   expect(screen.queryByRole("region", { name: "Channel preview" })).toBeNull();
   expect(screen.getByRole("region", { name: "Composer" })).toBeVisible();
 });
+
+it.each([
+  { label: "member", access: "member", focused: "composer" },
+  { label: "guest", access: "guest", focused: "history" },
+  // Nothing to reply to or in: the history takes focus.
+  {
+    label: "member, root deleted",
+    access: "member",
+    focused: "history",
+    rootDeleted: true,
+  },
+  {
+    label: "member, root deleted while older replies load",
+    access: "member",
+    focused: "history",
+    rootDeleted: "loading",
+  },
+  {
+    label: "member, root deleted during an older page read from a reply link",
+    access: "member",
+    focused: "history",
+    rootDeleted: "older",
+  },
+  { label: "archived", access: "archived", focused: "history" },
+] as const)(
+  "moves focus within the thread when a requested join is approved while its receipt holds it ($label)",
+  async ({ access, focused, label: _, ...change }) => {
+    const h = messagesHarness();
+    const channel: ChannelSummary = {
+      id: "channel",
+      name: "General",
+      channelType: "stream",
+      readOnly: true,
+    };
+    let list: ChannelList = { status: "ready", channels: [] };
+    const listeners = new Set<() => void>();
+    const joinListeners = new Set<() => void>();
+    const joins = createJoinRequests({
+      run: async () => "requested" as const,
+      unconfirmed: () => false,
+      listed: () => list.channels.length > 0,
+      notify: () => {
+        for (const listener of joinListeners) listener();
+      },
+    });
+    Object.assign(h.session, {
+      // A connection that can write: only then is a reply box expected.
+      outbox: { supports: () => true, observeSend: () => () => {} },
+      channels: {
+        list: () => list,
+        get: () => list.channels[0] ?? channel,
+        subscribeList: (listener: () => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+      channelLifecycle: {
+        available: true,
+        run: vi.fn(),
+        joinState: joins.state,
+        join: joins.join,
+        watchJoin: joins.watch,
+        subscribe: (listener: () => void) => {
+          joinListeners.add(listener);
+          return () => joinListeners.delete(listener);
+        },
+      },
+    });
+    h.render();
+    act(() => screen.getByRole("button", { name: "Join" }).focus());
+    await userEvent.setup().keyboard("{Enter}");
+    const receipt = await screen.findByText("Join requested");
+    expect(receipt).toHaveFocus();
+    if ("rootDeleted" in change) {
+      h.snapshot.root = undefined;
+      if (change.rootDeleted === "loading") {
+        h.snapshot.missing = true;
+        h.snapshot.status = "loading";
+      }
+      // A thread opened at a reply never learns its root is missing.
+      if (change.rootDeleted === "older") {
+        h.snapshot.status = "loading";
+        h.snapshot.readKind = "older";
+      }
+      h.render();
+      expect(receipt).toHaveFocus();
+    }
+    const requests = () =>
+      screen.queryByRole("region", { name: "Composer" })?.dataset.focusRequest;
+    expect(requests() ?? "").toBe("");
+    // Approval arrives while the receipt still holds focus.
+    act(() => {
+      list = {
+        status: "ready",
+        channels: [
+          access === "guest"
+            ? { ...channel, viewerRole: "guest", joinRole: "guest" }
+            : {
+                id: "channel",
+                name: "General",
+                channelType: "stream",
+                ...(access === "archived" && { archived: true as const }),
+              },
+        ],
+      };
+      for (const listener of listeners) listener();
+      joins.discovered();
+    });
+    expect(screen.queryByText("Join requested")).toBeNull();
+    if (focused === "composer") expect(Number(requests())).toBeGreaterThan(0);
+    else
+      expect(
+        screen.getByRole("region", { name: "Thread messages" }),
+      ).toHaveFocus();
+  },
+);
 
 it("retained navigation keeps the mounted editor when another message belongs to the open thread", async () => {
   const controller = new AbortController();

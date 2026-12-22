@@ -386,6 +386,30 @@ it("drops a departed Guest's role when a newer public preview permits rejoining 
   await vi.waitFor(() => expect(h.publish).toHaveBeenCalledTimes(3));
 });
 
+it("ends a requested join once discovery lists the viewer, so a later removal offers Join again", async () => {
+  const h = await setup("guest");
+  await h.session.channelLifecycle.run("leave", id);
+  const lifecycle = h.session.channelLifecycle;
+  lifecycle.watchJoin(id);
+  // The channel's authority has yet to decide: the relay stores the join.
+  h.publish.mockImplementationOnce(
+    (async () =>
+      "pending: waiting for the membership authority") as unknown as Parameters<
+      typeof h.publish.mockImplementationOnce
+    >[0],
+  );
+  lifecycle.join(id);
+  await vi.waitFor(() =>
+    expect(lifecycle.joinState(id).status).toBe("requested"),
+  );
+  // Approved: the relay now lists the viewer, and the session reads it.
+  await h.publish(
+    signed(h.viewer, { kind: 9021, content: "", tags: [["h", id]] }),
+  );
+  await h.session.read([{ kinds: [39002], "#d": [id], limit: 1 }]);
+  await vi.waitFor(() => expect(lifecycle.joinState(id).status).toBe("idle"));
+});
+
 it("lets a Guest read canvas content and history without granting save access", async () => {
   const h = await setup("guest");
   expect(await h.session.canvas.read(id)).toMatchObject({

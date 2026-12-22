@@ -3150,11 +3150,28 @@ function ThreadMessages({
     (!!composerRoot ||
       (!preview &&
         !soloConversation &&
+        !rootMissing &&
+        // A page of older replies reads only once the root has loaded: a root
+        // now absent was deleted, as a thread opened at a reply cannot say.
+        !(snapshot.readKind === "older" && !snapshot.root) &&
         !snapshot.recovering &&
         (snapshot.status === "idle" ||
           snapshot.status === "loading" ||
           snapshot.targetStatus === "loading")));
   replyBoxComing.current = composerExpected;
+  // The join receipt held focus when approval removed it: the reply box takes
+  // it, or the thread's history when none is expected (a guest, a deleted
+  // root, an archived channel). Read at removal, when the approved access is
+  // already this panel's.
+  const receiptHandoff = useRef({ active, channelId, composerExpected });
+  receiptHandoff.current = { active, channelId, composerExpected };
+  const handOffReceiptFocus = useCallback((receiptChannel: string) => {
+    const now = receiptHandoff.current;
+    // A thread retargeted to another channel places its own focus.
+    if (!now.active || receiptChannel !== now.channelId) return;
+    if (now.composerExpected) setReplyFocus((value) => value + 1);
+    else scroller.current?.focus({ preventScroll: true });
+  }, []);
   const composerHandle = composerView?.handle;
   useLayoutEffect(() => {
     composerHandle?.expect(composerExpected);
@@ -3703,6 +3720,8 @@ function ThreadMessages({
           lifecycle={session.channelLifecycle}
           joinable={channelAccess === "joinable"}
           onJoin={() => setJoining(true)}
+          onJoinEnded={() => setJoining(false)}
+          onReceiptRemoved={handOffReceiptFocus}
           onHeightChange={setJoinNoticeHeight}
         />
       )}

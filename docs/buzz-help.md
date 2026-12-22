@@ -469,6 +469,12 @@ if that desktop app is up and running.
   only). To have **New channel** start with Private on, turn on **Start new
   channels as private** in **Settings → Appearance**. The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
+- **Managed membership.** Some channels have a membership manager. It decides
+  who joins, leaves, changes role or is removed. There, **Join**, **Leave** or a
+  member change can come back as **Requested**: **Requested** means the request
+  was sent. The manager decides whether to apply the change. Membership stays
+  as it was until then. The receipt lasts while the channel stays open;
+  reopening it offers **Join** again.
 - **Workspaces.** Drag conversations in, or use **Move to**: it lists
   Favorites, then your workspaces in sidebar order, with the current place
   filled, and **Remove from** sends a conversation back. A workspace can

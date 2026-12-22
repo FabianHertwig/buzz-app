@@ -22,6 +22,7 @@ import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { ChannelLifecycleDialog } from "./ChannelLifecycleDialog";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { ProfileQueries } from "../../features/relay/profile-directory";
+import { idleJoin } from "../../features/relay/channel-join";
 
 afterEach(() => {
   cleanup();
@@ -43,6 +44,9 @@ function capability() {
     snapshot: () => ({ status: "ready", hidden: [] }),
     subscribe: () => () => {},
     observeRemoval: () => () => {},
+    joinState: () => idleJoin,
+    join() {},
+    watchJoin: () => () => {},
     refreshVisibility: async () => {},
   } satisfies ChannelLifecycleCapability;
 }

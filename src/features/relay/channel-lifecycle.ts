@@ -30,6 +30,8 @@ import {
   type ChannelLifecycleSettings,
 } from "./channel-lifecycle-protocol";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import { pendingReceipt } from "./membership-authority";
+import { createJoinRequests, type JoinState } from "./channel-join";
 
 /** The channel state the action relied on may be out of date; refreshing
  * channels is the recovery. */
@@ -78,14 +80,34 @@ export interface ChannelLifecycleCapability {
      * these rights share one snapshot; omitted, load reads them. */
     records?: readonly RelayEvent[],
   ): Promise<ChannelLifecycleSettings>;
+  /** Resolves once the change is confirmed, or with `"requested"` when the
+   * channel has a membership authority (NIP-MA) and the relay stored the
+   * join or leave as a request for it to decide: nothing changed yet. */
   run(
     action: ChannelLifecycleCommand,
     channelId: string,
     signal?: AbortSignal,
     /** Checked synchronously right before publishing; false publishes nothing. */
     active?: () => boolean,
-  ): Promise<void>;
+    // biome-ignore lint/suspicious/noConfusingVoidType: Commands that finish return nothing, as callers and mocks already do; only a stored request says "requested".
+  ): Promise<void | "requested">;
   snapshot(): DmVisibility;
+  /** The visit's join of `channelId`: in flight, waiting for the channel's
+   * membership authority (NIP-MA), or failed, with its error. Every view of
+   * the channel renders this one answer and keeps no copy, so none offers a
+   * second request or shows an outcome the others do not. It lasts for the
+   * visit, in memory, while a notice for the channel is watching. A listing of
+   * the viewer, a leave, or `clear` ends it. `subscribe` reports changes. */
+  joinState(channelId: string): JoinState;
+  /** Starts the visit's join of `channelId`, unless one is in flight or
+   * waiting, and needs a notice watching it. The join belongs to the channel:
+   * it outlives the notice that started it while another one watches, and is
+   * cancelled with the last. Read the outcome with `joinState`. */
+  join(channelId: string): void;
+  /** A join notice for `channelId` is showing, until the returned function is
+   * called. The last notice to go ends the channel's join, so leaving and
+   * coming back offers Join again. */
+  watchJoin(channelId: string): () => void;
   subscribe(listener: () => void): () => void;
   /** `ifStale` lets a read that succeeded within `FRESH_FOR` answer, for
    * triggers that only suggest visibility may have changed. `trailing` needs
@@ -110,6 +132,7 @@ export function createChannelLifecycle({
   confirmLeft,
   canAccess,
   acceptDiscovery,
+  listed,
   removed,
   deleted,
 }: {
@@ -138,6 +161,9 @@ export function createChannelLifecycle({
     | undefined;
   canAccess(id: string): boolean;
   acceptDiscovery(events: readonly RelayEvent[]): void;
+  /** Whether discovery shows the viewer on the channel's roster. Report a
+   * change in it with the returned `discovered`. */
+  listed?: ((id: string) => boolean) | undefined;
   removed(id: string): void;
   deleted?: (id: string) => void;
 }) {
@@ -175,6 +201,14 @@ export function createChannelLifecycle({
     snapshot = Object.freeze(next);
     for (const listener of listeners) listener();
   };
+  const joins = createJoinRequests({
+    run: (id, signal, active) => capability.run("join", id, signal, active),
+    unconfirmed: (reason) => reason instanceof ChannelLifecycleUnconfirmed,
+    listed: (id) => listed?.(id) === true,
+    notify: () => {
+      for (const listener of listeners) listener();
+    },
+  });
   function assertAccess(id: string) {
     if (closed) throw new DOMException("Relay session closed", "AbortError");
     if (!canAccess(id))
@@ -443,6 +477,9 @@ export function createChannelLifecycle({
       };
     },
     snapshot: () => snapshot,
+    joinState: (channelId: string) => joins.state(channelId),
+    join: (channelId: string) => joins.join(channelId),
+    watchJoin: (channelId: string) => joins.watch(channelId),
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
@@ -588,7 +625,8 @@ export function createChannelLifecycle({
       busy = true;
       const scope: Scope = { id, caller };
       try {
-        await owned(scope, async (signal) => {
+        // biome-ignore lint/suspicious/noConfusingVoidType: As run's result: a finished command returns nothing.
+        return await owned<void | "requested">(scope, async (signal) => {
           // Joining starts from a nonmember preview, so membership-based
           // settings cannot authorize it. Fresh signed metadata must still
           // say public. A roster entry never skips the send: a viewer-scoped
@@ -687,7 +725,12 @@ export function createChannelLifecycle({
           if (active?.() === false)
             throw new DOMException("Channel action cancelled", "AbortError");
           scope.published = true;
-          await writer.publish(signed, signal);
+          const receipt = await writer.publish(signed, signal);
+          // NIP-MA: stored for the channel's membership authority to decide.
+          // Nothing changed, so there is nothing to read back.
+          if (pendingReceipt(receipt)) return "requested";
+          // The relay took a leave directly: no join is waiting.
+          if (action === "leave") joins.forget(id);
           // An accepted write may precede its relay-owned side effects. Do not
           // optimistically revoke membership or confuse a failed read with absence.
           for (const delay of [0, 250, 750, 1500]) {
@@ -839,6 +882,12 @@ export function createChannelLifecycle({
   });
   return {
     capability,
+    /** Discovery changed: a join the authority approved is no longer
+     * requested or failed, so the viewer sees Join again, with no old error,
+     * if they are later removed. */
+    discovered() {
+      joins.discovered();
+    },
     /** Abort unpublished work on `ids` and id-less visibility reads; without
      * `ids`, all unpublished work. */
     cancel(ids?: readonly string[]) {
@@ -860,6 +909,7 @@ export function createChannelLifecycle({
       owedStrong = false;
       refreshedAt = undefined;
       visibility = undefined;
+      joins.clear();
       emit({ status: "idle", hidden: freezeArray([]) });
     },
     dispose() {
@@ -869,6 +919,7 @@ export function createChannelLifecycle({
       for (const controller of controllers.keys()) controller.abort();
       listeners.clear();
       removalListeners.clear();
+      joins.dispose();
     },
   };
 }
