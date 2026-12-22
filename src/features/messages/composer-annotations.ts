@@ -142,11 +142,11 @@ function graphemeBoundaries(text: string) {
     return boundaries.has(offset);
   };
 }
-const LONE_SURROGATE =
+export const LONE_SURROGATE =
   /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 // Controls, line separators and bidirectional overrides, embeddings, isolates
 // and marks: a replacement must not reorder or break the prose around it.
-const UNSAFE_TEXT =
+export const UNSAFE_TEXT =
   /[\p{Cc}\u2028\u2029\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
 function plain(value: unknown, length: number): value is string {
   return (

@@ -7,7 +7,11 @@ import {
 } from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
 import { closeHistory } from "prosemirror-history";
-import { annotationRevision } from "./composer-annotations";
+import {
+  annotationRevision,
+  LONE_SURROGATE,
+  UNSAFE_TEXT,
+} from "./composer-annotations";
 
 export const SUGGESTION_LENGTH = 500;
 
@@ -36,8 +40,19 @@ export function suggestionText(text: unknown): text is string {
     typeof text === "string" &&
     text.length > 0 &&
     text.length <= SUGGESTION_LENGTH &&
-    !/[\r\n\u2028\u2029]/.test(text)
+    text.trim().length > 0 &&
+    !UNSAFE_TEXT.test(text) &&
+    !LONE_SURROGATE.test(text)
   );
+}
+
+function isEmptyLine(state: EditorState): boolean {
+  const { $head } = state.selection;
+  if ($head.parentOffset === 0) return true;
+  const before = $head.nodeBefore;
+  if (!before) return true;
+  if (before.type.name === "hard_break") return true;
+  return Boolean(before.isText && before.text?.endsWith("\n"));
 }
 
 /** The suggestion to draw now: only for the current document, with a
@@ -75,24 +90,57 @@ export function suggestionPlugin(className: string) {
       decorations(state) {
         const mark = drawnSuggestion(state);
         if (!mark) return null;
+        const emptyLine = isEmptyLine(state);
+        const codeBlock =
+          emptyLine && state.selection.$head.parent.type.name === "code_block";
         return DecorationSet.create(state.doc, [
           Decoration.widget(
-            state.selection.head,
+            emptyLine ? state.doc.content.size : state.selection.head,
             () => {
               const span = document.createElement("span");
               span.className = className;
               span.setAttribute("aria-hidden", "true");
               span.setAttribute("contenteditable", "false");
               span.dataset.inlineSuggestion = "";
+              if (emptyLine) span.dataset.emptyLine = "";
+              if (codeBlock) span.dataset.codeBlock = "";
               span.textContent = mark.text;
               return span;
             },
-            { side: 1, key: `suggestion:${mark.text}`, ignoreSelection: true },
+            {
+              side: 1,
+              key: `suggestion:${emptyLine ? (codeBlock ? "empty-code:" : "empty:") : ""}${mark.text}`,
+              ignoreSelection: true,
+            },
           ),
         ]);
       },
     },
+    view(editorView) {
+      positionEmptySuggestion(editorView);
+      return {
+        update: positionEmptySuggestion,
+      };
+    },
   });
+}
+
+function positionEmptySuggestion(view: {
+  dom: HTMLElement;
+  state: EditorState;
+  coordsAtPos(pos: number, side?: number): { left: number; top: number };
+}) {
+  const overlay = view.dom.querySelector<HTMLElement>(
+    "[data-inline-suggestion][data-empty-line]",
+  );
+  if (!overlay) return;
+  try {
+    const caret = view.coordsAtPos(view.state.selection.head, 1);
+    const container = view.dom.getBoundingClientRect();
+    if (!container.width && !container.height) return;
+    overlay.style.top = `${caret.top - container.top + view.dom.scrollTop}px`;
+    overlay.style.left = `${caret.left - container.left + view.dom.scrollLeft}px`;
+  } catch {}
 }
 
 /** Shows `mark` for `revision`, or clears the suggestion when undefined. */

@@ -147,6 +147,10 @@ function setContactRecipients(value: readonly string[] | undefined) {
   for (const listener of recipientListeners) listener();
 }
 const supplement = new URLSearchParams(location.search).get("supplement");
+const inlineSuggestion = new URLSearchParams(location.search).get(
+  "inline-suggestion",
+);
+const inlineSuggestionObserved: string[] = [];
 const channels = new URLSearchParams(location.search).has("channels");
 const stream = new URLSearchParams(location.search).has("stream");
 // Opt-in roster scale for local typing diagnostics; ordinary journeys keep two channels.
@@ -517,6 +521,47 @@ const plugins = createPluginManager(context, {
           },
         ]
       : []),
+    ...(inlineSuggestion !== null
+      ? [
+          {
+            manifest: {
+              id: "test.inline-suggestion",
+              name: "Inline suggestion probe",
+              apiVersion: 1,
+            },
+            module: {
+              inject: ["conversation"],
+              apply(ctx: {
+                conversation: {
+                  registerInlineSuggestion: ConversationService["registerInlineSuggestion"];
+                };
+              }) {
+                ctx.conversation.registerInlineSuggestion({
+                  id: "probe",
+                  title: "Inline suggestion probe",
+                  component: ({ observation, publish }) => {
+                    useEffect(() => {
+                      const { text } = observation;
+                      inlineSuggestionObserved.push(text);
+                      let suggested: string | undefined;
+                      if (inlineSuggestion === "long" && text === "")
+                        suggested =
+                          "This is a long inline suggestion that should stay bounded inside the composer width without overflowing horizontally even on an empty line.";
+                      else if (text === "") suggested = "Sounds good!";
+                      else if (text === "hello\n") suggested = "second line";
+                      else if (text === "can") suggested = " you check?";
+                      else if (text === "か") suggested = "わいい";
+                      if (!suggested) return;
+                      return publish({ text: suggested }) || undefined;
+                    }, [observation, publish]);
+                    return null;
+                  },
+                });
+              },
+            },
+          },
+        ]
+      : []),
     {
       manifest: {
         id: "test.disabled-command",
@@ -619,6 +664,7 @@ Object.assign(window, {
     replaceRecipients: (people: readonly { pubkey: string; name: string }[]) =>
       replaceRecipients(people),
     disabledCalls,
+    inlineSuggestionObserved: () => [...inlineSuggestionObserved],
     change: (action: "enable" | "disable", id: string) =>
       plugins.change(action, id),
     outbox: () => owner.session.outbox?.snapshot(),

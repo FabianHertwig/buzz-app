@@ -224,6 +224,20 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   user-select: none;
   white-space: pre-wrap;
 }
+.suggestion[data-empty-line] {
+  position: absolute;
+  inset-inline-end: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.suggestion[data-empty-line][data-code-block] {
+  inset-inline-end: var(--space-3);
+  font-family: var(--font-system-mono);
+  font-size: var(--text-mono-sm);
+  line-height: var(--text-mono-sm--line-height);
+  letter-spacing: var(--text-mono-sm--letter-spacing);
+}
 .annotation {
   text-decoration: underline wavy var(--text-danger);
   text-decoration-skip-ink: none;

@@ -532,3 +532,218 @@ it("serves unrelated consumers together: a channel-scoped snippet expander ahead
   fallback.type("can");
   expect(suggested(fallback.input)).toBe(" you take a look?");
 });
+
+it("refuses control characters, bidi controls, lone surrogates, and blank suggestions while allowing leading spaces", async () => {
+  const published: (
+    | ReturnType<InlineSuggestionProps["publish"]>
+    | undefined
+  )[] = [];
+  const bad = [
+    "a\tb",
+    "a\x00b",
+    "a\x1bb",
+    "a\u202eb",
+    "a\u200fb",
+    "a\u2066b",
+    "a\u061cb",
+    "\ud83d",
+    "\ude00",
+    "   ",
+    "\u00a0",
+  ];
+  let index = 0;
+  const { service } = await suggesterPlugin({
+    id: "validator",
+    answer: (text) => {
+      if (text === "good") return " world 😀";
+      return bad[index++];
+    },
+    onPublish: (result) => published.push(result),
+  });
+  const h = mount(service);
+  for (let i = 0; i < bad.length; i++) {
+    h.type("x");
+    expect(suggested(h.input)).toBeNull();
+  }
+  expect(published.slice(-bad.length)).toEqual(bad.map(() => false));
+
+  act(() => {
+    h.input.setSelectionRange(0, h.input.value.length);
+    h.input.insertText("good");
+  });
+  expect(suggested(h.input)).toBe(" world 😀");
+});
+
+it("passes Tab through after keyboard focus until another key and describes the active suggestion", async () => {
+  const { service } = await suggesterPlugin({
+    id: "empty",
+    answer: (text) => (text === "" ? "Sounds good!" : undefined),
+  });
+  const input: { current: ComposerInputElement | null } = { current: null };
+  function Composer() {
+    const [draft, setDraft] = useState(() => mentionDraft(""));
+    return (
+      <>
+        <span id="existing-hint">Existing hint</span>
+        <EditableInput
+          ref={input}
+          draft={draft}
+          value={draft.text}
+          disabled={false}
+          placeholder="Draft"
+          maxLength={16000}
+          aria-describedby="existing-hint"
+          decorationsFor={() => []}
+          onFormatsChange={() => {}}
+          onEditLink={() => {}}
+          onDraftChange={setDraft}
+        />
+        <ComposerInlineSuggestions
+          registry={service.inlineSuggestions}
+          input={input}
+          enabled
+          epoch="channel"
+          session={session}
+          scope="test"
+          channelId="channel"
+        />
+      </>
+    );
+  }
+  render(<Composer />);
+  const element = input.current as ComposerInputElement;
+  const describedText = () =>
+    (element.getAttribute("aria-describedby") ?? "")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((id) => document.getElementById(id)?.textContent ?? "")
+      .join(" ");
+
+  document.documentElement.setAttribute("data-keyboard-navigation", "");
+  try {
+    act(() => element.focus());
+    expect(suggested(element)).toBe("Sounds good!");
+    expect(element.getAttribute("aria-describedby")).toContain("existing-hint");
+    expect(describedText()).toMatch(/Sounds good!/);
+    expect(describedText()).toMatch(/Tab/);
+    expect(describedText()).toMatch(/Escape/);
+
+    let tabClaimed = true;
+    act(() => {
+      tabClaimed = !fireEvent.keyDown(element, { key: "Tab" });
+    });
+    expect(tabClaimed).toBe(false);
+    expect(element.value).toBe("");
+
+    act(() => {
+      fireEvent.keyDown(element, { key: "Shift" });
+      tabClaimed = !fireEvent.keyDown(element, { key: "Tab" });
+    });
+    expect(tabClaimed).toBe(false);
+    expect(element.value).toBe("");
+
+    act(() => {
+      fireEvent.keyDown(element, { key: "ArrowRight" });
+    });
+    expect(describedText()).toMatch(/Tab to insert/i);
+    act(() => {
+      tabClaimed = !fireEvent.keyDown(element, { key: "Tab" });
+    });
+    expect(tabClaimed).toBe(true);
+    expect(element.value).toBe("Sounds good!");
+    expect(element.getAttribute("aria-describedby")).toBe("existing-hint");
+
+    act(() => {
+      element.setSelectionRange(0, element.value.length);
+      element.insertText("");
+      element.blur();
+    });
+    document.documentElement.removeAttribute("data-keyboard-navigation");
+    act(() => {
+      fireEvent.pointerDown(element);
+      element.focus();
+      fireEvent.pointerUp(element);
+    });
+    expect(suggested(element)).toBe("Sounds good!");
+    act(() => {
+      tabClaimed = !fireEvent.keyDown(element, { key: "Tab" });
+    });
+    expect(tabClaimed).toBe(true);
+    expect(element.value).toBe("Sounds good!");
+  } finally {
+    document.documentElement.removeAttribute("data-keyboard-navigation");
+  }
+});
+
+it("cancels a pending compositionend settle timer when its session retires", async () => {
+  vi.useFakeTimers();
+  try {
+    const observed: string[] = [];
+    const { service } = await suggesterPlugin({
+      id: "greeting",
+      answer: (text, props) => {
+        observed.push(`${props.channelId}:${text}`);
+        return text === "can" ? " you?" : undefined;
+      },
+    });
+    const input: { current: ComposerInputElement | null } = { current: null };
+    let setEpoch!: (next: string) => void;
+    function Composer() {
+      const [draft, setDraft] = useState(() => mentionDraft("can"));
+      const [epoch, updateEpoch] = useState("first");
+      setEpoch = updateEpoch;
+      return (
+        <>
+          <EditableInput
+            ref={input}
+            draft={draft}
+            value={draft.text}
+            disabled={false}
+            placeholder="Draft"
+            maxLength={16000}
+            decorationsFor={() => []}
+            onFormatsChange={() => {}}
+            onEditLink={() => {}}
+            onDraftChange={setDraft}
+          />
+          <ComposerInlineSuggestions
+            registry={service.inlineSuggestions}
+            input={input}
+            enabled
+            epoch={epoch}
+            session={session}
+            scope="test"
+            channelId={epoch}
+          />
+        </>
+      );
+    }
+    render(<Composer />);
+    const element = input.current as ComposerInputElement;
+    act(() => {
+      element.focus();
+      element.setSelectionRange(3, 3);
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    expect(suggested(element)).toBe(" you?");
+
+    act(() => {
+      fireEvent.compositionStart(element);
+      fireEvent.compositionEnd(element);
+    });
+    expect(suggested(element)).toBeNull();
+    const beforeSwitch = observed.length;
+
+    act(() => setEpoch("second"));
+    const afterSwitch = observed.length;
+    expect(observed.slice(beforeSwitch)).toEqual(["second:can"]);
+
+    act(() => {
+      vi.runAllTimers();
+    });
+    expect(observed).toHaveLength(afterSwitch);
+    expect(suggested(element)).toBe(" you?");
+  } finally {
+    vi.useRealTimers();
+  }
+});

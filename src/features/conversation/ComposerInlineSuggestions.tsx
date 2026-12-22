@@ -164,6 +164,13 @@ export function ComposerInlineSuggestions({
     const element = input.current;
     if (!element || !live) return;
     host.attach(element);
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelSettle = () => {
+      if (settleTimer !== undefined) {
+        clearTimeout(settleTimer);
+        settleTimer = undefined;
+      }
+    };
     const observe = () => {
       const next = element.suggestionObservation() ?? undefined;
       host.observe(next);
@@ -174,10 +181,17 @@ export function ComposerInlineSuggestions({
           : { host, observation: next },
       );
     };
-    // Composed text must not land beside a suggestion.
-    const compose = () => host.observe(undefined);
-    // The editor marks composition over only after this listener runs.
-    const settle = () => queueMicrotask(observe);
+    const compose = () => {
+      cancelSettle();
+      host.observe(undefined);
+    };
+    const settle = () => {
+      cancelSettle();
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined;
+        observe();
+      }, 0);
+    };
     // Every editor transaction emits `select`; composition can end without one.
     element.addEventListener("select", observe);
     element.addEventListener("focus", observe);
@@ -188,6 +202,7 @@ export function ComposerInlineSuggestions({
     list.observe(element, { attributeFilter: ["aria-haspopup"] });
     observe();
     return () => {
+      cancelSettle();
       list.disconnect();
       element.removeEventListener("select", observe);
       element.removeEventListener("focus", observe);
