@@ -370,7 +370,15 @@ export function useToolbarFold(
 ): Readonly<{ hidden: ReadonlySet<string>; wraps: boolean }> {
   const [fold, setFold] = useState(unfolded);
   const key = slots.map((slot) => `${slot.kind}:${slot.id}`).join("\n");
-  const state = useRef({ fold, hold, slots, menu, kept, hadFocus: false });
+  const state = useRef({
+    fold,
+    hold,
+    slots,
+    menu,
+    kept,
+    held: false,
+    hadFocus: false,
+  });
   state.current.fold = fold;
   state.current.menu = menu;
   state.current.kept = kept;
@@ -382,11 +390,14 @@ export function useToolbarFold(
   measure.current = (observed) => {
     const element = row.current;
     const current = state.current;
-    if (!element || current.hold || element.hidden) return;
-    for (const open of element.querySelectorAll(
-      '[aria-expanded="true"], [data-fold-hold]',
-    ))
-      if (!open.closest("[data-fold-out]")) return;
+    if (!element || element.hidden) return;
+    const released = current.held;
+    current.held =
+      current.hold ||
+      [
+        ...element.querySelectorAll('[aria-expanded="true"], [data-fold-hold]'),
+      ].some((open) => !open.closest("[data-fold-out]"));
+    if (current.held) return;
     const available = element.clientWidth;
     if (!available) return;
     const before = current.fold;
@@ -447,10 +458,13 @@ export function useToolbarFold(
     current.fold = next;
     if (!same(next.hidden, before.hidden)) {
       const active = document.activeElement;
-      // A portaled dialog may close in the same frame. Don't take over
-      // its focus return just because the toolbar changed behind it.
+      // A popup that held the fold may still own focus in its portal,
+      // or WebKit may already have blurred its input. If its trigger
+      // leaves on release, recover only after the popup's own return.
       current.hadFocus ||=
-        element.contains(active) || !!current.menu?.contains(active);
+        element.contains(active) ||
+        !!current.menu?.contains(active) ||
+        (released && !active?.closest('[aria-modal="true"]'));
     }
     if (observed) flushSync(() => setFold(next));
     else setFold(next);

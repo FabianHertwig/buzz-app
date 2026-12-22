@@ -229,7 +229,7 @@ test("a folded tool keeps its own menu's focus, and each of its buttons has a ro
 
 // A plugin dialog opens without a trigger, and the toolbar can change while
 // the dialog is up. Exercise focus return through the real modal and menu.
-test("a dialog from More tools returns focus to the available button", async ({
+test("a plugin dialog returns focus to the available button", async ({
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
@@ -256,6 +256,14 @@ test("a dialog from More tools returns focus to the available button", async ({
   for (const expanded of ["", "&expanded"]) {
     const url = `/tests/fixtures/installed-tools.html?parts${expanded}`;
     await page.goto(url);
+    // A directly pressed button can fold away during the dialog too.
+    await width(700);
+    await preview.click();
+    await expect(dialog.getByRole("textbox")).toBeFocused();
+    await width(130);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(more).toBeFocused();
     for (const wide of [false, true]) {
       for (const byEscape of [false, true]) await dismiss(wide, byEscape);
     }
@@ -263,4 +271,31 @@ test("a dialog from More tools returns focus to the available button", async ({
     await page.goto(`${url}&late`);
     await dismiss(true, false);
   }
+});
+
+// Browser-only: the portaled picker loses its anchor as the toolbar settles.
+test("the model picker returns focus across a fold in either direction", async ({
+  page,
+}) => {
+  await page.goto("/tests/fixtures/installed-tools.html?model");
+  const form = page.getByRole("form").first();
+  const more = form.getByRole("button", { name: "More tools" });
+  const effort = page.getByRole("slider", { name: /Effort for Honey/ });
+  await form.getByRole("button", { name: /Model and effort/ }).click();
+  await expect(effort).toBeFocused();
+  await form.evaluate((el) => {
+    el.style.width = "140px";
+  });
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+  await more.click();
+  await page.getByRole("menuitem", { name: /^Model/ }).click();
+  await expect(effort).toBeFocused();
+  await form.evaluate((el) => {
+    el.style.removeProperty("width");
+  });
+  await page.keyboard.press("Escape");
+  await expect(
+    form.getByRole("textbox", { name: "Message #design" }),
+  ).toBeFocused();
 });

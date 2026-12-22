@@ -189,12 +189,12 @@ it("keeps a control whose menu row draws nothing on the row when the menu comes 
   expect(screen.queryByRole("menuitem", { name: "voice" })).toBeNull();
 });
 
-it("recovers focus across two passes only when the toolbar had it", async () => {
+it("recovers focus across two passes without taking over a modal dialog", async () => {
   width = 190;
   const { rerender } = render(
     <>
       <Toolbar />
-      <div role="dialog">
+      <div role="dialog" aria-modal="true">
         <input />
       </div>
     </>,

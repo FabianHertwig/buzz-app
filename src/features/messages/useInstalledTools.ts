@@ -172,14 +172,15 @@ export function useInstalledTools(
   // current without making their identity drive another render.
   const live = useRef(new Map<string, HTMLElement[]>());
   const pressing = useRef<string | undefined>(undefined);
-  /** What `press` pressed, until its tool opens something or the person goes
+  /** The last tool button pressed, until its tool opens something or the person goes
    * on to something else first: a tool may load before it opens. */
   const awaited = useRef<
     | {
         pick: Press;
         slot: Element;
         button: HTMLElement;
-        before: HTMLElement[];
+        /** Only a press from More tools needs to lend focus. */
+        before?: HTMLElement[];
       }
     | undefined
   >(undefined);
@@ -248,7 +249,7 @@ export function useInstalledTools(
   const lend = useCallback(() => {
     const pending = awaited.current;
     awaited.current = undefined;
-    if (!pending) return;
+    if (!pending?.before) return;
     const { pick, slot, before } = pending;
     let button = pending.button;
     // A toggle may replace its button (Record → Stop). Follow that action,
@@ -417,8 +418,18 @@ export function useInstalledTools(
       }
     };
     const click = (event: MouseEvent) => {
-      if (!pressing.current && lent.current?.contains(event.target as Node))
-        lent.current = undefined;
+      if (pressing.current || !(event.target instanceof Element)) return;
+      const button = event.target.closest<HTMLElement>(buttonSelector);
+      if (!button) return;
+      if (lent.current === button) lent.current = undefined;
+      // A direct press can open a dialog too. Its button might fold away
+      // before Escape, even on browsers that never focus clicked buttons.
+      const slot = button.closest(slotSelector);
+      const id = slot?.getAttribute("data-fold-slot");
+      if (!slot || !id) return;
+      const index = live.current.get(id)?.indexOf(button) ?? -1;
+      const action = latest.current.rows.get(id)?.[index];
+      if (action) awaited.current = { pick: { id, action }, slot, button };
     };
     const look = () => check();
     // Only plugin descendants can change a tool's visibility. The host's
@@ -505,7 +516,7 @@ export function useInstalledTools(
     };
   }, [row, active, check, recoverFocus, movedOn]);
   // A plugin dialog has no trigger. Only a dialog opened by this tool's
-  // menu action should override the default focus return.
+  // button should override the default focus return.
   const dialogFocus = useCallback(
     (id: string) => {
       const pick = awaited.current?.pick;

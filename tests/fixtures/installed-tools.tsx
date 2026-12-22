@@ -8,6 +8,9 @@ import type { PluginModule } from "../../src/plugins/api";
 import { PluginRuntime } from "../../src/plugins/runtime";
 import { EyeIcon } from "../../src/shared/design-system/icons";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
+import { MentionModelsContext } from "../../src/features/agents/react";
+import { followupDraft } from "../../src/features/messages/mention-draft";
+import { writeView } from "../../src/shared/view-state";
 import { createAgentChoices } from "../../src/features/agents/choices";
 import { pluginUi } from "../../src/features/plugin-ui/service";
 import { createAgentLibrary } from "../../src/features/agents/library";
@@ -250,6 +253,30 @@ const session = {
   }),
   media: () => undefined,
 } as unknown as RelaySession;
+// A tagged agent with a choice of effort levels puts the model picker
+// on the same folding toolbar, without a live agent.
+const agent = { pubkey: "a".repeat(64), name: "Honey" };
+const catalog = async () => [
+  {
+    ...agent,
+    current: "local",
+    models: [
+      {
+        id: "local",
+        label: "Local",
+        effort: "low",
+        efforts: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+      },
+    ],
+  },
+];
+if (params.has("model")) {
+  const draft = followupDraft([agent]);
+  writeView(scope, "draft:design", { ...draft, text: `${draft.text}hello` });
+}
 const mount = document.getElementById("root");
 if (!mount) throw new Error("Missing root");
 createRoot(mount).render(
@@ -257,12 +284,14 @@ createRoot(mount).render(
     {/* Somewhere to click that doesn't put the caret in the nearest text. */}
     <h1 style={{ height: 400, userSelect: "none" }}>Design</h1>
     <main>
-      <conversation.ui.Composer
-        scope={scope}
-        session={session}
-        channelId="design"
-        channelName="design"
-      />
+      <MentionModelsContext value={params.has("model") ? catalog : undefined}>
+        <conversation.ui.Composer
+          scope={scope}
+          session={session}
+          channelId="design"
+          channelName="design"
+        />
+      </MentionModelsContext>
     </main>
   </ToastProvider>,
 );

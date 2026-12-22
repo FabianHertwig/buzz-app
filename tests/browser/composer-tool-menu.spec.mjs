@@ -27,6 +27,30 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
         requestAnimationFrame(() => requestAnimationFrame(() => done())),
       );
     }, px);
+  // The menu can still own focus when the row loses its trigger.
+  await toolbar("Schedule send").click();
+  const pickDate = page.getByRole("menuitem", { name: /^Pick date/ });
+  await expect(pickDate).toBeVisible();
+  await width(140);
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+
+  // The date picker opens from either menu and outlives it.
+  const draft = page.getByRole("textbox", { name: /^Message/ });
+  for (const fromMore of [true, false]) {
+    if (fromMore) {
+      await more.click();
+      await page.getByRole("menuitem", { name: "Schedule send" }).hover();
+    } else await toolbar("Schedule send").click();
+    await pickDate.click();
+    const picker = page.locator("[data-schedule-popover]");
+    await expect(picker).toBeVisible();
+    await width(fromMore ? 780 : 140);
+    await page.keyboard.press("Escape");
+    await expect(picker).toBeHidden();
+    await expect(fromMore ? draft : more).toBeFocused();
+  }
+  await width(780);
   // Every visible control shares one row, with Send last.
   const oneRow = async () => {
     const boxes = await form
@@ -193,6 +217,15 @@ test.describe("in Solo", () => {
       };
       expect(await mid(more)).toBe(await mid(pill));
     }
+
+    await width(900);
+    await button("Add workspace").click();
+    await expect(
+      page.getByRole("menuitemradio", { name: workspace }),
+    ).toBeVisible();
+    await width(240);
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
 
     await width(900);
     await button("Add workspace").click();
