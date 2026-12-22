@@ -375,7 +375,7 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     expect(
       screen.getByRole("img", { name: "Thinking agent avatar, thinking" }),
     ).toBeVisible();
-    expect(screen.getByText("Online", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
     await userEvent
       .setup()
       .click(screen.getByRole("tab", { name: "Channels" }));
@@ -385,7 +385,7 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
     expect(
       screen.getByRole("img", { name: "Thinking agent avatar, thinking" }),
     ).toBeVisible();
-    expect(screen.getByText("Online", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Online", { exact: true })).toBeNull();
     act(() => {
       activity = { ...activity, turns: [] };
       for (const listener of listeners) listener();
@@ -401,7 +401,12 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
       status.mockReturnValue("offline");
       for (const listener of presenceListeners) listener();
     });
-    expect(screen.getByText("Offline", { exact: true })).toBeVisible();
+    expect(screen.queryByText("Offline", { exact: true })).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Enlarge profile photo" }),
+    ).toHaveAccessibleDescription("Thinking agent, offline");
+    await userEvent.setup().click(screen.getByRole("tab", { name: "Info" }));
+    expect(screen.getByRole("button", { name: "Copy npub" })).toBeVisible();
     expect(screen.queryByText("Online", { exact: true })).toBeNull();
   } finally {
     cleanup();
@@ -1334,8 +1339,10 @@ it("keeps verified profiles compact through retries and restores key access when
       );
       sink?.eose();
     });
-    expect(await screen.findByRole("heading", { name: "Alice" })).toBeVisible();
-    expect(screen.queryByText("Alice Example")).toBeNull();
+    expect(
+      await screen.findByRole("heading", { name: "Alice Example" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Alice", { exact: true })).toBeNull();
     expect(screen.queryByText(/Name verified by/)).toBeNull();
     const user = userEvent.setup();
     await user.click(screen.getByRole("tab", { name: "Info" }));

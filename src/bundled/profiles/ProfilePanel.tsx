@@ -1,11 +1,6 @@
 import { useAvatarsStill } from "../../features/agents/PackedAgentAvatar";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import { StillFrame } from "../../shared/design-system/ui/StillFrame";
-import {
-  otherVerifiedName,
-  verifiedLabel,
-} from "../../features/profiles/name-preference";
-import { CheckCircleIcon } from "../../shared/design-system/icons";
 import { abbreviatedPublicKey } from "../../shared/identity/public-key";
 import { ProfileCopyField } from "./ProfilePublicMetadata";
 import { ProfileHeaderTime } from "../../features/profiles/ProfileHeaderTime";
@@ -88,7 +83,6 @@ import { ProfileArchiveNotice } from "./ProfileArchiveNotice";
 import styles from "./Profiles.module.css";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import hero from "../../features/profiles/ProfileHero.module.css";
-import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { AgentDelete } from "../../features/agents/AgentManage";
 import { useAgent, useChannelChoices } from "../../features/agents/react";
@@ -490,14 +484,6 @@ function ProfileDetails({
     selection.snapshot,
   );
   const profile = profiles.get(pubkey);
-  const verificationDate = profile?.verified
-    ? new Date(profile.verified.verifiedAt * 1000)
-    : undefined;
-  const verificationIso =
-    verificationDate && Number.isFinite(verificationDate.getTime())
-      ? verificationDate.toISOString()
-      : undefined;
-
   const [status, setStatus] = useState<"loading" | "ready" | "error">(
     "loading",
   );
@@ -660,15 +646,14 @@ function ProfileDetails({
   const communityOrigin = community?.communityOrigin;
   const npub = profileTarget(pubkey)?.slice(6) ?? pubkey;
   const identityName = useChannelIdentityNames(session, context?.channelId);
-  const name = identityName(
-    pubkey,
-    profile?.name ??
-      (displayAgent ? "Unknown agent" : (formatPublicKey(pubkey) ?? pubkey)),
-  );
-  const otherName =
-    profile?.verified &&
-    (otherVerifiedName(verifiedLabel(profile.verified), profile.verified) ??
-      `@${profile.verified.username}`);
+  const name =
+    profile?.verified?.fullName ??
+    profile?.verified?.displayName ??
+    identityName(
+      pubkey,
+      profile?.name ??
+        (displayAgent ? "Unknown agent" : (formatPublicKey(pubkey) ?? pubkey)),
+    );
   // The portrait is 5rem (at most 240 device px), so the relay's 320 px
   // thumbnail already covers it and reuses the URL message rows have loaded.
   const picture = avatarMedia(profile?.picture, session.media) ?? null;
@@ -939,39 +924,12 @@ function ProfileDetails({
               {displayAgent && <RobotIcon className={styles.agentIcon} />}
               {name}
             </h2>
-            {displayAgent && profile?.verified && (
-              <p
-                className={`${styles.verifiedName} text-body-sm text-secondary`}
-              >
-                <span>{otherName}</span>
-                {profile.verified.status === "checked" && (
-                  <CheckCircleIcon
-                    aria-hidden="true"
-                    className={styles.verificationIcon}
-                  />
-                )}
-              </p>
-            )}
-            {displayAgent && profile?.verified && (
-              <p className="text-body-sm text-secondary">
-                {profile.verified.status === "checked"
-                  ? `Name verified by ${profile.verified.issuerLabel}`
-                  : `Cached verification from ${profile.verified.issuerLabel}`}{" "}
-                {otherName !== `@${profile.verified.username}` &&
-                  `· @${profile.verified.username}`}
-              </p>
-            )}
             <ProfileArchiveNotice
               session={session}
               pubkey={pubkey}
               canOpen={context && ((link) => context.canOpen(link))}
               open={context && (context.push ?? context.open)}
             />
-            {displayAgent && presenceLabel && (
-              <span className="text-body-sm text-secondary">
-                {presenceLabel}
-              </span>
-            )}
             <ProfileHeaderTime session={session} pubkey={pubkey} />
           </div>
           {(canSetStatus || canMessage || canEdit) && (
@@ -1048,30 +1006,6 @@ function ProfileDetails({
                       <p className="text-body-sm text-secondary">
                         {presenceLabel}
                       </p>
-                    )}
-                    {displayAgent && profile?.verified && (
-                      <SettingsGroup>
-                        <PreferenceRow
-                          title={`Name verified by ${profile.verified.issuerLabel}`}
-                          subtitle={
-                            <>
-                              Last verified{" "}
-                              <time dateTime={verificationIso}>
-                                {verificationIso
-                                  ? verificationDate?.toLocaleString()
-                                  : `Unix time ${profile.verified.verifiedAt}`}
-                              </time>
-                              .{" "}
-                              {profile.verified.status === "cached"
-                                ? "Cached evidence; reconnect to check for updates. "
-                                : ""}
-                              This verifies the name and public key at that
-                              time, and does not confirm current account access
-                              or current issuer endorsement.
-                            </>
-                          }
-                        />
-                      </SettingsGroup>
                     )}
                     {displayAgent && profile?.about && (
                       <SettingsGroup layout="form">

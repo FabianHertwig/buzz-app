@@ -23,3 +23,22 @@ test("verified profiles offer the username without a public key or identity cont
   ).toHaveCount(0);
   await expect(panel.getByText(/Name verified by/)).toHaveCount(0);
 });
+
+test("hover and opened profile both prefer the verified full name", async ({
+  page,
+}) => {
+  await page.goto("/tests/fixtures/profiles.html?verified-name");
+  await page
+    .getByRole("button", { name: "View Viewer profile", exact: true })
+    .hover();
+  const preview = page.getByRole("dialog", { name: "Viewer profile preview" });
+  await expect(
+    preview.getByText("Viewer Example", { exact: true }),
+  ).toBeVisible();
+  await preview.getByRole("button", { name: "View profile" }).click();
+  await expect(
+    page
+      .getByRole("region", { name: "Profile details" })
+      .getByRole("heading", { name: "Viewer Example", exact: true }),
+  ).toBeVisible();
+});
