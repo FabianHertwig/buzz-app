@@ -962,6 +962,8 @@ With this option, `open()` returns `false` for a new preview in an already
 archived channel and leaves the current preview in place. You can still open
 a readable archived thread with `{ keep: true }` or select its existing tab.
 Use `onDismissTabs` to receive a predicate matching explicitly closed targets.
+If a reply tab merged into an existing thread before the close, the predicate
+matches the surviving thread, not the earlier reply ID.
 Call the predicate inside the callback. For example, a search page can remove
 closed results from history there. Preview replacement, archive dismissal,
 `showPage()` and programmatic `close()` leave that history intact.

@@ -11,7 +11,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef, use } from "react";
+import { createRef, use, useLayoutEffect } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
 import type {
@@ -54,6 +54,7 @@ const panelLinkMessage: ChannelMessage = {
 };
 
 // The tab's own conversation has its mounted suite; this owner places it.
+const readerMounted = vi.fn();
 vi.mock("./ConversationTab", async () => {
   const { LayerReader } = await import("../../features/messages/LayerReader");
   const { ComposerScopeProvider } = await import(
@@ -94,6 +95,9 @@ vi.mock("./ConversationTab", async () => {
       sheet?: import("react").ReactNode;
     }) => (
       <div
+        ref={(node) => {
+          if (node) readerMounted(tab.id);
+        }}
         data-tab={tab.id}
         data-message={tab.messageId}
         data-reveal={tab.revealRequest}
@@ -193,6 +197,7 @@ afterEach(() => {
 
 function fixture(visits?: boolean, previewHistory = false) {
   const history = new Set(["alpha", "beta"]);
+  const dismiss = vi.fn<(closed: (target: PageTabTarget) => boolean) => void>();
   const channels = [
     { id: "alpha", name: "alpha" },
     { id: "beta", name: "beta" },
@@ -264,12 +269,18 @@ function fixture(visits?: boolean, previewHistory = false) {
   const openers = new Set<typeof open>();
   // What a message link's Open link calls for a thread in another channel.
   let link: (channelId: string, rootId: string) => boolean = () => false;
+  let afterArchive: (() => void) | undefined;
   function Links() {
+    useLayoutEffect(() => {
+      const run = afterArchive;
+      afterArchive = undefined;
+      run?.();
+    });
     const linked = use(LinkThreadTabContext);
     link = (channelId, rootId) => !!linked?.(channelId, rootId, rootId);
     return null;
   }
-  render(
+  const view = (
     <PageTabs
       id="switchboard"
       session={session}
@@ -280,6 +291,7 @@ function fixture(visits?: boolean, previewHistory = false) {
       visits={visits}
       dismissArchivedPreview={previewHistory}
       onDismissTabs={(closed) => {
+        dismiss(closed);
         for (const channelId of history) {
           if (closed({ channelId })) history.delete(channelId);
         }
@@ -303,15 +315,25 @@ function fixture(visits?: boolean, previewHistory = false) {
           </>
         );
       }}
-    </PageTabs>,
+    </PageTabs>
   );
+  const { rerender } = render(view);
   return {
+    leave: () => rerender(null),
+    returnToPage: () => rerender(view),
+    showPage() {
+      const [showPage] = returns;
+      if (!showPage) throw new Error("Missing showPage callback");
+      showPage();
+    },
     host,
     session,
     openers,
+    dismiss,
     returns,
     history,
-    archiveAlpha() {
+    archiveAlpha(run?: () => void) {
+      afterArchive = run;
       list = {
         channels: channels.map((c) =>
           c.id === "alpha" ? { id: c.id, name: c.name, archived: true } : c,
@@ -416,6 +438,119 @@ it.each(["archive", "guest"])(
     expect(screen.getByText(`thread in ${channelId}`)).toBeVisible();
   },
 );
+
+it("reopens a preview before render without making it permanent", () => {
+  const page = fixture(false, true);
+  const alpha = { channelId: "alpha" };
+  page.open(alpha);
+  act(() => {
+    expect(page.close(alpha)).toBe(true);
+    expect(page.isOpen(alpha)).toBe(false);
+    expect(page.close(alpha)).toBe(false);
+    expect(page.open(alpha)).toBe(true);
+  });
+  page.open({ channelId: "beta" });
+  expect(side()).toEqual(["beta"]);
+});
+
+it("returns to the list in the same update as opening a preview", () => {
+  const page = fixture(false, true);
+  const alpha = { channelId: "alpha" };
+  act(() => {
+    page.open(alpha);
+    page.showPage();
+  });
+  expect(page.isOpen(alpha)).toBe(false);
+});
+
+it("matches the dismissed thread but rejects a new archived preview inside the callback", () => {
+  const page = fixture(false, true);
+  const target = { channelId: "archive", threadId: "root" };
+  page.open(target, { keep: true });
+  const results: boolean[] = [];
+  page.dismiss.mockImplementation((closed) => {
+    results.push(
+      closed(target),
+      page.isOpen(target),
+      page.close(target),
+      page.open(target),
+    );
+  });
+  fireEvent.click(screen.getByRole("button", { name: /Close Root text tab/i }));
+  expect(results).toEqual([true, false, false, false]);
+  expect(page.isOpen(target)).toBe(false);
+});
+
+it("finishes the close-all shortcut even if the page callback throws", () => {
+  const page = fixture(false, true);
+  const alpha = { channelId: "alpha" };
+  page.open(alpha);
+  screen.getByRole("tab", { name: /alpha/ }).focus();
+  const error = new Error("plugin failure");
+  const report = vi.spyOn(console, "error").mockImplementation(() => {});
+  const rects = vi
+    .spyOn(HTMLElement.prototype, "getClientRects")
+    .mockReturnValue([new DOMRect()] as unknown as DOMRectList);
+  const closedTabs: boolean[] = [];
+  page.dismiss.mockImplementation((closed) => {
+    closedTabs.push(closed(alpha));
+    throw error;
+  });
+  try {
+    const event = new Event("buzz:close-all-tabs", { cancelable: true });
+    act(() => {
+      window.dispatchEvent(event);
+    });
+    expect(event.defaultPrevented).toBe(true);
+    expect(closedTabs).toEqual([true]);
+    expect(report).toHaveBeenCalledWith(
+      "Page tab dismissal callback failed",
+      error,
+    );
+    expect(page.isOpen(alpha)).toBe(false);
+    expect(screen.getByRole("tab", { name: /Switchboard/ })).toHaveFocus();
+  } finally {
+    report.mockRestore();
+    rects.mockRestore();
+  }
+});
+
+it.each(["archive", "return"])(
+  "restores focus when %s drops the only focused preview",
+  (action) => {
+    const page = fixture(false, true);
+    page.open({ channelId: "alpha" });
+    screen.getByRole("tab", { name: /alpha/ }).focus();
+    if (action === "archive") page.archiveAlpha();
+    else act(page.showPage);
+    expect(
+      screen.getByText("Chat list").closest('[tabindex="-1"]'),
+    ).toHaveFocus();
+  },
+);
+
+it("skips the reader when a preview was archived while the page was away", () => {
+  const page = fixture(false, true);
+  const target = { channelId: "alpha", threadId: "root" };
+  page.open(target);
+  expect(readerMounted).toHaveBeenCalledWith("thread:alpha:root");
+  page.leave();
+  page.archiveAlpha();
+  readerMounted.mockClear();
+  page.returnToPage();
+  expect(readerMounted).not.toHaveBeenCalled();
+  expect(page.isOpen(target)).toBe(false);
+});
+
+it("focuses a new tab opened by the page as a preview is archived", () => {
+  const page = fixture(false, true);
+  page.open({ channelId: "beta" }, { keep: true });
+  page.open({ channelId: "alpha" });
+  const [open] = page.openers;
+  if (!open) throw new Error("Missing opener");
+  page.archiveAlpha(() => open({ channelId: "dm" }));
+  expect(screen.getByRole("tab", { name: /Alice/ })).toHaveFocus();
+});
 
 it("rejects an already archived preview without replacing the current tab", () => {
   const page = fixture(false, true);
