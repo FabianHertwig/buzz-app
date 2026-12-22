@@ -30,8 +30,21 @@ export const hostComposerProvenance = Symbol("host composer provenance");
 /** The bundled picker and completion UI own the browser event. Plugin commands
  * can insert recipients, but only this synchronous selection carries proof. */
 export function withHumanMentionSelection<T>(event: Event, select: () => T): T {
+  return withMentionSelection(event.isTrusted, select);
+}
+
+/** Puts back a recipient this composer took out of its own draft, with the
+ * proof of selection it had there and no more. */
+export function withRestoredMention<T>(
+  { explicit }: MentionRecipient,
+  restore: () => T,
+): T {
+  return withMentionSelection(explicit === true, restore);
+}
+
+function withMentionSelection<T>(human: boolean, select: () => T): T {
   const previous = humanMentionSelection;
-  humanMentionSelection = event.isTrusted;
+  humanMentionSelection = human;
   try {
     return select();
   } finally {

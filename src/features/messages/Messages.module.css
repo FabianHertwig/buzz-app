@@ -1074,8 +1074,10 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   margin: 0;
 }
 /* The composer toast's line fills the dock too, so it lines up with the
-   composer under it. */
+   composer under it. Like the composer, it's above an open details sheet;
+   coming first, it stays under the composer. */
 .composerDock > [data-composer-toast-line] {
+  z-index: 2;
   width: auto;
   margin-inline: 0;
 }
@@ -5373,7 +5375,9 @@ html[data-keyboard-navigation]
 }
 
 /* A thread sheet's own reply box has taken the composer's place. */
-.composer[data-composer-covered] {
+.composer[data-composer-covered],
+.composerDock:has(> .composer[data-composer-covered])
+  > [data-composer-toast-line] {
   visibility: hidden;
 }
 /* Only the reader under a sheet hides its jump control, not the sheet's own.

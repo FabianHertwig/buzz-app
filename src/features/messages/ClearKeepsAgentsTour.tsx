@@ -81,6 +81,14 @@ export function ClearKeepsAgentsTour({
       if (owners.get(service) === self) owners.delete(service);
     };
   }, [tours, owns, self]);
+  // Going away before `owns` commits gives the card up too.
+  useEffect(() => {
+    if (!tours) return;
+    const service = unwrapService(tours);
+    return () => {
+      if (owners.get(service) === self) owners.delete(service);
+    };
+  }, [tours, self]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: another clear starts the wait over.
   useEffect(() => {
     if (state !== "asking") return;

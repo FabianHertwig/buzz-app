@@ -157,6 +157,7 @@ import {
   followupDraft,
   hasDraftContent,
   mentionDraft,
+  type MentionDraft,
   withHumanMentionSelection,
 } from "./mention-draft";
 import { emojiMatches, type CustomEmoji } from "../relay/emoji";
@@ -24153,6 +24154,72 @@ describe("the card about clearing keeping agents", () => {
     await screen.findByText("Your agents stay tagged again.");
     expect(keepAgentsPreference()).toBe(true);
   };
+
+  it("Undo puts a saved team back as its one chip, before newer text", async () => {
+    writeView("scope", "draft:channel", {
+      text: "@Honey Crew hello",
+      recipients: [first, second].map((person) => ({
+        ...person,
+        team: "Honey Crew",
+        start: 0,
+        end: 11,
+      })),
+    });
+    harnessTours = fakeTours().tours;
+    const h = mount();
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    act(() => h.input().focus());
+    await clear(h);
+    expect(h.input()).toHaveValue("@Honey Crew ");
+    await h.user.click(screen.getByRole("button", { name: "Use the old way" }));
+    expect(h.commands().recipients).toEqual([]);
+    act(() => h.commands().insertText("next"));
+    await undo();
+    expect(h.input().value.replace(/\s+/g, " ")).toBe("@Honey Crew next");
+    expect(
+      within(h.input()).getAllByRole("img", { name: /^Team Honey Crew/ }),
+    ).toHaveLength(1);
+    expect(h.commands().recipients.map((person) => person.pubkey)).toEqual([
+      first.pubkey,
+      second.pubkey,
+    ]);
+    act(() => h.commands().insertText("!"));
+    expect(h.input().value).toMatch(/next!$/);
+  });
+
+  it.each([true, false])(
+    "Undo keeps whether the person picked the agent themselves (%s)",
+    async (picked) => {
+      harnessTours = fakeTours().tours;
+      const h = mount();
+      h.setProfiles(honeyAgent);
+      act(() => {
+        withHumanMentionSelection({ isTrusted: picked } as Event, () =>
+          h.commands().insertMention(first),
+        );
+        h.commands().insertText("hello");
+      });
+      await clear(h);
+      fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+      await undo();
+      act(() => h.commands().insertText("again"));
+      act(() => h.input().blur());
+      const saved = readView<MentionDraft | null>(
+        "scope",
+        "draft:channel",
+        null,
+      );
+      expect(saved?.text).toBe("@Honey again");
+      expect(saved?.recipients.map((person) => person.explicit)).toEqual([
+        picked || undefined,
+      ]);
+    },
+  );
 
   it("Undo leaves a sent message being edited alone", async () => {
     harnessTours = fakeTours().tours;

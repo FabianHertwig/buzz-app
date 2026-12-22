@@ -176,11 +176,12 @@ search.
 
 **Changing a habit.** Only when a change alters a habit, such as how typing,
 selecting or sending works, keep the old way as a device setting agents can
-change, with no row in Settings. Explain the change with one "what's new" card
-where it happens: it asks for its turn the first time the change acts, and
-offers "Use the old way" and "Keep it"; closing it keeps the new way. Choosing
-the old way confirms in a composer toast with Undo. Other changes get neither
-the card nor the setting.
+change and people can switch from search, with no row in Settings. Explain the
+change with one "what's new" card where it happens: it asks for its turn the
+first time the change acts, and offers "Use the old way" and "Keep it";
+closing it keeps the new way. Choosing the old way confirms with Undo, in a
+composer toast in a composer and the shared Toast elsewhere. Other changes get
+neither the card nor the setting.
 
 ## Colour structure
 

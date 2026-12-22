@@ -223,6 +223,7 @@ import {
   mentionDraft,
   editorMention,
   hasHumanMentionSelection,
+  withRestoredMention,
   hostComposerProvenance,
   stageableGif,
   type MentionDraft,
@@ -3291,18 +3292,15 @@ function Composer({
         input.current?.focus();
         // Read live: the toast outlives the render it was shown from.
         if (beforeEdit.current || messageNumber.current !== from) return;
-        for (const { pubkey, name, explicit, agent } of removed) {
-          if (valueRef.current.recipients.some((tag) => tag.pubkey === pubkey))
-            continue;
-          const recipient: MentionRecipient = {
-            pubkey,
-            name,
-            ...(explicit && { explicit }),
-            ...(agent && { agent }),
-          };
-          keepProseCaret(
-            (at) => insert(`@${name} `, recipient, at, undefined, false),
-            false,
+        const tagged = (pubkey: string) =>
+          valueRef.current.recipients.some((tag) => tag.pubkey === pubkey);
+        // One chip per place: an agent, or a saved team with all its members.
+        for (const start of new Set(removed.map((tag) => tag.start))) {
+          const chip = removed.filter((tag) => tag.start === start);
+          const [person] = chip;
+          if (!person || chip.every((tag) => tagged(tag.pubkey))) continue;
+          withRestoredMention(person, () =>
+            insertMentions(chip, undefined, person.team, true),
           );
         }
       },
@@ -3314,6 +3312,9 @@ function Composer({
     range?: CompletionQuery,
     /** A saved team's name: the members go in as one chip for it. */
     team?: string,
+    /** Join the leading tags and leave the caret where it is, as solo chats
+     * always do. */
+    leading = solo,
   ) {
     if (
       !Array.isArray(recipients) ||
@@ -3368,7 +3369,7 @@ function Composer({
         : `@${name} `;
     const chips = name === undefined ? unique : { name, members: unique };
     if (
-      !(solo && !range
+      !(leading && !range
         ? keepProseCaret(
             (at) =>
               !!input.current?.insertText(text, chips, at, undefined, false),
@@ -5476,14 +5477,18 @@ function Composer({
             {notice.element}
           </div>
         ) : null}
-        {active && !editing.target && !submission && keepAgents && (
-          <ClearKeepsAgentsTour
-            tours={extensions?.tours}
-            clears={keptClears}
-            anchorRef={form}
-            onAnswer={answerClearTour}
-          />
-        )}
+        {active &&
+          !editing.target &&
+          !replacing &&
+          !submission &&
+          keepAgents && (
+            <ClearKeepsAgentsTour
+              tours={extensions?.tours}
+              clears={keptClears}
+              anchorRef={form}
+              onAnswer={answerClearTour}
+            />
+          )}
         <form
           ref={form}
           className={styles.composer}
