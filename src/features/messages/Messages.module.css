@@ -3535,13 +3535,24 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   border: 0;
   border-radius: 0;
 }
-/* The native traffic lights overlay the window's top-left corner. */
+/* The native traffic lights overlay the window's top-left corner. The title
+   adds its own --space-2, so it starts where the shell's history does. */
 /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
 body:has(:global(.shell-header-mac))
   .darkReviewBackdrop[data-maximized]
   .mediaReviewHeading
   > header {
-  padding-inline-start: calc(var(--space-16) + var(--space-4));
+  min-height: max(var(--mac-window-controls-height), var(--size-panel-header));
+  padding-inline-start: calc(var(--mac-window-controls-inset) - var(--space-2));
+}
+/* Windows and Linux: keep Close off the app's own Close window, so a second
+   click after the viewer closes can't close Buzz. */
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+body:has(:global(.shell-header[data-integrated-window-controls]))
+  .darkReviewBackdrop[data-maximized]
+  .mediaReviewHeading
+  > header {
+  padding-inline-end: calc(3 * var(--size-control-sm) + var(--space-6));
 }
 .mediaReviewViewer[data-review-closing] {
   pointer-events: none;
