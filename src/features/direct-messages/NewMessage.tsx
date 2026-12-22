@@ -1,7 +1,10 @@
 import { MAX_QUIET, QUIET_LIMIT } from "../messages/quiet-mentions";
 import { hostComposerProvenance } from "../messages/mention-draft";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
-import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
+import { Carousel } from "../../shared/design-system/ui/Carousel";
+import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
+import { ProfileCard } from "../profiles/ProfileCard";
+import { useProfileOpener } from "../profiles/useProfileOpener";
 import { agentUnavailable } from "../agents/choices";
 import { avatarMedia } from "../../shared/avatar-source";
 import { useChannelWindow } from "../relay/react";
@@ -777,19 +780,7 @@ export function NewMessage({
             }
           />
         ) : recipients.length > 0 ? (
-          <div className={styles.introduction}>
-            <AvatarStack
-              animateEntrance
-              size="hero-large"
-              max={5}
-              items={named.map((person) => ({
-                id: person.pubkey,
-                name: person.name,
-                src: avatarMedia(person.picture, session.media),
-                shape: person.isAgent ? "squircle" : "circle",
-              }))}
-            />
-          </div>
+          <Introduction session={session} people={named} host={host} />
         ) : null}
       </div>
       <div className={styles.feedback}>
@@ -892,6 +883,57 @@ const keptFiles = ({ session, scope, channel }: Keeping, key: string) =>
     scope,
     `${key}:files`,
   ]);
+/** Who a new conversation is with, before it has any history: each person's
+ * card, as their hover preview shows them. Two or more fold into a carousel,
+ * and the front card opens its person's profile. */
+function Introduction({
+  session,
+  people,
+  host,
+}: {
+  session: RelaySession;
+  people: readonly Recipient[];
+  host: ConversationHostServices;
+}) {
+  const opener = useProfileOpener(host.panels);
+  return (
+    <div className={styles.introduction}>
+      <Carousel
+        className={styles.people}
+        label="People in this message"
+        items={people}
+        itemKey={(person) => person.pubkey}
+        itemLabel={(person) => person.name}
+      >
+        {(person, front) => {
+          const open = opener(person.pubkey, !!person.isAgent);
+          const card = (
+            <ProfileCard
+              pubkey={person.pubkey}
+              name={person.name}
+              picture={avatarMedia(person.picture, session.media)}
+              avatarSource={person.picture}
+              agent={!!person.isAgent}
+              session={session}
+              active={front}
+            />
+          );
+          return open ? (
+            <SurfaceButton
+              className={styles.person}
+              title={`View ${person.name}’s profile`}
+              onClick={(event) => open(event.currentTarget)}
+            >
+              {card}
+            </SurfaceButton>
+          ) : (
+            <div className={styles.person}>{card}</div>
+          );
+        }}
+      </Carousel>
+    </div>
+  );
+}
 /** Whether the draft kept at `key` holds anything written or attached. */
 function written(keeping: Keeping, key: string) {
   return hasDraftContent(

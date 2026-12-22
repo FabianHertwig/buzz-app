@@ -293,6 +293,11 @@ function setup(
   };
 }
 const send = () => screen.getByRole("button", { name: "Send message" });
+/** Someone's card, shown while a new conversation has no history. */
+const card = (name: string) => {
+  const cards = screen.queryByRole("group", { name: "People in this message" });
+  return cards && within(cards).queryByText(name);
+};
 
 it("restores a bounded recipient and draft when unused profile metadata exceeds the view quota", async () => {
   const name = "A".repeat(600);
@@ -724,8 +729,6 @@ it.each(["picker", "completion"])(
     expect(composer()).toHaveTextContent("@Zoe");
     expect(t.openDirectMessage).not.toHaveBeenCalled();
     expect(t.publish).not.toHaveBeenCalled();
-    // The provisional names are sufficient without warming the global profile cache.
-    expect(owner.session.profiles.snapshot().size).toBe(0);
     await t.user.click(screen.getByRole("button", { name: "Remove Zoe" }));
     const second = await choices();
     expect(
@@ -835,9 +838,10 @@ it("loads matching DM history inline and keeps the draft while recipients change
     message(other, channel, "Earlier conversation", 1_700_000_001),
   );
   const owner = t.create();
-  const view = t.mount(owner);
+  t.mount(owner);
   await t.user.click(await screen.findByRole("option", { name: "Avery" }));
   await screen.findByRole("region", { name: "Channel message history" });
+  expect(card("Avery")).toBeNull();
   await waitFor(() =>
     expect(
       owner.session.channels.window(channel).rows.map((row) => row.content),
@@ -856,9 +860,7 @@ it("loads matching DM history inline and keeps the draft while recipients change
   expect(
     screen.queryByRole("region", { name: "Channel message history" }),
   ).not.toBeInTheDocument();
-  expect(
-    view.container.querySelector('[data-new-message-body] [title="Zoe"]'),
-  ).toBeInTheDocument();
+  expect(card("Zoe")).toBeInTheDocument();
   expect(screen.getByRole("textbox")).toHaveTextContent("Keep this draft");
   await t.user.click(screen.getByRole("button", { name: "Remove Zoe" }));
   await screen.findByRole("region", { name: "Channel message history" });
@@ -1085,19 +1087,17 @@ it("previews only the DM whose participants exactly match, in any order", async 
   const t = setup();
   groupHistory(t);
   const owner = t.create();
-  const view = t.mount(owner);
-  const introduces = (name: string) =>
-    view.container.querySelector(`[data-new-message-body] [title="${name}"]`);
+  t.mount(owner);
   // Zoe alone is a subset of the group and has no 1:1 DM.
   await t.user.click(await screen.findByRole("option", { name: "Zoe" }));
   expect(previewed()).toBeUndefined();
-  expect(introduces("Zoe")).toBeInTheDocument();
+  expect(card("Zoe")).toBeInTheDocument();
   await addRecipient(t, "Avery");
   await showsHistory(owner, group, "Group history");
   // A superset leaves the group as soon as it is chosen.
   await addRecipient(t, "Kai");
   expect(previewed()).toBeUndefined();
-  expect(introduces("Kai")).toBeInTheDocument();
+  expect(card("Kai")).toBeInTheDocument();
   await t.user.click(screen.getByRole("button", { name: "Remove Kai" }));
   await showsHistory(owner, group, "Group history");
   // Avery alone, also a subset of the group, matches the separate 1:1 DM.

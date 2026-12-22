@@ -8,6 +8,8 @@ import type { Contribution } from "../../plugins/contributions";
 import { bundledContribution } from "../../plugins/provenance";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { stubAvatarBrowserApis } from "../agents/avatar-testing";
+stubAvatarBrowserApis();
 import { composerDOMFixture } from "../messages/composer-testing";
 
 import {
@@ -47,6 +49,7 @@ import {
 import { createRelaySession, type RelaySession } from "../relay/session";
 import { keypair, profile, signed } from "../relay/testing";
 import { eventDto } from "../relay/events";
+import { profilePanelKey } from "../profiles/target";
 import { NewMessage } from "./NewMessage";
 import { readView, writeView } from "../../shared/view-state";
 import { QUIET_LIMIT } from "../messages/quiet-mentions";
@@ -114,9 +117,21 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
+/** The cards of the people a new conversation is with. */
+const cards = () =>
+  screen.queryByRole("group", { name: "People in this message" });
+const card = (name: string) => {
+  const group = cards();
+  return group && within(group).queryByText(name);
+};
 function setup({
   archived = [] as string[],
   extensions = undefined as ConversationExtensions | undefined,
+  panels = {
+    snapshot: () => emptyPanels,
+    subscribe: () => () => {},
+    resolve: () => undefined,
+  } as Partial<ConversationHostServices["panels"]>,
 } = {}) {
   const empty: never[] = [];
   const emoji = { status: "ready", entries: empty };
@@ -278,11 +293,7 @@ function setup({
       channels={channels.channels}
       host={
         {
-          panels: {
-            snapshot: () => emptyPanels,
-            subscribe: () => () => {},
-            resolve: () => undefined,
-          },
+          panels,
           relay: {
             snapshot: () => ({ status: "ready", session: session, scope }),
           },
@@ -1016,9 +1027,9 @@ it("opens blank and focused, adds multiple recipients, deduplicates, and enforce
   expect(await screen.findAllByRole("option")).not.toHaveLength(0);
 });
 
-it("shows selected recipient artwork without opening or sending, and updates it on removal", async () => {
+it("shows a card for each selected recipient without opening or sending, and updates them on removal", async () => {
   const t = setup();
-  const view = t.mount();
+  t.mount();
   await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
   const editor = () => screen.getByRole("textbox");
   expect(editor().querySelector("[data-placeholder]")).toHaveAttribute(
@@ -1032,18 +1043,11 @@ it("shows selected recipient artwork without opening or sending, and updates it 
     "data-placeholder",
     "Message Person 1, Person 2",
   );
-  const artwork = () => view.container.querySelector("[data-new-message-body]");
-  expect(artwork()?.querySelector('[title="Person 1"]')).toHaveAttribute(
-    "data-avatar-shape",
-    "circle",
-  );
-  expect(artwork()?.querySelector('[title="Person 2"]')).toHaveAttribute(
-    "data-avatar-shape",
-    "squircle",
-  );
+  expect(card("Person 1")).toBeInTheDocument();
+  expect(card("Person 2")).toBeInTheDocument();
   await t.user.click(screen.getByRole("button", { name: "Remove Person 1" }));
-  expect(artwork()?.querySelector('[title="Person 1"]')).toBeNull();
-  expect(artwork()?.querySelector('[title="Person 2"]')).toBeInTheDocument();
+  expect(card("Person 1")).toBeNull();
+  expect(card("Person 2")).toBeInTheDocument();
   expect(editor().querySelector("[data-placeholder]")).toHaveAttribute(
     "data-placeholder",
     "Message Person 2",
@@ -1058,6 +1062,34 @@ it("shows selected recipient artwork without opening or sending, and updates it 
   expect(t.onOpenThread).not.toHaveBeenCalled();
 });
 
+it("opens the profile of whoever's card is in front", async () => {
+  let shown: string | undefined;
+  const profilePanel = {} as ReturnType<
+    ConversationHostServices["panels"]["resolve"]
+  >;
+  const t = setup({
+    panels: {
+      snapshot: () => emptyPanels,
+      subscribe: () => () => {},
+      resolve: (target) => (profilePanelKey(target) ? profilePanel : undefined),
+      requestOpen: ({ target }) => {
+        shown = profilePanelKey(target);
+        return true;
+      },
+    },
+  });
+  t.mount();
+  await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
+  await t.user.click(
+    await screen.findByRole("option", { name: "Person 2, Agent" }),
+  );
+  await t.user.click(screen.getByRole("button", { name: "Person 2" }));
+  expect(shown).toBe(people[1]?.pubkey);
+  await t.user.click(screen.getByRole("button", { name: "Show Person 1" }));
+  await t.user.click(screen.getByRole("button", { name: "Person 1" }));
+  expect(shown).toBe(people[0]?.pubkey);
+});
+
 it("shows the profile picture of a person messaged from their profile and of a restored recipient", async () => {
   const t = setup();
   const [person] = people;
@@ -1067,22 +1099,19 @@ it("shows the profile picture of a person messaged from their profile and of a r
     name: person.name,
     picture: "https://media.example/person-1.png",
   });
-  const picture = (view: ReturnType<typeof t.mount>) =>
-    view.container.querySelector(
-      '[data-new-message-body] [title="Person 1"] img',
-    );
+  const picture = () => cards()?.querySelector("img");
   const opened = t.mount(undefined, person.pubkey);
   await waitFor(() =>
-    expect(picture(opened)).toHaveAttribute(
+    expect(picture()).toHaveAttribute(
       "src",
       "https://media.example/person-1.png",
     ),
   );
   opened.unmount();
   ensure.mockClear();
-  const restored = t.mount();
+  t.mount();
   expect(ensure).toHaveBeenCalledWith([person.pubkey]);
-  expect(picture(restored)).toHaveAttribute(
+  expect(picture()).toHaveAttribute(
     "src",
     "https://media.example/person-1.png",
   );
@@ -1107,14 +1136,12 @@ it.each([
     event: (pubkey: string) =>
       described && pubkey === person.pubkey ? {} : undefined,
   });
-  const view = t.mount();
+  t.mount();
   await t.user.click(await screen.findByRole("option", { name: /^person1/ }));
   const artwork = () =>
-    [
-      ...view.container.querySelectorAll(
-        '[data-new-message-body] [title="person1"], button[aria-label="Remove person1"]',
-      ),
-    ].map((avatar) => avatar.querySelector("img")?.getAttribute("src"));
+    [cards(), screen.getByRole("button", { name: "Remove person1" })].map(
+      (place) => place?.querySelector("img")?.getAttribute("src"),
+    );
   expect(artwork()).toEqual(
     photo
       ? ["https://media.example/search.png", "https://media.example/search.png"]
@@ -2525,13 +2552,9 @@ it.each([
         ...override,
       },
     ];
-    const view = t.mount();
+    t.mount();
     await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
-    expect(
-      view.container.querySelector(
-        '[data-new-message-body] [title="Person 1"]',
-      ),
-    ).toBeInTheDocument();
+    expect(card("Person 1")).toBeInTheDocument();
     expect(
       screen.queryByRole("region", { name: "Channel message history" }),
     ).not.toBeInTheDocument();

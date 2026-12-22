@@ -311,3 +311,22 @@
   place-items: center;
   padding: var(--space-6);
 }
+/* The cards are the hover preview's width, so someone looks the same here
+   as when pointed at elsewhere. */
+.people {
+  --carousel-slot-width: 14rem;
+}
+/* A card in content: the panel surface with a hairline edge and no lift.
+   The profile inside rounds its own corners to sit within the edge. */
+.person {
+  --floating-inner-radius: calc(var(--radius-container) - 1px);
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-standard);
+  border-radius: var(--radius-container);
+  background: var(--surface-panel);
+}
+.person:is(button) {
+  cursor: pointer;
+}
