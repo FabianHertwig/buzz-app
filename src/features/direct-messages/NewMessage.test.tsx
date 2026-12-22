@@ -3059,41 +3059,65 @@ describe("channels in To", () => {
     expect(call[5]).toEqual([second.pubkey]);
   });
 
-  it.each([
-    ["has left the channel", false],
-    ["is unknown while its members load", true],
-  ])("a saved channel draft's tag for someone who %s", async (_, loading) => {
-    const t = withChannels();
-    const [first, second] = people;
-    if (!first || !second) throw new Error("No people");
-    t.channels.channels = t.channels.channels.map((item) =>
-      item.id === "general"
-        ? { ...item, members: loading ? [] : ["f".repeat(64), first.pubkey] }
-        : item,
-    );
-    const text = "@Person 1 meet @Person 2";
-    writeView(scope, "direct-message:channel-draft:general", {
-      text,
-      recipients: [
-        { pubkey: first.pubkey, name: first.name, start: 0, end: 9 },
-        { pubkey: second.pubkey, name: second.name, start: 15, end: 24 },
-      ],
-    });
-    t.mount();
-    await ready();
-    await t.user.type(recipient(), "#gen");
-    await t.user.click(await channelOption("general"));
-    await waitFor(() =>
-      expect(screen.getByRole("textbox")).toHaveTextContent(text),
-    );
-    await t.user.click(send());
-    await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
-    const call = t.messages.send.mock.calls[0] ?? [];
-    expect(call[2]).toEqual(
-      loading ? [first.pubkey, second.pubkey] : [first.pubkey],
-    );
-    expect(call[5]).toEqual(loading ? [] : [second.pubkey]);
-  });
+  it.each<
+    [string, "viewer" | "none", "left" | "rejoined" | "stale" | "failed" | null]
+  >([
+    ["has left the channel", "viewer", "left"],
+    ["rejoined after the held list was read", "viewer", "rejoined"],
+    ["is missing from a list that can't be confirmed", "viewer", "stale"],
+    ["is missing when the fresh read fails", "viewer", "failed"],
+    ["is missing when no fresh read is available", "viewer", null],
+    ["is unknown while its members load", "none", null],
+  ])(
+    "a saved channel draft's tag for someone who %s",
+    async (_, held, read) => {
+      const t = withChannels();
+      const [first, second] = people;
+      if (!first || !second) throw new Error("No people");
+      const viewer = "f".repeat(64);
+      const setMembers = (members: string[]) => {
+        t.channels.channels = t.channels.channels.map((item) =>
+          item.id === "general" ? { ...item, members } : item,
+        );
+      };
+      setMembers(held === "viewer" ? [viewer, first.pubkey] : []);
+      const refreshRoster = vi.fn(async () => {
+        if (read === "failed") throw new Error("Relay is unavailable");
+        if (read === "rejoined")
+          setMembers([viewer, first.pubkey, second.pubkey]);
+        return read !== "stale";
+      });
+      if (read) Object.assign(t.session.channels, { refreshRoster });
+      const text = "@Person 1 meet @Person 2";
+      writeView(scope, "direct-message:channel-draft:general", {
+        text,
+        recipients: [
+          { pubkey: first.pubkey, name: first.name, start: 0, end: 9 },
+          { pubkey: second.pubkey, name: second.name, start: 15, end: 24 },
+        ],
+      });
+      t.mount();
+      await ready();
+      await t.user.type(recipient(), "#gen");
+      await t.user.click(await channelOption("general"));
+      await waitFor(() =>
+        expect(screen.getByRole("textbox")).toHaveTextContent(text),
+      );
+      await t.user.click(send());
+      await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+      if (read)
+        expect(refreshRoster).toHaveBeenCalledExactlyOnceWith("general", {
+          consistency: "strong",
+          signal: expect.any(AbortSignal),
+        });
+      const call = t.messages.send.mock.calls[0] ?? [];
+      const left = read === "left";
+      expect(call[2]).toEqual(
+        left ? [first.pubkey] : [first.pubkey, second.pubkey],
+      );
+      expect(call[5]).toEqual(left ? [second.pubkey] : []);
+    },
+  );
 
   it("makes the channel the single target, and posts there without creating a DM", async () => {
     const t = withChannels();

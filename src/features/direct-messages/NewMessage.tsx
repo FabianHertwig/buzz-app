@@ -809,24 +809,37 @@ export function NewMessage({
       }
       if (!current) {
         validateAgents();
+        const tagged = draft.recipients.map((person) => person.pubkey);
         // Anyone named outside the destination is a reference, not a mention:
         // someone tagged in a saved draft may have left the channel since.
-        // A list without the viewer isn't loaded yet: everyone stays a mention,
-        // which delivery checks, so no notification is dropped on a guess.
-        const channelMembers =
-          channel &&
-          session.channels
+        const channelMembers = () => {
+          const list = session.channels
             .list()
-            .channels.find((item) => item.id === channel.id)?.members;
-        const members = channel
-          ? channelMembers?.includes(session.viewer ?? "")
-            ? new Set(channelMembers)
-            : undefined
+            .channels.find((item) => item.id === channel?.id)?.members;
+          // A list without the viewer isn't loaded yet.
+          return list?.includes(session.viewer ?? "")
+            ? new Set(list)
+            : undefined;
+        };
+        let members = channel
+          ? channelMembers()
           : new Set([
               session.viewer,
               ...recipients.map((person) => person.pubkey),
             ]);
-        const tagged = draft.recipients.map((person) => person.pubkey);
+        if (channel && members && tagged.some((key) => !members?.has(key))) {
+          // The held list can be from before someone rejoined, so only a fresh
+          // one takes a mention away. Without it everyone stays a mention,
+          // which delivery checks: no notification is dropped on a guess.
+          const fresh = await session.channels
+            .refreshRoster?.(channel.id, {
+              consistency: "strong",
+              signal: controller.signal,
+            })
+            .catch(() => false);
+          controller.signal.throwIfAborted();
+          members = fresh ? channelMembers() : undefined;
+        }
         const mentions = members
           ? tagged.filter((key) => members.has(key))
           : tagged;
