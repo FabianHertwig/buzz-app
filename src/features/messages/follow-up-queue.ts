@@ -1340,7 +1340,7 @@ function createQueue(session: RelaySession) {
               );
             // Refuse an edit the message could no longer send, as the
             // composer does.
-            messageTokenTags(tokens, text);
+            messageTokenTags(tokens, text, saved.teams);
             const { tokens: _old, ...rest } = saved;
             storage.save({
               ...rest,

@@ -15,6 +15,7 @@ import {
 } from "./message-tokens";
 import { scanMarkdown } from "../relay/message-content";
 import { teamMentionTags } from "../relay/team-mentions";
+import { byteSize, OUTBOX_INPUT_MAX_BYTES } from "../relay/budget";
 import {
   composerChips,
   composerSchema,
@@ -362,4 +363,31 @@ it("signs a send's chips, bound to its text, beside its team tags, and a team al
   expect(
     signMessageTokens([], () => signedMessageTokenTags(content), [crew]),
   ).toEqual(teamMentionTags([crew]));
+});
+
+it("counts a team's tags when it checks that text and chips fit one message", () => {
+  const crew = {
+    name: "Crew",
+    members: Array.from({ length: 32 }, (_, i) =>
+      i.toString(16).padStart(2, "0").repeat(32),
+    ),
+  };
+  const content = "x".repeat(OUTBOX_INPUT_MAX_BYTES - 5 * 1024);
+  expect(() => messageTokenTags([folder], content)).not.toThrow();
+  expect(() => messageTokenTags([folder], content, [crew])).toThrow(
+    "too large to send together",
+  );
+  // What still passes with the team fits the outbox, tags and all.
+  const fits = "x".repeat(OUTBOX_INPUT_MAX_BYTES - 9 * 1024);
+  messageTokenTags([folder], fits, [crew]);
+  const tags = signMessageTokens([folder], () => signedMessageTokenTags(fits), [
+    crew,
+  ]);
+  expect(
+    byteSize({
+      kind: 9,
+      content: fits,
+      tags: [...tags, ...crew.members.map((key) => ["p", key])],
+    }),
+  ).toBeLessThan(OUTBOX_INPUT_MAX_BYTES);
 });

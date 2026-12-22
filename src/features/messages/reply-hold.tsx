@@ -23,6 +23,7 @@ import {
   readComposerDocument,
 } from "./composer-document";
 import {
+  draftTeams,
   MAX_DRAFT_GIFS,
   draftAgentsKey,
   authoredDraft,
@@ -300,6 +301,7 @@ function append(
     messageTokenTags(
       distinctTokens(draftTokens(merged)),
       composerMarkdown(merged),
+      draftTeams(merged),
     );
   } catch {
     return undefined;

@@ -27,6 +27,16 @@ const MAX_BYTES = 16 * 1024;
  * tags, beside its text and chips. */
 const EVENT_RESERVE = 4 * 1024;
 
+/** What `teams` add to a message event: a tag each, and one for every member. */
+function teamsSize(teams: readonly TeamMention[]) {
+  if (!teams.length) return 0;
+  const members = new Set(teams.flatMap((team) => team.members));
+  return byteSize([
+    ...teamMentionTags(teams),
+    ...[...members].map((key) => ["p", key]),
+  ]);
+}
+
 function checked(value: unknown): readonly ComposerToken[] {
   if (!Array.isArray(value) || !value.length || value.length > 32)
     throw new Error("Choose between 1 and 32 chips.");
@@ -53,10 +63,11 @@ function checked(value: unknown): readonly ComposerToken[] {
 
 /** The chip tag for a message. Its size is measured as the tag sits in the
  * signed event, escaped once more. With `content`, it also checks the text
- * and chips fit one message together. */
+ * and chips fit one message together, beside the tags of any `teams`. */
 export function messageTokenTags(
   tokens: readonly ComposerToken[],
   content?: string,
+  teams: readonly TeamMention[] = [],
 ): string[][] {
   if (!tokens.length) return [];
   const known = checked(tokens);
@@ -67,7 +78,8 @@ export function messageTokenTags(
     throw new Error("These chips are too large. Remove some before sending.");
   if (
     content !== undefined &&
-    byteSize(content) + size > OUTBOX_INPUT_MAX_BYTES - EVENT_RESERVE
+    byteSize(content) + size + teamsSize(teams) >
+      OUTBOX_INPUT_MAX_BYTES - EVENT_RESERVE
   )
     throw new Error(
       "This message and its chips are too large to send together. Remove a chip or shorten the message.",

@@ -20,7 +20,7 @@ import {
   followUpStorage,
   type FollowUpMessage,
 } from "./follow-up-storage";
-import { messageTokenTags } from "./message-tokens";
+import { messageTokenTags, tokensTextDigest } from "./message-tokens";
 import { readView, writeView } from "../../shared/view-state";
 
 const secret = new Uint8Array(32).fill(7);
@@ -2846,6 +2846,37 @@ it("saves only the chips an edit kept, and ignores chips an older build's edit l
     { tags: string[][] },
   ];
   expect(event.tags.some(([name]) => name === "buzz-tokens-v1")).toBe(false);
+});
+
+it("sends a queued message's team and plugin chip together, also after an edit", async () => {
+  const plan = {
+    kind: "plugin" as const,
+    id: "plan",
+    label: "Launch plan",
+    owner: "example/plans",
+    items: [{ id: "i", text: "Ship" }],
+  };
+  const member = "a".repeat(64);
+  const f = fixture();
+  const id = f.enqueue({
+    ...structuredClone(message),
+    text: "@Crew review",
+    recipients: [member],
+    tokens: [plan],
+    teams: [{ name: "Crew", members: [member] }],
+  });
+  cleanup.push(f.queue.subscribe(() => {}));
+  await f.queue.edit(id).save("@Crew review now", [plan]);
+  f.queue.sendNow(id);
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledOnce());
+  const [event] = f.publish.mock.calls[0] as unknown as [{ tags: string[][] }];
+  expect(
+    event.tags.filter(([name]) => /^buzz(-tokens|:team)/.test(name ?? "")),
+  ).toEqual([
+    ["buzz-tokens-v1", JSON.stringify([plan])],
+    ["buzz-tokens-text", tokensTextDigest("@Crew review now")],
+    ["buzz:team", "Crew", member],
+  ]);
 });
 
 it("loads a queued message whose chips fit only the limit older builds wrote with", () => {

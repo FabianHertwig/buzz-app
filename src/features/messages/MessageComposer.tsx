@@ -4700,9 +4700,9 @@ function Composer({
     let handedOff = false;
     try {
       const tokens = signedTokens(captured);
-      messageTokenTags(tokens, composerMarkdown(captured));
       const teams = draftTeams(captured);
       teamMentionTags(teams);
+      messageTokenTags(tokens, composerMarkdown(captured), teams);
       if (command && onCommand) {
         const handled = onCommand(command, attempt.signal);
         if (handled !== false) {
