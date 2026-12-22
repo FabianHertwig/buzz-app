@@ -6,7 +6,7 @@ import {
   useState,
 } from "react";
 
-type DialogTarget = () => HTMLElement | null;
+type DialogTarget = () => HTMLElement | false;
 
 /** When a host presses a control for a plugin, the dialog it opens can
  * return to the same action even if the control has moved by close. */

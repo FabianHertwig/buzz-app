@@ -157,26 +157,26 @@ const same = (a: readonly string[], b: readonly string[]) =>
  * brings a folded tool back and presses one of them; a tool that opens nothing
  * leaves again before a frame paints. One that opens something without taking
  * focus gets it on that button, so the keyboard goes on from there as on a wide
- * row, and leaves as that closes. `left` is called when one leaves with the focus, for
- * the host to put it somewhere.
+ * row, and leaves as that closes. The toolbar and the dialog both fall back to
+ * the draft if neither the tool nor More tools is available.
  */
 export function useInstalledTools(
   row: RefObject<HTMLElement | null>,
   /** Whether the toolbar has any installed tools to follow. */
   active: boolean,
-  left: () => void,
+  draft: RefObject<HTMLElement | null>,
 ) {
   const [state, setState] = useState(idle);
   const latest = useRef(state);
   // A plugin can replace its buttons on every render. Keep the elements
   // current without making their identity drive another render.
   const live = useRef(new Map<string, HTMLElement[]>());
-  const pressing = useRef<Press | undefined>(undefined);
+  const pressing = useRef<string | undefined>(undefined);
   /** What `press` pressed, until its tool opens something or the person goes
    * on to something else first: a tool may load before it opens. */
   const awaited = useRef<
     | {
-        id: string;
+        pick: Press;
         slot: Element;
         button: HTMLElement;
         before: HTMLElement[];
@@ -195,15 +195,47 @@ export function useInstalledTools(
   const fading = useRef<MutationObserver | undefined>(undefined);
   const soon = useRef(() => {});
   const pointer = useRef(false);
-  const leftLatest = useRef(left);
-  leftLatest.current = left;
+  // Resolve the opener at close. More tools stands in for a button
+  // still folded away. If both have gone, return to the draft.
+  const focusTarget = useCallback(
+    (folded: boolean, pick: Press | undefined) => {
+      if (pick) {
+        const { id, action } = pick;
+        const button = live.current.get(id)?.[action.index];
+        const slot = button?.closest(slotSelector);
+        if (
+          button &&
+          slot &&
+          row.current?.contains(slot) &&
+          shown(slot) &&
+          enabled(button) &&
+          drawn(button, slot) &&
+          buttonName(button, slot) === action.name
+        )
+          return button;
+      }
+      const more = folded
+        ? row.current?.querySelector<HTMLElement>(
+            "[data-tool-menu]:not([hidden])",
+          )
+        : null;
+      return more ?? draft.current;
+    },
+    [row, draft],
+  );
+  const focusToolbar = useCallback(
+    (folded = true) => {
+      focusTarget(folded, returning.current)?.focus();
+    },
+    [focusTarget],
+  );
   const recoverFocus = useCallback(() => {
     // A dialog hands focus back as it closes, perhaps to what just left.
     requestAnimationFrame(() => {
       const active = document.activeElement;
-      if (!active || active === document.body) leftLatest.current();
+      if (!active || active === document.body) focusToolbar();
     });
-  }, []);
+  }, [focusToolbar]);
   /** Whether focus left the menu, which may still be closing around it. */
   const movedOn = useCallback(
     () =>
@@ -217,7 +249,7 @@ export function useInstalledTools(
     const pending = awaited.current;
     awaited.current = undefined;
     if (!pending) return;
-    const { id, slot, before } = pending;
+    const { pick, slot, before } = pending;
     let button = pending.button;
     // A toggle may replace its button (Record → Stop). Follow that action,
     // never a neighbouring button that merely moved into its place.
@@ -228,7 +260,7 @@ export function useInstalledTools(
     }
     if (!button.isConnected || !enabled(button)) return;
     // Into its popup, which hands it back to the button.
-    const popup = popups.current.get(id);
+    const popup = popups.current.get(pick.id);
     if (
       popup &&
       document.getElementById(popup)?.contains(document.activeElement)
@@ -279,9 +311,9 @@ export function useInstalledTools(
         const fade = !open && closing(id, settled);
         fades ||= fade;
         const used = open || fade;
-        if (open && awaited.current?.id === id) opened = true;
+        if (open && awaited.current?.pick.id === id) opened = true;
         if (
-          pressing.current?.id === id ||
+          pressing.current === id ||
           used ||
           // Leaving under a held pointer would move what it is about to click.
           (was &&
@@ -302,7 +334,7 @@ export function useInstalledTools(
         );
       }
       const pending = awaited.current;
-      if (pending && slots.get(pending.id) !== pending.slot)
+      if (pending && slots.get(pending.pick.id) !== pending.slot)
         awaited.current = undefined;
       for (const id of popups.current.keys())
         if (!slots.has(id)) popups.current.delete(id);
@@ -344,11 +376,11 @@ export function useInstalledTools(
         (document.activeElement === button ||
           document.activeElement === document.body)
       )
-        leftLatest.current();
+        focusToolbar();
       else if (before.out.some((id) => !out.includes(id))) recoverFocus();
       if (opened) lend();
     },
-    [row, recoverFocus, lend, closing],
+    [row, recoverFocus, lend, closing, focusToolbar],
   );
   useLayoutEffect(() => {
     const element = row.current;
@@ -472,52 +504,35 @@ export function useInstalledTools(
       window.removeEventListener("dragstart", up, true);
     };
   }, [row, active, check, recoverFocus, movedOn]);
-  // Resolve the opener at close. More tools stands in for a button
-  // still folded away. Otherwise the composer can focus its draft.
-  const focusTarget = useCallback(
-    (folded: boolean) => {
-      const pick = returning.current;
-      if (pick) {
-        const { id, action } = pick;
-        const button = live.current.get(id)?.[action.index];
-        const slot = button?.closest(slotSelector);
-        if (
-          button &&
-          slot &&
-          row.current?.contains(slot) &&
-          shown(slot) &&
-          enabled(button) &&
-          drawn(button, slot) &&
-          buttonName(button, slot) === action.name
-        )
-          return button;
-      }
-      return folded
-        ? (row.current?.querySelector<HTMLElement>(
-            "[data-tool-menu]:not([hidden])",
-          ) ?? null)
-        : null;
-    },
-    [row],
-  );
   // A plugin dialog has no trigger. Only a dialog opened by this tool's
   // menu action should override the default focus return.
   const dialogFocus = useCallback(
     (id: string) => {
-      const pick = pressing.current;
+      const pick = awaited.current?.pick;
       if (pick?.id !== id) return;
       return () => {
-        returning.current = pick;
-        return focusTarget(true);
+        const target = focusTarget(true, pick);
+        // The dialog can cancel a return after asking for its target.
+        // Track the action only if More tools actually receives focus.
+        if (target?.hasAttribute("data-tool-menu") && !movedOn()) {
+          const remember = () => {
+            returning.current = pick;
+          };
+          target.addEventListener("focus", remember, { once: true });
+          requestAnimationFrame(() =>
+            target.removeEventListener("focus", remember),
+          );
+        }
+        return target ?? false;
       };
     },
-    [focusTarget],
+    [focusTarget, movedOn],
   );
   const press = useCallback(
     (id: string, action: InstalledButton) => {
       const slot = live.current.get(id)?.[action.index]?.closest(slotSelector);
       if (!slot || !row.current?.contains(slot)) return;
-      pressing.current = { id, action };
+      pressing.current = id;
       awaited.current = undefined;
       try {
         // The row makes room first, so the button is where its popup opens.
@@ -532,7 +547,7 @@ export function useInstalledTools(
           buttonName(button, slot) !== action.name
         )
           return;
-        awaited.current = { id, slot, button, before };
+        awaited.current = { pick: { id, action }, slot, button, before };
         button.click();
       } finally {
         // React renders what the press opened in a microtask before this one.
@@ -544,5 +559,5 @@ export function useInstalledTools(
     },
     [check, row],
   );
-  return { ...state, press, dialogFocus, focusTarget };
+  return { ...state, press, dialogFocus, focusToolbar };
 }

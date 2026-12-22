@@ -87,6 +87,18 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
   await page.keyboard.press("Escape");
   await expect(more).toBeFocused();
 
+  // If More tools disappears when the picker closes, the draft takes focus.
+  await width(140);
+  await more.click();
+  await menu.getByRole("menuitem", { name: "Emoji and GIFs" }).click();
+  await expect(
+    page.getByRole("searchbox", { name: "Search emoji" }),
+  ).toBeFocused();
+  await width(450);
+  await page.keyboard.press("Escape");
+  await expect(more).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: /^Message/ })).toBeFocused();
+
   // Wider, emoji is back and schedule still opens from the menu.
   await width(260);
   await expect(toolbar("Emoji and GIFS")).toBeVisible();

@@ -13,15 +13,10 @@ import { useInstalledTools } from "./useInstalledTools";
 afterEach(cleanup);
 
 /** A folded toolbar with one installed tool; the rows beside it press its buttons. */
-function Folded({
-  children,
-  left = () => {},
-}: {
-  children?: ReactNode | (() => ReactNode);
-  left?: () => void;
-}) {
+function Folded({ children }: { children?: ReactNode | (() => ReactNode) }) {
   const row = useRef<HTMLDivElement>(null);
-  const { out, rows, press } = useInstalledTools(row, !!children, left);
+  const draft = useRef<HTMLInputElement>(null);
+  const { out, rows, press } = useInstalledTools(row, !!children, draft);
   return (
     <>
       <div ref={row}>
@@ -35,8 +30,11 @@ function Folded({
             {typeof children === "function" ? children() : children}
           </span>
         )}
+        <button type="button" data-tool-menu="">
+          More tools
+        </button>
       </div>
-      <button type="button">More tools</button>
+      <input ref={draft} aria-label="Message" />
       <output>{out.length ? "In use" : "None in use"}</output>
       {rows.get("tool")?.map((button) => (
         <button
@@ -159,9 +157,8 @@ it("gives focus to a tool that opens late, unless the person has gone on", async
 });
 
 it("lets go of a tool removed while it is on, and its focus", async () => {
-  const left = () => more().focus();
   const { rerender } = render(
-    <Folded left={left}>
+    <Folded>
       <Toggle />
     </Folded>,
   );
@@ -169,7 +166,7 @@ it("lets go of a tool removed while it is on, and its focus", async () => {
   fireEvent.click(row());
   await settle();
   expect(document.activeElement).toBe(tool());
-  rerender(<Folded left={left} />);
+  rerender(<Folded />);
   await settle();
   expect(screen.getByRole("status").textContent).toBe("None in use");
   expect(document.activeElement).toBe(more());

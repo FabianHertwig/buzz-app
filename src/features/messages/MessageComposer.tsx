@@ -5589,7 +5589,9 @@ function Composer({
     return () => {
       if (!held) return;
       held = false;
-      setMenuHolds((count) => count - 1);
+      // Let the closing popup hand focus back to More tools first. If
+      // the row then unfolds, the toolbar can return focus to the draft.
+      queueMicrotask(() => setMenuHolds((count) => count - 1));
     };
   }, []);
   // Four or more tagged people add a last step, down to one face and a count.
@@ -5640,13 +5642,8 @@ function Composer({
     rows: toolButtons,
     press: pressTool,
     dialogFocus,
-    focusTarget,
-  } = useInstalledTools(toolbarRow, installedTools.size > 0, () =>
-    focusToolbar(true),
-  );
-  const focusToolbar = (folded: boolean) => {
-    (focusTarget(folded) ?? input.current)?.focus();
-  };
+    focusToolbar,
+  } = useInstalledTools(toolbarRow, installedTools.size > 0, input);
   const foldSlots = useMemo(() => {
     // The row's own order, left to right, past the recipients.
     const row = [

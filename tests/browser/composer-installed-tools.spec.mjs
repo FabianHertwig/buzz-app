@@ -242,20 +242,25 @@ test("a dialog from More tools returns focus to the available button", async ({
   const preview = form.getByRole("button", { name: "Preview" });
   const dialog = page.getByRole("dialog", { name: "Preview draft" });
   const close = dialog.getByRole("button", { name: "Close" });
+  const dismiss = async (wide, byEscape) => {
+    await width(130);
+    await more.click();
+    await page.getByRole("menuitem", { name: "Preview tool" }).click();
+    await expect(dialog.getByRole("textbox")).toBeFocused();
+    if (wide) await width(700);
+    if (byEscape) await page.keyboard.press("Escape");
+    else await close.click();
+    await expect(dialog).toBeHidden();
+    await expect(wide ? preview : more).toBeFocused();
+  };
   for (const expanded of ["", "&expanded"]) {
-    await page.goto(`/tests/fixtures/installed-tools.html?parts${expanded}`);
+    const url = `/tests/fixtures/installed-tools.html?parts${expanded}`;
+    await page.goto(url);
     for (const wide of [false, true]) {
-      for (const byEscape of [false, true]) {
-        await width(130);
-        await more.click();
-        await page.getByRole("menuitem", { name: "Preview tool" }).click();
-        await expect(dialog.getByRole("textbox")).toBeFocused();
-        if (wide) await width(700);
-        if (byEscape) await page.keyboard.press("Escape");
-        else await close.click();
-        await expect(dialog).toBeHidden();
-        await expect(wide ? preview : more).toBeFocused();
-      }
+      for (const byEscape of [false, true]) await dismiss(wide, byEscape);
     }
+    // Even if the press has settled by the time the dialog opens.
+    await page.goto(`${url}&late`);
+    await dismiss(true, false);
   }
 });

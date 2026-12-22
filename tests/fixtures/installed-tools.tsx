@@ -159,7 +159,12 @@ const withParts = {
             icon={<EyeIcon />}
             aria-label="Preview"
             aria-expanded={params.has("expanded") ? open : undefined}
-            onClick={() => setOpen(true)}
+            onClick={() => {
+              // A tool may load before it opens its dialog.
+              if (params.has("late"))
+                requestAnimationFrame(() => setOpen(true));
+              else setOpen(true);
+            }}
           />
           <Dialog open={open} onOpenChange={setOpen} title="Preview draft">
             <pluginUi.Input aria-label="Name" />
