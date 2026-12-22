@@ -986,7 +986,8 @@ export type Delivery<Config = unknown> = Readonly<{
    * resolving `{ ok: false, error }` fails the request (with `errorCode`
    * carrying a path-free `TurnFolderErrorCode`, and `signedOut: true` saying
    * it failed because the harness was signed out,
-   * `AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
+   * `AgentType.credentialsRenewed`, or `connectionLost: true` saying the
+   * harness lost its own connection); `{ ok: true, stopped: true }` says the
    * owner's Stop ended its turn. */
   workingUntil(done: PromiseLike<unknown>): void;
   /** Optional presentation evidence supplied by the harness, not inferred by the UI. */
@@ -2124,6 +2125,9 @@ export type Agents = {
   /** Whether some of an `interrupted` agent's turns failed because its
    * harness was signed out. */
   interruptedBySignIn?(agent: Agent): boolean;
+  /** Whether some of an `interrupted` agent's turns failed because the
+   * connection was lost while the app stayed open. */
+  interruptedByConnection?(agent: Agent): boolean;
   /** Reads an `interrupted` agent's mentions from the relay, as Resume reads
    * them. Resume reads them again, so what it finds can differ. */
   readInterrupted(agent: Agent, signal: AbortSignal): Promise<RelayEvent[]>;

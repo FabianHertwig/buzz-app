@@ -27,8 +27,9 @@ export const setAutoResumes = (storage: AgentStore, on: boolean) =>
 export const readAutoResumes = async (storage: AgentStore) =>
   (await storage.read(AUTO_RESUME_KEY)) === "on";
 
-/** The mentions this device last resumed for `agent` without asking, as
- * saved now, also by another program sharing agent storage. */
+/** The mentions this device last resumed for `agent` without asking, and
+ * others that must ask too, as saved now, also by another program sharing
+ * agent storage. */
 export async function readAutoResumed(
   storage: AgentStore,
   agent: AgentKey,

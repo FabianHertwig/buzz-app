@@ -16,34 +16,46 @@ const names = (agents: readonly Agent[]) =>
 const pickedUp = (agents: readonly Agent[]) =>
   `${names(agents)} picked up where ${agents.length === 1 ? "it" : "they"} left off.`;
 /** Why the interrupted agents stopped: Buzz closing or reloading, a change of
- * their harness, their harness being signed out, or more than one of those. */
+ * their harness, their harness being signed out, a lost connection, or more
+ * than one of those. */
 const stopped = (service: Agents, agents: readonly Agent[]) => {
-  const switched = agents.filter((agent) => service.interruptedBySwitch(agent));
-  const signedOut = agents.filter(
-    (agent) =>
-      !switched.includes(agent) && !!service.interruptedBySignIn?.(agent),
+  const causes = new Set(
+    agents.map((agent) =>
+      service.interruptedBySwitch(agent)
+        ? "switched"
+        : service.interruptedBySignIn?.(agent)
+          ? "signedOut"
+          : service.interruptedByConnection?.(agent)
+            ? "connection"
+            : "closed",
+    ),
   );
-  const closed = agents.length - switched.length - signedOut.length;
   const one = agents.length === 1;
   const was = one ? "was" : "were";
   const its = one ? "its" : "their";
-  if (switched.length === agents.length)
-    return `${names(agents)} ${was} stopped when ${its} harness changed.`;
-  if (signedOut.length === agents.length)
-    return `${names(agents)} ${was} stopped when ${its} harness was signed out.`;
-  if (!switched.length && !signedOut.length)
+  if (causes.size === 1) {
+    if (causes.has("switched"))
+      return `${names(agents)} ${was} stopped when ${its} harness changed.`;
+    if (causes.has("signedOut"))
+      return `${names(agents)} ${was} stopped when ${its} harness was signed out.`;
+    if (causes.has("connection"))
+      return `${names(agents)} ${was} stopped around the time the connection was lost.`;
     return `${names(agents)} ${was} working when Buzz closed or reloaded.`;
-  const causes = [
-    ...(closed ? ["when Buzz closed or reloaded"] : []),
-    ...(switched.length ? ["when a harness changed"] : []),
-    ...(signedOut.length ? ["when a harness was signed out"] : []),
+  }
+  const listed = [
+    ...(causes.has("closed") ? ["when Buzz closed or reloaded"] : []),
+    ...(causes.has("switched") ? ["when a harness changed"] : []),
+    ...(causes.has("signedOut") ? ["when a harness was signed out"] : []),
+    ...(causes.has("connection")
+      ? ["around the time the connection was lost"]
+      : []),
   ];
-  return `${names(agents)} were stopped ${new Intl.ListFormat("en", { type: "disjunction" }).format(causes)}.`;
+  return `${names(agents)} were stopped ${new Intl.ListFormat("en", { type: "disjunction" }).format(listed)}.`;
 };
 
 /** Asks the owner whether agents that were working when the app last closed
- * or reloaded, when their harness changed, or when it was signed out, carry
- * on; nothing resumes until they choose, unless they chose in Settings to
+ * or reloaded, when their harness changed or was signed out, or when the
+ * connection was lost, carry on; nothing resumes until they choose, unless they chose in Settings to
  * resume such agents without asking. Then it says which resumed, and asks only about turns that still
  * need their answer. */
 export function InterruptedNotice({ agents }: { agents: Agents }) {
