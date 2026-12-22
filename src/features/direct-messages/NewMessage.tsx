@@ -38,6 +38,7 @@ import {
   type AttachmentDraft,
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
+import { TOO_OLD_TO_RETRY, tooOldToRetry } from "../messages/delivery";
 import {
   draftTeams,
   hasDraftContent,
