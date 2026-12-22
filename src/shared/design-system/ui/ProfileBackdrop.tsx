@@ -1,9 +1,6 @@
 import type { ReactNode } from "react";
-import {
-  StillFrame,
-  useStillFrame,
-} from "../../shared/design-system/ui/StillFrame";
-import styles from "./ProfileHero.module.css";
+import styles from "./ProfileBackdrop.module.css";
+import { StillFrame, useStillFrame } from "./StillFrame";
 
 /** Decorative artwork; callers resolve images through their existing media owner. */
 export function ProfileBackdrop({

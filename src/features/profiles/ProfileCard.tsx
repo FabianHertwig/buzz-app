@@ -1,5 +1,9 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { AvatarArtworkContext } from "../../shared/design-system/ui/Avatar";
+import {
+  IdentityCard,
+  IdentityCardLine,
+} from "../../shared/design-system/ui/IdentityCard";
 import { RobotIcon } from "../../shared/design-system/icons";
 import { AgentAvatar } from "../agents/AgentAvatar";
 import { agentAvatars } from "../agents/avatar-packs";
@@ -15,11 +19,9 @@ import {
   useNamePreference,
   verifiedLabel,
 } from "./name-preference";
-import { ProfileBackdrop } from "./ProfileBackdrop";
 import { ProfileLocalTime } from "./ProfileLocalTime";
 import { useAvatarAnimation } from "./use-avatar-preview";
 import { usePlayWhilePointedAt } from "./use-pointed-play";
-import styles from "./ProfileCard.module.css";
 
 export type ProfileCardProps = {
   pubkey: string;
@@ -55,9 +57,7 @@ function OtherName({
   const otherName =
     verified &&
     otherVerifiedName(verifiedLabel(verified, preference), verified);
-  return otherName ? (
-    <div className="text-caption text-secondary">{otherName}</div>
-  ) : null;
+  return otherName ? <IdentityCardLine>{otherName}</IdentityCardLine> : null;
 }
 
 /** Their shared local time, read only while the card is on screen. */
@@ -130,40 +130,34 @@ export function ProfileCard({
     />
   );
   return (
-    <div className={styles.lockup} data-no-picture={!picture || undefined}>
-      <PackedAvatarsTogether>
-        <div className={styles.backdrop}>
-          <ProfileBackdrop src={picture} animation={animation}>
-            {pack && (
-              <PackedAgentAvatar avatar={pack} fit="cover" play={play} />
-            )}
-          </ProfileBackdrop>
-        </div>
-        <div className={styles.artwork}>
-          <div className={styles.portrait} {...point}>
-            {pack ? (
-              <AvatarArtworkContext
-                value={() => <PackedAgentAvatar avatar={pack} play={play} />}
-              >
-                {portrait}
-              </AvatarArtworkContext>
-            ) : (
-              portrait
-            )}
-          </div>
-        </div>
-      </PackedAvatarsTogether>
-      <div className={styles.identity}>
-        <div className={`${styles.name} text-label-sm`}>
-          {agent && <RobotIcon aria-label="Agent" size={14} />}
-          {name}
-        </div>
+    <PackedAvatarsTogether>
+      <IdentityCard
+        portrait={
+          pack ? (
+            <AvatarArtworkContext
+              value={() => <PackedAgentAvatar avatar={pack} play={play} />}
+            >
+              {portrait}
+            </AvatarArtworkContext>
+          ) : (
+            portrait
+          )
+        }
+        portraitProps={point}
+        picture={picture}
+        animation={animation}
+        backdropArtwork={
+          pack && <PackedAgentAvatar avatar={pack} fit="cover" play={play} />
+        }
+        name={name}
+        nameIcon={agent && <RobotIcon aria-label="Agent" size={14} />}
+      >
         {session && <OtherName session={session} pubkey={pubkey} />}
         {session && <LocalTime session={session} pubkey={pubkey} />}
         {session && (
           <UserStatusDisplay session={session} userId={pubkey} size="caption" />
         )}
-      </div>
-    </div>
+      </IdentityCard>
+    </PackedAvatarsTogether>
   );
 }

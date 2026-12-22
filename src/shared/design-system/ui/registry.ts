@@ -777,6 +777,21 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     composes: [],
   },
   {
+    slug: "identity-card",
+    name: "IdentityCard",
+    purpose:
+      "Who a person or agent is at a glance: their portrait over a soft wash of their own picture, their name and a few lines about them.",
+    behavior:
+      "Presentation only: no controls and no outer surface, so a preview, a button or a carousel frames it. The caller passes the portrait, the name and the lines; without a picture the card takes a flat fill. Long lines wrap inside one shared gutter.",
+    variants: ["person", "agent", "no picture", "long lines"],
+    status: "proposed",
+    collection: "components",
+    owner: "Profiles",
+    source: "shared/design-system/ui/IdentityCard.tsx",
+    baseUi: [],
+    composes: ["avatar"],
+  },
+  {
     slug: "carousel",
     name: "Carousel",
     purpose:
@@ -804,7 +819,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     owner: "desktop-new Messages",
     source: "shared/design-system/ui/ContentCard.tsx",
     baseUi: [BASE_UI_PARTS.button],
-    composes: ["Tooltip"],
+    composes: ["tooltip"],
   },
   {
     slug: "preview-card",

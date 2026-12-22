@@ -92,6 +92,7 @@ import { Select } from "../../../../src/shared/design-system/ui/Select";
 import { SwitchPreferenceRow } from "../../../../src/shared/design-system/ui/SwitchPreferenceRow";
 import { Accordion } from "../../../../src/shared/design-system/ui/Accordion";
 
+import { RobotIcon } from "../../../../src/shared/design-system/icons/index";
 import { Avatar } from "../../../../src/shared/design-system/ui/Avatar";
 import { AvatarStack } from "../../../../src/shared/design-system/ui/AvatarStack";
 import { ShimmerText } from "../../../../src/shared/design-system/ui/ShimmerText";
@@ -119,6 +120,10 @@ import { FullPageSurface } from "../../../../src/shared/design-system/ui/FullPag
 import { PreviewCard } from "../../../../src/shared/design-system/ui/PreviewCard";
 import { ScrollRow } from "../../../../src/shared/design-system/ui/ScrollRow";
 import { Carousel } from "../../../../src/shared/design-system/ui/Carousel";
+import {
+  IdentityCard,
+  IdentityCardLine,
+} from "../../../../src/shared/design-system/ui/IdentityCard";
 import { ContentCard } from "../../../../src/shared/design-system/ui/ContentCard";
 import type { ChipAddress } from "../../../../src/shared/design-system/chips/address";
 import { chipFaces } from "../../../../src/shared/design-system/chips/faceResolver";
@@ -131,6 +136,75 @@ const DESTINATIONS = [
 ] as const;
 
 type Destination = (typeof DESTINATIONS)[number]["value"];
+
+/** A made-up portrait, so the card's wash has a picture to work from. */
+const SPECIMEN_PORTRAIT = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" fill="#7c6cf0"/><circle cx="48" cy="38" r="18" fill="#f4d8c4"/><path d="M12 96c4-24 20-34 36-34s32 10 36 34z" fill="#f2a65a"/></svg>',
+)}`;
+
+function IdentityCardSpecimen() {
+  return (
+    <div className="grid grid-cols-[repeat(auto-fill,14rem)] items-start gap-4">
+      <ContentCard as="div" bleed>
+        <IdentityCard
+          picture={SPECIMEN_PORTRAIT}
+          portrait={
+            <Avatar
+              src={SPECIMEN_PORTRAIT}
+              alt=""
+              fallback="Ada Lovelace"
+              size="fill"
+              shape="circle"
+              statusBadge="online"
+            />
+          }
+          name="Ada Lovelace"
+        >
+          <IdentityCardLine>3:42 PM local time</IdentityCardLine>
+          <IdentityCardLine>In a meeting</IdentityCardLine>
+        </IdentityCard>
+      </ContentCard>
+      <ContentCard as="div" bleed>
+        <IdentityCard
+          picture={SPECIMEN_PORTRAIT}
+          portrait={
+            <Avatar
+              src={SPECIMEN_PORTRAIT}
+              alt=""
+              fallback="Scout"
+              size="fill"
+              shape="squircle"
+            />
+          }
+          name="Scout"
+          nameIcon={<RobotIcon aria-label="Agent" size={14} />}
+        />
+      </ContentCard>
+      <ContentCard as="div" bleed>
+        <IdentityCard
+          picture={undefined}
+          portrait={
+            <Avatar
+              alt=""
+              fallback="Grace Hopper"
+              size="fill"
+              shape="circle"
+              statusBadge="away"
+            />
+          }
+          name="Grace Hopper with a very long display name"
+        >
+          <IdentityCardLine>
+            10:45 PM yesterday local time · 2h behind
+          </IdentityCardLine>
+          <IdentityCardLine>
+            Out of office until Monday, back after the holidays
+          </IdentityCardLine>
+        </IdentityCard>
+      </ContentCard>
+    </div>
+  );
+}
 
 function CalendarSpecimen() {
   const [date, setDate] = useState(new Date());
@@ -2724,6 +2798,7 @@ export const COMPONENT_SPECIMENS: Record<string, () => ReactNode> = {
       ))}
     </ScrollRow>
   ),
+  "identity-card": IdentityCardSpecimen,
   carousel: () => (
     <Carousel
       label="Teammates"

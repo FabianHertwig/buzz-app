@@ -1,4 +1,4 @@
-.lockup {
+.card {
   text-align: center;
   overflow-wrap: anywhere;
   position: relative;
@@ -47,14 +47,12 @@
   flex: none;
 }
 
-.lockup[data-no-picture] {
-  background: color-mix(
-    in srgb,
-    var(--surface-panel) 40%,
-    var(--surface-inset)
-  );
+/* With no picture to wash from, a fill halfway between the panel and an
+   inset says the card is its own object. */
+.card[data-no-picture] {
+  background: var(--surface-inset-subtle);
 }
 /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules must reference the host theme class. */
-:global(.dark) .lockup[data-no-picture] {
+:global(.dark) .card[data-no-picture] {
   background: var(--surface-panel);
 }

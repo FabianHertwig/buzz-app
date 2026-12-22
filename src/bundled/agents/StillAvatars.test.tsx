@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AgentAvatarArtworkProvider } from "../../features/agents/AgentAvatarArtworkProvider";
 import { animateAvatarsPreference } from "../../features/profiles/animate-avatars-preference";
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../../shared/design-system/ui/ProfileBackdrop";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { AgentCard } from "./AgentCard";
 

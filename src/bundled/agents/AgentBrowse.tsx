@@ -73,7 +73,7 @@ import { InlineHeader } from "../../shared/design-system/ui/Header";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
 import { AgentInstructions } from "../../features/agents/AgentInstructions";
 import { SettingsSectionLink } from "../../features/navigation/SettingsSectionLink";
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../../shared/design-system/ui/ProfileBackdrop";
 import { agentAvatars } from "../../features/agents/avatar-packs";
 import hero from "../../features/profiles/ProfileHero.module.css";
 import pageStyles from "./AgentsPage.module.css";

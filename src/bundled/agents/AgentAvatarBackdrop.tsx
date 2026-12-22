@@ -1,5 +1,5 @@
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../../shared/design-system/ui/ProfileBackdrop";
 import styles from "./AgentCreate.module.css";
 
 const fade = {

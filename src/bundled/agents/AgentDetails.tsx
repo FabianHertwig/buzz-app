@@ -87,7 +87,7 @@ import { AgentEnvironment } from "./AgentEnvironment";
 import { AgentMcpServers } from "./AgentMcpServers";
 import styles from "./AgentsPage.module.css";
 import { PackedAgentAvatar, PackedAvatarsTogether } from "./PackedAgentAvatar";
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../../shared/design-system/ui/ProfileBackdrop";
 import hero from "../../features/profiles/ProfileHero.module.css";
 import { writeClipboardText } from "../../shared/clipboard";
 import { useCopyFeedback } from "../../shared/CopyFeedback";

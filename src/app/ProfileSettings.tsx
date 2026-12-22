@@ -1,7 +1,7 @@
 import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
 import { Select } from "../shared/design-system/ui/Select";
 import { useProfileGeneration } from "../features/relay/react";
-import { ProfileBackdrop } from "../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../shared/design-system/ui/ProfileBackdrop";
 import hero from "../features/profiles/ProfileHero.module.css";
 import { useAvatarPreview } from "../features/profiles/use-avatar-preview";
 import { LoadingRegion } from "../shared/design-system/ui/LoadingRegion";

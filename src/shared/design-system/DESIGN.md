@@ -49,6 +49,7 @@ and token in both themes.
 | Content that's loading | `LoadingRegion`: it stays quiet for the first second, so fast loads don't flicker |
 | A transient result | The shared Toast; a copy button shows its own result, see [Copy feedback](#copy-feedback) |
 | A person or agent | `Avatar`; see [Identity shapes](#identity-shapes) |
+| A person or agent at a glance, in a hover preview or a card | `IdentityCard` inside the surface that frames it, such as `PreviewCard` or `ContentCard bleed`; the feature supplies who they are |
 
 Use `NavigationSectionHeading` for workspace and channel headings. Its
 `overlay` actions can cover the trailing edge of the label on pointer

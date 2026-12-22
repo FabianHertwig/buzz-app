@@ -82,7 +82,7 @@ import type { RelaySession } from "../../features/relay/session";
 import { ProfileAgentIdentity } from "./ProfileAgentIdentity";
 import { ProfileArchiveNotice } from "./ProfileArchiveNotice";
 import styles from "./Profiles.module.css";
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../../shared/design-system/ui/ProfileBackdrop";
 import hero from "../../features/profiles/ProfileHero.module.css";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";

@@ -1,4 +1,4 @@
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../../shared/design-system/ui/ProfileBackdrop";
 import { PhoneIcon, PhoneEndIcon } from "../../shared/design-system/icons";
 import { HuddleMinimizeIcon } from "./HuddleMinimizeIcon";
 import type { useHuddleRequestFocus } from "./useHuddleRequestFocus";

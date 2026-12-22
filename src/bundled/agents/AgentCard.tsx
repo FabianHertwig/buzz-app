@@ -12,7 +12,7 @@ import {
 } from "../../features/profiles/use-avatar-preview";
 import type { AvatarPlayRequest } from "../../features/profiles/avatar-play";
 import { usePlayWhilePointedAt } from "../../features/profiles/use-pointed-play";
-import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
+import { ProfileBackdrop } from "../../shared/design-system/ui/ProfileBackdrop";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import styles from "./AgentCard.module.css";
 import { PackedAgentAvatar } from "./PackedAgentAvatar";
