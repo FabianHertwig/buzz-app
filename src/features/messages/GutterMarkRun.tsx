@@ -19,6 +19,7 @@ import type { ChannelMessage, Profile } from "../relay/contracts";
 import type { GutterRun } from "./message-grouping";
 import type { TimelineRow } from "./membership-rows";
 import type { RelaySession } from "../relay/session";
+import type { UnreadSnapshot } from "../relay/unread";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
@@ -379,6 +380,20 @@ function combinedNotice(memberships: readonly TimelineRow[]) {
   };
 }
 
+function previewUnreadHint(thread: UnreadSnapshot | undefined) {
+  // Even fresh thread evidence can be partial.
+  if (thread?.observedCount) {
+    const count = `${thread.observedCount}+ unread`;
+    return thread.freshness === "stale"
+      ? `${count} (may be out of date)`
+      : count;
+  }
+  if (thread?.manual === "local-only")
+    return "Thread marked unread on this device only";
+  if (thread?.manual === "remote") return "Thread marked unread";
+  return undefined;
+}
+
 /** Only mounted inside the open preview. Keep the same button focused as
  * replies arrive or another view reads the thread. */
 function PreviewRow({
@@ -402,14 +417,7 @@ function PreviewRow({
     row.id,
   );
   const [hintOpen, setHintOpen] = useState(false);
-  // Even fresh thread evidence can be partial.
-  const description = thread?.observedCount
-    ? `${thread.observedCount}+ unread${thread.freshness === "stale" ? " (may be out of date)" : ""}`
-    : thread?.manual === "local-only"
-      ? "Thread marked unread on this device only"
-      : thread?.manual === "remote"
-        ? "Thread marked unread"
-        : undefined;
+  const description = previewUnreadHint(thread);
   const button = (
     <SurfaceButton
       {...props}
@@ -1206,13 +1214,12 @@ export function GutterMarkRun({
         const singleChat = singleRelay ? relayChatLabel(item) : undefined;
         const activeArrival =
           !expanded && activeArrivalSide === side ? arrival?.active : undefined;
-        const previewRef = items.some(
+        const hasThreadRow = items.some(
           (row) => !isVerifiedRelay(row) && !minimized?.has(row.id),
-        )
-          ? side === "left"
-            ? leftPreviewRef
-            : rightPreviewRef
-          : undefined;
+        );
+        const sidePreviewRef =
+          side === "left" ? leftPreviewRef : rightPreviewRef;
+        const previewRef = hasThreadRow ? sidePreviewRef : undefined;
         const markRef = side === "left" ? leftMarkRef : rightMarkRef;
         return (
           <PreviewCard
@@ -1244,10 +1251,13 @@ export function GutterMarkRun({
                 details.cancel();
                 return;
               }
-              // Blur can close the old side after Tab has opened the other.
-              setPreview((current) =>
-                open ? side : current === side ? undefined : current,
-              );
+              if (open) setPreview(side);
+              else {
+                // Blur can close the old side after Tab has opened the other.
+                setPreview((current) =>
+                  current === side ? undefined : current,
+                );
+              }
             }}
             trigger={
               <SurfaceButton
