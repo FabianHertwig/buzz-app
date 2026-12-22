@@ -93,15 +93,23 @@ function ProfileTimeRows({ timeZone }: { timeZone: string | undefined }) {
 }
 
 export function ProfileInfoBento({
+  publicKeyRow,
   username,
   about,
   timeZone,
 }: {
+  publicKeyRow?: ReactNode;
   username: string | undefined;
   about: string | undefined;
   timeZone: string | undefined;
 }) {
-  if (!username && !about?.trim() && !profileTimeZone(timeZone)) return null;
+  if (
+    !publicKeyRow &&
+    !username &&
+    !about?.trim() &&
+    !profileTimeZone(timeZone)
+  )
+    return null;
   return (
     <section className={styles.grid} aria-label="Profile information">
       <section aria-label="About">
@@ -119,6 +127,7 @@ export function ProfileInfoBento({
           )}
           <ProfileTimeRows timeZone={timeZone} />
         </div>
+        {publicKeyRow}
       </section>
     </section>
   );

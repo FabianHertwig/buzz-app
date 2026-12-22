@@ -406,7 +406,10 @@ it("exposes thinking through the named profile avatar across tabs", async () => 
       screen.getByRole("button", { name: "Enlarge profile photo" }),
     ).toHaveAccessibleDescription("Thinking agent, offline");
     await userEvent.setup().click(screen.getByRole("tab", { name: "Info" }));
-    expect(screen.getByRole("button", { name: "Copy npub" })).toBeVisible();
+    const about = screen.getByRole("region", { name: "About" });
+    expect(
+      within(about).getByRole("button", { name: "Copy npub" }),
+    ).toBeVisible();
     expect(screen.queryByText("Online", { exact: true })).toBeNull();
   } finally {
     cleanup();

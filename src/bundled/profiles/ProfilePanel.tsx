@@ -644,6 +644,13 @@ function ProfileDetails({
   const community = panelCommunity(scope, viewer);
   const communityOrigin = community?.communityOrigin;
   const npub = profileTarget(pubkey)?.slice(6) ?? pubkey;
+  const keyRow = (
+    <ProfileCopyField label="Public key" value={npub} copyLabel="Copy npub">
+      <code className={styles.keyValue} title={npub}>
+        {abbreviatedPublicKey(pubkey) ?? npub}
+      </code>
+    </ProfileCopyField>
+  );
   const identityName = useChannelIdentityNames(session, context?.channelId);
   const name =
     profile?.verified?.fullName ??
@@ -994,6 +1001,7 @@ function ProfileDetails({
                 (displayAgent ? plainInfo : renderPersonInfo)(
                   <>
                     <ProfileInfoBento
+                      publicKeyRow={displayAgent ? keyRow : null}
                       username={
                         displayAgent ? undefined : profile?.verified?.username
                       }
@@ -1014,17 +1022,7 @@ function ProfileDetails({
                         />
                       </div>
                     )}
-                    {(displayAgent || !profile?.verified) && (
-                      <ProfileCopyField
-                        label="Public key"
-                        value={npub}
-                        copyLabel="Copy npub"
-                      >
-                        <code className={styles.keyValue} title={npub}>
-                          {abbreviatedPublicKey(pubkey) ?? npub}
-                        </code>
-                      </ProfileCopyField>
-                    )}
+                    {!displayAgent && !profile?.verified && keyRow}
                     {knownAgent && verifiedOwner && (
                       <ProfileAgentIdentity
                         key={verifiedOwner}
