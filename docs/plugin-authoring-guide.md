@@ -949,9 +949,10 @@ Disabling the plugin withdraws its policies.
 The host still checks the draft revision, runs send gates and signs the message.
 A policy cannot change content, recipients or other tags, hold a message,
 or force delivery. The request travels with a scheduled post or a gate's
-saved `OutgoingMessage.threadTitle`. Each viewer's client decides how to
-display the title. Clients that require a single line can show a multiline
-post in full even when it carries the tag.
+saved `OutgoingMessage.threadTitle`. Editing a scheduled post keeps its
+original title decision without consulting policies again.
+Each viewer's client decides how to display the title. Clients that require
+a single line can show a multiline post in full even when it carries the tag.
 
 ### Minimize a rendered message
 

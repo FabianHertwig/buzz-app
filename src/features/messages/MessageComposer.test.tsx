@@ -91,6 +91,7 @@ import type { LocalAgents } from "../agents/local";
 import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
 import { requestScheduledEdit } from "./ScheduleSend";
+import { openScheduledInstruction } from "../relay/scheduled-sends";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { Outbox, OutgoingEvent } from "../relay/outbox";
 import { createMessages } from "../relay/messages";
@@ -24115,26 +24116,48 @@ it("counts repeated mentions once when a policy requests a title despite another
   ]);
 });
 
-it("keeps the outgoing title on the message signed for later delivery", async () => {
-  const h = await mountUploadComposer({
-    channelType: "stream",
-    scheduling: true,
-    extensions: titleExtensions(
-      () => false,
-      () => true,
-    ),
-  });
-  const user = userEvent.setup();
-  h.fill("For later");
-  await user.click(screen.getByRole("button", { name: "Schedule send" }));
-  await user.click(await screen.findByRole("menuitem", { name: /^In 1 hour/ }));
-  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
-  const message = h.sign.mock.calls.find(
-    ([template]) => template.kind === 9,
-  )?.[0];
-  expect(message?.content).toBe("For later");
-  expect(message?.tags).toContainEqual(["thread-title", "1"]);
-});
+it.each([true, false])(
+  "keeps a scheduled post's title decision (%s) through an edit without consulting policies again",
+  async (titled) => {
+    const policy = vi.fn(() => titled);
+    const h = await mountUploadComposer({
+      channelType: "stream",
+      scheduling: true,
+      extensions: titleExtensions(() => false, policy),
+    });
+    const user = userEvent.setup();
+    h.fill("For later");
+    await user.click(screen.getByRole("button", { name: "Schedule send" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: /^In 1 hour/ }),
+    );
+    const item = await waitFor(() => {
+      const scheduled = h.owner.session.scheduledSends?.snapshot().schedules[0];
+      if (!scheduled?.message) throw new Error("Missing scheduled post");
+      return scheduled;
+    });
+    const expected = titled ? [["thread-title", "1"]] : [];
+    expect(item.message?.content).toBe("For later");
+    expect(
+      item.message?.tags.filter(([name]) => name === "thread-title"),
+    ).toEqual(expected);
+
+    policy.mockClear().mockReturnValue(!titled);
+    act(() => requestScheduledEdit(item));
+    h.fill("Corrected");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(h.publish).toHaveBeenCalledTimes(2));
+    const event = h.publish.mock.calls[1]?.[0];
+    if (!event) throw new Error("Missing schedule replacement");
+    const edited = openScheduledInstruction(event, event.pubkey);
+    expect(edited?.d).toBe(item.id);
+    expect(edited?.message?.content).toBe("Corrected");
+    expect(
+      edited?.message?.tags.filter(([name]) => name === "thread-title"),
+    ).toEqual(expected);
+    expect(policy).not.toHaveBeenCalled();
+  },
+);
 
 it("sends normally at the title deadline and ignores a late rejection", async () => {
   const pending = deferred<boolean>();
