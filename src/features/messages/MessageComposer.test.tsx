@@ -2249,6 +2249,7 @@ async function mountUploadComposer(
     sourcePrivacy?: "private" | "dm" | "solo" | "public";
     channelType?: "forum" | "stream";
     scheduling?: boolean;
+    workspace?: boolean;
     destination?: string;
     mediaTimeSeconds?: number;
     mediaTargetUrl?: string;
@@ -2354,7 +2355,15 @@ async function mountUploadComposer(
           filter["#d"]?.includes("other")
             ? filter.kinds?.includes(39002)
               ? [roster(relay, "other", other.members, other.time)]
-              : [metadata(relay, "other", "Random", other.time)]
+              : [
+                  metadata(
+                    relay,
+                    "other",
+                    "Random",
+                    other.time,
+                    options.channelType ? [["t", options.channelType]] : [],
+                  ),
+                ]
             : filter.kinds?.includes(39002)
               ? [
                   roster(
@@ -2427,38 +2436,55 @@ async function mountUploadComposer(
   let twin: boolean | undefined;
   // Work that runs in the commit that holds the composer.
   let onHeld: (() => (() => void) | undefined) | undefined;
+  const field = (shown: boolean) => (
+    <MessageComposer
+      shown={shown}
+      session={owner.session}
+      scope={scope}
+      channelId={destination}
+      channelName={destination === "channel" ? "General" : "Random"}
+      {...(options.mediaTimeSeconds !== undefined
+        ? { mediaTimeSeconds: options.mediaTimeSeconds }
+        : {})}
+      mediaTargetUrl={options.mediaTargetUrl}
+      defaultMention={options.defaultMention}
+      requireMention={options.requireMention}
+      {...(options.extensions ? { extensions: options.extensions } : {})}
+      {...(options.threadRootId ? { threadRootId: options.threadRootId } : {})}
+      allowChannelBroadcast={options.allowChannelBroadcast ?? false}
+      sourceRootId={options.sourceRootId}
+      {...(options.replyParentId
+        ? { replyParentId: options.replyParentId }
+        : {})}
+      {...(options.onSend ? { onSend: options.onSend } : {})}
+    />
+  );
   const one = (active: boolean, shown: boolean, probe = false) => (
     <StillHeld active={active}>
-      <MessageComposer
-        shown={shown}
-        session={owner.session}
-        scope={scope}
-        channelId={destination}
-        channelName={destination === "channel" ? "General" : "Random"}
-        {...(options.mediaTimeSeconds !== undefined
-          ? { mediaTimeSeconds: options.mediaTimeSeconds }
-          : {})}
-        mediaTargetUrl={options.mediaTargetUrl}
-        defaultMention={options.defaultMention}
-        requireMention={options.requireMention}
-        {...(options.extensions ? { extensions: options.extensions } : {})}
-        {...(options.threadRootId
-          ? { threadRootId: options.threadRootId }
-          : {})}
-        allowChannelBroadcast={options.allowChannelBroadcast ?? false}
-        sourceRootId={options.sourceRootId}
-        {...(options.replyParentId
-          ? { replyParentId: options.replyParentId }
-          : {})}
-        {...(options.onSend ? { onSend: options.onSend } : {})}
-      />
+      {field(shown)}
       {probe && <InHeldCommit run={onHeld} />}
     </StillHeld>
   );
   const composer = (presented = true, shown = true) => (
     <AgentsContext.Provider value={options.agents}>
       <ConversationPresentation value={presented}>
-        {one(held, shown, true)}
+        {options.workspace ? (
+          <ReplyHold
+            id={scope}
+            held={held}
+            target={destination}
+            session={owner.session}
+            channelId={destination}
+          >
+            <HeldReplies>
+              <ClaimMainDraft>
+                <MainComposer>{field(shown)}</MainComposer>
+              </ClaimMainDraft>
+            </HeldReplies>
+          </ReplyHold>
+        ) : (
+          one(held, shown, true)
+        )}
         {twin !== undefined && one(twin, shown)}
       </ConversationPresentation>
     </AgentsContext.Provider>
@@ -24054,22 +24080,36 @@ function titleExtensions(
   };
 }
 
-it("signs a single thread title when one policy requests it despite another failing", async () => {
+it("counts repeated mentions once when a policy requests a title despite another failing", async () => {
   const h = await mountUploadComposer({
     channelType: "forum",
-    extensions: titleExtensions(
-      async ({ channelId, recipients }) =>
-        channelId === "channel" && !recipients.length,
-      () => {
-        throw new Error("unavailable");
-      },
-    ),
+    members: [first.pubkey],
+    extensions: {
+      ...titleExtensions(
+        async ({ channelId, recipients }) =>
+          channelId === "channel" &&
+          recipients.length === 1 &&
+          recipients[0] === first.pubkey,
+        () => {
+          throw new Error("unavailable");
+        },
+      ),
+      tools: firstMentionTool,
+    },
   });
-  h.fill("Daily summary");
+  h.fill("Daily summary ");
+  const mention = screen.getByRole("button", { name: "First Honey" });
+  fireEvent.click(mention);
+  fireEvent.click(mention);
+  expect(h.input()).toHaveValue("Daily summary @Honey @Honey ");
+  await waitFor(() => expect(h.send()).toBeEnabled());
   fireEvent.click(h.send());
   await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
   const event = h.publish.mock.calls[0]?.[0];
-  expect(event?.content).toBe("Daily summary");
+  expect(event?.content).toContain("Daily summary");
+  expect(event?.tags.filter(([name]) => name === "p")).toEqual([
+    ["p", first.pubkey],
+  ]);
   expect(event?.tags.filter(([name]) => name === "thread-title")).toEqual([
     ["thread-title", "1"],
   ]);
@@ -24153,7 +24193,40 @@ it("ignores an outgoing title that arrives after the deadline before the timer r
   }
 });
 
-it.each(["cancel", "conflict", "disable"])(
+it.each(["switch", "hide", "suspend"])(
+  "finishes the original post without a title on channel %s",
+  async (action) => {
+    const started = deferred<AbortSignal>();
+    const pending = deferred<boolean>();
+    const h = await mountUploadComposer({
+      channelType: "stream",
+      extensions: titleExtensions(({ signal }) => {
+        started.resolve(signal);
+        return pending.promise;
+      }),
+    });
+    await h.otherMembership(true);
+    h.fill("Original");
+    fireEvent.click(h.send());
+    const signal = await started.promise;
+    if (action === "switch") h.retargetChannel("other");
+    else if (action === "hide") h.present(true, false);
+    else h.present(false);
+    expect(signal.aborted).toBe(true);
+    await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+    const event = h.publish.mock.calls[0]?.[0];
+    expect(event?.content).toBe("Original");
+    expect(event?.tags).toContainEqual(["h", "channel"]);
+    expect(event?.tags).not.toContainEqual(["thread-title", "1"]);
+    await act(async () => pending.resolve(true));
+    if (action === "switch") h.retargetChannel("channel");
+    else h.present(true);
+    expect(h.input()).toHaveValue("");
+    expect(h.publish).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["hold", "workspace hold", "revocation", "conflict", "disable"])(
   "respects %s while an outgoing title is pending",
   async (action) => {
     const started = deferred<AbortSignal>();
@@ -24162,12 +24235,21 @@ it.each(["cancel", "conflict", "disable"])(
       started.resolve(signal);
       return pending.promise;
     });
-    const h = await mountUploadComposer({ channelType: "stream", extensions });
+    const h = await mountUploadComposer({
+      channelType: "stream",
+      workspace: action === "workspace hold",
+      ...(action === "revocation" ? { destination: "other" } : {}),
+      extensions,
+    });
     h.fill("Original");
     fireEvent.click(h.send());
     const signal = await started.promise;
-    if (action === "cancel") {
-      h.unmount();
+    if (action === "hold" || action === "workspace hold") {
+      h.hold(true);
+      expect(signal.aborted).toBe(true);
+    }
+    if (action === "revocation") {
+      await h.otherMembership(false);
       expect(signal.aborted).toBe(true);
     }
     if (action === "conflict")

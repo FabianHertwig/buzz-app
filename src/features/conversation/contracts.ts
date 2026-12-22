@@ -742,9 +742,9 @@ export type OutgoingTitlePolicy = Readonly<{
       scope: string;
       channelId: string;
       viewer: string;
-      /** Notification recipients after removing references. */
+      /** Unique notification recipients after removing references. */
       recipients: readonly string[];
-      /** Aborted when the send is canceled or a decision is reached. */
+      /** Aborted on navigation, send cancellation, timeout or a decision. */
       signal: AbortSignal;
     }>,
   ): boolean | Promise<boolean>;

@@ -76,7 +76,7 @@ export function requestOutgoingTitle(
     channelId,
     viewer,
     scope,
-    recipients: Object.freeze([...recipients]),
+    recipients: Object.freeze([...new Set(recipients)]),
     signal: controller.signal,
   });
   return new Promise<boolean>((resolve) => {

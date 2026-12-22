@@ -933,7 +933,7 @@ ctx.conversation.registerOutgoingTitlePolicy?.({
 
 For a new top-level post in a stream or forum, the main composer supplies a
 frozen snapshot of the relay session's `scope`, the `viewer` public key,
-`channelId`, and notification `recipients` after removing references. Check
+`channelId`, and unique notification `recipients` after removing references. Check
 the scope before looking up channel state. Replies, forwards, edits, DMs,
 Solo chats and huddles are excluded.
 
@@ -941,8 +941,10 @@ Buzz starts policies in ascending `pluginId/id` order without waiting between
 calls. Return a boolean or a promise of one. The first exact `true` from a
 still active policy requests the signed `["thread-title", "1"]` tag. Throws,
 rejections and timeouts count as no request. All policies share 1500 ms.
-Stop work when the supplied `signal` aborts on cancellation, timeout or a
-decision. Disabling the plugin withdraws its policies.
+Buzz asks after the composer's prompts. Leaving the channel during the lookup
+stops it and continues the original send without a title. Stop work when the
+supplied `signal` aborts on navigation, cancellation, timeout or a decision.
+Disabling the plugin withdraws its policies.
 
 The host still checks the draft revision, runs send gates and signs the message.
 A policy cannot change content, recipients or other tags, hold a message,
