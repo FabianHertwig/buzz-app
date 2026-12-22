@@ -515,7 +515,12 @@ function ComposerToasts({
 }) {
   const composer = useComposerToast({ presented });
   composerShow = composer.show;
-  return hosted ? composer.element : null;
+  return hosted ? (
+    <>
+      {composer.status}
+      {composer.element}
+    </>
+  ) : null;
 }
 function ComposerHarness(props: { hosted?: boolean; presented?: boolean }) {
   return (

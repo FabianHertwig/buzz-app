@@ -615,9 +615,8 @@ const COMPOSER_TOASTER_LINGER_MS = 1000;
 
 /**
  * Toasts about what an action in a composer just did, on its top edge.
- * Always mount `element`: while there is nothing to show it's an empty status,
- * there first because screen readers speak only changes to a region they
- * already know. Mount it in a zero-height, positioned line on that edge, before
+ * Always mount `status` so screen readers hear the first update. Only when
+ * `element` is present, mount it in a zero-height, positioned line before
  * the composer, so the composer covers the tucked part. A toast rises from
  * behind the edge and slides back down; hover or focus holds it, and its X or
  * Escape sends it away. Focus inside it goes back where it came from. The edge
@@ -815,29 +814,27 @@ export function useComposerToast({ presented }: { presented: boolean }) {
     },
     [toasterId, hostThen, retire],
   );
-  const element = (
-    <>
-      <div className="sr-only" role="status" aria-atomic="true">
-        {spoken && <span key={spoken.id}>{spoken.text}</span>}
-      </div>
-      {open && (
-        // biome-ignore lint/a11y/noStaticElementInteractions: it only notes where focus came from, which Sonner forgets when focus lands on a toast that can't be swiped.
-        <div
-          ref={edge}
-          onFocus={({ currentTarget, relatedTarget }) => {
-            if (
-              relatedTarget instanceof HTMLElement &&
-              !currentTarget.contains(relatedTarget)
-            )
-              cameFrom.current = relatedTarget;
-          }}
-        >
-          <ComposerToaster id={toasterId} host={host} />
-        </div>
-      )}
-    </>
+  const status = (
+    <div className="sr-only" role="status" aria-atomic="true">
+      {spoken && <span key={spoken.id}>{spoken.text}</span>}
+    </div>
   );
-  return { show, element };
+  const element = open ? (
+    // biome-ignore lint/a11y/noStaticElementInteractions: it only notes where focus came from, which Sonner forgets when focus lands on a toast that can't be swiped.
+    <div
+      ref={edge}
+      onFocus={({ currentTarget, relatedTarget }) => {
+        if (
+          relatedTarget instanceof HTMLElement &&
+          !currentTarget.contains(relatedTarget)
+        )
+          cameFrom.current = relatedTarget;
+      }}
+    >
+      <ComposerToaster id={toasterId} host={host} />
+    </div>
+  ) : null;
+  return { show, status, element };
 }
 
 /** What the composer's status says; a new id says the same words again. */

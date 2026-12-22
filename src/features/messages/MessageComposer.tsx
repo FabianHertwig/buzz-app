@@ -5476,9 +5476,10 @@ function Composer({
               notify={notify}
             />
           )}
-        {/* Not tied to presentation, so a retained conversation keeps its
-            toasts while another is shown. */}
-        {!submission && (
+        {/* The status stays out of flow. Even a zero-height toast line
+            would take a grid cell when the composer has no dock. */}
+        {!submission && notice.status}
+        {!submission && notice.element && (
           <div className={toastLine.line} data-composer-toast-line="">
             {notice.element}
           </div>
