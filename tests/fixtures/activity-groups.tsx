@@ -6,6 +6,7 @@ import { setThreadTitlePresentation } from "../../src/features/messages/thread-t
 import { ChannelTimeline } from "../../src/features/messages/ChannelTimeline";
 import { MessageManagement } from "../../src/features/messages/MessageManagement";
 import { profilePanelKey } from "../../src/features/profiles/target";
+import type { ReadTarget } from "../../src/features/relay/read-state-model";
 import { createRelaySession } from "../../src/features/relay/session";
 import {
   keypair,
@@ -123,6 +124,15 @@ const unreadSnapshot = {
   freshness: "observed" as const,
   manual: "none" as const,
 };
+const unreadThread = {
+  ...unreadSnapshot,
+  target: {
+    kind: "thread" as const,
+    channelId: "solo",
+    rootId: "1".repeat(64),
+  },
+  observedCount: 3,
+};
 const unreadSync = {
   ...owner.session.unread.sync(),
   completeness: "snapshot" as const,
@@ -141,7 +151,12 @@ const session = !hasUnreadBoundary
       unread: {
         ...owner.session.unread,
         enterChannel: async () => {},
-        snapshot: () => unreadSnapshot,
+        snapshot: (target: ReadTarget) => {
+          if (target.kind !== "thread") return unreadSnapshot;
+          return target.rootId === unreadThread.target.rootId
+            ? unreadThread
+            : owner.session.unread.snapshot(target);
+        },
         sync: () => unreadSync,
         attention: (_channel: string, id: string) => ({
           status: "eligible" as const,

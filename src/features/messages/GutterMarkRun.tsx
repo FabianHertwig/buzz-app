@@ -22,7 +22,6 @@ import type { RelaySession } from "../relay/session";
 import type { UnreadSnapshot } from "../relay/unread";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
-import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import { useThreadUnread } from "./use-thread-unread";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -380,17 +379,23 @@ function combinedNotice(memberships: readonly TimelineRow[]) {
   };
 }
 
-function previewUnreadHint(thread: UnreadSnapshot | undefined) {
+function previewUnread(thread: UnreadSnapshot | undefined) {
   // Even fresh thread evidence can be partial.
   if (thread?.observedCount) {
-    const count = `${thread.observedCount}+ unread`;
-    return thread.freshness === "stale"
-      ? `${count} (may be out of date)`
-      : count;
+    const label = `${thread.observedCount}+ unread`;
+    return {
+      label,
+      description:
+        thread.freshness === "stale" ? `${label} (may be out of date)` : label,
+    };
   }
   if (thread?.manual === "local-only")
-    return "Thread marked unread on this device only";
-  if (thread?.manual === "remote") return "Thread marked unread";
+    return {
+      label: "Unread",
+      description: "Thread marked unread on this device only",
+    };
+  if (thread?.manual === "remote")
+    return { label: "Unread", description: "Thread marked unread" };
   return undefined;
 }
 
@@ -418,37 +423,27 @@ function PreviewRow({
     row.channelId,
     row.id,
   );
-  const [hintOpen, setHintOpen] = useState(false);
-  const description = previewUnreadHint(thread);
-  const button = (
+  const hint = previewUnread(thread);
+  return (
     <SurfaceButton
       {...props}
       type="button"
       className={styles.previewRow}
-      aria-description={description}
+      aria-description={hint?.description}
     >
       {children}
       {unread && (
         <span
           className={styles.previewDot}
           aria-hidden="true"
-          data-unread={description ? "" : undefined}
+          data-unread={hint ? "" : undefined}
         />
       )}
-      <span className={styles.previewTime}>{formatTime(row.createdAt)}</span>
+      <span className={styles.previewTime}>
+        <span>{formatTime(row.createdAt)}</span>
+        {hint && <span>{hint.label}</span>}
+      </span>
     </SurfaceButton>
-  );
-  return unread ? (
-    <Tooltip
-      content={description}
-      open={!!description && hintOpen}
-      onOpenChange={setHintOpen}
-      disableHoverablePopup
-    >
-      {button}
-    </Tooltip>
-  ) : (
-    button
   );
 }
 

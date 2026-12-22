@@ -768,6 +768,59 @@ for (const reducedMotion of ["no-preference", "reduce"]) {
   });
 }
 
+test("unread replies replace the gutter preview time on hover and keyboard focus", async ({
+  browserName,
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 620 });
+  await page.goto(
+    "/tests/fixtures/activity-groups.html?thread-title&gutter&new-messages=activity-3",
+  );
+  await page.getByRole("button", { name: "Compact", exact: true }).click();
+  const history = page.getByRole("region", { name: "Channel message history" });
+  await virtuaIdle(page, history);
+  const mark = history.locator("[data-gutter-side]").first();
+  const unread = page.getByRole("button", {
+    name: /^Open thread: Thread title fixture/,
+  });
+  const read = page.getByRole("button", {
+    name: /^Open thread: Second thread/,
+  });
+  const time = unread.getByText(/\d+:\d\d/);
+  const count = unread.getByText(/3\+ unread/i);
+  const tab =
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+
+  await hoverRow(page, mark, history);
+  await expect(time).toBeVisible();
+  await expect(count).toBeHidden();
+  await unread.hover();
+  await expect(count).toBeVisible();
+  await expect(time).toBeHidden();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await read.hover();
+  await expect(read.getByText(/\d+:\d\d/)).toBeVisible();
+  await expect(time).toBeVisible();
+  await expect(count).toBeHidden();
+
+  await page.mouse.move(0, 0);
+  await expect(unread).toHaveCount(0);
+  await page.keyboard.press(tab);
+  await mark.focus();
+  await expect(unread).toBeVisible();
+  await page.keyboard.press(tab);
+  await expect(unread).toBeFocused();
+  await expect(count).toBeVisible();
+  await expect(time).toBeHidden();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await page.keyboard.press(tab);
+  await expect(read).toBeFocused();
+  await expect(time).toBeVisible();
+  await expect(count).toBeHidden();
+});
+
 test("keyboard focus follows the gutter mark when an arrival replaces its preview", async ({
   browserName,
   page,
