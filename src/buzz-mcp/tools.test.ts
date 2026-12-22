@@ -16,14 +16,9 @@ import { foldMessages } from "../features/relay/fold";
 import { keypair, signed } from "../features/relay/testing";
 import type { BuzzClient, BuzzEvent, Filter, Memory, Template } from "./client";
 import { respond } from "./rpc";
-import { ATTENTION_TOOLS } from "./attention";
 import { createHash } from "node:crypto";
 import { callTool, memoryVersion, quoted, TOOLS } from "./tools";
-import { callSessionTool, sessionTools } from "./session-tools";
-import { PLUGIN_TOOLS } from "./plugins";
-import { BESTIE_TOOLS } from "./bestie";
-import { SETTINGS_TOOLS } from "./settings";
-import { SOLO_WORKER_TOOLS } from "./solo-worker";
+import { BUZZ_SESSION, callSessionTool, sessionTools } from "./session-tools";
 import { Context } from "@deepseek-ai/cordis";
 import { AgentProtectionService } from "../features/agent-protection/service";
 import type { Agent } from "../features/agents/service";
@@ -165,8 +160,9 @@ it.each([false, true])(
           return protectedSession ? protect : undefined;
         if (property === "nativeToolGate" || property === "settle")
           return undefined;
-        // The tool list checks whether settings and the Bestie can change here.
-        if (property === "settings" || property === "bestie") return undefined;
+        // The tool list checks what this client can change for its owner.
+        if (["settings", "bestie", "markRead"].includes(String(property)))
+          return undefined;
         throw new Error(`Help must not access the host: ${String(property)}`);
       },
     });
@@ -3353,16 +3349,7 @@ it("lists its tools before it can call them", async () => {
       method: "tools/list",
     },
   )) as { result: { tools: unknown[] } };
-  // Every app session lists the same tools: the Buzz, attention, Solo worker,
-  // plugin, settings and Bestie tools.
-  expect(list.result.tools).toHaveLength(
-    TOOLS.length +
-      ATTENTION_TOOLS.length +
-      SOLO_WORKER_TOOLS.length +
-      PLUGIN_TOOLS.length +
-      SETTINGS_TOOLS.length +
-      BESTIE_TOOLS.length,
-  );
+  expect(list.result.tools).toHaveLength(BUZZ_SESSION.tools.length);
   await expect(
     respond(
       undefined,

@@ -22,6 +22,10 @@ import type {
   TeamUpdateInput,
 } from "../features/agents/service";
 import type { DefaultAgentControl } from "../features/solo/default-agent";
+import type {
+  MarkReadStatus,
+  MarkReadTarget,
+} from "../features/relay/mark-read";
 import type { AgentPlugins } from "../plugins/requests";
 import type { SettingState } from "../shared/device-settings";
 import type {
@@ -306,6 +310,9 @@ export interface BuzzClient {
   }>;
   /** The owner's Bestie in the agent's community, in an agent's own run. */
   bestie?: DefaultAgentControl;
+  /** Marks one message read for the owner, in an agent's own run. The caller
+   * has checked that the owner answered it. */
+  markRead?(target: MarkReadTarget): Promise<MarkReadStatus>;
 }
 
 /** Where the agent is working, so tools can default to it. `topLevel` keeps

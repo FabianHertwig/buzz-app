@@ -369,6 +369,7 @@ import {
   defaultAgentControl,
   forgetDefaultAgent,
 } from "../solo/default-agent";
+import { markOwnerMessageRead } from "../relay/mark-read";
 import type { DeviceSettings } from "../../shared/device-settings";
 import {
   gatewayRoutes,
@@ -1985,6 +1986,23 @@ export class AgentsService extends Service implements Agents {
       bestie: (agent) => {
         const binding = this.bindingOf(agent);
         return binding && defaultAgentControl(binding.session, binding.scope);
+      },
+      markRead: async (agent, target, check, signal) => {
+        const binding = this.bindingOf(agent);
+        if (!binding || binding.viewer !== agent.owner)
+          throw new Error("Your owner's community is not connected.");
+        return markOwnerMessageRead(
+          binding.session,
+          agent.owner,
+          target,
+          (channel) => this.reads(agent, { tags: [["h", channel]] }) === true,
+          () => {
+            check();
+            if (this.bindingOf(agent) !== binding)
+              throw new Error("Your owner's community changed. Try again.");
+          },
+          signal,
+        );
       },
       classifier: (community) => this.classifier(community),
       decisions: () => this.decisions,

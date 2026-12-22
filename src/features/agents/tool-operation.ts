@@ -73,6 +73,7 @@ export async function callAddedTool(
   const {
     settings: _,
     bestie: __,
+    markRead: _markRead,
     workspaces: ___,
     queueMessage: ____,
     ...plugin

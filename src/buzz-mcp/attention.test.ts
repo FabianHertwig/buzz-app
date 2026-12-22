@@ -120,12 +120,13 @@ describe("the tool list", () => {
       ...SOLO_WORKER_TOOLS,
       ...PLUGIN_TOOLS,
     ].map((tool) => tool.name);
-    // Clients without settings or the Bestie don't list their tools; no
-    // client lists all.
+    // Before a client connects, list every tool. Then omit owner actions
+    // the client does not support.
     expect(await list()).toEqual([
       ...names,
       ...SETTINGS_TOOLS.map((tool) => tool.name),
       ...BESTIE_TOOLS.map((tool) => tool.name),
+      "mark_read",
     ]);
     for (const enabled of [true, false])
       expect(

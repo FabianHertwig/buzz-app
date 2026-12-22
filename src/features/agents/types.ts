@@ -114,6 +114,7 @@ import type { AgentStore } from "./state";
 import type { AgentRecord, SkippedObject, Team } from "./store";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import type { DefaultAgentControl } from "../solo/default-agent";
+import type { MarkReadStatus, MarkReadTarget } from "../relay/mark-read";
 import type { AgentPlugins } from "../../plugins/requests";
 import type { DeviceSettings } from "../../shared/device-settings";
 import type { TurnContext } from "./gateway/contract";
@@ -736,6 +737,13 @@ export type AgentHandle = Readonly<{
   /** On a run's handle only: the owner's Bestie in its community; undefined
    * while it is not connected. */
   bestie?(): DefaultAgentControl | undefined;
+  /** On a run's handle only: marks one message read for the owner, once the
+   * caller has checked that they answered it. `check` runs before the save. */
+  markRead?(
+    target: MarkReadTarget,
+    check: () => void,
+    signal?: AbortSignal,
+  ): Promise<MarkReadStatus>;
   /** Takes notes for this conversation, oldest first. A thread session passes
    * its root; a channel session omits it and takes all notes in the channel. */
   notes?(channelId: string, root?: string): readonly string[];

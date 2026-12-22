@@ -6,6 +6,7 @@ import type { ArtifactSummaryFilter } from "../relay/artifact-summaries";
 import { agentAudience } from "../relay/audience";
 import type { ChannelSummary } from "../relay/contracts";
 import type { RelayEvent } from "../relay/events";
+import type { MarkReadTarget } from "../relay/mark-read";
 import type { VerifiedProfileAuthority } from "../relay/verified-profile";
 import { verifiedSubthreadReplyAnchors } from "../relay/subthread";
 import { threadReference } from "../relay/thread-reference";
@@ -162,6 +163,11 @@ export type RunnerHandleHost = {
   settings?(): DeviceSettings | undefined;
   /** The owner's Bestie as the agent's run handle offers it. */
   bestie(agent: Agent): ReturnType<NonNullable<AgentHandle["bestie"]>>;
+  /** Marks one message read for the owner, as the agent's run handle does. */
+  markRead(
+    agent: Agent,
+    ...args: Parameters<NonNullable<AgentHandle["markRead"]>>
+  ): ReturnType<NonNullable<AgentHandle["markRead"]>>;
   /** Whether watch classifiers can run in `community`, the agent's. */
   classifier(community: string): ClassifierAvailability;
   /** Signs and reads as each agent; absent where agents cannot run. */
@@ -610,8 +616,8 @@ export function createRunnerHandle(
         lifetime.throwIfAborted();
         return host.updateTeam(agent, input);
       },
-      // Only a run hands off, manages plugins or changes the Bestie: through
-      // `Agents.handle` a plugin's call would read as the agent's own.
+      // Keep actions on behalf of the owner off a plugin's `Agents.handle`.
+      // Only a run can use them.
       ...(run && {
         plugins: host.plugins?.(agent),
         handoff: (handoff: AgentHandoff) => {
@@ -629,6 +635,17 @@ export function createRunnerHandle(
           lifetime.throwIfAborted();
           return host.quietOwnerMentions?.(agent, channelId, root);
         },
+        markRead: async (
+          target: MarkReadTarget,
+          check: () => void,
+          signal?: AbortSignal,
+        ) =>
+          host.markRead(
+            agent,
+            target,
+            check,
+            signal ? AbortSignal.any([lifetime, signal]) : lifetime,
+          ),
         // The control outlives this call, so each of its calls checks the
         // run's lifetime, and set again once it has read the agents.
         bestie: () => {

@@ -34162,6 +34162,33 @@ describe("Buzz settings", () => {
   );
 });
 
+it("lets a run mark read only in channels the agent can read", async () => {
+  const f = await setup();
+  onTestFinished(() => f.ctx.fiber.dispose());
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  const agent = await handleOf(f.run, f.emit);
+  expect(f.plugin.agents.handle(bot)).not.toHaveProperty("markRead");
+  // The owner has a manual mark in each. An agent without access must
+  // neither clear that mark nor learn about it through kept_unread.
+  Object.assign(f.session, {
+    unread: {
+      snapshot: () => ({ manual: "local-only" }),
+      markCapturedMessagesRead: async () => {},
+    },
+  });
+  const mark = (channelId: string) => {
+    const target = eventDto(message(keypair(), channelId, "question", 10));
+    f.history.push(target);
+    return agent.markRead?.(
+      { channelId, messageId: target.id, answeredAt: 20 },
+      () => {},
+    );
+  };
+  for (const id of ["private", "dm-others", "saved"])
+    await expect(mark(id), id).rejects.toThrow("can't read");
+  await expect(mark(lobby)).resolves.toBe("kept_unread");
+});
+
 it("gives a run its owner's Bestie in its community, and a plugin's handle none", async () => {
   const f = await setup();
   const chosen = "a".repeat(64);

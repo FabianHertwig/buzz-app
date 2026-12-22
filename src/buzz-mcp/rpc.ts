@@ -11,6 +11,7 @@ import {
   sessionTools,
 } from "./session-tools";
 import { isBestieTool } from "./bestie";
+import { MARK_READ_TOOL } from "./mark-read";
 import { isSettingsTool } from "./settings";
 import type { Reply } from "./tools";
 
@@ -56,15 +57,15 @@ export async function respond(
       return result({});
     case "tools/list":
       return result({
-        // A connection keeps its client, so its list stays the same. One
-        // whose client can't change settings or the Bestie, such as a
-        // plugin's, lacks their tools.
+        // A connection keeps its client, so its list stays the same. Hide
+        // actions the client cannot take for the owner.
         tools: sessionTools(added)
           .filter(
             ({ name }) =>
               !client ||
               ((client.settings || !isSettingsTool(name)) &&
-                (client.bestie || !isBestieTool(name))),
+                (client.bestie || !isBestieTool(name)) &&
+                (client.markRead || name !== MARK_READ_TOOL.name)),
           )
           .map(listing.tool ?? (({ load: _, ...tool }) => tool)),
       });

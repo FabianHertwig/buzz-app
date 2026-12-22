@@ -4396,6 +4396,8 @@ export function createRelaySession(
       profiles.queries,
       identityNames,
     ),
+    /** The local read journal has finished loading, even offline. */
+    readStateReady: reads.ready,
     unread: unreadCapability,
     /** The relay's `/buzz/v1` list and totals; absent on a relay without it. */
     relayActivity:

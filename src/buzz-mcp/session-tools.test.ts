@@ -34,8 +34,6 @@ it("keys the added tools whatever order plugins started in", () => {
 });
 
 it("titles every Buzz tool, and lists the title with it", async () => {
-  // Every tool set a session has: the Buzz, attention, Solo worker, plugin,
-  // settings and Bestie tools.
   for (const each of BUZZ_SESSION.tools) {
     expect(each.title, each.name).toMatch(/^[A-Z]\S* \S/);
     expect(toolTitle(each.name), each.name).toBe(each.title);
@@ -66,6 +64,7 @@ it("loads the common Buzz tools up front, and the rest, attention and plugins' t
   const load = (name: string) => tools.find((each) => each.name === name)?.load;
   expect(load("send")).toBe("always");
   expect(load("canvas_set")).toBe("search");
+  expect(load("mark_read")).toBe("search");
   expect(load("workspace_conversations")).toBe("search");
   expect(load("conversation_workspace")).toBe("search");
   expect(ATTENTION_TOOLS.every((each) => load(each.name) === "search")).toBe(

@@ -26,6 +26,7 @@ import {
   type AgentToolOperation,
   type AgentToolProof,
 } from "../features/agents/tool-operation";
+import { callMarkReadTool, MARK_READ_TOOL } from "./mark-read";
 import { callPluginTool, isPluginTool, PLUGIN_TOOLS } from "./plugins";
 import { SOLO_CHAT_HINT } from "./prompt";
 import { callSettingsTool, isSettingsTool, SETTINGS_TOOLS } from "./settings";
@@ -82,6 +83,7 @@ export const BUZZ_SESSION: BuzzSession = Object.freeze({
     ...PLUGIN_TOOLS,
     ...SETTINGS_TOOLS,
     ...BESTIE_TOOLS,
+    MARK_READ_TOOL,
   ],
 });
 
@@ -144,6 +146,7 @@ export const sessionTools = (
   ...PLUGIN_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
   ...SETTINGS_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
   ...BESTIE_TOOLS.map((tool) => ({ ...tool, load: "search" as const })),
+  { ...MARK_READ_TOOL, load: "search" as const },
   ...added.map((tool) => ({ ...listed(tool), load: "search" as const })),
 ];
 
@@ -297,6 +300,8 @@ async function dispatchSessionTool(
   if (isPluginTool(name)) return callPluginTool(client, context, name, args);
   if (isSettingsTool(name)) return callSettingsTool(client, name, args);
   if (isBestieTool(name)) return callBestieTool(client, name, args);
+  if (name === MARK_READ_TOOL.name)
+    return callMarkReadTool(client, context, args);
   if (!isAttentionTool(name)) return callTool(client, context, name, args);
   const { attention } = client;
   if (!attention) throw new Error(`No tool ${name}`);

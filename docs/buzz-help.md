@@ -489,9 +489,11 @@ if that desktop app is up and running.
 - **Activity** collects your mentions, DMs, chat replies and reactions.
   Each conversation shows its latest message and who sent its other unread
   messages. Right-click one to mark it read or unread, or to follow or
-  unfollow its thread. When you answer something one of your agents running in
-  this app brought you, it can mark that one message read for you.
+  unfollow its thread.
   **Mute** on a conversation silences everything but mentions.
+- **Marking messages read.** When you answer a message an agent running in
+  this app brought you, it can use `mark_read` to mark just that message read,
+  even with Activity off. Messages you marked unread stay unread.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply
   box for a thread reply. Alerts come from every community Buzz is connected

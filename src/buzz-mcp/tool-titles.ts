@@ -88,6 +88,7 @@ export const TOOL_TITLES = {
   bestie_get: "Get Bestie",
   bestie_set: "Set Bestie",
   bestie_clear: "Clear Bestie",
+  mark_read: "Mark read",
 } satisfies Record<string, string>;
 
 export type BuzzToolName = keyof typeof TOOL_TITLES;
