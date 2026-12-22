@@ -688,7 +688,9 @@ it too. So:
 - Draw a real `button`; a tool without one stays on the row. A disabled
   button's row is dimmed. Buttons inside the tool's own popup get no row.
 - Set `aria-expanded` on the button while a popup is open and `aria-pressed`
-  while a mode is on. An open `dialog` or `popover`, or a `role="alert"` with
+  while a mode is on. Use `ui.IconButton` or a plain `button` for these:
+  `ui.Button` drops both. `ui.Menu`, `ui.Popover` and `ui.SplitButton` set
+  theirs. An open `dialog` or `popover`, or a `role="alert"` with
   content, inside the tool counts too. A popup drawn elsewhere without
   `aria-expanded` lets the tool leave.
 
