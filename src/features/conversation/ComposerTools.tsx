@@ -164,7 +164,6 @@ export const ComposerTools = memo(function ComposerTools({
         installedRow?.(tool.key, tool.title)
       ) : (
         <ContributionBoundary
-          key={contributionKey(tool)}
           // A broken menu row is left out rather than drawn as a status.
           fallback={
             menu ? null : <span role="status">{tool.title} unavailable</span>
@@ -180,10 +179,10 @@ export const ComposerTools = memo(function ComposerTools({
           />
         </ContributionBoundary>
       );
-    return slot ? (
-      <Fragment key={contributionKey(tool)}>{slot(tool.key, node)}</Fragment>
-    ) : (
-      node
+    return (
+      <Fragment key={contributionKey(tool)}>
+        {slot ? slot(tool.key, node) : node}
+      </Fragment>
     );
   };
   const leading = renderLeading && !menu;

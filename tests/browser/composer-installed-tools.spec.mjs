@@ -60,6 +60,17 @@ test("a narrow composer folds an installed plugin's buttons, and brings one back
   expect(folded.lines).toBe(1);
   expect(folded.names).not.toContain("Poll");
 
+  // Even if a button overrides inherited visibility, Tab skips the folded
+  // tool. The keyboard shortcut and pressing it from the menu still work.
+  const stamp = form.locator('button[aria-label="Stamp"]');
+  await stamp.evaluate((el) => {
+    el.style.visibility = "visible";
+  });
+  await button("Toggle formatting").focus();
+  await page.keyboard.press("Tab");
+  await expect(more).toBeFocused();
+  await stamp.evaluate((el) => el.style.removeProperty("visibility"));
+
   // A popup: its button is back, just before the menu's, until it closes. This
   // one takes no focus, so the button does and the keyboard can go on into it.
   await pick("Poll tool");
@@ -114,6 +125,16 @@ test("a narrow composer folds an installed plugin's buttons, and brings one back
   await expect(button("Snippet")).toBeHidden();
   await expect(input).toBeFocused();
   expect(await row()).toEqual(folded);
+
+  // A tool that starts drawing a button must fold with the others.
+  await form.locator('button[aria-label="Quiet"]').evaluate((el) => {
+    el.style.display = "inline-flex";
+  });
+  await more.click();
+  await expect(
+    menu.getByRole("menuitem", { name: "Quiet tool" }),
+  ).toBeEnabled();
+  await page.keyboard.press("Escape");
 
   // With room again, all are on the row.
   await width(700);

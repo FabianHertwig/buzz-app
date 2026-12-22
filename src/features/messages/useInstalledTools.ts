@@ -10,7 +10,7 @@ import { focusMovedAwayFromPopup } from "../../shared/design-system/ui/finalFocu
 
 const slotSelector = "[data-installed-tool]";
 const openSelector =
-  '[aria-expanded="true"], [aria-pressed="true"], dialog[open], [role="alert"]:not(:empty)';
+  '[aria-expanded="true"], [aria-pressed="true"], dialog[open]';
 const buttonSelector = 'button, [role="button"]';
 const popupSelector =
   'dialog, [popover], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
@@ -97,7 +97,10 @@ function popoverOpen(slot: Element) {
  * toggle or an error. What it keeps in a closed popup doesn't count. */
 const inUse = (slot: Element) =>
   popoverOpen(slot) ||
-  [...slot.querySelectorAll(openSelector)].some((item) => drawn(item, slot));
+  [...slot.querySelectorAll(openSelector)].some((item) => drawn(item, slot)) ||
+  [...slot.querySelectorAll('[role="alert"]')].some(
+    (alert) => !!alert.textContent?.trim() && drawn(alert, slot),
+  );
 
 /** A dialog a hidden tool opened (from its keyboard shortcut) could not take
  * focus as it opened, so give it now that it shows. */
@@ -167,9 +170,15 @@ export function useInstalledTools(
   const pressing = useRef<string | undefined>(undefined);
   /** What `press` pressed, until its tool opens something or the person goes
    * on to something else first: a tool may load before it opens. */
-  const awaited = useRef<{ id: string; button: HTMLElement } | undefined>(
-    undefined,
-  );
+  const awaited = useRef<
+    | {
+        id: string;
+        slot: Element;
+        button: HTMLElement;
+        before: HTMLElement[];
+      }
+    | undefined
+  >(undefined);
   /** The button that got focus as its tool opened, until pressed directly. */
   const lent = useRef<HTMLElement | undefined>(undefined);
   /** The id of the popup each tool last had open: it is drawn elsewhere, and
@@ -198,9 +207,19 @@ export function useInstalledTools(
     [row],
   );
   const lend = useCallback(() => {
-    const { id = "", button } = awaited.current ?? {};
+    const pending = awaited.current;
     awaited.current = undefined;
-    if (!button?.isConnected) return;
+    if (!pending) return;
+    const { id, slot, before } = pending;
+    let button = pending.button;
+    // A toggle may replace its button (Record → Stop). Follow that action,
+    // never a neighbouring button that merely moved into its place.
+    if (!slot.contains(button)) {
+      const replacement = buttons(slot)[before.indexOf(button)];
+      if (!replacement || before.includes(replacement)) return;
+      button = replacement;
+    }
+    if (!button.isConnected || !enabled(button)) return;
     // Into its popup, which hands it back to the button.
     const popup = popups.current.get(id);
     if (
@@ -275,6 +294,9 @@ export function useInstalledTools(
           })),
         );
       }
+      const pending = awaited.current;
+      if (pending && slots.get(pending.id) !== pending.slot)
+        awaited.current = undefined;
       for (const id of popups.current.keys())
         if (!slots.has(id)) popups.current.delete(id);
       // A popup goes from wherever it was drawn, so watch everywhere, briefly.
@@ -299,6 +321,7 @@ export function useInstalledTools(
       const button = lent.current;
       const home = button?.closest(slotSelector);
       const returned = !!home && !out.some((id) => slots.get(id) === home);
+      const hadFocus = returned && document.activeElement === button;
       if (returned) lent.current = undefined;
       // Observers and events run outside React: render before a frame paints.
       flushSync(() => setState(next));
@@ -306,9 +329,14 @@ export function useInstalledTools(
         const slot = slots.get(id);
         if (slot && !before.out.includes(id)) focusDialog(slot);
       }
-      // Browsers drop focus from what is hidden only later. With room for the
-      // tool again, its button is still there and keeps it.
-      if (returned && document.activeElement === button && !shown(home))
+      // Making a button inert can drop focus during the commit. With room
+      // for the tool again, its button is still there and keeps it.
+      if (
+        hadFocus &&
+        !shown(home) &&
+        (document.activeElement === button ||
+          document.activeElement === document.body)
+      )
         leftLatest.current();
       else if (before.out.some((id) => !out.includes(id))) recoverFocus();
       if (opened) lend();
@@ -332,8 +360,8 @@ export function useInstalledTools(
       frame = requestAnimationFrame(() => check(true));
     };
     soon.current = later;
-    const down = () => {
-      pointer.current = true;
+    const down = (event: PointerEvent) => {
+      pointer.current = event.button === 0;
       awaited.current = undefined;
     };
     const up = () => {
@@ -348,7 +376,36 @@ export function useInstalledTools(
         lent.current = undefined;
     };
     const look = () => check();
-    const mutations = new MutationObserver(look);
+    // Only plugin descendants can change a tool's visibility. The host's
+    // own slot moves and formatting animations must not set this off.
+    const appearance = new MutationObserver((records) => {
+      if (
+        records.some(({ target }) =>
+          target.parentElement?.closest(slotSelector),
+        )
+      )
+        look();
+    });
+    const watchSlots = () => {
+      appearance.disconnect();
+      for (const slot of element.querySelectorAll(slotSelector))
+        appearance.observe(slot, {
+          subtree: true,
+          attributeFilter: ["style", "class"],
+        });
+    };
+    watchSlots();
+    const mutations = new MutationObserver((records) => {
+      if (
+        records.some(
+          ({ type, target }) =>
+            type === "childList" &&
+            !(target instanceof Element && target.closest(slotSelector)),
+        )
+      )
+        watchSlots();
+      look();
+    });
     mutations.observe(element, {
       subtree: true,
       childList: true,
@@ -361,11 +418,9 @@ export function useInstalledTools(
         "aria-label",
         "aria-labelledby",
         "alt",
-        "class",
         "disabled",
         "hidden",
         "open",
-        "style",
         "title",
       ],
     });
@@ -377,6 +432,9 @@ export function useInstalledTools(
     window.addEventListener("pointerdown", down, true);
     window.addEventListener("pointerup", up, true);
     window.addEventListener("pointercancel", up, true);
+    window.addEventListener("blur", up);
+    window.addEventListener("contextmenu", up, true);
+    window.addEventListener("dragstart", up, true);
     // Rendering is under way here, so the first look waits for its end.
     queueMicrotask(look);
     return () => {
@@ -387,6 +445,7 @@ export function useInstalledTools(
       soon.current = () => {};
       pointer.current = false;
       mutations.disconnect();
+      appearance.disconnect();
       element.removeEventListener("toggle", look, true);
       element.removeEventListener("focusout", later);
       element.removeEventListener("click", click, true);
@@ -394,6 +453,9 @@ export function useInstalledTools(
       window.removeEventListener("pointerdown", down, true);
       window.removeEventListener("pointerup", up, true);
       window.removeEventListener("pointercancel", up, true);
+      window.removeEventListener("blur", up);
+      window.removeEventListener("contextmenu", up, true);
+      window.removeEventListener("dragstart", up, true);
     };
   }, [row, active, check, recoverFocus, movedOn]);
   const press = useCallback(
@@ -403,7 +465,9 @@ export function useInstalledTools(
       try {
         // The row makes room first, so the button is where its popup opens.
         check();
-        awaited.current = { id, button };
+        const slot = button.closest(slotSelector);
+        if (!slot || !row.current?.contains(slot) || !enabled(button)) return;
+        awaited.current = { id, slot, button, before: buttons(slot) };
         button.click();
       } finally {
         // React renders what the press opened in a microtask before this one.
@@ -413,7 +477,7 @@ export function useInstalledTools(
         });
       }
     },
-    [check],
+    [check, row],
   );
   return { ...state, press };
 }

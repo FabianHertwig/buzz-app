@@ -6,7 +6,7 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { drawsButton } from "./useInstalledTools";
+import { drawsButton, type InstalledButton } from "./useInstalledTools";
 
 /** Something a toolbar can fold, in the order it leaves: a control that moves
  * into the menu, or a step that redraws something on the row more compactly,
@@ -366,6 +366,7 @@ export function useToolbarFold(
   refocus: (hidden: ReadonlySet<string>) => void,
   menu?: HTMLElement | null,
   kept = false,
+  installedButtons?: ReadonlyMap<string, readonly InstalledButton[]>,
 ): Readonly<{ hidden: ReadonlySet<string>; wraps: boolean }> {
   const [fold, setFold] = useState(unfolded);
   const key = slots.map((slot) => `${slot.kind}:${slot.id}`).join("\n");
@@ -451,9 +452,14 @@ export function useToolbarFold(
   // The same array while what's hidden stays the same.
   const hidden = useMemo(() => new Set(fold.hidden), [fold.hidden]);
   // Each change reads again once it has rendered, still before paint, as do
-  // a released hold and a change in what can fold.
+  // a released hold and a change in what can fold. The installed tools
+  // already watch their buttons' visibility. Read when that list changes
+  // instead of measuring every style change in an animation.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these re-read.
-  useLayoutEffect(() => measure.current(false), [fold, hold, key]);
+  useLayoutEffect(
+    () => measure.current(false),
+    [fold, hold, key, installedButtons],
+  );
   useLayoutEffect(() => {
     const current = state.current;
     if (!current.hadFocus) return;

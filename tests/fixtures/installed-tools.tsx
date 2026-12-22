@@ -132,6 +132,11 @@ const Locked = () => (
   </>
 );
 const { Menu, Popover, SplitButton } = pluginUi;
+const Quiet = () => (
+  <button type="button" aria-label="Quiet" style={{ ...size, display: "none" }}>
+    Q
+  </button>
+);
 /** Drawn with the host's own parts, whose popups fade out elsewhere. */
 const withParts = {
   Color: () =>
@@ -166,9 +171,7 @@ const installed: PluginModule = {
   inject: ["conversation"],
   apply(ctx) {
     for (const [title, component] of Object.entries(
-      parts
-        ? withParts
-        : { Poll, Snippet, Record, Stamp, Locked, Quiet: () => null },
+      parts ? withParts : { Poll, Snippet, Record, Stamp, Locked, Quiet },
     ))
       ctx.conversation.registerTool({
         id: title.toLowerCase(),

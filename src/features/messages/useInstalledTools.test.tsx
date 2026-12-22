@@ -91,54 +91,43 @@ it("brings a tool back while it is on, then until focus leaves it", async () => 
   expect(slot().hidden).toBe(true);
 });
 
-/** Opens a popup once it has loaded, and leaves focus where it is. */
-function Slow() {
-  const [open, setOpen] = useState(false);
-  return (
-    <button
-      type="button"
-      aria-expanded={open}
-      onClick={() => setTimeout(() => setOpen(true), 60)}
-    >
-      Tool
-    </button>
-  );
-}
-
 it("gives focus to a tool that opens late, unless the person has gone on", async () => {
-  render(
-    <>
-      <Folded>
-        <Slow />
-      </Folded>
-      <input aria-label="Draft" />
-    </>,
-  );
-  await settle();
-  fireEvent.click(row());
-  await settle();
-  expect(slot().hidden).toBe(true);
-  await settle();
-  expect(slot().hidden).toBe(false);
-  expect(document.activeElement).toBe(tool());
-  cleanup();
-
-  render(
-    <>
-      <Folded>
-        <Slow />
-      </Folded>
-      <input aria-label="Draft" />
-    </>,
-  );
-  await settle();
-  fireEvent.click(row());
-  await settle();
-  const draft = screen.getByRole("textbox", { name: "Draft" });
-  draft.focus();
-  await settle();
-  expect(slot().hidden).toBe(false);
-  expect(document.activeElement).toBe(draft);
+  for (const moved of [false, true]) {
+    // Resolve after the press has settled, with no race between timers.
+    let loaded = () => {};
+    function Slow() {
+      const [open, setOpen] = useState(false);
+      return (
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => {
+            loaded = () => setOpen(true);
+          }}
+        >
+          Tool
+        </button>
+      );
+    }
+    render(
+      <>
+        <Folded>
+          <Slow />
+        </Folded>
+        <input aria-label="Draft" />
+      </>,
+    );
+    await settle();
+    fireEvent.click(row());
+    await settle();
+    expect(slot().hidden).toBe(true);
+    const draft = screen.getByRole("textbox", { name: "Draft" });
+    if (moved) draft.focus();
+    await act(async () => loaded());
+    expect(slot().hidden).toBe(false);
+    expect(document.activeElement).toBe(moved ? draft : tool());
+    cleanup();
+  }
 });
 
 it("lets go of a tool removed while it is on, and its focus", async () => {
@@ -215,4 +204,81 @@ it("gives each button a tool draws its own row, and follows them", async () => {
   rerender(view("Stop", false));
   await settle();
   expect(rows()).toEqual(["Row Stop x"]);
+});
+
+it("shows a tool only while its live alert has visible text", async () => {
+  render(
+    <Folded>
+      <Toggle />
+      <div role="alert">
+        <span> </span>
+      </div>
+    </Folded>,
+  );
+  await settle();
+  expect(slot().hidden).toBe(true);
+  const alert = slot().querySelector('[role="alert"]') as HTMLElement;
+  const text = alert.querySelector("span")?.firstChild as Text;
+  text.data = "Upload failed";
+  await settle();
+  expect(slot().hidden).toBe(false);
+  alert.style.display = "none";
+  await settle();
+  expect(slot().hidden).toBe(true);
+  alert.style.display = "block";
+  await settle();
+  expect(slot().hidden).toBe(false);
+  text.data = " ";
+  await settle();
+  expect(slot().hidden).toBe(true);
+});
+
+it("releases a tool when a press ends outside the window or opens a context menu", async () => {
+  for (const end of ["blur", "contextmenu", "dragstart", "secondary"]) {
+    render(
+      <Folded>
+        <Toggle />
+      </Folded>,
+    );
+    await settle();
+    fireEvent.click(row());
+    await settle();
+    fireEvent.pointerDown(tool(), { button: end === "secondary" ? 2 : 0 });
+    if (end !== "secondary") fireEvent(window, new Event(end));
+    row().focus();
+    tool().setAttribute("aria-pressed", "false");
+    await settle();
+    expect(slot().hidden, end).toBe(true);
+    cleanup();
+  }
+});
+
+it("focuses the replacement of the picked button among several", async () => {
+  function Actions() {
+    const [on, setOn] = useState(false);
+    return (
+      <>
+        <button type="button">Options</button>
+        <button
+          key={String(on)}
+          type="button"
+          aria-pressed={on}
+          onClick={() => setOn(!on)}
+        >
+          {on ? "Stop" : "Start"}
+        </button>
+      </>
+    );
+  }
+  render(
+    <Folded>
+      <Actions />
+    </Folded>,
+  );
+  await settle();
+  fireEvent.click(screen.getByRole("button", { name: "Row Start" }));
+  await settle();
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: "Stop" }),
+  );
 });

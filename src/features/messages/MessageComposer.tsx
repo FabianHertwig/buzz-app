@@ -5703,6 +5703,7 @@ function Composer({
     (folded) => focusToolbar(folded.size > 0),
     menuRows,
     toolsInUse.length > 0,
+    toolButtons,
   );
   const folded = foldSlots.some(
     (slot) => slot.kind === "control" && hidden.has(slot.id),
@@ -5710,19 +5711,21 @@ function Composer({
   const compact = hidden.has("compact");
   const facesFloor = hidden.has("faces");
   const foldSlot = useCallback(
-    (id: string, node: ReactNode) => (
-      <span
-        className={styles.foldSlot}
-        data-fold-slot={id}
-        data-installed-tool={installedTools.has(id) ? "" : undefined}
-        data-fold-out={toolsInUse.includes(id) ? "" : undefined}
-        data-fold-parked={
-          hidden.has(id) && !toolsInUse.includes(id) ? "" : undefined
-        }
-      >
-        {node}
-      </span>
-    ),
+    (id: string, node: ReactNode) => {
+      const parked = hidden.has(id) && !toolsInUse.includes(id);
+      return (
+        <span
+          className={styles.foldSlot}
+          data-fold-slot={id}
+          data-installed-tool={installedTools.has(id) ? "" : undefined}
+          data-fold-out={toolsInUse.includes(id) ? "" : undefined}
+          data-fold-parked={parked ? "" : undefined}
+          inert={parked || undefined}
+        >
+          {node}
+        </span>
+      );
+    },
     [installedTools, toolsInUse, hidden],
   );
   const menuSlot = useCallback(
