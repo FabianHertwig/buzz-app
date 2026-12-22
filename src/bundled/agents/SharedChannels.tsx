@@ -57,7 +57,7 @@ export function AgentSharedChannels({
         <SettingsGroupExpand open={minimizeMentions}>
           <SwitchPreferenceRow
             label="Keep expanded for me"
-            description="Show these minimized mention messages in full for you while everyone else sees them minimized."
+            description="Show these messages in full in your timeline without changing how they appear to anyone else."
             checked={keepExpandedForOwner}
             disabled={saving || changingHarness}
             onCheckedChange={(checked) =>

@@ -23,7 +23,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
 import { SubtaskIcon } from "../../shared/design-system/icons";
-import { mentionPolicy } from "../agents/mention-policy";
+import { mentionPolicy } from "../../bundled/agents/mention-policy";
 import type { Agent, AgentsSnapshot } from "../agents/types";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 import type {

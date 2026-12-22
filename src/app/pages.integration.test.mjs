@@ -602,6 +602,25 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       assert.equal(restored?.pluginId, "buzz.repos");
       assert.notEqual(restored, projects);
     });
+
+    const checkAgentPolicies = (enabled) => {
+      for (const policies of [
+        services.conversation.minimizationPolicies,
+        services.conversation.outgoingTitlePolicies,
+      ]) {
+        assert.equal(
+          policies
+            .snapshot()
+            .some((policy) => policy.pluginId === "buzz.agents"),
+          enabled,
+        );
+      }
+    };
+    checkAgentPolicies(true);
+    await services.plugins.change("disable", "buzz.agents");
+    checkAgentPolicies(false);
+    await services.plugins.change("enable", "buzz.agents");
+    await vi.waitFor(() => checkAgentPolicies(true));
   } finally {
     await services?.dispose();
     await vite.close();

@@ -1,4 +1,4 @@
-import { mentionPolicy } from "../../features/agents/mention-policy";
+import { mentionPolicy, outgoingMentionPolicy } from "./mention-policy";
 import type { PluginModule } from "../../plugins/api";
 import { registerAttention } from "../../features/agents/attention-command";
 import { registerDiscovery } from "../../features/agents/attention-discovery";
@@ -79,6 +79,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
       component: () => <ExternalConnectionSettings connection={connection} />,
     });
   }
+  ctx.conversation.registerOutgoingTitlePolicy?.(
+    outgoingMentionPolicy(agents, () => relay.snapshot().session),
+  );
   ctx.conversation.registerMinimizationPolicy?.(mentionPolicy(agents));
   ctx.conversation.registerAttachment({
     id: "agent-card",
