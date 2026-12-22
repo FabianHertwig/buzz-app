@@ -5662,10 +5662,18 @@ it("falls back to the plain text when flattened rich paste is too long", () => {
   }
 });
 
-it("keeps blank lines between paragraphs wrapped in a div", () => {
+it("keeps blank lines between wrapped paragraphs and around a table", () => {
   const h = mount();
   paste(h.input, "one\n\ntwo", "<div><p><b>one</b></p><p>two</p></div>");
   expect(h.markdown()).toBe("**one**\n\ntwo");
+  const plain = "Totals for March\n\nItem\tCost\nRent\t5\n\nThanks";
+  const table = mount();
+  paste(
+    table.input,
+    plain,
+    "<p>Totals for <b>March</b></p><table><tr><td>Item</td><td>Cost</td></tr><tr><td>Rent</td><td>5</td></tr></table><p>Thanks</p>",
+  );
+  expect(table.markdown()).toBe(plain.replace("March", "**March**"));
 });
 
 it("leaves a normal-weight span inside bold text unbolded", () => {

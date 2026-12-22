@@ -1151,7 +1151,7 @@ function copyWords(copy: Element): CopyWord[] {
     );
     if (
       node.tagName === "PRE" ||
-      (node.parentElement === copy && /^(P|DIV)$/.test(node.tagName))
+      (node.parentElement === copy && /^(P|DIV|TABLE)$/.test(node.tagName))
     )
       mark({ kind: "open", element: node });
     if (block) mark({ kind: "block" });
@@ -1172,7 +1172,7 @@ const newlines = (value: string) => value.split("\n").length - 1;
  * with the same word and line breaks inside each block, a list marker only
  * before a list item's first word, and each code block exactly as the plain
  * text has it there. Where the plain text has a blank line between two
- * paragraphs, chat keeps it as an empty paragraph. */
+ * paragraphs, or beside a table, chat keeps it as an empty paragraph. */
 function showsPlain(
   copy: Element,
   plain: string,
@@ -1216,7 +1216,7 @@ function showsPlain(
       paragraph &&
       mode === "chat" &&
       previous &&
-      /^(P|DIV)$/.test(previous.tagName) &&
+      /^(P|DIV|TABLE)$/.test(previous.tagName) &&
       /\n[ \t]*\n/.test(between)
     )
       blank.push(paragraph);
