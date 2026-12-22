@@ -345,8 +345,8 @@ if that desktop app is up and running.
   New messages briefly pop out beside their mark. This includes verified
   agent relays that arrive while you're at the bottom of an open thread.
   Short messages appear in full. Longer messages and those with attachments
-  show a two-line preview. Hover or focus the card or
-  mark to pause dismissal silently, click an item to open it, click the mark to
+  show a two-line preview. Hover or focus the card or mark to pause dismissal
+  silently, click an item to open it, click the mark to
   show its rows inline, or press Escape to dismiss it. Previews appear while
   Buzz is visible, even when another window has focus. Arrivals settle straight
   into their mark when you scroll up, hide the conversation, or load history.

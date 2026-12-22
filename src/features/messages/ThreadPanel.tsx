@@ -28,7 +28,6 @@ import { useWorkPlaces } from "../conversation/typing-presentation";
 import { RelayedRunPreview } from "./RelayedRunPreview";
 import { GutterMarkRun } from "./GutterMarkRun";
 import { useGutterArrivalPreview } from "./use-gutter-arrival-preview";
-import { useMessageDensity } from "../../shared/theme/message-density";
 import { useThreadTitlePresentation } from "./thread-title-preference";
 import { DayDivider } from "./MessageTimestamp";
 import { MessageLoading } from "./MessageLoading";
@@ -1500,14 +1499,13 @@ function ThreadMessages({
     () => new Set(foldedGutterRuns.flatMap((run) => run.ids)),
     [foldedGutterRuns],
   );
-  const density = useMessageDensity();
   const previewArrivals =
     titlePresentation === "gutter" &&
     !body &&
     (composerShown ?? active ?? true);
   // A background repair can add history to an already ready thread. Only
-  // live deliveries and local sends can start a preview. The folded runs
-  // still decide verification, grouping and which messages are visible.
+  // live deliveries and local sends can start a preview. Minimized plugin
+  // cards can share a mark with relays but keep their own presentation.
   const incomingRelays = useRef(new Set<string>());
   const sourceRoot = snapshot.root?.threadRootId ?? resolvedRoot;
   useLayoutEffect(() => {
@@ -1536,12 +1534,14 @@ function ThreadMessages({
     for (const reply of snapshot.replies) {
       if (
         !previousReplies.current.ids.has(reply.id) &&
+        isVerifiedRelay(reply) &&
+        !minimized.has(reply.id) &&
         (reply.delivery || incomingRelays.current.has(reply.id))
       )
         rows.push(reply);
     }
     return rows;
-  }, [previewArrivals, snapshot.root, snapshot.replies]);
+  }, [previewArrivals, snapshot.root, snapshot.replies, minimized]);
   // Relays hidden inside an unexpanded gutter mark start closed when that mark
   // is plain-clicked open later, while open relays leaving an expanded tray
   // (e.g. when their first nested reply arrives) stay expanded inline.
