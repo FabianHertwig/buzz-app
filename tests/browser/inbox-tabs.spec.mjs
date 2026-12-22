@@ -1,6 +1,6 @@
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
-import { open } from "./timeline.mjs";
+import { open, settle } from "./timeline.mjs";
 import { activate, activityRow, openPage } from "./navigation.mjs";
 
 test.use({
@@ -312,6 +312,9 @@ for (const variant of Object.keys(titles))
         element.scrollTop = element.scrollHeight;
       });
       await row.scrollIntoViewIfNeeded();
+      // Virtua's list ignores the pointer until its scroll goes idle.
+      await settle(page, scroller);
+      await expect(list).not.toHaveCSS("pointer-events", "none");
     }
     await row.getByRole("button", { name: /^Open / }).click();
     const channel = inbox.getByRole("button", { name: "#Beta", exact: true });

@@ -1,4 +1,5 @@
 diff --git a/lib/index.js b/lib/index.js
+index 107e6871c670d58f40ded2b03cac928983b64102..4baff71c3207868cfcb5fdbe565d9a64f05b1c31 100644
 --- a/lib/index.js
 +++ b/lib/index.js
 @@ -6,6 +6,13 @@ import { jsx as c } from "react/jsx-runtime";
@@ -72,12 +73,14 @@ diff --git a/lib/index.js b/lib/index.js
                  x && (o = d(o, x[0]), n = h(n, x[1]));
              }
              return [ o, d(n, l() - 1) ];
-@@ -54,30 +89,70 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -52,32 +87,72 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+         T: () => 0 !== v,
+         o: () => $,
          k: () => p,
 -        t: s,
+-        C: () => (S = w, w = 0, [ S, 2 === z ]),
 +        t: () => s() - held(),
 +        index: e => t(e - p + held()),
--        C: () => (S = w, w = 0, [ S, 2 === z ]),
 +        C: () => (corrections += w, S = w, w = 0, [ S, 2 === z ]),
 +        // Keep resizing rows anchored without interrupting a native wheel.
 +        W: e => {
@@ -96,10 +99,10 @@ diff --git a/lib/index.js b/lib/index.js
 +                    corrections = 0;
                      if (null != c && (p = c), n === m && 0 === z) break;
 -                    const e = n - m, t = g(e), o = S && t < g(S) + 1;
-+                    const e = n - m, t = g(e), o = e * correction > 0 && t < g(correction) + 1;
 -                    S = 0, o || 0 !== z || (v = e < 0 ? 2 : 1), a = !1, m = n, d = 4;
-+                    S = 0, o || adjusting || 0 !== z || (v = e < 0 ? 2 : 1), a = !1, m = n, d = 4;
 -                    const r = O();
++                    const e = n - m, t = g(e), o = e * correction > 0 && t < g(correction) + 1;
++                    S = 0, o || adjusting || 0 !== z || (v = e < 0 ? 2 : 1), a = !1, m = n, d = 4;
 +                    const hold = held(), r = O() + hold;
 +                    // Clamp shrinkage before rendering. Growth still anchors a swipe, but not Home.
 +                    if (hold && (r <= 0 || O() <= 0)) {
@@ -185,7 +188,19 @@ diff --git a/lib/index.js b/lib/index.js
              }
              d && (u = 1 + (2147483647 & u), R.forEach(e => {
                  e(d, f);
-@@ -415,26 +503,58 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -173,7 +261,10 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+             const n = t - e;
+             e = t, n >= 0 ? R(l, n, o) : l.splice(o ? 0 : n, -n), c(o ? 1 : i.length);
+         },
+-        I: () => s,
++        // Buffer around an estimate or sizes the caller supplied. Waiting for a
++        // viewport of new measurements can last until the reader scrolls, and
++        // the buffer then mounts and measures under that gesture.
++        I: () => s && !o,
+         A: () => [ l.slice(), n ]
+     };
+ }, k = e => "number" == typeof e ? e : e.length, C = (e, t) => "number" == typeof e ? t : e[t], M = (e, t, o = 0) => {
+@@ -415,26 +506,58 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          }
      };
  }, j = (e, t, o, n, r, s, l, i) => {
@@ -251,7 +266,7 @@ diff --git a/lib/index.js b/lib/index.js
          passive: !0
      }), o.addEventListener("touchstart", R, {
          passive: !0
-@@ -446,20 +566,46 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -446,20 +569,46 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          D: () => {
              m() !== e.O() ? I() : i && e.h(7, i());
          },
@@ -303,7 +318,7 @@ diff --git a/lib/index.js b/lib/index.js
              }
              return o;
          },
-@@ -488,7 +634,27 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -488,7 +637,27 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          }
      };
  }, G = (e, t, o) => {
@@ -332,7 +347,7 @@ diff --git a/lib/index.js b/lib/index.js
      const i = /* @__PURE__ */ new Map, c = /* @__PURE__ */ new WeakMap, f = J(s => {
          const l = [], f = [];
          for (const {target: a, contentRect: {width: u, height: d}} of s) if (a === n) (u || d) && (r.D(), 
-@@ -502,7 +668,13 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -502,7 +671,13 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
      });
      return {
          N(l, i = l.parentElement) {
@@ -347,7 +362,7 @@ diff --git a/lib/index.js b/lib/index.js
                  const e = o ? "overflowX" : "overflowY", t = i.style, n = t[e];
                  t[e] = "hidden", w(() => {
                      t[e] = n;
-@@ -510,7 +682,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -510,7 +685,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
              }), s[1](!0);
          },
          U() {
@@ -357,7 +372,7 @@ diff --git a/lib/index.js b/lib/index.js
          },
          Z: (e, t) => (i.set(e, t), f.J(e), () => {
              i.delete(e), f.j(e);
-@@ -612,7 +785,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
+@@ -612,7 +788,8 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          },
          N(c, a = c.parentElement) {
              f.J(r = a);
@@ -367,7 +382,7 @@ diff --git a/lib/index.js b/lib/index.js
                  const e = o ? "overflowX" : "overflowY", t = a.style, n = t[e];
                  t[e] = "hidden", w(() => {
                      t[e] = n;
-@@ -713,7 +887,7 @@
+@@ -713,7 +890,7 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
          get viewportSize() {
              return L.o();
          },
@@ -376,12 +391,10 @@ diff --git a/lib/index.js b/lib/index.js
          getItemOffset: L.i,
          getItemSize: A.m,
          scrollToIndex: H.ee,
-@@ -1267,5 +1441,4 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
-     });
+@@ -1268,4 +1445,3 @@ a), x = e => h(e.t(), e.o()), I = (e, t, o, n) => {
  });
  
--export { ce as VGrid, ne as VList, ue as VMasonry, oe as Virtualizer, he as WindowMasonry, re as WindowVirtualizer };
--//# sourceMappingURL=index.js.map
+ export { ce as VGrid, ne as VList, ue as VMasonry, oe as Virtualizer, he as WindowMasonry, re as WindowVirtualizer };
 \ No newline at end of file
-+export { ce as VGrid, ne as VList, ue as VMasonry, oe as Virtualizer, he as WindowMasonry, re as WindowVirtualizer };
+-//# sourceMappingURL=index.js.map
 \ No newline at end of file
