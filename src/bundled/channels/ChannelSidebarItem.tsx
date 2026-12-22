@@ -285,6 +285,11 @@ function ChannelSidebarItemCore({
     channel.channelType === "dm" && dmAgents
       ? `${channel.name}, with agents ${dmAgents}`
       : undefined;
+  // Working takes the clock's place.
+  const temporaryMarker = channel.ttlSeconds !== undefined &&
+    agents.length === 0 && (
+      <TemporaryMarker session={session} channel={channel} focusHint={!tiled} />
+    );
   const plainRow = (
     <ChannelSidebarRow
       channel={channel}
@@ -401,7 +406,17 @@ function ChannelSidebarItemCore({
       }
       badge={
         <>
-          <span className={styles.indicatorStack} data-channel-indicators="">
+          <span
+            className={tiled ? styles.indicatorStack : styles.indicatorRow}
+            data-channel-indicators=""
+          >
+            <WorkingAgentsBadge
+              agents={agents}
+              profiles={agentProfiles}
+              channelName={channel.name}
+              waiting={waiting}
+            />
+            {!tiled && temporaryMarker}
             <span className={styles.indicatorLayer}>
               {solo ? (
                 // Solo is bold in a list. A tile has no text to bold, so it
@@ -427,20 +442,8 @@ function ChannelSidebarItemCore({
                 />
               )}
             </span>
-            <WorkingAgentsBadge
-              agents={agents}
-              profiles={agentProfiles}
-              channelName={channel.name}
-              waiting={waiting}
-            />
           </span>
-          {channel.ttlSeconds !== undefined && agents.length === 0 && (
-            <TemporaryMarker
-              session={session}
-              channel={channel}
-              focusHint={!tiled}
-            />
-          )}
+          {tiled && temporaryMarker}
         </>
       }
       wrapSelect={(trigger) => {
