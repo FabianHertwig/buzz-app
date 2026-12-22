@@ -124,13 +124,15 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
 
 test.describe("in Solo", () => {
   const agent = "Juniper of the Long Meadows";
+  const workspace = "Community garden spring planning";
   test.use({
     channelLifecycle: true,
     newChatCreation: true,
     soloAgentNames: [agent],
+    savedSidebar: [{ id: "garden", name: workspace, order: 1 }],
   });
 
-  test("a long agent name shortens to keep Send inside", async ({
+  test("a long agent name shortens to keep Send inside, and tools come back when the workspace takes less room", async ({
     page,
     app,
   }) => {
@@ -165,5 +167,17 @@ test.describe("in Solo", () => {
       };
       expect(await mid(more)).toBe(await mid(pill));
     }
+
+    await width(900);
+    await button("Add workspace").click();
+    await page.getByRole("menuitemradio", { name: workspace }).click();
+    await expect(button(`Workspace: ${workspace}`)).toBeVisible();
+    await expect(page.getByRole("menu")).toHaveCount(0);
+    await width(560);
+    await more.click();
+    await page.getByRole("menuitem", { name: /^Workspace/ }).click();
+    await page.getByRole("menuitemradio", { name: "No workspace" }).click();
+    await expect(button("Add workspace")).toBeVisible();
+    await expect(more).toHaveCount(0);
   });
 });

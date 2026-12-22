@@ -19,6 +19,8 @@ type Bar = {
   /** What each control's width is read short by, as when part of what it
    * draws isn't measured. */
   misread?: Record<string, number>;
+  /** What a control's menu row says it shows. */
+  shows?: Record<string, string>;
   /** The text scale, as the row's font size. */
   scale?: number;
 };
@@ -67,6 +69,9 @@ function read(toolbar: Bar, state: FoldState, available: number) {
     live,
     ...(folded ? { more: toolbar.more } : {}),
     ...(empty.length ? { empty } : {}),
+    shows: Object.fromEntries(
+      Object.entries(toolbar.shows ?? {}).filter(([id]) => hidden.has(id)),
+    ),
     ...(toolbar.scale !== undefined ? { scale: toolbar.scale } : {}),
   };
 }
@@ -353,4 +358,28 @@ it("starts over when the text scale changes, so nothing stays hidden with room f
   // Back to normal text at the same width: everything fits again.
   state = settle(state, full, scaled(1)).state;
   expect(state.hidden).toEqual([]);
+});
+
+it("reads a folded control again once what it shows changes, whatever the width", () => {
+  for (let available = 80; available <= full; available += 1) {
+    const toolbar = bar();
+    toolbar.controls.workspace = 160;
+    toolbar.shows = { workspace: "Community garden" };
+    const before = settle(
+      settle(unfolded, available, toolbar).state,
+      available,
+      toolbar,
+    );
+    // The same controls, now with the short one, as if it had always been so.
+    const after = bar();
+    after.shows = { workspace: "" };
+    const now = settle(before.state, available, after);
+    expect(now.state.hidden).toEqual(
+      settle(unfolded, available, after).state.hidden,
+    );
+    expect(now.reads).toBeLessThan(8);
+    // And the other way, where the guess is wrong and it goes back.
+    const back = settle(now.state, available, toolbar);
+    expect(back.state.hidden).toEqual(before.state.hidden);
+  }
 });

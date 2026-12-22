@@ -125,6 +125,8 @@ export function WorkspaceControl({
         <MenuSubmenuTrigger
           label="Workspace"
           disabled={disabled || loading || busy}
+          // On the row its width follows this name.
+          data-fold-shows={project?.name ?? ""}
         >
           <MenuIcon>
             <Cube3dSphereIcon size={16} />

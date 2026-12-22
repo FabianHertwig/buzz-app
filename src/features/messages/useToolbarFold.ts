@@ -20,7 +20,13 @@ export type FoldState = Readonly<{
   widths: Readonly<Record<string, number>>;
   more?: number | undefined;
   expect?:
-    | Readonly<{ id: string; natural: number; taken: boolean }>
+    | Readonly<{
+        id: string;
+        natural: number;
+        taken: boolean;
+        /** Controls that came back with it, their width not known yet. */
+        guessed: readonly string[];
+      }>
     | undefined;
   /** The fold before the last change, at this width, so a wrong guess
    * settles instead of going back and forth, and what the row held at the
@@ -39,6 +45,9 @@ export type FoldState = Readonly<{
    * stay on the row until the width or what can fold changes, rather than
    * fold and come back on every read. */
   stuck?: Readonly<{ at: string; ids: readonly string[] }> | undefined;
+  /** What each control in the menu showed when its row there was last read,
+   * for one whose row says. */
+  shows?: Readonly<Record<string, string>> | undefined;
   /** The text scale the widths were learned at. */
   scale?: number | undefined;
 }>;
@@ -55,6 +64,9 @@ export type FoldRead = Readonly<{
   more?: number | undefined;
   /** Controls in the menu whose row there draws nothing. */
   empty?: readonly string[] | undefined;
+  /** What a control in the menu would show on the row, for one whose width
+   * there follows it: a change makes the width it left with wrong. */
+  shows?: Readonly<Record<string, string>> | undefined;
   /** The row's text scale, such as its font size: every width learned at
    * another scale is wrong. */
   scale?: number | undefined;
@@ -75,7 +87,8 @@ const same = (a: readonly string[], b: readonly string[]) =>
  * has left. A new text scale starts over, unfolded.
  *
  * Controls on the row are read live; one in the menu frees what it did when it
- * last showed. A step's width is learned from the read after it is taken. A
+ * last showed, or nothing once what it shows has changed, so it comes back to
+ * be read as soon as the rest fits. A step's width is learned from the read after it is taken. A
  * guess that turns out wrong settles at the next read, and never flips back
  * at the same width, so the answer is stable within a few reads, all before
  * a frame paints. Sub-pixel widths round, so a pixel of slack.
@@ -97,11 +110,24 @@ export function solveFold(
   const scale = read.scale ?? state.scale;
   const widths: Record<string, number> = { ...state.widths, ...read.live };
   if (state.expect) {
-    const { id, natural: expected, taken } = state.expect;
+    const { id, taken, guessed } = state.expect;
+    const expected = guessed.reduce(
+      (sum, control) => sum + (read.live[control] ?? 0),
+      state.expect.natural,
+    );
     widths[id] = Math.max(0, taken ? expected - natural : natural - expected);
   }
   const more = read.more ?? state.more;
   const hidden = new Set(state.hidden);
+  const shows: Record<string, string> = {};
+  let changedShows = false;
+  for (const [id, now] of Object.entries(read.shows ?? {})) {
+    if (!hidden.has(id)) continue;
+    const before = state.shows?.[id];
+    if (before !== undefined && before !== now) delete widths[id];
+    changedShows ||= before !== now;
+    shows[id] = now;
+  }
   const at = `${available}|${slots.map((slot) => slot.id).join(",")}`;
   const stuck = new Set([
     ...(state.stuck?.at === at ? state.stuck.ids : []),
@@ -129,8 +155,14 @@ export function solveFold(
   const menu = pair.length === 2 ? (more ?? 0) : 0;
   const freed = (group: readonly string[]) =>
     group.reduce((sum, id) => sum + (widths[id] ?? 0), 0);
+  // A control in the menu can lack one only while it's hidden, which the row
+  // as it reads already leaves out.
   const known = (group: readonly string[]) =>
-    group.every((id) => widths[id] !== undefined);
+    group.every(
+      (id) =>
+        widths[id] !== undefined ||
+        (kinds.get(id) === "control" && hidden.has(id)),
+    );
   let current = 0;
   while (
     current < groups.length &&
@@ -199,6 +231,9 @@ export function solveFold(
           id: step,
           natural: cost(target) + (taken ? 1 : -1) * (widths[step] ?? 0),
           taken,
+          guessed: taken
+            ? []
+            : between.flat().filter((id) => widths[id] === undefined),
         };
   const changed = !same(next, state.hidden);
   // Only once every slot has folded and each width is known; the row is
@@ -213,6 +248,7 @@ export function solveFold(
   const learned =
     !!state.expect ||
     settling ||
+    changedShows ||
     more !== state.more ||
     Object.keys(read.live).some((id) => state.widths[id] !== read.live[id]);
   const stuckIds = [...stuck];
@@ -243,6 +279,7 @@ export function solveFold(
     ...(stuckIds.length && {
       stuck: sameStuck && state.stuck ? state.stuck : { at, ids: stuckIds },
     }),
+    ...(Object.keys(shows).length && { shows }),
     ...(scale !== undefined && { scale }),
   };
 }
@@ -301,6 +338,9 @@ function withGap(element: Element, width: number) {
  * `data-fold-hold`, as open formatting does, so folding never closes a picker,
  * menu or mode someone is using; it settles once that ends.
  *
+ * A control whose width on the row follows what it shows says so on its menu
+ * row, as `data-fold-shows`; when that changes, its last width is forgotten.
+ *
  * When the control holding focus leaves with a change, `refocus` is told what
  * is hidden, so focus lands somewhere instead of on the page.
  */
@@ -350,12 +390,18 @@ export function useToolbarFold(
     for (const slot of current.slots)
       if (slot.kind === "control" && !hidden.has(slot.id))
         live[slot.id] = found.get(slot.id) ?? 0;
-    // A control in the menu whose row there draws nothing.
+    // A control in the menu whose row there draws nothing, or says what the
+    // control shows.
     const empty: string[] = [];
+    const shows: Record<string, string> = {};
     for (const row of current.menu?.querySelectorAll("[data-fold-row]") ?? []) {
       const id = row.getAttribute("data-fold-row");
       if (id && hidden.has(id) && !row.querySelector('[role^="menuitem"]'))
         empty.push(id);
+      const says = row
+        .querySelector("[data-fold-shows]")
+        ?.getAttribute("data-fold-shows");
+      if (id && says != null) shows[id] = says;
     }
     const next = solveFold(before, current.slots, {
       natural,
@@ -363,6 +409,7 @@ export function useToolbarFold(
       live,
       ...(more ? { more } : {}),
       ...(empty.length ? { empty } : {}),
+      shows,
       scale: Number.parseFloat(getComputedStyle(element).fontSize) || 1,
     });
     if (next === before) return;
@@ -422,12 +469,18 @@ export function useToolbarFold(
       mutations.disconnect();
     };
   }, [row]);
-  // A menu row can stop drawing (a tool that finds it has nothing to offer),
+  // A menu row can stop drawing (a tool that finds it has nothing to offer)
+  // or say it shows something else,
   // or draw nothing already when the menu mounts after the row has read.
   useLayoutEffect(() => {
     if (!menu) return;
     const rows = new MutationObserver(() => measure.current(true));
-    rows.observe(menu, { subtree: true, childList: true });
+    rows.observe(menu, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["data-fold-shows"],
+    });
     measure.current(false);
     return () => rows.disconnect();
   }, [menu]);
