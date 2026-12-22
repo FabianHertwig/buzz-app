@@ -3056,7 +3056,37 @@ describe("channels in To", () => {
     const call = t.messages.send.mock.calls[0] ?? [];
     expect(call[0]).toBe("general");
     expect(call[2]).toEqual([first.pubkey, third.pubkey]);
-    // A DM splits off people outside it; a channel only names silent ones.
+    expect(call[5]).toEqual([second.pubkey]);
+  });
+
+  it("only names someone tagged in a saved channel draft who has left the channel", async () => {
+    const t = withChannels();
+    const [first, second] = people;
+    if (!first || !second) throw new Error("No people");
+    t.channels.channels = t.channels.channels.map((item) =>
+      item.id === "general"
+        ? { ...item, members: ["f".repeat(64), first.pubkey] }
+        : item,
+    );
+    const text = "@Person 1 meet @Person 2";
+    writeView(scope, "direct-message:channel-draft:general", {
+      text,
+      recipients: [
+        { pubkey: first.pubkey, name: first.name, start: 0, end: 9 },
+        { pubkey: second.pubkey, name: second.name, start: 15, end: 24 },
+      ],
+    });
+    t.mount();
+    await ready();
+    await t.user.type(recipient(), "#gen");
+    await t.user.click(await channelOption("general"));
+    await waitFor(() =>
+      expect(screen.getByRole("textbox")).toHaveTextContent(text),
+    );
+    await t.user.click(send());
+    await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+    const call = t.messages.send.mock.calls[0] ?? [];
+    expect(call[2]).toEqual([first.pubkey]);
     expect(call[5]).toEqual([second.pubkey]);
   });
 

@@ -809,10 +809,16 @@ export function NewMessage({
       }
       if (!current) {
         validateAgents();
-        // A DM's members: anyone named outside them is a reference, as in a
-        // DM. Everyone tagged in a channel message is mentioned.
+        // Anyone named outside the destination is a reference, not a mention:
+        // someone tagged in a saved draft may have left the channel since.
+        // Unknown channel members stay mentions, which delivery checks.
+        const channelMembers =
+          channel &&
+          session.channels
+            .list()
+            .channels.find((item) => item.id === channel.id)?.members;
         const members = channel
-          ? undefined
+          ? channelMembers && new Set(channelMembers)
           : new Set([
               session.viewer,
               ...recipients.map((person) => person.pubkey),
