@@ -10,9 +10,12 @@ import { localTimeLabel, profileTimeZone } from "./local-time";
 export function ProfileLocalTime({
   timeZone,
   className,
+  inlineDetails = false,
 }: {
   timeZone: string | undefined;
   className: string;
+  /** Full profile row: clock and relative offset, without a repeated zone. */
+  inlineDetails?: boolean;
 }) {
   const { localTimeDetails } = useClockPreference();
   const zone = profileTimeZone(timeZone);
@@ -43,9 +46,21 @@ export function ProfileLocalTime({
     zone,
     now,
     new Intl.DateTimeFormat().resolvedOptions().timeZone,
-    { hourCycle: clockHourCycle(), difference: localTimeDetails },
+    {
+      hourCycle: clockHourCycle(),
+      difference: localTimeDetails,
+    },
   );
   if (!label) return null;
+  if (inlineDetails) {
+    const [clock, offset] = label.split(" local time");
+    return (
+      <span className={className}>
+        {clock}
+        {offset && <span className="text-secondary">{offset}</span>}
+      </span>
+    );
+  }
   return (
     <>
       <p className={className}>{label}</p>

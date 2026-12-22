@@ -22,7 +22,7 @@ import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { DiscoveryState } from "../relay/discovery";
 import { keypair, metadata, roster, signed } from "../relay/testing";
 import { huddleDescription } from "../huddle/lifecycle";
-import { createRelaySession } from "../relay/session";
+import { createRelaySession, type RelaySession } from "../relay/session";
 import { createChannelLifecycle } from "../relay/channel-lifecycle";
 import { createIdentityArchives } from "../relay/identity-archives";
 import { ReadError } from "../relay/errors";
@@ -952,7 +952,7 @@ it("reads DM visibility after a confirmed open that a pending read predates", as
     lifecycle.dispose();
   }
 });
-it("keeps visibility recovery quiet, then offers the existing retry after exhaustion", async () => {
+it("keeps a transient visibility exhaustion quiet for session recovery", async () => {
   vi.useFakeTimers();
   const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
   const { f, read, lifecycle } = visibilityFixture();
@@ -960,34 +960,44 @@ it("keeps visibility recovery quiet, then offers the existing retry after exhaus
     render(f.view("alpha"));
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(read).toHaveBeenCalledOnce();
-    expect(
-      screen.queryByText("Hidden conversations could not be refreshed."),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Retry hidden conversations" }),
-    ).not.toBeInTheDocument();
     f.commit();
     await act(() => vi.advanceTimersByTimeAsync(1000));
     f.commit();
     await act(() => vi.advanceTimersByTimeAsync(4250));
     expect(read).toHaveBeenCalledTimes(4);
-    expect(
-      screen.getByText("Hidden conversations could not be refreshed."),
-    ).toBeVisible();
-    read.mockResolvedValue([]);
-    fireEvent.click(
-      screen.getByRole("button", { name: "Retry hidden conversations" }),
-    );
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(read).toHaveBeenCalledTimes(5);
+    expect(lifecycle.capability.snapshot()).toMatchObject({
+      status: "error",
+      transient: true,
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Retry hidden conversations" }),
     ).not.toBeInTheDocument();
+    expect(document.querySelector('[data-channel-id="alpha"]')).not.toBeNull();
   } finally {
     cleanup();
     lifecycle.dispose();
     random.mockRestore();
     vi.useRealTimers();
+  }
+});
+it("announces a visibility failure recovery cannot fix without a sidebar retry", async () => {
+  const { f, read, lifecycle } = visibilityFixture();
+  read.mockRejectedValue(new ReadError("denied", "denied", 403));
+  try {
+    render(f.view("alpha"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Hidden conversations could not be refreshed.",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Retry hidden conversations" }),
+    ).not.toBeInTheDocument();
+    read.mockResolvedValue([]);
+    await act(() => lifecycle.capability.refreshVisibility());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  } finally {
+    cleanup();
+    lifecycle.dispose();
   }
 });
 
@@ -1079,6 +1089,47 @@ it("cancels visibility retries on sidebar unmount and session changes", async ()
     lifecycle.dispose();
     vi.useRealTimers();
   }
+});
+
+it("while the relay's mutes decide, the row menu follows the relay and Mute reaches it though preferences already show it", async () => {
+  // Muted in synced preferences, unmuted on the relay (from another device).
+  const write = vi.fn(async () => ["alpha"]);
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: ["alpha"],
+    }),
+    available: true,
+    writeMute: write,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const mute = vi.fn(async () => "applied" as const);
+  const relayMutes: readonly string[] = [];
+  const relayActivity = {
+    mode: "on",
+    carried: true,
+    snapshot: () => {
+      throw new Error("unused");
+    },
+    subscribe: () => () => {},
+    muted: () => relayMutes,
+    subscribeMuted: () => () => {},
+    mute,
+  } satisfies NonNullable<RelaySession["relayActivity"]>;
+  h.connection({ ...h.snapshot, session: { ...h.session, relayActivity } });
+  const user = userEvent.setup();
+  render(h.view("alpha"));
+  fireEvent.keyDown(await screen.findByRole("button", { name: "alpha" }), {
+    key: "ContextMenu",
+  });
+  await user.click(await screen.findByRole("menuitem", { name: "Mute" }));
+  await waitFor(() =>
+    expect(mute).toHaveBeenCalledExactlyOnceWith("alpha", true),
+  );
+  preferences.dispose();
 });
 
 it.each(["Retry", "Dismiss"] as const)(

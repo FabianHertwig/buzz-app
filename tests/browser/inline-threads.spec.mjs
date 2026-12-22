@@ -281,8 +281,60 @@ test.describe("Inline", () => {
     const [root] = roots(app);
     await clickRow(page, viewThread(page, root));
     await expect(sheet(page)).toBeVisible();
-    details(app, "Nested findings", root);
-    await expandsInPlace(page, sheet(page), "Nested findings", 1);
+    const findings = details(app, "Nested findings", root);
+    const following = app.append(
+      "primary",
+      "alpha",
+      "Reply below findings",
+      true,
+      false,
+      root.id,
+    );
+    const findingsRow = sheet(page).locator(
+      `[data-message-id="${findings.id}"]`,
+    );
+    const followingRow = sheet(page).locator(
+      `[data-message-id="${following.id}"]`,
+    );
+    await expect(followingRow).toBeVisible();
+    const whole = () =>
+      findingsRow
+        .getByText(filler.trim())
+        .evaluate(
+          (element) => element.scrollHeight <= element.clientHeight + 1,
+        );
+    const rowGap = () =>
+      sheet(page).evaluate(
+        (scope, [firstId, secondId]) => {
+          const first = scope.querySelector(`[data-message-id="${firstId}"]`);
+          const second = scope.querySelector(`[data-message-id="${secondId}"]`);
+          if (!first || !second) return Number.NEGATIVE_INFINITY;
+          return (
+            second.getBoundingClientRect().top -
+            first.getBoundingClientRect().bottom
+          );
+        },
+        [findings.id, following.id],
+      );
+    await expect.poll(whole).toBe(false);
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
+    await findingsRow
+      .getByRole("button", { name: "Show more", exact: true })
+      .click();
+    const less = findingsRow.getByRole("button", {
+      name: "Show less",
+      exact: true,
+    });
+    await expect(less).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(whole).toBe(true);
+    await expect(detailsSheet(page)).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(1);
+    // Expanding inside a content-sized inline sheet must reposition following
+    // rows immediately without overlapping them or looping ResizeObserver.
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
+    await less.click();
+    await expect.poll(whole).toBe(false);
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
     await expect(reply(sheet(page))).toBeVisible();
     // Opening long details at the latest reply keeps their start in view,
     // rather than following the latest reply past it.
@@ -301,6 +353,11 @@ test.describe("Inline", () => {
     await page.mouse.move(0, 0);
     await showMore(sheet(page), "Long findings").click();
     await expect(sheet(page).getByText("Long findings")).toBeInViewport();
+    expect(
+      app.report.errors.filter((message) =>
+        /ResizeObserver loop/i.test(message),
+      ),
+    ).toEqual([]);
     await page.goBack();
     await expect(sheet(page)).toHaveCount(0);
   });

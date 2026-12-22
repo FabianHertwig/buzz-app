@@ -51,6 +51,7 @@ import type {
   LinkPreviewSettings,
   GutterMark,
   MessageRenderer,
+  MinimizationPolicy,
   IdentityMark,
   DetailsPolicy,
   ThreadBroadcastPolicy,
@@ -115,6 +116,9 @@ export type Conversation = {
   registerAttachment(renderer: AttachmentRenderer): void;
   messages: ContributionReader<MessageRenderer>;
   registerMessage(renderer: MessageRenderer): void;
+  readonly minimizedMessages?: true;
+  minimizationPolicies?: ContributionReader<MinimizationPolicy>;
+  registerMinimizationPolicy?(policy: MinimizationPolicy): void;
   gutterMarks?: ContributionReader<GutterMark>;
   /** Optional on older hosts: plugins feature-detect before registering. */
   registerGutterMark?(mark: GutterMark): void;
@@ -171,6 +175,8 @@ export type Conversation = {
   composerDefaults: ContributionReader<ComposerDefault>;
   /** Names who a top-level composer starts addressed to; see `ComposerDefault`. */
   registerComposerDefault(value: ComposerDefault): void;
+  /** Composer defaults accept explicit sets and the latest-message source. */
+  readonly composerRecipientSets?: true;
   /** Publishes a message a send gate kept, as the same event the composer
    * would have sent, and resolves to its event id. It doesn't repeat the
    * composer's checks. Rejects when the session can't send it. */
@@ -311,6 +317,9 @@ export class ConversationService extends Service implements Conversation {
   // no field holds the full list.
   declare readonly messages: ContributionReader<MessageRenderer>;
   private readonly messageEntries;
+  readonly minimizedMessages = true as const;
+  readonly minimizationPolicies;
+  private readonly minimizationPolicyEntries;
   readonly gutterMarks;
   private readonly gutterMarkEntries;
   readonly tools;
@@ -342,6 +351,7 @@ export class ConversationService extends Service implements Conversation {
   readonly threadBroadcastPolicies;
   private readonly threadBroadcastPolicyEntries;
   readonly composerDefaults;
+  readonly composerRecipientSets = true as const;
   private readonly composerDefaultEntries;
   private readonly tabEntries;
   private readonly workspaceEntries;
@@ -391,6 +401,12 @@ export class ConversationService extends Service implements Conversation {
         return owner && isBundledOwner(owner) ? allMessages : pluginMessages;
       },
     });
+    const policies = createContributions<MinimizationPolicy>(ctx);
+    this.minimizationPolicyEntries = policies;
+    this.minimizationPolicies = {
+      snapshot: policies.snapshot,
+      subscribe: policies.subscribe,
+    };
     const gutterMarks = createContributions<GutterMark>(ctx);
     this.gutterMarkEntries = gutterMarks;
     this.gutterMarks = {
@@ -719,7 +735,34 @@ export class ConversationService extends Service implements Conversation {
       typeof value.ownsSurface !== "boolean"
     )
       throw new Error("A message renderer's ownsSurface must be a boolean");
+    const { minimized } = value;
+    if (
+      minimized !== undefined &&
+      (!minimized ||
+        typeof minimized !== "object" ||
+        (minimized.badge !== undefined && !gutterComponent(minimized.badge)) ||
+        [
+          minimized.eligible,
+          minimized.title,
+          minimized.open,
+          minimized.subscribe,
+        ].some((field) => field !== undefined && typeof field !== "function"))
+    )
+      throw new Error("Invalid minimized message presentation");
     this.messageEntries.register(this.ctx, value);
+  }
+  registerMinimizationPolicy(value: MinimizationPolicy) {
+    if (
+      !value ||
+      typeof value.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.keepExpanded !== "function" ||
+      typeof value.subscribe !== "function"
+    )
+      throw new Error(
+        "A minimization policy needs an id, keepExpanded and subscribe functions",
+      );
+    this.minimizationPolicyEntries.register(this.ctx, value);
   }
   registerGutterMark(value: GutterMark) {
     if (

@@ -5,6 +5,8 @@ import {
   useId,
   useLayoutEffect,
   useMemo,
+  useRef,
+  useState,
 } from "react";
 import {
   ConversationTimeline,
@@ -26,7 +28,10 @@ import { useChannelWindow, useRowProfiles } from "../../features/relay/react";
 import { useRecoveryOwns } from "../../features/relay/RecoveryNotice";
 import { headRecovering } from "../../features/relay/live-recovery";
 import { clientMetrics } from "../../features/developer/client-metrics";
-import { MessageLoading } from "../../features/messages/MessageLoading";
+import {
+  MessageLoading,
+  timelineLoadingAt,
+} from "../../features/messages/MessageLoading";
 import { Button } from "../../shared/design-system/ui/Button";
 import styles from "./Channels.module.css";
 
@@ -77,6 +82,27 @@ export const ChannelBody = memo(function ChannelBody({
   // ChannelWorkspace already keys this lifetime by viewer/scope/generation.
   const continuityKey = useId();
   const window = useChannelWindow(queries.channels, channelId);
+  const waiting = holding || (window.status !== "ready" && !window.rows.length);
+  // A cached session without saved rows waits for the connection before
+  // it can even start the head read.
+  const headLoadingAt = useRef<number>(undefined);
+  const [loadingShown, setLoadingShown] = useState(false);
+  const reading =
+    waiting &&
+    (window.status === "idle" ||
+      window.status === "loading" ||
+      window.loadingOlder ||
+      window.refreshing);
+  const loadingAt = reading
+    ? timelineLoadingAt(
+        queries.channels.windowLatencyMs?.(),
+        headLoadingAt.current,
+      )
+    : headLoadingAt.current;
+  useLayoutEffect(() => {
+    headLoadingAt.current = waiting ? loadingAt : undefined;
+    if (!waiting) setLoadingShown(false);
+  }, [waiting, loadingAt]);
   useLayoutEffect(() => {
     clientMetrics.channelMounted(channelId);
     return () => clientMetrics.channelUnmounted(channelId);
@@ -98,7 +124,7 @@ export const ChannelBody = memo(function ChannelBody({
         channelId,
         () =>
           !!document.querySelector(
-            `[data-channel-timeline="${CSS.escape(channelId)}"] [data-message-id]`,
+            `[data-channel-timeline="${CSS.escape(channelId)}"]:not([inert]) [data-message-id]`,
           ),
       );
     else if (settled) clientMetrics.channelEmpty(channelId);
@@ -146,18 +172,23 @@ export const ChannelBody = memo(function ChannelBody({
       </>
     );
   if (failure) return failure;
-  if (holding || (window.status !== "ready" && !window.rows.length))
+  if (waiting)
     return (
       <div
         className={`${styles.empty} ${styles.timelinePlaceholder} ${styles.timelineLoading}`}
+        aria-busy="true"
         data-buzz-launch-pending={!cached ? "required" : undefined}
       >
-        <MessageLoading />
+        {(reading || loadingShown) && loadingAt !== undefined && (
+          <MessageLoading timelineAt={loadingAt} onShown={setLoadingShown} />
+        )}
       </div>
     );
   return (
     <ConversationTimeline
       continuityKey={continuityKey}
+      loadingAt={loadingAt}
+      loadingShown={loadingShown}
       intro={intro}
       trailing={trailing}
       latestRequest={latestRequest}

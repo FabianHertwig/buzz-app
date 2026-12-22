@@ -296,6 +296,14 @@ it("accepts a boolean ownsSurface on a message renderer and rejects anything els
     inject: ["conversation"],
     apply(ctx) {
       const base = { title: "Card", matches: () => true, component: Component };
+      for (const minimized of [null, { badge: 1 }, { title: "Card" }])
+        expect(() =>
+          ctx.conversation.registerMessage({
+            ...base,
+            id: "bad",
+            minimized,
+          } as never),
+        ).toThrow("minimized");
       for (const ownsSurface of ["true", 1, null, {}])
         expect(() =>
           ctx.conversation.registerMessage({
@@ -606,10 +614,30 @@ it("registers a details policy and withdraws it with its plugin", async () => {
   );
 });
 
-it("registers a thread broadcast policy and withdraws it with its plugin", async () => {
+it("withdraws minimization and thread broadcast policies with their plugin", async () => {
   const h = harness({
     inject: ["conversation"],
     apply(ctx) {
+      expect(ctx.conversation.minimizedMessages).toBe(true);
+      for (const invalid of [
+        { id: undefined },
+        { subscribe: null },
+        { keepExpanded: true },
+      ])
+        expect(() =>
+          ctx.conversation.registerMinimizationPolicy?.({
+            id: "invalid",
+            keepExpanded: () => false,
+            subscribe: () => () => {},
+            ...invalid,
+          } as never),
+        ).toThrow("minimization");
+      ctx.conversation.registerMinimizationPolicy?.({
+        id: "mentions",
+        keepExpanded: ({ message, viewer }) =>
+          !!viewer && message.mentions.includes(viewer),
+        subscribe: () => () => {},
+      });
       ctx.conversation.registerThreadBroadcastPolicy?.({
         id: "private-replies",
         hide: ({ hasOtherHuman }) => !hasOtherHuman,
@@ -621,10 +649,12 @@ it("registers a thread broadcast policy and withdraws it with its plugin", async
   await vi.waitFor(() =>
     expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(1),
   );
+  expect(h.service.minimizationPolicies.snapshot()).toHaveLength(1);
   h.runtime.reconcile([]);
   await vi.waitFor(() =>
     expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(0),
   );
+  expect(h.service.minimizationPolicies.snapshot()).toHaveLength(0);
 });
 
 it("registers a composer default and withdraws it with its plugin", async () => {

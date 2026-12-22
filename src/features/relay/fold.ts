@@ -8,6 +8,7 @@ import { relayedFromClaim, relayNotice } from "./relayed-from";
 import { threadTitleSource } from "./thread-title";
 import { pluginRequestId } from "./plugin-request";
 import { emojiTags } from "./emoji";
+import { readTeamMentions } from "./team-mentions";
 import { objectBody } from "./body";
 import { huddleRoom } from "../huddle/lifecycle";
 import { newer } from "./events";
@@ -583,6 +584,7 @@ export function foldMessages(
     const audience = messageAudience(event);
     const relayed = relayedFromClaim(event);
     const thread = threadReference(event);
+    const teams = readTeamMentions(event.tags);
     rows.push(
       Object.freeze({
         id: event.id,
@@ -721,6 +723,7 @@ export function foldMessages(
             ),
           ),
         ]),
+        ...(teams.length ? { teamMentions: freezeArray(teams) } : {}),
         ...(attachmentEvent !== event
           ? { attachmentSourceId: attachmentEvent.id }
           : {}),

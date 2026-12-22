@@ -1241,8 +1241,8 @@ export class GooseRuntime {
               };
             },
           };
-          // A running turn at the same route, thread and trigger takes it as
-          // a steer, unless a message before it waits for a turn of its own.
+          // A running turn at the same route and thread takes it as a steer,
+          // unless a message before it waits for a turn of its own.
           const steerer = entry.steerers.get(key);
           const steered =
             steerer?.mark === steerMark(gateway.route.revision, gateway.turn) &&
@@ -2512,9 +2512,10 @@ type Steerer = Readonly<{
   ): Promise<Readonly<{ settled: Promise<Settled> }> | undefined>;
 }>;
 /** A steered message runs under the turn's frozen headers, which name the
- * turn's route, first message and trigger: another needs its own turn. */
+ * turn's first message and trigger, as Codex's do: another route or thread
+ * needs its own turn. */
 const steerMark = (revision: number, turn: TurnContext) =>
-  JSON.stringify([revision, turn.channel_id, turn.thread_id, turn.trigger]);
+  JSON.stringify([revision, turn.channel_id, turn.thread_id]);
 
 const COMMUNITY_FORWARDING_UNSUPPORTED =
   "Goose cannot use the agent gateway with Community session scope. Choose Thread or Channel scope.";

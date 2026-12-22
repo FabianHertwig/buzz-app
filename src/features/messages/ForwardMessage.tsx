@@ -58,10 +58,12 @@ import type { RelaySession } from "../relay/session";
 import styles from "./ForwardMessage.module.css";
 import { MessageComposer } from "./MessageComposer";
 import { composerMarkdown } from "./composer-markdown";
+import { signMessageTokens } from "./message-tokens";
 import { ComposerScopeProvider } from "./composer-overlay";
 import { DraftMentionRoster } from "./draft-mention-roster";
 import { reserveDirectMessageMentions } from "./mention-admission";
 import {
+  draftTeams,
   hostComposerProvenance,
   mentionDraft,
   type MentionDraft,
@@ -670,33 +672,39 @@ function ForwardMessageDialog({
         if (!forwardRow)
           throw new Error("Couldn’t load this message. Try again.");
         sent = saved ?? {
-          id: session.messages.forward(
-            channelId,
-            forwardRow,
-            authorName,
-            note,
-            {
-              key: recoveryKey,
-              value: JSON.stringify({
-                source: {
-                  channelId: source.channelId,
-                  forward: source.forward,
-                },
-                people: people.map(recipientView),
-                // The picker's summary carries the roster, which can exceed
-                // the outbox's recovery budget in large channels.
-                channel: channel && {
-                  id: channel.id,
-                  name: channel.name,
-                  private: channel.private,
-                  ...(channel.kind ? { kind: channel.kind } : {}),
-                },
+          // A team chip in the note tags its team, as the composer's do.
+          id: signMessageTokens(
+            [],
+            () =>
+              session.messages.forward(
+                channelId,
+                forwardRow,
+                authorName,
                 note,
-              }),
-            },
-            tagged.length || references.length
-              ? { mentions, references }
-              : undefined,
+                {
+                  key: recoveryKey,
+                  value: JSON.stringify({
+                    source: {
+                      channelId: source.channelId,
+                      forward: source.forward,
+                    },
+                    people: people.map(recipientView),
+                    // The picker's summary carries the roster, which can exceed
+                    // the outbox's recovery budget in large channels.
+                    channel: channel && {
+                      id: channel.id,
+                      name: channel.name,
+                      private: channel.private,
+                      ...(channel.kind ? { kind: channel.kind } : {}),
+                    },
+                    note,
+                  }),
+                },
+                tagged.length || references.length
+                  ? { mentions, references }
+                  : undefined,
+              ),
+            draftTeams(current),
           ),
           channelId,
           people,

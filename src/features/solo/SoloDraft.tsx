@@ -1,5 +1,5 @@
 import { MAX_QUIET, QUIET_LIMIT } from "../messages/quiet-mentions";
-import { hostComposerProvenance } from "../messages/mention-draft";
+import { draftTeams, hostComposerProvenance } from "../messages/mention-draft";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import { linkedDraftKey, readLinkedChat, type LinkedChat } from "./linked-chat";
 import {
@@ -712,28 +712,31 @@ function SoloDraftEditor({
         recipients,
       );
       try {
-        signMessageTokens(draftTokens(draft), () =>
-          sendWithOwnerMentions(
-            session,
-            explicitRecipientIds?.filter((id) => recipients.includes(id)),
-            () =>
-              references.length || Object.keys(firstPicks).length
-                ? session.messages.send(
-                    channelId,
-                    text,
-                    recipients,
-                    uploaded,
-                    undefined,
-                    references,
-                    firstPicks,
-                  )
-                : session.messages.send(
-                    channelId,
-                    text,
-                    recipients,
-                    ...(uploaded.length ? [uploaded] : []),
-                  ),
-          ),
+        signMessageTokens(
+          draftTokens(draft),
+          () =>
+            sendWithOwnerMentions(
+              session,
+              explicitRecipientIds?.filter((id) => recipients.includes(id)),
+              () =>
+                references.length || Object.keys(firstPicks).length
+                  ? session.messages.send(
+                      channelId,
+                      text,
+                      recipients,
+                      uploaded,
+                      undefined,
+                      references,
+                      firstPicks,
+                    )
+                  : session.messages.send(
+                      channelId,
+                      text,
+                      recipients,
+                      ...(uploaded.length ? [uploaded] : []),
+                    ),
+            ),
+          draftTeams(draft),
         );
         files.clear();
         writeView(

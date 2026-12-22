@@ -406,22 +406,20 @@ it.each([true, false])(
   },
 );
 
-it("exposes Thread titles and agent relays in ChannelHeaderMenu and reports save errors", async () => {
+it("exposes Minimized messages in ChannelHeaderMenu and reports save errors", async () => {
   localStorage.clear();
   const h = harness();
   (h.props.session as { scope: string }).scope = "community:viewer";
   h.mount();
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Channel actions" }));
-  expect(
-    await screen.findByText("Thread titles and agent relays"),
-  ).toBeVisible();
+  expect(await screen.findByText("Minimized messages")).toBeVisible();
   const compact = screen.getByRole("menuitemradio", { name: "Compact rows" });
   const gutter = screen.getByRole("menuitemradio", { name: "Gutter marks" });
-  expect(compact).toHaveAttribute("aria-checked", "true");
-  expect(gutter).toHaveAttribute("aria-checked", "false");
-  await user.click(gutter);
   expect(gutter).toHaveAttribute("aria-checked", "true");
+  expect(compact).toHaveAttribute("aria-checked", "false");
+  await user.click(compact);
+  expect(compact).toHaveAttribute("aria-checked", "true");
 
   // Simulate storage failure and confirm the inline alert renders and keeps the previous choice.
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -431,11 +429,9 @@ it("exposes Thread titles and agent relays in ChannelHeaderMenu and reports save
       throw new Error("quota");
     });
   try {
-    await user.click(
-      screen.getByRole("menuitemradio", { name: "Compact rows" }),
-    );
+    await user.click(gutter);
     expect(await screen.findByRole("alert")).toBeVisible();
-    expect(gutter).toHaveAttribute("aria-checked", "true");
+    expect(compact).toHaveAttribute("aria-checked", "true");
   } finally {
     setItem.mockRestore();
     localStorage.clear();

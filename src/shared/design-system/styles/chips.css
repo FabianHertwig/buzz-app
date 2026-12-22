@@ -32,11 +32,13 @@
   }
 
   .inline-chip[data-kind="person"],
-  .inline-chip[data-kind="agent"] {
+  .inline-chip[data-kind="agent"],
+  .inline-chip[data-kind="group"] {
     border-radius: var(--mention-radius, var(--radius-pill));
   }
 
   .inline-chip[data-kind="agent"],
+  .inline-chip[data-kind="group"],
   [data-mention-kind="agent"] {
     --mention-radius: 0.4em;
     @supports (corner-shape: squircle) {
@@ -46,7 +48,11 @@
   }
 
   :where(html[data-message-density="compact"])
-    .inline-chip:is([data-kind="person"], [data-kind="agent"]) {
+    .inline-chip:is(
+      [data-kind="person"],
+      [data-kind="agent"],
+      [data-kind="group"]
+    ) {
     padding-inline-start: var(--space-half);
   }
 
@@ -166,6 +172,12 @@
     background-color: var(--affordance-mention);
   }
 
+  /* A group never has a picture to bring them, so it takes a pictured
+     mention's fill and weight itself, to read like the agents beside it. */
+  .inline-chip[data-kind="group"]:where(:not([data-muted])) {
+    background-color: var(--affordance-mention);
+  }
+
   /* Use the same font box for artwork in the composer and in messages. */
   .inline-chip .inline-chip-avatar,
   [data-mention-kind] .inline-chip-avatar {
@@ -186,6 +198,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .inline-chip[data-kind="group"] .inline-chip-label {
+    letter-spacing: var(--text-message--letter-spacing);
+    font-weight: var(--type-weight-medium);
   }
 
   .inline-chip:has(.inline-chip-avatar) .inline-chip-label {

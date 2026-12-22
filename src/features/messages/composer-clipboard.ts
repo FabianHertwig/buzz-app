@@ -7,12 +7,16 @@ import { parseBuzzLink } from "../navigation/buzz-links";
 import { profileKey, profileTarget } from "../profiles/target";
 import { safeLinkUrl, scanMarkdown } from "../relay/message-content";
 import { foldName } from "../search/person-match";
+import type { MentionRecipient } from "./mention-draft";
 import { pastedHandles } from "./pasted-handles";
 import { unmentionableRanges } from "./pasted-mentions";
+import { copiedTeam } from "./team-chips";
 import {
   composerSchema,
+  composerTeam,
   projectComposerDocument,
   readComposerSnapshot,
+  type ComposerTeam,
 } from "./composer-document";
 import {
   composerMarkdown,
@@ -114,6 +118,17 @@ const serializer = new DOMSerializer(
     list_item: () => ["li", 0],
     hard_break: () => ["br"],
     token: (node) => {
+      // A team keeps its members for this app's paste, which vets each one
+      // as it does a pasted identity link.
+      const team = composerTeam(node.attrs.team, node.attrs.source);
+      if (team)
+        return [
+          "span",
+          {
+            "data-buzz-team": copiedTeam(team.members, team.name),
+          },
+          team.members.map(({ name }) => `@${name}`).join(" "),
+        ];
       // A quiet name keeps its identity for this app's paste, which restores
       // it as a quiet name rather than promoting the link to a recipient.
       const quiet = node.attrs.reference;
@@ -261,6 +276,7 @@ export function buzzCopyDocument(
   mode: ComposerMarkdownMode = "chat",
   renderImages = false,
   quiet = true,
+  acceptTeam?: AcceptTeam,
 ): EditorNode | undefined {
   if (!html.includes("data-buzz-copy")) return;
   const copy = new DOMParser()
@@ -272,15 +288,38 @@ export function buzzCopyDocument(
         copyDocument(copy, undefined, mode, quiet),
         mode,
         renderImages,
+        acceptTeam,
       )) ??
     undefined
   );
+}
+
+/** What a copied team chip pastes as: the team, when the clipboard's names
+ * and keys can be trusted to be it; else the members to tag, one chip each.
+ * Without it, or with no members, the chip pastes as its `@name` text. */
+type AcceptTeam = (
+  team: ComposerTeam,
+) => ComposerTeam | readonly MentionRecipient[];
+
+function pastedTeam(node: EditorNode, accept?: AcceptTeam) {
+  if (node.type !== composerSchema.nodes.token || !node.attrs.team) return;
+  const team = composerTeam(node.attrs.team, node.attrs.source);
+  const kept = (team && accept?.(team)) ?? [];
+  const chip = (attrs: object) =>
+    node.type.create({ ...attrs, editAsText: false }, null, node.marks);
+  if ("members" in kept) return [chip({ source: `@${kept.name}`, team: kept })];
+  if (!kept.length) return [composerSchema.text(node.attrs.source, node.marks)];
+  return kept.flatMap((recipient, index) => [
+    ...(index ? [composerSchema.text(" ", node.marks)] : []),
+    chip({ source: `@${recipient.name}`, recipient }),
+  ]);
 }
 
 function sourced(
   node: EditorNode,
   mode: ComposerMarkdownMode,
   renderImages: boolean,
+  acceptTeam?: AcceptTeam,
 ): EditorNode | null {
   if (node.isText || (mode === "document" && node.type.name === "hard_break"))
     return node;
@@ -329,7 +368,10 @@ function sourced(
   return node.copy(
     Fragment.fromArray(
       node.content.content.flatMap(
-        (child) => sourced(child, mode, renderImages) ?? [],
+        (child) =>
+          pastedTeam(child, acceptTeam) ??
+          sourced(child, mode, renderImages, acceptTeam) ??
+          [],
       ),
     ),
   );
