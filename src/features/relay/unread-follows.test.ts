@@ -247,7 +247,7 @@ it("a reply also sent to the channel earns attention only in the viewer's thread
   const inFollowed = broadcast(22, followed);
   const inStranger = broadcast(23, stranger);
   const inUnfollowed = broadcast(24, unfollowed);
-  const mention = broadcast(25, stranger, [["p", viewer]]);
+  const mention = broadcast(25, unfollowed, [["p", viewer]]);
   owner.accept([
     inAuthored,
     inRepliedIn,
@@ -280,10 +280,10 @@ it("a reply also sent to the channel earns attention only in the viewer's thread
       .activity("c0")
       .items?.map((item) => item.rootId)
       .sort(),
-  ).toEqual([authored.id, repliedIn.id, followed.id, stranger.id].sort());
-  // Stranger's thread is listed only for the mention, not the broadcast.
+  ).toEqual([authored.id, repliedIn.id, followed.id, unfollowed.id].sort());
+  // Unfollowed thread is listed only for the mention, not the untagged broadcast.
   expect(
-    unread.activity("c0").items?.find((item) => item.rootId === stranger.id),
+    unread.activity("c0").items?.find((item) => item.rootId === unfollowed.id),
   ).toMatchObject({ latestMessageId: mention.id, unreadCount: 1 });
 });
 
@@ -354,10 +354,16 @@ it("alerts on every reply under a root the label shows as followed", async () =>
   // Wrote the root; peers then talk to each other under it.
   const authored = event(viewer, 13, []);
   const peerParent = reply(peer, 14, authored);
-  // Mentioned once; the mention alone is not a follow.
+  // Explicitly tagged in a reply: automatically follows the thread; a quiet
+  // agents-only tag does not.
   const mentionedRoot = event(peer, 15, []);
   const mention = reply(peer, 16, mentionedRoot, mentionedRoot, [
     ["p", viewer],
+  ]);
+  const quietRoot = event(peer, 17, []);
+  const quietMention = reply(peer, 18, quietRoot, quietRoot, [
+    ["p", viewer],
+    ["audience", "agents"],
   ]);
   owner.accept([
     root,
@@ -367,13 +373,16 @@ it("alerts on every reply under a root the label shows as followed", async () =>
     peerParent,
     mentionedRoot,
     mention,
+    quietRoot,
+    quietMention,
   ]);
   const direct = reply(peer, 20, root);
   const sibling = reply(peer, 21, root, direct);
   const peerToPeer = reply(peer, 22, authored, peerParent);
   const afterMention = reply(peer, 23, mentionedRoot);
-  owner.accept([direct, sibling, peerToPeer, afterMention]);
-  await settled(afterMention);
+  const afterQuietMention = reply(peer, 24, quietRoot);
+  owner.accept([direct, sibling, peerToPeer, afterMention, afterQuietMention]);
+  await settled(afterQuietMention);
   const label = (rootId: string) => unread.following("c0", rootId);
   const category = (item: RelayEvent) =>
     unread.attention("c0", item.id).category;
@@ -383,12 +392,25 @@ it("alerts on every reply under a root the label shows as followed", async () =>
   expect(category(sibling)).toBe("thread");
   expect(label(authored.id)).toBe(true);
   expect(category(peerToPeer)).toBe("thread");
+  expect(label(mentionedRoot.id)).toBe(true);
+  expect(unread.attention("c0", afterMention.id)).toMatchObject({
+    status: "eligible",
+    category: "thread",
+    unread: true,
+  });
+  expect(category(mention)).toBe("mention");
+  expect(label(quietRoot.id)).toBe(false);
+  expect(unread.attention("c0", afterQuietMention.id)).toMatchObject({
+    status: "ineligible",
+    unread: false,
+  });
+
+  unread.follow("c0", mentionedRoot.id, false);
   expect(label(mentionedRoot.id)).toBe(false);
   expect(unread.attention("c0", afterMention.id)).toMatchObject({
     status: "ineligible",
     unread: false,
   });
-  expect(category(mention)).toBe("mention");
 
   unread.follow("c0", root.id, false);
   const again = reply(viewer, 30, root, direct);

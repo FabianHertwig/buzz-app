@@ -4,6 +4,7 @@ import type { ReadFilter, RelayEvent } from "./events";
 import type { LiveCallbacks, LiveProvenance } from "./live";
 import { readJournal, type ReadJournal } from "./read-state-storage";
 import { createRelaySession } from "./session";
+import { memoryThreadFollows } from "./thread-follows";
 import { hasUnread } from "./inbox";
 import type { ReadStateSigning } from "./read-state-host";
 import { rowUnread } from "./unread";
@@ -106,6 +107,7 @@ function setup(
       readStateFloor: () => 0,
       activityStorage: storage,
       outboxStorage: { load: () => [], save() {} },
+      threadFollows: memoryThreadFollows(),
       ...(flag === "1" || flag === "on" ? { activityMode: "on" as const } : {}),
       readPublisherLock: async (_signal, work) => work(),
       readStateStorage: {
@@ -1271,4 +1273,85 @@ it("missed messages are read one pass at a time, and only new ones until the nex
   release();
   await vi.advanceTimersByTimeAsync(1_000);
   expect(h.byId.slice(3)).toEqual([[gone]]);
+});
+
+it("counts untagged replies in relay-listed threads without follow lookups, while respecting mutes and explicit unfollow", async () => {
+  const peer = keypair();
+  const viewer = keypair();
+  const listedRoot = message(peer, CHANNEL, "tagged earlier", 10);
+  const listedReply = message(peer, CHANNEL, "follow-up", 20, [
+    ["e", listedRoot.id, "", "reply"],
+  ]);
+  const mutedRoot = message(peer, CHANNEL, "muted thread", 11);
+  const mutedReply = message(peer, CHANNEL, "muted follow-up", 21, [
+    ["e", mutedRoot.id, "", "reply"],
+  ]);
+  const lookups: ReadFilter[] = [];
+  const h = setup(
+    memoryStorage(
+      {
+        v: 1,
+        marker: "100.5",
+        rows: [
+          conversationRow(CHANNEL, { unread: false, preview: listedRoot.id }),
+          threadRow(listedRoot.id, CHANNEL, {
+            unread: true,
+            preview: listedReply.id,
+          }),
+          {
+            ...threadRow(mutedRoot.id, CHANNEL, {
+              unread: false,
+              preview: mutedReply.id,
+            }),
+            state: "muted" as const,
+          },
+        ],
+        totals: totals({ thread: 1 }),
+      },
+      CARRIED_FLAGS,
+    ),
+    "1",
+    peer,
+    viewer,
+    {
+      query: async (filters) => {
+        for (const filter of filters)
+          if (filter.authors && filter["#e"]) lookups.push(filter);
+        return [];
+      },
+    },
+  );
+  h.receive([
+    metadata(h.relayKey, CHANNEL, "general"),
+    roster(h.relayKey, CHANNEL, [viewer.pubkey, peer.pubkey]),
+  ]);
+  h.receive([listedRoot, listedReply, mutedRoot, mutedReply], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+
+  const target = {
+    kind: "thread" as const,
+    channelId: CHANNEL,
+    rootId: listedRoot.id,
+  };
+  expect(h.session.unread.following(CHANNEL, listedRoot.id)).toBe(true);
+  expect(h.session.unread.following(CHANNEL, mutedRoot.id)).toBe(false);
+  await vi.waitFor(() =>
+    expect(h.session.unread.inbox().items.filter(hasUnread)).toMatchObject([
+      { target, preview: "follow-up" },
+    ]),
+  );
+  // Let any queued follow lookup microtask run, then assert listedRoot needed none.
+  await Promise.resolve();
+  expect(lookups.some((filter) => filter["#e"]?.includes(listedRoot.id))).toBe(
+    false,
+  );
+
+  // Explicit unfollow overrides the relay's thread listing.
+  await h.session.unread.follow(CHANNEL, listedRoot.id, false);
+  expect(h.session.unread.following(CHANNEL, listedRoot.id)).toBe(false);
+  await vi.waitFor(() =>
+    expect(h.session.unread.inbox().items.filter(hasUnread)).toEqual([]),
+  );
 });

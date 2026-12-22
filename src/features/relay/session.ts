@@ -2312,6 +2312,25 @@ export function createRelaySession(
       })
     : unread.capability;
   if (relayActivity && activityMode === "on") {
+    // Sync unmuted relay-listed threads into automatic follows so threads where
+    // the viewer was only tagged count without per-channel follow lookups.
+    let listedRows:
+      | ReturnType<typeof relayActivity.snapshot>["rows"]
+      | undefined;
+    const syncListedThreads = () => {
+      const { rows } = relayActivity.snapshot();
+      if (rows === listedRows) return;
+      listedRows = rows;
+      const threads: { channelId: string; id: string }[] = [];
+      for (const row of rows.values())
+        if (row.kind === "thread" && !row.muted) threads.push(row);
+      unread.listThreads(threads);
+    };
+    syncListedThreads();
+    const stopListedThreads = relayActivity.subscribe(syncListedThreads);
+    lifetime.signal.addEventListener("abort", stopListedThreads, {
+      once: true,
+    });
     // Activity lists conversations from their messages, and a repair reads only
     // the newest across many channels. Read what the relay's other unread DM,
     // Solo and thread rows show; a thread also needs its root to open. Once per
