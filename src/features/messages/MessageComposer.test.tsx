@@ -11453,6 +11453,48 @@ it.each(["channel", "thread", "solo"])(
   },
 );
 
+it("a plugin chip makes a draft the viewer's, so a changed set leaves its tags and chip alone", () => {
+  const seen: { chips: ComposerAccessoryProps["chips"] } = { chips: undefined };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        seen.chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const preferred = pluginDefault([first.pubkey]);
+  const h = mount({
+    extensions: {
+      ...preferred.extensions,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+  });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Ada", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("@Ada ");
+  const chip = { id: "plan", label: "Plan" };
+  act(() => {
+    expect(seen.chips?.insert(chip)).toBe(true);
+  });
+  preferred.answer([second.pubkey]);
+  expect(h.input()).toHaveValue("@Ada ");
+  expect(seen.chips?.list).toEqual([chip]);
+  h.remount();
+  expect(h.input()).toHaveValue("@Ada ");
+  expect(seen.chips?.list).toEqual([chip]);
+});
+
 it("keeps an empty or ineligible winning contribution ahead of other defaults", () => {
   const preferred = pluginDefault([]);
   const fallback = pluginDefault(second.pubkey);
@@ -26722,6 +26764,294 @@ describe("clearing a draft back to the agents Buzz tagged", () => {
     } finally {
       setRememberAgentsPreference(true);
     }
+  });
+
+  it("reconciles recipient-set clear, provider refresh, reload, undo, and second Backspace", async () => {
+    const key = "draft:channel:thread:channel-id";
+    const h = mount(
+      {
+        threadRootId: "channel-id",
+        threadSeed: editableMessage({
+          id: "1".repeat(64),
+          authorId: viewer,
+          mentions: [first.pubkey, second.pubkey],
+        }),
+      },
+      undefined,
+      viewer,
+    );
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    h.setWorkspaceDefault({ source: "latest-message" });
+    expect(h.input()).toHaveValue("@Honey @Bea ");
+    act(() => {
+      h.input().focus();
+      h.input().setSelectionRange(12, 12);
+      h.commands().insertText("hi");
+    });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Honey @Bea ");
+    act(() => h.input().blur());
+    expect(readView("scope", key, "")).toEqual(emptied);
+
+    // Clearing back to the active recipient set stays automatic: provider
+    // changes refresh it and remounting re-seeds it.
+    h.setWorkspaceDefault([second.pubkey]);
+    expect(h.input()).toHaveValue("@Bea ");
+    h.remount();
+    expect(h.input()).toHaveValue("@Bea ");
+
+    // Clearing a reopened saved draft back to the recipient set also yields
+    // cleanly when the provider stops answering.
+    act(() => {
+      h.input().focus();
+      h.input().setSelectionRange(5, 5);
+      h.commands().insertText("saved");
+      h.input().blur();
+    });
+    h.remount();
+    expect(h.input()).toHaveValue("@Bea saved");
+    act(() => h.input().focus());
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Bea ");
+    act(() => h.input().blur());
+    expect(readView("scope", key, "")).toEqual(emptied);
+    // Undoing restores the saved draft and blocks subsequent provider changes.
+    act(() => {
+      h.input().focus();
+      h.input().undo(false);
+    });
+    expect(h.input()).toHaveValue("@Bea saved");
+    act(() => h.input().blur());
+    h.setWorkspaceDefault([first.pubkey]);
+    expect(h.input()).toHaveValue("@Bea saved");
+    h.setWorkspaceDefault([second.pubkey]);
+
+    // Clearing again and pressing Backspace removes the kept agent as a
+    // deliberate manual clear that stays empty across provider updates & reload.
+    act(() => h.input().focus());
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}{Backspace}");
+    expect(h.input()).toHaveValue("");
+    act(() => h.input().blur());
+    const manualEmpty = readView("scope", key, null);
+    expect(manualEmpty).toMatchObject(emptied);
+    expect(manualEmpty).toHaveProperty("document");
+    h.setWorkspaceDefault([first.pubkey]);
+    expect(h.input()).toHaveValue("");
+    h.remount();
+    expect(h.input()).toHaveValue("");
+
+    // Clearing a reopened saved draft back to an active recipient set yields
+    // back to ordinary history seeding when the provider stops answering.
+    act(() => {
+      h.input().focus();
+      h.commands().insertMention({ ...second, name: "Bea" });
+      h.commands().insertText("yielding");
+      h.input().blur();
+    });
+    h.setWorkspaceDefault([second.pubkey]);
+    h.remount();
+    expect(h.input()).toHaveValue("@Bea yielding");
+    act(() => h.input().focus());
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Bea ");
+    h.setWorkspaceDefault(undefined);
+    expect(h.input()).toHaveValue("@Honey @Bea ");
+  });
+
+  it("keeps explicit picks and agents under an empty recipient set as saved drafts when cleared", async () => {
+    const key = "draft:channel:thread:channel-id";
+    const h = mount(
+      {
+        threadRootId: "channel-id",
+        threadSeed: editableMessage({
+          id: "1".repeat(64),
+          authorId: viewer,
+          mentions: [first.pubkey],
+        }),
+      },
+      undefined,
+      viewer,
+    );
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    // Explicit empty recipient set: clearing text after a manually tagged agent
+    // must keep it as a saved draft rather than matching channel/thread history.
+    h.setWorkspaceDefault([]);
+    expect(h.input()).toHaveValue("");
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("hello");
+    });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Honey ");
+    act(() => h.input().blur());
+    expect(mentionDraft(readView("scope", key, "")).text).toBe("@Honey ");
+    expect(hasDraftContent(mentionDraft(readView("scope", key, "")))).toBe(
+      true,
+    );
+    h.remount();
+    expect(h.input()).toHaveValue("@Honey ");
+
+    // Explicit pick matching the active recipient set stays saved on clear and
+    // is not overwritten when the provider switches.
+    h.setWorkspaceDefault([first.pubkey]);
+    act(() => h.input().removeRecipient(first.pubkey));
+    act(() => {
+      withHumanMentionSelection({ isTrusted: true } as Event, () =>
+        h.commands().insertMention({ ...first, agent: true }),
+      );
+      h.commands().insertText("chosen");
+    });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Honey ");
+    act(() => h.input().blur());
+    const saved = mentionDraft(readView("scope", key, ""));
+    expect(saved.text).toBe("@Honey ");
+    expect(saved.recipients[0]?.explicit).toBe(true);
+    h.setWorkspaceDefault([second.pubkey]);
+    expect(h.input()).toHaveValue("@Honey ");
+  });
+
+  it("clears quiet mentions with prose, restores them on undo, and never treats a leading quiet mention as a kept agent", async () => {
+    const key = "draft:channel:thread:channel-id";
+    const h = mount({ threadRootId: "channel-id" }, undefined, viewer);
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    // Leading quiet mention is not a kept agent: Ctrl+A Backspace clears all.
+    act(() => {
+      h.input().focus();
+      fireEvent.paste(h.input(), {
+        clipboardData: {
+          items: [],
+          getData: (type: string) =>
+            type === "text/plain"
+              ? `[@.Honey](${profileTarget(first.pubkey)}) fyi`
+              : "",
+        },
+      });
+    });
+    expect(h.input()).toHaveValue("@Honey fyi");
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("");
+    act(() => h.input().undo(false));
+    expect(h.input()).toHaveValue("@Honey fyi");
+    act(() => h.input().blur());
+    const quietSaved = mentionDraft(readView("scope", key, ""));
+    expect(quietSaved.recipients).toEqual([]);
+    expect(quietSaved.quiet?.map((person) => person.pubkey)).toEqual([
+      first.pubkey,
+    ]);
+
+    // Leading automatic agent + quiet mention: clear drops the quiet mention
+    // with the prose and saves post-send empty; undo restores both.
+    h.fill("");
+    act(() => h.input().blur());
+    writeView("scope", key, emptied);
+    h.remount();
+    h.setWorkspaceDefault([first.pubkey]);
+    expect(h.input()).toHaveValue("@Honey ");
+    act(() => {
+      h.input().focus();
+      h.input().setSelectionRange(7, 7);
+      fireEvent.paste(h.input(), {
+        clipboardData: {
+          items: [],
+          getData: (type: string) =>
+            type === "text/plain"
+              ? `see [@.Bea](${profileTarget(second.pubkey)}) now`
+              : "",
+        },
+      });
+    });
+    expect(h.input()).toHaveValue("@Honey see @Bea now");
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Honey ");
+    act(() => h.input().blur());
+    expect(readView("scope", key, "")).toEqual(emptied);
+    act(() => {
+      h.input().focus();
+      h.input().undo(false);
+    });
+    expect(h.input()).toHaveValue("@Honey see @Bea now");
+    act(() => h.input().blur());
+    const restored = mentionDraft(readView("scope", key, ""));
+    expect(restored.recipients.map((person) => person.pubkey)).toEqual([
+      first.pubkey,
+    ]);
+    expect(restored.quiet?.map((person) => person.pubkey)).toEqual([
+      second.pubkey,
+    ]);
+  });
+
+  it("preserves automatic provenance on a held draft across clear, retype, and confirm", async () => {
+    const h = mount({ threadRootId: "channel-id" }, undefined, viewer);
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    h.setWorkspaceDefault([second.pubkey]);
+    // Author a target draft with @Honey.
+    act(() => h.input().removeRecipient(second.pubkey));
+    act(() => {
+      h.commands().insertMention(first);
+      h.commands().insertText("Target words");
+      h.input().blur();
+    });
+    expect(h.input()).toHaveValue("@Honey Target words");
+
+    // Hold, type, clear back to automatic @Bea, confirm: carries nothing.
+    h.holdReplies(true);
+    expect(h.input()).toHaveValue("@Bea ");
+    act(() => {
+      h.input().focus();
+      h.input().setSelectionRange(5, 5);
+      h.commands().insertText("discarded");
+    });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Bea ");
+    act(() => h.input().blur());
+    h.holdReplies(false);
+    expect(h.input()).toHaveValue("@Honey Target words");
+    expect(h.commands().recipients?.map((person) => person.pubkey)).toEqual([
+      first.pubkey,
+    ]);
+
+    // Hold, type, clear back to automatic @Bea, retype new words, confirm:
+    // @Bea kept its automatic flag across the clear, so confirm strips it and
+    // appends only the new words to the authored target draft.
+    h.holdReplies(true);
+    expect(h.input()).toHaveValue("@Bea ");
+    act(() => {
+      h.input().focus();
+      h.input().setSelectionRange(5, 5);
+      h.commands().insertText("first try");
+    });
+    await h.user.keyboard("{Control>}a{/Control}{Backspace}");
+    expect(h.input()).toHaveValue("@Bea ");
+    act(() => {
+      h.commands().insertText("second try");
+      h.input().blur();
+    });
+    h.holdReplies(false);
+    expect(h.input()).toHaveValue("@Honey Target words\n\nsecond try");
+    expect(h.commands().recipients?.map((person) => person.pubkey)).toEqual([
+      first.pubkey,
+    ]);
   });
 });
 

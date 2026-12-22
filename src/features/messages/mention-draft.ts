@@ -221,7 +221,10 @@ export function mentionDraft(value: unknown): MentionDraft {
     ...(savedChips(record.chips).length
       ? { chips: savedChips(record.chips) }
       : {}),
-    ...(doc ? { document: document as ComposerSnapshot } : {}),
+    // See `savedDraft`: a generated document only carries the suggestions.
+    ...(doc && record.generated !== true
+      ? { document: document as ComposerSnapshot }
+      : {}),
     recipients: safe
       .slice(0, 32)
       .map(

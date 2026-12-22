@@ -217,14 +217,21 @@ export function MainComposer({
 
 const untouched = (draft: MentionDraft) => !draftHasContent(draft);
 
-/** Moves held text into the confirmed target's draft. A saved draft keeps its
- * content and formatting, and the held text follows it after an empty line.
- * The held text is removed only after the draft has it, so a repeated call
- * adds nothing and a failed write loses nothing. Plugin chips from both join
- * the draft's row, each once; when they can't go together, as when two
- * share an id but differ or they wouldn't fit one message, both drafts stay
- * as they are. Returns whether the held slot no longer needs a carry. */
-export function carryHeldDraft(scope: string, from: string, to: string) {
+/** Moves held text, and any agents picked for it, into the confirmed target's
+ * draft. Of the held composer's own suggestions, only `members` go along. A
+ * saved draft keeps its content and formatting, and the held text follows it
+ * after an empty line. The held text is removed only after the draft has it,
+ * so a repeated call adds nothing and a failed write loses nothing. Plugin
+ * chips from both join the draft's row, each once; when they can't go together,
+ * as when two share an id but differ or they wouldn't fit one message, the
+ * text, chips and picked agents of both stay as they are. Returns whether the
+ * held slot no longer needs a carry. */
+export function carryHeldDraft(
+  scope: string,
+  from: string,
+  to: string,
+  members?: readonly string[],
+) {
   const stored = readView<unknown>(scope, from, null);
   if (stored === null) return true;
   const held = mentionDraft(stored);
@@ -233,6 +240,20 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
   // Even a draft emptied by hand owns its recipients. Only what a send left
   // behind permits the held composer's automatic suggestions.
   const authored = authoredDraft(savedValue);
+  // Worked out before anything is written, so a merge the chips refuse leaves
+  // the target's picked agents alone too.
+  let next: MentionDraft | undefined;
+  if (!untouched(held)) {
+    const previous = authored ? saved : mentionDraft("");
+    const incoming = withoutSuggestions(
+      held,
+      (key) => !authored && (!members || members.includes(key)),
+    );
+    if (!untouched(incoming)) {
+      next = untouched(previous) ? incoming : append(previous, incoming);
+      if (!next) return false;
+    }
+  }
   // The target's own pick wins. An empty pick only set the held agents aside,
   // which says nothing about a draft the target already has.
   const agents = readView<unknown>(scope, draftAgentsKey(from), null);
@@ -244,11 +265,7 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
     !writeView(scope, draftAgentsKey(to), agents)
   )
     return false;
-  if (!untouched(held)) {
-    const saved = mentionDraft(readView<unknown>(scope, to, ""));
-    const next = untouched(saved) ? stored : append(saved, held);
-    if (next === undefined || !writeView(scope, to, next)) return false;
-  }
+  if (next && !writeView(scope, to, savedDraft(next))) return false;
   try {
     clearView(scope, from, draftAgentsKey(from));
   } catch {
@@ -257,12 +274,41 @@ export function carryHeldDraft(scope: string, from: string, to: string) {
   return true;
 }
 
+function withoutSuggestions(
+  held: MentionDraft,
+  keep: (pubkey: string) => boolean,
+): MentionDraft {
+  const doc = readComposerDocument(held, [
+    ...held.recipients,
+    ...(held.quiet ?? []),
+  ]);
+  const source = projectComposerDocument(doc);
+  const drop = (person: MentionRecipient) =>
+    !!person.automatic && !keep(person.pubkey);
+  if (!source.draft.recipients.some(drop)) return held;
+  const tr = EditorState.create({ doc }).tr;
+  for (const person of [...source.draft.recipients].reverse()) {
+    if (!drop(person)) continue;
+    const end = person.end + (source.draft.text[person.end] === " " ? 1 : 0);
+    tr.delete(source.position(person.start), source.position(end, -1));
+  }
+  const { pending: _pending, ...draft } = projectComposerDocument(tr.doc).draft;
+  const { quiet: _quiet, ...rest } = held;
+  return { ...rest, ...draft };
+}
+
 function append(
   saved: MentionDraft,
   held: MentionDraft,
 ): MentionDraft | undefined {
-  const first = readComposerDocument(saved, saved.recipients);
-  const second = readComposerDocument(held, held.recipients);
+  const first = readComposerDocument(saved, [
+    ...saved.recipients,
+    ...(saved.quiet ?? []),
+  ]);
+  const second = readComposerDocument(held, [
+    ...held.recipients,
+    ...(held.quiet ?? []),
+  ]);
   const doc = composerSchema.nodes.doc.create(
     null,
     first.content

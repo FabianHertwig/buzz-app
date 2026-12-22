@@ -13,6 +13,7 @@ export function draftHasContent(
   return (
     !!(whitespace ? draft.text : draft.text.trim()) ||
     !!draft.recipients.length ||
+    !!draft.quiet?.length ||
     !!draft.forward ||
     !!draft.chatCards?.length ||
     !!draft.gifs?.length ||
