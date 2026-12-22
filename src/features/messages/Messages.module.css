@@ -5374,7 +5374,8 @@ html[data-keyboard-navigation]
   margin-inline-start: auto;
 }
 
-/* A thread sheet's own reply box has taken the composer's place. */
+/* A thread sheet's own reply box has taken the composer's place, or a
+   read-only panel covers it. */
 .composer[data-composer-covered],
 .composerDock:has(> .composer[data-composer-covered])
   > [data-composer-toast-line] {

@@ -217,10 +217,9 @@ export class ToursService extends Service implements Tours {
     return (
       !!tour &&
       this.seen.has(key) === false &&
-      // One that has the turn and still asks may be on screen, so it isn't
-      // taken away. Once withdrawn, it's over.
+      // One that's showing isn't taken away. Once withdrawn, it's over.
       (!tour.lastDay ||
-        (this.holder?.key === key && this.requests.has(key)) ||
+        this.turn === key ||
         !isPast(tour.lastDay, new Date())) &&
       (tour.kind !== "welcome" || this.seen.has(newToBuzzKey) === true)
     );

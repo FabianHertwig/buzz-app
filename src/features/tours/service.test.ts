@@ -248,6 +248,24 @@ describe("a tour with a last day", () => {
     expect(tours.current()).toBeUndefined();
   });
 
+  it("doesn't come back when the computer slept as the day passed", () => {
+    day(9, 23);
+    const { tours } = launch(seenFor().seen);
+    tours.declare(ending);
+    const stop = tours.request(ending.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBe(ending.key);
+    stop();
+    // The clock moves on without the 4am timer firing.
+    day(10);
+    tours.request(ending.key);
+    expect(tours.current()).toBeUndefined();
+    // It doesn't use up the new day's turn either.
+    tours.request(sidebar.key);
+    vi.advanceTimersByTime(1_000);
+    expect(tours.current()).toBe(sidebar.key);
+  });
+
   it("goes if it was given a turn but isn't showing as the day passes", () => {
     day(9, 23);
     const { tours } = launch(seenFor().seen);
