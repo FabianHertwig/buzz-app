@@ -54,25 +54,16 @@ export function InstalledToolRows({
 }: Readonly<{
   title: string;
   buttons: readonly InstalledButton[];
-  press(button: HTMLElement): void;
+  press(button: InstalledButton): void;
 }>) {
-  const keys = useRef(new WeakMap<HTMLElement, number>());
-  const last = useRef(0);
-  const keyOf = (element: HTMLElement) => {
-    const known = keys.current.get(element);
-    if (known) return known;
-    last.current += 1;
-    keys.current.set(element, last.current);
-    return last.current;
-  };
   const row = (label: string, button?: InstalledButton) => (
     <MenuItem
-      key={button ? keyOf(button.element) : "none"}
+      key={button?.index ?? "none"}
       label={label}
       disabled={!button || button.disabled}
       onClick={() => {
         // The menu hands focus back to its button first.
-        if (button) requestAnimationFrame(() => press(button.element));
+        if (button) requestAnimationFrame(() => press(button));
       }}
     >
       <MenuIcon>

@@ -158,6 +158,28 @@ test("a folded tool keeps its own menu's focus, and each of its buttons has a ro
     await menu.getByRole("menuitem", { name, exact: true }).click();
   };
   await expect(button("Color")).toBeVisible();
+  // Just past the first fold, hiding one of the split button's actions
+  // leaves room for every tool again without resizing the composer.
+  const caret = form.locator('button[aria-label="Share options"]');
+  await expect(caret).toBeVisible();
+  await page.addStyleTag({
+    content: ".hide-action { display: none !important }",
+  });
+  for (let px = 400; px >= 130; px -= 8) {
+    await form.evaluate((el, width) => {
+      el.style.width = `${width}px`;
+      return new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(done)),
+      );
+    }, px);
+    if (await more.isVisible()) break;
+  }
+  await expect(more).toBeVisible();
+  await expect(button("Share draft")).toBeHidden();
+  await caret.evaluate((el) => el.classList.add("hide-action"));
+  await expect(button("Share draft")).toBeVisible();
+  await expect(more).toHaveCount(0);
+  await caret.evaluate((el) => el.classList.remove("hide-action"));
   await form.evaluate((el) => {
     el.style.width = "130px";
   });

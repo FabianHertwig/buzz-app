@@ -17,7 +17,7 @@ function Folded({
   children,
   left = () => {},
 }: {
-  children?: ReactNode;
+  children?: ReactNode | (() => ReactNode);
   left?: () => void;
 }) {
   const row = useRef<HTMLDivElement>(null);
@@ -32,20 +32,20 @@ function Folded({
             data-testid="slot"
             hidden={!out.includes("tool")}
           >
-            {children}
+            {typeof children === "function" ? children() : children}
           </span>
         )}
       </div>
       <button type="button">More tools</button>
       <output>{out.length ? "In use" : "None in use"}</output>
-      {rows.get("tool")?.map(({ element, name, disabled }) => (
+      {rows.get("tool")?.map((button) => (
         <button
-          key={name}
+          key={button.index}
           type="button"
-          disabled={disabled}
-          onClick={() => press("tool", element)}
+          disabled={button.disabled}
+          onClick={() => press("tool", button)}
         >
-          {`Row ${name}`}
+          {`Row ${button.name}`}
         </button>
       ))}
     </>
@@ -178,7 +178,8 @@ it("gives each button a tool draws its own row, and follows them", async () => {
         Not drawn
       </button>
       <button type="button" disabled>
-        {first}
+        <span hidden={first !== "Start"}>Start</span>
+        <span hidden={first !== "Stop"}>Stop</span>
       </button>
       {last && (
         <button
@@ -201,6 +202,9 @@ it("gives each button a tool draws its own row, and follows them", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Row More options" }));
   expect(pressed).toEqual(["more"]);
   await settle();
+  rerender(view("Stop", true));
+  await settle();
+  expect(rows()).toEqual(["Row Stop x", "Row More options"]);
   rerender(view("Stop", false));
   await settle();
   expect(rows()).toEqual(["Row Stop x"]);
@@ -281,4 +285,29 @@ it("focuses the replacement of the picked button among several", async () => {
   expect(document.activeElement).toBe(
     screen.getByRole("button", { name: "Stop" }),
   );
+});
+
+it("settles when a tool replaces its button on every render and still presses the live button", async () => {
+  let mounts = 0;
+  const pressed: number[] = [];
+  function Plugin() {
+    const version = ++mounts;
+    // Bound the repro if the toolbar keeps rendering in response.
+    if (version > 12) return <span>Too many renders</span>;
+    function Action() {
+      return (
+        <button type="button" onClick={() => pressed.push(version)}>
+          Tool
+        </button>
+      );
+    }
+    return <Action />;
+  }
+  render(<Folded>{() => <Plugin />}</Folded>);
+  await settle();
+  expect(screen.queryByText("Too many renders")).toBeNull();
+  fireEvent.click(row());
+  expect(pressed).toEqual([mounts]);
+  await settle();
+  expect(slot().hidden).toBe(true);
 });

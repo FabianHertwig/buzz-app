@@ -428,6 +428,11 @@ export function useToolbarFold(
         ?.getAttribute("data-fold-shows");
       if (id && says != null) shows[id] = says;
     }
+    // Installed tools stay mounted. The buttons they draw can change
+    // while folded, even with the menu closed.
+    for (const [id, actions] of installedButtons ?? [])
+      if (hidden.has(id) && actions.length)
+        shows[id] = JSON.stringify(actions.map((action) => action.name));
     const next = solveFold(before, current.slots, {
       natural,
       available,

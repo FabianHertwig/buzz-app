@@ -61,25 +61,29 @@ const enabledButton = (slot: Element) => buttons(slot).find(enabled);
 const words = (text: string | null | undefined) =>
   text?.replace(/\s+/g, " ").trim() ?? "";
 
-function contentName(node: Node): string {
+function contentName(node: Node, slot: Element): string {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
-  if (!(node instanceof Element) || node.getAttribute("aria-hidden") === "true")
+  if (
+    !(node instanceof Element) ||
+    node.getAttribute("aria-hidden") === "true" ||
+    !drawn(node, slot)
+  )
     return "";
   return (
     node.getAttribute("aria-label") ||
     node.getAttribute("alt") ||
-    [...node.childNodes].map(contentName).join(" ")
+    [...node.childNodes].map((child) => contentName(child, slot)).join(" ")
   );
 }
 
 /** What a screen reader calls a button. */
-function buttonName(button: Element) {
+function buttonName(button: Element, slot: Element) {
   const labels = (button.getAttribute("aria-labelledby") ?? "")
     .split(/\s+/)
     .map((id) => (id && document.getElementById(id)?.textContent) || "");
   return (
     words(labels.join(" ")) ||
-    words(contentName(button)) ||
+    words(contentName(button, slot)) ||
     words(button.getAttribute("title"))
   );
 }
@@ -116,7 +120,7 @@ function focusDialog(slot: Element) {
 
 /** A button an installed tool draws, as its menu row presents it. */
 export type InstalledButton = Readonly<{
-  element: HTMLElement;
+  index: number;
   name: string;
   disabled: boolean;
 }>;
@@ -133,11 +137,7 @@ const sameRows = (a: Installed["rows"], b: Installed["rows"]) =>
       other?.length === row.length &&
       row.every((button, index) => {
         const now = other[index];
-        return (
-          button.element === now?.element &&
-          button.name === now.name &&
-          button.disabled === now.disabled
-        );
+        return button.name === now?.name && button.disabled === now.disabled;
       })
     );
   });
@@ -167,6 +167,9 @@ export function useInstalledTools(
 ) {
   const [state, setState] = useState(idle);
   const latest = useRef(state);
+  // A plugin can replace its buttons on every render. Keep the elements
+  // current without making their identity drive another render.
+  const live = useRef(new Map<string, HTMLElement[]>());
   const pressing = useRef<string | undefined>(undefined);
   /** What `press` pressed, until its tool opens something or the person goes
    * on to something else first: a tool may load before it opens. */
@@ -257,6 +260,7 @@ export function useInstalledTools(
       const before = latest.current;
       const out: string[] = [];
       const rows = new Map<string, readonly InstalledButton[]>();
+      live.current.clear();
       let fades = false;
       const slots = new Map<string, Element>();
       let opened = false;
@@ -285,11 +289,13 @@ export function useInstalledTools(
                 document.activeElement !== lent.current)))
         )
           out.push(id);
+        const elements = buttons(slot);
+        live.current.set(id, elements);
         rows.set(
           id,
-          buttons(slot).map((element) => ({
-            element,
-            name: buttonName(element),
+          elements.map((element, index) => ({
+            index,
+            name: buttonName(element, slot),
             disabled: !enabled(element),
           })),
         );
@@ -348,6 +354,7 @@ export function useInstalledTools(
     if (!element || !active) {
       const { out } = latest.current;
       latest.current = idle;
+      live.current.clear();
       awaited.current = undefined;
       lent.current = undefined;
       setState(idle);
@@ -415,6 +422,7 @@ export function useInstalledTools(
         "aria-expanded",
         "aria-pressed",
         "aria-disabled",
+        "aria-hidden",
         "aria-label",
         "aria-labelledby",
         "alt",
@@ -459,15 +467,25 @@ export function useInstalledTools(
     };
   }, [row, active, check, recoverFocus, movedOn]);
   const press = useCallback(
-    (id: string, button: HTMLElement) => {
+    (id: string, action: InstalledButton) => {
+      const slot = live.current.get(id)?.[action.index]?.closest(slotSelector);
+      if (!slot || !row.current?.contains(slot)) return;
       pressing.current = id;
       awaited.current = undefined;
       try {
         // The row makes room first, so the button is where its popup opens.
         check();
-        const slot = button.closest(slotSelector);
-        if (!slot || !row.current?.contains(slot) || !enabled(button)) return;
-        awaited.current = { id, slot, button, before: buttons(slot) };
+        // Making room can itself replace the button. Press only the
+        // action that was picked, never a neighbour that moved into place.
+        const before = buttons(slot);
+        const button = before[action.index];
+        if (
+          !button?.isConnected ||
+          !enabled(button) ||
+          buttonName(button, slot) !== action.name
+        )
+          return;
+        awaited.current = { id, slot, button, before };
         button.click();
       } finally {
         // React renders what the press opened in a microtask before this one.
