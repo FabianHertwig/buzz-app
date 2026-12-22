@@ -190,29 +190,32 @@ it.each([
   },
 );
 
-it("leaves behind a suggested tag for an agent outside the confirmed chat", () => {
-  const scope = "reply-hold-members";
-  const ada = "a".repeat(64);
-  const bea = "b".repeat(64);
-  writeView(
-    scope,
-    "from",
-    typedDraft(
-      mentionDraft({
-        text: "@Ada @Bea please look",
-        recipients: [
-          { pubkey: ada, name: "Ada", start: 0, end: 4, automatic: true },
-          { pubkey: bea, name: "Bea", start: 5, end: 9, automatic: true },
-        ],
-      }),
-    ),
-  );
-  writeView(scope, "to", null);
-  expect(carryHeldDraft(scope, "from", "to", [bea])).toBe(true);
-  const carried = mentionDraft(readView(scope, "to", null));
-  expect(carried.text).toBe("@Bea please look");
-  expect(carried.recipients.map(({ pubkey }) => pubkey)).toEqual([bea]);
-});
+it.each(["automatic", "seeded"])(
+  "leaves behind an %s tag for an agent outside the confirmed chat",
+  (mark) => {
+    const scope = "reply-hold-members";
+    const ada = "a".repeat(64);
+    const bea = "b".repeat(64);
+    writeView(
+      scope,
+      "from",
+      typedDraft(
+        mentionDraft({
+          text: "@Ada @Bea please look",
+          recipients: [
+            { pubkey: ada, name: "Ada", start: 0, end: 4, [mark]: true },
+            { pubkey: bea, name: "Bea", start: 5, end: 9, [mark]: true },
+          ],
+        }),
+      ),
+    );
+    writeView(scope, "to", null);
+    expect(carryHeldDraft(scope, "from", "to", [bea])).toBe(true);
+    const carried = mentionDraft(readView(scope, "to", null));
+    expect(carried.text).toBe("@Bea please look");
+    expect(carried.recipients.map(({ pubkey }) => pubkey)).toEqual([bea]);
+  },
+);
 
 const plan = (items: string[]) => ({
   kind: "plugin" as const,

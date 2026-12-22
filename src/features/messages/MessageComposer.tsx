@@ -4123,7 +4123,9 @@ function Composer({
       completion.composing.current
     )
       return;
-    if (recipientSet || recipientSetActive.current) return;
+    // A set decides whom an untouched box tags. It leaves a typed draft alone,
+    // so a new reply target still withdraws what Buzz tagged there before it.
+    const setActive = !!recipientSet || recipientSetActive.current;
     // Content the user put in, unlike this effect's own prefill, closes the
     // seed until the composer is shown again, even once it is cleared.
     const automatic =
@@ -4136,18 +4138,37 @@ function Composer({
       const empty = mentionDraft("");
       valueRef.current = empty;
       updateDraft(empty);
-      input.current?.reset(empty);
+      resetInput(empty);
       automaticTag.current = undefined;
     };
     // Alone with agents, the toolbar holds them, never the text: a prefill
     // made before that was known is withdrawn.
-    if (routing) {
-      if (automatic && valueRef.current.recipients.length) {
-        const empty = mentionDraft("");
-        valueRef.current = empty;
-        updateDraft(empty);
-        resetInput(empty);
-        automaticTag.current = undefined;
+    if (routing) return withdrawPrefill();
+    const retargeted = seedTarget.current !== replyParentId;
+    // A page or plugin default stands in for the seed, whatever the target.
+    const seedAwaited = !seedSource && !seedMention;
+    if (!untouchedDraft(valueRef.current) && !automatic) {
+      if (!setActive) seedClosed.current = true;
+      // The viewer's text stays, and so do the tags they picked. A new reply
+      // target still answers someone else, so the tags Buzz put in itself are
+      // swapped for that target's.
+      const kept = valueRef.current.recipients.filter((item) => !item.seeded);
+      // A swap that can't happen yet, as while a send is pending, is tried
+      // again: the target counts as seen only once its swap is settled.
+      if (!retargeted || submission) seedTarget.current = replyParentId;
+      else if ((seedSource || seedAwaited) && !sendPending) {
+        // With no seed yet, no one is known to be tagged for this target.
+        const next =
+          setActive || !seedSource
+            ? []
+            : seedMentions(session, seedSource).recipients.filter(
+                (item) => !kept.some((other) => other.pubkey === item.pubkey),
+              );
+        // Nothing of Buzz's is left in the draft: there is nothing to swap.
+        const swaps = kept.length !== valueRef.current.recipients.length;
+        if (!swaps || replaceRecipients([...kept, ...next])) {
+          seedTarget.current = replyParentId;
+        }
       }
       return;
     }

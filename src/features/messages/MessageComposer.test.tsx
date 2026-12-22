@@ -11495,6 +11495,56 @@ it("a plugin chip makes a draft the viewer's, so a changed set leaves its tags a
   expect(seen.chips?.list).toEqual([chip]);
 });
 
+it("keeps a plugin chip when a new reply target swaps the tag Buzz put in", () => {
+  const seen: { chips: ComposerAccessoryProps["chips"] } = { chips: undefined };
+  const accessories: readonly Contribution<ComposerAccessory>[] = [
+    {
+      id: "fixture",
+      key: "test/fixture",
+      pluginId: "test",
+      revision: "1",
+      title: "Fixture",
+      component: (props: ComposerAccessoryProps) => {
+        seen.chips = props.chips;
+        return null;
+      },
+      chip: {},
+    },
+  ];
+  const h = mount({
+    extensions: {
+      ...pluginDefault().extensions,
+      accessories: { snapshot: () => accessories, subscribe: () => () => {} },
+    },
+    threadRootId: "root",
+    replyParentId: "honey",
+    threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+  });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Ada", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("@Ada ");
+  const chip = { id: "plan", label: "Plan" };
+  act(() => {
+    expect(seen.chips?.insert(chip)).toBe(true);
+  });
+  h.retarget({
+    replyParentId: "bea",
+    threadSeed: { id: "root:bea", mentions: [second.pubkey] },
+  });
+  expect(h.input().value.trim()).toBe("@Bea");
+  expect(seen.chips?.list).toEqual([chip]);
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "root:bob", mentions: [] },
+  });
+  expect(h.input().value.trim()).toBe("");
+  expect(seen.chips?.list).toEqual([chip]);
+});
+
 it("keeps an empty or ineligible winning contribution ahead of other defaults", () => {
   const preferred = pluginDefault([]);
   const fallback = pluginDefault(second.pubkey);
