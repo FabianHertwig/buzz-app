@@ -113,7 +113,10 @@ export function solveFold(
     const { id, taken, guessed } = state.expect;
     const expected = guessed.reduce(
       (sum, control) => sum + (read.live[control] ?? 0),
-      state.expect.natural,
+      // On the first fold the menu can appear with the step. Its width
+      // was unknown then, so don't charge it against what the step freed.
+      state.expect.natural +
+        (taken && state.more === undefined ? (read.more ?? 0) : 0),
     );
     widths[id] = Math.max(0, taken ? expected - natural : natural - expected);
   }

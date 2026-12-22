@@ -87,7 +87,8 @@ function settle(state: FoldState, available: number, toolbar = bar()) {
       read(toolbar, state, available),
     );
     if (next === state) return { state, reads, seen };
-    if (next.hidden !== state.hidden) seen.push(next.hidden.join(","));
+    if (next.hidden.join() !== state.hidden.join())
+      seen.push(next.hidden.join(","));
     state = next;
   }
   throw new Error("did not settle");
@@ -147,6 +148,12 @@ it("opens skinny and jumps wide in a few reads each way", () => {
   const wide = settle(skinny.state, 2000);
   expect(wide.state.hidden).toEqual([]);
   expect(wide.reads).toBeLessThanOrEqual(2);
+  // Without emoji, More tools appears as the pill compacts. When the
+  // toolbar widens, the extra face fits alongside the compact pill.
+  const toolbar = bar();
+  toolbar.controls.emoji = 0;
+  const tight = settle(unfolded, 100, toolbar);
+  expect(settle(tight.state, 193, toolbar).state.hidden.at(-1)).toBe("compact");
 });
 
 it("brings the last two back together, so the menu leaves with them", () => {
