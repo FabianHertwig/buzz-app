@@ -2697,7 +2697,9 @@ export class AgentRunners {
           const ticks = (stream: Stream) =>
             coveredSince(stream, channels) !== undefined &&
             through(stream) >= due(stream);
-          if (tick)
+          // After a sleep the socket can look connected but be dead: until it
+          // answers, the checkpoint stays where a reconnect reads from.
+          if (tick && this.host.online?.(agent) !== false)
             for (const stream of streams.filter(ticks)) {
               const checkpoint = this.checkpoints[stream.key];
               if (checkpoint && !checkpoint.upper && checkpoint.through < now) {

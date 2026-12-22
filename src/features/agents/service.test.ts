@@ -14275,6 +14275,32 @@ it("catches a kind 9 watch up on what it missed, oldest first in batches, and no
   }
 });
 
+it("catches a watch up on what it missed asleep when the app restarts on waking", async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  try {
+    const storage = memoryStorage();
+    const first = await setup({ storage, identities: [echo] });
+    await first.service.save(bot, {
+      attentionEnabled: true,
+      attention: { ...chat, "watch/channel": null },
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    const missed = posted("missed", nowSeconds() + 1_800);
+    vi.setSystemTime(Date.now() + 3_600_000);
+    // The first tick awake, before the dead socket fails its probe.
+    await vi.advanceTimersByTimeAsync(5_000);
+    first.connect(false);
+    const second = await setup({
+      storage,
+      identities: [echo],
+      history: [missed],
+    });
+    await vi.waitFor(() => expect(heard(second.run)).toEqual(["missed"]));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 describe("a turn closing or reloading the app stopped", () => {
   const working = () => new Promise<void>(() => {});
   const mention = () =>
