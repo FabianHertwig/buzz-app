@@ -1,5 +1,6 @@
+import { existsSync } from "node:fs";
 import { afterEach, assert, expect, it, vi } from "vitest";
-import { isSoundName, playNotificationSound } from "./sound";
+import { isSoundName, playNotificationSound, SOUND_NAMES } from "./sound";
 
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
@@ -244,3 +245,11 @@ it.each(["resume", "fetch", "http", "decode", "start"] as const)(
     await retry.finished;
   },
 );
+
+it("ships every sound for macOS notifications, which would otherwise not play it", () => {
+  expect(
+    SOUND_NAMES.filter(
+      (name) => !existsSync(`src-tauri/resources/sounds/${name}.caf`),
+    ),
+  ).toEqual([]);
+});

@@ -122,14 +122,21 @@ pub(crate) fn focus<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> Resu
     }
 }
 
-fn validate(id: &str, title: &str, body: &str) -> Result<(), String> {
-    if uuid::Uuid::parse_str(id).is_err() || title.len() > 4096 || body.len() > 4096 {
+fn validate(id: &str, title: &str, body: &str, sound: Option<&str>) -> Result<(), String> {
+    if uuid::Uuid::parse_str(id).is_err()
+        || title.len() > 4096
+        || body.len() > 4096
+        || sound.is_some_and(|name| !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+    {
         return Err("Invalid desktop notification".into());
     }
     Ok(())
 }
 
+/// `sound` names a bundled alert sound. Only macOS plays it; elsewhere the
+/// renderer plays alert audio and sends none.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri passes each IPC field as an argument.
 pub(crate) async fn notification_show<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     window: tauri::WebviewWindow<R>,
@@ -137,12 +144,13 @@ pub(crate) async fn notification_show<R: tauri::Runtime>(
     id: String,
     title: String,
     body: String,
+    sound: Option<String>,
     on_event: Channel<Response>,
 ) -> Result<Option<String>, String> {
     if window.label() != "main" {
         return Err("Desktop notifications belong to the main window".into());
     }
-    validate(&id, &title, &body)?;
+    validate(&id, &title, &body, sound.as_deref())?;
     let responder = app.clone();
     let request_id = id.clone();
     #[cfg(target_os = "macos")]
@@ -162,25 +170,18 @@ pub(crate) async fn notification_show<R: tauri::Runtime>(
     }))?;
     // Admission returns promptly. Submission errors arrive on the pre-registered
     // channel; no platform's return value is claimed as proof of a visible banner.
-    show(app, request_id, title, body, pending);
     #[cfg(target_os = "macos")]
-    drop(admission);
+    {
+        macos::show(request_id, title, body, sound, pending);
+        drop(admission);
+    }
+    #[cfg(not(target_os = "macos"))]
+    show(app, request_id, title, body, pending);
     Ok(retired)
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-
-#[cfg(target_os = "macos")]
-fn show<R: tauri::Runtime>(
-    _app: tauri::AppHandle<R>,
-    id: String,
-    title: String,
-    body: String,
-    pending: Arc<Pending>,
-) {
-    macos::show(id, title, body, pending);
-}
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -302,8 +303,27 @@ mod tests {
 
     #[test]
     fn ingress_accepts_only_bounded_text_and_an_opaque_id() {
-        assert!(validate(&uuid::Uuid::new_v4().to_string(), "Buzz", "Hello").is_ok());
-        assert!(validate("not a presentation ID", "Buzz", "Hello").is_err());
-        assert!(validate(&uuid::Uuid::new_v4().to_string(), "Buzz", &"x".repeat(4097)).is_err());
+        assert!(validate(
+            &uuid::Uuid::new_v4().to_string(),
+            "Buzz",
+            "Hello",
+            Some("oh-no")
+        )
+        .is_ok());
+        assert!(validate("not a presentation ID", "Buzz", "Hello", None).is_err());
+        assert!(validate(
+            &uuid::Uuid::new_v4().to_string(),
+            "Buzz",
+            &"x".repeat(4097),
+            None
+        )
+        .is_err());
+        assert!(validate(
+            &uuid::Uuid::new_v4().to_string(),
+            "Buzz",
+            "Hello",
+            Some("../ping")
+        )
+        .is_err());
     }
 }

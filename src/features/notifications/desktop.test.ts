@@ -107,6 +107,8 @@ it("the default service sends desktop banners via the native bridge and shared p
   expect(sdk.show).toHaveBeenCalledExactlyOnceWith("notification_show", {
     title: "Buzz",
     body: "New mentions",
+    // macOS plays the sound, so its Focus can silence it.
+    sound: "flutter",
     id: expect.any(String),
     onEvent: expect.objectContaining({ onmessage: expect.any(Function) }),
   });
@@ -345,6 +347,7 @@ it("the production desktop adapter forwards the message title and preview unchan
   expect(sdk.show).toHaveBeenCalledExactlyOnceWith("notification_show", {
     title: "Pinky mentioned you in #Room",
     body: "Hello Wes",
+    sound: "flutter",
     id: expect.any(String),
     onEvent: expect.objectContaining({ onmessage: expect.any(Function) }),
   });

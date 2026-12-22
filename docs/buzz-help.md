@@ -1253,6 +1253,10 @@ alert can't be shown because notifications are off, Buzz reminds you, at most
 once a week, with a link to the settings that turn them back on. Windows and
 Linux have no permission prompt, and a browser asks only from Settings.
 
+On macOS the system plays alert sounds with the banner, so a macOS Focus such as
+Do Not Disturb silences both unless it allows Buzz. If banners appear without
+sound, check that sound is on for Buzz in **System Settings → Notifications**.
+
 ### Huddle voice isn't working
 
 Check microphone permission (macOS: **System Settings → Privacy & Security →

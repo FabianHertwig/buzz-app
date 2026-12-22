@@ -20,5 +20,10 @@
         "visible": false
       }
     ]
+  },
+  "bundle": {
+    "resources": {
+      "resources/sounds/": ""
+    }
   }
 }

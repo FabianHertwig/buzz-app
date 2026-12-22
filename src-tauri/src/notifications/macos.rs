@@ -16,7 +16,7 @@ use objc2_foundation::{NSArray, NSError, NSObject, NSString};
 use objc2_user_notifications::{
     UNAuthorizationStatus, UNMutableNotificationContent, UNNotificationDefaultActionIdentifier,
     UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
-    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
 use super::{Outcome, Pending};
@@ -102,12 +102,27 @@ pub(super) fn make_room(count: &super::Notifications) -> Option<String> {
 
 /// How a notification is presented while Buzz is the active application.
 /// `Banner` interrupts, `List` keeps the Notification Center entry so a missed
-/// banner stays reachable. `Sound` and `Badge` are deliberately absent: alert
-/// audio is app-owned (the renderer plays the chosen sound, and submissions are
-/// always silent so the OS cannot play a second one), and the Dock badge is
-/// projected from unread state rather than individual notifications.
+/// banner stays reachable. `Sound` plays the request's own sound, if it has one,
+/// so Focus silences it with the banner. `Badge` is deliberately absent: the Dock
+/// badge is projected from unread state rather than individual notifications.
 fn foreground_presentation() -> UNNotificationPresentationOptions {
-    UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List
+    UNNotificationPresentationOptions::Banner
+        | UNNotificationPresentationOptions::List
+        | UNNotificationPresentationOptions::Sound
+}
+
+/// macOS plays the sound, not the renderer: Focus and the Buzz row in System
+/// Settings can only silence audio that belongs to the notification. The files
+/// sit at the root of the app's Resources, where `soundNamed` looks.
+fn content(title: &str, body: &str, sound: Option<&str>) -> Retained<UNMutableNotificationContent> {
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(title));
+    content.setBody(&NSString::from_str(body));
+    if let Some(name) = sound {
+        let file = NSString::from_str(&format!("{name}.caf"));
+        content.setSound(Some(&UNNotificationSound::soundNamed(&file)));
+    }
+    content
 }
 
 struct DelegateIvars {
@@ -138,8 +153,7 @@ define_class!(
             // in view unless Notify while viewing is on, and applies the
             // read/mute/category gates. Suppressing the banner here would
             // overrule that decision and leave Notify while viewing with no
-            // visible effect on macOS. Sound stays app-owned, so the banner is
-            // presented silently and the renderer plays the chosen alert.
+            // visible effect on macOS.
             completion.call((foreground_presentation(),));
         }
 
@@ -187,7 +201,13 @@ pub(crate) fn init() {
     });
 }
 
-pub(super) fn show(id: String, title: String, body: String, pending: Arc<Pending>) {
+pub(super) fn show(
+    id: String,
+    title: String,
+    body: String,
+    sound: Option<String>,
+    pending: Arc<Pending>,
+) {
     if !crate::dock::bundled() {
         pending.finish(Outcome::Failed(
             "macOS notifications are unavailable when Buzz is not running from an app bundle"
@@ -220,9 +240,7 @@ pub(super) fn show(id: String, title: String, body: String, pending: Arc<Pending
         if !registry.contains(&id) {
             return;
         }
-        let content = UNMutableNotificationContent::new();
-        content.setTitle(&NSString::from_str(&title));
-        content.setBody(&NSString::from_str(&body));
+        let content = content(&title, &body, sound.as_deref());
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
             &NSString::from_str(&id),
             &content,
@@ -535,16 +553,21 @@ mod permission_tests {
         );
     }
     #[test]
-    fn foreground_presentation_banners_without_borrowing_sound_or_badge() {
+    fn foreground_presentation_banners_with_sound_but_no_badge() {
         let options = foreground_presentation();
         // The frontend's policy, not this delegate, decides whether an alert is
         // worth interrupting for; a foreground alert that reached the OS shows.
         assert!(options.contains(UNNotificationPresentationOptions::Banner));
         // A missed banner stays reachable in Notification Center.
         assert!(options.contains(UNNotificationPresentationOptions::List));
-        // Alert audio is app-owned and the Dock badge comes from unread state.
-        assert!(!options.contains(UNNotificationPresentationOptions::Sound));
+        assert!(options.contains(UNNotificationPresentationOptions::Sound));
+        // The Dock badge comes from unread state.
         assert!(!options.contains(UNNotificationPresentationOptions::Badge));
+    }
+    #[test]
+    fn the_notification_carries_its_sound_so_focus_can_silence_it() {
+        assert!(content("Buzz", "Hello", Some("ping")).sound().is_some());
+        assert!(content("Buzz", "Hello", None).sound().is_none());
     }
     #[test]
     fn authorization_projection() {

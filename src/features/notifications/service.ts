@@ -680,16 +680,26 @@ export class NotificationsService extends Service implements Notifications {
       this.pending.delete(item);
       // The item is out of `pending`, so register its audio decision for
       // sticky cancellation by `revalidate` while the submission is
-      // outstanding. Sound off at submission means no decision at all.
-      const decision = this.soundEnabled(item.category)
-        ? { item, cancelled: false }
-        : null;
+      // outstanding. Sound off at submission means no decision at all, and a
+      // platform that plays sound gets it with the banner instead.
+      const audible = this.soundEnabled(item.category);
+      const decision =
+        audible && !this.platform.playsSound
+          ? { item, cancelled: false }
+          : null;
       if (decision) this.sounding.add(decision);
       try {
         await this.platform.show(
           {
             id: crypto.randomUUID(),
             ...item.text(),
+            ...(audible &&
+              this.platform.playsSound && {
+                sound: resolveCategorySound(
+                  this.state.preferences.sounds,
+                  item.category,
+                ),
+              }),
           },
           () => {
             if (this.closed || generation !== this.generation) return;
@@ -718,7 +728,7 @@ export class NotificationsService extends Service implements Notifications {
       } finally {
         if (decision) this.sounding.delete(decision);
       }
-      // Banners are always submitted silent; the selected per-category sound
+      // Without platform sound, banners are silent; the per-category sound
       // plays here once the platform accepted the presentation — but only if
       // the decision survived: not stickily cancelled by any intervening
       // revocation while the submission was outstanding, same account

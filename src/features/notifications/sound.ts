@@ -1,6 +1,8 @@
 import type { NotificationCategory } from "./preferences";
 
-/** Bundled alert sounds under public/sounds, shared with the reference client. */
+/** Bundled alert sounds under public/sounds, shared with the reference client.
+ * macOS plays the copies in src-tauri/resources/sounds, in a format its
+ * notifications accept: `afconvert -f caff -d ima4 <name>.mp3 <name>.caf`. */
 export const SOUND_NAMES = [
   "bong",
   "boo",
