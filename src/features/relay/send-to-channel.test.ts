@@ -12,7 +12,7 @@ import {
 } from "../messages/message-tokens";
 import { createOutbox } from "./outbox";
 import { foldMessages } from "./fold";
-import { keypair, message, signed } from "./testing";
+import { keypair, message, sendQueue, signed } from "./testing";
 import type { EventData, RelayEvent } from "./events";
 
 const author = keypair();
@@ -432,7 +432,16 @@ it("a host reply signs its chips once and retries the exact bytes; the public AP
   assert.exists(saved);
   expect(saved.id).toBe(id);
   expect(saved.tags).toContainEqual(messageTokenTags([token])[0]);
-  // An uncertain outcome retries on its own after a backoff.
+  // With the send queue an uncertain outcome retries on its own after a
+  // backoff. The journal waits for Retry.
+  if (!sendQueue) {
+    await vi.waitFor(() =>
+      expect(
+        h.outbox.snapshot().find((item) => item.event.id === id)?.delivery,
+      ).toBe("unknown"),
+    );
+    h.outbox.retry(id);
+  }
   await vi.waitFor(() => expect(h.writer.publish).toHaveBeenCalledTimes(2), {
     timeout: 3000,
   });

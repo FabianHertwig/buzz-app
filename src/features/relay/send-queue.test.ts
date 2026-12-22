@@ -201,6 +201,7 @@ it.each([
     "retry",
   ],
   ["lost connection", new Error("socket closed"), true, "retry"],
+  ["relay fault", new PublishRejected("x", "error: try again"), true, "retry"],
   ["block", new PublishRejected("x", "blocked: no"), true, "failed"],
   ["restriction", new PublishRejected("x", "restricted: no"), true, "failed"],
   ["invalid event", new PublishRejected("x", "invalid: bad"), true, "failed"],
@@ -308,8 +309,8 @@ it("keeps an expired message and its edit when the replacement cannot be saved",
     .fn(write)
     .mockRejectedValueOnce(new Error("Disk full")) as typeof storage.write;
   const next = draft("hello");
-  h.queue.retry(old.id, () => next);
-  await vi.advanceTimersByTimeAsync(0);
+  // The caller hears why, to say so beside the message.
+  await expect(h.queue.retry(old.id, () => next)).rejects.toThrow("Disk full");
   expect(rows(storage).sort()).toEqual([old.id, edit.id].sort());
   expect(h.queue.records().map((op) => op.id)).toEqual([old.id, edit.id]);
   expect(h.publish).not.toHaveBeenCalled();
@@ -368,6 +369,32 @@ it("checks again on reconnect and sends what the relay does not have", async () 
   expect(h.publish).toHaveBeenCalledOnce();
   await vi.advanceTimersByTimeAsync(1000);
   expect(h.publish).toHaveBeenCalledTimes(2);
+  expect(h.queue.records()).toEqual([]);
+});
+
+it("a read-back the relay does not answer holds only its own conversation, for 30 seconds", async () => {
+  const h = setup();
+  await h.queue.ready;
+  h.publish.mockRejectedValueOnce(new Error("socket closed"));
+  const event = draft("hello");
+  void h.queue.enqueue(event);
+  await vi.advanceTimersByTimeAsync(0);
+  h.read.mockImplementationOnce(() => new Promise(() => {}));
+  h.queue.reconnected();
+  const other = draft("other", "b");
+  void h.queue.enqueue(other);
+  // Past its backoff, the first still waits for the read.
+  await vi.advanceTimersByTimeAsync(29_999);
+  expect(h.publish.mock.calls.map(([sent]) => sent.id)).toEqual([
+    event.id,
+    other.id,
+  ]);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.publish.mock.calls.map(([sent]) => sent.id)).toEqual([
+    event.id,
+    other.id,
+    event.id,
+  ]);
   expect(h.queue.records()).toEqual([]);
 });
 
@@ -495,26 +522,33 @@ it("settles a message the relay echoes while it is still sending", async () => {
   expect(h.queue.records()).toEqual([]);
 });
 
-it("sends nothing for a row another window discarded before publication", async () => {
-  const storage = memorySendQueueStorage();
-  let prepared!: () => void;
-  const h = setup({
-    storage,
-    preparePublish: () =>
-      new Promise((resolve) => {
-        prepared = () => resolve(undefined);
-      }),
-  });
-  await h.queue.ready;
-  const event = draft("hello");
-  await h.queue.enqueue(event);
-  await vi.advanceTimersByTimeAsync(0);
-  await storage.write({ remove: [event.id] });
-  prepared();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(h.publish).not.toHaveBeenCalled();
-  expect(h.queue.records()).toEqual([]);
-});
+it.each(["another", "this"])(
+  "sends nothing for a row %s window discarded before publication",
+  async (window) => {
+    const storage = memorySendQueueStorage();
+    let prepared!: () => void;
+    const h = setup({
+      storage,
+      preparePublish: () =>
+        new Promise((resolve) => {
+          prepared = () => resolve(undefined);
+        }),
+    });
+    await h.queue.ready;
+    const event = draft("hello");
+    await h.queue.enqueue(event);
+    await vi.advanceTimersByTimeAsync(0);
+    // Nothing has reached the relay, so this window can still stop it.
+    if (window === "this")
+      expect(await h.queue.dismiss(event.id)).toEqual([event.id]);
+    else await storage.write({ remove: [event.id] });
+    prepared();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.publish).not.toHaveBeenCalled();
+    expect(h.queue.records()).toEqual([]);
+    expect(rows(storage)).toEqual([]);
+  },
+);
 
 it("records each dispatch before publication, so a restart reads it back", async () => {
   const storage = memorySendQueueStorage();
@@ -804,18 +838,34 @@ function deferred() {
 /** One lock per name, shared by every window that holds this queue. */
 function locking<T extends SendQueueStorage>(
   queue: T,
-): T & Required<Pick<SendQueueStorage, "lock">> {
-  const tails = new Map<string, Promise<unknown>>();
+): T & Required<Pick<SendQueueStorage, "lock" | "tryLock">> {
+  /** Each held lock, with those waiting for it in order. */
+  const waiting = new Map<string, (() => void)[]>();
+  const hold = (id: string) =>
+    new Promise<() => void>((held) => {
+      const release = () => {
+        const next = waiting.get(id)?.shift();
+        if (next) next();
+        else waiting.delete(id);
+      };
+      const waiters = waiting.get(id);
+      if (waiters) waiters.push(() => held(release));
+      else {
+        waiting.set(id, []);
+        held(release);
+      }
+    });
   return {
     ...queue,
-    lock(id, run) {
-      const work = (tails.get(id) ?? Promise.resolve()).then(run);
-      tails.set(
-        id,
-        work.catch(() => {}),
-      );
-      return work;
+    async lock(id, run) {
+      const release = await hold(id);
+      try {
+        return await run();
+      } finally {
+        release();
+      }
     },
+    tryLock: (id) => (waiting.has(id) ? Promise.resolve(undefined) : hold(id)),
   };
 }
 const offline = {
@@ -841,6 +891,32 @@ it("one window sends a write another is sending only if it did not land", async 
   publication.resolve();
   await vi.advanceTimersByTimeAsync(0);
   expect(sender.publish).toHaveBeenCalledOnce();
+  expect(other.publish).not.toHaveBeenCalled();
+  expect(saved(storage)).toEqual([]);
+  expect(other.queue.records()).toEqual([]);
+});
+
+it("only one of two windows signs and sends a write both hold", async () => {
+  const storage = locking(memorySendQueueStorage());
+  const sender = setup({ storage });
+  await sender.queue.ready;
+  const signing = deferred();
+  sender.sign.mockImplementationOnce(async (template) => {
+    await signing.promise;
+    return signed(viewer, template);
+  });
+  const event = draft("hello");
+  await sender.queue.enqueue(event);
+  await vi.advanceTimersByTimeAsync(0);
+  const other = setup({ storage });
+  await other.queue.ready;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(other.sign).not.toHaveBeenCalled();
+  signing.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(sender.sign).toHaveBeenCalledOnce();
+  expect(sender.publish).toHaveBeenCalledOnce();
+  expect(other.sign).not.toHaveBeenCalled();
   expect(other.publish).not.toHaveBeenCalled();
   expect(saved(storage)).toEqual([]);
   expect(other.queue.records()).toEqual([]);

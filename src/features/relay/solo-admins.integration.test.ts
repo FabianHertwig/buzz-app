@@ -1,6 +1,6 @@
 import { assert, afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "./session";
-import { keypair, metadata, ownedProfile, signed } from "./testing";
+import { keypair, metadata, ownedProfile, sendQueue, signed } from "./testing";
 import { matchesEvent } from "./projection";
 import { SOLO_LABEL } from "../solo/labels";
 import { soloAdminKey } from "./solo-admins";
@@ -403,8 +403,9 @@ it("finishes setup that expires while a send waits on an unreadable create", asy
   );
   first.dispose();
   const resumed = await h.open();
-  // A failed message holds its conversation's later sends until discarded.
-  await resumed.session.outbox?.dismiss(message);
+  // With the send queue a failed message holds its conversation's later
+  // sends until discarded.
+  if (sendQueue) await resumed.session.outbox?.dismiss(message);
   const blocked = h.blockedCreateReads();
   const next = resumed.session.messages.send(
     h.channel,
@@ -419,27 +420,34 @@ it("finishes setup that expires while a send waits on an unreadable create", asy
     .spyOn(Date, "now")
     .mockReturnValue(Date.now() + 16 * 60 * 1000);
   try {
-    // Past the relay's timestamp window the held message expires unsent;
-    // Retry sends a new copy.
-    await vi.waitFor(
-      () =>
+    if (sendQueue) {
+      // Past the relay's timestamp window the held message expires unsent;
+      // Retry sends a new copy.
+      await vi.waitFor(
+        () =>
+          expect(
+            resumed.session.outbox
+              ?.snapshot()
+              .find((item) => item.event.id === next),
+          ).toMatchObject({
+            delivery: "failed",
+            error: "Not sent. Retry sends it again as a new message.",
+          }),
+        { timeout: 10_000 },
+      );
+      expect(h.events.has(next)).toBe(false);
+      // Setup still finishes.
+      await vi.waitFor(() =>
         expect(
-          resumed.session.outbox
-            ?.snapshot()
-            .find((item) => item.event.id === next),
-        ).toMatchObject({
-          delivery: "failed",
-          error: "Not sent. Retry sends it again as a new message.",
-        }),
-      { timeout: 10_000 },
-    );
-    expect(h.events.has(next)).toBe(false);
-    // Setup still finishes.
-    await vi.waitFor(() =>
-      expect(
-        resumed.session.outbox?.snapshot().some((item) => item.recovery),
-      ).toBe(false),
-    );
+          resumed.session.outbox?.snapshot().some((item) => item.recovery),
+        ).toBe(false),
+      );
+    }
+    // The journal sends the held message once setup finishes.
+    else
+      await vi.waitFor(() => expect(h.events.has(next)).toBe(true), {
+        timeout: 10_000,
+      });
     expect(h.adminPublish).toHaveBeenCalledOnce();
   } finally {
     clock.mockRestore();
@@ -514,8 +522,9 @@ it("sends from a window whose setup another window already finished", async () =
   );
   const second = await h.open();
   first.dispose();
-  // A failed message holds its conversation's later sends until discarded.
-  await second.session.outbox?.dismiss(message);
+  // With the send queue a failed message holds its conversation's later
+  // sends until discarded.
+  if (sendQueue) await second.session.outbox?.dismiss(message);
   h.finishElsewhere();
   const next = second.session.messages.send(
     h.channel,

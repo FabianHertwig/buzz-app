@@ -12,6 +12,7 @@ import {
   metadata,
   profile,
   roster,
+  sendQueue,
   signed,
 } from "./testing";
 
@@ -763,10 +764,21 @@ it("delivers more than 256 messages and restores none of them as unsent", async 
   expect(restored.session.outbox.snapshot()).toHaveLength(0);
   expect(h.publications).toHaveLength(0);
   expect(events).toHaveLength(270);
+  if (sendQueue) return;
+  // The journal keeps the messages it confirmed and restores them as seen.
+  const view = restored.session.observe([
+    { kinds: [9], "#h": ["c"], limit: 80 },
+  ]);
+  expect(view.snapshot().events).toHaveLength(270);
+  expect(
+    view.snapshot().events.find((event) => event.id === events[0]?.id)
+      ?.delivery,
+  ).toBe("seen");
 }, 20000);
 
 it("persists queued intent even if the session closes before asynchronous storage hydration", async () => {
   const load = deferred<readonly OutgoingEvent[]>();
+  let saved: readonly OutgoingEvent[] = [];
   const queued = memorySendQueueStorage();
   const sign = vi.fn();
   const owner = createRelaySession(
@@ -778,7 +790,12 @@ it("persists queued intent even if the session closes before asynchronous storag
       writer: { sign, publish: vi.fn() },
     },
     {
-      outboxStorage: { load: () => load.promise, save: () => {} },
+      outboxStorage: {
+        load: () => load.promise,
+        save: (records) => {
+          saved = records;
+        },
+      },
       sendQueueStorage: queued,
     },
   );
@@ -787,8 +804,11 @@ it("persists queued intent even if the session closes before asynchronous storag
   load.resolve([]);
   await flush();
   await flush();
+  // A new message is saved in the send queue, or in the journal.
   expect(
-    (queued.rows() as OutgoingEvent[]).some((item) => item.event.id === id),
+    (sendQueue ? (queued.rows() as OutgoingEvent[]) : saved).some(
+      (item) => item.event.id === id,
+    ),
   ).toBe(true);
   expect(sign).not.toHaveBeenCalled();
 });

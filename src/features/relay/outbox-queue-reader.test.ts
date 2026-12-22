@@ -195,7 +195,7 @@ it("reads the rows a version 1 send queue saved, kept here as it wrote them", as
     author,
     { sign: async (event) => signed(viewer, event), publish: async () => {} },
     journal(),
-    { queueStorage: queue },
+    { queueStorage: queue, sendQueue: false },
   );
   owners.push(owner);
   await owner.outbox.ready();

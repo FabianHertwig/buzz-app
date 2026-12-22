@@ -11,6 +11,7 @@ import {
   metadata,
   roster,
   scriptedTransport,
+  sendQueue,
   signed,
 } from "./testing";
 import type { LiveCallbacks } from "./live";
@@ -217,8 +218,13 @@ it.each(["connected", "retrying"] as const)(
 );
 it.each([
   ["refused", new PublishRejected("blocked"), "failed"],
-  // An uncertain outcome waits to send again.
-  ["left unanswered", new Error("timed out"), "sending"],
+  // An uncertain outcome waits to send again in the send queue, and for
+  // Retry in the journal.
+  [
+    "left unanswered",
+    new Error("timed out"),
+    sendQueue ? "sending" : "unknown",
+  ],
 ] as const)(
   "does not project an own send the relay %s",
   async (_outcome, error, delivery) => {
@@ -257,14 +263,19 @@ it("projects an unanswered own send once its read-back returns it", async () => 
       tags: [["h", "beta"]],
     });
     await vi.waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
-    expect(h.owner.session.outbox?.snapshot()[0]?.delivery).toBe("sending");
+    await vi.waitFor(() =>
+      expect(h.owner.session.outbox?.snapshot()[0]?.delivery).toBe(
+        sendQueue ? "sending" : "unknown",
+      ),
+    );
     const sent = h.publish.mock.calls[0]?.[0];
     assert.exists(sent);
     const beta = () =>
       h.channels.list().channels.find(({ id }) => id === "beta");
     expect(beta()?.lastActivityAt).toBeUndefined();
-    h.live().established(undefined);
-    // The background read-back waits for the reconnect's own reads.
+    // The journal reads back at once. The send queue reads back on
+    // reconnect, after the reconnect's own reads.
+    if (sendQueue) h.live().established(undefined);
     const readBack = await vi.waitFor(() => {
       const entry = h.wire.pending.find(({ filters }) =>
         filters.some((filter) => filter.ids?.includes(sent.id)),

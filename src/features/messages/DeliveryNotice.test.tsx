@@ -86,6 +86,20 @@ it("explains a refused retry and stops offering it until the delivery changes", 
   expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
 });
 
+it("explains a retry refused once the saved message was read", async () => {
+  const retry = vi.fn(async () => {
+    throw new Error(
+      "3 unsent here. Retry or discard them before sending more.",
+    );
+  });
+  render(<DeliveryNotice row={{ ...row, delivery: "failed" }} retry={retry} />);
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByText(/3 unsent here\./)).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Retry" }),
+  ).not.toBeInTheDocument();
+});
+
 it("discards an unsent message from this device, and says why a discard failed", async () => {
   const discard = vi
     .fn()

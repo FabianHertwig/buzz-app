@@ -19,6 +19,7 @@ import {
   message,
   metadata,
   roster,
+  sendQueue,
   signed,
   threadWindowQuery,
 } from "../relay/testing";
@@ -383,6 +384,19 @@ it.each(["reject", "commit"] as const)(
     });
     let holdRemoval = false;
     let operation: string | undefined;
+    // The journal and the send queue each remove the edit from their own store.
+    const storage: OutboxStorage = {
+      load: () => [],
+      async save(records) {
+        if (
+          holdRemoval &&
+          !records.some((item) => item.event.id === operation)
+        ) {
+          saving();
+          await gate;
+        }
+      },
+    };
     const queued = memorySendQueueStorage();
     const write = queued.write.bind(queued);
     queued.write = async (change) => {
@@ -398,10 +412,10 @@ it.each(["reject", "commit"] as const)(
     const owner = editOwner(
       viewer,
       [root, reply],
-      undefined,
+      sendQueue ? undefined : storage,
       publish,
       undefined,
-      queued,
+      sendQueue ? queued : undefined,
     );
     try {
       await authorize(owner);

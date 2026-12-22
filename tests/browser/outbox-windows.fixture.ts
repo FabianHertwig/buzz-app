@@ -141,8 +141,12 @@ async function read(database: string, store: string) {
 const api = {
   viewer,
   event,
-  /** `quiet` hears no other window's notices, as if each were lost. */
-  async open(options: { timeoutMs?: number; quiet?: boolean } = {}) {
+  /** `quiet` hears no other window's notices, as if each were lost.
+   * `sendQueue: false` is a build without the send queue, as shipped ones
+   * are: the journal sends what is typed. */
+  async open(
+    options: { timeoutMs?: number; quiet?: boolean; sendQueue?: boolean } = {},
+  ) {
     const journal = browserOutboxStorage(scope);
     const queue = browserSendQueueStorage(scope);
     if (options.quiet) {
@@ -178,6 +182,7 @@ const api = {
           return readsMiss ? [] : found;
         },
         timeoutMs: options.timeoutMs ?? 10_000,
+        sendQueue: options.sendQueue ?? true,
       },
     );
     await owner.outbox.ready();
@@ -268,7 +273,11 @@ const api = {
     land(copy);
     owner?.observe([copy]);
   },
-  retry: (id: string) => owner?.outbox.retry(id),
+  /** Started, never awaited: a retry can wait on a lock or a read the spec
+   * holds. */
+  retry(id: string) {
+    void owner?.outbox.retry(id);
+  },
   dismiss: async (id: string) => {
     await owner?.outbox.dismiss(id);
   },
@@ -297,6 +306,17 @@ const api = {
         refused: op.refused === true,
       })),
     };
+  },
+  /** Raises the queue database's version and adds a store, as a later build
+   * does. */
+  async upgradeQueue() {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("buzz-outbox-v3", 2);
+      request.onupgradeneeded = () => request.result.createObjectStore("later");
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    db.close();
   },
   /** Saves rows into the queue as another window or an earlier session did. */
   async seedQueue(rows: Record<string, unknown>[]) {

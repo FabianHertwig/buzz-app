@@ -25,6 +25,7 @@ import {
   metadata,
   roster,
   scriptedTransport,
+  sendQueue,
   signed,
 } from "./testing";
 const viewer = keypair(),
@@ -39,8 +40,8 @@ function memoryStorage(): OutboxStorage {
   };
 }
 const owners: ReturnType<typeof createRelaySession>[] = [];
-/** A kind the journal still owns: typed content goes to the send queue. */
-const JOURNAL_KIND = 1;
+/** A kind the journal sends: with the send queue on, messages go there. */
+const JOURNAL_KIND = sendQueue ? 1 : 9;
 function setup(
   storage = memoryStorage(),
   timeoutMs = 10000,
@@ -159,10 +160,17 @@ it("renders one local event immediately across channel, sidebar, and filtered pl
   assert.exists(publication);
   publication.resolve();
   await flush();
-  expect(h.outbox.snapshot()).toHaveLength(0);
+  expect(h.outbox.snapshot()).toMatchObject(
+    sendQueue ? [] : [{ delivery: "accepted" }],
+  );
   stale.respond([]);
   await refreshing;
   expect(view.snapshot().events).toHaveLength(1);
+  if (!sendQueue) {
+    h.next().respond([event]);
+    await flush(); // Internal sent-vs-seen confirmation.
+    expect(h.outbox.snapshot()).toHaveLength(0);
+  }
   const latest = view.refresh();
   h.next().respond([event]);
   await latest;
@@ -256,6 +264,10 @@ it("failed sends remain retryable, and retry republishes exactly the same signed
   assert.exists(publication);
   publication.resolve();
   await flush();
+  if (!sendQueue) {
+    h.next().respond([event]);
+    await flush();
+  }
   expect(h.outbox.snapshot()).toHaveLength(0);
 });
 it.each([
@@ -538,6 +550,11 @@ it("times out a non-cooperating publisher as unknown, then reconciles a relay ob
     item.filters[0]?.ids?.includes(id),
   );
   assert.exists(confirmation);
+  if (!sendQueue) {
+    const names = h.pending.find((item) => item.filters[0]?.kinds?.includes(0));
+    assert.exists(names); // Local-send enrichment is still held, not released for the test.
+    expect(names.signal?.aborted).toBe(false);
+  }
   expect(
     h.query.mock.calls.find(([filters]) => filters[0]?.ids?.includes(id))?.[3],
   ).toBe("foreground");
@@ -547,35 +564,80 @@ it("times out a non-cooperating publisher as unknown, then reconciles a relay ob
   h.dispose();
   expect(vi.getTimerCount()).toBe(0);
 });
-it("confirms an accepted send in the foreground, then retries in background", async () => {
-  vi.useFakeTimers();
-  const h = setup(undefined, undefined, 1);
-  const id = h.sendJournal();
-  await vi.advanceTimersByTimeAsync(0);
-  const signature = h.signatures.shift();
-  assert.exists(signature);
-  signature.resolve(signed(viewer, signature.event));
-  await vi.advanceTimersByTimeAsync(0);
-  const publication = h.publications.shift();
-  assert.exists(publication);
-  publication.resolve();
-  await vi.advanceTimersByTimeAsync(0);
-  const first = h.next();
-  expect(first.filters).toEqual([{ ids: [id], limit: 1 }]);
-  expect(h.query.mock.calls.at(-1)?.[3]).toBe("foreground");
-  first.respond([]);
-  for (const delay of [500, 1500, 4000, 10000]) {
-    await vi.advanceTimersByTimeAsync(delay);
-    const retry = h.next();
-    expect(retry.filters).toEqual([{ ids: [id], limit: 1 }]);
-    expect(h.query.mock.calls.at(-1)?.[3]).toBe("background");
-    retry.respond([]);
-  }
-  await vi.advanceTimersByTimeAsync(20000);
-  expect(h.pending).toHaveLength(0);
-  expect(h.outbox.snapshot()[0]?.delivery).toBe("accepted");
-  expect(h.publish).toHaveBeenCalledTimes(1);
-});
+it.skipIf(sendQueue)(
+  "confirms an accepted send ahead of held author enrichment, but retries in background",
+  async () => {
+    vi.useFakeTimers();
+    const h = setup(undefined, undefined, 1);
+    const id = h.send();
+    await vi.advanceTimersByTimeAsync(0);
+    const signature = h.signatures.shift();
+    assert.exists(signature);
+    const event = signed(viewer, signature.event);
+    signature.resolve(event);
+    await vi.advanceTimersByTimeAsync(0);
+    const names = h.next();
+    expect(names.filters[0]?.kinds).toEqual([0]);
+    const publication = h.publications.shift();
+    assert.exists(publication);
+    publication.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    const first = h.next();
+    expect(first.filters).toEqual([{ ids: [id], limit: 1 }]);
+    expect(h.query.mock.calls.at(-1)?.[3]).toBe("foreground");
+    expect(names.signal?.aborted).toBe(false);
+    first.respond([]);
+    await vi.advanceTimersByTimeAsync(501);
+    expect(h.pending).toHaveLength(0); // Retry yields to the still-held background name read.
+    names.respond([]);
+    await vi.advanceTimersByTimeAsync(0);
+    for (const delay of [1500, 4000, 10000, null]) {
+      const retry = h.next();
+      expect(retry.filters).toEqual([{ ids: [id], limit: 1 }]);
+      expect(h.query.mock.calls.at(-1)?.[3]).toBe("background");
+      retry.respond([]);
+      await vi.advanceTimersByTimeAsync(delay ?? 20000);
+    }
+    expect(h.pending).toHaveLength(0);
+    expect(
+      h.query.mock.calls.filter(([filters]) => filters[0]?.ids?.includes(id)),
+    ).toHaveLength(5);
+    expect(h.outbox.snapshot()[0]?.delivery).toBe("accepted");
+    expect(h.publish).toHaveBeenCalledTimes(1);
+  },
+);
+it.runIf(sendQueue)(
+  "confirms an accepted send in the foreground, then retries in background",
+  async () => {
+    vi.useFakeTimers();
+    const h = setup(undefined, undefined, 1);
+    const id = h.sendJournal();
+    await vi.advanceTimersByTimeAsync(0);
+    const signature = h.signatures.shift();
+    assert.exists(signature);
+    signature.resolve(signed(viewer, signature.event));
+    await vi.advanceTimersByTimeAsync(0);
+    const publication = h.publications.shift();
+    assert.exists(publication);
+    publication.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    const first = h.next();
+    expect(first.filters).toEqual([{ ids: [id], limit: 1 }]);
+    expect(h.query.mock.calls.at(-1)?.[3]).toBe("foreground");
+    first.respond([]);
+    for (const delay of [500, 1500, 4000, 10000]) {
+      await vi.advanceTimersByTimeAsync(delay);
+      const retry = h.next();
+      expect(retry.filters).toEqual([{ ids: [id], limit: 1 }]);
+      expect(h.query.mock.calls.at(-1)?.[3]).toBe("background");
+      retry.respond([]);
+    }
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(h.pending).toHaveLength(0);
+    expect(h.outbox.snapshot()[0]?.delivery).toBe("accepted");
+    expect(h.publish).toHaveBeenCalledTimes(1);
+  },
+);
 it("optimistic edits fold against retained message events and a rejected edit rolls back", async () => {
   const h = setup();
   await h.open();
@@ -1043,8 +1105,12 @@ it("a failing delivered observer cannot turn a confirmed send into failure", asy
   try {
     owner.outbox.send({ kind: 9, content: "hello", tags: [] });
     await vi.waitFor(() => expect(next).toHaveBeenCalledOnce());
-    expect(owner.outbox.snapshot()).toEqual([]);
-    expect(owner.local.snapshot()[0]?.delivery).toBe("seen");
+    expect(owner.outbox.snapshot()).toMatchObject(
+      sendQueue ? [] : [{ delivery: "accepted" }],
+    );
+    expect(owner.local.snapshot()[0]?.delivery).toBe(
+      sendQueue ? "seen" : "accepted",
+    );
   } finally {
     owner.dispose();
   }
@@ -1136,7 +1202,7 @@ it.each(["commit", "reject", "echo"] as const)(
   "serializes delayed dismissal with concurrent intent: %s",
   async (outcome) => {
     const event = signed(viewer, {
-      kind: JOURNAL_KIND,
+      kind: sendQueue ? JOURNAL_KIND : 40003,
       content: "Retained edit",
       tags: [["e", "a".repeat(64)]],
     });
@@ -2212,43 +2278,46 @@ it.each([
   },
 );
 
-it("announces unsent messages removed after 30 days, even before anyone listens", async () => {
-  const event = signed(viewer, {
-    kind: 9,
-    content: "Long expired",
-    tags: [["h", "c"]],
-    created_at: Math.floor((Date.now() - EXPIRED_RETENTION_MS) / 1000) - 1,
-  });
-  const queueStorage = memorySendQueueStorage();
-  const row = {
-    id: event.id,
-    lane: "channel:c",
-    class: "content",
-    state: "expired",
-    attempts: 1,
-    nextAttemptAt: 0,
-    deadline: 0,
-    event,
-    createdAt: Date.now() - EXPIRED_RETENTION_MS - 1,
-  };
-  await queueStorage.write({ insert: [row] });
-  const owner = createOutbox(
-    viewer.pubkey,
-    { sign: async (template) => signed(viewer, template), publish: vi.fn() },
-    { load: () => [], save() {} },
-    { queueStorage },
-  );
-  try {
-    await owner.outbox.ready();
-    const announced = vi.fn();
-    owner.outbox.observePurged?.(announced);
-    // Announced once the removal commits.
-    await vi.waitFor(() =>
-      expect(announced).toHaveBeenCalledExactlyOnceWith(1),
+it.runIf(sendQueue)(
+  "announces unsent messages removed after 30 days, even before anyone listens",
+  async () => {
+    const event = signed(viewer, {
+      kind: 9,
+      content: "Long expired",
+      tags: [["h", "c"]],
+      created_at: Math.floor((Date.now() - EXPIRED_RETENTION_MS) / 1000) - 1,
+    });
+    const queueStorage = memorySendQueueStorage();
+    const row = {
+      id: event.id,
+      lane: "channel:c",
+      class: "content",
+      state: "expired",
+      attempts: 1,
+      nextAttemptAt: 0,
+      deadline: 0,
+      event,
+      createdAt: Date.now() - EXPIRED_RETENTION_MS - 1,
+    };
+    await queueStorage.write({ insert: [row] });
+    const owner = createOutbox(
+      viewer.pubkey,
+      { sign: async (template) => signed(viewer, template), publish: vi.fn() },
+      { load: () => [], save() {} },
+      { queueStorage },
     );
-    expect(owner.outbox.snapshot()).toEqual([]);
-    expect(queueStorage.rows()).toEqual([]);
-  } finally {
-    owner.dispose();
-  }
-});
+    try {
+      await owner.outbox.ready();
+      const announced = vi.fn();
+      owner.outbox.observePurged?.(announced);
+      // Announced once the removal commits.
+      await vi.waitFor(() =>
+        expect(announced).toHaveBeenCalledExactlyOnceWith(1),
+      );
+      expect(owner.outbox.snapshot()).toEqual([]);
+      expect(queueStorage.rows()).toEqual([]);
+    } finally {
+      owner.dispose();
+    }
+  },
+);

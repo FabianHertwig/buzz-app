@@ -6,12 +6,12 @@ import {
   type OutgoingEvent,
 } from "./outbox";
 import type { RelayWriter } from "./transport";
-import { keypair, signed } from "./testing";
+import { flush, keypair, sendQueue, signed } from "./testing";
 const viewer = keypair();
 const input = { kind: 9, content: "First message", tags: [["h", "dm"]] };
-// Typed content sent without recovery goes to the send queue; adopting a
-// recovery later applies to journal kinds.
-const journal = { ...input, kind: 1 };
+// With the send queue, typed content sent without recovery goes there;
+// adopting a recovery later applies to journal kinds.
+const journal = sendQueue ? { ...input, kind: 1 } : input;
 const recovery = { key: "new-dm", value: '{"draft":"First message"}' };
 const owners: ReturnType<typeof createOutbox>[] = [];
 afterEach(() => {
@@ -108,11 +108,14 @@ it.each(["dismiss", "dispose"])(
     store.save([{ event, signed: event, delivery: "failed" }]);
     const reading = gate();
     const resume = gate();
+    let held = false;
     const h = setup({
       ...store,
       async load(options) {
         const records = store.load();
-        if (options?.readOnly) {
+        // Only recovery's read waits: dismissal reads the journal too.
+        if (options?.readOnly && !held) {
+          held = true;
           reading.release();
           await resume.promise;
         }
@@ -240,6 +243,12 @@ it("allows removing a definitive failure but preserves confirmed recovery until 
   const operation = h.outbox.snapshot()[0];
   assert.exists(operation);
   h.observe([signed(viewer, operation.event)]);
+  expect(h.outbox.snapshot()[0]).toMatchObject({ delivery: "seen", recovery });
+  // A reconnect reads the journal again. A message it finds delivered stays
+  // until its recovery is acknowledged.
+  await vi.waitFor(() => expect(store.load()[0]?.delivery).toBe("seen"));
+  h.reconnected();
+  await flush();
   expect(h.outbox.snapshot()[0]).toMatchObject({ delivery: "seen", recovery });
   await h.outbox.acknowledge(next);
   expect(h.outbox.snapshot()).toEqual([]);

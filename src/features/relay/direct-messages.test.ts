@@ -4,7 +4,14 @@ import { createRelaySession } from "./session";
 import { createDirectMessages, NeedsHistoryChoice } from "./direct-messages";
 import type { RelayReader } from "./reader";
 import type { VerifiedProfileAuthority } from "./verified-profile";
-import { keypair, profile, roster, signed, type Key } from "./testing";
+import {
+  keypair,
+  profile,
+  roster,
+  sendQueue,
+  signed,
+  type Key,
+} from "./testing";
 import { bindNames, type IdentityNames } from "../identity-names/service";
 import { agentDirectory } from "../identity-names/testing";
 import { schnorr } from "@noble/curves/secp256k1.js";
@@ -166,7 +173,8 @@ it("opens using signed exact membership, then confirms the regular outbox messag
     expect(confirmed).toBe(false);
     release();
     await done;
-    expect(t.dm.delivery(message)).toBe("seen");
+    // The send queue settles a message on the relay acknowledgement.
+    expect(t.dm.delivery(message)).toBe(sendQueue ? "seen" : "accepted");
   } finally {
     t.owner.dispose();
   }

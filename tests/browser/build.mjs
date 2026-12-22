@@ -232,9 +232,6 @@ function createBuildConfig(normalized, outDir) {
       ),
       "import.meta.env.VITE_BUZZ_COMMUNITY_ALIASES":
         JSON.stringify(fixtureAliases),
-      // Journeys cover the send queue, which builds turn on with
-      // BUZZ_BUILD_SEND_QUEUE.
-      "import.meta.env.VITE_BUZZ_SEND_QUEUE": '"1"',
       ...(developmentReact ? { "process.env.NODE_ENV": '"development"' } : {}),
     },
     build: {

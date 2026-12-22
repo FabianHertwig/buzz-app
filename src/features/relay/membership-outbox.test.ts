@@ -6,7 +6,7 @@ import { PublishRejected, type OutgoingEvent } from "./outbox";
 import { matchesEvent } from "./projection";
 import { memorySendQueueStorage } from "./send-queue-storage";
 import { createRelaySession } from "./session";
-import { keypair, message, signed } from "./testing";
+import { keypair, message, sendQueue, signed } from "./testing";
 
 const gone = "11111111-1111-4111-8111-111111111111";
 const kept = "22222222-2222-4222-8222-222222222222";
@@ -310,8 +310,8 @@ async function inFlight(h: Awaited<ReturnType<typeof setup>>) {
 }
 
 it("discards a send the relay refuses after removal ends membership", async () => {
-  // A failed send in gone would hold the send behind it.
-  const h = await setup();
+  // With the send queue a failed send in gone would hold the send behind it.
+  const h = await setup(sendQueue ? [] : [failed(gone, "Never sent")]);
   const send = await inFlight(h);
   try {
     await h.remove(gone, "live removal");
@@ -330,11 +330,13 @@ it.each([
     "failed",
     401,
   ],
-  ["it may have reached the relay", "sent", undefined],
+  ["it may have reached the relay", sendQueue ? "sent" : "unknown", undefined],
 ] as const)("keeps an in-flight send when %s", async (_, delivery, status) => {
-  // A failed send in gone would hold the send behind it.
+  // With the send queue a failed send in gone would hold the send behind it.
   const elsewhere = failed(kept, "Removed later");
-  const h = await setup([elsewhere]);
+  const h = await setup(
+    sendQueue ? [elsewhere] : [failed(gone, "Never sent"), elsewhere],
+  );
   const send = await inFlight(h);
   const running = [elsewhere.event.id, send.id];
   try {

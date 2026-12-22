@@ -51,12 +51,13 @@ async function open(
   publish = vi.fn(
     async (_event: RelayEvent, _signal: AbortSignal): Promise<void> => {},
   ),
+  sendQueue = true,
 ) {
   const owner = createOutbox(
     viewer.pubkey,
     { sign: async (event) => signed(viewer, event), publish },
     storage,
-    { queueStorage },
+    { queueStorage, sendQueue },
   );
   owners.push(owner);
   await owner.outbox.ready();
@@ -133,7 +134,13 @@ it("with the send queue off, a message is saved and sent through the journal", a
   const owner = createOutbox(
     viewer.pubkey,
     { sign: async (event) => signed(viewer, event), publish },
-    storage,
+    {
+      ...storage,
+      // A page without Web Locks, which a message does not need.
+      lock: async () => {
+        throw new Error("Window ownership is unavailable.");
+      },
+    },
     { queueStorage: queue, sendQueue: false },
   );
   owners.push(owner);
@@ -147,31 +154,39 @@ it("with the send queue off, a message is saved and sent through the journal", a
   expect(at).toEqual({ journal: [id], queue: [] });
 });
 
-it("a discard of a queued message being published says so, and works once it settles", async () => {
-  let fail = (_error: Error) => {};
-  const publish = vi.fn(
-    (_event: RelayEvent, _signal: AbortSignal) =>
-      new Promise<void>((_, reject) => {
-        fail = reject;
-      }),
-  );
-  const owner = await open(journal(), memorySendQueueStorage(), publish);
-  const id = owner.outbox.send({
-    kind: 9,
-    content: "hello",
-    tags: [["h", "c"]],
-  });
-  await vi.waitFor(() => expect(publish).toHaveBeenCalledOnce());
-  await expect(owner.outbox.dismiss(id)).rejects.toThrow(SENDING_NOW);
-  fail(new PublishRejected("blocked"));
-  await vi.waitFor(() =>
-    expect(owner.outbox.snapshot()).toEqual([
-      expect.objectContaining({ delivery: "failed" }),
-    ]),
-  );
-  await owner.outbox.dismiss(id);
-  expect(owner.outbox.snapshot()).toEqual([]);
-});
+it.each([true, false])(
+  "a discard of a message being published says so, and works once it settles (send queue %s)",
+  async (sendQueue) => {
+    let fail = (_error: Error) => {};
+    const publish = vi.fn(
+      (_event: RelayEvent, _signal: AbortSignal) =>
+        new Promise<void>((_, reject) => {
+          fail = reject;
+        }),
+    );
+    const owner = await open(
+      journal(),
+      memorySendQueueStorage(),
+      publish,
+      sendQueue,
+    );
+    const id = owner.outbox.send({
+      kind: 9,
+      content: "hello",
+      tags: [["h", "c"]],
+    });
+    await vi.waitFor(() => expect(publish).toHaveBeenCalledOnce());
+    await expect(owner.outbox.dismiss(id)).rejects.toThrow(SENDING_NOW);
+    fail(new PublishRejected("blocked"));
+    await vi.waitFor(() =>
+      expect(owner.outbox.snapshot()).toEqual([
+        expect.objectContaining({ delivery: "failed" }),
+      ]),
+    );
+    await owner.outbox.dismiss(id);
+    expect(owner.outbox.snapshot()).toEqual([]);
+  },
+);
 
 it("a new message waits behind an unsettled journal message in its conversation", async () => {
   const earlier = draft("earlier");

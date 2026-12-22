@@ -41,22 +41,52 @@ const baseExclude = process.env.BUZZ_FLAKE_CHECK_FIXTURE
       "tests/fixtures/design-system/flake-selection-*/**",
     ];
 
+// Every suite runs as shipped builds do, with BUZZ_BUILD_SEND_QUEUE unset.
+// These send messages, edits or deletes, so they run a second time with the
+// send queue on, until the journal stops sending them. `sendQueue` in
+// src/features/relay/testing.ts tells a test which run it is in.
+const sendQueueSuites = [
+  "src/features/messages/MessageEdit.integration.test.tsx",
+  "src/features/messages/MessageManagement.test.tsx",
+  "src/features/messages/follow-up-queue.test.ts",
+  "src/features/messages/use-message-selection.test.tsx",
+  "src/features/relay/channel-activity-session.test.ts",
+  "src/features/relay/direct-messages.test.ts",
+  "src/features/relay/membership-outbox.test.ts",
+  "src/features/relay/mentions-live.test.ts",
+  "src/features/relay/mentions.test.ts",
+  "src/features/relay/native.test.ts",
+  "src/features/relay/outbox-receipts.test.ts",
+  "src/features/relay/outbox-recovery.test.ts",
+  "src/features/relay/outbox.test.ts",
+  "src/features/relay/send-to-channel.test.ts",
+  "src/features/relay/solo-admins.integration.test.ts",
+  "src/features/relay/store-membership-authority.test.ts",
+  "src/features/relay/traffic.integration.test.ts",
+  "src/features/relay/typing.integration.test.ts",
+];
+const sendQueueOn = { VITE_BUZZ_SEND_QUEUE: "1" };
+const inDom = (file: string) =>
+  file.endsWith(".tsx") && !forksOnlyTsx.includes(file);
+const dom = {
+  pool: "vmThreads",
+  environment: "jsdom",
+  setupFiles: ["./tests/vitest-vm-setup.mjs"],
+} as const;
+const node = { pool: "forks", environment: "node" } as const;
+
 export default defineConfig({
   define: {
     "import.meta.env.VITE_BUZZ_COMMUNITY_ALIASES":
       JSON.stringify(fixtureAliases),
-    // Tests cover the send queue; a test of the journal alone turns it off.
-    "import.meta.env.VITE_BUZZ_SEND_QUEUE": JSON.stringify("1"),
   },
   test: {
     maxWorkers,
     projects: [
       {
         test: {
+          ...dom,
           name: "dom",
-          pool: "vmThreads",
-          environment: "jsdom",
-          setupFiles: ["./tests/vitest-vm-setup.mjs"],
           include: [
             "src/**/*.test.tsx",
             "tests/fixtures/design-system/**/*.test.tsx",
@@ -66,9 +96,8 @@ export default defineConfig({
       },
       {
         test: {
+          ...node,
           name: "node",
-          pool: "forks",
-          environment: "node",
           include: [
             "src/**/*.test.{ts,mjs}",
             "browser-host/**/*.test.mjs",
@@ -78,6 +107,24 @@ export default defineConfig({
             "tests/fixtures/design-system/**/*.test.ts",
             ...forksOnlyTsx,
           ],
+          exclude: baseExclude,
+        },
+      },
+      {
+        test: {
+          ...dom,
+          name: "dom-send-queue",
+          env: sendQueueOn,
+          include: sendQueueSuites.filter(inDom),
+          exclude: baseExclude,
+        },
+      },
+      {
+        test: {
+          ...node,
+          name: "node-send-queue",
+          env: sendQueueOn,
+          include: sendQueueSuites.filter((file) => !inDom(file)),
           exclude: baseExclude,
         },
       },

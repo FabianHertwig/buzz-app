@@ -22,6 +22,11 @@ import { threadBinding, type ThreadCursor } from "./thread-window";
 import { selectThreadWindow } from "./thread-window-fixture";
 import type { ReadTransport, Signer } from "./transport";
 
+/** Whether this run sends messages, edits and deletes through the send
+ * queue. Shipped builds do not, so every suite runs that way; the suites
+ * listed in vitest.config.ts run again with it on. */
+export const sendQueue = import.meta.env.VITE_BUZZ_SEND_QUEUE === "1";
+
 export function cachedRoster(
   relayAuthor: string,
   events?: readonly unknown[],

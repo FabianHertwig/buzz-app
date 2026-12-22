@@ -180,7 +180,8 @@ test("a window waiting to send a write publishes nothing once another window sav
   const id = await a("send", "hello");
   await expect.poll(() => a("holding")).toBe(true);
   await b("open");
-  await expect.poll(() => b("waiting", id)).toBe(true);
+  // One window attempts a write at a time; the other waits its turn.
+  await expect.poll(() => b("waiting", `attempt:${id}`)).toBe(true);
   await a("release", "reject");
   await expect
     .poll(async () => (await a("disk")).queue[0])
@@ -542,4 +543,56 @@ test("a journal handle never hears its own save, and hears another's", async ({
 }) => {
   const [a] = await windows(context);
   expect(await a("notices")).toEqual({ own: 0, other: 1 });
+});
+
+test("a build without the send queue takes over a message the queue saved, and Retry sends it once", async ({
+  context,
+}) => {
+  const [a, b] = await windows(context);
+  await a("open");
+  await a("plan", "reject");
+  const refused = await a("send", "refused");
+  await expect
+    .poll(async () => (await a("disk")).queue[0]?.state)
+    .toBe("failed");
+  await a("close");
+  // As shipped: the journal sends what is typed, and reads what the queue left.
+  await b("open", { sendQueue: false });
+  await expect
+    .poll(() => b("disk"))
+    .toEqual({ journal: [{ id: refused, delivery: "failed" }], queue: [] });
+  expect(await b("view")).toMatchObject([{ id: refused, delivery: "failed" }]);
+  await b("retry", refused);
+  await expect.poll(() => b("relay")).toEqual([refused]);
+  expect(await b("published")).toEqual([refused]);
+  expect((await b("disk")).queue).toEqual([]);
+});
+
+test("a queue a later build upgraded still works, in a window that had it open and in a build without the queue", async ({
+  context,
+}) => {
+  const [a, b] = await windows(context);
+  await a("open");
+  await a("plan", "reject");
+  const first = await a("send", "first");
+  await expect
+    .poll(async () => (await a("disk")).queue[0]?.state)
+    .toBe("failed");
+  // The upgrade waits until the first window lets go of the database.
+  await b("upgradeQueue");
+  // The first window saves again, at the later version.
+  const second = await a("send", "second");
+  await expect
+    .poll(async () => ids((await a("disk")).queue))
+    .toEqual([first, second].sort());
+  await a("close");
+  // A build without the queue reads it there, and discards through it.
+  await b("open", { sendQueue: false });
+  await expect
+    .poll(async () => ids((await b("disk")).journal))
+    .toEqual([first, second].sort());
+  expect((await b("disk")).queue).toEqual([]);
+  await b("dismiss", first);
+  expect(ids((await b("disk")).journal)).toEqual([second]);
+  expect(await b("published")).toEqual([]);
 });

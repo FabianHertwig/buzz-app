@@ -1,10 +1,5 @@
 import { defineConfig } from "@playwright/test";
 
-// Journeys cover the send queue, which builds turn on with
-// BUZZ_BUILD_SEND_QUEUE. Vite reads VITE_ values from the environment even
-// without an env directory, so every fixture server and build sees it.
-process.env.VITE_BUZZ_SEND_QUEUE ??= "1";
-
 const measurementFiles = [
   "channel-opening.spec.mjs",
   "profile-roster-scale.spec.mjs",
