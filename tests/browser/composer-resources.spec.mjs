@@ -118,3 +118,51 @@ test("a failed resource check keeps focus in the picker", async ({
     page.getByRole("searchbox", { name: "Search issues and pull requests" }),
   ).toBeFocused();
 });
+
+test("a failed repository list folds into More tools without another query", async ({
+  page,
+  app,
+}) => {
+  let reads = 0;
+  await page.route("**/api/relay/**", (route) => {
+    const request = route.request();
+    if (
+      new URL(request.url()).pathname.endsWith("/query") &&
+      request
+        .postDataJSON()
+        .some(
+          (filter) =>
+            filter.kinds?.includes(30617) &&
+            filter["#buzz-channel"]?.includes("alpha"),
+        )
+    ) {
+      reads++;
+      // A capped reply cannot establish the full list.
+      return route.fulfill({ json: Array(100).fill(repo) });
+    }
+    return route.fallback();
+  });
+  await open(page, app);
+  const form = page.getByRole("form", { name: /Send a message to/ }).first();
+  const name = "Add issue or pull request";
+  const button = form.getByRole("button", { name });
+  await expect(button).toBeEnabled();
+  const before = reads;
+  expect(before).toBeGreaterThan(0);
+  await form.evaluate((el) => {
+    el.style.width = "260px";
+  });
+  await form.getByRole("button", { name: "More tools" }).click();
+  const row = page.getByRole("menuitem", { name });
+  await expect(row).toBeEnabled();
+  await row.click();
+  await expect(
+    page.getByRole("button", { name: "Retry repositories" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await form.evaluate((el) => {
+    el.style.removeProperty("width");
+  });
+  await expect(button).toBeEnabled();
+  expect(reads).toBe(before);
+});

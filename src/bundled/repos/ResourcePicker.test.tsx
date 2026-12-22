@@ -11,6 +11,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ComposerMenuRowProps } from "../../features/conversation/contracts";
 import type { Entity } from "../../features/repos/destinations";
+import { createRecovery } from "../../features/relay/recovery";
 import { ResourcePicker } from "./ResourcePicker";
 
 afterEach(cleanup);
@@ -184,4 +185,49 @@ it("leaves the menu and its fold when a Retry finds no repositories", async () =
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(release).toHaveBeenCalledTimes(hold.mock.calls.length);
   more.remove();
+});
+
+it("keeps a pending read across a fold, then asks again after sign-in and on a new visit", async () => {
+  const recovery = createRecovery([]);
+  const refused = Promise.withResolvers<never>();
+  const home = vi
+    .fn()
+    .mockReturnValueOnce(refused.promise)
+    .mockResolvedValueOnce({ status: "home", repositories: [repository] })
+    .mockResolvedValueOnce({ status: "none" });
+  const session = {
+    recovery,
+    repositories: { home, peekHome: () => undefined },
+  };
+  const menu = { Row, hold: () => () => {}, anchor: () => null };
+  const tool = (folded: boolean) => (
+    <ResourcePicker
+      key={folded ? "menu" : "toolbar"}
+      session={session as never}
+      channelId="channel"
+      disabled={false}
+      insertResource={() => true}
+      focus={() => {}}
+      menu={folded ? menu : undefined}
+    />
+  );
+  const view = render(tool(false));
+  view.rerender(tool(true));
+  const row = () =>
+    screen.queryByRole("menuitem", { name: "Add issue or pull request" });
+  expect(row()).toBeDisabled();
+  expect(home).toHaveBeenCalledTimes(1);
+  await act(async () =>
+    refused.reject(new Error("Federated sign-in is required")),
+  );
+  expect(row()).toBeEnabled();
+  await act(async () => recovery.retryAll());
+  expect(home).toHaveBeenCalledTimes(2);
+  expect(row()).toBeEnabled();
+  view.unmount();
+  await act(async () => {});
+  render(tool(false));
+  await waitFor(() => expect(home).toHaveBeenCalledTimes(3));
+  expect(screen.queryByRole("button", { name: /issue or pull/ })).toBeNull();
+  recovery.dispose();
 });

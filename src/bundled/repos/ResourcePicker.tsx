@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, type ComponentType } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+} from "react";
 import {
   PopoverRoot,
   PopoverTrigger,
@@ -44,6 +50,65 @@ type Home =
   | { status: "error" }
   | RepositoryHome;
 
+/** One read of a channel's repositories, answered or not. */
+type HomeRead = {
+  controller: AbortController;
+  /** The sign-in it was sent with; a later one asks again. */
+  reauthorized: number | undefined;
+  result: Promise<RepositoryHome>;
+  answer?: RepositoryHome | { status: "error"; error: unknown };
+};
+
+// Folding swaps the toolbar's copy of the tool for the menu's in one commit.
+// The copy that leaves puts its read here and the one that arrives takes it,
+// so a move never asks the relay again. A read nobody takes in that commit is
+// dropped, so a later visit asks afresh, even after a failure.
+const moving = new WeakMap<object, Map<string, HomeRead[]>>();
+
+function leaveRead(session: object, place: string, read: HomeRead) {
+  const places = moving.get(session) ?? new Map<string, HomeRead[]>();
+  moving.set(session, places);
+  const reads = places.get(place) ?? [];
+  places.set(place, reads);
+  reads.push(read);
+  queueMicrotask(() => {
+    const index = reads.indexOf(read);
+    if (index >= 0) {
+      reads.splice(index, 1);
+      read.controller.abort();
+    }
+    if (!reads.length) places.delete(place);
+  });
+}
+
+function startRead(
+  session: ComposerToolProps["session"],
+  channelId: string,
+): HomeRead {
+  const controller = new AbortController();
+  const read: HomeRead = {
+    controller,
+    reauthorized: session.recovery?.snapshot().reauthorized,
+    result: session.repositories.home(channelId, controller.signal),
+  };
+  read.result.then(
+    (answer) => {
+      read.answer = answer;
+    },
+    (error) => {
+      read.answer = { status: "error", error };
+    },
+  );
+  return read;
+}
+
+function takeRead(session: ComposerToolProps["session"], place: string) {
+  const read = moving.get(session)?.get(place)?.shift();
+  if (!read || read.reauthorized === session.recovery?.snapshot().reauthorized)
+    return read;
+  read.controller.abort();
+}
+
 /** In a folded composer's menu: the row that stands in for the button, and
  * the menu's button the picker opens from and returns focus to. */
 type MenuPlacement = Readonly<{
@@ -52,19 +117,26 @@ type MenuPlacement = Readonly<{
   hold(): () => void;
 }>;
 
-/** Mounted per destination; the session retains the channel→repository mapping.
+/** Mounted per destination, and again as it moves between the toolbar and the
+ * menu; the session retains the channel→repository mapping.
  * The composer owns the inserted link; this tool only proposes a verified one.
  * With `menu`, it draws a menu row instead of its button. */
 export function ResourcePicker({
   session,
   channelId,
+  threadRootId,
   disabled,
   insertResource,
   focus,
   menu,
 }: Pick<
   ComposerToolProps,
-  "session" | "channelId" | "disabled" | "insertResource" | "focus"
+  | "session"
+  | "channelId"
+  | "threadRootId"
+  | "disabled"
+  | "insertResource"
+  | "focus"
 > & { menu?: MenuPlacement | undefined }) {
   const [attempt, setAttempt] = useState(0);
   const [home, setHome] = useState<Home>(() => ({
@@ -94,26 +166,40 @@ export function ResourcePicker({
   const itemsRefused = useReauthorizedRetry(session.recovery, () =>
     setOpening((n) => n + 1),
   );
-  useEffect(() => {
-    const controller = new AbortController();
+  const folded = !!menu;
+  const place = `${channelId} ${threadRootId ?? ""}`;
+  useLayoutEffect(() => {
+    let live = true;
     const failed = homeRefused.begin();
-    setHome({
-      status: "loading",
-      cached:
-        attempt === 0 ? session.repositories.peekHome(channelId) : undefined,
-    });
-    session.repositories.home(channelId, controller.signal).then(
-      (result) => {
-        if (!controller.signal.aborted) setHome(result);
-      },
-      (error) => {
-        if (controller.signal.aborted) return;
-        setHome({ status: "error" });
-        failed(error);
-      },
-    );
-    return () => controller.abort();
-  }, [session, channelId, attempt, homeRefused]);
+    const moved =
+      attempt === 0 ? takeRead(session, `${place} ${!folded}`) : undefined;
+    const read = moved ?? startRead(session, channelId);
+    const fail = (error: unknown) => {
+      setHome({ status: "error" });
+      failed(error);
+    };
+    if (!read.answer)
+      setHome({
+        status: "loading",
+        cached:
+          attempt === 0 ? session.repositories.peekHome(channelId) : undefined,
+      });
+    else if (read.answer.status === "error") fail(read.answer.error);
+    else setHome(read.answer);
+    if (!read.answer)
+      read.result.then(
+        (result) => {
+          if (live) setHome(result);
+        },
+        (error) => {
+          if (live) fail(error);
+        },
+      );
+    return () => {
+      live = false;
+      leaveRead(session, `${place} ${folded}`, read);
+    };
+  }, [session, channelId, place, folded, attempt, homeRefused]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: each opening and retry rereads.
   useEffect(() => {
     if (!open || !repositories) return;
@@ -183,7 +269,7 @@ export function ResourcePicker({
   const hold = menu?.hold;
   // A retry closes the picker until it loads, so it keeps the fold too.
   const holding = open && !disabled && visibleHome?.status !== "none";
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (hold && holding) return hold();
   }, [hold, holding]);
   // A hidden choice must not insert after the composer is re-enabled.
@@ -436,8 +522,8 @@ export function ResourcePicker({
           Loading repositories…
         </span>
       )}
-      {/* The row stays through a retry: without one, the tool leaves the menu. */}
-      {Row && (visibleHome || attempt > 0) && (
+      {/* Drawn while it loads too: without a row, the tool leaves the menu. */}
+      {Row && (
         <Row
           label={label}
           icon={<GitPullRequestIcon size={16} aria-hidden="true" />}
