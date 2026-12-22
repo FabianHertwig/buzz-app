@@ -22,11 +22,13 @@ import {
   verifyNativeStored,
 } from "./native";
 import { ApiPaused } from "./http-admission";
+import { RelayReadTooLarge } from "./errors";
 import { keypair, message, nativeSignatureChecks, signed } from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
 import { createRelaySession } from "./session";
 import { NeedsHistoryChoice } from "./direct-messages";
+import { hasEventProof } from "./events";
 
 const progressChannels = new Map<string, (message: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -65,7 +67,9 @@ const received = new Map<string, Uint8Array[]>();
 let uploadResponse: () => { status?: number; body: unknown };
 const cancels: string[] = [];
 let hangUploads = false;
-let preparedResponse: (() => { status?: number; body: unknown }) | undefined;
+let preparedResponse:
+  | (() => { status?: number; body: unknown; localError?: string })
+  | undefined;
 const owners: ReturnType<typeof createOutbox>[] = [];
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -157,7 +161,10 @@ beforeEach(() => {
         : uploadResponse();
       return {
         status: result.status ?? 200,
-        headers: {},
+        headers:
+          "localError" in result
+            ? { "x-buzz-preparation-error": result.localError }
+            : {},
         body:
           typeof result.body === "string"
             ? result.body
@@ -273,6 +280,20 @@ it.each([
   async (extensions, expected) => {
     discovery = extensions;
     expect((await connectNativeTransport(community)).directMessageAgents).toBe(
+      expected,
+    );
+  },
+);
+it.each([
+  [{}, undefined],
+  [{ supported_extensions: ["nip-cl"] }, undefined],
+  [{ supported_extensions: "buzz-membership-authority" }, undefined],
+  [{ supported_extensions: ["buzz-membership-authority"] }, true],
+])(
+  "reads authority-signed rosters only where its relay supports NIP-MA: %o",
+  async (extensions, expected) => {
+    discovery = extensions;
+    expect((await connectNativeTransport(community)).membershipAuthority).toBe(
       expected,
     );
   },
@@ -621,6 +642,14 @@ it("cancellation fences a late native response and prevents undispatched work", 
     gate.resolve({ body: [] });
   }
   await expect(request).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("reports a native query response that crosses the host byte limit", async () => {
+  const transport = await connectNativeTransport(community);
+  respond = () => Promise.reject("Relay response is too large");
+  await expect(
+    transport.query([{ kinds: [39002], "#d": ["channel"], limit: 1 }]),
+  ).rejects.toBeInstanceOf(RelayReadTooLarge);
 });
 
 it("restores uncertain native delivery and retries the exact signed event without signing it again", async () => {
@@ -1118,6 +1147,40 @@ it("opens direct messages through a purpose-bound command and validates the resu
   ).rejects.toThrow("invalid direct message");
 });
 
+it("signs reminder deletions through their own command and checks the event it returns", async () => {
+  const transport = await connectNativeTransport(community);
+  const signDeletion = transport.reminders?.signDeletion;
+  assert.exists(signDeletion);
+  const d = "0123456789abcdef0123456789abcdef";
+  const intent = { d, createdAt: 1_700_000_000 };
+  const coordinate = ["a", `30300:${viewer.pubkey}:${d}`];
+  const k = ["k", "30300"];
+  const event = (tags: string[][], kind = 5, key = viewer) =>
+    signed(key, { kind, content: "", tags, created_at: intent.createdAt });
+  const good = event([coordinate, k]);
+  vi.mocked(invoke).mockResolvedValueOnce(good);
+  expect(
+    await signDeletion(intent, new AbortController().signal),
+  ).toMatchObject({ id: good.id, kind: 5 });
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_sign_reminder_deletion",
+    { intent },
+  ]);
+  // Another coordinate, author or kind, or a deletion the relay would refuse
+  // for lacking its `k`, never reaches the writer.
+  for (const bad of [
+    event([["a", `30300:${viewer.pubkey}:${"f".repeat(32)}`], k]),
+    event([coordinate, k], 5, relay),
+    event([coordinate, k], 30300),
+    event([coordinate]),
+  ]) {
+    vi.mocked(invoke).mockResolvedValueOnce(bad);
+    await expect(
+      signDeletion(intent, new AbortController().signal),
+    ).rejects.toThrow("Invalid reminder deletion");
+  }
+});
+
 it("hands the command's refusal words to every caller as an Error, so an addition can ask", async () => {
   const transport = await connectNativeTransport(community);
   assert.exists(transport.openDirectMessage);
@@ -1546,6 +1609,7 @@ it("uploads exact bytes natively and validates the relay descriptor", async () =
 it.each([
   [422, { error: "metadata forbidden" }, "metadata"],
   [500, "internal error", "failed"],
+  [503, { code: "broken_ffmpeg" }, "failed"],
 ])(
   "maps relay upload status %i to a user-facing failure",
   async (status, body, code) => {
@@ -1905,6 +1969,14 @@ it("prepares HEIC and video in the native upload without dev-broker fetches", as
     size: 7,
   });
   expect(uploads.at(-1)?.headers["x-buzz-preparation"]).toBe("video:avi");
+  preparedResponse = () => ({
+    status: 503,
+    localError: "broken_ffmpeg",
+    body: {},
+  });
+  await expect(
+    transport.uploadAttachment(avi, new AbortController().signal),
+  ).rejects.toMatchObject({ code: "broken_ffmpeg" });
   expect(fetch).not.toHaveBeenCalled();
 });
 
@@ -1915,7 +1987,11 @@ it("refuses native preparation failures and does not accept a mismatched prepare
     [new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 104, 101, 105, 99])],
     "a.heic",
   );
-  preparedResponse = () => ({ status: 503, body: { code: "ffmpeg" } });
+  preparedResponse = () => ({
+    status: 503,
+    localError: "ffmpeg",
+    body: { code: "ffmpeg" },
+  });
   await expect(
     transport.uploadAttachment(heic, new AbortController().signal),
   ).rejects.toMatchObject({ code: "ffmpeg" });
@@ -2102,6 +2178,71 @@ it.each([
     expect(transport.artifactIncremental !== undefined).toBe(incremental);
   },
 );
+
+it("admits a signed artifact page only after its native signature check", async () => {
+  discovery = { artifacts: { incremental: ARTIFACT_INCREMENTAL_LIMITS } };
+  const transport = await connectNativeTransport(community);
+  const reader = transport.artifactIncremental;
+  assert.exists(reader);
+  const artifactId = "11111111-1111-4111-8111-111111111111";
+  const revision = {
+    kind: 45010,
+    content: "{}",
+    tags: [
+      ["ar", "1"],
+      ["d", artifactId],
+      ["h", "22222222-2222-4222-8222-222222222222"],
+      ["type", "task"],
+      ["op", "create"],
+    ],
+  };
+  const event = signed(viewer, revision);
+  const other = signed(relay, revision);
+  let supplied = event;
+  respond = () => ({
+    body: {
+      version: 1,
+      startedAt: "2026-10-21T22:00:01Z",
+      overlapSeconds: 120,
+      changes: [
+        { type: "remove", artifactId: "33333333-3333-4333-8333-333333333333" },
+        { type: "upsert", artifactId, event: supplied },
+      ],
+      nextCursor: null,
+      checkpoint: "final",
+    },
+  });
+  const delta = () =>
+    reader.delta(
+      { artifact: "current", kinds: [45010], "#type": ["task"] },
+      {},
+      new AbortController().signal,
+    );
+  vi.mocked(invoke).mockClear();
+  const page = await delta();
+  const upsert = page.changes[1];
+  expect(page.changes[0]?.type).toBe("remove");
+  assert(upsert?.type === "upsert");
+  expect(hasEventProof(upsert.event)).toBe(true);
+  expect(Object.isFrozen(upsert.event.tags[0])).toBe(true);
+  expect(page.checkpoint).toBe("final");
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([name]) => name === "relay_verify_signatures"),
+  ).toEqual([
+    [
+      "relay_verify_signatures",
+      {
+        claims: [{ id: event.id, pubkey: event.pubkey, sig: event.sig }],
+      },
+    ],
+  ]);
+  supplied = { ...event, content: "changed" };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+  supplied = { ...other, sig: event.sig };
+  await expect(delta()).rejects.toMatchObject({ code: "incremental_invalid" });
+});
 
 it.each([
   "incremental_limit",

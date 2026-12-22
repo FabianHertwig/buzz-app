@@ -1,5 +1,5 @@
 import { gitScope } from "./git-scope";
-import { samePluginRelease } from "./same-release";
+import { grantsMoreProcessAgentEnv, samePluginRelease } from "./same-release";
 import { managedBy } from "./managed";
 import type { PluginManager } from "./manager";
 import {
@@ -516,7 +516,8 @@ export function createPluginUpdates(
           result.checking ||
           (!result.error &&
             (!result.candidate ||
-              samePluginRelease(result.candidate, plugin))) ||
+              (samePluginRelease(result.candidate, plugin) &&
+                !grantsMoreProcessAgentEnv(result.candidate, plugin)))) ||
           records.some(
             (update) =>
               update.id === id &&
@@ -556,10 +557,11 @@ export function createPluginUpdates(
       }
       if (
         result.candidate &&
-        !samePluginRelease(result.release, {
+        (!samePluginRelease(result.release, {
           revision: update.installedRevision,
           publisher: update.installedPublisher,
-        }) &&
+        }) ||
+          grantsMoreProcessAgentEnv(result.candidate, plugin)) &&
         (update.error || !samePluginRelease(result.release, update.candidate))
       ) {
         const recovery =
@@ -582,7 +584,9 @@ export function createPluginUpdates(
         return [discovered];
       }
       return !update.error &&
-        samePluginRelease(result.release, update.candidate)
+        samePluginRelease(result.release, update.candidate) &&
+        (!samePluginRelease(result.release, plugin) ||
+          grantsMoreProcessAgentEnv(result.candidate, plugin))
         ? [update]
         : [];
     });
@@ -834,7 +838,10 @@ export function createPluginUpdates(
             throw new Error(
               "The saved repository has no plugin at its installed path.",
             );
-          if (!samePluginRelease(candidate, plugin))
+          if (
+            !samePluginRelease(candidate, plugin) ||
+            grantsMoreProcessAgentEnv(candidate, plugin)
+          )
             update.candidate = candidate;
         } catch (reason) {
           update.error =

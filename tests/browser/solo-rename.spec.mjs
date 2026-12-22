@@ -70,7 +70,7 @@ for (const variant of [
       .click();
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await expect(
-      sidebar(page).getByRole("button", { name: "Workspace task" }),
+      sidebar(page).getByRole("button", { name: "Workspace item" }),
     ).toBeHidden();
     await header.scrollIntoViewIfNeeded();
     const toggle = header.getByRole("button", {
@@ -133,7 +133,7 @@ for (const variant of [
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await toggle.click();
     await expect(
-      sidebar(page).getByRole("button", { name: "Workspace task" }),
+      sidebar(page).getByRole("button", { name: "Workspace item" }),
     ).toBeVisible();
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await actions.click();
@@ -549,7 +549,7 @@ test("collapsing a workspace waits for its rename save before hiding the editor"
   await page.goto(app.origin);
   await newChat(page);
   await row(page, alpha).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })
     .click();

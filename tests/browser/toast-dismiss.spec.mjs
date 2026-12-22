@@ -31,79 +31,70 @@ function stackScrollbars(page) {
   });
 }
 
-test(
-  "pressing a notice action's label never adds a stack scrollbar",
-  {
-    tag: "@classic-scrollbars",
-  },
-  async ({ page, app }, testInfo) => {
-    await page.goto(app.origin);
-    await openPage(page, "Messages");
-    await page
-      .getByRole("navigation", { name: "Subscribed channels" })
-      .getByRole("button", { name: "Lifecycle channel", exact: true })
-      .click();
-    await page
-      .getByRole("button", { name: "Chat actions", exact: true })
-      .click();
-    await page
-      .getByRole("menuitem", { name: "Archive chat", exact: true })
-      .click();
-    const notice = page.getByRole("dialog", {
-      name: "Chat archived: Lifecycle channel",
-    });
-    await expect(notice).toBeVisible();
-    const toast = page.locator(".buzz-toast-viewport [data-sonner-toast]");
-    await toast.evaluate((element) =>
-      Promise.all(
-        element.getAnimations().map((animation) => animation.finished),
-      ),
-    );
+test("pressing a notice action's label never adds a stack scrollbar", {
+  tag: "@classic-scrollbars",
+}, async ({ page, app }) => {
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  await page
+    .getByRole("navigation", { name: "Subscribed channels" })
+    .getByRole("button", { name: "Lifecycle channel", exact: true })
+    .click();
+  await page.getByRole("button", { name: "Chat actions", exact: true }).click();
+  await page
+    .getByRole("menuitem", { name: "Archive chat", exact: true })
+    .click();
+  const notice = page.getByRole("dialog", {
+    name: "Chat archived: Lifecycle channel",
+  });
+  await expect(notice).toBeVisible();
+  const toast = page.locator(".buzz-toast-viewport [data-sonner-toast]");
+  await toast.evaluate((element) =>
+    Promise.all(element.getAnimations().map((animation) => animation.finished)),
+  );
 
-    // Pressing an action's label (not its button) starts Sonner's swipe, and
-    // pressing expands the stack, which then scrolls.
-    const label = notice
-      .getByRole("button", { name: "Undo" })
-      .locator(".buzz-button-label");
-    const box = await label.boundingBox();
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.down();
-    await expect(toast).toHaveAttribute("data-swiping", "true");
-    await expect(toast).toHaveAttribute("data-expanded", "true");
-    await expect(page.locator(".buzz-toast-viewport")).toHaveCSS(
-      "overflow-y",
-      "auto",
-    );
-    await page.screenshot({ path: testInfo.outputPath("pressed.png") });
-    expect(await stackScrollbars(page)).toEqual({ horizontal: 0, vertical: 0 });
+  // Pressing an action's label (not its button) starts Sonner's swipe, and
+  // pressing expands the stack, which then scrolls.
+  const label = notice
+    .getByRole("button", { name: "Undo" })
+    .locator(".buzz-button-label");
+  const box = await label.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await expect(toast).toHaveAttribute("data-swiping", "true");
+  await expect(toast).toHaveAttribute("data-expanded", "true");
+  await expect(page.locator(".buzz-toast-viewport")).toHaveCSS(
+    "overflow-y",
+    "auto",
+  );
+  expect(await stackScrollbars(page)).toEqual({ horizontal: 0, vertical: 0 });
 
-    // Sample every frame of the release and dismissal.
-    await page.evaluate(() => {
-      window.stackSamples = [];
-      window.stackSampling = true;
-      const tick = () => {
-        if (!window.stackSampling) return;
-        const stack = document.querySelector(".buzz-toast-viewport");
-        if (stack?.querySelector("[data-sonner-toast]"))
-          window.stackSamples.push({
-            horizontal: stack.offsetHeight - stack.clientHeight,
-            vertical: stack.offsetWidth - stack.clientWidth,
-          });
-        requestAnimationFrame(tick);
-      };
-      tick();
-    });
-    await page.mouse.up();
-    await expect(notice).toHaveCount(0);
-    await expect(
-      page.getByRole("dialog", { name: "Chat unarchived: Lifecycle channel" }),
-    ).toBeVisible();
-    await page.evaluate(() => {
-      window.stackSampling = false;
-    });
-    const samples = await page.evaluate(() => window.stackSamples);
-    expect(samples.length).toBeGreaterThan(5);
-    for (const sample of samples)
-      expect.soft(sample).toEqual({ horizontal: 0, vertical: 0 });
-  },
-);
+  // Sample every frame of the release and dismissal.
+  await page.evaluate(() => {
+    window.stackSamples = [];
+    window.stackSampling = true;
+    const tick = () => {
+      if (!window.stackSampling) return;
+      const stack = document.querySelector(".buzz-toast-viewport");
+      if (stack?.querySelector("[data-sonner-toast]"))
+        window.stackSamples.push({
+          horizontal: stack.offsetHeight - stack.clientHeight,
+          vertical: stack.offsetWidth - stack.clientWidth,
+        });
+      requestAnimationFrame(tick);
+    };
+    tick();
+  });
+  await page.mouse.up();
+  await expect(notice).toHaveCount(0);
+  await expect(
+    page.getByRole("dialog", { name: "Chat unarchived: Lifecycle channel" }),
+  ).toBeVisible();
+  await page.evaluate(() => {
+    window.stackSampling = false;
+  });
+  const samples = await page.evaluate(() => window.stackSamples);
+  expect(samples.length).toBeGreaterThan(5);
+  for (const sample of samples)
+    expect.soft(sample).toEqual({ horizontal: 0, vertical: 0 });
+});

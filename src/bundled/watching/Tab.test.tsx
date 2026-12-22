@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import * as React from "react";
 import {
   act,
@@ -10,6 +11,8 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { agentAvatars } from "../../features/agents/avatar-packs";
+import { stubAnimationPlays } from "../../features/profiles/avatar-animation-testing";
 import { AgentSaveState } from "../../features/agents/AgentSaveButton";
 import type { Context } from "../../plugins/author";
 import { createTab, describe } from "./Tab";
@@ -115,6 +118,7 @@ it("shows one agent's watches, reacts to changes and surfaces save errors", asyn
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
       save,
     },
@@ -281,6 +285,7 @@ it.each(["source", "event", "timer"] as const)(
       agents: {
         presentWatch: () => undefined,
         snapshot: () => snapshot,
+        classifier: () => "unavailable" as const,
         subscribe: (listener: () => void) => {
           changed = listener;
           return () => {};
@@ -501,6 +506,7 @@ it("keeps subscription controls disabled and the tab open while saving, and pres
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
       save,
     },
@@ -603,6 +609,7 @@ function renderRefusedSave() {
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
       save,
     },
@@ -723,6 +730,7 @@ it("deletes the watch the dialog showed, not one revised while it was open", asy
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: (listener: () => void) => {
         changed = listener;
         return () => {};
@@ -800,6 +808,7 @@ it("explains Attention to a new agent with no switch to turn on", () => {
     react: React,
     agents: {
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
       save: vi.fn(),
     },
@@ -829,6 +838,7 @@ it("says why an agent's watches are not shown", async () => {
   const ctx = {
     agents: {
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
       save: vi.fn(),
     },
@@ -899,7 +909,12 @@ it.each([undefined, "missing"])(
     const disconnected = { status: "disconnected", ...community };
     const ctx = {
       react: React,
-      agents: { snapshot: () => snapshot, subscribe: () => () => {}, save },
+      agents: {
+        snapshot: () => snapshot,
+        classifier: () => "unavailable" as const,
+        subscribe: () => () => {},
+        save,
+      },
       relay: { snapshot: () => disconnected, subscribe: () => () => {} },
     } as unknown as Context;
     render(
@@ -947,7 +962,12 @@ it("keeps unreadable legacy watches visible and removes only the selected object
   const disconnected = { status: "disconnected", ...community };
   const ctx = {
     react: React,
-    agents: { snapshot: () => snapshot, subscribe: () => () => {}, save },
+    agents: {
+      snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
+      subscribe: () => () => {},
+      save,
+    },
     relay: { snapshot: () => disconnected, subscribe: () => () => {} },
   } as unknown as Context;
   render(
@@ -1065,6 +1085,7 @@ it.each([false, true])(
               }
             : undefined,
         snapshot: () => snapshot,
+        classifier: () => snapshot.classifier,
         subscribe: (listener: () => void) => {
           changed = listener;
           return () => {};
@@ -1230,6 +1251,7 @@ it("keeps overview and destination navigation in the selected community", async 
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
       save,
     },
@@ -1327,7 +1349,11 @@ it("keeps technical data out of message summaries and avoids repeating the desti
     session: { channels: queries },
   };
   const ctx = {
-    agents: { snapshot: () => snapshot, subscribe: () => () => {} },
+    agents: {
+      snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
+      subscribe: () => () => {},
+    },
     relay: { snapshot: () => connection, subscribe: () => () => {} },
   } as unknown as Context;
   render(
@@ -1482,6 +1508,7 @@ it("shows a minimal activity timeline with full message and output previews", ()
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: (listener: () => void) => {
         changed = listener;
         return () => {};
@@ -1631,6 +1658,7 @@ it("keeps spoilers hidden in activity summaries", () => {
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
     },
     relay: { snapshot: () => connection, subscribe: () => () => {} },
@@ -1659,7 +1687,14 @@ it("shows a fired timer's wake as activity", () => {
     relay: origin,
     name: "Ada",
     attentionEnabled: true,
-    timers: {},
+    timers: {
+      "watch/tick": {
+        armedAt: 1,
+        nextDue: Math.floor(Date.now() / 1000) + 3600,
+        used: 1,
+        delivery: "uncertain",
+      },
+    },
     attentionHistory: {
       "watch/tick": {
         lastWokeAt: 1,
@@ -1700,12 +1735,22 @@ it("shows a fired timer's wake as activity", () => {
     },
   };
   const ctx = {
-    agents: { snapshot: () => snapshot, subscribe: () => () => {} },
+    agents: {
+      snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
+      subscribe: () => () => {},
+    },
     relay: { snapshot: () => connection, subscribe: () => () => {} },
   } as unknown as Context;
   render(
     React.createElement(createTab(ctx), { agent: { key: "membership-a" } }),
   );
+  expect(screen.getByText("Delivery uncertain")).toBeTruthy();
+  // The timer is still active, and the warning is announced with it.
+  const status = screen.getByRole("button", {
+    name: /^Watch status for release, .*, delivery uncertain$/,
+  });
+  expect(status.textContent).toContain("Active");
   // A timer's button names its schedule, so timers under one Interest differ.
   fireEvent.click(
     screen.getByRole("button", {
@@ -1767,7 +1812,11 @@ it("shows an Interest's title and summary, and no summary when it has none", () 
     },
   };
   const ctx = {
-    agents: { snapshot: () => snapshot, subscribe: () => () => {} },
+    agents: {
+      snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
+      subscribe: () => () => {},
+    },
     relay: { snapshot: () => connection, subscribe: () => () => {} },
   } as unknown as Context;
   render(
@@ -1811,6 +1860,62 @@ it("does not repeat consecutive sonar messages across sweeps", () => {
   }
 });
 
+it("plays an uploaded animation once over its still when it shows, through its community's media access", async () => {
+  const plays = stubAnimationPlays();
+  const apng = readFileSync("tests/fixtures/attachment-media/animated.png");
+  // Registration, then the playback check reads the animation.
+  vi.stubGlobal("fetch", async (url: string) =>
+    url.includes("/media?") ? new Response(apng) : Response.json({}),
+  );
+  HTMLImageElement.prototype.decode = () => Promise.resolve();
+  try {
+    const relay = "https://relay.example.test";
+    const animation = `${relay}/media/${"b".repeat(64)}.png`;
+    const picture = `${relay}/media/${"a".repeat(64)}.png#buzz-anim=${encodeURIComponent(animation)}`;
+    const { container } = render(
+      <AttentionSonar name="Ada" picture={picture} community={relay} />,
+    );
+    await waitFor(() => expect(plays).toHaveLength(1));
+    await waitFor(() =>
+      expect(
+        container
+          .querySelector(".attention-sonar-portrait img[data-avatar-animation]")
+          ?.getAttribute("src"),
+      ).toBe(plays[0]),
+    );
+    expect(
+      container.querySelector(
+        `.attention-sonar-portrait img[src="/api/relay/${encodeURIComponent(relay)}/media?url=${encodeURIComponent(`${relay}/media/${"a".repeat(64)}.thumb.webp`)}"]`,
+      ),
+    ).not.toBeNull();
+  } finally {
+    Reflect.deleteProperty(HTMLImageElement.prototype, "decode");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("plays a built-in avatar once when it shows, and again when pointed at", () => {
+  const load = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const pause = vi
+    .spyOn(HTMLMediaElement.prototype, "pause")
+    .mockImplementation(() => {});
+  const { container } = render(
+    <AttentionSonar name="Ada" picture={agentAvatars[0]?.url} />,
+  );
+  const portrait = container.querySelector(".attention-sonar-portrait");
+  const opening = container.querySelector("video");
+  if (!portrait || !opening) throw new Error("Missing opening play");
+  // It couldn't play, so only a new play brings one back.
+  fireEvent.error(opening);
+  expect(container.querySelector("video")).toBeNull();
+  fireEvent.pointerEnter(portrait);
+  expect(container.querySelectorAll("video")).toHaveLength(1);
+  fireEvent.pointerLeave(portrait);
+  expect(container.querySelector("video")).toBeNull();
+  load.mockRestore();
+  pause.mockRestore();
+});
+
 it("confirms deleting an Interest whose only watch was skipped", () => {
   const agent = {
     key: "membership-a",
@@ -1844,6 +1949,7 @@ it("confirms deleting an Interest whose only watch was skipped", () => {
     agents: {
       presentWatch: () => undefined,
       snapshot: () => snapshot,
+      classifier: () => "unavailable" as const,
       subscribe: () => () => {},
       save,
     },
@@ -1910,6 +2016,7 @@ function renderHosted(read: () => Promise<unknown>) {
       snapshot: () => snapshot,
       subscribe: () => () => {},
       save: vi.fn(),
+      classifier: () => "unavailable" as const,
       hostedAttention: () => ({ key: "k", read: hostedAttention }),
     },
     relay: { snapshot: () => disconnected, subscribe: () => () => {} },
@@ -2013,6 +2120,7 @@ it("keeps a hosted agent's Attention selected through a failed read and Retry", 
         snapshot: () => snapshot,
         subscribe: () => () => {},
         save: vi.fn(),
+        classifier: () => "unavailable" as const,
         hostedAttention: () => ({ key: "k", read }),
       },
       relay: { snapshot: () => disconnected, subscribe: () => () => {} },
@@ -2074,6 +2182,7 @@ function registerHosted(read: () => Promise<unknown>) {
       snapshot: () => snapshot,
       subscribe: () => () => {},
       save: vi.fn(),
+      classifier: () => "unavailable" as const,
       hostedAttention: () => ({ key: "k", read }),
     },
     relay: { snapshot: () => disconnected, subscribe: () => () => {} },

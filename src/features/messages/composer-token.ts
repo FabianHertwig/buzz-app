@@ -10,6 +10,14 @@ export type ComposerToken = Readonly<
   ) & { readonly [key: string]: JsonValue | undefined }
 >;
 
+/** A chip's label: one line, at most 256 characters, with no control or
+ * bidirectional override characters. */
+export const chipLabel = (label: unknown): label is string =>
+  typeof label === "string" &&
+  !!label.trim() &&
+  label.length <= 256 &&
+  !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(label);
+
 /** The chip kinds this build reads; `composerToken` checks each one's shape. */
 const KINDS: readonly string[] = ["folder", "skill"];
 
@@ -29,10 +37,7 @@ function envelope(value: unknown) {
       !token.id ||
       token.id.length > 4096 ||
       /\p{Cc}/u.test(token.id) ||
-      typeof token.label !== "string" ||
-      !token.label.trim() ||
-      token.label.length > 256 ||
-      /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(token.label)
+      !chipLabel(token.label)
     )
       return;
     return token as { kind: string; [key: string]: unknown };

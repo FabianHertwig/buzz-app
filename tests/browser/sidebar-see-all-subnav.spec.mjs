@@ -92,4 +92,38 @@ test.describe("workspace card removal", () => {
     await reassigned.click();
     await expect(reassigned).toHaveAttribute("aria-current", "page");
   });
+
+  test("dragging a row in a workspace page never moves it to a card hidden underneath", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const list = page.getByRole("navigation", { name: "Subscribed channels" });
+    const resize = list.getByRole("separator", { name: /Resize Work/ });
+    await resize.focus();
+    for (let step = 0; step < 4; step++) {
+      await page.keyboard.press("ArrowUp");
+    }
+    await list.getByRole("button", { name: /See all in Work/ }).click();
+    const back = list.getByRole("button", { name: /Back from Work/ });
+    const row = back
+      .locator("xpath=ancestor::section")
+      .locator('button[data-channel-id="cedar"]');
+    const from = await row.boundingBox();
+    const area = await list.boundingBox();
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    for (let y = from.y; y < area.y + area.height - 8; y += 24) {
+      await page.mouse.move(from.x + from.width / 2, y, { steps: 2 });
+      await expect(page.locator("[data-drop-target]")).toHaveCount(0);
+    }
+    await page.mouse.up();
+    await back.click();
+    await expect(
+      list.locator(
+        '[data-sidebar-section="group:work"] [data-channel-id="cedar"]',
+      ),
+    ).toHaveCount(1);
+    expect(app.report.sidebarPublications ?? []).toHaveLength(0);
+  });
 });

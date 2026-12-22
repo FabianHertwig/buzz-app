@@ -16,10 +16,16 @@ export type {
   HostBytePostRequest,
   HostBytePostResponse,
   HostSavedBytes,
+  HostRetrieveFileRequest,
+  HostRetrievedFile,
   HostMcpServer,
+  HostSecretEntryButtonOptions,
+  HostSecretEntryResult,
+  HostSecrets,
   WebhookGatewayError,
   WebhookGatewayHost,
   McpHandler,
+  SecretStatus,
 } from "../features/host/service";
 export type {
   IdentityNames,
@@ -111,12 +117,21 @@ export type {
   SidebarRowSortMode,
   SidebarRowSortModifier,
   SidebarRowContribution,
+  SidebarRowMenuGroup,
+  SidebarRowMenuItem,
+  SidebarRowSection,
   SidebarRows,
 } from "../features/channel-navigation/sidebar-rows-service";
 export type {
   SidebarCardBodyProps,
   SidebarCardContribution,
+  SidebarCardConversation,
+  SidebarCardMenuAction,
+  SidebarCardRowAction,
+  SidebarCardRowActionMenuItem,
   SidebarCardRowProps,
+  SidebarCardState,
+  SidebarCardStateSource,
   SidebarSectionAction,
   SidebarSectionContribution,
   SidebarSectionRow,
@@ -133,6 +148,7 @@ export type {
 export type {
   UrlPluginUpdateOffer,
   PluginUpdateBatchOutcome,
+  PluginUpdateBatchResult,
 } from "./url-update-batch";
 export type {
   SidebarRestriction,
@@ -148,6 +164,7 @@ export type {
 } from "../features/panels/service";
 export type { PanelSplit } from "../features/panels/usePanelSplit";
 export type { MarkdownProps } from "../features/messages/PluginMarkdown";
+export type { MessageBubbleProps } from "../features/messages/MessageBubble";
 export type { MessageBodyProps } from "../features/messages/PluginMessageBody";
 export type { SmallCardProps } from "../features/messages/SmallCard";
 export type { ImageViewerProps } from "../features/messages/ImageViewer";
@@ -192,6 +209,9 @@ export type {
   ComposerCaptureProps,
   AttachmentRenderer,
   AttachmentRendererProps,
+  FileCardAction,
+  FileCardComponent,
+  FileCardProps,
   ComposerToolProps,
   ComposerTool,
   InlineContent,
@@ -200,10 +220,15 @@ export type {
   LinkRenderer,
   GutterMark,
   MessageRenderer,
+  MinimizationPolicy,
+  MinimizedMessageContext,
+  MinimizedMessagePresentation,
   MessageAction,
   IdentityMark,
   ConversationKind,
+  ThreadBroadcastPolicy,
   ComposerDefault,
+  ComposerRecipientSet,
   DetailsPolicy,
   DetailsPolicyContext,
   OutgoingMessage,
@@ -284,6 +309,11 @@ export type {
   OpenFailure,
 } from "../features/navigation/controller";
 export type {
+  NavigationToolbarControl,
+  NavigationToolbarContentProps,
+  NavigationToolbar,
+} from "../features/navigation/toolbar";
+export type {
   OpenTarget,
   NavigationScope,
   JsonValue,
@@ -313,6 +343,9 @@ export type {
   AgentAvatarSource,
   AgentHandle,
   AgentInstructions,
+  AgentInstructionBlock,
+  AgentInstructionBlocks,
+  AgentInstructionSection,
   AgentType,
   AgentSession,
   AgentSessions,
@@ -326,11 +359,16 @@ export type {
   TurnResult,
 } from "../features/agents/service";
 export type {
+  ConversationFolderFallback,
   HarnessConversation,
   HarnessKit,
   HarnessPrompt,
   HarnessScope,
 } from "../features/agent-harness/kit";
+export type {
+  TurnFolder,
+  TurnFolderErrorCode,
+} from "../features/agents/turn-folder-fallback";
 
 export type { ArtifactStorage } from "../features/artifact-storage/service";
 export type { ChannelCreationErrorCode } from "../features/channel-templates/errors";
@@ -387,6 +425,11 @@ export type {
 } from "../features/federated-identity/service";
 
 export type { AddedTool } from "../buzz-mcp/session-tools";
+export type {
+  AgentMessageDelivery,
+  AgentMessageReceipt,
+  QueueAgentMessage,
+} from "../features/agents/message-delivery";
 export type {
   BuzzClient,
   Media,

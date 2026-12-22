@@ -62,7 +62,10 @@ import {
 } from "../features/relay/verified-profile";
 import { imageType } from "../features/relay/attachment-limits";
 import { LIVE_CANVAS_BYTES } from "../features/channel-templates/model";
-import { threadReference } from "../features/relay/thread-reference";
+import {
+  threadChannel,
+  threadReference,
+} from "../features/relay/thread-reference";
 import {
   editedTags,
   quoted as quotedValue,
@@ -123,7 +126,27 @@ const path = {
 } as const;
 const files = {
   type: "array",
-  items: str,
+  items: {
+    anyOf: [
+      str,
+      {
+        type: "object",
+        properties: {
+          path: str,
+          name: {
+            ...str,
+            description: "The file name people see; never a path.",
+          },
+          type: {
+            ...str,
+            description: "A MIME type hint; the file's bytes take precedence.",
+          },
+        },
+        required: ["path"],
+        additionalProperties: false,
+      },
+    ],
+  },
   description: "Local files to attach.",
 } as const;
 const request = {
@@ -195,7 +218,7 @@ export async function captureToolBody(
     name !== "canvas_set"
   )
     return;
-  if (message && list(args.files).length)
+  if (message && attachmentInputs(args.files).length)
     throw new Error(
       "Protected attachment uploads are not supported; send reviewable text instead.",
     );
@@ -220,13 +243,13 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "agent_create",
-    "Submit an unsaved agent-creation draft for your owner to review. Nothing is created until they save it. Use a type key from agent_types; instructions are optional; picture is a local image file for its avatar.",
+    "Submit an unsaved agent-creation draft for your owner to review. Nothing is created until they save it. Use a type key from agent_types; instructions are optional; picture is a local image file for its avatar; an animated GIF or WebP up to 512 × 512 px and 3.5 MB plays.",
     { type: str, name: str, instructions: str, picture: str },
     ["type", "name"],
   ),
   tool(
     "agent_update",
-    "Submit an unsaved draft of changes to one of your owner's agents, yourself included, for them to review. agent is its pubkey or exact name; type is a key from agent_types; picture is a local image file for its avatar. Supported runtime settings can be proposed for your owner’s local agents in this community. Nothing changes until the owner saves it.",
+    "Submit an unsaved draft of changes to one of your owner's agents, yourself included, for them to review. agent is its pubkey or exact name; type is a key from agent_types; picture is a local image file for its avatar; an animated GIF or WebP up to 512 × 512 px and 3.5 MB plays. Supported runtime settings can be proposed for your owner’s local agents in this community. Nothing changes until the owner saves it.",
     {
       agent: str,
       name: str,
@@ -433,7 +456,7 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "channel_create",
-    "Create a channel. template: one of your owner's, by name. solo: a private Solo chat, with members added in the create.",
+    "Create a channel. template: one of your owner's, by name. solo: start a new private Solo chat (stream; no about or template); put your owner in members to include them.",
     {
       name: str,
       visibility: { type: "string", enum: ["open", "private"] },
@@ -447,10 +470,14 @@ export const TOOLS: readonly Tool[] = [
       ttl,
       join_role: joinRole,
       template: str,
-      solo: { type: "boolean" },
+      solo: {
+        type: "boolean",
+        description:
+          "A Solo chat: visibility private, type stream, no about or template.",
+      },
       members: {
         ...strs,
-        description: "Pubkeys or npubs who join in the create.",
+        description: "Pubkeys or npubs to add as members.",
       },
       workspace: {
         ...str,
@@ -670,6 +697,10 @@ export type Reply =
   | Readonly<{ data: string; type: string; text?: string }>;
 type Handler = (tools: Tools, args: Args) => Promise<Reply>;
 
+function workspaceUnavailable(): Error {
+  return new Error("Workspaces are unavailable on this host");
+}
+
 /** Runs tool `name` for an agent working in `context`. A throw is a tool
  * error for the agent to correct. */
 export function callTool(
@@ -747,17 +778,17 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     if (!event && !soloChannelMetadata(metadata as RelayEvent))
       throw new Error("thread is required outside a Solo chat.");
     const same = channel === context.channel;
-    const task =
+    const routed =
       event &&
       ((same && !!context.sourceRoot && event.id === context.root) ||
-        client.isTaskThread?.(channel, event.id));
-    const root = event && (task ? event.id : rootOf(event));
+        client.isRoutedSubthread?.(channel, event.id));
+    const root = event && (routed ? event.id : rootOf(event));
     // A conversation with no thread is the whole channel, unless the host
     // says this channel's threads have sessions of their own.
     const rootless = same && !context.root && !context.wholeChannel;
     const apart = rootless ? client.threadsApart?.(channel) : undefined;
     const whole =
-      !task && (context.wholeChannel || (!context.root && apart !== true));
+      !routed && (context.wholeChannel || (!context.root && apart !== true));
     if (same && (whole || root === context.root))
       throw new Error(
         rootless && client.threadsApart && apart === undefined
@@ -887,7 +918,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       );
     const audienceTags = [...audienceOf(args), ...requestOf(args)];
     const thread = reply ? await tools.threadTags(reply, channel) : [];
-    // The thread a reply joins: its reply link, which names the task
+    // The thread a reply joins: its reply link, which names the routed
     // subthread rather than the physical root.
     const joined = thread.find(([, , , marker]) => marker === "reply")?.[1];
     return post(tools, channel, args, thread, audienceTags, joined);
@@ -919,10 +950,10 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
             ["e", parent, "", "reply"],
           ],
       audienceTags,
-      // Under the task message, or any message below it, the reply is in
-      // the task's own subthread. Unsure is no.
+      // Under the routed subthread's anchor, or any message below it, the
+      // reply is in that subthread. Unsure is no.
       parent === context.root ||
-        (target && (await tools.inTaskSubthread(target, channel)))
+        (target && (await tools.inRoutedSubthread(target, channel)))
         ? context.root
         : root,
     );
@@ -1195,7 +1226,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       if (!channel) throw new Error("channel is required here.");
       const sourceRoot = root === context.root ? context.sourceRoot : undefined;
       if (sourceRoot && channel !== context.channel)
-        throw new Error("The task thread is in a different channel.");
+        throw new Error("The routed subthread is in a different channel.");
       max = bound(limit, 100, 500);
       // The root comes on the first page only, apart from the replies' limit
       // and cursor.
@@ -1204,7 +1235,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
           kinds: THREAD,
           "#h": [channel],
           "#e": [sourceRoot ?? root],
-          // The task anchor may also be returned by the physical reply query.
+          // The subthread anchor may also be returned by the physical reply query.
           limit: max + (sourceRoot ? 2 : 1),
           ...cursor,
         },
@@ -1267,7 +1298,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       scope.root ? `thread ${scope.root} in ${channel}` : `channel ${channel}`,
       ...lines,
       ...(branch?.incomplete
-        ? ["Some replies could not be verified as part of this task."]
+        ? ["Some replies could not be verified as part of this subthread."]
         : []),
       last && found.length > max
         ? `Older ${noun} remain; continue with ${JSON.stringify({ ...more, before: last.created_at, before_id: last.id })}`
@@ -1511,13 +1542,11 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
 
   channel_get: (tools, args) => tools.details(target(tools, args)),
   workspace_list: async ({ client }) => {
-    if (!client.workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (!client.workspaces) throw workspaceUnavailable();
     return JSON.stringify(await client.workspaces.list());
   },
   workspace_conversations: async ({ client }, args) => {
-    if (!client.workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (!client.workspaces) throw workspaceUnavailable();
     const { workspace, complete, conversations } =
       await client.workspaces.conversations(
         required(args, "workspace"),
@@ -1540,7 +1569,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   },
   conversation_workspace: async (tools, args) => {
     const { workspaces } = tools.client;
-    if (!workspaces) throw new Error("Workspaces are unavailable on this host");
+    if (!workspaces) throw workspaceUnavailable();
     return JSON.stringify(await workspaces.locate(target(tools, args)));
   },
   channel_create: (tools, args) => tools.create(args),
@@ -1549,8 +1578,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     if (typeof args.workspace !== "string")
       throw new Error("workspace must be a workspace ID, or empty to unfile.");
     const workspace = args.workspace.trim() || undefined;
-    if (!tools.client.workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (!tools.client.workspaces) throw workspaceUnavailable();
     const placement = await tools.client.workspaces.move(channel, workspace);
     if (placement.status === "filed")
       return workspace
@@ -2401,16 +2429,16 @@ async function post(
   extra: readonly string[][],
   root: string | undefined,
 ) {
-  const paths = list(args.files);
-  const body = (await tools.body(args, !paths.length)) ?? "";
+  const attached = attachmentInputs(args.files);
+  const body = (await tools.body(args, !attached.length)) ?? "";
   // Refuse an overlong message or invalid code block before uploading its files.
   checkLength(args.audience as "everyone" | "details" | "agents", body);
   await checkCodeBlocks(body);
   // The claim, checked as the timeline would fold the message it sends.
   const claim = threadTitleOf(args) ? [["thread-title", "1"]] : [];
   if (claim.length) {
-    const placeholders = paths.map((path, index) => {
-      const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
+    const placeholders = attached.map((file, index) => {
+      const name = attachmentLabel(file);
       const url = `https://placeholder.invalid/${index}`;
       return {
         tag: ["imeta", `url ${url}`, `filename ${name}`],
@@ -2473,7 +2501,7 @@ async function post(
     "Nothing was posted.",
     deadline,
   );
-  const files = await tools.attach(paths);
+  const files = await tools.attach(attached);
   const content = messageWithAttachmentLinks(body, files.links);
   const template: Template = {
     kind: 9,
@@ -2561,36 +2589,49 @@ class Tools {
   /** The e-tag of a `send` reply to `parent`: a reply to any message in a
    * thread is a reply to the thread's root. */
   async threadTags(parent: string, channel: string) {
-    const { channel: taskChannel, root: anchor, sourceRoot } = this.context;
+    const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     const target = parent === anchor ? undefined : await this.event(parent);
+    if (target && threadChannel(target) !== channel)
+      throw new Error("The reply's parent is in a different channel.");
     if (anchor && sourceRoot) {
-      const taskTags = [
+      const subthreadTags = [
         ["e", sourceRoot, "", "root"],
         ["e", anchor, "", "reply"],
       ];
       if (!target) {
-        if (channel !== taskChannel)
-          throw new Error("The task thread is in a different channel.");
-        return taskTags;
+        if (channel !== routedChannel)
+          throw new Error("The routed subthread is in a different channel.");
+        return subthreadTags;
       }
-      const inTask = await this.inTaskSubthread(target, channel);
-      if (inTask) return taskTags;
-      if (inTask === undefined)
-        throw new Error("Could not verify the task reply's parent thread.");
+      const inSubthread = await this.inRoutedSubthread(target, channel);
+      if (inSubthread) return subthreadTags;
+      if (inSubthread === undefined)
+        throw new Error(
+          "Could not verify that the reply's parent is in the routed subthread.",
+        );
     }
-    return [["e", target ? rootOf(target) : parent, "", "reply"]];
+    if (!target && routedChannel && channel !== routedChannel)
+      throw new Error("The reply's thread is in a different channel.");
+    return [
+      [
+        "e",
+        target ? (threadReference(target)?.rootId ?? target.id) : parent,
+        "",
+        "reply",
+      ],
+    ];
   }
 
-  /** Whether `target`, in `channel`, sits in the session's task subthread:
+  /** Whether `target`, in `channel`, sits in the session's routed subthread:
    * under its anchor message rather than elsewhere in the physical thread.
    * Undefined when the relay could not show the whole branch. */
-  async inTaskSubthread(target: BuzzEvent, channel: string) {
-    const { channel: taskChannel, root: anchor, sourceRoot } = this.context;
+  async inRoutedSubthread(target: BuzzEvent, channel: string) {
+    const { channel: routedChannel, root: anchor, sourceRoot } = this.context;
     if (
       !anchor ||
       !sourceRoot ||
-      channel !== taskChannel ||
-      tag(target, "h") !== channel ||
+      channel !== routedChannel ||
+      threadChannel(target) !== channel ||
       threadReference(target)?.rootId !== sourceRoot
     )
       return false;
@@ -2839,8 +2880,7 @@ class Tools {
     const workspace =
       args.workspace === undefined ? undefined : required(args, "workspace");
     const workspaces = this.client.workspaces;
-    if (workspace !== undefined && !workspaces)
-      throw new Error("Workspaces are unavailable on this host");
+    if (workspace !== undefined && !workspaces) throw workspaceUnavailable();
     // A private one is filed only with the owner in `members`; the host
     // checks that before anything is created.
     // As New channel or New chat in a workspace: its defaults, unless a
@@ -3773,13 +3813,14 @@ class Tools {
 
   /** Uploads each file and returns its `imeta` tags and the links to append.
    * Any file the community accepts attaches; it decides the type. */
-  async attach(paths: readonly string[]) {
+  async attach(files: readonly AttachmentInput[]) {
     const tags: string[][] = [];
     const links: string[] = [];
     // Bound bookkeeping, not ordinary attachment count. On overflow omit all hints.
     const candidates = new Map<string, ManagedAttachment | null>();
     let overflow = false;
-    for (const path of paths) {
+    for (const file of files) {
+      const { path, type } = file;
       const data = await this.client.read(path);
       const size = data.byteLength;
       // Hints are optional: hash support/failure must not break an ordinary send.
@@ -3800,7 +3841,7 @@ class Tools {
       }
       const upload = await this.client.upload(
         data,
-        sniff(data) ?? "application/octet-stream",
+        sniff(data) ?? type ?? "application/octet-stream",
       );
       if (!overflow) {
         if (!candidates.has(path) && candidates.size === 16) {
@@ -3821,7 +3862,7 @@ class Tools {
           );
         }
       }
-      const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
+      const name = attachmentLabel(file);
       tags.push([...imeta(upload), `filename ${name}`]);
       links.push(attachmentMarkdown(name, upload));
     }
@@ -4673,13 +4714,74 @@ function ignoreBlankFields(args: Args, fields: readonly string[]): Args {
     if (isBlank(checked[field])) delete checked[field];
   return checked;
 }
+/** An attachment as send takes it: a path its harness reads, with an
+ * optional label and type hint that never change what is read. */
+type AttachmentInput = Readonly<{ path: string; name?: string; type?: string }>;
+const ATTACHMENT_FIELDS = ["path", "name", "type"];
+/** `files` checked whole, so a bad entry refuses the send before any upload. */
+function attachmentInputs(value: unknown): readonly AttachmentInput[] {
+  if (value === undefined || value === null || isBlank(value)) return [];
+  const invalid = () =>
+    new Error("files must be a list of paths or {path, name, type} objects.");
+  if (!Array.isArray(value)) throw invalid();
+  return value.map((item: unknown) => {
+    if (typeof item === "string") {
+      if (!item.trim()) throw invalid();
+      return { path: item };
+    }
+    if (
+      !item ||
+      typeof item !== "object" ||
+      Array.isArray(item) ||
+      Object.keys(item).some((key) => !ATTACHMENT_FIELDS.includes(key))
+    )
+      throw invalid();
+    const { path, name, type } = item as Record<string, unknown>;
+    if (typeof path !== "string" || !path.trim()) throw invalid();
+    const label = attachmentMetadata(name, "name");
+    const hint = attachmentMetadata(type, "type");
+    const mime = hint && mimeType(hint);
+    if (hint && !mime)
+      throw new Error(
+        "A file's type must be a MIME type such as application/pdf.",
+      );
+    return { path, ...(label && { name: label }), ...(mime && { type: mime }) };
+  });
+}
+/** The name people see for `file`: its label, else its path's basename. */
+function attachmentLabel(file: AttachmentInput) {
+  return attachmentName(file.name ?? file.path.split(/[\\/]/).pop() ?? "");
+}
+/** An optional name or type: blank is left out, and it is at most 1 KiB. */
+function attachmentMetadata(value: unknown, field: string) {
+  if (value === undefined || isBlank(value)) return undefined;
+  if (
+    typeof value !== "string" ||
+    new TextEncoder().encode(value).length > 1024
+  )
+    throw new Error(`A file's ${field} must be text of at most 1 KiB.`);
+  return value.trim();
+}
+/** A `type/subtype` MIME, lowercase and without parameters, as native
+ * uploads accept it. */
+function mimeType(value: string) {
+  const mime = value.split(";")[0]?.trim().toLowerCase() ?? "";
+  const token = /^[a-z0-9.+_-]{1,127}$/;
+  const [kind, subtype, ...rest] = mime.split("/");
+  return kind &&
+    subtype &&
+    !rest.length &&
+    token.test(kind) &&
+    token.test(subtype)
+    ? mime
+    : undefined;
+}
 const list = (value: unknown) =>
   Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string")
     : [];
 function localWorkspaces(client: BuzzClient) {
-  if (!client.workspaces)
-    throw new Error("Workspaces are unavailable on this host");
+  if (!client.workspaces) throw workspaceUnavailable();
   return client.workspaces;
 }
 function required(args: Args, name: string) {

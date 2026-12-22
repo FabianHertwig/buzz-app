@@ -16,7 +16,7 @@
   background: transparent;
 }
 /* biome-ignore lint/correctness/noUnknownPseudoClass: Give only the top-bar fallback a visible circular fill. */
-.triggerAvatar :global(.buzz-avatar):not(:has(img[data-loaded="true"])) {
+.triggerAvatar :global(.buzz-avatar):not(:has([data-loaded="true"])) {
   background: white;
   color: var(--text-avatar-fallback);
 }

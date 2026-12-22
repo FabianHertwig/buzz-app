@@ -1,5 +1,4 @@
-import { test, expect } from "./playwright-test.mjs";
-import { createServer } from "./vite-server.mjs";
+import { test, expect } from "./source-fixture.mjs";
 import { activate } from "./navigation.mjs";
 import { clickRow, virtuaIdle } from "./timeline.mjs";
 
@@ -161,297 +160,262 @@ async function toggleActivity(element) {
 test("Solo activity folds, stays expanded on append/prepend, and reveals exact visits", async ({
   page,
 }) => {
-  const server = await createServer({
-    configFile: false,
-    envFile: false,
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
+  await page.setViewportSize({ width: 1280, height: 500 });
+  await page.goto(`/tests/fixtures/activity-groups.html`);
+  const history = page.locator("[data-channel-timeline]");
+  const messages = history.locator('[data-audience="agents"]');
+  const toggle = history
+    .locator("[data-activity-group-id]")
+    .getByRole("button", { name: /^(Show|Collapse) activity history:/ });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toContainText("Activity update 15");
+  await toggle.hover();
+  await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(toggle).toHaveCSS("text-decoration-line", "none");
+  await expect(messages).toHaveCount(0);
+  await expect(history.locator('[data-message-id="activity-10"]')).toHaveCount(
+    0,
+  );
+  await toggle.focus();
+  await page.keyboard.press("Enter");
+  await expect(toggle).toHaveText("Collapse");
+  await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
+  await expect(toggle).toHaveCSS("text-decoration-line", "none");
+  await expect(messages).toHaveCount(16);
+  await expect(toggle).toBeFocused();
+  await expect
+    .poll(() => history.evaluate((e) => e.scrollHeight > e.clientHeight))
+    .toBe(true);
+  const first = history.locator('[data-message-id="activity-0"]');
+  await expect(first).toBeVisible();
+  const firstStep = messages.filter({
+    has: page.locator('[data-message-id="activity-0"]'),
   });
-  await server.listen();
-  try {
-    await page.setViewportSize({ width: 1280, height: 500 });
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/activity-groups.html`,
-    );
-    const history = page.locator("[data-channel-timeline]");
-    const messages = history.locator('[data-audience="agents"]');
-    const toggle = history
-      .locator("[data-activity-group-id]")
-      .getByRole("button", { name: /^(Show|Collapse) activity history:/ });
-    await expect(toggle).toBeVisible();
-    await expect(toggle).toContainText("Activity update 15");
-    await toggle.hover();
-    await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await expect(toggle).toHaveCSS("text-decoration-line", "none");
-    await expect(messages).toHaveCount(0);
-    await page.screenshot({
-      path: test.info().outputPath("activity-collapsed.png"),
+  const stepTop = await firstStep.evaluate(
+    (e) => e.getBoundingClientRect().top,
+  );
+  await firstStep.getByRole("button", { name: /Activity update 0/ }).click();
+  await expect
+    .poll(() => firstStep.evaluate((e) => e.getBoundingClientRect().top))
+    .toBeCloseTo(stepTop, 0);
+  await expect
+    .poll(() =>
+      firstStep
+        .locator('[class*="audienceBody"]')
+        .evaluate(
+          (panel) =>
+            Math.abs(
+              panel.getBoundingClientRect().height - panel.scrollHeight,
+            ) < 1,
+        ),
+    )
+    .toBe(true);
+  await firstStep.getByRole("button", { name: /Activity update 0/ }).click();
+  await expect(firstStep.locator('[class*="audienceBody"]')).toHaveCount(0);
+  await virtuaIdle(page, history);
+  // Appending preserves scrollback; near-bottom readers intentionally follow.
+  expect(
+    await history.evaluate(
+      (e) => e.scrollHeight - e.clientHeight - e.scrollTop,
+    ),
+  ).toBeGreaterThan(80);
+  const top = await first.evaluate((e) => e.getBoundingClientRect().top);
+  await page.getByRole("button", { name: "Append update" }).click();
+  await expect(messages).toHaveCount(17);
+  await expect(toggle).toHaveText("Collapse");
+  await expect
+    .poll(() => first.evaluate((e) => e.getBoundingClientRect().top))
+    .toBeCloseTo(top, 0);
+  await page.getByRole("button", { name: "Prepend history" }).click();
+  await expect(messages).toHaveCount(18);
+  const collapseHistory = history.getByRole("button", {
+    name: /^Collapse activity history:/,
+  });
+  await collapseHistory.scrollIntoViewIfNeeded();
+  await clickRow(page, collapseHistory, history);
+  await expect(messages).toHaveCount(0);
+  await expect(
+    history.getByRole("button", { name: /^Show activity history:/ }),
+  ).toBeFocused();
+  await virtuaIdle(page, history);
+  // The initial mount may scroll either way. Start at exact placement,
+  // synchronously with focus, before late measurements can move the row.
+  const revealScroll = await history.evaluateHandle(
+    observeScrollWrites,
+    "activity-0",
+  );
+  await page.getByRole("button", { name: "Visit first update" }).click();
+  await expect(first).toBeVisible();
+  await expect(first).toBeFocused();
+  await expect(
+    history.getByRole("button", { name: /^Collapse activity history:/ }),
+  ).toBeVisible();
+  const step = messages.filter({
+    has: page.locator('[data-message-id="activity-0"]'),
+  });
+  const detailsToggle = step.getByRole("button", {
+    name: /Activity update 0/,
+  });
+  // Exact navigation focuses the row before its reveal/scroll has finished.
+  // Wait for it to finish before reading the recorded writes.
+  await virtuaIdle(page, history);
+  const offsets = await revealScroll.evaluate((observer) => observer.stop());
+  await revealScroll.dispose();
+  expect(offsets.length).toBeGreaterThan(0);
+  // Expanding above the target can advance its offset. A retained centered
+  // virtualizer scroll must not pull it back against the exact reveal hold.
+  expect(
+    offsets.slice(1).some((offset, index) => offset < offsets[index] - 1),
+  ).toBe(false);
+  // The reveal keeps this row in place while the fold expansion is still
+  // measuring, and each correction restarts Virtua's pointer hold and can
+  // move the row between a click's press and release. The disclosure, not
+  // hit testing, is under test here; the pointer path is exercised above.
+  // Opened during the fold's transitions, the detail's own transition
+  // shares their frames, which a slow runner can starve below the samples
+  // asserted next. Start it once the fold has finished moving.
+  await expect
+    .poll(() =>
+      history.evaluate((e) => e.getAnimations({ subtree: true }).length),
+    )
+    .toBe(0);
+  const opening = await step.evaluate(toggleActivity);
+  await expect(detailsToggle).toHaveAttribute("aria-expanded", "true");
+  const transition = opening.slice(1, -1);
+  expect(transition).toHaveLength(5);
+  expect(
+    new Set(transition.map((sample) => Math.round(sample.height))).size,
+  ).toBeGreaterThan(2);
+  expect(transition.every((sample) => sample.opacity === "1")).toBe(true);
+  await expect
+    .poll(() =>
+      step
+        .locator('[class*="audienceBody"]')
+        .evaluate(
+          (panel) =>
+            Math.abs(
+              panel.getBoundingClientRect().height - panel.scrollHeight,
+            ) < 1,
+        ),
+    )
+    .toBe(true);
+  // Measure again as soon as the reveal verifies and installs its hold,
+  // while the preceding Jump's retained request would still be live.
+  await history.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  await expect(history.locator("[data-jump-to-latest]")).toBeVisible();
+  await virtuaIdle(page, history);
+  const retargetScroll = await history.evaluateHandle(observeScrollWrites);
+  await retargetScroll.evaluate(async (observer) => {
+    const element = document.querySelector("[data-channel-timeline]");
+    const button = (name) =>
+      [...document.querySelectorAll("button")].find(
+        (candidate) => candidate.textContent.trim() === name,
+      );
+    await new Promise((resolve) => {
+      element.addEventListener("scroll", resolve, { once: true });
+      element.querySelector("[data-jump-to-latest]").click();
     });
-    await expect(
-      history.locator('[data-message-id="activity-10"]'),
-    ).toHaveCount(0);
-    await toggle.focus();
-    await page.keyboard.press("Enter");
-    await expect(toggle).toHaveText("Collapse");
-    await expect(toggle).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await expect(toggle).toHaveCSS("text-decoration-line", "none");
-    await expect(messages).toHaveCount(16);
-    await expect(toggle).toBeFocused();
-    await expect
-      .poll(() => history.evaluate((e) => e.scrollHeight > e.clientHeight))
-      .toBe(true);
-    await page.screenshot({
-      path: test.info().outputPath("activity-expanded.png"),
+    await new Promise((resolve) => {
+      element.addEventListener("reading-positioned", resolve, { once: true });
+      button("Visit first update").click();
     });
-    const first = history.locator('[data-message-id="activity-0"]');
-    await expect(first).toBeVisible();
-    const firstStep = messages.filter({
-      has: page.locator('[data-message-id="activity-0"]'),
+    observer.reset();
+    button("Append update").click();
+  });
+  await expect(messages).toHaveCount(19);
+  await expect(first).toBeFocused();
+  await virtuaIdle(page, history);
+  const retargetOffsets = await retargetScroll.evaluate((observer) =>
+    observer.stop(),
+  );
+  await retargetScroll.dispose();
+  expect(
+    retargetOffsets.every(
+      (offset) => Math.abs(offset - retargetOffsets[0]) <= 1,
+    ),
+  ).toBe(true);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await detailsToggle.click();
+  await detailsToggle.click();
+  await expect(step.locator('[class*="audienceBody"]')).toHaveCSS(
+    "transition-duration",
+    "0s",
+  );
+  // Virtua can start a pointer hold between press and release after the
+  // detail resize. Reduced-motion behavior does not depend on hit testing.
+  await activate(
+    history.getByRole("button", { name: /^Collapse activity history:/ }),
+  );
+  const reducedToggle = history.getByRole("button", {
+    name: /^Show activity history:/,
+  });
+  await reducedToggle.click();
+  await expect(messages.first().locator("..")).toHaveCSS(
+    "transition-duration",
+    "0s",
+  );
+  await expect(
+    history
+      .getByRole("button", { name: /^Collapse activity history:/ })
+      .locator("svg"),
+  ).toHaveCSS("transition-duration", "0s");
+  for (const width of [480, 800, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.evaluate(() => {
+      document.documentElement.dataset.colorMode = "dark";
+      document.documentElement.style.fontSize = "200%";
     });
-    const stepTop = await firstStep.evaluate(
-      (e) => e.getBoundingClientRect().top,
-    );
-    await firstStep.getByRole("button", { name: /Activity update 0/ }).click();
-    await expect
-      .poll(() => firstStep.evaluate((e) => e.getBoundingClientRect().top))
-      .toBeCloseTo(stepTop, 0);
-    await expect
-      .poll(() =>
-        firstStep
-          .locator('[class*="audienceBody"]')
-          .evaluate(
-            (panel) =>
-              Math.abs(
-                panel.getBoundingClientRect().height - panel.scrollHeight,
-              ) < 1,
-          ),
-      )
-      .toBe(true);
-    await firstStep.getByRole("button", { name: /Activity update 0/ }).click();
-    await expect(firstStep.locator('[class*="audienceBody"]')).toHaveCount(0);
-    await virtuaIdle(page, history);
-    // Appending preserves scrollback; near-bottom readers intentionally follow.
-    expect(
-      await history.evaluate(
-        (e) => e.scrollHeight - e.clientHeight - e.scrollTop,
-      ),
-    ).toBeGreaterThan(80);
-    const top = await first.evaluate((e) => e.getBoundingClientRect().top);
-    await page.getByRole("button", { name: "Append update" }).click();
-    await expect(messages).toHaveCount(17);
-    await expect(toggle).toHaveText("Collapse");
-    await expect
-      .poll(() => first.evaluate((e) => e.getBoundingClientRect().top))
-      .toBeCloseTo(top, 0);
-    await page.getByRole("button", { name: "Prepend history" }).click();
-    await expect(messages).toHaveCount(18);
-    const collapseHistory = history.getByRole("button", {
-      name: /^Collapse activity history:/,
-    });
-    await collapseHistory.scrollIntoViewIfNeeded();
-    await clickRow(page, collapseHistory, history);
-    await expect(messages).toHaveCount(0);
-    await expect(
-      history.getByRole("button", { name: /^Show activity history:/ }),
-    ).toBeFocused();
-    await virtuaIdle(page, history);
-    // The initial mount may scroll either way. Start at exact placement,
-    // synchronously with focus, before late measurements can move the row.
-    const revealScroll = await history.evaluateHandle(
-      observeScrollWrites,
-      "activity-0",
-    );
     await page.getByRole("button", { name: "Visit first update" }).click();
-    await expect(first).toBeVisible();
-    await expect(first).toBeFocused();
-    await expect(
-      history.getByRole("button", { name: /^Collapse activity history:/ }),
-    ).toBeVisible();
-    const step = messages.filter({
-      has: page.locator('[data-message-id="activity-0"]'),
-    });
-    const detailsToggle = step.getByRole("button", {
-      name: /Activity update 0/,
-    });
-    // Exact navigation focuses the row before its reveal/scroll has finished.
-    // Wait for it to finish before reading the recorded writes.
-    await virtuaIdle(page, history);
-    const offsets = await revealScroll.evaluate((observer) => observer.stop());
-    await revealScroll.dispose();
-    expect(offsets.length).toBeGreaterThan(0);
-    // Expanding above the target can advance its offset. A retained centered
-    // virtualizer scroll must not pull it back against the exact reveal hold.
-    expect(
-      offsets.slice(1).some((offset, index) => offset < offsets[index] - 1),
-    ).toBe(false);
-    // The reveal keeps this row in place while the fold expansion is still
-    // measuring, and each correction restarts Virtua's pointer hold and can
-    // move the row between a click's press and release. The disclosure, not
-    // hit testing, is under test here; the pointer path is exercised above.
-    // Opened during the fold's transitions, the detail's own transition
-    // shares their frames, which a slow runner can starve below the samples
-    // asserted next. Start it once the fold has finished moving.
+    if ((await detailsToggle.getAttribute("aria-expanded")) === "false")
+      await detailsToggle.click();
+    await expect(step.locator('[class*="audienceBody"]')).toBeVisible();
     await expect
       .poll(() =>
-        history.evaluate((e) => e.getAnimations({ subtree: true }).length),
-      )
-      .toBe(0);
-    const opening = await step.evaluate(toggleActivity);
-    await expect(detailsToggle).toHaveAttribute("aria-expanded", "true");
-    const transition = opening.slice(1, -1);
-    expect(transition).toHaveLength(5);
-    expect(
-      new Set(transition.map((sample) => Math.round(sample.height))).size,
-    ).toBeGreaterThan(2);
-    expect(transition.every((sample) => sample.opacity === "1")).toBe(true);
-    await expect
-      .poll(() =>
-        step
-          .locator('[class*="audienceBody"]')
-          .evaluate(
-            (panel) =>
-              Math.abs(
-                panel.getBoundingClientRect().height - panel.scrollHeight,
-              ) < 1,
-          ),
+        history.evaluate(
+          (element) => element.scrollWidth <= element.clientWidth,
+        ),
       )
       .toBe(true);
-    await page.screenshot({
-      path: test.info().outputPath("activity-details.png"),
-    });
-    // Measure again as soon as the reveal verifies and installs its hold,
-    // while the preceding Jump's retained request would still be live.
-    await history.evaluate((element) => {
-      element.scrollTop = 0;
-    });
-    await expect(history.locator("[data-jump-to-latest]")).toBeVisible();
-    await virtuaIdle(page, history);
-    const retargetScroll = await history.evaluateHandle(observeScrollWrites);
-    await retargetScroll.evaluate(async (observer) => {
-      const element = document.querySelector("[data-channel-timeline]");
-      const button = (name) =>
-        [...document.querySelectorAll("button")].find(
-          (candidate) => candidate.textContent.trim() === name,
-        );
-      await new Promise((resolve) => {
-        element.addEventListener("scroll", resolve, { once: true });
-        element.querySelector("[data-jump-to-latest]").click();
-      });
-      await new Promise((resolve) => {
-        element.addEventListener("reading-positioned", resolve, { once: true });
-        button("Visit first update").click();
-      });
-      observer.reset();
-      button("Append update").click();
-    });
-    await expect(messages).toHaveCount(19);
-    await expect(first).toBeFocused();
-    await virtuaIdle(page, history);
-    const retargetOffsets = await retargetScroll.evaluate((observer) =>
-      observer.stop(),
-    );
-    await retargetScroll.dispose();
-    expect(
-      retargetOffsets.every(
-        (offset) => Math.abs(offset - retargetOffsets[0]) <= 1,
-      ),
-    ).toBe(true);
-    await page.emulateMedia({ reducedMotion: "reduce" });
     await detailsToggle.click();
-    await detailsToggle.click();
-    await expect(step.locator('[class*="audienceBody"]')).toHaveCSS(
-      "transition-duration",
-      "0s",
-    );
-    // Virtua can start a pointer hold between press and release after the
-    // detail resize. Reduced-motion behavior does not depend on hit testing.
-    await activate(
-      history.getByRole("button", { name: /^Collapse activity history:/ }),
-    );
-    const reducedToggle = history.getByRole("button", {
-      name: /^Show activity history:/,
-    });
-    await reducedToggle.click();
-    await expect(messages.first().locator("..")).toHaveCSS(
-      "transition-duration",
-      "0s",
-    );
-    await expect(
-      history
-        .getByRole("button", { name: /^Collapse activity history:/ })
-        .locator("svg"),
-    ).toHaveCSS("transition-duration", "0s");
-    for (const width of [480, 800, 1280]) {
-      await page.setViewportSize({ width, height: 800 });
-      await page.evaluate(() => {
-        document.documentElement.dataset.colorMode = "dark";
-        document.documentElement.style.fontSize = "200%";
-      });
-      await page.getByRole("button", { name: "Visit first update" }).click();
-      if ((await detailsToggle.getAttribute("aria-expanded")) === "false")
-        await detailsToggle.click();
-      await expect(step.locator('[class*="audienceBody"]')).toBeVisible();
-      await expect
-        .poll(() =>
-          history.evaluate(
-            (element) => element.scrollWidth <= element.clientWidth,
-          ),
-        )
-        .toBe(true);
-      await detailsToggle.click();
-    }
-  } finally {
-    await server.close();
   }
 });
 
 test("activity details keep readable text through both handoffs and survive new updates", async ({
   page,
 }) => {
-  const server = await createServer({
-    configFile: false,
-    envFile: false,
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
-  try {
-    await page.setViewportSize({ width: 1280, height: 1000 });
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/activity-groups.html`,
-    );
-    await page.getByRole("button", { name: /^Show activity history:/ }).click();
-    const step = page
-      .locator('[data-audience="agents"]')
-      .filter({ has: page.locator('[data-message-id="activity-11"]') });
-    await expect(step).toBeVisible();
-    for (const width of [1280, 480]) {
-      await page.setViewportSize({ width, height: 1000 });
-      // The page sees the new size in a later rendering update, then remeasures
-      // its rows and Virtua restores the reading position. A toggle clicked
-      // before then opens during that reflow; in a CI WebKit run, that opening
-      // never reported the height transition sampled below. Toggle at the
-      // settled width.
-      await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width);
-      await virtuaIdle(page);
-      for (const open of [true, false]) {
-        const painted = await step.evaluate(toggleActivity);
-        expect(painted).toHaveLength(7);
-        expect(painted.every((sample) => sample.readable)).toBe(true);
-        await expect(
-          step.getByRole("button", { name: /Activity update 11/ }),
-        ).toHaveAttribute("aria-expanded", String(open));
-      }
+  await page.setViewportSize({ width: 1280, height: 1000 });
+  await page.goto(`/tests/fixtures/activity-groups.html`);
+  await page.getByRole("button", { name: /^Show activity history:/ }).click();
+  const step = page
+    .locator('[data-audience="agents"]')
+    .filter({ has: page.locator('[data-message-id="activity-11"]') });
+  await expect(step).toBeVisible();
+  for (const width of [1280, 480]) {
+    await page.setViewportSize({ width, height: 1000 });
+    // The page sees the new size in a later rendering update, then remeasures
+    // its rows and Virtua restores the reading position. A toggle clicked
+    // before then opens during that reflow; in a CI WebKit run, that opening
+    // never reported the height transition sampled below. Toggle at the
+    // settled width.
+    await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width);
+    await virtuaIdle(page);
+    for (const open of [true, false]) {
+      const painted = await step.evaluate(toggleActivity);
+      expect(painted).toHaveLength(7);
+      expect(painted.every((sample) => sample.readable)).toBe(true);
+      await expect(
+        step.getByRole("button", { name: /Activity update 11/ }),
+      ).toHaveAttribute("aria-expanded", String(open));
     }
-    await step.getByRole("button", { name: /Activity update 11/ }).click();
-    await page.getByRole("button", { name: "Append update" }).focus();
-    await page.getByRole("button", { name: "Append update" }).click();
-    await expect(step).toBeVisible();
-    await expect(
-      step.getByRole("button", { name: /Activity update 11/ }),
-    ).toHaveAttribute("aria-expanded", "true");
-    await expect(step.locator('[class*="audienceBody"]')).toBeVisible();
-  } finally {
-    await server.close();
   }
+  await step.getByRole("button", { name: /Activity update 11/ }).click();
+  await page.getByRole("button", { name: "Append update" }).focus();
+  await page.getByRole("button", { name: "Append update" }).click();
+  await expect(step).toBeVisible();
+  await expect(
+    step.getByRole("button", { name: /Activity update 11/ }),
+  ).toHaveAttribute("aria-expanded", "true");
+  await expect(step.locator('[class*="audienceBody"]')).toBeVisible();
 });

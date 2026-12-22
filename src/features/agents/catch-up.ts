@@ -386,7 +386,10 @@ export async function writeCheckpoints(
     if (text === undefined) texts.delete(agent);
     writes.push(storage.set(catchUpKey(agent), text ?? null));
   }
-  await Promise.all(writes);
+  const failed = (await Promise.allSettled(writes)).find(
+    (write) => write.status === "rejected",
+  );
+  if (failed) throw failed.reason;
 }
 
 /** Moves progress from the old value that held every agent's into one key

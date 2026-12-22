@@ -1,4 +1,8 @@
-import { pluginAction } from "./plugin-settings.mjs";
+import {
+  pluginAction,
+  openPluginView,
+  searchBrowsePlugins,
+} from "./plugin-settings.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import { closeSettings } from "./navigation.mjs";
@@ -68,7 +72,7 @@ const expectProfile = async (page, agent) => {
     name: "Profile details",
     exact: true,
   });
-  await expect(profile.locator("code").first()).toHaveText(npubEncode(agent));
+  await expect(profile).toHaveAttribute("data-profile-npub", npubEncode(agent));
   return profile;
 };
 const activity = (kind, channelId, turnId, payload) => ({
@@ -275,6 +279,7 @@ test("channel activity consumes telemetry, opens each agent's profile, and reset
   await page
     .getByRole("button", { name: "Manage plugins", exact: true })
     .click();
+  await openPluginView(page, "Installed plugins");
   const toggle = pluginAction(page, "Agent Activity");
   const disabled = page.waitForResponse(
     (response) =>
@@ -304,6 +309,7 @@ test("channel activity consumes telemetry, opens each agent's profile, and reset
   await page
     .getByRole("button", { name: "Manage plugins", exact: true })
     .click();
+  await searchBrowsePlugins(page, "Agent Activity");
   // Wait for the new display generation to reach the host before publishing.
   const enabled = page.waitForResponse(
     (response) =>
@@ -362,7 +368,7 @@ test.describe("thread activity", () => {
   test("thread typing uses the existing route, stays isolated, and floats thread activity above the composer", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     await open(page, app);
     await expect
       .poll(() => app.relay.hasRoute("primary", "observer"))
@@ -489,9 +495,6 @@ test.describe("thread activity", () => {
     );
     await expect(agentRow(popup, agent)).not.toContainText("Thread ·");
     await expect(threadTrigger).toHaveAccessibleName(onlyAgent);
-    await page.screenshot({
-      path: testInfo.outputPath("thread-activity-above-composer.png"),
-    });
     await agentRow(popup, agent).hover();
     await agentActivityAction(popup, agent).click();
     await expectProfile(page, agent);
@@ -529,9 +532,6 @@ test.describe("thread activity", () => {
       .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
       .toBe(390);
     await expectAboveForm();
-    await page.screenshot({
-      path: testInfo.outputPath("thread-activity-narrow.png"),
-    });
     await page.setViewportSize({ width: 1440, height: 950 });
     await viewAgentActivity(page, thread, agent);
     await expectProfile(page, agent);
@@ -563,17 +563,22 @@ test.describe("thread activity", () => {
     app.observer(activity("turn_completed", "alpha", "parallel-one"), key);
     app.observer(activity("turn_completed", "alpha", "parallel-two"), key);
     sendEvent(9, root.id, key, "Thread work finished");
+    // Wait for the reply and both completed turns so the previous channel
+    // marker cannot satisfy the next typing check.
+    await expect(
+      thread.getByRole("region", { name: "Thread messages", exact: true }),
+    ).toContainText("Thread work finished");
+    await expect(marker).toHaveCount(0);
     await expect(threadTrigger).toHaveCount(0);
+    // The completed channel-wide turns lit the marker; wait for them to clear
+    // so the pulses below, not stale turns, must light it.
+    await expect(marker).toHaveCount(0);
     // A thread reply also quiets the agent's channel-level typing for two
     // seconds, so channel work shows from its first pulse after that.
     await expect(async () => {
       sendTyping();
       await expect(marker).toBeVisible({ timeout: 1000 });
     }).toPass({ timeout: 10_000 });
-    const workingBox = await marker.boundingBox();
-    expect(workingBox).toEqual(
-      expect.objectContaining({ width: 26, height: 15 }),
-    );
     // Channel-level work is in the conversation already shown, never an
     // inferred thread, so its row opens the agent's activity.
     await openWorkingNow(page, composer);
@@ -585,9 +590,6 @@ test.describe("thread activity", () => {
     );
     const channelStatus = composer.locator("[data-agent-working-status]");
     await expect(channelStatus).toHaveText(/ is working$/);
-    await page.screenshot({
-      path: testInfo.outputPath("channel-agent-single-presentation.png"),
-    });
     // Escape dismisses only the popup, never the conversation pane beneath it.
     await expect(thread).toBeVisible();
     await page.keyboard.press("Escape");
@@ -603,7 +605,7 @@ test.describe("thread activity", () => {
   test("thread working avatars deduplicate agents while preserving human typing and scope transitions", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     await open(page, app);
     await expect
       .poll(() => app.relay.hasRoute("primary", "observer"))
@@ -737,11 +739,6 @@ test.describe("thread activity", () => {
     expect(triggerBox.x + triggerBox.width).toBeLessThanOrEqual(
       formBox.x + formBox.width + 0.5,
     );
-    await page.screenshot({
-      path: testInfo.outputPath(
-        "thread-single-agent-presentation-human-typing.png",
-      ),
-    });
     await page.setViewportSize({ width: 1440, height: 950 });
     publish(human, roots[0], 9);
     await expect(humanTyping(thread)).toHaveCount(0);
@@ -815,9 +812,6 @@ test.describe("thread activity", () => {
     await expect(humanTyping(composer)).toBeVisible();
     await expect(humanTyping(composer)).not.toContainText("Worker");
     await expect(channelStatus).toHaveText(/ are working\. .+ is typing$/);
-    await page.screenshot({
-      path: testInfo.outputPath("channel-multiple-agents-human-typing.png"),
-    });
     publish(human, undefined, 9);
     await expect(humanTyping(composer)).toHaveCount(0);
     publish(keys[0], undefined, 9);

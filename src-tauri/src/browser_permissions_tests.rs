@@ -70,6 +70,15 @@ fn native_command_permissions_isolate_webviews() {
     let huddle = WebviewWindowBuilder::new(&app, "huddle", WebviewUrl::default())
         .build()
         .unwrap();
+    // Any webview in the credential form's label family; the handler still
+    // requires the current session's exact label, document and token.
+    let entry = WebviewWindowBuilder::new(
+        &app,
+        "secret-entry-00000000-0000-4000-8000-000000000000",
+        WebviewUrl::default(),
+    )
+    .build()
+    .unwrap();
 
     let application_commands = [
         "federated_identity_snapshot",
@@ -138,6 +147,7 @@ fn native_command_permissions_isolate_webviews() {
         "relay_sign_sidebar",
         "relay_decode_reminders",
         "relay_sign_reminder",
+        "relay_sign_reminder_deletion",
         "relay_agent_resolve",
         "relay_git_authorization",
         "relay_agent_log_proof",
@@ -174,10 +184,16 @@ fn native_command_permissions_isolate_webviews() {
         "plugin_import_discard",
         "plugin_catalog",
         "plugin_managed_refresh",
+        "plugin_marketplace_catalog",
         "plugin_change",
         "plugin_reload",
         "plugin_module",
         "plugin_recover",
+        "plugin_host_secret_status",
+        "plugin_host_secret_open_entry",
+        "plugin_host_secret_request_entry",
+        "plugin_host_secret_clear",
+        "plugin_host_secret_reset",
         "plugin_host_run_command",
         "plugin_host_request",
         "plugin_host_post_bytes",
@@ -214,6 +230,9 @@ fn native_command_permissions_isolate_webviews() {
         "app_agent_join",
         "app_agent_forget",
         "app_agent_publish",
+        "app_agent_sign_message",
+        "app_agent_post_message",
+        "app_agent_dispatch_message",
         "app_agent_control_decode",
         "app_agent_control_answer",
         "app_agent_publish_profile",
@@ -236,8 +255,11 @@ fn native_command_permissions_isolate_webviews() {
         "jev_classifier_status",
         "jev_classifier_set_key",
         "jev_classifier_clear_key",
+        "jev_classifier_adopt",
         "app_agent_state_load",
+        "app_agent_state_entry",
         "app_agent_state_set",
+        "app_agent_state_set_if",
         "decide",
         "speech_connect",
         "title_bar_double_click",
@@ -261,6 +283,8 @@ fn native_command_permissions_isolate_webviews() {
         "terminal_close",
         "terminal_close_owner",
         "update_restart",
+        "update_reserve_restart",
+        "update_release_restart",
         "update_channels",
         "update_channel_check",
         "browser_attach",
@@ -394,6 +418,45 @@ fn native_command_permissions_isolate_webviews() {
             "remote content must not use main grants: {command}"
         );
     }
+    // The credential form's three commands belong to its own webview alone,
+    // and it gets nothing else: no main command, event, opener or window.
+    let entry_commands = [
+        "plugin_host_secret_entry_context",
+        "plugin_host_secret_submit",
+        "plugin_host_secret_cancel",
+    ];
+    for command in entry_commands {
+        assert!(
+            invoke(entry.as_ref(), command, local_origin).is_ok(),
+            "{command}"
+        );
+        assert!(invoke(entry.as_ref(), command, "https://example.org").is_err());
+        for webview in [&main, &huddle, &guest] {
+            assert!(
+                invoke(webview.as_ref(), command, local_origin).is_err(),
+                "{} must not reach {command}",
+                webview.label()
+            );
+        }
+    }
+    for command in application_commands.iter().copied().chain([
+        "plugin:window|close",
+        "plugin:window|create",
+        "plugin:webview|create_webview_window",
+        "plugin:opener|open_url",
+    ]) {
+        assert!(
+            invoke(entry.as_ref(), command, local_origin).is_err(),
+            "the credential form must not reach {command}"
+        );
+    }
+    assert!(invoke_with_body(
+        entry.as_ref(),
+        "plugin:event|listen",
+        local_origin,
+        listen_body.clone()
+    )
+    .is_err());
     for command in ["plugin:window|close", "plugin:window|is_focused"] {
         assert!(
             invoke(main.as_ref(), command, local_origin).is_ok(),
@@ -441,6 +504,7 @@ fn native_command_permissions_isolate_webviews() {
             assert!(invoke(main.as_ref(), &command, "https://example.org").is_err());
             assert!(invoke(guest.as_ref(), &command, local_origin).is_err());
             assert!(invoke(huddle.as_ref(), &command, local_origin).is_err());
+            assert!(invoke(entry.as_ref(), &command, local_origin).is_err());
         }
         assert!(invoke(
             main.as_ref(),

@@ -58,6 +58,8 @@ fn activity_api_routes_are_bounded_and_signed() {
     for path in [
         "/buzz/v1/me/activity?limit=500",
         "/buzz/v1/me/activity?limit=1",
+        "/buzz/v1/me/follows?after=0&limit=500",
+        "/buzz/v1/me/follows?after=9007199254740991&limit=1",
         "/buzz/v1/me/activity?before=MTc5Njc0MS4x-_&limit=20",
         "/buzz/v1/me/activity?since=0.1796741518774179",
         cursor.as_str(),
@@ -74,6 +76,12 @@ fn activity_api_routes_are_bounded_and_signed() {
         "/buzz/v1/me/activity",
         "/buzz/v1/me/activity?",
         "/buzz/v1/me/activity?limit=0",
+        "/buzz/v1/me/follows",
+        "/buzz/v1/me/follows?after=&limit=500",
+        "/buzz/v1/me/follows?after=-1&limit=500",
+        "/buzz/v1/me/follows?after=1&limit=501",
+        "/buzz/v1/me/follows?after=1&limit=5&limit=5",
+        "/buzz/v1/me/follows?after=1/../..&limit=5",
         "/buzz/v1/me/activity?limit=501",
         "/buzz/v1/me/activity?limit=0500",
         "/buzz/v1/me/activity?limit=5&limit=5",
@@ -103,10 +111,11 @@ fn activity_api_routes_are_bounded_and_signed() {
     let cancel = |method, path| cancellable_read(method, path);
     let cancels = (
         cancel("GET", "/buzz/v1/me/activity?limit=500"),
+        cancel("GET", "/buzz/v1/me/follows?after=0&limit=500"),
         cancel("POST", write),
         allowed("POST", "/buzz/v1/me/read-state?x=1"),
     );
-    assert_eq!(cancels, (true, false, false));
+    assert_eq!(cancels, (true, true, false, false));
 }
 
 #[test]
@@ -2837,6 +2846,53 @@ async fn a_saved_image_is_served_while_another_read_holds_its_turn() {
     assert_eq!(response.body(), b"saved");
 }
 
+#[tokio::test]
+async fn an_image_checked_by_range_is_saved_and_loaded_without_a_second_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let blob = media_blob(3000);
+    let (base, ranges) = ranged_media_server(blob.clone(), 0);
+    let webp = base
+        .join(&format!("/media/{}.webp", "d".repeat(64)))
+        .unwrap();
+    let request = |range| MediaRequest {
+        url: webp.clone(),
+        channel: Some("c".into()),
+        range,
+        cacheable: true,
+        original: None,
+    };
+    // A head probe holds part of the image, so nothing is saved yet.
+    let head = serve_media_request(&cache, &host, None, request(Some((0, 29))))
+        .await
+        .unwrap();
+    assert_eq!(head.body(), &blob[..30]);
+    assert!(cache.get(&webp, Some("c")).is_none());
+    // The check's whole-file read is saved before it answers.
+    let check = serve_media_request(&cache, &host, None, request(Some((0, 99_999))))
+        .await
+        .unwrap();
+    assert_eq!(check.body(), &blob);
+    let fetched = ranges.lock().unwrap().len();
+    // The picture, and later checks, come from disk.
+    let picture = serve_media_request(&cache, &host, None, request(None))
+        .await
+        .unwrap();
+    assert_eq!(picture.body(), &blob);
+    let again = serve_media_request(&cache, &host, None, request(Some((10, 19))))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 206);
+    assert_eq!(again.body(), &blob[10..20]);
+    assert_eq!(again.headers()["content-range"], "bytes 10-19/3000");
+    let past = serve_media_request(&cache, &host, None, request(Some((3000, 3010))))
+        .await
+        .unwrap();
+    assert_eq!(past.status(), 416);
+    assert_eq!(ranges.lock().unwrap().len(), fetched);
+}
+
 #[test]
 fn media_requests_name_the_channel_that_shows_them() {
     let url = format!("https://relay.test/media/{}.thumb.webp", "a".repeat(64));
@@ -2960,6 +3016,11 @@ pub(super) fn ranged_media_server(
                 bytes.extend_from_slice(&buffer[..count]);
             }
             let headers = String::from_utf8_lossy(&bytes).into_owned();
+            let kind = if headers.split(' ').nth(1).unwrap().ends_with(".webp") {
+                "image/webp"
+            } else {
+                "video/mp4"
+            };
             let range = headers
                 .lines()
                 .find_map(|line| line.strip_prefix("range: bytes="))
@@ -2986,7 +3047,7 @@ pub(super) fn ranged_media_server(
             let last = last.parse::<usize>().unwrap().min(blob.len() - 1);
             let body = &blob[first..=last];
             let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {kind}\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 blob.len(),
                 body.len()
             );
@@ -2995,6 +3056,86 @@ pub(super) fn ranged_media_server(
         }
     });
     (base, ranges)
+}
+
+#[tokio::test]
+async fn a_cleared_community_reads_its_media_from_the_relay_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let blob = media_blob(3000);
+    // Serves the whole image once, then refuses: access was revoked.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let served = blob.clone();
+    std::thread::spawn(move || {
+        for (count, socket) in listener.incoming().enumerate() {
+            let mut socket = socket.unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            if count > 0 {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                continue;
+            }
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: image/webp\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                served.len() - 1,
+                served.len(),
+                served.len()
+            );
+            socket.write_all(head.as_bytes()).unwrap();
+            socket.write_all(&served).unwrap();
+        }
+    });
+    let url = base
+        .join(&format!("/media/{}.webp", "a".repeat(64)))
+        .unwrap();
+    let saved = || cache.read(std::slice::from_ref(&url), None);
+    let range = (0, blob.len() as u64 - 1);
+    let first = cached_media_range(&cache, &host, None, url.clone(), None, range)
+        .await
+        .unwrap();
+    assert_eq!(first.body(), &blob);
+    assert!(saved().await.is_some());
+    forget_media(&cache, &base, None).unwrap();
+    assert!(saved().await.is_none());
+    // Asks the relay, which now refuses, and saves nothing.
+    assert_eq!(
+        cached_media_range(&cache, &host, None, url.clone(), None, range)
+            .await
+            .unwrap_err(),
+        403
+    );
+    assert!(saved().await.is_none());
+}
+
+#[tokio::test]
+async fn a_video_plays_on_after_its_community_is_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let blob = media_blob(3000);
+    let (base, ranges) = ranged_media_server(blob.clone(), 0);
+    let url = base
+        .join(&format!("/media/{}.mp4", "e".repeat(64)))
+        .unwrap();
+    let host = IdentityHost::fixture();
+    let read = || media_blocks::read(&host, None, &url, 0, 7, WHOLE_VIDEO_MAX);
+    assert_eq!(read().await.unwrap().body(), &blob[0..8]);
+    assert_eq!(read().await.unwrap().body(), &blob[0..8]);
+    assert_eq!(ranges.lock().unwrap().len(), 1);
+    forget_media(&cache, &base, None).unwrap();
+    // The next read fetches its block again, and the player carries on.
+    assert_eq!(read().await.unwrap().body(), &blob[0..8]);
+    assert_eq!(ranges.lock().unwrap().len(), 2);
 }
 
 pub(super) fn media_blob(length: u64) -> Vec<u8> {
@@ -3738,7 +3879,22 @@ async fn upload(
     let path = directory.path().join("source");
     std::fs::write(&path, bytes).unwrap();
     let hash = upload_spool::hash_file(&path)?;
-    upload_file(host, None, url, kind, path, hash, progress).await
+    upload_file(host, None, url, (kind, None), path, hash, progress).await
+}
+
+#[test]
+fn upload_auth_signs_only_a_known_usage() {
+    assert_eq!(
+        upload_tags("hash", Some("avatar")),
+        [vec!["x", "hash"], vec!["usage", "avatar"]]
+    );
+    for rejected in [None, Some("banner"), Some("Attachment"), Some("")] {
+        assert_eq!(
+            upload_tags("hash", rejected),
+            [vec!["x", "hash"]],
+            "{rejected:?}"
+        );
+    }
 }
 
 fn upload_descriptor(bytes: &[u8]) -> serde_json::Value {
@@ -4581,7 +4737,7 @@ async fn spool_processing_cleans_after_upstream_and_conversion_failures() {
             None,
             url,
             spool,
-            (None, preparation),
+            (None, preparation, None),
             None,
             &mut cancel,
         )
@@ -4611,7 +4767,7 @@ async fn cancelled_spool_processing_never_starts_upstream_and_cleans() {
         None,
         Url::parse("https://relay.test/upload").unwrap(),
         spool,
-        (None, None),
+        (None, None, None),
         None,
         &mut cancel
     )
@@ -4696,7 +4852,7 @@ async fn converted_spool_streams_signed_output_then_removes_both_files() {
         None,
         url,
         spool,
-        (None, Some("video:avi")),
+        (None, Some("video:avi"), None),
         None,
         &mut cancel,
     )
@@ -4745,7 +4901,15 @@ async fn running_upstream_cancellation_closes_request_and_cleans_spool() {
         socket.read(&mut block).unwrap()
     });
     let host = IdentityHost::fixture();
-    let work = process_spool(&host, None, url, spool, (None, None), None, &mut cancel);
+    let work = process_spool(
+        &host,
+        None,
+        url,
+        spool,
+        (None, None, None),
+        None,
+        &mut cancel,
+    );
     tokio::pin!(work);
     tokio::select! {
         _ = ready => uploads.cancel("running"),
@@ -5150,7 +5314,7 @@ mod federated_header {
             &community.host,
             Some(&community.fi),
             community.origin.join("/upload").unwrap(),
-            Some("image/png"),
+            (Some("image/png"), None),
             path,
             hash,
             None,
@@ -5203,7 +5367,7 @@ mod federated_header {
             &community.host,
             Some(&community.fi),
             community.origin.join("/upload").unwrap(),
-            Some("image/png"),
+            (Some("image/png"), None),
             path,
             hash,
             None,

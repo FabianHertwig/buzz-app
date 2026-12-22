@@ -7,7 +7,6 @@ import {
 } from "./service";
 import { createCommunityUnreads } from "../notifications/community-unread";
 import { communityDestination } from "./destination";
-import { localCommunityNameKey } from "./names";
 import * as destinations from "./destination";
 import { flush } from "../relay/testing";
 import type { ReadTransport } from "../relay/transport";
@@ -98,6 +97,23 @@ it("retains separate sessions on A→B→A, and personal space does not reset th
   expect(client.relay.snapshot()).toBe(b);
   expect(client.snapshot().profile.name).toBe("Local");
   expect(requests.filter((url) => url.endsWith("/session"))).toHaveLength(2);
+});
+it("lists every held session, so a switch leaves the first community's session in the list", async () => {
+  const client = setup();
+  await flush();
+  client.joined(
+    { id: "primary", name: "Primary" },
+    { name: "Local", picture: "" },
+  );
+  await flush();
+  const a = client.relay.snapshot().session;
+  client.joined(
+    { id: "secondary", name: "Secondary" },
+    { name: "Different", picture: "" },
+  );
+  await flush();
+  const b = client.relay.snapshot().session;
+  expect(client.heldSessions()).toEqual([a, b]);
 });
 it("does not reuse another identity's memberships; draft and view keys include community and identity", async () => {
   const client = setup(
@@ -1268,19 +1284,15 @@ it("applies a server list in one record write: adds under the host name, forgets
   expect(requests.filter((url) => url.endsWith("/session"))).toHaveLength(2);
 });
 
-it("a synced-in community shows the viewer's local name and reads its presentation", async () => {
+it("a synced-in community reads its presentation", async () => {
   const client = setup();
   await flush();
-  localStorage.setItem(
-    localCommunityNameKey("https://new.example", viewer),
-    "Mine",
-  );
   const release = client.retainPresentation();
   await client.applySync({ known: ["wss://new.example"], outbox: [] }, [
     "wss://new.example",
   ]);
   expect(client.snapshot().memberships).toEqual([
-    { id: "https://new.example", name: "new.example", localName: "Mine" },
+    { id: "https://new.example", name: "new.example" },
   ]);
   await flush();
   expect(requests).toContain(

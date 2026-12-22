@@ -37,6 +37,7 @@ import {
   type ReactNode,
 } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentAvatars } from "../../features/agents/avatar-packs";
 import type {
   Agent,
   AgentCreateProps,
@@ -205,7 +206,6 @@ function setup(
 ) {
   let snapshot: AgentsSnapshot = {
     status,
-    classifier: "unavailable",
     agents: saved,
     running: saved,
     interrupted: [],
@@ -433,6 +433,7 @@ function setup(
     interruptible: () => false,
     hostedInstructions: () => undefined,
     hostedAttention: () => undefined,
+    callHostedTool: () => Promise.reject(new Error("unused")),
     interrupt: vi.fn(async () => false),
     assignConversationFolder: vi.fn(async () => "/folder"),
     conversationFolder: () => undefined,
@@ -1910,16 +1911,40 @@ it("imports an exported agent file as a new agent of the type that runs it", asy
         },
         profile: { displayName: "Scout" },
         memory: { level: "none", entries: [] },
+        attention: {
+          interests: {
+            sweep: {
+              type: "interest",
+              instructions: "Sweep.",
+              title: "Sweeps",
+            },
+          },
+          watches: {
+            daily: {
+              type: "timer",
+              interest_id: "sweep",
+              prompt: "Sweep now.",
+              enabled: true,
+              interval_secs: 86_400,
+              max_occurrences: null,
+              expires_at: null,
+            },
+          },
+        },
       }),
     ),
   );
   const confirmation = await screen.findByRole("dialog", {
     name: "Scout",
   });
-  // What the new agent will follow is shown before it is accepted.
+  // What the new agent will follow, and what will wake it, are shown before
+  // it is accepted.
   expect(
     within(confirmation).getByRole("textbox", { name: "Instructions" }),
   ).toHaveValue("Scout ahead.");
+  expect(confirmation).toHaveTextContent(
+    "Also imports 1 Interest (Sweeps) and 1 watch.",
+  );
   await user.click(
     within(confirmation).getByRole("button", { name: "Import" }),
   );
@@ -1929,6 +1954,12 @@ it("imports an exported agent file as a new agent of the type that runs it", asy
     name: "Scout",
     instructions: "Scout ahead.",
     config: { model: "scout-1" },
+    attention: {
+      "interest/sweep": expect.objectContaining({ title: "Sweeps" }),
+      "watch/daily": expect.objectContaining({
+        armed_at: expect.any(Number),
+      }),
+    },
   });
   await vi.waitFor(() =>
     expect(
@@ -4687,6 +4718,173 @@ it("retains the selected profile draft while viewing teams", async () => {
   expect(agents.save).not.toHaveBeenCalled();
 });
 
+/** A relay session whose archive lists `archived`, replaced by `replacement`.
+ * `unarchive` makes the relay's next snapshot list no one. */
+function archiveRelay(archived: string, replacement: string) {
+  const relayKey = keypair();
+  const listed = signed(relayKey, {
+    kind: 13535,
+    content: "",
+    tags: [["-"], ["p", archived, replacement]],
+  });
+  let events = [listed];
+  const owner = createRelaySession({
+    viewer: "f".repeat(64),
+    relayAuthor: relayKey.pubkey,
+    archiveAuthority: relayKey.pubkey,
+    query: async (filters) =>
+      events.filter((event) =>
+        filters.some((filter) => filter.kinds?.includes(event.kind)),
+      ),
+    media: () => undefined,
+  });
+  const connection = {
+    status: "ready",
+    generation: 1,
+    viewer: "f".repeat(64),
+    session: owner.session,
+  };
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const unarchive = () => {
+    events = [
+      signed(relayKey, {
+        kind: 13535,
+        content: "",
+        tags: [["-"]],
+        created_at: listed.created_at + 1,
+      }),
+    ];
+  };
+  return { relay, unarchive, dispose: () => owner.dispose() };
+}
+
+it("shows an archived agent's replacement and asks before leaving unsaved edits", async () => {
+  const user = userEvent.setup();
+  const view = setup([agent("Ada", 1), agent("Bo", 2)], {
+    dirtySettings: true,
+  });
+  const archive = archiveRelay(agent("Ada", 1).pubkey, agent("Bo", 2).pubkey);
+  try {
+    view.rerender(<AgentsPage agents={view.agents} relay={archive.relay} />);
+    const grid = screen.getByRole("grid", { name: "Agents" });
+    await user.click(within(grid).getByText("Ada"));
+    const link = await screen.findByRole("button", {
+      name: /^Open new key profile: /,
+    });
+    const field = screen.getByRole("textbox", { name: "Reply" });
+    await user.clear(field);
+    await user.type(field, "Unsaved reply");
+    await user.click(link);
+    const prompt = await screen.findByRole("alertdialog", {
+      name: "Discard changes?",
+    });
+    await user.click(
+      within(prompt).getByRole("button", { name: "Keep editing" }),
+    );
+    expect(screen.getByRole("heading", { name: "Ada" })).toBeInTheDocument();
+    expect(field).toHaveValue("Unsaved reply");
+    await user.click(link);
+    await user.click(
+      within(
+        await screen.findByRole("alertdialog", { name: "Discard changes?" }),
+      ).getByRole("button", { name: "Discard changes" }),
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Bo" }),
+    ).toBeInTheDocument();
+  } finally {
+    view.unmount();
+    archive.dispose();
+  }
+});
+
+it("names an archived agent's replacement without a link when it is not one of yours", async () => {
+  const user = userEvent.setup();
+  const view = setup([agent("Ada", 1)]);
+  const archive = archiveRelay(agent("Ada", 1).pubkey, keypair().pubkey);
+  try {
+    view.rerender(<AgentsPage agents={view.agents} relay={archive.relay} />);
+    await user.click(
+      within(screen.getByRole("grid", { name: "Agents" })).getByText("Ada"),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("profile-archived")).toHaveTextContent(
+        /^The community archive lists .+ as this key’s replacement\.$/,
+      ),
+    );
+    expect(
+      screen.queryByRole("button", { name: /^Open new key profile: / }),
+    ).toBeNull();
+  } finally {
+    view.unmount();
+    archive.dispose();
+  }
+});
+
+it("shows the archive notice for your agent that runs on another device", async () => {
+  const user = userEvent.setup();
+  const ada: Agent = { ...agent("Ada", 1), place: "elsewhere" };
+  const view = setup([ada, agent("Bo", 2)]);
+  const archive = archiveRelay(ada.pubkey, agent("Bo", 2).pubkey);
+  try {
+    view.rerender(<AgentsPage agents={view.agents} relay={archive.relay} />);
+    await user.click(
+      within(screen.getByRole("grid", { name: "Agents" })).getByText("Ada"),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: /^Open new key profile: / }),
+    );
+    expect(
+      await screen.findByRole("heading", { name: "Bo" }),
+    ).toBeInTheDocument();
+  } finally {
+    view.unmount();
+    archive.dispose();
+  }
+});
+
+it("plays an agent's animated picture once when its preview opens, and again when pointed at", () => {
+  const load = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const pause = vi
+    .spyOn(HTMLMediaElement.prototype, "pause")
+    .mockImplementation(() => {});
+  vi.useFakeTimers();
+  try {
+    setup([
+      {
+        ...agent("Ada", 1),
+        place: "elsewhere",
+        picture: agentAvatars[0]?.url ?? "",
+      },
+    ]);
+    const grid = screen.getByRole("grid", { name: "Agents" });
+    fireEvent.click(within(grid).getByText("Ada"));
+    const preview = screen.getByRole("region", { name: "Agent profile" });
+    const opening = preview.querySelector("video");
+    const portrait = opening?.closest("span");
+    if (!opening || !portrait) throw new Error("Missing opening play");
+    Object.defineProperty(opening, "duration", { value: 10 });
+    fireEvent.playing(opening);
+    // Pointing at it meanwhile, then leaving, changes nothing.
+    fireEvent.pointerEnter(portrait);
+    fireEvent.pointerLeave(portrait);
+    act(() => vi.advanceTimersByTime(4_999));
+    expect(preview.querySelectorAll("video")).toHaveLength(1);
+    expect(opening).toHaveAttribute("data-phase", "playing");
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(preview.querySelector("video")).toBeNull();
+    fireEvent.pointerEnter(portrait);
+    expect(preview.querySelectorAll("video")).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    load.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it("asks before choosing another agent discards an unsaved draft", async () => {
   const user = userEvent.setup();
   const { agents } = setup([agent("Ada", 1), agent("Bo", 2)], {
@@ -6986,6 +7184,78 @@ describe("team editor visits", () => {
     expect(screen.getByRole("form", { name: "Edit Crew" })).toBeInTheDocument();
   });
 
+  it("opens on Your teams when routed to the tab", () => {
+    setup([agent("Ada", 1)], {
+      teams: [crew("r1", "Hi.")],
+      page: at(
+        { ...page, route: { version: 1, params: { tab: "teams" } } },
+        "teams",
+      ),
+    });
+    expect(screen.getByRole("tab", { name: "Your teams" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("list", { name: "Teams" })).toBeInTheDocument();
+  });
+
+  it("opens an agent on its Memory tab when routed there", () => {
+    const ada = agent("Ada", 1);
+    setup([ada], {
+      page: at(
+        {
+          ...page,
+          route: { version: 1, params: { agent: ada.pubkey, tab: "memory" } },
+        },
+        "memory",
+      ),
+    });
+    expect(screen.getByRole("tab", { name: "Memory" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("asks before an agent's visit discards another agent's unsaved settings", async () => {
+    const user = userEvent.setup();
+    const ada = agent("Ada", 1);
+    const bo = agent("Bo", 2);
+    const memory = {
+      ...page,
+      route: { version: 1, params: { agent: ada.pubkey, tab: "memory" } },
+    } as const;
+    const view = setup([ada, bo], {
+      dirtySettings: true,
+      page: at(memory, "memory"),
+    });
+    const show = (where: ReturnType<typeof at>) =>
+      view.rerender(
+        <AgentsPage agents={view.agents} relay={view.relay} {...where} />,
+      );
+    await user.click(
+      within(screen.getByRole("grid", { name: "Agents" })).getByText("Bo"),
+    );
+    await user.click(screen.getByRole("tab", { name: "Identity" }));
+    await user.type(screen.getByRole("textbox", { name: "Reply" }), "!");
+    // Back to Ada's Memory tab asks; Keep editing stays on Bo's edit.
+    show(at(memory, "memory-back"));
+    await user.click(
+      within(
+        await screen.findByRole("alertdialog", { name: "Discard changes?" }),
+      ).getByRole("button", { name: "Keep editing" }),
+    );
+    expect(screen.getByRole("textbox", { name: "Reply" })).toHaveValue(
+      "Bo says hi!",
+    );
+    show(at(memory, "memory-again"));
+    await user.click(
+      within(
+        await screen.findByRole("alertdialog", { name: "Discard changes?" }),
+      ).getByRole("button", { name: "Discard changes" }),
+    );
+    expect(screen.getByRole("heading", { name: "Ada" })).toBeInTheDocument();
+  });
+
   it("ends the team's visit when its editor closes", async () => {
     const user = userEvent.setup();
     const where = at(visit, "team");
@@ -7763,5 +8033,28 @@ it("shows Automatic as a read-only detail on a recommended agent card", async ()
     expect(agents.save).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllEnvs();
+  }
+});
+
+it("reads the archive again when Your agents shows its retained profile again", async () => {
+  const user = userEvent.setup();
+  const view = setup([agent("Ada", 1), agent("Bo", 2)]);
+  const archive = archiveRelay(agent("Ada", 1).pubkey, agent("Bo", 2).pubkey);
+  try {
+    view.rerender(<AgentsPage agents={view.agents} relay={archive.relay} />);
+    await user.click(
+      within(screen.getByRole("grid", { name: "Agents" })).getByText("Ada"),
+    );
+    await screen.findByRole("button", { name: /^Open new key profile: / });
+    // Teams hides the profile, which stays selected in its own tabs.
+    await user.click(screen.getByRole("tab", { name: "Your teams" }));
+    archive.unarchive();
+    await user.click(screen.getByRole("tab", { name: "Your agents" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("profile-archived")).toBeNull(),
+    );
+  } finally {
+    view.unmount();
+    archive.dispose();
   }
 });

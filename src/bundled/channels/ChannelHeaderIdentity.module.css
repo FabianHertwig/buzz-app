@@ -32,6 +32,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.archives {
+  display: inline-flex;
+  flex-shrink: 0;
+  margin-inline-start: var(--space-1);
+  color: var(--text-subtle);
+}
 .identity:hover {
   background: var(--affordance-subtle-hover);
 }

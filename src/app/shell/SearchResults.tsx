@@ -18,8 +18,10 @@ import {
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 import type { RelayEvent } from "../../features/relay/events";
 import type { RelaySession } from "../../features/relay/session";
+import { useRelayMutes } from "../../features/relay/useNeedsYou";
 import type { InboxItem } from "../../features/relay/inbox";
 import type { KeyBinding } from "../../features/shortcuts/bindings";
+import { targetKey } from "../../features/navigation/targets";
 import {
   useChannelList,
   useProfileGeneration,
@@ -732,7 +734,7 @@ export function SearchResults({
   const [sort, setSort] = useState<SearchSort>(messageSortPreference);
   // The chip or a single resolved `in:` limits results to one conversation.
   const effectiveChannelId = scopedChannelId ?? operatorChannelId;
-  const canRerank = useCanRerank(decisions);
+  const canRerank = useCanRerank(decisions, community);
   // One search: its text within its conversation. Changing either reads a
   // new set of hits.
   const searchKey = JSON.stringify([effectiveChannelId ?? null, query]);
@@ -918,16 +920,24 @@ export function SearchResults({
       : "";
   // A plugin row chosen while its data refreshes, opened once the plugin
   // answers that text again with the same row.
-  const [heldPick, setHeldPick] = useState<{
-    entry: SupplementAnswer["entry"];
-    key: string;
-    query: string;
-  }>();
+  const heldPick = useRef<
+    | {
+        entry: SupplementAnswer["entry"];
+        key: string;
+        query: string;
+        target: string;
+        deadline: number;
+      }
+    | undefined
+  >(undefined);
   const supplementAnswers = useSearchSupplements({
     entries: supplements?.entries ?? NO_SUPPLEMENTS,
     query: supplementQuery,
     scope: supplements?.scope ?? NO_SCOPE,
     hasPage: (target) => !!supplements?.pagePresentation(target),
+    onWaitExpired: (entry) => {
+      if (heldPick.current?.entry === entry) heldPick.current = undefined;
+    },
   });
   const personDirectory = usePersonDirectory(
     session,
@@ -1142,7 +1152,8 @@ export function SearchResults({
         (found?.source === "public-profile" && pageVerified(pubkey)
           ? undefined
           : found?.name) ?? source.name;
-      const fullName = verifiedOf(pubkey)?.fullName;
+      const verified = verifiedOf(pubkey);
+      const fullName = verified?.fullName;
       people.push({
         pubkey,
         label,
@@ -1150,7 +1161,11 @@ export function SearchResults({
         username: source.username !== source.name ? source.username : undefined,
         fullName: fullName !== label ? fullName : undefined,
         agentName: agentName !== source.name ? agentName : undefined,
-        profileNames: searched.get(pubkey),
+        // The verified display name finds them whichever name labels them.
+        profileNames: [
+          ...(searched.get(pubkey) ?? []),
+          ...(verified ? [verified.displayName] : []),
+        ],
         agent,
         relationship: relationships.rank(pubkey),
         usageKeys: [personKey(pubkey), ...(dm ? [`channel:${dm}`] : [])],
@@ -1518,6 +1533,7 @@ export function SearchResults({
   const choose =
     (key: string, run: () => void, record = true) =>
     () => {
+      heldPick.current = undefined;
       if (usageScope && record) recordChoice(usageScope, needle, key);
       remember();
       cancelPersonOpen(key);
@@ -1794,11 +1810,12 @@ export function SearchResults({
     session.unread.inbox,
     session.unread.inbox,
   );
-  const muted = useSyncExternalStore(
+  const preferredMutes = useSyncExternalStore(
     session.sidebarPreferences.subscribe,
     () => confirmedMutes(session.sidebarPreferences.snapshot()),
     () => confirmedMutes(session.sidebarPreferences.snapshot()),
   );
+  const muted = useRelayMutes(session) ?? preferredMutes;
   const latestUnread = new Map<string, InboxItem>();
   for (const item of inbox.items) {
     const kept = latestUnread.get(item.channelId);
@@ -2466,6 +2483,7 @@ export function SearchResults({
         authorId: message.workflowOwnerId ?? message.authorId,
         text,
         mentioned: message.mentioned,
+        threadRootId: message.threadRootId,
       },
       detail: `${names.get(message.channelId) ?? channel?.name ?? "Conversation"} · ${message.workflowOwnerId ? workflowLabel(name) : name} · ${formatItemTimestamp(message.createdAt)}`,
       detailIcon: channel && channelIcon(channel),
@@ -2768,12 +2786,17 @@ export function SearchResults({
                 // A row whose data is refreshing opens once the plugin's
                 // next answer still has it. A row from an earlier query,
                 // scope or registration opens nothing.
-                if (answer.state === "pending")
-                  setHeldPick({
+                const deadline = answer.refreshDeadline();
+                if (deadline !== undefined) {
+                  cancelPersonOpen(row.key);
+                  heldPick.current = {
                     entry: answer.entry,
                     key: row.key,
                     query: supplementQuery,
-                  });
+                    target: targetKey(row.target),
+                    deadline,
+                  };
+                }
               },
             };
           }),
@@ -2808,25 +2831,30 @@ export function SearchResults({
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: `choose` and `supplements` are read when the answer lands.
   useEffect(() => {
-    if (!heldPick) return;
-    const answer = supplementAnswers.find(
-      ({ entry }) => entry === heldPick.entry,
-    );
-    // Opening the Filters guide leaves the rows, so a pick held for one of
-    // them is dropped, not deferred.
-    if (guideOpen || supplementQuery !== heldPick.query || !answer)
-      return setHeldPick(undefined);
-    if (answer.state === "pending") return;
-    setHeldPick(undefined);
-    const row = answer.rows.find(({ key }) => key === heldPick.key);
+    const pick = heldPick.current;
+    if (!pick) return;
+    const answer = supplementAnswers.find(({ entry }) => entry === pick.entry);
+    // An empty or different query also covers leaving the search results.
+    if (
+      performance.now() >= pick.deadline ||
+      supplementQuery !== pick.query ||
+      !answer
+    ) {
+      heldPick.current = undefined;
+      return;
+    }
+    if (answer.refreshDeadline() !== undefined) return;
+    heldPick.current = undefined;
+    const row = answer.rows.find(({ key }) => key === pick.key);
     if (
       answer.state === "ready" &&
       row &&
+      targetKey(row.target) === pick.target &&
       answer.current() &&
       supplements?.pagePresentation(row.target)
     )
       choose(row.key, () => supplements?.open(answer.entry, row.target))();
-  }, [heldPick, supplementAnswers, supplementQuery, guideOpen]);
+  }, [supplementAnswers, supplementQuery]);
   const markedGroups = [
     {
       label: "Agents",
@@ -2937,10 +2965,14 @@ export function SearchResults({
                   : reason === MatchRank.wordStart
                     ? "Words in the name"
                     : "Part of a name";
+        // People mostly open search to go to a channel, so a word of its
+        // name starting with the text ranks it like a name that starts with
+        // it: no count of message hits moves Messages above it.
         const strength =
           named || lead || remembered
             ? 100
-            : tier === MatchRank.prefix
+            : tier === MatchRank.prefix ||
+                (tier === MatchRank.wordStart && group.tone === "channel")
               ? 85
               : tier === MatchRank.wordStart
                 ? 60
@@ -3323,6 +3355,9 @@ export function SearchResults({
             : undefined
         }
         groups={groups}
+        onCancelPendingChoice={() => {
+          heldPick.current = undefined;
+        }}
         open={open}
         highlightEmpty={
           guideOpen || (!scopedChannelId && !query.trim() && unread.length > 0)
@@ -3351,7 +3386,11 @@ export function SearchResults({
         // While a plugin still answers, an exact chat that leads alone may
         // yet give way to an exact plugin row, so an untouched Enter waits
         // for the plugin. A row the user highlighted opens at once.
-        holdFirst={!asking && !guideOpen && pluginPending && !!exactChats}
+        holdFirst={
+          !asking && !guideOpen && pluginPending && exactChats
+            ? (key) => key === exactChats.destinations[0]?.key
+            : undefined
+        }
         isAction={isSearchAction}
         // The guide's rows add filters; Tab doesn't complete into them.
         completing={

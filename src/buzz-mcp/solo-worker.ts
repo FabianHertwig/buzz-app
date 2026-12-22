@@ -104,7 +104,7 @@ export const SOLO_WORKER_TOOLS = [
   ),
   workerTool(
     "solo_worker_create",
-    "Start an idle worker in a new Solo chat. Give it work with solo_worker_send.",
+    "Start an idle worker an owner authorized you to run, in a new Solo chat of its own. Give it work with solo_worker_send.",
     {
       worker: { ...str, description: "The worker's public key (hex)." },
       title: { ...str, maxLength: TITLE_MAX },

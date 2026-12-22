@@ -3,9 +3,10 @@
   min-width: 0;
   flex-shrink: 0;
 }
-/* Work under its agent's own message is that message's next row, so the
-   row's own stacked spacing is the whole gap. */
-.joined {
+/* Work that continues its agent's own message is that message's next row, so
+   the row's own stacked spacing is the whole gap. Under a message that ends
+   with its branch's summary it is a row of its own and keeps its gap. */
+.joined:has(> [data-continues-message]) {
   margin-block-start: 0;
 }
 /* Work that moved under its agent's message was already showing: no arrival. */
@@ -184,16 +185,17 @@
      itself always reveals it, so Enter never acts on a hidden Stop. Not
      :focus-within: inside :is() or :not() before a descendant, WebKit
      restyles the whole document on every focus change. */
-  .overlayControls:not(
-    :hover,
-    :has(:focus-visible),
-    :has(> .inlineStop :focus)
-  ):not(:has([data-stopping])) .overlayContent,
-  html:not([data-keyboard-navigation])
-    .overlayControls:not(:hover, :has(> .inlineStop :focus)):not(
-      :has([data-stopping])
-    )
-    .overlayContent {
+  :where(
+    .overlayControls:not(
+      :hover,
+      :has(:focus-visible),
+      :has(> .inlineStop :focus)
+    ):not(:has([data-stopping])),
+    html:not([data-keyboard-navigation])
+      .overlayControls:not(:hover, :has(> .inlineStop :focus)):not(
+        :has([data-stopping])
+      )
+  ) .overlayContent {
     mask-image: none;
   }
   .overlayControls:hover > .inlineStop,

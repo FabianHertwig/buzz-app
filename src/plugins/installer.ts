@@ -13,6 +13,7 @@ import {
   createUrlUpdateBatchRequests,
   MAX_URL_UPDATES,
   type PluginUpdateBatchOutcome,
+  type PluginUpdateBatchResult,
   type UrlPluginUpdateOffer,
 } from "./url-update-batch";
 
@@ -72,6 +73,16 @@ export type PluginInstaller = Readonly<{
     | ((
         offers: readonly UrlPluginUpdateOffer[],
       ) => Promise<PluginUpdateBatchOutcome>)
+    | undefined;
+  /**
+   * The same user-owned review, reporting only package updates confirmed for this
+   * request after it settles. A completed review may confirm none. It does not
+   * report activation or grant approval. Fall back to the aggregate method on older hosts.
+   */
+  requestUpdateBatchWithResults?:
+    | ((
+        offers: readonly UrlPluginUpdateOffer[],
+      ) => Promise<PluginUpdateBatchResult>)
     | undefined;
   /**
    * Checks stable manifest-ID membership in the ready catalog, regardless of
@@ -718,28 +729,29 @@ export function createPluginInstallCore({
     async submitUpdateBatch(
       input: readonly UrlPluginUpdateOffer[],
       caller: InstallCaller,
-    ): Promise<PluginUpdateBatchOutcome> {
+    ): Promise<PluginUpdateBatchResult> {
       if (
         !Array.isArray(input) ||
         !input.length ||
         input.length > MAX_URL_UPDATES
       )
-        return "unavailable";
+        return { outcome: "unavailable" };
       const offers: UrlPluginUpdateOffer[] = [];
       const seen = new Set<string>();
       for (const offer of input) {
-        if (!offer || typeof offer !== "object") return "unavailable";
+        if (!offer || typeof offer !== "object")
+          return { outcome: "unavailable" };
         const { installedSha256: digest, ...source } = offer;
         const installedSha256 =
           typeof digest === "string" ? digest.toLowerCase() : "";
         const pinned = urlInstallSource(source);
         if (!pinned || seen.has(pinned.id) || !sha256.test(installedSha256))
-          return "unavailable";
+          return { outcome: "unavailable" };
         seen.add(pinned.id);
         offers.push({ ...pinned, installedSha256 });
       }
       const owner = resolveOwner(plugins.snapshot(), caller.id);
-      if (!owner) return "unavailable";
+      if (!owner) return { outcome: "unavailable" };
       return requests.urlUpdates.request(
         plugins,
         offers,
@@ -832,6 +844,21 @@ export function createPluginInstallerService(
   host: Readonly<{ core: PluginInstallCore }>,
 ): PluginInstaller {
   const callerUpdates = new WeakMap<Context, PluginUpdateCapability>();
+  const updateBatchFor = (
+    caller: Context,
+  ): PluginInstaller["requestUpdateBatchWithResults"] => {
+    const owner = caller.pluginOwner;
+    if (!host.core.supportsUpdateBatch || !owner || !isIssuedOwner(owner))
+      return undefined;
+    return (offers) =>
+      host.core.submitUpdateBatch(offers, {
+        id: owner.id,
+        lifetime(end) {
+          const stop = caller.effect(() => end);
+          return () => void stop();
+        },
+      });
+  };
   class PluginInstallerService extends Service implements PluginInstaller {
     readonly sources = Object.freeze(["git", "url"] as const);
 
@@ -896,18 +923,13 @@ export function createPluginInstallerService(
     }
 
     get requestUpdateBatch(): PluginInstaller["requestUpdateBatch"] {
-      const caller = this.ctx;
-      const owner = caller.pluginOwner;
-      if (!host.core.supportsUpdateBatch || !owner || !isIssuedOwner(owner))
-        return undefined;
-      return (offers) =>
-        host.core.submitUpdateBatch(offers, {
-          id: owner.id,
-          lifetime(end) {
-            const stop = caller.effect(() => end);
-            return () => void stop();
-          },
-        });
+      const request = updateBatchFor(this.ctx);
+      if (!request) return undefined;
+      return async (offers) => (await request(offers)).outcome;
+    }
+
+    get requestUpdateBatchWithResults(): PluginInstaller["requestUpdateBatchWithResults"] {
+      return updateBatchFor(this.ctx);
     }
 
     getInstallationStatus(id: string): PluginInstallationStatus {

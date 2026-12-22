@@ -144,6 +144,18 @@ describe("inline address", () => {
         root,
       ),
     ).toEqual(inline);
+    expect(
+      routedInline(
+        {
+          ...conversation,
+          messageId: root,
+          threadRootId: root,
+          messageLink: "thread",
+          revealReply: reply,
+        },
+        root,
+      ),
+    ).toEqual({ ...inline, inlineReveal: reply });
     // A link with no hint names its message until the reader reads it.
     expect(routedInline({ ...conversation, messageId: reply }, reply)).toEqual({
       ...conversation,

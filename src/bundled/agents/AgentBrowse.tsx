@@ -1,7 +1,9 @@
 // Browse: the agents this community's members have shared, each importable
 // as a new agent, and searchable by name, sharer, model and instructions. The
 // catalog is read a page at a time, and to its end while searching.
+import type { AvatarPlayRequest } from "../../features/profiles/avatar-play";
 import {
+  type ComponentProps,
   type ReactNode,
   useEffect,
   useId,
@@ -12,8 +14,11 @@ import {
 import {
   checkText,
   type SharedDefinition,
+  type SnapshotDefinition,
   shareable,
 } from "../../features/agents/agent-share";
+import { plural } from "../../features/agents/attention";
+import type { ImportedAttention } from "../../features/agents/snapshot-attention";
 import { useAgents } from "../../features/agents/react";
 import { flushSync } from "react-dom";
 import {
@@ -47,12 +52,20 @@ import { RobotIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Select } from "../../shared/design-system/ui/Select";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
-import { useAvatarPreview } from "../../features/profiles/use-avatar-preview";
+import {
+  useAvatarAnimation,
+  useAvatarPreview,
+} from "../../features/profiles/use-avatar-preview";
+import {
+  usePlayOnOpen,
+  usePlayWhilePointedAt,
+} from "../../features/profiles/use-pointed-play";
 import {
   canonicalPublicKey,
   formatPublicKey,
 } from "../../shared/identity/public-key";
 import { AgentCardBackdrop, AgentPortrait } from "./AgentCard";
+import { PackedAgentAvatar, PackedAvatarsTogether } from "./PackedAgentAvatar";
 import { SurfaceButton } from "../../shared/design-system/ui/SurfaceButton";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
@@ -220,9 +233,12 @@ function SharedAgentList({
         {results.map(({ agent, positions }) => {
           const sharer = sharers.profile(agent.owner)?.name;
           return (
-            <SurfaceButton
+            <SharedAgentCard
               key={agent.id}
-              className={`${cardStyles.card} ${cardStyles.agentCard}`}
+              agent={agent}
+              community={community}
+              name={<MatchedLabel label={agent.name} positions={positions} />}
+              sharer={sharer}
               // Who shared it tells apart agents with the same name.
               aria-label={sharer ? `${agent.name}, by ${sharer}` : agent.name}
               aria-current={selectedId === agent.id || undefined}
@@ -231,14 +247,7 @@ function SharedAgentList({
                 shown.current = agent.id;
                 onSelect({ agent, session, community }, event.currentTarget);
               }}
-            >
-              <SharedAgentCardContent
-                agent={agent}
-                community={community}
-                name={<MatchedLabel label={agent.name} positions={positions} />}
-                sharer={sharer}
-              />
-            </SurfaceButton>
+            />
           );
         })}
       </div>
@@ -263,16 +272,39 @@ export function SharedAgentPanel({
     "small",
   );
   const backdrop = pack?.preview ?? picture;
+  // As an owned agent's details: once when it opens, then when pointed at.
+  const [portrait, play, point] = usePlayOnOpen<HTMLSpanElement>(agent.picture);
+  const animation = useAvatarAnimation(
+    pack ? undefined : agent.picture,
+    community,
+    undefined,
+    play,
+  );
   return (
     <div className={pageStyles.detailsScroll}>
       <section
         className={`${hero.hero} ${hero.panelHero}`}
         aria-label={`${agent.name} identity`}
       >
-        <ProfileBackdrop src={backdrop} />
-        <span className={pageStyles.identityPortrait}>
-          <AgentPortrait agent={agent} community={community} />
-        </span>
+        <PackedAvatarsTogether>
+          <ProfileBackdrop src={backdrop} animation={animation}>
+            {pack ? (
+              <PackedAgentAvatar avatar={pack} fit="cover" play={play} />
+            ) : undefined}
+          </ProfileBackdrop>
+          <span
+            ref={portrait}
+            {...point}
+            className={pageStyles.identityPortrait}
+          >
+            <AgentPortrait
+              agent={agent}
+              community={community}
+              animation={animation}
+              play={pack ? play : undefined}
+            />
+          </span>
+        </PackedAvatarsTogether>
         <h2 className="m-0 text-heading text-center break-words">
           {agent.name}
         </h2>
@@ -418,6 +450,40 @@ function ImportShared({
 }
 
 /** Imports a shared definition as a new agent, from the marketplace or a file. */
+/** A shared agent as a card; its portrait plays while pointed at, as an owned
+ * agent's does. */
+function SharedAgentCard({
+  agent,
+  community,
+  name,
+  sharer,
+  ...props
+}: Pick<
+  ComponentProps<typeof SurfaceButton>,
+  "aria-current" | "aria-label" | "onClick"
+> &
+  Pick<
+    ComponentProps<typeof SharedAgentCardContent>,
+    "agent" | "community" | "name" | "sharer"
+  >) {
+  const [play, point] = usePlayWhilePointedAt({});
+  return (
+    <SurfaceButton
+      {...props}
+      {...point}
+      className={`${cardStyles.card} ${cardStyles.agentCard}`}
+    >
+      <SharedAgentCardContent
+        agent={agent}
+        community={community}
+        name={name}
+        sharer={sharer}
+        play={play}
+      />
+    </SurfaceButton>
+  );
+}
+
 /** A shared agent's card face, in the Marketplace and in conversations. */
 export function SharedAgentCardContent({
   agent,
@@ -425,6 +491,7 @@ export function SharedAgentCardContent({
   action,
   name,
   sharer,
+  play,
 }: {
   agent: Pick<SharedDefinition, "name" | "picture" | "model">;
   community: string | undefined;
@@ -434,12 +501,14 @@ export function SharedAgentCardContent({
   name?: ReactNode;
   /** Who shared it, when known. */
   sharer?: string | undefined;
+  /** Each new value plays an animated portrait once. */
+  play?: AvatarPlayRequest | undefined;
 }) {
   return (
     <>
       <AgentCardBackdrop agent={agent} community={community} />
       <span className={cardStyles.portrait} aria-hidden="true">
-        <AgentPortrait agent={agent} community={community} />
+        <AgentPortrait agent={agent} community={community} play={play} />
       </span>
       <span className={cardStyles.identity}>
         <span className={`${cardStyles.name} text-label`}>
@@ -460,6 +529,23 @@ export function SharedAgentCardContent({
         )}
       </span>
     </>
+  );
+}
+
+/** What a snapshot's attention will wake the imported agent for. */
+function ImportedWakes({ attention }: { attention: ImportedAttention }) {
+  const values = Object.entries(attention);
+  const interests = values.filter(([, value]) => value.type === "interest");
+  const watches = values.length - interests.length;
+  const titles = interests.map(
+    ([slug, value]) =>
+      (value.type === "interest" && value.title) ||
+      slug.slice("interest/".length),
+  );
+  return (
+    <p className="m-0 text-body-sm text-secondary">
+      {`Also imports ${plural(interests.length, "Interest")} (${titles.join(", ")}) and ${plural(watches, "watch")}. Its timers start over from now, and its watches match only new events.`}
+    </p>
   );
 }
 
@@ -533,7 +619,7 @@ export function SharedImportDialog({
   onClose,
   finalFocus,
 }: Importing & {
-  shared: SharedDefinition;
+  shared: SnapshotDefinition;
   onClose(): void;
   finalFocus: React.RefObject<HTMLButtonElement | null>;
 }) {
@@ -602,6 +688,7 @@ export function SharedImportDialog({
         ...(shared.picture ? { picture: shared.picture } : {}),
         instructions,
         ...(config !== undefined ? { config } : {}),
+        ...(shared.attention ? { attention: shared.attention } : {}),
       });
       onImported(agent);
     } catch (reason) {
@@ -721,6 +808,7 @@ export function SharedImportDialog({
           disabled={pending}
           onChange={setInstructions}
         />
+        {shared.attention && <ImportedWakes attention={shared.attention} />}
         {(refused || error) && (
           <p role="alert" className="m-0 text-body-sm text-danger">
             {refused || error}

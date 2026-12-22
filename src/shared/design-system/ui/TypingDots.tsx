@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useSyncExternalStore } from "react";
+import { releaseAnimation } from "../releaseAnimation";
 import styles from "./TypingDots.module.css";
 
 const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
@@ -25,6 +26,30 @@ const prefersReducedMotion = () =>
   !!window.matchMedia?.(REDUCED_MOTION).matches;
 
 /**
+ * A running animation asks for a rendering update every frame, even when its
+ * dots are scrolled away or sit in a retained tab detached from the page.
+ * Pauses the animations there; they resume from the same frame when seen
+ * again. Returns the function that stops watching.
+ */
+function pauseWhileHidden(element: Element, animations: Animation[]) {
+  if (typeof IntersectionObserver !== "function") return () => {};
+  let stopped = false;
+  const observer = new IntersectionObserver((entries) => {
+    // Entries queued before disconnect() can still arrive after it.
+    if (stopped) return;
+    const seen = entries.at(-1)?.isIntersecting;
+    for (const animation of animations)
+      if (seen) animation.play();
+      else animation.pause();
+  });
+  observer.observe(element);
+  return () => {
+    stopped = true;
+    observer.disconnect();
+  };
+}
+
+/**
  * Shared activity motion. Callers own receipt/work evidence and accessible labels.
  *
  * The pulse runs through the Web Animations API: an infinite CSS animation
@@ -45,10 +70,11 @@ export function TypingDots({
   );
 
   useLayoutEffect(() => {
-    const dots = root.current?.children;
-    if (reduced || !dots || typeof dots[0]?.animate !== "function") return;
+    const element = root.current;
+    if (reduced || typeof element?.firstElementChild?.animate !== "function")
+      return;
     const { duration, stagger, fill } = timing[state];
-    const animations = Array.from(dots, (dot, index) =>
+    const animations = Array.from(element.children, (dot, index) =>
       dot.animate(pulse, {
         duration,
         delay: index * stagger,
@@ -56,8 +82,10 @@ export function TypingDots({
         iterations: Number.POSITIVE_INFINITY,
       }),
     );
+    const stopWatching = pauseWhileHidden(element, animations);
     return () => {
-      for (const animation of animations) animation.cancel();
+      stopWatching();
+      for (const animation of animations) releaseAnimation(animation);
     };
   }, [reduced, state]);
 

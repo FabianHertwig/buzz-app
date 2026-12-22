@@ -8,6 +8,9 @@ export type MentionRoster = {
    * missing: the recipients once they settle. A pending mention outlives the
    * chooser that saw the partial roster and resolves against these. */
   pending?: Promise<readonly MentionRecipient[]> | undefined;
+  /** The other member of the one-to-one DM the draft starts. Every message
+   * there notifies them, so they can't be named without notifying them. */
+  partner?: string | undefined;
 };
 
 export const DraftMentionRoster = createContext<MentionRoster | undefined>(

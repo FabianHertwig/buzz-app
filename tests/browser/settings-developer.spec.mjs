@@ -50,7 +50,7 @@ test.describe("client performance", () => {
   test("records channel opens by source and exports them", async ({
     page,
     app,
-  }, info) => {
+  }) => {
     await page.route("**/api/relay/stats", (route) =>
       route.fulfill({ json: { queries: 0, errors: 0, media: 0, connects: 0 } }),
     );
@@ -153,9 +153,6 @@ test.describe("client performance", () => {
         await page.setViewportSize({ width, height: 950 });
         await selectSettingsSection(page, "Developer");
         await checkLayout();
-        await page.screenshot({
-          path: info.outputPath(`developer-${mode}-${width}.png`),
-        });
       }
     }
     await selectSettingsSection(page, "Appearance");
@@ -165,9 +162,6 @@ test.describe("client performance", () => {
     await checkLayout();
     await page.evaluate(() => (document.documentElement.dir = "rtl"));
     await checkLayout();
-    await page.screenshot({
-      path: info.outputPath("developer-390-200-rtl.png"),
-    });
     await page.evaluate(() => (document.documentElement.dir = "ltr"));
   });
 });

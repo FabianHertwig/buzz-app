@@ -126,11 +126,17 @@ threaded(
     });
     await bottom(page, app, "threaded Alpha");
     // Read state adds unread counts to the sidebar entries' names.
-    const enter = async (name) => {
-      await page
+    const enter = async (name, inFrame = false) => {
+      const button = page
         .getByRole("button", { name: new RegExp(`^${name}\\b`) })
-        .first()
-        .click();
+        .first();
+      // A switch during rendering gives the new list a layout before the
+      // next animation frame. It must not flash the oldest rows first.
+      if (inFrame)
+        await button.evaluate((element) =>
+          requestAnimationFrame(() => element.click()),
+        );
+      else await button.click();
       await expect(
         page.getByRole("textbox", { name: `Message #${name}`, exact: true }),
       ).toBeVisible();
@@ -139,7 +145,12 @@ threaded(
     // Warm both channels' saved geometry before observing entries.
     await enter("Beta");
     await enter("Alpha");
-    for (const name of ["Beta", "Alpha"]) {
+    for (const [name, inFrame] of [
+      ["Beta", false],
+      ["Alpha", false],
+      ["Beta", true],
+      ["Alpha", true],
+    ]) {
       await page.evaluate((name) => {
         const frames = [];
         window.entryFrames = frames;
@@ -168,7 +179,7 @@ threaded(
         };
         requestAnimationFrame(() => next.port2.postMessage(0));
       }, name);
-      await enter(name);
+      await enter(name, inFrame);
       const frames = await page.evaluate(() => window.entryFrames);
       expect(frames.length, `${name} entry frames`).toBe(10);
       for (const [index, frame] of frames.entries()) {
@@ -246,7 +257,7 @@ activityHead(
       app.append(
         "primary",
         "alpha",
-        `Agent update ${i + 1}`,
+        `Agent update ${i + 1}\n${"Long progress report.\n".repeat(80)}`,
         false,
         true,
         undefined,

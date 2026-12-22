@@ -29,9 +29,10 @@ async function setup(storage: AgentStore = memoryStorage()) {
   const root = new Context();
   roots.push(root);
   let active = true;
+  let revision = "1";
   const listeners = new Set<() => void>();
   root.provide("pluginStatus", {
-    isActive: () => active,
+    isActive: (_id: string, wanted: string) => active && wanted === revision,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -82,6 +83,28 @@ async function setup(storage: AgentStore = memoryStorage()) {
     fiber,
     deactivate: () => {
       active = false;
+      for (const listener of listeners) listener();
+    },
+    /** Starts revision 2 of the provider's plugin and makes it the active
+     * one, leaving revision 1 loaded. */
+    update: async (connect: AgentExecutionProvider["connect"]) => {
+      const next = root
+        .extend({
+          pluginOwner: {
+            id: "internal",
+            revision: "2",
+            agentExecution: [harness],
+          },
+        })
+        .plugin((ctx) => {
+          registry.register(ctx, {
+            id: "remote",
+            harnesses: [harness],
+            connect,
+          });
+        });
+      await next.await();
+      revision = "2";
       for (const listener of listeners) listener();
     },
   };
@@ -219,11 +242,15 @@ it("preserves an adapter's reset error and permits a new session", async () => {
 it("retires owned processes on adapter unload and never opens local execution for a saved binding", async () => {
   const f = await setup();
   await f.registry.bind(f.plugin, agent, harness, input);
+  expect(f.registry.inUse()).toEqual([]);
   const execution = await f.registry.open(f.native, agent, harness, session);
   if (!execution) throw new Error("Missing bound execution");
+  // Updates without review wait for this plugin while its session is open.
+  expect(f.registry.inUse()).toEqual(["internal"]);
   const process = await execution.spawn("node");
   f.deactivate();
   expect(execution.signal.aborted).toBe(true);
+  expect(f.registry.inUse()).toEqual([]);
   await expect(process.write("prompt")).rejects.toBe(execution.signal.reason);
   await expect(execution.readFile("result")).rejects.toThrow();
   await expect(
@@ -394,4 +421,65 @@ it("reuses a parsed binding until its saved text changes", async () => {
   expect(f.registry.read(agent)?.provider).toBe("internal/other");
   storage.removeItem(key);
   expect(f.registry.read(agent)).toBeUndefined();
+});
+
+it("lets a session's running work finish on its revision across an update, while the agent's idle session moves to the new one", async () => {
+  const f = await setup();
+  await f.registry.bind(f.plugin, agent, harness, input);
+  const running = await f.registry.open(f.native, agent, harness, session);
+  const resting = await f.registry.open(f.native, agent, harness, {
+    ...session,
+    key: "other-conversation",
+  });
+  if (!running || !resting) throw new Error("Missing bound execution");
+  const process = await running.spawn("node");
+  const turn = deferred<void>();
+  running.workingUntil(turn.promise);
+  const settled = deferred<void>();
+  resting.workingUntil(settled.promise);
+  settled.resolve();
+  await settled.promise;
+
+  const drained = f.registry.drain("internal");
+  const newer = { ...f.target, workspace: "/work/updated" };
+  await f.update(async () => newer);
+  // The session with no work running ends at once, though its agent is
+  // busy in the other one; that one keeps working on revision 1.
+  expect(resting.signal.aborted).toBe(true);
+  expect(running.signal.aborted).toBe(false);
+  await expect(process.write("more")).resolves.toBeUndefined();
+  await expect(running.readFile("proof.bin")).resolves.toEqual(
+    new Uint8Array([1, 2]),
+  );
+  expect(f.registry.inUse()).toEqual(["internal"]);
+  const fresh = await f.registry.open(f.native, agent, harness, {
+    key: "other-conversation",
+    intent: "existing",
+  });
+  expect(fresh?.workspace).toBe("/work/updated");
+
+  turn.resolve();
+  await drained;
+  expect(running.signal.aborted).toBe(true);
+  expect(f.process.kill).toHaveBeenCalled();
+  const reopened = await f.registry.open(f.native, agent, harness, {
+    ...session,
+    intent: "existing",
+  });
+  expect(reopened?.workspace).toBe("/work/updated");
+});
+
+it("ends a draining session when its old revision unloads", async () => {
+  const f = await setup();
+  await f.registry.bind(f.plugin, agent, harness, input);
+  const running = await f.registry.open(f.native, agent, harness, session);
+  if (!running) throw new Error("Missing bound execution");
+  running.workingUntil(deferred<void>().promise);
+  const drained = f.registry.drain("internal");
+  await f.update(async () => f.target);
+  expect(running.signal.aborted).toBe(false);
+  await f.fiber.dispose();
+  await drained;
+  expect(running.signal.aborted).toBe(true);
+  await expect(running.spawn("node")).rejects.toBe(running.signal.reason);
 });

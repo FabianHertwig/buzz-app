@@ -2,6 +2,7 @@ import { useCallback, useSyncExternalStore } from "react";
 import { readView, subscribeView, writeView } from "../../shared/view-state";
 
 export type ThreadTitlePresentation = "rows" | "gutter";
+const defaultPresentation = "gutter" as const;
 const key = (channelId: string) => `thread-titles:${channelId}`;
 
 /** A viewer's device-local channel presentation, using the same identity and
@@ -11,14 +12,11 @@ export function useThreadTitlePresentation(scope: string, channelId: string) {
     (listener: () => void) => subscribeView(scope, listener, key(channelId)),
     [scope, channelId],
   );
-  const read = useCallback(
-    () =>
-      readView<unknown>(scope, key(channelId), "rows") === "gutter"
-        ? ("gutter" as const)
-        : ("rows" as const),
-    [scope, channelId],
-  );
-  return useSyncExternalStore(subscribe, read, () => "rows" as const);
+  const read = useCallback((): ThreadTitlePresentation => {
+    const value = readView<unknown>(scope, key(channelId), defaultPresentation);
+    return value === "rows" || value === "gutter" ? value : defaultPresentation;
+  }, [scope, channelId]);
+  return useSyncExternalStore(subscribe, read, () => defaultPresentation);
 }
 
 export function setThreadTitlePresentation(

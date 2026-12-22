@@ -2,7 +2,11 @@
 // it will sign, and the byte budgets it reads them under. The list-read query
 // rules match native `activity_read` (src-tauri/src/relay.rs); both hosts
 // check a write body with `intentBody`.
-import { intentBody } from "../src/features/relay/activity-api.ts";
+import {
+  CURSOR,
+  intentBody,
+  MARKER,
+} from "../src/features/relay/activity-api.ts";
 
 /** Room for 100 intents with ids and targets, far below what a page needs. */
 export const ACTIVITY_REQUEST_BYTES = 64 * 1024;
@@ -14,8 +18,8 @@ export const ACTIVITY_UPLOAD_MS = 10_000;
 /** Each list-read parameter the app sends, as native `activity_param` bounds it. */
 const ACTIVITY_PARAMS = {
   limit: (value) => /^[0-9]{1,3}$/.test(value) && +value >= 1 && +value <= 500,
-  before: (value) => /^[A-Za-z0-9_-]{1,512}$/.test(value),
-  since: (value) => /^[0-9.]{1,64}$/.test(value),
+  before: (value) => CURSOR.test(value),
+  since: (value) => MARKER.test(value),
 };
 /** One `name=value` pair's name when the name is known, not yet seen, and
  * its value is within bounds; undefined otherwise. */
@@ -41,6 +45,13 @@ export function activityReadPath(search) {
   const sinceAlone = !seen.has("since") || seen.size === 1;
   if (!seen.size || !sinceAlone) return;
   return `/buzz/v1/me/activity${search}`;
+}
+
+/** The follows read, in the one form `followsQuery` writes. */
+export function followsReadPath(search) {
+  const limit = /^\?after=[0-9]{1,16}&limit=([0-9]{1,3})$/.exec(search)?.[1];
+  if (!limit || !ACTIVITY_PARAMS.limit(limit)) return;
+  return `/buzz/v1/me/follows${search}`;
 }
 
 /** The body to sign for `POST /me/read-state` (`intentBody`), as text.

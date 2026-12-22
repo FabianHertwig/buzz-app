@@ -23,12 +23,13 @@ import {
   MessageComposer,
   type MessageComposerProps,
 } from "../messages/MessageComposer";
+import { MessageBubble } from "../messages/MessageBubble";
 import { MessageRow, type MessageRowProps } from "../messages/MessageRow";
 import {
   PluginMessageBody,
   type MessageBodyProps,
 } from "../messages/PluginMessageBody";
-import { ReplyBranch } from "../messages/ReplyBranch";
+import { ReplyBranch, type ReplyBranchProps } from "../messages/ReplyBranch";
 import { ReplySummary } from "../messages/ReplySummary";
 import {
   formatDayGroupLabel,
@@ -49,8 +50,10 @@ import type {
   LinkPreviewSettings,
   GutterMark,
   MessageRenderer,
+  MinimizationPolicy,
   IdentityMark,
   DetailsPolicy,
+  ThreadBroadcastPolicy,
   ComposerDefault,
   MessageAction,
   ContributionReader,
@@ -112,6 +115,9 @@ export type Conversation = {
   registerAttachment(renderer: AttachmentRenderer): void;
   messages: ContributionReader<MessageRenderer>;
   registerMessage(renderer: MessageRenderer): void;
+  readonly minimizedMessages?: true;
+  minimizationPolicies?: ContributionReader<MinimizationPolicy>;
+  registerMinimizationPolicy?(policy: MinimizationPolicy): void;
   gutterMarks?: ContributionReader<GutterMark>;
   /** Optional on older hosts: plugins feature-detect before registering. */
   registerGutterMark?(mark: GutterMark): void;
@@ -141,9 +147,18 @@ export type Conversation = {
   /** `registerMessageAction` accepts `placement: "open"`. Absent on older
    * hosts, which list such an action in the message menu instead. */
   readonly messageOpenActions?: true;
+  /** `registerMessageAction` accepts `popover`, and passes its `menu`
+   * component `openPopover`. Absent on older hosts, which ignore `popover`. */
+  readonly messageActionPopovers?: true;
   /** `registerAccessory` accepts `placement: "summary"`. Absent on older
    * hosts, which refuse that placement. */
   readonly summaryAccessories?: true;
+  /** `registerAttachment` honours `sizes`. Absent on older hosts, which give
+   * every rail attachment card the small slot. */
+  readonly attachmentSizes?: true;
+  /** `registerTool` accepts `placement: "send"`. Absent on older hosts, which
+   * ignore the placement and show the tool in the tool row. */
+  readonly sendTools?: true;
   identityMarks: ContributionReader<IdentityMark>;
   registerIdentityMark(mark: IdentityMark): void;
   /** Lets a plugin keep messages a composer is about to publish; see `SendGate`. */
@@ -151,9 +166,23 @@ export type Conversation = {
   detailsPolicies: ContributionReader<DetailsPolicy>;
   /** Opens details messages in full where they first show; see `DetailsPolicy`. */
   registerDetailsPolicy(policy: DetailsPolicy): void;
+  threadBroadcastPolicies: ContributionReader<ThreadBroadcastPolicy>;
+  registerThreadBroadcastPolicy?(value: ThreadBroadcastPolicy): void;
   composerDefaults: ContributionReader<ComposerDefault>;
   /** Names who a top-level composer starts addressed to; see `ComposerDefault`. */
   registerComposerDefault(value: ComposerDefault): void;
+  /** Composer defaults accept explicit sets and the latest-message source. */
+  readonly composerRecipientSets?: true;
+  /** Where Buzz tells "the viewer never posted here" from "their latest message
+   * is not loaded", and looks that message up, for its own suggestions and the
+   * latest-message source. A failed lookup falls back to the loaded messages. A
+   * place left out may read the second as the first. */
+  readonly latestMessageLookup?: Readonly<{
+    /** Threads, and a reply's own thread opened as a branch. */
+    thread?: true;
+    channel?: true;
+    solo?: true;
+  }>;
   /** Publishes a message a send gate kept, as the same event the composer
    * would have sent, and resolves to its event id. It doesn't repeat the
    * composer's checks. Rejects when the session can't send it. */
@@ -189,15 +218,21 @@ export type Conversation = {
     };
     /** A message's body without its row: the plugin renderer that claims it,
      * or host Markdown with inline, link and code block renderers. */
-    MessageBody: (props: MessageBodyProps) => ReactNode;
+    MessageBody: ((props: MessageBodyProps) => ReactNode) & {
+      /** Older hosts ignore preview and may mount interactive plugin content. */
+      readonly supportsPreview?: true;
+    };
+    /** Noninteractive raised message surface. The caller owns placement,
+     * sizing, controls and any attachment display. Absent on older hosts. */
+    readonly MessageBubble?: typeof MessageBubble | undefined;
     /** The host's card for a preview rail's small slot: an optional tile, a
      * title, a caption, an optional status pill with `statusTone` and one
-     * action. A link preview renderer
-     * that sets `rail` can draw it to look like the host's own cards.
+     * action. A link preview renderer can draw it to look like the host's own
+     * cards.
      * Buzz 1.0.16 and later; set `minBuzzVersion` rather than checking. */
     SmallCard: (props: SmallCardProps) => ReactNode;
     /** Controlled native reply grouping for caller-owned retained readers. */
-    ReplyBranch: typeof ReplyBranch;
+    ReplyBranch: (props: ReplyBranchProps) => ReactNode;
     /** Native reply summary from the caller's count and participant facts. */
     ReplySummary: typeof ReplySummary;
     /** The page's content as the first tab, beside conversations it opens;
@@ -277,13 +312,19 @@ const settingsCardId = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
 export class ConversationService extends Service implements Conversation {
   readonly messageOpenActions = true as const;
+  readonly messageActionPopovers = true as const;
   readonly summaryAccessories = true as const;
+  readonly attachmentSizes = true as const;
+  readonly sendTools = true as const;
   readonly attachments;
   private readonly attachmentEntries;
   // An accessor defined in the constructor: it reads its caller's context, and
   // no field holds the full list.
   declare readonly messages: ContributionReader<MessageRenderer>;
   private readonly messageEntries;
+  readonly minimizedMessages = true as const;
+  readonly minimizationPolicies;
+  private readonly minimizationPolicyEntries;
   readonly gutterMarks;
   private readonly gutterMarkEntries;
   readonly tools;
@@ -310,7 +351,11 @@ export class ConversationService extends Service implements Conversation {
   private readonly sendGateEntries;
   readonly detailsPolicies;
   private readonly detailsPolicyEntries;
+  readonly threadBroadcastPolicies;
+  private readonly threadBroadcastPolicyEntries;
   readonly composerDefaults;
+  readonly composerRecipientSets = true as const;
+  readonly latestMessageLookup = { thread: true } as const;
   private readonly composerDefaultEntries;
   private readonly tabEntries;
   private readonly workspaceEntries;
@@ -360,6 +405,12 @@ export class ConversationService extends Service implements Conversation {
         return owner && isBundledOwner(owner) ? allMessages : pluginMessages;
       },
     });
+    const policies = createContributions<MinimizationPolicy>(ctx);
+    this.minimizationPolicyEntries = policies;
+    this.minimizationPolicies = {
+      snapshot: policies.snapshot,
+      subscribe: policies.subscribe,
+    };
     const gutterMarks = createContributions<GutterMark>(ctx);
     this.gutterMarkEntries = gutterMarks;
     this.gutterMarks = {
@@ -425,6 +476,13 @@ export class ConversationService extends Service implements Conversation {
     this.detailsPolicies = {
       snapshot: detailsPolicies.snapshot,
       subscribe: detailsPolicies.subscribe,
+    };
+    const threadBroadcastPolicies =
+      createContributions<ThreadBroadcastPolicy>(ctx);
+    this.threadBroadcastPolicyEntries = threadBroadcastPolicies;
+    this.threadBroadcastPolicies = {
+      snapshot: threadBroadcastPolicies.snapshot,
+      subscribe: threadBroadcastPolicies.subscribe,
     };
     const composerDefaults = createContributions<ComposerDefault>(ctx);
     this.composerDefaultEntries = composerDefaults;
@@ -493,8 +551,18 @@ export class ConversationService extends Service implements Conversation {
         <MessageComposer {...props} extensions={this} />
       ),
       Message,
-      MessageBody: (props: MessageBodyProps) => (
-        <PluginMessageBody {...props} extensions={this} />
+      MessageBubble,
+      MessageBody: Object.assign(
+        (props: MessageBodyProps) => (
+          <PluginMessageBody
+            {...props}
+            extensions={this}
+            navigation={
+              props.preview ? this.ctx.reflect.get("navigation") : undefined
+            }
+          />
+        ),
+        { supportsPreview: true as const },
       ),
       SmallCard,
       ReplyBranch,
@@ -557,10 +625,34 @@ export class ConversationService extends Service implements Conversation {
       (value.pressed !== undefined && typeof value.pressed !== "function")
     )
       throw new Error("A message action needs a matcher");
+    const { popover } = value;
+    if (
+      popover !== undefined &&
+      (!popover ||
+        typeof popover.title !== "string" ||
+        !popover.title.trim() ||
+        typeof popover.component !== "function")
+    )
+      throw new Error("A message action popover needs a title and component");
+    // Only a `menu` component is given `openPopover`.
+    if (popover !== undefined && value.placement !== "menu")
+      throw new Error("Only a menu message action can have a popover");
     // An unknown group is not an error: an older host files it under `more`.
     if (value.order !== undefined && typeof value.order !== "number")
       throw new Error("A message action order must be a number");
-    this.actionEntries.register(this.ctx, value);
+    // Kept as validated: the popover's title names its dialog.
+    this.actionEntries.register(
+      this.ctx,
+      popover
+        ? {
+            ...value,
+            popover: Object.freeze({
+              title: popover.title,
+              component: popover.component,
+            }),
+          }
+        : value,
+    );
   }
   registerIdentityMark(value: IdentityMark) {
     validate(value);
@@ -585,6 +677,18 @@ export class ConversationService extends Service implements Conversation {
     )
       throw new Error("A details policy needs an id, title and opensByDefault");
     this.detailsPolicyEntries.register(this.ctx, value);
+  }
+  registerThreadBroadcastPolicy(value: ThreadBroadcastPolicy) {
+    if (
+      !value ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.hide !== "function" ||
+      typeof value.subscribe !== "function"
+    )
+      throw new Error(
+        "A thread broadcast policy needs an id, hide and subscribe functions",
+      );
+    this.threadBroadcastPolicyEntries.register(this.ctx, value);
   }
   registerComposerDefault(value: ComposerDefault) {
     if (
@@ -629,7 +733,34 @@ export class ConversationService extends Service implements Conversation {
       typeof value.ownsSurface !== "boolean"
     )
       throw new Error("A message renderer's ownsSurface must be a boolean");
+    const { minimized } = value;
+    if (
+      minimized !== undefined &&
+      (!minimized ||
+        typeof minimized !== "object" ||
+        (minimized.badge !== undefined && !gutterComponent(minimized.badge)) ||
+        [
+          minimized.eligible,
+          minimized.title,
+          minimized.open,
+          minimized.subscribe,
+        ].some((field) => field !== undefined && typeof field !== "function"))
+    )
+      throw new Error("Invalid minimized message presentation");
     this.messageEntries.register(this.ctx, value);
+  }
+  registerMinimizationPolicy(value: MinimizationPolicy) {
+    if (
+      !value ||
+      typeof value.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.keepExpanded !== "function" ||
+      typeof value.subscribe !== "function"
+    )
+      throw new Error(
+        "A minimization policy needs an id, keepExpanded and subscribe functions",
+      );
+    this.minimizationPolicyEntries.register(this.ctx, value);
   }
   registerGutterMark(value: GutterMark) {
     if (
@@ -658,6 +789,8 @@ export class ConversationService extends Service implements Conversation {
   }
   registerTool(value: ComposerTool) {
     validate(value);
+    if (value.placement !== undefined && value.placement !== "send")
+      throw new Error("Invalid tool placement");
     this.toolEntries.register(this.ctx, value);
   }
   registerCompletion(value: ComposerCompletion) {

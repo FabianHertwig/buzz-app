@@ -255,3 +255,59 @@
 .figures tbody th {
   font-weight: inherit;
 }
+
+.spendAmount {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.spendHeader {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-control-inset);
+}
+.spendTotal {
+  color: var(--text-standard);
+  font-size: var(--text-title);
+  line-height: var(--text-title--line-height);
+  letter-spacing: var(--text-title--letter-spacing);
+  font-variant-numeric: tabular-nums;
+}
+.spendList {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.spendRow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--size-row);
+  padding-inline: var(--space-control-inset);
+}
+.spendRow .spendAmount {
+  color: var(--text-standard);
+  font-size: var(--text-body);
+  line-height: var(--text-body--line-height);
+}
+/* The agents past the list, counted where their rows would be. */
+.spendMore {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--text-caption);
+  line-height: var(--size-row);
+}
+.spendFooter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-block-start: var(--space-1);
+  padding: var(--space-2) var(--space-control-inset);
+  border-top: 1px solid var(--border-standard);
+  white-space: nowrap;
+}

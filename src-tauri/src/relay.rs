@@ -31,14 +31,16 @@ pub(crate) use channel_writes::{
     relay_kit_prepare,
 };
 pub(crate) use kit::relay_kit_sign;
-mod media_blocks;
+pub(crate) mod media_blocks;
 mod media_cache;
 pub(crate) use media_cache::MediaCache;
 pub(crate) use media_cache::DIR as MEDIA_CACHE_DIR;
 pub(crate) mod media_preparation;
 mod media_spool;
 mod reminders;
-pub(crate) use reminders::{relay_decode_reminders, relay_sign_reminder};
+pub(crate) use reminders::{
+    relay_decode_reminders, relay_sign_reminder, relay_sign_reminder_deletion,
+};
 mod scheduled;
 mod upload_spool;
 pub(crate) use upload_spool::Spools;
@@ -92,7 +94,10 @@ pub(crate) fn parse_origin(value: &str) -> Result<Url> {
 fn request_url(community: &str, path: &str, method: &str) -> Result<Url> {
     let allowed = match method {
         "GET" => {
-            matches!(path, "/" | "/api/join-policy") || invite_list(path) || activity_read(path)
+            matches!(path, "/" | "/api/join-policy")
+                || invite_list(path)
+                || activity_read(path)
+                || follows_read(path)
         }
         "POST" => matches!(
             path,
@@ -152,6 +157,18 @@ fn activity_read(path: &str) -> bool {
     !seen.is_empty() && since_alone
 }
 
+/// `GET /buzz/v1/me/follows?after=<position>&limit=<1-500>`, the one form this
+/// client sends.
+fn follows_read(path: &str) -> bool {
+    path.strip_prefix("/buzz/v1/me/follows?after=")
+        .and_then(|query| query.split_once("&limit="))
+        .is_some_and(|(after, limit)| {
+            (1..=16).contains(&after.len())
+                && after.bytes().all(|b| b.is_ascii_digit())
+                && activity_param("limit", limit)
+        })
+}
+
 /// One list-read parameter: a page size, an opaque base64url cursor, or a
 /// `since` marker of digits and dots.
 fn activity_param(name: &str, value: &str) -> bool {
@@ -172,7 +189,7 @@ fn activity_param(name: &str, value: &str) -> bool {
 /// Whether `relay_http` signs a request: every write, the invite list,
 /// which is an owner/admin-only read, and the viewer's own read state.
 fn signed_http(method: &str, path: &str) -> bool {
-    method == "POST" || invite_list(path) || activity_read(path)
+    method == "POST" || invite_list(path) || activity_read(path) || follows_read(path)
 }
 
 fn workflow_uuid(value: &str) -> bool {
@@ -687,7 +704,7 @@ const CANCELLED_READ: u16 = 499;
 fn cancellable_read(method: &str, path: &str) -> bool {
     match method {
         "POST" => matches!(path, "/query" | "/profiles/search" | "/gifs/search"),
-        "GET" => activity_read(path),
+        "GET" => activity_read(path) || follows_read(path),
         _ => false,
     }
 }
@@ -1336,7 +1353,11 @@ pub(crate) async fn relay_upload<R: tauri::Runtime>(
             Some(fi.inner()),
             url,
             spool,
-            (header("x-buzz-content-type"), header("x-buzz-preparation")),
+            (
+                header("x-buzz-content-type"),
+                header("x-buzz-preparation"),
+                header("x-buzz-upload-usage"),
+            ),
             progress,
             &mut cancelled,
         )
@@ -1353,7 +1374,7 @@ async fn process_spool(
     fi: Option<&FederatedIdentity>,
     url: Url,
     spool: upload_spool::Spool,
-    (kind, preparation): (Option<&str>, Option<&str>),
+    (kind, preparation, usage): (Option<&str>, Option<&str>, Option<&str>),
     progress: Option<UploadProgress>,
     cancelled: &mut oneshot::Receiver<()>,
 ) -> Result<RelayResponse> {
@@ -1377,9 +1398,14 @@ async fn process_spool(
             Err(error) => {
                 return Ok(RelayResponse {
                     status: error.status(),
-                    headers: BTreeMap::new(),
+                    // read_response only forwards allowlisted relay headers, so this
+                    // marker can only come from local preparation.
+                    headers: BTreeMap::from([(
+                        "x-buzz-preparation-error".into(),
+                        error.code().into(),
+                    )]),
                     body: serde_json::json!({"code": error.code()}).to_string(),
-                })
+                });
             }
         }
     } else {
@@ -1395,7 +1421,7 @@ async fn process_spool(
             .map_err(|_| "Upload hashing could not complete")??
     };
     tokio::select! {
-        result = upload_file(host, fi, url, kind, path, hash, progress) => result,
+        result = upload_file(host, fi, url, (kind, usage), path, hash, progress) => result,
         _ = &mut *cancelled => Err("Upload cancelled".into()),
     }
 }
@@ -1469,7 +1495,7 @@ async fn upload_file(
     host: &IdentityHost,
     fi: Option<&FederatedIdentity>,
     url: Url,
-    kind: Option<&str>,
+    (kind, usage): (Option<&str>, Option<&str>),
     path: std::path::PathBuf,
     (size, hash): (usize, String),
     progress: Option<UploadProgress>,
@@ -1484,7 +1510,7 @@ async fn upload_file(
                 assertion: assertion.as_ref(),
             },
             url,
-            kind,
+            (kind, usage),
             path,
             (size, hash),
             progress,
@@ -1498,11 +1524,23 @@ async fn upload_file(
     result
 }
 
+/// Tags for the upload's auth event. A known usage tells the relay which
+/// variant to build before its first request (block/buzz
+/// docs/nips/NIP-B7-labels.md); the allowlist mirrors `UPLOAD_USAGES` in
+/// src/features/relay/attachment-limits.ts.
+fn upload_tags(hash: &str, usage: Option<&str>) -> Vec<Vec<String>> {
+    let mut tags = vec![vec!["x".into(), hash.into()]];
+    if let Some(usage) = usage.filter(|usage| matches!(*usage, "emoji" | "attachment" | "avatar")) {
+        tags.push(vec!["usage".into(), usage.into()]);
+    }
+    tags
+}
+
 async fn upload_file_authorized(
     host: &IdentityHost,
     authorization: AuthorizationContext<'_>,
     url: Url,
-    kind: Option<&str>,
+    (kind, usage): (Option<&str>, Option<&str>),
     path: std::path::PathBuf,
     (size, hash): (usize, String),
     progress: Option<UploadProgress>,
@@ -1512,14 +1550,8 @@ async fn upload_file_authorized(
         .filter(|kind| valid_type(kind))
         .unwrap_or("application/octet-stream");
     let file = std::fs::File::open(path).map_err(upload_spool::storage_error)?;
-    let auth = blossom_auth(
-        host,
-        &url,
-        "upload",
-        "Upload attachment",
-        vec![vec!["x".into(), hash.clone()]],
-    )
-    .await?;
+    let tags = upload_tags(&hash, usage);
+    let auth = blossom_auth(host, &url, "upload", "Upload attachment", tags).await?;
     let mut request = client()?.put(url);
     if let Some(header) = authorization.assertion.and_then(Authorization::header) {
         request = request.header(HEADER, header);
@@ -1643,6 +1675,10 @@ pub(crate) fn media_protocol<R: tauri::Runtime>(
             response
                 .headers_mut()
                 .insert("Access-Control-Allow-Origin", origin);
+            response.headers_mut().insert(
+                "Access-Control-Expose-Headers",
+                tauri::http::HeaderValue::from_static("Content-Range"),
+            );
         }
         responder.respond(response);
     });
@@ -1659,10 +1695,14 @@ async fn serve_media_request(
     }
     let MediaRequest {
         url,
+        channel,
         range,
         cacheable,
         ..
     } = request;
+    if let (true, Some(range)) = (cacheable, range) {
+        return cached_media_range(cache, host, fi, url, channel, range).await;
+    }
     let (_, mut response) = serve_media(host, fi, url, range).await?;
     if !cacheable {
         response.headers_mut().insert(
@@ -1756,11 +1796,94 @@ async fn cached_media(
     Ok(response)
 }
 
+/// A byte range of a saved image, so checking an animated avatar's bytes reads
+/// the same disk entry the picture itself loads from. A range that turns out
+/// to hold a whole image is saved, so the picture that follows needs no second
+/// download.
+async fn cached_media_range(
+    cache: &MediaCache,
+    host: &IdentityHost,
+    fi: Option<&FederatedIdentity>,
+    url: Url,
+    channel: Option<String>,
+    range: (u64, u64),
+) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
+    let ticket = cache.ticket();
+    if let Some((kind, body)) = cache
+        .read(std::slice::from_ref(&url), channel.as_deref())
+        .await
+    {
+        return saved_range(kind, &body, range);
+    }
+    let (_, response) = serve_media(host, fi, url.clone(), Some(range)).await?;
+    if let Some(kind) = whole_range_kind(&response) {
+        let cache = cache.clone();
+        let body = response.body().clone();
+        // Saved before answering, so the picture loaded right after this check
+        // finds it on disk. A full or unwritable disk only costs a refetch.
+        let saved = tauri::async_runtime::spawn_blocking({
+            let cache = cache.clone();
+            move || cache.put(&url, channel.as_deref(), ticket, &kind, &body)
+        })
+        .await;
+        if matches!(saved, Ok(Ok(true))) {
+            tauri::async_runtime::spawn_blocking(move || cache.scan());
+        }
+    }
+    Ok(response)
+}
+
+/// The `start..=end` slice of a saved image, as the relay would send it.
+fn saved_range(
+    kind: String,
+    body: &[u8],
+    (start, end): (u64, u64),
+) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
+    let total = body.len() as u64;
+    if start >= total {
+        return tauri::http::Response::builder()
+            .status(416)
+            .header("Content-Range", format!("bytes */{total}"))
+            .body(Vec::new())
+            .map_err(|_| 502);
+    }
+    let last = end.min(total - 1);
+    media_headers(kind, false)
+        .status(206)
+        .header("Content-Range", format!("bytes {start}-{last}/{total}"))
+        .body(body[start as usize..=last as usize].to_vec())
+        .map_err(|_| 502)
+}
+
+/// The type to save a ranged relay response under: only a range that starts at
+/// the first byte and holds the whole image, under the same rules as a whole
+/// read.
+fn whole_range_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
+    if response.status() != 206 {
+        return saved_kind(response);
+    }
+    let total = response
+        .headers()
+        .get("content-range")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("bytes 0-"))
+        .and_then(|value| value.split_once('/'))
+        .and_then(|(_, total)| total.parse::<usize>().ok())?;
+    (total == response.body().len())
+        .then(|| image_kind(response))
+        .flatten()
+}
+
 /// The type to save a relay response under: only a complete image that renders
 /// inline and fits an entry. Attachments, including SVG, are never saved.
 fn saved_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
-    if response.status() != 200
-        || response.headers().contains_key("content-disposition")
+    (response.status() == 200)
+        .then(|| image_kind(response))
+        .flatten()
+}
+
+fn image_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
+    if response.headers().contains_key("content-disposition")
         || response.body().len() > media_cache::ENTRY_MAX
     {
         return None;
@@ -1773,6 +1896,22 @@ fn saved_kind(response: &tauri::http::Response<Vec<u8>>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Forgets a community's saved images, from some channels or all of them,
+/// along with the blocks ranged reads share: those carry no channel, so all of
+/// the community's go. Nothing read before then is served, or saved again,
+/// without asking the relay.
+fn forget_media(
+    cache: &MediaCache,
+    origin: &Url,
+    channels: Option<media_cache::Channels>,
+) -> std::io::Result<()> {
+    media_blocks::clear(Some(origin));
+    match channels {
+        Some(channels) => cache.forget(origin, channels),
+        None => cache.clear(origin),
+    }
+}
+
 /// Forgets the images this device saved from some of a community's channels.
 #[tauri::command]
 pub(crate) async fn media_cache_forget(
@@ -1782,7 +1921,7 @@ pub(crate) async fn media_cache_forget(
 ) -> Result<()> {
     let origin = Url::parse(&community).map_err(|_| "Invalid community URL")?;
     let cache = cache.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || cache.forget(&origin, channels))
+    tauri::async_runtime::spawn_blocking(move || forget_media(&cache, &origin, Some(channels)))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("Couldn't forget saved media: {error}"))
@@ -1796,7 +1935,7 @@ pub(crate) async fn media_cache_clear(
 ) -> Result<()> {
     let origin = Url::parse(&community).map_err(|_| "Invalid community URL")?;
     let cache = cache.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || cache.clear(&origin))
+    tauri::async_runtime::spawn_blocking(move || forget_media(&cache, &origin, None))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| format!("Couldn't clear saved media: {error}"))

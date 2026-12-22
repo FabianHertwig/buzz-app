@@ -51,15 +51,121 @@ export type SidebarSectionContribution = Readonly<{
   actions?: readonly SidebarSectionAction[];
 }>;
 
-/** Props for a row a card draws with the host's own sidebar row. */
-export type SidebarCardRowProps = Readonly<{
-  label: string;
-  icon?: ReactNode;
-  /** Short text at the row's end, such as a count or a status. */
-  trailing?: string | undefined;
-  /** Opened on click. The row shows as selected while it is open. */
-  destination: OpenTarget;
+/** Live state a card reports to the host for visibility and header metadata. */
+export type SidebarCardState = Readonly<{
+  /** When true, the host hides the card while preserving its sidebar order. */
+  hidden?: boolean | undefined;
+  /** Quiet text shown in the card's header trailing slot, such as a count. */
+  metadata?: string | undefined;
 }>;
+
+/**
+ * An item a card puts in its header's More actions menu. It describes the
+ * item; Buzz draws it as one of its own menu items.
+ */
+export type SidebarCardMenuAction = Readonly<{
+  id: string;
+  label: string;
+  onSelect: () => void | Promise<void>;
+}>;
+
+/** Observable source for a card's live visibility and header metadata. */
+export type SidebarCardStateSource = Readonly<{
+  snapshot: () => SidebarCardState;
+  subscribe: (listener: () => void) => () => void;
+}>;
+
+/** One entry in a card row action's dropdown menu. */
+export type SidebarCardRowActionMenuItem = Readonly<{
+  id: string;
+  label: string;
+  /** Optional section heading; items with the same group share one. */
+  group?: string | undefined;
+  /** Marks a radio choice inside its group. */
+  checked?: boolean | undefined;
+  /** Styled as a destructive choice. */
+  tone?: "danger" | undefined;
+  onSelect: () => void | Promise<void>;
+}>;
+
+/** An icon button revealed in a card row's trailing slot on hover or focus. */
+export type SidebarCardRowAction = Readonly<{
+  id: string;
+  label: string;
+  icon: ReactElement;
+}> &
+  (
+    | Readonly<{
+        onSelect: () => void | Promise<void>;
+        menu?: undefined;
+      }>
+    | Readonly<{
+        /** Opens a dropdown menu from this button instead of running `onSelect`. */
+        menu: () => readonly SidebarCardRowActionMenuItem[];
+        onSelect?: undefined;
+      }>
+  );
+
+/**
+ * Conversation metadata for a host-drawn sidebar card row.
+ *
+ * When passed to `Row`, the host draws the conversation's native icon or
+ * avatar, presence, live title, unread and working indicators, hover activity
+ * popover, native row menu, and Solo inline rename.
+ */
+export type SidebarCardConversation = Readonly<{
+  /** Channel ID in the sidebar's community. */
+  channelId: string;
+  /**
+   * When set, this row represents a single thread inside `channelId` rather
+   * than the whole channel. Thread-only rows use a distinct sidebar row ID
+   * and select only while that thread is open.
+   */
+  threadRootId?: string | undefined;
+  /**
+   * Optional deep-link target within `channelId` opened when clicking a
+   * whole-channel row. The row stays selected whenever `channelId` is open,
+   * and its menu includes an "Open channel" item for the channel top level.
+   */
+  open?: Readonly<{
+    threadRootId?: string | undefined;
+    messageId?: string | undefined;
+  }>;
+  /**
+   * Optional plugin actions revealed in the trailing slot on hover or focus,
+   * beside the host's native row menu. At rest the trailing slot shows native
+   * indicators and any `trailing` text.
+   */
+  actions?: readonly SidebarCardRowAction[];
+}>;
+
+/** Props for a row a card draws with the host's own sidebar row. */
+export type SidebarCardRowProps =
+  | Readonly<{
+      label: string;
+      icon?: ReactNode;
+      /** Secondary muted line shown below the label. */
+      subtitle?: string | undefined;
+      /** Short text at the row's end, such as a count or a status. */
+      trailing?: string | undefined;
+      /** Opened on click. The row shows as selected while it is open. */
+      destination: OpenTarget;
+      conversation?: undefined;
+    }>
+  | Readonly<{
+      /** Host-drawn conversation row built from the sidebar's shared row primitives. */
+      conversation: SidebarCardConversation;
+      /** Optional display label; defaults to the conversation's live host title. */
+      label?: string | undefined;
+      /** Optional icon; defaults to the conversation's native channel, DM or Solo icon. */
+      icon?: ReactNode;
+      /** Secondary muted line shown below the label, such as a message preview. */
+      subtitle?: string | undefined;
+      /** Short text at the row's end at rest, such as a relative time or status. */
+      trailing?: string | undefined;
+      /** Optional fallback destination when conversation host metadata is unavailable. */
+      destination?: OpenTarget | undefined;
+    }>;
 
 /** What the host passes a card's body. */
 export type SidebarCardBodyProps = Readonly<{
@@ -71,6 +177,12 @@ export type SidebarCardBodyProps = Readonly<{
   active: () => boolean;
   /** The host's sidebar row, so a card's rows match every other card's. */
   Row: ComponentType<SidebarCardRowProps>;
+  /**
+   * Replace the items this body shows in its card header's More actions menu;
+   * pass `[]` to remove them. Absent on a card without a header and on older
+   * hosts (check `sidebarSections.cardMenuActions === true`).
+   */
+  setMenuActions?: (actions: readonly SidebarCardMenuAction[]) => void;
 }>;
 
 /**
@@ -98,6 +210,10 @@ export type SidebarCardContribution =
       /** Shown before the title; a card without one shows its title alone. */
       icon?: ReactNode;
       actions?: readonly SidebarSectionAction[];
+      /** Live visibility and header metadata reported to the host. Absent on older hosts, which keep the card visible without header metadata. */
+      state?: SidebarCardStateSource;
+      /** False keeps the card expanded without a disclosure chevron and overrides persisted collapse state. Absent on older hosts, which keep the card collapsible. */
+      collapsible?: false;
       /** False draws no title row. Absent on older hosts, which draw one. */
       header?: false;
       /** False removes host frame padding so the body sits flush against the card's rounded edges. Absent on older hosts, which draw default padding. */
@@ -113,6 +229,8 @@ export type SidebarCardContribution =
       /** Host-owned Solo region frame for a source registered by this same plugin. */
       soloRegion: SoloRegionHandle;
       actions?: never;
+      state?: never;
+      collapsible?: never;
       header?: never;
       padding?: never;
       component?: never;
@@ -137,6 +255,12 @@ export type SidebarSections = Readonly<{
   registerCard?: (card: SidebarCardContribution) => void;
   /** `registerCard` accepts `{ soloRegion }` for a plugin's own Solo region handle. */
   soloRegionCards?: true;
+  /** A card body gets `setMenuActions` for its header's More actions menu. */
+  cardMenuActions?: true;
+  /** `Row` accepts `{ conversation, subtitle }` for host-drawn conversation rows. */
+  conversationRows?: true;
+  /** `registerCard` accepts `state` (visibility and header metadata) and `collapsible: false`. */
+  cardLifecycle?: true;
   registerContext?: (context: SidebarContext) => void;
   contextSnapshot?: () => readonly RegisteredSidebarContext[];
   contextSubscribe?: (listener: () => void) => () => void;
@@ -183,6 +307,32 @@ function validActions(actions: unknown) {
   );
 }
 
+/** Throws unless `actions` is a dense list of menu items with unique ids. */
+export function checkCardMenuActions(
+  actions: unknown,
+): asserts actions is readonly SidebarCardMenuAction[] {
+  const ids = new Set<string>();
+  if (!Array.isArray(actions)) throw invalidMenuActions();
+  // Index every slot: `every` would skip a sparse array's holes.
+  for (let index = 0; index < actions.length; index++) {
+    const action = actions[index] as SidebarCardMenuAction | undefined;
+    if (
+      !action ||
+      typeof action.id !== "string" ||
+      !idPattern.test(action.id) ||
+      ids.has(action.id) ||
+      typeof action.label !== "string" ||
+      !action.label.trim() ||
+      typeof action.onSelect !== "function"
+    )
+      throw invalidMenuActions();
+    ids.add(action.id);
+  }
+}
+
+const invalidMenuActions = () =>
+  new Error("Sidebar card menu actions need unique ids, labels and onSelect");
+
 export class SidebarSectionsService extends Service implements SidebarSections {
   private readonly cards;
   private readonly hostedRegions = new Set<object>();
@@ -190,6 +340,9 @@ export class SidebarSectionsService extends Service implements SidebarSections {
   private readonly contexts;
   readonly version = 1 as const;
   readonly soloRegionCards = true as const;
+  readonly cardMenuActions = true as const;
+  readonly conversationRows = true as const;
+  readonly cardLifecycle = true as const;
 
   constructor(ctx: Context) {
     super(ctx, "sidebarSections");
@@ -252,11 +405,13 @@ export class SidebarSectionsService extends Service implements SidebarSections {
       if (
         card.component !== undefined ||
         card.actions !== undefined ||
+        card.state !== undefined ||
+        card.collapsible !== undefined ||
         card.header !== undefined ||
         card.padding !== undefined
       )
         throw new Error(
-          "A Solo region sidebar card cannot also set component, actions, header or padding",
+          "A Solo region sidebar card cannot also set component, actions, state, collapsible, header or padding",
         );
       const token = soloRegionHandleToken(card.soloRegion);
       if (!token)
@@ -297,6 +452,18 @@ export class SidebarSectionsService extends Service implements SidebarSections {
       throw new Error("A sidebar card's header must be false or left out");
     if (card.padding !== undefined && card.padding !== false)
       throw new Error("A sidebar card's padding must be false or left out");
+    if (card.collapsible !== undefined && card.collapsible !== false)
+      throw new Error("A sidebar card's collapsible must be false or left out");
+    if (
+      card.state !== undefined &&
+      (typeof card.state !== "object" ||
+        card.state === null ||
+        typeof card.state.snapshot !== "function" ||
+        typeof card.state.subscribe !== "function")
+    )
+      throw new Error(
+        "A sidebar card's state needs snapshot and subscribe functions",
+      );
     if (card.header === false && card.actions?.length)
       throw new Error("A sidebar card without a header has no header actions");
     this.cards.register(this.ctx, card);

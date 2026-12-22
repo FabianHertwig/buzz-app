@@ -1,0 +1,37 @@
+.statusBubble {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  z-index: 2;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--surface-panel);
+  box-shadow: var(--elevation-popover);
+  text-align: center;
+  overflow-wrap: anywhere;
+  margin-bottom: calc(-1 * var(--space-2));
+}
+.statusBubble::before,
+.statusBubble::after {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  background: var(--surface-panel);
+  pointer-events: none;
+}
+.statusBubble::before {
+  width: var(--space-4);
+  height: var(--space-4);
+  bottom: calc(-1 * var(--space-2));
+  left: max(var(--space-2), calc(50% - var(--space-6) - var(--space-6)));
+}
+.statusBubble::after {
+  width: var(--space-2);
+  height: var(--space-2);
+  bottom: calc(-1 * var(--space-5));
+  left: max(var(--space-5), calc(50% - var(--space-3) - var(--space-6)));
+}

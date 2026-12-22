@@ -54,6 +54,7 @@ import {
   type SyntheticEvent,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
+import { useRelayMutes } from "../../features/relay/useNeedsYou";
 import { readView, writeView } from "../../shared/view-state";
 import { Button } from "../../shared/design-system/ui/Button";
 import { NavigationSectionHeading } from "../../shared/design-system/ui/NavigationSection";
@@ -329,9 +330,10 @@ export function SoloWorkspaces({
   };
   const showsUnreadsFirst = useSidebarUnreadsFirst(scope);
   const notify = useToastNotification();
+  const relayMutes = useRelayMutes(session);
   const waiting = useWaitingChannels(
     session.unread,
-    snapshot.data?.muted,
+    relayMutes ?? snapshot.data?.muted,
     openChat,
   );
   const assigned = snapshot.data?.assignments ?? {};
@@ -369,16 +371,30 @@ export function SoloWorkspaces({
   const renamingProject = projects.find((project) =>
     project.rows.some((item) => item.id === renaming),
   )?.id;
-  const move = (id: string, projectId?: string) => {
+  const move = (id: string, projectId?: string) =>
+    place(id, () => preferences.assign(id, projectId));
+  const star = (id: string, starred: boolean) =>
+    place(
+      id,
+      () => preferences.setStar(id, starred),
+      // A favorite leaves Solo for the sidebar's Favorites row.
+      starred ? handoff?.muteRecovery.current?.focusPlacement : undefined,
+    );
+  const place = (
+    id: string,
+    operation: () => Promise<unknown>,
+    focusPlacement?: (id: string, saving: Promise<unknown>) => void,
+  ) => {
     const refusal = prepareSoloMove(session, id);
     if (refusal) {
       setProjectError(refusal);
       return;
     }
     setProjectError("");
-    const saving = preferences.assign(id, projectId);
+    const saving = operation();
     hold([id]);
-    setRowFocus(id);
+    if (focusPlacement) focusPlacement(id, saving);
+    else setRowFocus(id);
     void saving.catch(() => {
       // A rollback remounts the original row. Do not steal focus if the user moved on.
       if (
@@ -536,6 +552,7 @@ export function SoloWorkspaces({
     share: (id) => setSharing({ id, visit: currentVisit() }),
     convert: (id) => setConverting({ id, visit: currentVisit() }),
     move,
+    star,
     newWorkspace: (id) => setCreatingFor(chats.find((item) => item.id === id)),
     settings: (id) => {
       const item = chats.find((item) => item.id === id);
@@ -1197,6 +1214,7 @@ type ChatEntryActions = {
   share(id: string): void;
   convert(id: string): void;
   move(id: string, projectId?: string): void;
+  star(id: string, starred: boolean): void;
   newWorkspace(id: string): void;
   settings(id: string): void;
   rename(id: string): boolean;
@@ -1263,6 +1281,7 @@ const SoloChatEntry = memo(function SoloChatEntry({
               onShare={() => actions.current.share(id)}
               onConvert={() => actions.current.convert(id)}
               onMove={(projectId) => actions.current.move(id, projectId)}
+              onStar={(starred) => actions.current.star(id, starred)}
               onNewWorkspace={() => actions.current.newWorkspace(id)}
               onSettings={() => actions.current.settings(id)}
               onRename={rename && (() => void rename())}

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { useEffect, useState } from "react";
 import {
   act,
   cleanup,
@@ -28,6 +29,48 @@ const gate = vi.hoisted(() => {
   };
   return state;
 });
+
+let rememberedTab = "agents";
+function Tabbed({ navigation }: PageProps) {
+  const [tab, setTab] = useState(rememberedTab);
+  useEffect(() => {
+    const target = navigation?.target;
+    const params = target?.kind === "page" ? target.route?.params : undefined;
+    const requested =
+      params &&
+      typeof params === "object" &&
+      !Array.isArray(params) &&
+      "tab" in params &&
+      typeof params.tab === "string"
+        ? params.tab
+        : undefined;
+    if (requested) {
+      rememberedTab = requested;
+      setTab(requested);
+    }
+  }, [navigation]);
+  return (
+    <div>
+      <p>Visible tab: {tab}</p>
+      <button
+        type="button"
+        onClick={() => {
+          rememberedTab = "agents";
+          setTab("agents");
+        }}
+      >
+        Your agents
+      </button>
+    </div>
+  );
+}
+const tabRoute = {
+  version: 1,
+  validate: (params: unknown) =>
+    typeof params === "object" &&
+    params !== null &&
+    typeof (params as { tab?: unknown }).tab === "string",
+};
 
 function Params({ navigation }: PageProps) {
   const target = navigation?.target;
@@ -63,6 +106,21 @@ vi.mock("../bundled", () => ({
             primary: true,
             route: slugRoute,
             component: Params,
+          });
+        },
+      },
+    },
+    {
+      manifest: { id: "test.tabs", name: "Tabs", apiVersion: 1 },
+      module: {
+        inject: ["pages"],
+        apply(ctx: Context) {
+          ctx.pages.register({
+            id: "home",
+            title: "Tabs",
+            primary: true,
+            route: tabRoute,
+            component: Tabbed,
           });
         },
       },
@@ -296,4 +354,26 @@ it("keeps the not-available card for a bare section id, even when a plugin of th
     status: "failed",
     reason: "unavailable",
   });
+});
+
+it("does not replay a stale route tab when a plain plugin link remounts the same page", async () => {
+  rememberedTab = "agents";
+  const current = start({
+    version: 1,
+    kind: "plugin",
+    pluginId: "test.tabs",
+    params: { tab: "teams" },
+  });
+  expect(await screen.findByText("Visible tab: teams")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Your agents" }));
+  expect(screen.getByText("Visible tab: agents")).toBeVisible();
+
+  await act(async () => {
+    await current.navigation.open({
+      version: 1,
+      kind: "plugin",
+      pluginId: "test.tabs",
+    });
+  });
+  expect(await screen.findByText("Visible tab: agents")).toBeVisible();
 });

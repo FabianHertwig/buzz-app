@@ -469,7 +469,7 @@ it("the picker lists teams first, then your agents, and Enter picks the first ro
     await waitFor(() => expect(team).toBeEnabled());
     expect(rows()).toEqual(["team", ...h.people.map((p) => p.pubkey)]);
     await user.keyboard("{Enter}");
-    expect(selectTeam).toHaveBeenCalledExactlyOnceWith([h.agent]);
+    expect(selectTeam).toHaveBeenCalledExactlyOnceWith([h.agent], "Team");
   } finally {
     view.unmount();
     h.library.dispose();
@@ -595,7 +595,7 @@ it("the team picker disables a removed member until reopened", async () => {
     });
     expect(reopened).toBeEnabled();
     await user.click(reopened);
-    expect(selectTeam).toHaveBeenCalledWith([h.agent]);
+    expect(selectTeam).toHaveBeenCalledWith([h.agent], "Team");
   } finally {
     view.unmount();
     h.library.dispose();
@@ -658,7 +658,7 @@ it.each([false, true])(
       });
       expect(team).toBeEnabled();
       await user.click(team);
-      expect(selectTeam).toHaveBeenCalledWith([h.agent]);
+      expect(selectTeam).toHaveBeenCalledWith([h.agent], "Team");
     } finally {
       view.unmount();
       h.library.dispose();
@@ -1087,12 +1087,15 @@ it("offers a team created through Your teams in both mention choosers", async ()
     const choice = () =>
       completion(publish)?.items.find((item) => item.label === "ReviewCrew");
     await waitFor(() => expect(choice()?.canSelect?.("Enter")).toBe(true));
-    expect(choice()?.edit).toEqual({ mentions: h.people });
+    expect(choice()?.edit).toEqual({
+      mentions: h.people,
+      team: "ReviewCrew",
+    });
     await user.click(screen.getByRole("button", { name: "Mention a member" }));
     await user.click(
       await screen.findByRole("button", { name: /ReviewCrew.*Saved team/ }),
     );
-    expect(selectTeam).toHaveBeenCalledExactlyOnceWith(h.people);
+    expect(selectTeam).toHaveBeenCalledExactlyOnceWith(h.people, "ReviewCrew");
   } finally {
     view.unmount();
     h.library.dispose();
@@ -1146,7 +1149,10 @@ it.each(["loading", "error", "unavailable"] as const)(
       expect(choice()?.disabled).toContain("changed");
       view.rerender(content({ start: 0, end: 10, query: "Review Cr" }));
       await waitFor(() => expect(choice()?.canSelect?.("Enter")).toBe(true));
-      expect(choice()?.edit).toEqual({ mentions: h.people.slice(0, 1) });
+      expect(choice()?.edit).toEqual({
+        mentions: h.people.slice(0, 1),
+        team: "Review Crew",
+      });
       const renamed = choice();
       await act(() => h.service.saveTeam({ ...team, name: "Renamed Crew" }));
       expect(renamed?.canSelect?.("Enter")).toBe(false);
@@ -1309,7 +1315,11 @@ it.each([true, false])(
       await waitFor(() => expect(completion(publish)?.items.length).toBe(1));
       const choice = completion(publish).items[0];
       expect(choice?.canSelect?.("Enter")).toBe(canAdd);
-      if (canAdd) expect(choice?.edit).toEqual({ mentions: h.people });
+      if (canAdd)
+        expect(choice?.edit).toEqual({
+          mentions: h.people,
+          team: "ReviewCrew",
+        });
       else expect(choice?.disabled).toContain("unavailable");
     } finally {
       view.unmount();
@@ -1562,8 +1572,14 @@ it("projects confirmed synced teams through the real service without colliding w
     const choices = completion(publish).items;
     const synced = choices.find((item) => item.label === "Synced Crew");
     const legacy = choices.find((item) => item.label === "Legacy Crew");
-    expect(synced?.edit).toEqual({ mentions: h.people });
-    expect(legacy?.edit).toEqual({ mentions: [h.agent] });
+    expect(synced?.edit).toEqual({
+      mentions: h.people,
+      team: "Synced Crew",
+    });
+    expect(legacy?.edit).toEqual({
+      mentions: [h.agent],
+      team: "Legacy Crew",
+    });
     expect(synced?.id).not.toBe(legacy?.id);
     expect(synced?.canSelect?.("Enter")).toBe(true);
     expect(legacy?.canSelect?.("Enter")).toBe(true);

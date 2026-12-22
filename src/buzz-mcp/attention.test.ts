@@ -568,7 +568,7 @@ describe("the attention tools", () => {
       ).rejects.toThrow(/interval_secs or schedule, not both/);
     // An agent's tools take IANA names only; an offset or a miscased name,
     // which a local record may still hold, is refused.
-    for (const time_zone of ["+05:30", "australia/hobart"])
+    for (const time_zone of ["+05:30", "australia/hobart", "us/eastern"])
       await expect(
         call("watch_update", {
           id: "nudge",

@@ -1,4 +1,7 @@
-import { useChannelActivitySubscription } from "../../features/agents/use-channel-agent-activity";
+import {
+  useChannelActivitySnapshot,
+  useChannelActivitySubscription,
+} from "../../features/agents/use-channel-agent-activity";
 import { activityTranscript } from "../../features/agents/activity-transcript";
 import {
   useEndCueAgents,
@@ -18,6 +21,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type RefObject,
 } from "react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
@@ -85,7 +89,6 @@ import {
 import { remoteWorkDetail } from "../../features/agents/execution-location";
 
 const noSubscribe = () => () => {};
-const noSnapshot = () => undefined;
 export type ActivityAgents = WorkStopAgents;
 type ActivityProps = ComposerAccessoryProps & { agents?: ActivityAgents };
 const noWork: RequestWork[] = [];
@@ -221,6 +224,7 @@ function MessageActivity(props: MessageActivityProps) {
   const subscribe = useChannelActivitySubscription(
     session.agentActivity,
     channelId,
+    "requests",
   );
   const hasWork = useSyncExternalStore(subscribe, () => {
     if (!messageId) return false;
@@ -239,12 +243,7 @@ function MessageActivity(props: MessageActivityProps) {
     if (gone && messageId) onReleased?.(messageId);
   }, [gone, messageId, onReleased]);
   return mounted ? (
-    <MessageWork
-      {...props}
-      hasWork={hasWork}
-      subscribe={subscribe}
-      onIdle={release}
-    />
+    <MessageWork {...props} hasWork={hasWork} onIdle={release} />
   ) : null;
 }
 /** Unmounted once idle and its leave presentation ends, so no fiber of an
@@ -252,12 +251,11 @@ function MessageActivity(props: MessageActivityProps) {
 function MessageWork(
   props: MessageActivityProps & {
     hasWork: boolean;
-    subscribe: (listener: () => void) => () => void;
     onIdle: () => void;
   },
 ) {
   const { session, channelId, message, canOpen, stoppedAgent } = props;
-  const { hasWork, subscribe, onIdle, workingAgent } = props;
+  const { hasWork, onIdle, workingAgent } = props;
   const messageId = message?.id;
   const recorded = useRecordedActivityAgents(session, channelId, messageId);
   // An agent still working after a public message of its own shows below that
@@ -282,15 +280,48 @@ function MessageWork(
     hasWork && !!places?.size,
   );
   const following = props.followingAgents;
+  const snapshot = useChannelActivitySnapshot(
+    hasWork ? session.agentActivity : undefined,
+    channelId,
+  );
+  // In a flat conversation (DM or Solo), when another live request for the
+  // same agent is queued or active alongside this row, let the end-of-chat cue
+  // own the single live indicator once it shows the agent.
+  const sharedFlat = useMemo(() => {
+    if (conversation || !messageId || !snapshot) return undefined;
+    const agents = new Set<string>();
+    for (const row of snapshot.local ?? [])
+      if (
+        row.channelId === channelId &&
+        row.sourceRootId === null &&
+        row.messageId !== messageId &&
+        (row.state === "working" || row.state === "waiting")
+      )
+        agents.add(row.agent);
+    for (const turn of snapshot.turns)
+      if (
+        turn.state === "working" &&
+        !turn.ambiguous &&
+        turn.channelId === channelId &&
+        turn.flat &&
+        !turn.threadRootId &&
+        (turn.requests?.some(
+          (request) =>
+            request.threadRootId === request.messageId &&
+            request.messageId !== messageId,
+        ) ||
+          (!turn.requests?.length &&
+            !!turn.pendingTrigger &&
+            turn.pendingTrigger !== messageId))
+      )
+        agents.add(turn.agent);
+    return agents.size ? agents : undefined;
+  }, [conversation, messageId, snapshot, channelId]);
   const cued = useEndCueAgents(
     session,
     channelId,
     conversation,
-    hasWork && !!following?.length,
-  );
-  const snapshot = useSyncExternalStore(
-    hasWork ? subscribe : noSubscribe,
-    hasWork ? () => session.agentActivity.snapshot(channelId) : noSnapshot,
+    hasWork && (!!following?.length || !!sharedFlat?.size),
   );
   const work = useMemo(
     () =>
@@ -419,9 +450,10 @@ function MessageWork(
         !props.released &&
         !handed.includes(entry) &&
         !(
-          entry.state === "working" &&
-          following?.includes(entry.agent) &&
-          cued.has(entry.agent)
+          cued.has(entry.agent) &&
+          ((entry.state === "working" && following?.includes(entry.agent)) ||
+            ((entry.state === "working" || entry.state === "waiting") &&
+              sharedFlat?.has(entry.agent)))
         ),
     )
     .map((entry) => {
@@ -591,6 +623,7 @@ function MessageWork(
           compact={compact}
           interactive={shown.length > 0}
           onRetried={focusAfterRetry}
+          section={section}
         />
       </AgentResponsePreview>
     </section>
@@ -642,12 +675,15 @@ function ActivityBubble({
   compact = false,
   onRetried,
   agents,
+  section,
   ...props
 }: ActivityProps & {
   entries: Entry[];
   interactive: boolean;
   compact?: boolean;
   onRetried: () => void;
+  /** The work's row, which goes inert with this bubble when work ends. */
+  section: RefObject<HTMLElement | null>;
 }) {
   const [expanded, setExpanded] = useState(false);
   useLayoutEffect(() => {
@@ -802,23 +838,30 @@ function ActivityBubble({
     if (interactive) return;
     const source = popup.current;
     const button = controlsRoot.current ?? trigger.current;
+    // A row of its own also has its agent's portraits and name line, which
+    // go inert with the bubble: work under a reply's branch summary never
+    // rejoins that reply, so no group takes their focus.
+    const row = section.current;
     const document = (source ?? button)?.ownerDocument;
     const active = document?.activeElement;
+    const owns = (node: Node) =>
+      !!(
+        button?.contains(node) ||
+        row?.contains(node) ||
+        source?.contains(node)
+      );
     setExpanded(false);
-    if (active && (button?.contains(active) || source?.contains(active))) {
+    if (active && owns(active)) {
       // Commit closure before handing off: its overlay currently hides the
       // host's target. DOM observers release that target at this checkpoint.
       // Keep the retired nodes so unmount does not erase focus ownership.
       queueMicrotask(() => {
         const current = document?.activeElement;
-        if (
-          current === document?.body ||
-          (current && (button?.contains(current) || source?.contains(current)))
-        )
+        if (current === document?.body || (current && owns(current)))
           props.onFocusedRemoval?.();
       });
     }
-  }, [interactive, props.onFocusedRemoval]);
+  }, [interactive, props.onFocusedRemoval, section]);
   const working = entries.some((entry) => entry.working);
   // Local work breathes until its first step ("Starting"), like the sidebar and thread.
   const starting = (entry: Entry) =>
@@ -1179,6 +1222,7 @@ export function ActivityTypingReplacement(props: ComposerAccessoryProps) {
   const subscribe = useChannelActivitySubscription(
     props.session.agentActivity,
     props.channelId,
+    "requests",
   );
   const agents = useSyncExternalStore(subscribe, () => replacedAgents(props));
   return (

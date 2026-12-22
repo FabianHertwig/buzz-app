@@ -4,13 +4,17 @@ import {
   HELD_RETRY_REFUSED,
   PublishNotSent,
   PublishRejected,
+  authRefusal,
   createOutbox,
+  isRelayRefusal,
+  relayRefusal,
   type OutboxStorage,
   type OutgoingEvent,
 } from "./outbox";
 import type { EventTemplate } from "nostr-tools";
 import type { RelayEvent } from "./events";
 import { byteSize } from "./budget";
+import { formatItemTimestamp } from "../../shared/datetime";
 import { LIVE_CANVAS_BYTES } from "../channel-templates/canvas-limits.ts";
 import {
   bounds,
@@ -33,7 +37,11 @@ function memoryStorage(): OutboxStorage {
   };
 }
 const owners: ReturnType<typeof createRelaySession>[] = [];
-function setup(storage = memoryStorage(), timeoutMs = 10000) {
+function setup(
+  storage = memoryStorage(),
+  timeoutMs = 10000,
+  backgroundReads?: number,
+) {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
   const query = vi.spyOn(wire.transport, "query");
   const signatures: {
@@ -57,7 +65,11 @@ function setup(storage = memoryStorage(), timeoutMs = 10000) {
   );
   const owner = createRelaySession(
     { ...wire.transport, writer: { sign, publish } },
-    { outboxStorage: storage, deliveryTimeoutMs: timeoutMs },
+    {
+      outboxStorage: storage,
+      deliveryTimeoutMs: timeoutMs,
+      ...(backgroundReads ? { backgroundReads } : {}),
+    },
   );
   owners.push(owner);
   const outbox = owner.session.outbox;
@@ -446,14 +458,19 @@ it.each([40010, 40011])(
     expect(setup(storage).outbox.snapshot()).toEqual([]);
   },
 );
-it("never publishes when durable storage fails and reports that failure on the shared event", async () => {
+it("rejects the held receipt when local storage fails and never publishes the event", async () => {
   const h = setup({
     load: () => [],
     save: () => {
       throw new Error("disk full");
     },
   });
-  const id = h.send();
+  assert.exists(h.outbox.sendHeldWithReceipt);
+  const { id, persisted } = h.outbox.sendHeldWithReceipt(
+    { kind: 9, content: "held", tags: [["h", "c"]] },
+    () => Promise.resolve(),
+  );
+  await expect(persisted).rejects.toThrow("disk full");
   await flush();
   expect(h.outbox.snapshot()[0]).toMatchObject({
     event: { id },
@@ -462,6 +479,28 @@ it("never publishes when durable storage fails and reports that failure on the s
   });
   expect(h.publish).not.toHaveBeenCalled();
   expect(h.sign).not.toHaveBeenCalled();
+});
+it("reports a send as unsaved while its save is pending or failed, until a later save writes it", async () => {
+  let full = true;
+  const h = setup({
+    load: () => [],
+    save: () => {
+      if (full) throw new Error("disk full");
+    },
+  });
+  const failed = h.send();
+  expect(h.outbox.unsaved?.()).toBe(true);
+  await flush();
+  expect(h.outbox.snapshot()[0]).toMatchObject({
+    event: { id: failed },
+    delivery: "failed",
+  });
+  expect(h.outbox.unsaved?.()).toBe(true);
+  // Each save writes every visible record, so the next one saves both.
+  full = false;
+  h.send();
+  await flush();
+  expect(h.outbox.unsaved?.()).toBe(false);
 });
 it("two identical sends in the same second are separate events", () => {
   const h = setup();
@@ -508,7 +547,7 @@ it("times out a non-cooperating publisher as unknown, then reconciles a relay ob
 });
 it("confirms an accepted send ahead of held author enrichment, but retries in background", async () => {
   vi.useFakeTimers();
-  const h = setup();
+  const h = setup(undefined, undefined, 1);
   const id = h.send();
   await vi.advanceTimersByTimeAsync(0);
   const signature = h.signatures.shift();
@@ -1882,6 +1921,44 @@ function heldSend(
   assert.exists(h.outbox.sendHeld);
   return h.outbox.sendHeld({ kind: 9, content, tags: [["h", "c"]] }, hold);
 }
+it("resolves a held receipt on local journal commit with every relay delivery slot occupied", async () => {
+  const storage = memoryStorage();
+  let commit: (() => void) | undefined;
+  const h = setup({
+    ...storage,
+    async save(records) {
+      if (records.some(({ held }) => held)) {
+        await new Promise<void>((resolve) => {
+          commit = resolve;
+        });
+      }
+      await storage.save(records);
+    },
+  });
+  await h.open();
+  const others = [h.send("one"), h.send("two"), h.send("three")];
+  for (const _ of others) await h.signNext();
+  expect(h.publications.map(({ event }) => event.id)).toEqual(others);
+
+  assert.exists(h.outbox.sendHeldWithReceipt);
+  const hold = vi.fn(() => new Promise<void>(() => {}));
+  const { id, persisted } = h.outbox.sendHeldWithReceipt(
+    { kind: 9, content: "held", tags: [["h", "c"]] },
+    hold,
+  );
+  const settled = vi.fn();
+  void persisted.then(settled, settled);
+  await flush();
+  assert.exists(commit);
+  expect(settled).not.toHaveBeenCalled();
+
+  commit();
+  await persisted;
+  const saved = (await storage.load()).find(({ event }) => event.id === id);
+  expect(saved?.held).toBe(true);
+  expect(hold).not.toHaveBeenCalled();
+  expect(h.publications.map(({ event }) => event.id)).toEqual(others);
+});
 it("publishes a held send only after its hold, without delaying other sends", async () => {
   const h = setup();
   await h.open();
@@ -1953,11 +2030,17 @@ it("fails a send whose hold never settles at its delivery deadline", async () =>
   });
   expect(h.publish).not.toHaveBeenCalled();
 });
-async function restoredHeld() {
+async function restoredHeld(waits: boolean) {
   const storage = memoryStorage();
   const first = setup(storage);
   await first.open();
-  const id = heldSend(first, () => Promise.reject(new Error("Not ready")));
+  const send = waits
+    ? first.outbox.sendHeldWaitingWithReceipt
+    : first.outbox.sendHeldWithReceipt;
+  assert.exists(send);
+  const { id } = send({ kind: 9, content: "held", tags: [["h", "c"]] }, () =>
+    Promise.reject(new Error("Not ready")),
+  );
   await first.signNext();
   await flush();
   expect(first.outbox.snapshot()[0]?.delivery).toBe("failed");
@@ -1970,32 +2053,57 @@ async function restoredHeld() {
   });
   return { id, second };
 }
-it("refuses a plain retry of a held entry restored after reload", async () => {
-  const { id, second } = await restoredHeld();
-  expect(() => second.outbox.retry(id)).toThrow(HELD_RETRY_REFUSED);
-  await flush();
-  expect(second.outbox.snapshot()[0]?.delivery).toBe("failed");
-  expect(second.sign).not.toHaveBeenCalled();
-  expect(second.publish).not.toHaveBeenCalled();
-});
-it("publishes a restored held entry only after the hold its retry passes", async () => {
-  const { id, second } = await restoredHeld();
+it.each([false, true])(
+  "restored held send (waits: %s) needs a new hold on retry",
+  async (waits) => {
+    const { id, second } = await restoredHeld(waits);
+    expect(() => second.outbox.retry(id)).toThrow(HELD_RETRY_REFUSED);
+    await flush();
+    expect(second.outbox.snapshot()[0]?.delivery).toBe("failed");
+    expect(second.sign).not.toHaveBeenCalled();
+    expect(second.publish).not.toHaveBeenCalled();
+
+    let release = () => {};
+    const hold = vi.fn(
+      (_id: string) =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    second.outbox.retry(id, undefined, hold);
+    await flush();
+    expect(hold).toHaveBeenCalledExactlyOnceWith(id);
+    expect(second.publish).not.toHaveBeenCalled();
+    release();
+    await flush();
+    // The retry reuses the saved signed event.
+    expect(second.sign).not.toHaveBeenCalled();
+    expect(second.publications.map(({ event }) => event.id)).toEqual([id]);
+  },
+);
+it("can dismiss a waiting send while its hold is pending", async () => {
+  const storage = memoryStorage();
+  const h = setup(storage);
+  await h.open();
+  assert.exists(h.outbox.sendHeldWaitingWithReceipt);
   let release = () => {};
-  const hold = vi.fn(
-    (_id: string) =>
-      new Promise<void>((resolve) => {
-        release = resolve;
-      }),
+  const hold = () =>
+    new Promise<void>((resolve) => {
+      release = resolve;
+    });
+  const recovery = { key: "report:1", value: "saved" };
+  const { id, persisted } = h.outbox.sendHeldWaitingWithReceipt(
+    { kind: 9, content: "Report ready", tags: [["h", "c"]] },
+    hold,
+    recovery,
   );
-  second.outbox.retry(id, undefined, hold);
-  await flush();
-  expect(hold).toHaveBeenCalledExactlyOnceWith(id);
-  expect(second.publish).not.toHaveBeenCalled();
+  await persisted;
+  await h.signNext();
+  await h.outbox.dismiss(id, recovery);
   release();
   await flush();
-  // The retry reuses the saved signed event.
-  expect(second.sign).not.toHaveBeenCalled();
-  expect(second.publications.map(({ event }) => event.id)).toEqual([id]);
+  expect(h.publish).not.toHaveBeenCalled();
+  expect(await storage.load()).toEqual([]);
 });
 it("restores an entry saved before held sends existed and retries it as before", async () => {
   const event = signed(viewer, {
@@ -2014,3 +2122,94 @@ it("restores an entry saved before held sends existed and retries it as before",
   await flush();
   expect(h.publications.map(({ event }) => event.id)).toEqual([event.id]);
 });
+
+it.each([
+  [
+    "the relay's own words",
+    true,
+    new PublishRejected("Bad tag", "invalid: bad tag"),
+  ],
+  // The reason's prefix decides, whatever the transport made of the message.
+  [
+    "a kept prefix",
+    false,
+    new PublishRejected("Sign in", "auth-required: sign in"),
+  ],
+  [
+    "a prefixed message",
+    true,
+    new PublishRejected("invalid: bad tag", "invalid: bad tag"),
+  ],
+  [
+    "no relay reason",
+    false,
+    new PublishRejected("Relay rejected the message (403)"),
+  ],
+  [
+    "a write that was not sent",
+    false,
+    new PublishNotSent("Bad tag", "invalid: bad tag"),
+  ],
+])("%s is a relay refusal: %s", (_, refused, error) => {
+  expect(isRelayRefusal(error)).toBe(refused);
+  expect(relayRefusal(error)).toBe(refused ? error.message : undefined);
+});
+it("shows a timeout refusal's expiry as a local date and time", () => {
+  vi.useFakeTimers();
+  // At :10 past the hour, the local clock is nowhere near midnight in any zone,
+  // so a minute later is still today and reads as a bare clock time.
+  const now = Date.UTC(2026, 10, 7, 12, 10);
+  vi.setSystemTime(now);
+  const until = now / 1000 + 60;
+  const refusal = (reason: string) =>
+    relayRefusal(
+      new PublishRejected(
+        reason.replace(/^\w+(?:-\w+)?:\s*(.)/, (_, c: string) =>
+          c.toUpperCase(),
+        ),
+        reason,
+      ),
+    );
+  const shown = refusal(`restricted: you are timed out until ${until}`);
+  expect(shown).toMatch(/^You are timed out until \d{1,2}:\d{2}(?: [AP]M)?$/);
+  expect(shown).toBe(
+    `You are timed out until ${formatItemTimestamp(until, { withTime: true })}`,
+  );
+  // Only the relay's exact form is a timeout; other text is shown as sent.
+  expect(refusal("restricted: you are timed out until soon")).toBe(
+    "You are timed out until soon",
+  );
+  expect(refusal(`restricted: timed out until ${until}`)).toBe(
+    `Timed out until ${until}`,
+  );
+  expect(refusal(`blocked: you are timed out until ${until}`)).toBe(
+    `You are timed out until ${until}`,
+  );
+});
+it.each([
+  [
+    "a refused sign-in",
+    new PublishRejected("auth-required: sign in", "auth-required: sign in"),
+    "Sign in",
+  ],
+  [
+    "a sign-in refusal without words",
+    new PublishRejected("auth-required: ", "auth-required: "),
+    undefined,
+  ],
+  [
+    "another relay refusal",
+    new PublishRejected("Bad tag", "invalid: bad tag"),
+    undefined,
+  ],
+  [
+    "a write that was not sent",
+    new PublishNotSent("auth-required: sign in", "auth-required: sign in"),
+    undefined,
+  ],
+])(
+  "shows the relay's sign-in words only for its sign-in refusal: %s",
+  (_, error, words) => {
+    expect(authRefusal(error)).toBe(words);
+  },
+);

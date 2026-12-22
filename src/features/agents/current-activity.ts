@@ -4,6 +4,7 @@ import {
   localWorkMatchesThread,
   localWorkRoot,
 } from "./local-activity";
+import { ownsIndicator } from "./request-activity";
 import type { RelaySession } from "../relay/session";
 import type { TypingEntry } from "../relay/typing";
 import {
@@ -226,4 +227,53 @@ export function workingRequests(
           : includeThreads || !turn.threadRootId),
     )
     .map((turn) => [...(turn.triggeringEventIds ?? [])]);
+}
+
+/** A turn with no known triggers still needs the conversation's cue. */
+export function workingIndicators(...args: Parameters<typeof workingRequests>) {
+  const [snapshot, agent, channelId] = args;
+  if (!snapshot) return [];
+  return workingRequests(...args).flatMap((ids) => {
+    const visible = ids.filter((id) =>
+      ownsIndicator(snapshot, channelId, agent, id),
+    );
+    return ids.length && !visible.length ? [] : [visible];
+  });
+}
+
+/** Live unpresented remote turn IDs covered by a conversation's remote Stop,
+ * before indicator deduplication, so inline Stop moves focus whenever the set
+ * of turns Stop can interrupt changes. */
+export function remoteStopTurnsKey(
+  snapshot: Snapshot | undefined,
+  agent: string,
+  channelId: string,
+  threadRootId?: string,
+  presentedRequests?: ReadonlySet<string>,
+): string {
+  if (snapshot?.status !== "listening") return "";
+  if (
+    (snapshot.local ?? []).some(
+      (row) =>
+        row.agent === agent &&
+        row.channelId === channelId &&
+        (!threadRootId || localWorkMatchesThread(row, threadRootId)),
+    )
+  )
+    return "";
+  return snapshot.turns
+    .filter((turn) => {
+      if (
+        turn.agent !== agent ||
+        turn.state !== "working" ||
+        turn.channelId !== channelId ||
+        (threadRootId ? turn.threadRootId !== threadRootId : false)
+      )
+        return false;
+      const ids = turn.triggeringEventIds ?? [];
+      return !ids.some((id) => presentedRequests?.has(`${agent}\n${id}`));
+    })
+    .map((turn) => turn.turnId)
+    .sort()
+    .join("\n");
 }

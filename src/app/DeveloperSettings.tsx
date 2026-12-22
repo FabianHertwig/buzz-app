@@ -2,6 +2,10 @@ import styles from "./DeveloperSettings.module.css";
 import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
 import { Header, InlineHeader } from "../shared/design-system/ui/Header";
 import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
+import { Button } from "../shared/design-system/ui/Button";
+import { writeClipboardText } from "../shared/clipboard";
+import { CopyLabel, useCopyFeedback } from "../shared/CopyFeedback";
+import { freezeArray } from "../shared/freeze-array";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Select } from "../shared/design-system/ui/Select";
 import {
@@ -20,6 +24,188 @@ import {
   subscribeImportScenario,
   type ImportScenario,
 } from "../features/developer/agent-import-scenario";
+import {
+  activityV1BuildMode,
+  activityV1Mode,
+  setActivityV1ModeOverride,
+  subscribeActivityV1Mode,
+  type ActivityV1Mode,
+} from "../features/relay/activity-flag";
+import {
+  formatShadowReportForCopy,
+  SHADOW_MISMATCH_KINDS,
+  type ShadowDiagnosticMismatch,
+  type ShadowReportRegistry,
+} from "../features/relay/activity-shadow";
+
+const UNREAD_MODES: readonly ActivityV1Mode[] = ["off", "shadow", "on"];
+
+const EMPTY_RECENT: readonly ShadowDiagnosticMismatch[] = freezeArray([]);
+const noopSubscribe = () => () => {};
+
+/** "other-device-read" -> "Other device read". */
+const titleCase = (value: string) => {
+  const words = value.replaceAll("-", " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+};
+
+function Metrics({
+  items,
+}: {
+  items: readonly (readonly [label: string, value: string | number])[];
+}) {
+  return (
+    <dl className={styles.metrics}>
+      {items.map(([label, value]) => (
+        <div key={label}>
+          <dt className="text-body-sm text-muted">{label}</dt>
+          <dd className="m-0 text-heading tabular-nums">
+            {typeof value === "number"
+              ? Number.isFinite(value)
+                ? value.toLocaleString()
+                : "–"
+              : value}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function UnreadSourceSection({
+  shadowReports,
+}: {
+  shadowReports?: ShadowReportRegistry | undefined;
+}) {
+  const buildMode = activityV1BuildMode();
+  const buildAllowsOverride = buildMode !== "off";
+  const mode = useSyncExternalStore(subscribeActivityV1Mode, activityV1Mode);
+  const subscribe = shadowReports?.subscribe ?? noopSubscribe;
+  const report = useSyncExternalStore(subscribe, () =>
+    shadowReports?.snapshot(),
+  );
+  const recent = useSyncExternalStore(
+    subscribe,
+    () => shadowReports?.recentMismatches() ?? EMPTY_RECENT,
+  );
+  const copy = useCopyFeedback({ reportsRefusal: true });
+  const { health } = report ?? {};
+
+  return (
+    <section aria-labelledby="unread-source-title" className="space-y-2">
+      <InlineHeader
+        id="unread-source-title"
+        title="Unread source"
+        subtitle="Relay /buzz/v1 unread shadow comparison and mode override."
+      />
+      <SettingsGroup layout="form">
+        <PreferenceRow
+          title="Mode"
+          subtitle={
+            buildAllowsOverride
+              ? `Build default: ${buildMode}. Applies on reload or new session. Switching off and back on leaves the relay behind, since one-time carryover has already run.`
+              : "Locked to Off in this build."
+          }
+          trailing={
+            <Select
+              label="Unread source mode"
+              variant="compact"
+              value={mode}
+              disabled={!buildAllowsOverride}
+              onValueChange={(value) => {
+                const next = UNREAD_MODES.find((item) => item === value);
+                if (next) setActivityV1ModeOverride(next);
+              }}
+              groups={[
+                {
+                  label: "",
+                  options: UNREAD_MODES.map((value) => ({
+                    value,
+                    label: titleCase(value),
+                  })),
+                },
+              ]}
+            />
+          }
+        />
+        {report && health ? (
+          <Metrics
+            items={[
+              ["Relay", report.relay],
+              ["Carryover", report.carryover],
+              ["Writes applied", health.writes.applied],
+              ["Writes held", health.writes.held],
+              [
+                "Settle p50 / p95",
+                health.settleMs.count > 0
+                  ? `${Math.round(health.settleMs.p50)} / ${Math.round(health.settleMs.p95)} ms`
+                  : "–",
+              ],
+              ...SHADOW_MISMATCH_KINDS.map(
+                (kind) => [titleCase(kind), report.kinds[kind]] as const,
+              ),
+            ]}
+          />
+        ) : (
+          <p className="m-0 text-body-sm text-muted">
+            No active shadow report for this session.
+          </p>
+        )}
+        <div className={styles.actions}>
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label="Copy report"
+            disabled={copy.pending}
+            focusableWhenDisabled
+            onClick={() =>
+              void copy.copy(() =>
+                writeClipboardText(formatShadowReportForCopy(report, recent)),
+              )
+            }
+          >
+            <CopyLabel
+              label="Copy report"
+              copied={copy.copied}
+              failed={copy.failed}
+            />
+          </Button>
+          {copy.status}
+        </div>
+        {recent.length > 0 && (
+          <div className={styles.history}>
+            <table>
+              <thead>
+                <tr>
+                  <th>Conversation</th>
+                  <th>Scope</th>
+                  <th>Direction</th>
+                  <th>Kind</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recent.map((entry) => (
+                  <tr
+                    key={`${entry.at}-${entry.scope}-${entry.direction}-${entry.kind}-${entry.channelId ?? ""}-${entry.rootId ?? ""}`}
+                  >
+                    <td className="text-body-sm">
+                      {entry.name ?? entry.scope}
+                    </td>
+                    <td className="text-body-sm text-muted">{entry.scope}</td>
+                    <td className="text-body-sm text-muted">
+                      {entry.direction}
+                    </td>
+                    <td className="text-body-sm">{titleCase(entry.kind)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </SettingsGroup>
+    </section>
+  );
+}
 
 const IMPORT_SCENARIOS: readonly { value: ImportScenario; label: string }[] = [
   { value: "off", label: "Real data" },
@@ -50,7 +236,11 @@ async function fetchStats(): Promise<BrokerStats | undefined> {
   }
 }
 
-export function DeveloperSettings() {
+export function DeveloperSettings({
+  shadowReports,
+}: {
+  shadowReports?: ShadowReportRegistry | undefined;
+} = {}) {
   const level = useSyncExternalStore(subscribeLogLevel, logLevel);
   const scenario = useSyncExternalStore(
     subscribeImportScenario,
@@ -122,23 +312,14 @@ export function DeveloperSettings() {
             />
             <SettingsGroup layout="form">
               {stats ? (
-                <dl className={styles.metrics}>
-                  {(
-                    [
-                      ["Queries", stats.queries],
-                      ["Errors", stats.errors],
-                      ["Media", stats.media],
-                      ["Connections", stats.connects],
-                    ] as const
-                  ).map(([label, value]) => (
-                    <div key={label}>
-                      <dt className="text-body-sm text-muted">{label}</dt>
-                      <dd className="m-0 text-heading tabular-nums">
-                        {Number.isFinite(value) ? value.toLocaleString() : "–"}
-                      </dd>
-                    </div>
-                  ))}
-                </dl>
+                <Metrics
+                  items={[
+                    ["Queries", stats.queries],
+                    ["Errors", stats.errors],
+                    ["Media", stats.media],
+                    ["Connections", stats.connects],
+                  ]}
+                />
               ) : (
                 <p role="status" className="m-0 text-body-sm text-muted">
                   Broker stats aren’t available. Start the development relay
@@ -167,7 +348,7 @@ export function DeveloperSettings() {
                       label: "",
                       options: Object.keys(LOG_LEVELS).map((value) => ({
                         value,
-                        label: value.charAt(0).toUpperCase() + value.slice(1),
+                        label: titleCase(value),
                       })),
                     },
                   ]}
@@ -186,6 +367,7 @@ export function DeveloperSettings() {
             )}
           </SettingsGroup>
         </div>
+        <UnreadSourceSection shadowReports={shadowReports} />
         <div className="space-y-2">
           <InlineHeader
             title="Agent import"

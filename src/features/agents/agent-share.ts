@@ -2,7 +2,7 @@
 // exports as a buzz-agent-snapshot v1 file, the format block/buzz writes. Both
 // are built from an explicit allowlist: no key, workspace, environment or
 // memory crosses this boundary.
-import { avatarSource } from "../../shared/avatar-source";
+import { animatedAvatar, avatarSource } from "../../shared/avatar-source";
 import { cleanPng, pngChunks } from "../messages/image-metadata";
 import { newer, type EventData } from "../relay/events";
 import type { RelaySession } from "../relay/session";
@@ -11,9 +11,18 @@ import { delivered } from "./relay-removal";
 import { sharedModel, sharedRoute } from "./synced-route";
 import type { Agent, RegisteredAgentType } from "./service";
 import type { SharedAgent } from "./shared-agents";
+import {
+  importedAttention,
+  type ImportedAttention,
+  type SnapshotAttention,
+} from "./snapshot-attention";
 
 /** A shared agent apart from who shared it. */
 export type SharedDefinition = Omit<SharedAgent, "id" | "owner">;
+/** A snapshot file's agent: what a share carries, and the attention only a
+ * file can. */
+export type SnapshotDefinition = SharedDefinition &
+  Readonly<{ attention?: ImportedAttention }>;
 
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 export const MAX_PNG_BYTES = 10 * 1024 * 1024;
@@ -121,9 +130,13 @@ export function shareable(
   const instructions = type.carry?.(agent.config).instructions ?? "";
   checkText(agent.name, instructions);
   // A query or fragment can carry a token, so such a picture stays behind
-  // whole, as in earlier Buzz, rather than cut into a broken URL.
+  // whole, as in earlier Buzz, rather than cut into a broken URL, except an
+  // animated-avatar descriptor, which names only two media blobs of one relay.
   const source = https(agent.picture);
-  const picture = source && !/[?#]/.test(source) ? source : undefined;
+  const picture =
+    source && (!/[?#]/.test(source) || animatedAvatar(source))
+      ? source
+      : undefined;
   const definition = {
     name: agent.name,
     ...(picture && { picture }),
@@ -244,8 +257,12 @@ export async function unshare(
     throw new Error("Its catalog share is still listed. Try again.");
 }
 
-/** A buzz-agent-snapshot v1 `.agent.json` without memory. */
-export function snapshotJson(definition: SharedDefinition): string {
+/** A buzz-agent-snapshot v1 `.agent.json` without memory, with `attention`
+ * when given. */
+export function snapshotJson(
+  definition: SharedDefinition,
+  attention?: SnapshotAttention,
+): string {
   const { name, picture, instructions, runtime, provider } = definition;
   const { model, route } = sharedRoute(definition.model);
   return JSON.stringify(
@@ -262,6 +279,7 @@ export function snapshotJson(definition: SharedDefinition): string {
       },
       profile: { displayName: name, ...(picture && { avatarUrl: picture }) },
       memory: { level: "none", entries: [] },
+      ...(attention && { attention }),
     },
     null,
     2,
@@ -332,7 +350,7 @@ function pngManifest(bytes: Uint8Array): Uint8Array {
 /** Reads an `.agent.json` or `.agent.png` snapshot, refusing an oversized one
  * before reading it in. What a Buzz agent has no place for, such as memory or
  * an inline avatar, stays behind. */
-export async function readSnapshot(file: Blob): Promise<SharedDefinition> {
+export async function readSnapshot(file: Blob): Promise<SnapshotDefinition> {
   const head = new Uint8Array(await file.slice(0, PNG.length).arrayBuffer());
   const png = PNG.every((byte, i) => head[i] === byte);
   if (file.size > (png ? MAX_PNG_BYTES : MAX_JSON_BYTES))
@@ -357,6 +375,7 @@ export async function readSnapshot(file: Blob): Promise<SharedDefinition> {
   const instructions =
     typeof definition.systemPrompt === "string" ? definition.systemPrompt : "";
   checkText(name, instructions);
+  const attention = importedAttention(snapshot.attention);
   return {
     name,
     ...(picture && { picture }),
@@ -364,5 +383,6 @@ export async function readSnapshot(file: Blob): Promise<SharedDefinition> {
     ...(runtime && { runtime }),
     ...(provider && { provider }),
     instructions,
+    ...(attention && { attention }),
   };
 }

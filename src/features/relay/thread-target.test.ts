@@ -10,6 +10,7 @@ import {
   keypair,
   message,
   roster,
+  type Scripted,
   scriptedTransport,
   signed,
   threadWindowAnswer,
@@ -135,7 +136,7 @@ it("retains the selected reply beyond traversal limits without using it as a cur
 
 it("admits passive label lookups in the background, so an opened thread's read starts at once", async () => {
   const h = setup();
-  const linked = [1, 2, 3].map((n) =>
+  const linked = [1, 2, 3, 4, 5].map((n) =>
     message(alice, "a", `Linked ${n}`, n + 1),
   );
   const labels = linked.map((target) =>
@@ -144,13 +145,12 @@ it("admits passive label lookups in the background, so an opened thread's read s
   const held = labels.map((label) => label.refresh());
   await flush();
   const ids = () => h.pending.map((wire) => wire.filters[0]?.ids);
-  // Background reads run one at a time; the other two wait their turn.
-  expect(ids()).toEqual([[linked[0]?.id]]);
-  expect(labels.map((label) => label.snapshot().status)).toEqual([
-    "loading",
-    "loading",
-    "loading",
-  ]);
+  // Background reads run four at a time; the labels' other reads wait.
+  const sent = ids();
+  expect(sent).toHaveLength(4);
+  expect(labels.every((label) => label.snapshot().status === "loading")).toBe(
+    true,
+  );
   // The opened thread's reads are never queued behind the held label reads.
   const take = (match: (filter: ReadFilter) => boolean) => {
     const at = h.pending.findIndex(({ filters: [filter] }) =>
@@ -163,7 +163,7 @@ it("admits passive label lookups in the background, so an opened thread's read s
   const opened = h.view.refresh();
   await flush();
   // The overlay read starts with the target read.
-  expect(ids()).toEqual([[linked[0]?.id], [reply.id], undefined]);
+  expect(ids()).toEqual([...sent, [reply.id], undefined]);
   take((filter) => filter.ids?.[0] === reply.id).respond([reply]);
   await flush();
   take((filter) => filter["#e"]?.[0] === reply.id).respond([]);
@@ -178,7 +178,7 @@ it("admits passive label lookups in the background, so an opened thread's read s
     targetStatus: "ready",
     target: { id: reply.id },
   });
-  expect(ids()).toEqual([[linked[0]?.id]]);
+  expect(ids()).toEqual(sent);
   for (const label of labels) label.dispose();
   await Promise.all(held);
 });
@@ -368,15 +368,109 @@ it.each([
   },
 );
 
+it("never verifies a root deleted while a preview lookup was in flight", async () => {
+  const h = setup(root.id);
+  void h.view.refresh();
+  const preview = h.next();
+  expect(preview.filters[0]?.ids).toEqual([root.id]);
+  h.next().respond([]); // Preview overlays.
+  h.traffic.receive([aux(5, root)]);
+
+  const thread = h.session.thread("a", root.id, { reading: true });
+  let verified = false;
+  thread.subscribe(() => {
+    verified ||= !!thread.snapshot().rootVerified;
+  });
+  const loading = thread.refresh();
+  h.view.dispose();
+  preview.respond([root]);
+  // Only the older request could have returned the original.
+  const read = await h.sent();
+  if (read.filters[0]?.thread_window) read.fail(new Error("offline"));
+  else read.respond([]);
+  await loading;
+  expect(verified).toBe(false);
+  expect(thread.snapshot()).toMatchObject({ missing: true, root: undefined });
+});
+
+it.each(["missing", "error"])(
+  "never shows a root deleted during discovery when the recheck returns %s",
+  async (outcome) => {
+    const h = setup(root.id);
+    h.view.dispose();
+    const thread = h.session.thread("a", root.id, { reading: true });
+    let exposed = false;
+    thread.subscribe(() => {
+      const snapshot = thread.snapshot();
+      exposed ||= !!snapshot.root || !!snapshot.rootVerified;
+    });
+    const loading = thread.refresh();
+    const lookup = await h.sent();
+    expect(lookup.filters[0]?.ids).toEqual([root.id]);
+    expect(lookup.filters[0]?.consistency).toBeUndefined();
+    h.traffic.receive([aux(5, root)]);
+    lookup.respond([root]);
+    const recheck = await h.sent();
+    h.traffic.established("a");
+    const answer = async (read: Scripted) => {
+      expect(read.filters[0]?.ids).toEqual([root.id]);
+      // A lagging replica still serves the original after the live deletion.
+      if (read.filters[0]?.consistency !== "strong") read.respond([root]);
+      else if (outcome === "error") read.fail(new Error("offline"));
+      else read.respond([]);
+      await flush();
+      for (const request of h.pending)
+        if (request.filters[0]?.thread_window)
+          request.fail(new Error("offline"));
+      await flush();
+      expect(exposed).toBe(false);
+      expect(read.filters[0]?.consistency).toBe("strong");
+    };
+    await answer(recheck);
+    await loading;
+    await answer(h.next()); // The refresh queued by reconnect.
+    const retry = thread.refresh();
+    await answer(h.next());
+    await retry;
+    expect(thread.snapshot()).toMatchObject({
+      status: "error",
+      missing: outcome === "missing" || undefined,
+      root: undefined,
+    });
+    const openAgain = async () => {
+      const second = h.session.thread("a", root.id);
+      expect(second.snapshot().root).toBeUndefined();
+      expect(second.snapshot().rootVerified).toBeUndefined();
+      second.subscribe(() => {
+        const snapshot = second.snapshot();
+        exposed ||= !!snapshot.root || !!snapshot.rootVerified;
+      });
+      const reopening = second.refresh();
+      await answer(h.next());
+      await reopening;
+      expect(exposed).toBe(false);
+      second.dispose();
+    };
+    await openAgain();
+    thread.dispose();
+    await openAgain();
+    // A delayed copy arriving while closed cannot seed the next view.
+    h.traffic.receive([root]);
+    await openAgain();
+  },
+);
+
 it("an opening that names its root does not join a preview's older window read", async () => {
   const h = setup(reply.id, false, root.id);
   const preview = h.session.thread("a", root.id);
   void preview.refresh();
-  // It looks up its message, then reads the root before the window.
-  (await h.sent()).respond([root]);
-  (await h.sent()).respond([root]);
+  // The preview discovers its root in a single lookup.
+  const lookup = await h.sent();
+  expect(lookup.filters[0]?.ids).toEqual([root.id]);
+  lookup.respond([root]);
   const previewWindow = await h.sent();
   expect(previewWindow.filters[0]?.thread_window).toBe(true);
+  expect(preview.snapshot().root?.id).toBe(root.id);
   // The sibling the preview's read may still return is deleted.
   h.traffic.receive([deletion]);
   const loading = h.view.refresh();
