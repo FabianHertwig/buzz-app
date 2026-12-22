@@ -29,10 +29,11 @@ import {
   FixedDirectMessage,
 } from "../../features/messages/mention-admission";
 import { mentionHistory } from "../../features/messages/mention-history";
+import { YOUR_AGENT } from "../../features/profiles/owner-label";
 import {
   directoryChanges,
   elsewhereMatches,
-  managedByDetail,
+  agentOwnerDetail,
   mentionCandidates,
   offeredElsewhere,
 } from "./mention-candidates";
@@ -512,7 +513,7 @@ export function useMentionChoices(
   let rows = same ? installed.rows : undefined;
   if (!same && installed) install(undefined);
   // Only choices the query can match; ranking reads no others.
-  // "Managed by" names only an attested owner, and only an attested owner
+  // The owner detail names only an attested owner, and only an attested owner
   // makes an agent the viewer's. Attestation settles after the profile lands
   // and notifies without a new snapshot, so read it here, not in the cached
   // candidates.
@@ -597,16 +598,17 @@ export function useMentionChoices(
     () =>
       new Map([
         ...[...owners].flatMap(([key, owner]) => {
-          const label = managedByDetail(owner, session.viewer, profiles);
+          const label = agentOwnerDetail(owner, session.viewer, profiles);
           return label ? [[key, label] as const] : [];
         }),
+        ...[...attestedMine].map((key) => [key, YOUR_AGENT] as const),
         ...(unlisted
           ? unlisted
               .split(":")
               .map((key) => [key, "Not in your Agents list"] as const)
           : []),
       ]),
-    [owners, profiles, session.viewer, unlisted],
+    [owners, attestedMine, profiles, session.viewer, unlisted],
   );
   const matches = matchingMentions(candidates, query);
   // Ranking needs only the rows that can show.

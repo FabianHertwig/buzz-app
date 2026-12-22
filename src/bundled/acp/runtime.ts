@@ -987,11 +987,12 @@ export class AcpRuntime {
     // Every session of the agent shares them, so they read the handle as it is
     // when called, and the place and workspace of the serving session.
     const tools: ToolServer = async (
-      _conversation,
+      conversation,
       message,
       signal,
       contextTokens,
       pinned,
+      normalCompletionReason,
     ) => {
       const place = pinned ? entry.places.get(pinned as Snap) : undefined;
       // The serving turn's handle.
@@ -1006,8 +1007,14 @@ export class AcpRuntime {
       const client = () =>
         handle && {
           ...appClient(handle, {
+            attentionSession: conversation,
+            workspaceContext: place?.context ?? {},
             // The serving work's lifetime: nothing acts after it ends.
-            ...(signal && { signal, callSignal: signal }),
+            ...(signal && {
+              signal,
+              callSignal: signal,
+              ...(normalCompletionReason && { normalCompletionReason }),
+            }),
             // Each message it posts carries its session's context size.
             contextTokens: () => contextTokens,
             relayAuthor: this.relay(agent)?.snapshot().session.relayAuthor,

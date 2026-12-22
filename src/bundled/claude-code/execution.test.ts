@@ -32,6 +32,7 @@ async function guestFixture() {
     signal: new AbortController().signal,
     resolveDirectory: async (path) => path,
     readFile: async () => new Uint8Array(),
+    workingUntil: () => {},
     dispose: async () => {
       for (const child of children) child.kill();
       await Promise.all(
@@ -98,6 +99,7 @@ createInterface({input:process.stdin}).on('line', (line) => {
   const wire = JSON.parse(line);
   log(wire);
   if (wire.testComplete) { result(); return; }
+  if (wire.testBackgroundDone) { send({type:'system',subtype:'background_tasks_changed',tasks:[]}); return; }
   if (wire.type === 'control_request') {
     send({type:'control_response',response:{subtype:'success',request_id:wire.request_id,response:{models:[{value:'haiku'}]}}});
     if (wire.request.subtype === 'interrupt') {
@@ -107,6 +109,7 @@ createInterface({input:process.stdin}).on('line', (line) => {
     if (resume && !existsSync(session+'.saved')) { process.stderr.write('No conversation found'); process.exit(1); }
     writeFileSync(session+'.saved','saved');
     send({type:'system',subtype:'init',session_id:'session-1',model:'haiku'});
+    if (wire.message.content.includes('background-request')) { send({type:'system',subtype:'background_tasks_changed',tasks:[{id:'background'}]}); result(); return; }
     if (wire.message.content === 'hold' || wire.message.content.includes('hold-request') || (wire.message.content === '/compact' && existsSync('hold-compact'))) return;
     const attachment = wire.message.content.includes('send-attachment-request');
     send({type:'control_request',request_id:'tool',request:{subtype:'mcp_message',server_name:'buzz',message:{jsonrpc:'2.0',id:1,method:'tools/call',params:{name:attachment || wire.message.content.includes('read-path-request')?'send':'read',arguments:attachment?{text:'Remote attachment',files:['/managed/looking/path.bin'],audience:'everyone'}:{path:'proof.bin',audience:'everyone'}}}}});
@@ -135,6 +138,14 @@ createInterface({input:process.stdin}).on('line', (line) => {
           child.signalCode === null
         )
           child.stdin?.write(`${JSON.stringify({ testComplete: true })}\n`);
+    },
+    /** Ends the background task a `background-request` turn left running. */
+    backgroundDone: () => {
+      for (const child of children)
+        if (child.exitCode === null && child.signalCode === null)
+          child.stdin?.write(
+            `${JSON.stringify({ testBackgroundDone: true })}\n`,
+          );
     },
     wires: async () =>
       (await readFile(join(directory, "wire.jsonl"), "utf8"))
@@ -271,18 +282,42 @@ async function remoteFixture(readyReads?: ClaudeReady) {
   };
   const sessions: { key: string; intent: string }[] = [];
   const disposed: string[] = [];
+  // As the host does on a provider update, a draining execution closes
+  // once the work handed to its `workingUntil` has ended.
+  const drains = new Set<() => void>();
   const connect: Agents["execution"] = async (_agent, session) => {
     sessions.push({ key: session.key, intent: session.intent });
     await control.open();
     const lifetime = new AbortController();
+    let working = 0;
+    let draining = false;
+    const dispose = async () => {
+      drains.delete(drain);
+      disposed.push(session.key);
+      lifetime.abort();
+      await control.dispose(session.key);
+    };
+    const closeIfIdle = () => {
+      if (draining && !working && !lifetime.signal.aborted) void dispose();
+    };
+    const drain = () => {
+      draining = true;
+      closeIfIdle();
+    };
+    drains.add(drain);
     return {
       ...guest.guest,
       signal: lifetime.signal,
-      dispose: async () => {
-        disposed.push(session.key);
-        lifetime.abort();
-        await control.dispose(session.key);
+      workingUntil: (done) => {
+        if (lifetime.signal.aborted) return;
+        working++;
+        const settled = () => {
+          working--;
+          closeIfIdle();
+        };
+        Promise.resolve(done).then(settled, settled);
       },
+      dispose,
     };
   };
   const local = vi.fn(async () => {
@@ -358,6 +393,18 @@ async function remoteFixture(readyReads?: ClaudeReady) {
     waits,
     sessions,
     disposed,
+    /** Updates the execution provider: every open session drains. */
+    update: () => {
+      for (const drain of [...drains]) drain();
+    },
+    prompted: async (text: string) =>
+      (await guest.wires()).some(
+        (wire) =>
+          wire.type === "user" &&
+          String((wire.message as { content?: unknown })?.content).includes(
+            text,
+          ),
+      ),
     control,
     local,
     readRemote,
@@ -383,6 +430,49 @@ async function remoteFixture(readyReads?: ClaudeReady) {
     },
   };
 }
+
+it("keeps a remote session open across a provider update until its turn and compaction end", async () => {
+  const f = await remoteFixture();
+  const room = { channelId: "room" };
+  try {
+    const turn = f.deliver("hold-request");
+    await vi.waitFor(async () =>
+      expect(await f.prompted("hold-request")).toBe(true),
+    );
+    f.update();
+    expect(f.disposed).toEqual([]);
+    f.finish();
+    await turn;
+    await vi.waitFor(() => expect(f.disposed).toHaveLength(1));
+
+    await writeFile(join(f.directory, "hold-compact"), "");
+    const compact = f.runtime.session(f.agent, room, "compact");
+    await vi.waitFor(() =>
+      expect(f.runtime.sessionState(f.agent, room)).toBe("compacting"),
+    );
+    f.update();
+    expect(f.disposed).toHaveLength(1);
+    f.finish();
+    await compact;
+    await vi.waitFor(() => expect(f.disposed).toHaveLength(2));
+  } finally {
+    f.finish();
+    await f.cleanup();
+  }
+});
+
+it("keeps a remote session open across a provider update until its background task ends", async () => {
+  const f = await remoteFixture();
+  try {
+    await f.deliver("background-request");
+    f.update();
+    expect(f.disposed).toEqual([]);
+    f.backgroundDone();
+    await vi.waitFor(() => expect(f.disposed).toHaveLength(1));
+  } finally {
+    await f.cleanup();
+  }
+});
 
 it("resumes a saved target before its first post-restart compaction and gives New a fresh key", async () => {
   const f = await remoteFixture();

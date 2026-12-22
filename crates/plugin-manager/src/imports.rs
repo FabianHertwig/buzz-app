@@ -15,6 +15,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -61,8 +62,17 @@ pub struct PreparedImport {
     git_source: Option<GitSource>,
     url_source: Option<UrlSource>,
     reviewed_url_update: Option<ReviewedUrlUpdate>,
+    followed: Option<Followed>,
     artifacts: BTreeMap<String, Release>,
     unbuilt: Vec<(String, Option<String>, String)>,
+}
+
+/// A verify-only Git read. Its saved source follows the reference, so install reads the
+/// reference again and refuses if it moved after the review.
+struct Followed {
+    git: Mutex<Git>,
+    reference: String,
+    commit: String,
 }
 impl PreparedImport {
     fn new(source: String, commit: Option<String>, folder_root: Option<PathBuf>) -> Result<Self> {
@@ -80,6 +90,7 @@ impl PreparedImport {
             git_source: None,
             url_source: None,
             reviewed_url_update: None,
+            followed: None,
             artifacts: BTreeMap::new(),
             unbuilt: vec![],
         })
@@ -176,7 +187,24 @@ impl PreparedImport {
             .artifacts
             .get(path)
             .ok_or("Choose a listed plugin folder")?;
+        self.confirm_followed()?;
         manager.install_artifact(release, self.source(path)?)
+    }
+    fn confirm_followed(&self) -> Result<()> {
+        let Some(followed) = &self.followed else {
+            return Ok(());
+        };
+        let mut git = followed.git.lock().map_err(err)?;
+        git.deadline = Instant::now() + Duration::from_secs(60);
+        let tip = git.reference_tip(&followed.reference)?;
+        if tip.eq_ignore_ascii_case(&followed.commit) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} moved to commit {tip} after the review, so nothing was installed. Review it again.",
+                reference_name(&followed.reference)
+            ))
+        }
     }
     /// Bind an update-only precondition to this preview token. A successful
     /// preview is not permission to install and does not reserve a registry row.
@@ -207,7 +235,8 @@ impl PreparedImport {
                     && candidate.publisher.is_none()
                     && target.sha256 == review.sha256
                     && candidate.revision == review.sha256
-                    && review.installed.sha256 != review.sha256
+                    // Reinstall may reapply the very same saved file.
+                    && (review.installed.sha256 != review.sha256 || **target == review.installed)
             })
             .ok_or_else(|| "The download isn't the plugin update you selected.".into())
     }
@@ -255,6 +284,7 @@ impl PreparedImport {
             .artifacts
             .get(path)
             .ok_or("Choose a listed plugin folder")?;
+        self.confirm_followed()?;
         manager.install_artifact_if(release, self.source(path)?, check, committed)
     }
     fn source(&self, path: &str) -> Result<Option<InstallSource>> {
@@ -1117,13 +1147,8 @@ impl Git {
         )?;
         Ok(())
     }
-    /// A pin installs only history that still belongs to the reference it is shown under.
-    fn verify_reachable(&self, commit: &str, reference: &str) -> Result<()> {
-        let named = if reference.is_empty() {
-            "the repository default branch".to_owned()
-        } else {
-            reference.to_owned()
-        };
+    /// The commit the remote reference is at now.
+    fn reference_tip(&self, reference: &str) -> Result<String> {
         let target = if reference.is_empty() {
             "HEAD"
         } else {
@@ -1143,9 +1168,12 @@ impl Git {
             LIMIT,
         )
         .map_err(|error| {
-            format!("Could not read {named} to verify the required commit: {error}")
+            format!(
+                "Could not read {} to verify the required commit: {error}",
+                reference_name(reference)
+            )
         })?;
-        let tip = String::from_utf8(self.run(
+        Ok(String::from_utf8(self.run(
             &[
                 "-C",
                 "repository",
@@ -1155,19 +1183,38 @@ impl Git {
             ],
             1024,
         )?)
-        .map_err(err)?;
+        .map_err(err)?
+        .trim()
+        .to_owned())
+    }
+    /// A pin installs only history that still belongs to the reference it is shown under.
+    fn verify_reachable(&self, commit: &str, reference: &str) -> Result<()> {
+        let tip = self.reference_tip(reference)?;
         if self.succeeds(&[
             "-C",
             "repository",
             "merge-base",
             "--is-ancestor",
             commit,
-            tip.trim(),
+            &tip,
         ])? {
             Ok(())
         } else {
             Err(format!(
-                "Commit {commit} is not on {named}, so it cannot be installed from there."
+                "Commit {commit} is not on {}, so it cannot be installed from there.",
+                reference_name(reference)
+            ))
+        }
+    }
+    /// A followed reference installs only the commit it is at, the one the review shows.
+    fn verify_tip(&self, commit: &str, reference: &str) -> Result<()> {
+        let tip = self.reference_tip(reference)?;
+        if tip.eq_ignore_ascii_case(commit) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} is at commit {tip}, not {commit}. It moved after the request, so nothing was installed.",
+                reference_name(reference)
             ))
         }
     }
@@ -1389,13 +1436,28 @@ impl Git {
 /// A full commit ID that a Git import must resolve to. A distinct type keeps it from being
 /// confused with the adjacent authorization strings.
 #[derive(Clone, Copy, Debug)]
-pub struct RequiredCommit<'a>(&'a str);
+pub struct RequiredCommit<'a> {
+    commit: &'a str,
+    saved: bool,
+}
 impl<'a> RequiredCommit<'a> {
+    /// A pin: the commit may be behind the reference, and the saved source keeps it.
     pub fn parse(commit: &'a str) -> Result<Self> {
         if valid_commit(commit) {
-            Ok(Self(commit))
+            Ok(Self {
+                commit,
+                saved: true,
+            })
         } else {
             Err("Required commit must be a full 40 or 64 digit hexadecimal object ID".into())
+        }
+    }
+    /// The reference must be at the commit, and the saved source follows the reference
+    /// rather than keeping the commit.
+    pub fn verify_only(self) -> Self {
+        Self {
+            saved: false,
+            ..self
         }
     }
 }
@@ -1432,7 +1494,7 @@ pub fn repository_folder(path: &str) -> Result<Option<&str>> {
 
 /// Native FI remains native: headers are scoped to this repository through environment config.
 /// `path` limits listing to that folder. `required` is read directly and must be reachable
-/// from the reference; it is the only case where the installed commit is recorded in the
+/// from the reference; a pin is the only case where the installed commit is recorded in the
 /// saved source.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_git_authorized(
@@ -1556,7 +1618,23 @@ fn prepare_git_with(
     if git.retired.as_ref().is_some_and(|retired| retired()) {
         return Err("Repository authorization retired".into());
     }
-    Ok(prepared)
+    Ok(keep_following(prepared, git, reference, required))
+}
+/// A verify-only read keeps its repository for install's check of the reference.
+fn keep_following(
+    mut prepared: PreparedImport,
+    git: Git,
+    reference: &str,
+    required: Option<RequiredCommit<'_>>,
+) -> PreparedImport {
+    if let Some(required) = required.filter(|required| !required.saved) {
+        prepared.followed = Some(Followed {
+            git: Mutex::new(git),
+            reference: reference.into(),
+            commit: required.commit.to_ascii_lowercase(),
+        });
+    }
+    prepared
 }
 /// An unpinned read from a local `file://` repository, which imports otherwise refuse; with
 /// `branch_only`, as [`prepare_git_branch`] reads.
@@ -1587,16 +1665,26 @@ pub(crate) fn prepare_local_git_at(
     path: &str,
     commit: &str,
 ) -> Result<PreparedImport> {
+    prepare_local_required(url, reference, path, RequiredCommit::parse(commit)?)
+}
+#[cfg(test)]
+pub(crate) fn prepare_local_required(
+    url: &str,
+    reference: &str,
+    path: &str,
+    required: RequiredCommit<'_>,
+) -> Result<PreparedImport> {
     let mut git = Git::new()?;
     git.config = vec![("protocol.file.allow", "always")];
-    acquire(
+    let prepared = acquire(
         &mut git,
         url,
         url,
         reference,
         repository_folder(path)?,
-        Some(RequiredCommit::parse(commit)?),
-    )
+        Some(required),
+    )?;
+    Ok(keep_following(prepared, git, reference, Some(required)))
 }
 fn acquire(
     git: &mut Git,
@@ -1626,10 +1714,14 @@ fn read_source(
     let Some(required) = required else {
         return read_tip(git, source, clone_url, reference, scope, None);
     };
-    let pinned = required.0.to_ascii_lowercase();
+    let pinned = required.commit.to_ascii_lowercase();
     let refusal = match git.fetch_commit(clone_url, &pinned) {
         Ok(()) => {
-            git.verify_reachable(&pinned, reference)?;
+            if required.saved {
+                git.verify_reachable(&pinned, reference)?;
+            } else {
+                git.verify_tip(&pinned, reference)?;
+            }
             match git.read_plugins(source.into(), &pinned, scope) {
                 Err(error) if error == BLOBS_REFUSED => error,
                 result => return result,
@@ -1690,7 +1782,17 @@ fn git_source(
         repository,
         reference: reference.into(),
         path: ".".into(),
-        commit: required.and(read).map(str::to_owned),
+        commit: required
+            .filter(|required| required.saved)
+            .and(read)
+            .map(str::to_owned),
+    }
+}
+fn reference_name(reference: &str) -> String {
+    if reference.is_empty() {
+        "the repository default branch".to_owned()
+    } else {
+        reference.to_owned()
     }
 }
 fn agent_label(transport: &Transport) -> String {
@@ -1975,6 +2077,27 @@ mod tests {
             apply().is_err(),
             "an update review only applies to its original revision"
         );
+
+        let installed = reviewed.url_source.clone().unwrap();
+        let reinstall = || ReviewedUrlUpdate {
+            id: id.into(),
+            sha256: installed.sha256.clone(),
+            installed: installed.clone(),
+        };
+        let mirror = prepare(
+            "https://mirror.example.com/next.json",
+            "export const revision = 2",
+            "1.0.0",
+        );
+        assert!(mirror.review_url_update(&manager, reinstall()).is_err());
+        let same = next("1.0.0")
+            .review_url_update(&manager, reinstall())
+            .unwrap();
+        same.install(&manager, &same.preview.token, ".").unwrap();
+        let reinstalled = find().unwrap();
+        assert!(reinstalled.enabled);
+        assert_eq!(reinstalled.revision, updated.revision);
+        assert_eq!(reinstalled.previous, updated.previous);
     }
 
     #[test]
@@ -2381,6 +2504,23 @@ mod tests {
             ..git.git_source.clone().unwrap()
         }));
         assert_eq!(same.update_source, git_source);
+        // Saving a commit, then removing it, with identical code is a source change too.
+        for commit in [Some("a".repeat(40)), None] {
+            git.git_source.as_mut().unwrap().commit = commit.clone();
+            let again = git.install(&manager, &git.preview.token, "dist").unwrap();
+            let again = again
+                .plugins
+                .iter()
+                .find(|p| p.manifest.id == "example.remembered")
+                .unwrap();
+            assert_eq!(again.revision, next.revision);
+            assert_eq!(again.previous, next.previous);
+            assert_eq!(again.enabled, next.enabled);
+            let Some(InstallSource::Git(saved)) = &again.update_source else {
+                panic!("expected a Git source");
+            };
+            assert_eq!(saved.commit, commit);
+        }
         let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
         let catalog = reopened.catalog().unwrap();
         assert_eq!(
@@ -2697,7 +2837,14 @@ mod tests {
             Some(&head),
         );
         assert_eq!(pinned.commit.as_deref(), Some(head.as_str()));
+        let verified = git_source(
+            url.clone(),
+            "v1",
+            Some(RequiredCommit::parse(&head).unwrap().verify_only()),
+            Some(&head),
+        );
         let unpinned = git_source(url, "v1", None, Some(&head));
+        assert_eq!(verified, unpinned);
         assert_eq!(unpinned.commit, None);
         assert!(!serde_json::to_string(&unpinned).unwrap().contains("commit"));
     }

@@ -864,6 +864,20 @@ export function createPullStates(
   };
   /** See `diffDrops`. */
   const drops = new Map<string, number>();
+  /** Tells whoever watches `url` that its state was recorded. */
+  const tell = (url: string) => {
+    const set = listeners.get(url);
+    // Those watching when it changed, each once: a reader that watches anew
+    // from its callback is not told again, and one released before its turn
+    // is not told.
+    for (const listener of [...(set ?? [])])
+      if (set?.has(listener))
+        try {
+          listener.notify();
+        } catch (error) {
+          console.warn("A pull request reader failed", error);
+        }
+  };
   /** Drops the diffs kept for `urls`, as a read of their pull requests
    * failed: whoever shows one is told, and reads it again. One with nothing
    * kept is left be, so a pull request that keeps failing is told once. */
@@ -875,12 +889,7 @@ export function createPullStates(
       // Its read in flight is no longer wanted either.
       kept.controller.abort();
       drops.set(url, (drops.get(url) ?? 0) + 1);
-      for (const listener of listeners.get(url) ?? [])
-        try {
-          listener.notify();
-        } catch (error) {
-          console.warn("A pull request reader failed", error);
-        }
+      tell(url);
     }
   };
   /** Drops idle diffs on time, those nobody watches or reads, so their text
@@ -943,13 +952,7 @@ export function createPullStates(
   const notify = (urls: readonly string[], failing: readonly string[] = []) => {
     // One reader that throws neither fails the read nor keeps it from
     // the rest.
-    for (const url of urls)
-      for (const listener of listeners.get(url) ?? [])
-        try {
-          listener.notify();
-        } catch (error) {
-          console.warn("A pull request reader failed", error);
-        }
+    for (const url of urls) tell(url);
     // Observers are other plugins' code: one that throws must not fail this
     // read or keep the rest from hearing of it.
     if (urls.length || failing.length)

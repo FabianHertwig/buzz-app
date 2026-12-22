@@ -10,12 +10,13 @@ const foldsAsActivity = (row: ChannelMessage) =>
 export function activityRuns(
   rows: readonly ChannelMessage[],
   requests?: ReadonlyMap<string, string>,
+  exclude?: ReadonlySet<string>,
 ): ChannelMessage[][] {
   const groups: ChannelMessage[][] = [];
   let group: ChannelMessage[] | undefined;
   let previous: ChannelMessage | undefined;
   for (const row of rows) {
-    if (!foldsAsActivity(row)) {
+    if (exclude?.has(row.id) || !foldsAsActivity(row)) {
       group = undefined;
     } else {
       if (
@@ -36,6 +37,29 @@ export function activityRuns(
   return groups;
 }
 
+/** Effective author identity: a verified relay is attributed to its relayed
+ * agent rather than the relaying owner, including for quiet agent activity. */
+export const effectiveMessageAuthor = (row: ChannelMessage) =>
+  row.relayedFrom?.verified ? row.relayedFrom.agent : row.authorId;
+
+/** A verified agent relay (never direct agent-only activity, which stays in
+ * activity groups, and never an unverified relay claim). */
+export const isVerifiedRelay = (row: ChannelMessage) =>
+  !!row.relayedFrom?.verified && row.audience !== "agents";
+
+/** Common gutter-mark eligibility for verified agent relays across timelines
+ * and first-level thread replies. Callers still check conversation-level
+ * placement (top-level vs first-level thread) and reply counts. */
+export const isGutterEligibleRelay = (
+  row: ChannelMessage,
+  hasCustomRenderer = false,
+) =>
+  isVerifiedRelay(row) &&
+  !row.membership &&
+  row.delivery !== "failed" &&
+  row.delivery !== "unknown" &&
+  !hasCustomRenderer;
+
 /** A run of messages relayed from other chats, folded into one line. */
 export type RelayedRun = { ids: string[]; relayed: ChannelMessage[] };
 
@@ -47,13 +71,15 @@ export function relayedRuns(
   rows: readonly ChannelMessage[],
   /** The first unread message starts a run, so the New messages line stays above it. */
   unreadBoundary?: string,
+  /** Rows already claimed by another presentation (such as gutter marks) break runs. */
+  exclude?: ReadonlySet<string>,
 ): RelayedRun[] {
   const runs: ChannelMessage[][] = [];
   let run: ChannelMessage[] | undefined;
   for (const row of rows) {
     if (
-      !row.relayedFrom?.verified ||
-      row.audience === "agents" ||
+      exclude?.has(row.id) ||
+      !isVerifiedRelay(row) ||
       row.membership ||
       row.replyCount > 0
     ) {
@@ -77,4 +103,17 @@ export function relayedRuns(
   return runs
     .filter((relayed) => relayed.length > 1)
     .map((relayed) => ({ ids: relayed.map((row) => row.id), relayed }));
+}
+
+/** Gutter seam side for a row inside a gutter run: compact density places all
+ * runs on the right, any run containing a verified relay shares one left mark
+ * in Bubbles density, and title-only Bubbles runs split by effective author. */
+export function gutterRunRowSide(
+  runRows: readonly ChannelMessage[],
+  row: ChannelMessage,
+  options: { compact: boolean; viewer?: string | undefined },
+): "left" | "right" {
+  if (options.compact) return "right";
+  if (runRows.some(isVerifiedRelay)) return "left";
+  return effectiveMessageAuthor(row) === options.viewer ? "right" : "left";
 }

@@ -65,6 +65,7 @@ import {
 } from "../features/search/message-sort-preference";
 import { macWebKit } from "../features/messages/mac-webkit";
 import { smoothWheelPreference } from "../features/messages/smooth-wheel-preference";
+import { animateAvatarsPreference } from "../features/profiles/animate-avatars-preference";
 import { SwitchPreferenceRow } from "../shared/design-system/ui/SwitchPreferenceRow";
 import {
   setOpenLinksInBrowser,
@@ -134,6 +135,8 @@ export function AppearanceSettings({
   const autocorrect = useMessageAutocorrectPreference();
   const smoothWheel = smoothWheelPreference.usePreference();
   const smoothWheelError = smoothWheelPreference.useSaveError();
+  const animateAvatars = animateAvatarsPreference.usePreference();
+  const animateAvatarsError = animateAvatarsPreference.useSaveError();
   const markdownAsTyped = useMarkdownAsTypedPreference();
   const emoticons = useEmoticonPreference();
   const unreadFirst = useUnreadFirstPreference();
@@ -371,6 +374,12 @@ export function AppearanceSettings({
             onCheckedChange={(localTimeDetails) =>
               setClockPreference({ localTimeDetails })
             }
+          />
+          <SwitchPreferenceRow
+            label="Animate avatars"
+            description="Agents’ animated pictures play once when they open or you point at them. Off keeps every avatar still, and so does Reduce motion."
+            checked={animateAvatars}
+            onCheckedChange={animateAvatarsPreference.set}
           />
           {smoothWheelAvailable && (
             <SwitchPreferenceRow
@@ -753,6 +762,20 @@ export function AppearanceSettings({
               }
             >
               Retry saving spelling correction
+            </Button>
+          </ToastNotice>
+        )}
+        {active && animateAvatarsError && (
+          <ToastNotice
+            title="Avatar preference wasn’t saved"
+            description={animateAvatarsError}
+          >
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => animateAvatarsPreference.set(animateAvatars)}
+            >
+              Retry saving avatar animation
             </Button>
           </ToastNotice>
         )}

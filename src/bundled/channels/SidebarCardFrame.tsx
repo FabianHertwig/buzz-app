@@ -14,6 +14,7 @@ export function SidebarCardFrame({
   menuOpen = false,
   headerless = false,
   unpadded = false,
+  onFocusChange,
   children,
 }: {
   sectionKey: string;
@@ -29,9 +30,13 @@ export function SidebarCardFrame({
   headerless?: boolean;
   /** The card body sits flush against the card's rounded edges with no host inset padding. */
   unpadded?: boolean;
+  /** Focus entered (true) or left (false) the card or anything it renders,
+   * portaled menus and dialogs included. */
+  onFocusChange?: ((focused: boolean) => void) | undefined;
   children: ReactNode;
 }) {
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: observes focus within the card; it takes no input of its own.
     <div
       ref={dropRef}
       className={styles.channelSection}
@@ -43,6 +48,8 @@ export function SidebarCardFrame({
       data-drop-edge={dropEdge}
       data-section-dragging={dragging || undefined}
       data-menu-open={menuOpen || undefined}
+      onFocus={onFocusChange && (() => onFocusChange(true))}
+      onBlur={onFocusChange && (() => onFocusChange(false))}
     >
       {children}
     </div>

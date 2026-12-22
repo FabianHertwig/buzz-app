@@ -216,15 +216,27 @@ export const localAgentPlugin: BundledPlugin = {
           creating ||
           ctx.relay.snapshot().status !== "ready" ||
           ctx.agents.snapshot().status !== "ready" ||
+          // Registration during apply is not usable until the plugin is active.
+          !ctx.agents
+            .types()
+            .some((type) => type.key === "fixture.local-agent/tester") ||
           ctx.agents.find(localAgentKey)
         )
           return;
         creating = true;
         queueMicrotask(() => {
-          void ctx.agents.create({
-            type: "fixture.local-agent/tester",
-            name: "Local tester",
-          });
+          void ctx.agents
+            .create({
+              type: "fixture.local-agent/tester",
+              name: "Local tester",
+            })
+            .catch((error: unknown) => {
+              console.warn("Local agent fixture creation failed", error);
+              // A later readiness notification can retry; never spin on
+              // failure. Success keeps the latch: during a reload `find`
+              // can miss the agent, and creating again resets its settings.
+              creating = false;
+            });
         });
       };
       const stopRelay = ctx.relay.subscribe(ensure),

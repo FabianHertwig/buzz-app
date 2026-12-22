@@ -2,8 +2,10 @@ import { ChannelHeaderMenu } from "../../src/bundled/channels/ChannelHeaderMenu"
 // Real timeline and Virtua, with local data and no broker or live credentials.
 import { createRoot } from "react-dom/client";
 import { useMemo, useState, useRef, type ReactNode } from "react";
+import { setThreadTitlePresentation } from "../../src/features/messages/thread-title-preference";
 import { ChannelTimeline } from "../../src/features/messages/ChannelTimeline";
 import { MessageManagement } from "../../src/features/messages/MessageManagement";
+import { profilePanelKey } from "../../src/features/profiles/target";
 import { createRelaySession } from "../../src/features/relay/session";
 import {
   keypair,
@@ -16,7 +18,11 @@ import type {
   ChannelWindow,
 } from "../../src/features/relay/contracts";
 import type { ConversationExtensions } from "../../src/features/conversation/contracts";
-import { FlagIcon } from "../../src/shared/design-system/icons";
+import {
+  CalendarIcon,
+  CloudIcon,
+  FlagIcon,
+} from "../../src/shared/design-system/icons";
 import { Button } from "../../src/shared/design-system/ui/Button";
 import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
 import styles from "../../src/features/messages/Messages.module.css";
@@ -24,8 +30,10 @@ import "../../src/shared/styles/globals.css";
 import { createAppearance } from "../../src/shared/theme/service";
 
 const relayed = new URLSearchParams(location.search).get("relayed");
+const cards = new URLSearchParams(location.search).has("cards");
 const titles = new URLSearchParams(location.search).has("thread-title");
 const gutter = new URLSearchParams(location.search).has("gutter");
+const notices = new URLSearchParams(location.search).get("notices");
 const splitDays = new URLSearchParams(location.search).has("split-days");
 const tailHistory = new URLSearchParams(location.search).has("tail-history");
 // Peer rows from this ID on are unread, so the New messages line lands there.
@@ -34,6 +42,8 @@ const newMessages = new URLSearchParams(location.search).get("new-messages");
 const relayedNeighbor = new URLSearchParams(location.search).has(
   "relayed-neighbor",
 );
+// A viewer bubble and title just before the first unread message.
+const viewerMark = new URLSearchParams(location.search).has("viewer-mark");
 // A plugin gutter mark with a destination claims the third title.
 const reviewMark = new URLSearchParams(location.search).has("review-mark");
 // Earlier history above a gutter mark on the newest message.
@@ -57,13 +67,14 @@ const sourceDetails = metadata(
 const sourceRoster = roster(relay, source, [viewer.pubkey]);
 const sampleThumb =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='6' fill='%234f46e5'/%3E%3Ccircle cx='13' cy='13' r='4' fill='%23ffffff' fill-opacity='0.85'/%3E%3Cpath d='M4 28l9-9 6 6 5-5 8 8v4H4z' fill='%23ffffff' fill-opacity='0.6'/%3E%3C/svg%3E";
-const fixtureProfiles = liveArrivals
-  ? [
-      profile(viewer, { name: "Jordan" }),
-      profile(agentKey, { name: "Avery", is_agent: true }),
-      profile(peerTwoKey, { name: "Morgan" }),
-    ]
-  : [];
+const fixtureProfiles =
+  liveArrivals || notices || cards
+    ? [
+        profile(viewer, { name: "Jordan" }),
+        profile(agentKey, { name: "Avery", is_agent: true }),
+        profile(peerTwoKey, { name: notices ? "Morgan Longfellow" : "Morgan" }),
+      ]
+    : [];
 const owner = createRelaySession({
   viewer: viewer.pubkey,
   relayAuthor: relay.pubkey,
@@ -76,7 +87,7 @@ const owner = createRelaySession({
       ),
     ),
 });
-if (liveArrivals) {
+if (liveArrivals || notices || cards) {
   void owner.session.profiles.ensure(
     [viewer.pubkey, agentKey.pubkey, peerTwoKey.pubkey],
     "foreground",
@@ -154,12 +165,127 @@ const update = (index: number, activity = true): ChannelMessage => ({
   replyCount: 0,
   participants: [],
 });
+const notice = (index: number, target: string): ChannelMessage => ({
+  ...update(index, false),
+  id: `notice-${index}`,
+  content: "",
+  membership: { type: "member_joined", actor: viewer.pubkey, target },
+});
 const note = "The complete handoff remains readable when this preview opens.";
+function cardExtensions(): ConversationExtensions {
+  const listeners = new Set<() => void>();
+  let pending = true;
+  const messages = [
+    {
+      id: "forecast",
+      key: "weather/forecast",
+      pluginId: "weather",
+      revision: "one",
+      title: "Forecast",
+      matches: (message: ChannelMessage) => message.messageData === "weather",
+      minimized: { title: () => "Clear skies on Saturday", badge: CloudIcon },
+      component: () => <div>Sunny from 9 am to 4 pm. High of 72°F.</div>,
+    },
+    {
+      id: "invitation",
+      key: "calendar/invitation",
+      pluginId: "calendar",
+      revision: "one",
+      title: "Invitation",
+      matches: (message: ChannelMessage) => message.messageData === "calendar",
+      minimized: {
+        title: () => "Saturday picnic at noon",
+        badge: CalendarIcon,
+      },
+      component: () => (
+        <div>
+          <strong>Saturday picnic at noon</strong>
+          <p>Meet by the boathouse. Bring a blanket.</p>
+          {pending && (
+            <Button
+              onClick={() => {
+                pending = false;
+                for (const listener of listeners) listener();
+              }}
+            >
+              Accept invitation
+            </Button>
+          )}
+        </div>
+      ),
+    },
+  ];
+  const policies = [
+    {
+      id: "invitees",
+      key: "calendar/invitees",
+      pluginId: "calendar",
+      revision: "one",
+      keepExpanded: ({
+        message,
+        viewer,
+      }: {
+        message: ChannelMessage;
+        viewer: string | undefined;
+      }) => pending && !!viewer && message.mentions.includes(viewer),
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+    },
+  ];
+  const none = [] as const;
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  return {
+    tools: empty,
+    inline: empty,
+    messages: { ...empty, snapshot: () => messages },
+    minimizationPolicies: { ...empty, snapshot: () => policies },
+  };
+}
+
+const cardRows: ChannelMessage[] = [
+  {
+    ...update(0, false),
+    authorId: peerTwo,
+    content: "How does Saturday look for a picnic?",
+  },
+  {
+    ...update(1, false),
+    threadTitle: true,
+    messageData: "weather",
+    content: "Saturday forecast\nSunny and warm.",
+  },
+  {
+    ...update(2, false),
+    authorId: viewer.pubkey,
+    content: "Perfect. Let’s meet at the lake.",
+  },
+  {
+    ...update(3, false),
+    authorId: peerTwo,
+    threadTitle: true,
+    messageData: "calendar",
+    mentions: [viewer.pubkey],
+    content: "Picnic\nSaturday at noon.",
+  },
+  {
+    ...update(4, false),
+    authorId: peerTwo,
+    content: "I’ll bring sandwiches and fruit.",
+  },
+];
+
+if (cards) setThreadTitlePresentation(session.scope, "solo", "gutter");
+
 function Fixture() {
   useKeyboardFocusVisibility();
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const [opened, setOpened] = useState<string>();
   const extensions = useMemo<ConversationExtensions | undefined>(() => {
+    if (cards) return cardExtensions();
     if (!reviewMark) return undefined;
     const entries = [
       {
@@ -247,24 +373,34 @@ function Fixture() {
               replyCount: 4,
               participants: [agent, owner.session.viewer],
             },
+            ...(notices === "multiple" ? [notice(1, agent)] : []),
             {
               ...update(2, false),
               id: "2".repeat(64),
               authorId: owner.session.viewer,
-              content: "Second thread title",
-              threadTitle: true,
-              reactions: [
-                {
-                  content: "🎉",
-                  events: [{ id: "3".repeat(64), authorId: agent }],
-                },
-              ],
+              ...(viewerMark
+                ? {
+                    content: "The draft is ready.",
+                    threadTitle: false,
+                    reactions: [],
+                  }
+                : {
+                    content: "Second thread title",
+                    threadTitle: true,
+                    reactions: [
+                      {
+                        content: "🎉",
+                        events: [{ id: "3".repeat(64), authorId: agent }],
+                      },
+                    ],
+                  }),
             },
+            ...(notices ? [notice(splitDays ? 3 : 2, peerTwo)] : []),
             ...(gutter
               ? [
                   {
                     ...update(3, false),
-                    ...(relayedNeighbor
+                    ...(relayedNeighbor || viewerMark
                       ? { authorId: owner.session.viewer }
                       : {}),
                     threadTitle: true,
@@ -293,6 +429,14 @@ function Fixture() {
                               id: "4".repeat(64),
                               content:
                                 "The surrounding conversation continues here.",
+                              ...(viewerMark
+                                ? {
+                                    content:
+                                      "Thanks for sharing.\nI added a few comments.\nLet’s discuss.",
+                                    replyCount: 1,
+                                    participants: [owner.session.viewer],
+                                  }
+                                : {}),
                             },
                       ]),
                 ]
@@ -326,7 +470,7 @@ function Fixture() {
   const channelWindow = useMemo(
     () => ({
       channelId: "solo",
-      rows,
+      rows: cards ? cardRows : rows,
       status: "ready" as const,
       hasMore: false,
       loadingOlder: false,
@@ -374,7 +518,28 @@ function Fixture() {
         gap: 8,
       }}
     >
-      <nav style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+      {cards && (
+        <nav style={{ display: "flex", gap: 8 }}>
+          <Button
+            onClick={() =>
+              setThreadTitlePresentation(session.scope, "solo", "gutter")
+            }
+          >
+            Gutter marks
+          </Button>
+          <Button
+            onClick={() =>
+              setThreadTitlePresentation(session.scope, "solo", "rows")
+            }
+          >
+            Compact rows
+          </Button>
+        </nav>
+      )}
+      <nav
+        hidden={cards}
+        style={{ display: cards ? "none" : "flex", gap: 8, flexWrap: "wrap" }}
+      >
         {gutter && (
           <>
             <Button onClick={() => appearance?.setDensity("default")}>
@@ -383,8 +548,84 @@ function Fixture() {
             <Button onClick={() => appearance?.setDensity("compact")}>
               Compact
             </Button>
+            {notices === "multiple" && (
+              <Button
+                onClick={() =>
+                  setTarget({
+                    messageId: "notice-1",
+                    signal: new AbortController().signal,
+                  })
+                }
+              >
+                Visit notice
+              </Button>
+            )}
             {liveArrivals && (
               <>
+                {notices && (
+                  <Button
+                    onClick={() =>
+                      appendLiveRow({
+                        content: "",
+                        membership: {
+                          type: "member_joined",
+                          actor: viewer.pubkey,
+                          target: peerTwo,
+                        },
+                      })
+                    }
+                  >
+                    Add member
+                  </Button>
+                )}
+                {notices && (
+                  <Button
+                    onClick={() =>
+                      appendLiveRow({
+                        content: "",
+                        membership: {
+                          type: "member_removed",
+                          actor: viewer.pubkey,
+                          target: agent,
+                        },
+                      })
+                    }
+                  >
+                    Remove member
+                  </Button>
+                )}
+                {notices && (
+                  <Button
+                    onClick={() =>
+                      setRows((current) =>
+                        current.filter(
+                          (row) =>
+                            !row.threadTitle || !row.id.startsWith("live-"),
+                        ),
+                      )
+                    }
+                  >
+                    Remove title
+                  </Button>
+                )}
+                {notices && (
+                  <Button
+                    onClick={() =>
+                      setRows((current) =>
+                        current.map((row) => {
+                          if (!row.id.startsWith("live-") || row.membership)
+                            return row;
+                          const { threadTitle, ...message } = row;
+                          return threadTitle
+                            ? message
+                            : { ...message, threadTitle: true };
+                        }),
+                      )
+                    }
+                  >
+                    Toggle live title
+                  </Button>
+                )}
                 <Button
                   onClick={() =>
                     appendLiveRow({
@@ -550,7 +791,9 @@ function Fixture() {
       </nav>
       {opened && (
         <output style={{ overflowWrap: "anywhere" }}>
-          Opened thread {opened}
+          {opened.startsWith("profile ")
+            ? `Opened ${opened}`
+            : `Opened thread ${opened}`}
         </output>
       )}
       <div
@@ -566,11 +809,21 @@ function Fixture() {
             scope={gutter ? owner.session.scope : "activity-groups-fixture"}
             queries={session}
             marksRead={!hasUnreadBoundary}
+            startsThreads={!new URLSearchParams(location.search).has("solo")}
             chatPresentation={!gutter}
             extensions={extensions}
             inlineTarget={inlineTarget}
             window={channelWindow}
-            onOpenLink={() => false}
+            canOpenLink={() => !!notices}
+            onOpenLink={(url) => {
+              if (!notices) return false;
+              const id = profilePanelKey(url);
+              if (!id) return false;
+              setOpened(
+                `profile ${session.profiles.snapshot().get(id)?.name ?? id}`,
+              );
+              return true;
+            }}
             {...(titles
               ? {
                   onOpenThread: (_id: string, rootId: string) =>

@@ -4,12 +4,19 @@ import { dayStart } from "../../bundled/usage/stats";
 import {
   attentionSpend,
   attentionWakes,
+  pruneAttentionActivity,
   removeAttentionWakes,
-  WAKES_PREFIX,
 } from "./attention-spend";
 import type { Agent, RegisteredAgentType, SessionUsage } from "./service";
 import { standaloneSessions } from "./standalone-sessions";
-import { localStore } from "./store";
+import { fileStore } from "./state";
+import {
+  localStore,
+  recordKey,
+  recordText,
+  WAKES_PREFIX,
+  writeRecord,
+} from "./store";
 
 const AGENT = "a".repeat(64);
 const OTHER = "b".repeat(64);
@@ -89,6 +96,144 @@ it("counts each watch's wakes in the week and forgets older days", async () => {
   await removeAttentionWakes(storage, AGENT);
   expect(wakes.count(0).size).toBe(0);
   expect(attentionWakes(storage, OTHER).count(0).get("watch/asks")).toBe(1);
+});
+
+it("keeps another copy's removal and records handoffs across restart, then expires the history", async () => {
+  const files = new Map<string, string>();
+  const scan = vi.fn(async (prefix: string) =>
+    Object.fromEntries([...files].filter(([key]) => key.startsWith(prefix))),
+  );
+  const open = () =>
+    fileStore(
+      new Map(files),
+      async (key, value) => {
+        if (value === null) files.delete(key);
+        else files.set(key, value);
+      },
+      undefined,
+      async (key) => files.get(key) ?? null,
+      scan,
+    );
+  let now = NOW;
+  await writeRecord(open(), { pubkey: AGENT, attention: {}, config: {} });
+  const owner = attentionWakes(open(), AGENT, () => now);
+  const runner = attentionWakes(open(), AGENT, () => now);
+  const watch = {
+    slug: "watch/asks",
+    modifiedAt: 0,
+    value: {
+      type: "event",
+      interest_id: "triage",
+      channels: "all",
+      kinds: [],
+      since: 0,
+      enabled: true,
+    },
+  } as const;
+  expect(await runner.recentActivity()).toEqual([]);
+  const prefix = `${WAKES_PREFIX}${AGENT}:`;
+  expect(scan).toHaveBeenLastCalledWith(prefix, { cache: true });
+  const firing = runner.activity(watch, { event: "fired", wake: "first" });
+  now++;
+  await Promise.all([
+    firing,
+    owner.activity(watch, { event: "removed", actor: "owner" }),
+  ]);
+  await runner.add(watch.slug, "first");
+  // This copy took over from its older snapshot. Its next handoff replaces
+  // the shared daily wake count without the runner's earlier wake.
+  await owner.add("watch/other", "other-handoff");
+  now++;
+  await runner.activity(
+    { ...watch, slug: "watch/later" },
+    {
+      event: "fired",
+      wake: "second",
+    },
+  );
+  const expected = [
+    { event: "fired", id: "later", started_turn: false },
+    { event: "removed", actor: "owner", id: "asks", interest_id: "triage" },
+    { event: "fired", id: "asks", started_turn: true },
+  ];
+  expect(await runner.recentActivity()).toMatchObject(expected);
+  const storage = open();
+  const reopened = attentionWakes(storage, AGENT, () => now);
+  expect(await reopened.recentActivity()).toMatchObject(expected);
+  // A copy that remained open while the membership was cleared must not
+  // write its cached entries back on the next fire for the same day.
+  await removeAttentionWakes(open(), AGENT);
+  expect(scan).toHaveBeenLastCalledWith(prefix, undefined);
+  expect(await reopened.recentActivity()).toEqual([]);
+  await runner.activity(
+    { ...watch, slug: "watch/new" },
+    {
+      event: "fired",
+      wake: "third",
+    },
+  );
+  expect(await reopened.recentActivity()).toMatchObject([
+    { event: "fired", id: "new", started_turn: false },
+  ]);
+  now += 7 * DAY + 1;
+  expect(await reopened.recentActivity()).toEqual([]);
+  now += DAY;
+  await pruneAttentionActivity(storage, now);
+  expect([...files.keys()]).not.toEqual(
+    expect.arrayContaining([
+      expect.stringContaining(`${WAKES_PREFIX}${AGENT}:activity:`),
+    ]),
+  );
+});
+
+it("records a legacy local watch fire before handoff and drops it after a Stable rewrite", async () => {
+  const storage = memory();
+  const key = recordKey(AGENT);
+  const watch = {
+    slug: "watch/asks",
+    modifiedAt: 0,
+    value: {
+      type: "event",
+      interest_id: "triage",
+      channels: "all",
+      kinds: [],
+      since: 0,
+      enabled: true,
+    },
+  } as const;
+  const record = {
+    pubkey: AGENT,
+    attention: { [watch.slug]: watch },
+    config: {},
+  };
+  const stable = recordText(record);
+  await storage.set(key, stable);
+  const wakes = attentionWakes(storage, AGENT, () => NOW);
+  await wakes.activity(watch, { event: "fired", wake: "before-rewrite" });
+  expect(await wakes.recentActivity()).toMatchObject([
+    { event: "fired", id: "asks", started_turn: false },
+  ]);
+  const enabled = { ...record, attentionEnabled: true };
+  await writeRecord(storage, enabled);
+  expect(await wakes.recentActivity()).toMatchObject([
+    { event: "fired", id: "asks", started_turn: false },
+  ]);
+
+  // Stable can rewrite the exact same settings without retaining the marker.
+  await storage.set(key, recordText(enabled));
+  expect(await wakes.recentActivity()).toEqual([]);
+  await Promise.all([
+    writeRecord(storage, record),
+    wakes.activity(watch, { event: "fired", wake: "after-rewrite" }),
+  ]);
+  expect(await wakes.recentActivity()).toMatchObject([
+    { event: "fired", id: "asks", started_turn: false },
+  ]);
+
+  await storage.set(key, null);
+  await wakes.activity(watch, { event: "fired", wake: "after-leaving" });
+  expect(storage.get(key)).toBeNull();
+  expect(await wakes.recentActivity()).toEqual([]);
 });
 
 it("costs the turns each watch ran on its own, under the watch they ran for", async () => {

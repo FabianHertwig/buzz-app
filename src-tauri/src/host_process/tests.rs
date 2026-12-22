@@ -1329,7 +1329,10 @@ async fn claude_child_key(
         .map(|key| set("ANTHROPIC_API_KEY", key))
         .into_iter()
         .collect();
-    lists.set(ADA, rows, || Ok(true)).await.unwrap();
+    lists
+        .set(ADA, rows, || Ok(Some("buzz.claude-code".into())))
+        .await
+        .unwrap();
     let store = Arc::new(FakeStore::default());
     *store.text.lock().unwrap() = shared.map(str::to_owned);
     let shared = crate::claude_key::ClaudeKey::with(Box::new(store));
@@ -1337,7 +1340,9 @@ async fn claude_child_key(
     if !own_setup {
         secrets.push(crate::claude_key::SECRET.to_owned());
     }
-    let agent_env = lists.for_process(Some(ADA), &[]).await;
+    let agent_env = lists
+        .for_process(Some((ADA, "buzz.claude-code")), &[])
+        .await;
     let removed = HashMap::from([("ANTHROPIC_API_KEY".to_owned(), None)]);
     let inherited = [("ANTHROPIC_API_KEY".into(), "sk-ant-inherited".into())];
     let mut command = Command::new("/usr/bin/printenv");

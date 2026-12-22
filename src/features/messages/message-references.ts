@@ -87,7 +87,10 @@ function channelIndex(channels: readonly ChannelSummary[]): ChannelIndex {
  * jumps directly between `#` characters when idle and matches in O(text.length)
  * without allocating substrings.
  */
-function mentionedChannels(text: string, channels: readonly ChannelSummary[]) {
+export function mentionedChannels(
+  text: string,
+  channels: readonly ChannelSummary[],
+) {
   if (!channels.length) return [];
   let i = text.indexOf("#");
   if (i < 0) return [];

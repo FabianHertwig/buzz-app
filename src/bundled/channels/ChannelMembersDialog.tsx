@@ -26,11 +26,23 @@ import {
   type RefObject,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
+import {
+  agentOwnerLabel,
+  knownOwnerName,
+  OWNER_SUFFIX,
+  ownerProfileButtonLabel,
+  useArrivesLate,
+  YOUR_AGENT,
+} from "../../features/profiles/owner-label";
 import type { Navigation } from "../../features/navigation/controller";
 import type { Agents, Team } from "../../features/agents/service";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import { AgentCommunityScope } from "../../features/agents/AgentCommunityScope";
 import type { CommunityReader } from "../../features/communities/service";
+import { MEMBERSHIP_SECTION } from "../../features/communities/CommunityPickerItem";
+import { communityFromScope } from "../../features/relay/gifs";
+import type { CommunityMembership } from "../moderation/membership";
+import { ChannelInviteSection } from "./ChannelInviteSection";
 import { communityPresentation } from "../../features/communities/community-icon";
 import { buzzOpenUrl } from "../../features/navigation/buzz-links";
 import { splitPartition } from "../../features/relay/partition";
@@ -278,6 +290,10 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
   highlighted?: boolean | undefined;
   onHighlightMove?: ((key: string, event: PointerEvent) => void) | undefined;
 }) {
+  const ownAgent = !!verifiedOwner && verifiedOwner === session.viewer;
+  const lateOwner = useArrivesLate(
+    !!verifiedOwner && (ownAgent || !!ownerName),
+  );
   const addButtonProps = {
     variant: "prominent",
     size: "xs",
@@ -352,20 +368,28 @@ const MemberIdentityRow = memo(function MemberIdentityRow({
               </span>
             )}
           </span>
-          {ownerName && (
-            <span className={styles.manager}>
-              {"Managed by "}
+          {verifiedOwner && (ownAgent || ownerName) && (
+            <span
+              className={`${styles.manager}${lateOwner && !ownAgent ? " buzz-arrive" : ""}`}
+            >
               {ownerClickable ? (
                 <BaseButton
                   className={referenceStyles.link}
-                  aria-label={`Open owner profile: ${ownerName}`}
+                  aria-label={ownerProfileButtonLabel(
+                    agentOwnerLabel(verifiedOwner, session.viewer, ownerName),
+                    ownerName,
+                    ownAgent,
+                  )}
                   onClick={() => openProfile(ownerTarget)}
                 >
-                  {ownerName}
+                  {ownAgent ? YOUR_AGENT : ownerName}
                 </BaseButton>
+              ) : ownAgent ? (
+                YOUR_AGENT
               ) : (
                 ownerName
               )}
+              {!ownAgent && OWNER_SUFFIX}
             </span>
           )}
         </span>
@@ -631,6 +655,8 @@ export type ChannelMembersDialogProps = {
 type HostChannelMembersDialogProps = ChannelMembersDialogProps & {
   agents?: Agents;
   communities?: CommunityReader | undefined;
+  /** The community roster; its owners and admins can invite someone new. */
+  membership?: CommunityMembership | undefined;
   navigator?: Navigation | undefined;
   /** The visit that opened this dialog; leaving it retires late results. */
   signal?: AbortSignal | undefined;
@@ -654,6 +680,7 @@ export function ChannelMembersDialog({
   onOpenMessage,
   agents,
   communities,
+  membership,
   navigator,
   signal,
   visit = false,
@@ -919,6 +946,31 @@ export function ChannelMembersDialog({
   const solo = channel?.channelType === "solo";
   const dm = channel?.channelType === "dm";
   const place = solo ? "chat" : dm ? "DM" : "channel";
+  const inviteScope = splitPartition(session.scope);
+  const manageInviteLinks =
+    navigator && inviteScope
+      ? () => {
+          // Settings opens over this dialog's visit, which stays in history:
+          // closing Settings returns here. Settings owns focus meanwhile.
+          openingDestination.current = true;
+          void navigator
+            .open({
+              version: 1,
+              kind: "settings",
+              section: MEMBERSHIP_SECTION,
+              route: { version: 1, params: "invite" },
+              scope: inviteScope,
+            })
+            .finally(() => {
+              openingDestination.current = false;
+            });
+        }
+      : undefined;
+  // Only the host's own channel picker offers community invites.
+  const inviteCommunity =
+    channel && !solo && !dm && !memberActions
+      ? communityFromScope(session.scope)
+      : null;
   // The relay's moderation DM carries its notices; no one joins it.
   const moderationDm =
     dm &&
@@ -1171,6 +1223,16 @@ export function ChannelMembersDialog({
         formatPublicKey(key) ??
         "Unknown member",
     );
+  // An owner line names a real name, never a key.
+  const ownerLabel = (owner: string) => {
+    const verified = pageLabel(pageVerified(owner));
+    if (verified) return verified;
+    const name =
+      knownOwnerName(profiles.get(owner)) ??
+      knownOwnerName(searchProfiles.get(owner)) ??
+      knownOwnerName(known.get(owner));
+    return name ? resolveName(owner, name) : "";
+  };
   // A whole key or npub, with or without `nostr:`, finds its owner.
   const typedKey = typedPublicKey(text);
   const lowerText = text.toLowerCase();
@@ -2183,11 +2245,7 @@ export function ChannelMembersDialog({
         }
         verifiedOwner={owner}
         onChange={chooseChange}
-        ownerName={
-          owner
-            ? `${label(owner)}${owner === session.viewer ? " (you)" : ""}`
-            : ""
-        }
+        ownerName={owner ? ownerLabel(owner) : ""}
         target={target}
         clickable={!!target && !!onOpenLink && !!canOpenLink?.(target)}
         ownerTarget={ownerTarget}
@@ -2989,6 +3047,12 @@ export function ChannelMembersDialog({
                   })}
                 </ul>
               </section>
+            )}
+            {inviteCommunity && membership && manageInviteLinks && (
+              <ChannelInviteSection
+                membership={membership}
+                onInvite={manageInviteLinks}
+              />
             )}
             {nameError && (
               <p role="status" className="text-body-sm text-subtle">

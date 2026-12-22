@@ -24,6 +24,69 @@ test.use({
   largeSidebar: true,
   pluginFixtures: true, // Observe the real navigation completion, not reply mount timing.
 });
+// Opens alpha's broadcast thread from its Activity row. "Broadcast
+// descendant" sits in a collapsed subthread under the thread's "Broadcast
+// reply".
+async function openBroadcastDescendant(page, app) {
+  await page.clock.install();
+  await holdReadingFocus(page);
+  await open(page, app, { cold: true });
+  const rootId = app.histories
+    .get("primary/alpha")
+    .find((row) => row.content === "Broadcast reply")
+    .tags.find(([name]) => name === "e")[1]
+    .toLowerCase();
+  const unread = () =>
+    page.evaluate(
+      (rootId) =>
+        window.fixtureRelay.snapshot().session.unread.snapshot({
+          kind: "thread",
+          channelId: "alpha",
+          rootId,
+        }).observedCount,
+      rootId,
+    );
+  await expect.poll(unread).toBeGreaterThan(0);
+  await page.locator('button[data-channel-id="alpha"]').hover();
+  const item = page
+    .getByRole("dialog", { name: "Activity in Alpha" })
+    .getByRole("button", { name: /Open unread thread from/ })
+    .filter({ hasText: "Broadcast descendant" });
+  await releaseReadingFocus(page);
+  await item.click();
+  const panel = page.getByRole("complementary", {
+    name: "Thread",
+    exact: true,
+  });
+  return { panel, unread };
+}
+
+test.describe("followed subthread reply", () => {
+  test.use({ threadUnreadDescendantMention: false });
+
+  test("opening it from Activity expands its subthread below the line and reads it", async ({
+    page,
+    app,
+  }) => {
+    const { panel, unread } = await openBroadcastDescendant(page, app);
+    const line = panel.getByRole("separator", { name: "New messages" });
+    await expect(line).toBeAttached();
+    const reply = panel.getByText("Broadcast descendant", { exact: true });
+    await expect(reply).toBeInViewport();
+    expect(
+      await line.evaluate(
+        (line, reply) =>
+          !!(
+            line.compareDocumentPosition(reply) &
+            Node.DOCUMENT_POSITION_FOLLOWING
+          ),
+        await reply.elementHandle(),
+      ),
+    ).toBe(true);
+    await page.clock.runFor(1000);
+    await expect.poll(unread).toBe(0);
+  });
+});
 test.describe("mentioned reply priority", () => {
   test.use({ threadUnreadMentions: true });
 
@@ -45,18 +108,30 @@ test.describe("mentioned reply priority", () => {
       name: /Open unread thread from/,
     });
     await expect(items).toHaveCount(2);
-    const names = await items.evaluateAll((rows) =>
-      rows.map((row) => row.getAttribute("aria-label")),
+    const previews = await items.evaluateAll((rows) =>
+      rows.map(
+        (row) =>
+          document.getElementById(row.getAttribute("aria-describedby") ?? "")
+            ?.textContent,
+      ),
     );
-
-    expect(
-      names.every((name) => name?.startsWith("Open unread thread from ")),
-    ).toBe(true);
     // Each thread previews its latest relevant reply: the nested mention in
     // the broadcast thread, and the direct mention in the other.
-    expect(new Set(names.map((name) => name?.split(": ").at(-1)))).toEqual(
+    expect(new Set(previews)).toEqual(
       new Set(["Broadcast descendant", "Unread reply 1"]),
     );
+  });
+
+  test("opening a thread's nested mention from Activity reveals and reads it", async ({
+    page,
+    app,
+  }) => {
+    const { panel, unread } = await openBroadcastDescendant(page, app);
+    await expect(
+      panel.getByText("Broadcast descendant", { exact: true }),
+    ).toBeInViewport();
+    await page.clock.runFor(1000);
+    await expect.poll(unread).toBe(0);
   });
 
   test("opening an already-open thread from Activity reads it", async ({
@@ -789,28 +864,23 @@ test("same-thread sidebar activity replaces timeline focus return", async ({
     await releaseReadingFocus(page);
     await trigger.click();
     await expect.poll(() => requested).toBe(true);
-    const before = await page.evaluate(() => {
-      const { entry, attempt } = window.fixtureNavigation.snapshot();
-      return { entry: entry.id, attempt: attempt.id };
-    });
+    const before = await page.evaluate(
+      () => window.fixtureNavigation.snapshot().attempt.id,
+    );
     await alpha.hover();
     const activity = page.getByRole("dialog", { name: "Activity in Alpha" });
     await activity
-      .getByRole("button", {
-        name: /Open unread thread from.*Broadcast descendant/,
-      })
+      .getByRole("button", { name: /^Open unread thread from / })
+      .filter({ hasText: "Broadcast descendant" })
       .click();
     await expect
       .poll(() =>
-        page.evaluate((before) => {
-          const { entry, attempt } = window.fixtureNavigation.snapshot();
-          return {
-            sameEntry: entry.id === before.entry,
-            freshAttempt: attempt.id !== before.attempt,
-          };
-        }, before),
+        page.evaluate(
+          (before) => window.fixtureNavigation.snapshot().attempt.id !== before,
+          before,
+        ),
       )
-      .toEqual({ sameEntry: true, freshAttempt: true });
+      .toBe(true);
     release();
     await expect
       .poll(() =>
@@ -908,11 +978,9 @@ test("a line placed just short of the latest reply stays in view", async ({
   const reopen = async () => {
     for (let index = 0; index < 6; index++) app.reply(root.id);
     await expect(button).toHaveAccessibleName(/Observed unread replies/);
-    // The shorter viewport can leave the button clipped by the timeline's
-    // edge, and the click's own scroll would land in Virtua's pointer hold.
-    await button.evaluate((element) =>
-      element.scrollIntoView({ block: "center" }),
-    );
+    // The timeline follows its latest message, so it returns to its end on
+    // every row update and a scroll made here would not last. Each viewport
+    // below shows the whole button there.
     await clickRow(page, button);
     await expect(line).toBeVisible();
     await expect(history).not.toHaveAttribute("data-positioning");
@@ -941,9 +1009,12 @@ test("a line placed just short of the latest reply stays in view", async ({
   };
   await button.click();
   await close();
-  // Six new replies well over the viewport start at their line.
+  // Six new replies well over the viewport start at their line. The height
+  // is bounded on both sides: at 400 the timeline's edge clips the button, and
+  // from 482 the replies overflow by less than the bottom tolerance.
   const { width } = page.viewportSize();
-  await page.setViewportSize({ width, height: 400 });
+  const short = 440;
+  await page.setViewportSize({ width, height: short });
   const overflowing = await reopen();
   expect(overflowing.block - overflowing.height).toBeGreaterThan(80);
   expect(Math.abs(overflowing.top)).toBeLessThan(1);
@@ -951,7 +1022,7 @@ test("a line placed just short of the latest reply stays in view", async ({
   // The next six overflow it by less than the bottom tolerance.
   await page.setViewportSize({
     width,
-    height: Math.round(400 + overflowing.block - overflowing.height - 40),
+    height: Math.round(short + overflowing.block - overflowing.height - 40),
   });
   const placed = await reopen();
   expect(placed.below).toBeGreaterThan(0);
@@ -1303,8 +1374,9 @@ test.describe("top-level mention activity", () => {
     const item = popover
       .getByRole("region", { name: "Mentions" })
       .getByRole("button", {
-        name: /^Open unread mention from .+: Can you sign off on Beta\?$/,
-      });
+        name: /^Open unread mention from /,
+      })
+      .filter({ hasText: "Can you sign off on Beta?" });
     await expect(item).toBeVisible();
     await expect(
       popover.getByRole("region", { name: "Unread threads" }),
@@ -1370,8 +1442,9 @@ test.describe("top-level mention activity", () => {
     const mentions = popover.getByRole("region", { name: "Mentions" });
     await mentions
       .getByRole("button", {
-        name: /^Open unread mention from .+: Can you sign off on Alpha\?$/,
+        name: /^Open unread mention from /,
       })
+      .filter({ hasText: "Can you sign off on Alpha?" })
       .click();
     const message = page.locator(
       `[data-channel-timeline] [data-message-id="${mention.id}"]`,

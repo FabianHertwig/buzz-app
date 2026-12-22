@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
   ChannelList,
@@ -145,6 +151,123 @@ it("lets the joined list own a name the directory also carries", () => {
   expect(screen.getByRole("link", { name: "#general" })).toHaveAttribute(
     "href",
     "buzz://channel/open-general",
+  );
+});
+
+/** A row's directory, scoped to the one text it renders. */
+function ScopedBody({
+  text,
+  session,
+}: {
+  text: string;
+  session: RelaySession;
+}) {
+  const directory = useReferenceDirectory(session, undefined, [text]);
+  return (
+    <ReferenceText
+      text={text}
+      mentions={[]}
+      directory={directory}
+      renderText={(part) => part}
+      onOpenLink={() => true}
+      session={session}
+    />
+  );
+}
+
+it("keeps a scoped row current for the channels its text names, and leaves it be for the rest", () => {
+  const h = session([
+    { id: "design-id", name: "design" },
+    { id: "other-id", name: "other" },
+  ]);
+  const { result } = renderHook(() =>
+    useReferenceDirectory(h.session, undefined, ["See #design and #later."]),
+  );
+  const first = result.current;
+  expect(first.named.map(({ id }) => id)).toEqual(["design-id"]);
+  // A rename, archive or new channel the text can't name is not this row's news.
+  act(() =>
+    h.rename([
+      { id: "design-id", name: "design" },
+      { id: "other-id", name: "renamed-other" },
+      { id: "new-id", name: "fresh" },
+    ]),
+  );
+  expect(result.current).toBe(first);
+  // Its own channel's rename, and a channel that arrives under a name it
+  // already wrote, are.
+  act(() =>
+    h.rename([
+      { id: "design-id", name: "design", private: true },
+      { id: "later-id", name: "later" },
+    ]),
+  );
+  expect(result.current).not.toBe(first);
+  expect(result.current.named.map(({ id }) => id)).toEqual([
+    "design-id",
+    "later-id",
+  ]);
+});
+
+it("skips channel subscriptions for plain prose and keeps the shared array on escapes", () => {
+  const h = session([
+    { id: "design-id", name: "design" },
+    { id: "other-id", name: "other" },
+  ]);
+  const plain = renderHook(() =>
+    useReferenceDirectory(h.session, undefined, ["hello world"]),
+  );
+  expect(plain.result.current.channels).toEqual([]);
+  expect(plain.result.current.named).toEqual([]);
+  const beforePlain = plain.result.current;
+  act(() => h.rename([{ id: "design-id", name: "hello" }]));
+  expect(plain.result.current).toBe(beforePlain);
+
+  const escaped = renderHook(() =>
+    useReferenceDirectory(h.session, undefined, ["R&D #hello"]),
+  );
+  const full = renderHook(() => useReferenceDirectory(h.session));
+  expect(escaped.result.current.named).toBe(full.result.current.named);
+
+  // External-only URLs skip joined-channel subscriptions too.
+  const external = renderHook(() =>
+    useReferenceDirectory(h.session, undefined, [
+      "Read https://example.org/docs",
+    ]),
+  );
+  expect(external.result.current.channels).toEqual([]);
+  expect(external.result.current.named).toEqual([]);
+
+  // Scheme-less community /open/ links reuse the shared joined array directly.
+  const bareCommunity = renderHook(() =>
+    useReferenceDirectory(h.session, undefined, [
+      "See community.example/open/channel/design-id",
+    ]),
+  );
+  expect(bareCommunity.result.current.channels).toBe(
+    full.result.current.channels,
+  );
+
+  const relayed = renderHook(() =>
+    useReferenceDirectory(h.session, undefined, {
+      texts: [],
+      channelIds: ["design-id"],
+    }),
+  );
+  expect(relayed.result.current.channels.map(({ id }) => id)).toEqual([
+    "design-id",
+  ]);
+  expect(relayed.result.current.named).toEqual([]);
+});
+
+it("links a scoped row's #name once its channel is renamed to, or listed under, that name", () => {
+  const h = session([{ id: "joined", name: "design" }]);
+  render(<ScopedBody text="Ask in #release." session={h.session} />);
+  expect(screen.queryByRole("link", { name: "#release" })).toBeNull();
+  act(() => h.rename([{ id: "joined", name: "release" }]));
+  expect(screen.getByRole("link", { name: "#release" })).toHaveAttribute(
+    "href",
+    "buzz://channel/joined",
   );
 });
 

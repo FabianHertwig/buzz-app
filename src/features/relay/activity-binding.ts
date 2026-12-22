@@ -11,9 +11,11 @@ import {
   MuteSync,
   type CarryoverSource,
 } from "./activity-carryover";
+import { createFollowRelay, type FollowChoices } from "./activity-follows";
 import type { ActivityStore } from "./activity-store";
 import { liveMessage } from "./activity-unread";
 import type { RelayEvent } from "./events";
+import type { CarryoverChannel } from "./unread";
 
 /** The longest a reconnect waits before its `since` read, so clients that
  * reconnect together after a relay restart spread their reads. */
@@ -29,6 +31,9 @@ const SEEN_LIMIT = 4096;
 export type RelayActivityBinding = Readonly<{
   store: ActivityStore;
   source: CarryoverSource;
+  follows: FollowChoices;
+  /** Whether this client sent the message with this id. */
+  sentHere(id: string): boolean;
   /** Confirmed mute preferences for the mute sync: continues reporting
    * confirmed changes even if a later preferences refresh fails (whereas
    * `source.muted` waits for `status === "ready"`). */
@@ -40,7 +45,11 @@ export type RelayActivityBinding = Readonly<{
 }>;
 
 /** Applies new live messages to the rows once each. */
-function liveObserver(store: ActivityStore, viewer: string) {
+function liveObserver(
+  store: ActivityStore,
+  viewer: string,
+  sentHere: (id: string) => boolean,
+) {
   const seen = new Set<string>();
   return (events: readonly RelayEvent[]) => {
     for (const event of events) {
@@ -49,20 +58,24 @@ function liveObserver(store: ActivityStore, viewer: string) {
       seen.add(message.id);
       if (seen.size > SEEN_LIMIT)
         seen.delete(seen.values().next().value as string);
-      store.observe(message);
+      store.observe(
+        message.own ? { ...message, sentHere: sentHere(message.id) } : message,
+      );
     }
   };
 }
 
-/** Calls `joined` when the member channels gain one. */
-function joinWatcher(source: CarryoverSource, joined: () => void) {
-  const ids = () => new Set(source.channels().map((channel) => channel.id));
-  let members = ids();
+/** Calls `gained` with the member channels just added. */
+function joinWatcher(
+  source: CarryoverSource,
+  gained: (channels: readonly CarryoverChannel[]) => void,
+) {
+  let members = new Set(source.channels().map((channel) => channel.id));
   return () => {
-    const next = ids();
-    const grew = [...next].some((id) => !members.has(id));
-    members = next;
-    if (grew) joined();
+    const channels = source.channels();
+    const added = channels.filter((channel) => !members.has(channel.id));
+    members = new Set(channels.map((channel) => channel.id));
+    if (added.length) gained(added);
   };
 }
 
@@ -71,6 +84,8 @@ function joinWatcher(source: CarryoverSource, joined: () => void) {
 export function bindRelayActivity({
   store,
   source,
+  follows,
+  sentHere,
   followerMuted,
   subscribeRoster,
   subscribeMuted,
@@ -79,12 +94,42 @@ export function bindRelayActivity({
 }: RelayActivityBinding) {
   const mutes = new MuteSync(store, followerMuted ?? source.muted, random);
   const carryover = createCarryover(source, store, mutes, random);
+  const followRelay = createFollowRelay({
+    store,
+    choices: follows,
+    channels: source.channels,
+    random,
+  });
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let mutesReady = false;
   let lastSinceSeq = store.sinceReadCompleted;
   let carryScheduled = false;
   let closed = false;
   const sync = () => void store.sync();
+  let followsDue = false;
+  let focused = false;
+  let catchingUp = false;
+  /** With the channels known, so a later one is a join. */
+  const followsReady = () =>
+    store.relayStatus === "ready" && source.confirmed();
+  const readFollows = () => {
+    if (!followsDue && !focused) return;
+    if (catchingUp || !followsReady()) return;
+    if (followsDue) void followRelay.read();
+    else if (focused) followRelay.readIfStale();
+    followsDue = false;
+    focused = false;
+  };
+  /** The list, then one read of the follows for every catch-up meanwhile. When
+   * the list read fails, the store's own retry gets there. */
+  const catchUp = () => {
+    followsDue = true;
+    catchingUp = true;
+    void store.sync().then(() => {
+      catchingUp = false;
+      readFollows();
+    });
+  };
   /** Trigger `mutes.follow()` only on the transition into ready-after-move or when an
    * unsettled mute outcome gets a new post-write `since` read, avoiding a full
    * row scan on every unrelated live message or read emit. */
@@ -109,9 +154,16 @@ export function bindRelayActivity({
       void carryover.run().then(checkMutesReady);
     });
   };
-  const joined = joinWatcher(source, sync);
+  const joined = joinWatcher(source, (added) => {
+    // A Solo chat started here has no earlier follows to read.
+    const joins = added.filter((channel) => !channel.pending);
+    if (!joins.length) return sync();
+    followRelay.joined(new Set(joins.map((channel) => channel.id)));
+    catchUp();
+  });
   const stops = [
     store.subscribe(() => {
+      readFollows();
       if (!store.isCarried) carry();
       else checkMutesReady();
     }),
@@ -120,6 +172,7 @@ export function bindRelayActivity({
     }),
     subscribeRoster(() => {
       joined();
+      readFollows();
       if (!store.isCarried) carry();
     }),
     subscribeMuted(() => {
@@ -130,15 +183,22 @@ export function bindRelayActivity({
       if (!store.isCarried) carry();
     }),
   ];
-  const onFocus = () => void store.syncIfStale(FOCUS_SYNC_FLOOR_MS);
+  const onFocus = () => {
+    void store.syncIfStale(FOCUS_SYNC_FLOOR_MS);
+    focused = true;
+    readFollows();
+  };
   target?.addEventListener("focus", onFocus);
-  sync();
+  catchUp();
   return {
     /** New live events only, never replay or history. */
-    live: liveObserver(store, source.viewer),
+    live: liveObserver(store, source.viewer, sentHere),
+    /** `set_state` for a mute the preferences already show, with its outcome. */
+    mute: (channelId: string, muted: boolean) =>
+      mutes.request(channelId, muted ? "muted" : "default"),
     reconnect() {
       clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(sync, random() * RECONNECT_JITTER_MS);
+      reconnectTimer = setTimeout(catchUp, random() * RECONNECT_JITTER_MS);
     },
     dispose() {
       closed = true;
@@ -146,6 +206,7 @@ export function bindRelayActivity({
       target?.removeEventListener("focus", onFocus);
       for (const stop of stops) stop();
       carryover.dispose();
+      followRelay.dispose();
       mutes.dispose();
       store.dispose();
     },

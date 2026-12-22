@@ -730,9 +730,11 @@ test("profile plumbing: exact avatar/mention targets, thread enrichment, lifecyc
   ).toHaveAttribute("data-size", "fill");
   await expect(panel.getByText("Agent profile", { exact: true })).toBeVisible();
   const identity = panel.getByRole("region", { name: "Agent identity" });
-  await expect(identity).toContainText("Managed by");
+  await expect(identity).toContainText("Your agent");
   await expect(
-    identity.getByRole("button", { name: "Open owner profile: Viewer (you)" }),
+    identity.getByRole("button", {
+      name: "Your agent, open owner profile: Viewer (you)",
+    }),
   ).toBeVisible();
   // Existing navigation journey also proves keyboard copy in the host.
   await expect(panel.getByRole("tab", { name: "Memories" })).toHaveCount(0);

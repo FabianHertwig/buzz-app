@@ -14,6 +14,7 @@ import {
 } from "vitest";
 import { ReadError } from "./errors";
 import { ApiPaused } from "./http-admission";
+import { createRecovery, loadState } from "./recovery";
 import { FRESH_FOR } from "./store";
 import { finalizeEvent, getPublicKey, type EventTemplate } from "nostr-tools";
 import { PublishRejected } from "./outbox";
@@ -228,9 +229,29 @@ describe("bounded visibility recovery", () => {
     h.owner.dispose();
   });
 
-  it("exhausts four reads, then surfaces an error a manual retry can clear", async () => {
+  it("keeps the hidden list when a refresh without a record changes nothing", async () => {
     const h = harness();
     const lifecycle = h.owner.capability;
+    await lifecycle.refreshVisibility();
+    const hidden = lifecycle.snapshot().hidden;
+    await lifecycle.refreshVisibility();
+    expect(lifecycle.snapshot()).toEqual({ status: "ready", hidden: [] });
+    expect(lifecycle.snapshot().hidden).toBe(hidden);
+    h.owner.dispose();
+  });
+
+  it("exhausts four reads, then hands a transient error to recovery and keeps the list", async () => {
+    const h = harness();
+    const lifecycle = h.owner.capability;
+    h.setVisible([
+      h.record(30622, [
+        ["d", viewer],
+        ["p", viewer],
+        ["h", id],
+      ]),
+    ]);
+    await lifecycle.refreshVisibility();
+    h.read.mockClear();
     h.read.mockRejectedValue(new ReadError("unavailable", "offline", 503));
     const pending = lifecycle.refreshVisibility();
     await vi.advanceTimersByTimeAsync(0);
@@ -243,16 +264,140 @@ describe("bounded visibility recovery", () => {
     await pending;
     expect(lifecycle.snapshot()).toEqual({
       status: "error",
-      hidden: [],
+      hidden: [id],
       error: "offline",
+      transient: true,
     });
+    expect(loadState(lifecycle.snapshot())).toBe("failed");
     await vi.advanceTimersByTimeAsync(120_000);
     expect(h.read).toHaveBeenCalledTimes(4);
     h.read.mockResolvedValue([]);
     await lifecycle.refreshVisibility();
-    expect(lifecycle.snapshot().status).toBe("ready");
+    expect(lifecycle.snapshot()).toEqual({ status: "ready", hidden: [id] });
     h.owner.dispose();
   });
+
+  it("lets session recovery read once per tick, and every refresh read the writer a failed strong read still needs", async () => {
+    const h = harness();
+    const lifecycle = h.owner.capability;
+    const recovery = createRecovery([
+      {
+        subscribe: lifecycle.subscribe,
+        status: () => loadState(lifecycle.snapshot()),
+        retry: () =>
+          void lifecycle.refreshVisibility(undefined, { recovery: true }),
+      },
+    ]);
+    const settings = () => h.read.mock.calls.at(-1)?.[1];
+    const strong = () =>
+      h.read.mock.calls
+        .at(-1)?.[0]
+        .every((filter: ReadFilter) => filter.consistency === "strong");
+    h.read.mockRejectedValue(new ReadError("unavailable", "offline", 503));
+    const pending = lifecycle.refreshVisibility(undefined, { strong: true });
+    await vi.advanceTimersByTimeAsync(5250);
+    await pending;
+    expect(h.read).toHaveBeenCalledTimes(4);
+    expect(recovery.snapshot().recovering).toBe(true);
+    // Each recovery tick is one background read, still from the writer.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.read).toHaveBeenCalledTimes(5);
+    expect(settings()).toMatchObject({ priority: "background" });
+    expect(strong()).toBe(true);
+    expect(lifecycle.snapshot()).toMatchObject({
+      status: "error",
+      transient: true,
+    });
+    // An ordinary trigger before the next tick reads the writer too, even
+    // one a recent read would otherwise answer.
+    h.read.mockResolvedValue([]);
+    await lifecycle.refreshVisibility(undefined, { ifStale: true });
+    expect(h.read).toHaveBeenCalledTimes(6);
+    expect(settings()).toMatchObject({ priority: "foreground" });
+    expect(strong()).toBe(true);
+    expect(lifecycle.snapshot().status).toBe("ready");
+    expect(recovery.snapshot().recovering).toBe(false);
+    // Satisfied: later recovery reads use replicas again.
+    h.read.mockRejectedValueOnce(new ReadError("unavailable", "offline", 503));
+    await lifecycle.refreshVisibility(undefined, { recovery: true });
+    expect(h.read).toHaveBeenCalledTimes(7);
+    expect(strong()).toBe(false);
+    recovery.dispose();
+    h.owner.dispose();
+  });
+
+  it("reads the writer again for a trailing strong refresh a pending writer read predates", async () => {
+    const h = harness();
+    const lifecycle = h.owner.capability;
+    h.read.mockRejectedValue(new ReadError("unavailable", "offline", 503));
+    const failed = lifecycle.refreshVisibility(undefined, { strong: true });
+    await vi.advanceTimersByTimeAsync(5250);
+    await failed;
+    expect(h.read).toHaveBeenCalledTimes(4);
+    // Recovery's writer read is pending when an unconfirmed Hide lands.
+    let release!: (events: never[]) => void;
+    h.read.mockImplementationOnce(
+      () => new Promise((resolve) => (release = resolve)),
+    );
+    const pending = lifecycle.refreshVisibility(undefined, { recovery: true });
+    expect(h.read).toHaveBeenCalledTimes(5);
+    h.read.mockResolvedValue([]);
+    const refresh = lifecycle.refreshVisibility(undefined, {
+      consistency: "strong",
+      trailing: true,
+    });
+    release([]);
+    await pending;
+    await refresh;
+    expect(h.read).toHaveBeenCalledTimes(6);
+    expect(
+      h.read.mock.calls
+        .at(-1)?.[0]
+        .every((filter: ReadFilter) => filter.consistency === "strong"),
+    ).toBe(true);
+    h.owner.dispose();
+  });
+
+  it.each([
+    ["a caller without a signal still reads", false, 2],
+    ["only a cancelled caller reads nothing more", true, 1],
+  ])(
+    "a trailing refresh joined by %s after the first caller cancels",
+    async (_name, alone, reads) => {
+      const h = harness();
+      const lifecycle = h.owner.capability;
+      let release!: (events: never[]) => void;
+      h.read.mockImplementationOnce(
+        () => new Promise((resolve) => (release = resolve)),
+      );
+      const pending = lifecycle.refreshVisibility();
+      h.read.mockResolvedValue([]);
+      // The sidebar queues first, then may be joined by Refresh channels.
+      const sidebar = new AbortController();
+      const queued = lifecycle.refreshVisibility(sidebar.signal, {
+        trailing: true,
+      });
+      const refresh = alone
+        ? Promise.resolve()
+        : lifecycle.refreshVisibility(undefined, {
+            consistency: "strong",
+            trailing: true,
+          });
+      sidebar.abort();
+      release([]);
+      await pending;
+      await queued;
+      await refresh;
+      expect(h.read).toHaveBeenCalledTimes(reads);
+      if (!alone)
+        expect(
+          h.read.mock.calls
+            .at(-1)?.[0]
+            .every((filter: ReadFilter) => filter.consistency === "strong"),
+        ).toBe(true);
+      h.owner.dispose();
+    },
+  );
 
   it.each([
     new ReadError("denied", "denied", 403),
@@ -261,10 +406,12 @@ describe("bounded visibility recovery", () => {
     const h = harness();
     h.read.mockRejectedValue(error);
     await h.owner.capability.refreshVisibility();
-    expect(h.owner.capability.snapshot()).toMatchObject({
+    expect(h.owner.capability.snapshot()).toEqual({
       status: "error",
+      hidden: [],
       error: error.message,
     });
+    expect(loadState(h.owner.capability.snapshot())).toBe("settled");
     await vi.advanceTimersByTimeAsync(120_000);
     expect(h.read).toHaveBeenCalledOnce();
     h.owner.dispose();

@@ -54,6 +54,7 @@ it("registers both surfaces under the injecting plugin scope, removes and replac
     apply(ctx) {
       const conversation = ctx.conversation;
       expect(conversation.messageOpenActions).toBe(true);
+      expect(conversation.messageActionPopovers).toBe(true);
       expect(conversation.summaryAccessories).toBe(true);
       expect(conversation.attachmentSizes).toBe(true);
       expect(conversation.sendTools).toBe(true);
@@ -295,6 +296,14 @@ it("accepts a boolean ownsSurface on a message renderer and rejects anything els
     inject: ["conversation"],
     apply(ctx) {
       const base = { title: "Card", matches: () => true, component: Component };
+      for (const minimized of [null, { badge: 1 }, { title: "Card" }])
+        expect(() =>
+          ctx.conversation.registerMessage({
+            ...base,
+            id: "bad",
+            minimized,
+          } as never),
+        ).toThrow("minimized");
       for (const ownsSurface of ["true", 1, null, {}])
         expect(() =>
           ctx.conversation.registerMessage({
@@ -375,6 +384,52 @@ it("accepts a tool placed beside Send and rejects any other placement", async ()
   expect(h.service.tools.snapshot().map((tool) => tool.placement)).toEqual([
     "send",
   ]);
+});
+
+it("rejects a message action popover without a title and component, or off a menu action, and keeps an accepted one as registered", async () => {
+  const popover = { title: "Other language", component: Component };
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = {
+        id: "translate",
+        title: "Translate",
+        placement: "menu" as const,
+        matches: () => true,
+        component: Component,
+      };
+      for (const popover of [
+        null,
+        { title: "Other language" },
+        { title: " ", component: Component },
+        { component: Component },
+      ])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            popover,
+          } as never),
+        ).toThrow("popover");
+      for (const placement of ["toolbar", "open", undefined])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            placement,
+            popover: { title: "Other language", component: Component },
+          } as never),
+        ).toThrow("popover");
+      ctx.conversation.registerMessageAction({ ...base, popover });
+      popover.title = "";
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
+  );
+  expect(h.service.actions.snapshot()[0]?.popover).toEqual({
+    title: "Other language",
+    component: Component,
+  });
 });
 
 it("rejects a link renderer order that is neither a number nor a function", async () => {
@@ -557,6 +612,49 @@ it("registers a details policy and withdraws it with its plugin", async () => {
   await vi.waitFor(() =>
     expect(h.service.detailsPolicies.snapshot()).toHaveLength(0),
   );
+});
+
+it("withdraws minimization and thread broadcast policies with their plugin", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      expect(ctx.conversation.minimizedMessages).toBe(true);
+      for (const invalid of [
+        { id: undefined },
+        { subscribe: null },
+        { keepExpanded: true },
+      ])
+        expect(() =>
+          ctx.conversation.registerMinimizationPolicy?.({
+            id: "invalid",
+            keepExpanded: () => false,
+            subscribe: () => () => {},
+            ...invalid,
+          } as never),
+        ).toThrow("minimization");
+      ctx.conversation.registerMinimizationPolicy?.({
+        id: "mentions",
+        keepExpanded: ({ message, viewer }) =>
+          !!viewer && message.mentions.includes(viewer),
+        subscribe: () => () => {},
+      });
+      ctx.conversation.registerThreadBroadcastPolicy?.({
+        id: "private-replies",
+        hide: ({ hasOtherHuman }) => !hasOtherHuman,
+        subscribe: () => () => {},
+      });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(1),
+  );
+  expect(h.service.minimizationPolicies.snapshot()).toHaveLength(1);
+  h.runtime.reconcile([]);
+  await vi.waitFor(() =>
+    expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(0),
+  );
+  expect(h.service.minimizationPolicies.snapshot()).toHaveLength(0);
 });
 
 it("registers a composer default and withdraws it with its plugin", async () => {
@@ -749,7 +847,7 @@ it("makes a supplement only through registerCompletionSupplement", async () => {
 });
 it.each([
   [emoji, ["typeahead"]],
-  [mentions, ["typeahead", "folders", "skills"]],
+  [mentions, ["typeahead", "quiet", "folders", "skills"]],
 ])(
   "bundled plugin registers its own completion providers",
   async (module, ids) => {

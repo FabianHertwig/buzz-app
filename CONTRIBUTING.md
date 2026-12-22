@@ -85,7 +85,8 @@ key, in the same communities.
   first. Adding a plugin to this repository needs a core maintainer's agreement.
 - This repository is public, and every feature must work for any community.
   Don't commit anything specific to one company, such as internal hosts, links
-  or org names. Put that in a private plugin.
+  or org names. Put that in a private plugin. For citations, see the
+  [exception for ID-only Buzz links](AGENTS.md#open-source-boundary).
 - If your change affects how people use the app, update the
   [help guide](docs/buzz-help.md). Agents read it to answer questions.
 

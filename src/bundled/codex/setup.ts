@@ -3,10 +3,11 @@
 // `codex` the user installed, and shares their `~/.codex` sign-in and
 // settings.
 import { withProviderWords } from "../../features/agents/failure-words";
-import type {
-  HostManaged,
-  HostRequest,
-  HostResponse,
+import {
+  PROCESS_LIMIT,
+  type HostManaged,
+  type HostRequest,
+  type HostResponse,
 } from "../../features/host/service";
 import type { CodexLauncher } from "./launcher";
 import { AppServer, listModels, needsSignIn, type Spawn } from "./rpc";
@@ -15,7 +16,7 @@ export type CodexStatus =
   | Readonly<{ state: "missing" }>
   | Readonly<{ state: "signed-out"; version: string }>
   | Readonly<{ state: "ready"; version: string }>
-  | Readonly<{ state: "error"; message: string }>;
+  | Readonly<{ state: "error"; message: string; version?: string }>;
 
 const CHECK_TIMEOUT_MS = 15_000;
 export type Request = (input: HostRequest) => Promise<HostResponse>;
@@ -129,7 +130,11 @@ export async function checkCodex(spawn: Spawn): Promise<CodexStatus> {
       clearTimeout(timer);
       await rpc.close();
     }
-  } catch {
+  } catch (error) {
+    // Too many processes to check is not a sign-in to fix, and the copy that
+    // answered `--version` is still there.
+    if (error === PROCESS_LIMIT)
+      return { state: "error", message: error, version };
     return { state: "signed-out", version };
   }
 }

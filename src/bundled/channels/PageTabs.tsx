@@ -91,6 +91,7 @@ import {
 } from "../../features/messages/reply-hold";
 import { ConversationActionProviders } from "../../features/conversation/Conversation";
 import { InlineThreadSheet } from "./InlineThreadSheet";
+import { ThreadTitlePresentationMenuItems } from "./ThreadTitlePresentationMenuItems";
 import { composesIn, placeOpening } from "./placement";
 
 export type { PageTabOptions, PageTabsProps, PageTabTarget };
@@ -655,6 +656,8 @@ export function PageTabs({
   const primaryChannel =
     primaryTarget &&
     channels.find((channel) => channel.id === primaryTarget.channelId);
+  const canOpenPrimary =
+    !!primaryChannel && secondary.canOpenConversation(primaryChannel.id);
   const { readingOnly } = useComposerWrites(
     session,
     primaryChannel?.id,
@@ -1030,10 +1033,12 @@ export function PageTabs({
                         label,
                         icon,
                         toolbar: (workspace?.headerActions ||
-                          !!workspace?.actions?.length) && (
+                          !!workspace?.actions?.length ||
+                          (!!workspace && canOpenPrimary)) && (
                           <>
                             {workspace?.headerActions}
-                            {!!workspace?.actions?.length && (
+                            {(!!workspace?.actions?.length ||
+                              (!!workspace && canOpenPrimary)) && (
                               <MenuRoot>
                                 <MenuTrigger
                                   render={
@@ -1052,7 +1057,7 @@ export function PageTabs({
                                   }
                                 />
                                 <MenuPopup align="end">
-                                  {workspace.actions.map((action) => (
+                                  {workspace?.actions?.map((action) => (
                                     <MenuItem
                                       key={action.label}
                                       onClick={() => action.run()}
@@ -1060,6 +1065,13 @@ export function PageTabs({
                                       {action.label}
                                     </MenuItem>
                                   ))}
+                                  {canOpenPrimary && primaryChannel && (
+                                    <ThreadTitlePresentationMenuItems
+                                      scope={scope}
+                                      channelId={primaryChannel.id}
+                                      separator={!!workspace?.actions?.length}
+                                    />
+                                  )}
                                 </MenuPopup>
                               </MenuRoot>
                             )}
