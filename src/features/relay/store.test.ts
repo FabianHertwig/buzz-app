@@ -3132,7 +3132,10 @@ it("re-reads an unchanged head as it was and a changed one with its change", asy
 
 it("reuses a head's event copies and takes the latest signed bounds", async () => {
   setFlagsFromString("--expose-gc");
-  const collect = runInNewContext("gc") as () => void;
+  const collect = runInNewContext("gc") as (options?: {
+    type?: "major" | "minor";
+    execution?: "sync" | "async";
+  }) => Promise<void>;
   let clock = 1_000_000;
   const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
   // The channel store alone: a session also keeps copies, as unread
@@ -3210,7 +3213,9 @@ it("reuses a head's event copies and takes the latest signed bounds", async () =
       expect(await readHead(read === 19)).toBe("message 49");
 
     await new Promise<void>((resolve) => setImmediate(resolve));
-    collect();
+    // Run major GC asynchronously with an empty stack so V8's conservative
+    // stack scanning cannot pin the final read's page array.
+    await collect({ type: "major", execution: "async" });
     const reachable = [...copies.values()].map((refs) =>
       refs.flatMap((ref, read) => (ref.deref() ? [read] : [])),
     );

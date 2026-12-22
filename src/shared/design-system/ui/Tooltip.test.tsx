@@ -37,6 +37,36 @@ it("retains hover hints and click dismissal by default", async () => {
   );
 });
 
+it("lets modified Escape chords reach window shortcuts without dismissing", async () => {
+  const user = userEvent.setup();
+  const seen: boolean[] = [];
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") seen.push(event.defaultPrevented);
+  };
+  window.addEventListener("keydown", onKeyDown);
+  try {
+    render(
+      <Tooltip content="Search Buzz">
+        <button type="button">Search</button>
+      </Tooltip>,
+    );
+    await user.hover(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Search Buzz");
+
+    await user.keyboard("{Shift>}{Escape}{/Shift}");
+    expect(seen).toEqual([false]);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Search Buzz");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument(),
+    );
+    expect(seen).toEqual([false]);
+  } finally {
+    window.removeEventListener("keydown", onKeyDown);
+  }
+});
+
 function Feedback({ follow = "trigger" }: { follow?: "trigger" | "pointer" }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
