@@ -157,7 +157,7 @@ import {
   type ToolReply,
 } from "./rpc";
 import { findConversation } from "./transcript";
-import { spawned } from "./usage";
+import { reportResponse, spawned } from "./usage";
 import {
   bindSession,
   inferenceBundle,
@@ -4529,7 +4529,7 @@ export class CodexRuntime {
       finished: false,
     };
     let reply = "";
-    const followed = follow(rpc, signal, turn, (method, item) => {
+    const followed = follow(rpc, signal, turn, undefined, (method, item) => {
       if (method === "item/completed" && item.type === "agentMessage")
         reply = item.text ?? "";
     });
@@ -5117,6 +5117,7 @@ export class CodexRuntime {
       server.rpc,
       waitForNative ? undefined : signal,
       active,
+      this.target ? undefined : request.agent.key,
       (method, item, turnId) => {
         if (signal.aborted) return;
         const step = method === "item/started" ? codexStep(item) : undefined;
@@ -5647,7 +5648,15 @@ type Item = {
 function follow(
   rpc: AppServer,
   signal: AbortSignal | undefined,
-  turn: { threadId?: string; turnId?: string; finished: boolean },
+  turn: {
+    threadId?: string;
+    turnId?: string;
+    finished: boolean;
+    model?: string;
+  },
+  /** The agent whose turn it is, for one whose usage counts as it runs: one
+   * on this computer, in a thread Codex saves. */
+  agent?: AgentKey,
   onItem?: (method: string, item: Item, turnId?: string) => void,
 ) {
   let finish!: (status: string) => void;
@@ -5668,6 +5677,7 @@ function follow(
           message?: string;
           turn?: { id: string; status: string; error?: TurnError };
           item?: Item;
+          tokenUsage?: { last?: unknown };
         }
       | undefined;
     if (wire.method === "connection/closed") {
@@ -5682,6 +5692,8 @@ function follow(
     if (terminalTurn) sawCompletion = true;
     if (turn.finished) return;
     if (wire.method === "turn/started" && p.turn) turn.turnId = p.turn.id;
+    if (agent && turn.model && p.tokenUsage)
+      reportResponse(agent, turn.model, p.tokenUsage.last);
     if (p.item && wire.method) onItem?.(wire.method, p.item, p.turnId);
     if (terminalTurn) {
       turn.finished = true;

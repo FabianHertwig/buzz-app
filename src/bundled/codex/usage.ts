@@ -15,6 +15,7 @@ import type {
 } from "../../features/agents/service";
 import {
   limited,
+  reportUsage,
   revisions,
   type UsageCache,
   withRevision,
@@ -70,6 +71,52 @@ const text = (content: unknown) =>
   (Array.isArray(content) ? content : [])
     .map((part) => str(object(part)?.text))
     .join("\n");
+
+/** A response's tokens, from the names its record uses. Codex counts the
+ * cached part in the input. */
+function responseTokens(
+  usage: Json,
+  names: Readonly<
+    Record<"prompt" | "cacheRead" | "cacheWrite" | "output", string>
+  >,
+): UsageObservation["tokens"] {
+  const prompt = count(usage[names.prompt]);
+  const cacheRead = count(usage[names.cacheRead]);
+  const cacheWrite = count(usage[names.cacheWrite]);
+  const output = count(usage[names.output]);
+  return {
+    // The uncached input is known only with both cache counts; keep the
+    // prompt total when either is absent so models that do not price the
+    // missing count still price every prompt token.
+    ...(prompt !== undefined &&
+    cacheRead !== undefined &&
+    cacheWrite !== undefined
+      ? { input: Math.max(0, prompt - cacheRead - cacheWrite) }
+      : prompt !== undefined
+        ? { prompt }
+        : {}),
+    ...(output !== undefined ? { output } : {}),
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+  };
+}
+
+/** Reports `agent`'s latest response on `model`, from the `last` of
+ * `thread/tokenUsage/updated`, which has no response id. */
+export function reportResponse(agent: string, model: string, last: unknown) {
+  const usage = object(last);
+  if (usage)
+    reportUsage(agent, {
+      at: Date.now(),
+      model,
+      tokens: responseTokens(usage, {
+        prompt: "inputTokens",
+        cacheRead: "cachedInputTokens",
+        cacheWrite: "cacheWriteInputTokens",
+        output: "outputTokens",
+      }),
+    });
+}
 
 /** Where Buzz started the thread, and what was asked, from its first prompt. */
 function buzzStart(prompt: string) {
@@ -144,8 +191,7 @@ const UNREAD: Rollout = {
 };
 
 /** `from` with the lines of `file` read on, for the agent with `pubkey`.
- * Codex records each response's tokens once, its input including the cached
- * part. */
+ * Codex records each response's tokens once. */
 function readOn(from: Rollout, file: string, pubkey: string): Rollout {
   // A teammate's pubkey can appear in the team section; the agent's own
   // starts a line or immediately follows the single-part context tag.
@@ -179,30 +225,17 @@ function readOn(from: Rollout, file: string, pubkey: string): Rollout {
     }
     const usage = object(payload.usage);
     if (entry.type !== "token_usage_record" || !usage) continue;
-    const prompt = count(usage.input_tokens);
-    const cacheRead = count(usage.cached_input_tokens);
-    const cacheWrite = count(usage.cache_write_input_tokens);
-    const output = count(usage.output_tokens);
     const requestId = str(payload.response_id);
     observations.push({
       ...(requestId ? { requestId } : {}),
       at,
       model: model || "codex",
-      tokens: {
-        // The uncached input is known only with both cache counts; keep the
-        // prompt total when either is absent so models that do not price the
-        // missing count still price every prompt token.
-        ...(prompt !== undefined &&
-        cacheRead !== undefined &&
-        cacheWrite !== undefined
-          ? { input: Math.max(0, prompt - cacheRead - cacheWrite) }
-          : prompt !== undefined
-            ? { prompt }
-            : {}),
-        ...(output !== undefined ? { output } : {}),
-        ...(cacheRead !== undefined ? { cacheRead } : {}),
-        ...(cacheWrite !== undefined ? { cacheWrite } : {}),
-      },
+      tokens: responseTokens(usage, {
+        prompt: "input_tokens",
+        cacheRead: "cached_input_tokens",
+        cacheWrite: "cache_write_input_tokens",
+        output: "output_tokens",
+      }),
     });
   }
   if (

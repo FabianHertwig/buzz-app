@@ -114,7 +114,12 @@ export function ImageReviewStage({
     panTo,
     constrain,
   } = useImageViewport(stage, image, source, selected?.dimensions);
-  const { shown, inspect, fail } = useImageDetail(image, stage, levels, zoom);
+  const { shown, inspect, fail } = useImageDetail(
+    image,
+    stage,
+    { levels, dimensions: selected?.dimensions },
+    zoom,
+  );
   const copyFeedbackVisible = copying || copyNotice !== undefined;
   const feedbackVisible = copyFeedbackVisible || downloadFeedbackVisible;
   const idle = useMediaControls(stage, source, feedbackVisible);

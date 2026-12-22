@@ -3405,6 +3405,20 @@ it("shows a media image to the agent, and gives any media's saved path", async (
     },
   });
   expect(client.media).toHaveBeenCalledWith("abc.png");
+  // A resized copy shows as its own type, not the saved file's.
+  vi.mocked(client.media).mockResolvedValueOnce({
+    path: "/cache/big.gif",
+    type: "image/gif",
+    size: 5_000_000,
+    preview: png,
+  });
+  await expect(
+    callTool(client, {}, "media_get", { url: "big.gif" }),
+  ).resolves.toEqual({
+    data: png,
+    type: "image/png",
+    text: "Saved /cache/big.gif (image/gif, 5000000 bytes).",
+  });
   await expect(
     callTool(client, {}, "media_get", { url: "abc.mp4" }),
   ).resolves.toBe(

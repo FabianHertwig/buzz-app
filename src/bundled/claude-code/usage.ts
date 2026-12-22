@@ -11,6 +11,7 @@ import type {
 } from "../../features/agents/service";
 import {
   limited,
+  reportUsage,
   revisions,
   type UsageCache,
   withRevision,
@@ -97,6 +98,52 @@ const COUNTS = {
   cacheWrite: "cache_creation_input_tokens",
 } as const;
 
+/** What an assistant message says its model request used; undefined when it
+ * says nothing, or Claude Code made the message itself. */
+function requestUsage(
+  message: Json | undefined,
+  requestId: string,
+  at: number,
+) {
+  const usage = object(message?.usage);
+  const model = str(message?.model);
+  if (!usage || !model || model === "<synthetic>") return undefined;
+  const counts = {
+    ...Object.fromEntries(
+      Object.entries(COUNTS).map(([name, field]) => [name, usage[field]]),
+    ),
+    cacheWrite1h: object(usage.cache_creation)?.ephemeral_1h_input_tokens,
+  };
+  const id = requestId || str(message?.id);
+  const observation: UsageObservation = {
+    ...(id ? { requestId: id } : {}),
+    at,
+    model,
+    tokens: Object.fromEntries(
+      Object.entries(counts).flatMap(([name, raw]) => {
+        const value = count(raw);
+        return value === undefined ? [] : [[name, value]];
+      }),
+    ),
+  };
+  return observation;
+}
+
+/** Reports `agent`'s model request, its subagents' included, from an
+ * assistant message of its running Claude Code. The message comes as the
+ * request starts to answer, so its output count is not the final one: it is
+ * left out as unknown. */
+export function reportRequest(agent: string, message: Json) {
+  const request = requestUsage(
+    object(message.message),
+    str(message.request_id),
+    Date.now(),
+  );
+  if (!request) return;
+  const { output: _, ...tokens } = request.tokens;
+  reportUsage(agent, { ...request, tokens });
+}
+
 /** What one transcript file says, kept in place of its text. Each model
  * request once, keyed by its message and request ids when it has them:
  * Claude Code repeats a streamed response's usage on every content block's
@@ -120,30 +167,11 @@ function observe(
 ) {
   for (const entry of entries) {
     const message = object(entry.message);
-    const usage = object(message?.usage);
-    const model = str(message?.model);
     const at = Date.parse(str(entry.timestamp));
-    if (entry.type !== "assistant" || !usage || !model || !at) continue;
-    if (model === "<synthetic>") continue;
-    const counts = {
-      ...Object.fromEntries(
-        Object.entries(COUNTS).map(([name, field]) => [name, usage[field]]),
-      ),
-      cacheWrite1h: object(usage.cache_creation)?.ephemeral_1h_input_tokens,
-    };
-    const requestId = str(entry.requestId) || str(message?.id);
+    if (entry.type !== "assistant" || !at) continue;
+    const observation = requestUsage(message, str(entry.requestId), at);
+    if (!observation) continue;
     const key = `${str(message?.id)}:${str(entry.requestId)}`;
-    const observation: UsageObservation = {
-      ...(requestId ? { requestId } : {}),
-      at,
-      model,
-      tokens: Object.fromEntries(
-        Object.entries(counts).flatMap(([name, raw]) => {
-          const value = count(raw);
-          return value === undefined ? [] : [[name, value]];
-        }),
-      ),
-    };
     if (key === ":") {
       const own = `#${seen.size}`;
       unkeyed.add(own);

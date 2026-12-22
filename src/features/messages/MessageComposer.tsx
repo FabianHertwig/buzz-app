@@ -4271,9 +4271,14 @@ function Composer({
       if (prose.length) {
         const why = Object.entries(pendingRefusals).flatMap(
           ([reason, says]) => {
-            const names = prose
-              .filter((chip) => chip.reason === reason)
-              .map((chip) => `@${chip.name}`);
+            // A name held twice is still one person.
+            const names = [
+              ...new Set(
+                prose
+                  .filter((chip) => chip.reason === reason)
+                  .map((chip) => `@${chip.name}`),
+              ),
+            ];
             const verb =
               typeof says === "string"
                 ? says

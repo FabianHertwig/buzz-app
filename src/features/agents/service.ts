@@ -3835,9 +3835,10 @@ export class AgentsService extends Service implements Agents {
    * chose that in Settings. Only agents this copy first holds now: one the
    * notice already asks about keeps asking when the owner turns the setting
    * on. A turn this device already resumed that way and the app stopped
-   * again asks instead, as that turn may be what stopped it; so do turns the
-   * runner finds old or from someone who can no longer direct the agent
-   * (`resumeInterrupted`'s `automatic`). */
+   * again asks instead, as that turn may be what stopped it, while the
+   * agent's other turns resume; so do turns the runner finds old or from
+   * someone who can no longer direct the agent (`resumeInterrupted`'s
+   * `automatic`). */
   private autoResume(held: readonly Agent[]) {
     const tried = held.filter((agent) => !this.autoTried.has(agent.key));
     for (const agent of tried) this.autoTried.add(agent.key);
@@ -3867,7 +3868,8 @@ export class AgentsService extends Service implements Agents {
     // Another copy may have held these agents since this one started, and
     // resumed or finished their turns, or the owner may have turned the
     // setting off there: check what is saved now. An agent with a turn no
-    // longer saved, or already resumed this way, asks.
+    // longer saved asks about all of them; a turn already resumed this way
+    // asks alone.
     const check = async () => {
       const [on, saved, tried] = await Promise.all([
         readAutoResumes(this.storage),
@@ -3876,26 +3878,25 @@ export class AgentsService extends Service implements Agents {
           fresh.map((agent) => readAutoResumed(this.storage, agent.key)),
         ),
       ]);
-      if (!on) return { on, resuming: [] };
-      const resuming = fresh.filter((agent, index) => {
-        const ids = turns(agent);
-        const still = saved[agent.key] ?? {};
-        return (
-          ids.length && ids.every((id) => id in still && !tried[index]?.has(id))
-        );
-      });
+      if (!on) return { on, resuming: new Map<AgentKey, string[]>() };
+      const resuming = new Map(
+        fresh.flatMap((agent, index) => {
+          const ids = turns(agent);
+          const still = saved[agent.key] ?? {};
+          if (!ids.every((id) => id in still)) return [];
+          const next = ids.filter((id) => !tried[index]?.has(id));
+          return next.length ? [[agent.key, next] as const] : [];
+        }),
+      );
       // Saved before any turn starts, so a turn that stops the app again is
       // known next time. Earlier tries still saved as stopped keep asking.
       await Promise.all(
-        resuming.map((agent) => {
-          const still = saved[agent.key] ?? {};
-          const before = tried[fresh.indexOf(agent)] ?? new Set<string>();
-          return saveAutoResumed(this.storage, agent.key, [
-            ...new Set([
-              ...[...before].filter((id) => id in still),
-              ...turns(agent),
-            ]),
-          ]);
+        fresh.flatMap(({ key }, index) => {
+          const next = resuming.get(key);
+          if (!next) return [];
+          const still = saved[key] ?? {};
+          const before = [...(tried[index] ?? [])].filter((id) => id in still);
+          return [saveAutoResumed(this.storage, key, [...before, ...next])];
         }),
       );
       return { on, resuming };
@@ -3905,7 +3906,7 @@ export class AgentsService extends Service implements Agents {
       resuming,
     }: {
       on: boolean;
-      resuming: readonly Agent[];
+      resuming: ReadonlyMap<AgentKey, readonly string[]>;
     }) => {
       for (const agent of fresh) {
         this.autoSaving.delete(agent.key);
@@ -3914,45 +3915,45 @@ export class AgentsService extends Service implements Agents {
         if (!runners.runs(agent.key)) this.autoTried.delete(agent.key);
       }
       const still = runners.interrupted();
-      const keys = resuming
-        .map((agent) => agent.key)
-        .filter(
-          (key) =>
-            still.has(key) &&
-            runners.runs(key) &&
-            !moved(key) &&
-            // A change of harness stopped a turn during the check: it asks.
-            !runners.interruptedBySwitch(key),
-        );
+      const keys = [...resuming.keys()].filter(
+        (key) =>
+          still.has(key) &&
+          runners.runs(key) &&
+          !moved(key) &&
+          // A change of harness stopped a turn during the check: it asks.
+          !runners.interruptedBySwitch(key),
+      );
       if (on && keys.length && autoResumes(this.storage)) {
         // Follow-ups in a chat these agents resume in, shared with an agent
         // that asks, wait for the owner's Send rather than for these turns.
         const chats = new Set(
-          keys.flatMap((key) =>
-            Object.values(runners.interruptedTurns(key)).filter(Boolean),
-          ),
+          keys.flatMap((key) => {
+            const channels = runners.interruptedTurns(key);
+            return (resuming.get(key) ?? []).flatMap(
+              (id) => channels[id] || [],
+            );
+          }),
         );
         runners.pauseFollowUps(
           [...still].filter((key) => !keys.includes(key) && runners.runs(key)),
           chats,
         );
         for (const chat of chats) this.autoChats.add(chat);
-        runners.resumeInterrupted(keys, true);
+        runners.resumeInterrupted(keys, resuming);
       }
-      // So do ones first held now that ask, in chats resumed earlier.
+      // So do ones first held now that ask, in chats resumed earlier, even an
+      // agent whose other turns resume.
       runners.pauseFollowUps(
         fresh
           .map((agent) => agent.key)
-          .filter(
-            (key) => still.has(key) && !keys.includes(key) && runners.runs(key),
-          ),
+          .filter((key) => still.has(key) && runners.runs(key)),
         this.autoChats,
       );
       this.update();
     };
     void check().then(done, (error) => {
       console.warn("Stopped turns were not resumed automatically", error);
-      done({ on: false, resuming: [] });
+      done({ on: false, resuming: new Map() });
     });
   }
   // Shown to the owner, so only what the owner's own session knows.

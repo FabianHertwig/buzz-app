@@ -22,6 +22,7 @@ import {
   XIcon,
 } from "../../shared/design-system/icons/index";
 import inlineStyles from "../../shared/InlineReference.module.css";
+import { Badge } from "../../shared/design-system/ui/Badge";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
@@ -128,7 +129,7 @@ export function CodeLinkLabel({ url }: { url: string }) {
 }
 
 /** How many of a link's lines a large rail card shows; the panel shows them all. */
-export const RAIL_LINES = 9;
+export const RAIL_LINES = 12;
 /** How many a small rail card shows, under a bar of one line. */
 export const SMALL_LINES = 3;
 
@@ -219,6 +220,9 @@ function RailCard({
       lines.start + (large ? RAIL_LINES : SMALL_LINES) - 1,
     ),
   };
+  // The small card's bar already names the range; only the large one has room
+  // to say how much of it the panel holds beyond what shows.
+  const more = large && shown ? Math.min(lines.end, count) - shown.end : 0;
   return (
     <div
       className={styles.railCard}
@@ -257,6 +261,7 @@ function RailCard({
             own. A notice stays in the link's name, to say why there's none. */}
         <span
           className={styles.railCode}
+          data-more={more > 0 || undefined}
           inert={Boolean(read && shown && lines.start <= count)}
         >
           {code instanceof Error ? (
@@ -275,6 +280,13 @@ function RailCard({
             </span>
           ) : null}
         </span>
+        {more > 0 && (
+          <span className={styles.railMore}>
+            <Badge>
+              +{more} {more === 1 ? "line" : "lines"}
+            </Badge>
+          </span>
+        )}
       </a>
       {dismiss && (
         <span className={styles.railRemove}>

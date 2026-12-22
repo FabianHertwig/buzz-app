@@ -130,6 +130,24 @@
   overflow: hidden;
   pointer-events: none;
 }
+/* The mono type token's own line height, tighter than the code view's
+   default, so a large card holds RAIL_LINES lines under its bar. */
+.railCard:not([data-size="small"]) .railCode {
+  --diffs-line-height: calc(var(--text-mono) * var(--text-mono--line-height));
+}
+/* Cut lines fade out under the count of those the panel has beyond them. */
+.railCode[data-more] {
+  mask-image: linear-gradient(
+    to bottom,
+    black calc(100% - 2.5rem),
+    transparent
+  );
+}
+.railMore {
+  position: absolute;
+  right: var(--space-2);
+  bottom: var(--space-2);
+}
 /* Up to three lines in the small slot, 3.5rem inside its edge: the bar and
    the lines share it, centred, with no rule between them. */
 .railCard[data-size="small"] {

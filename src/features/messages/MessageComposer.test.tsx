@@ -13875,7 +13875,7 @@ it("pastes more than 32 quiet links inside a code block as literal text, since c
   expect(screen.queryByText(QUIET_LIMIT)).toBeNull();
 });
 
-it("says why pasted @.names for the agents a Solo chat sends to stay text, in one sentence for both", async () => {
+it("says why pasted @.names for the agents a Solo chat sends to stay text, in one sentence for both and once for a repeat", async () => {
   const { h, ada, bea, sendingTo } = mountSoloAgents();
   act(() => h.commands().audience?.only([ada, bea]));
   expect(sendingTo("Ada, Bea")).toBeInTheDocument();
@@ -13883,6 +13883,14 @@ it("says why pasted @.names for the agents a Solo chat sends to stay text, in on
   h.submit();
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "@Ada, @Bea are already agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first. Send again to send them as text.",
+  );
+  expect(h.messages.send).not.toHaveBeenCalled();
+  // Naming one agent twice names one person.
+  await userEvent.clear(h.input());
+  pasteText(h.input(), "@.Ada @.Ada hi");
+  h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "@Ada is already one of the agents you're sending to, so you can't name them without notifying them. Remove them with Change agents first. Send again to send them as text.",
   );
   expect(h.messages.send).not.toHaveBeenCalled();
 });

@@ -86,11 +86,7 @@ export function ProfileTimeRows({
           <ClockIcon size={24} />
         </span>
         <span className="sr-only">Local time</span>
-        <ProfileLocalTime
-          timeZone={zone}
-          className="text-body-sm"
-          inlineDetails
-        />
+        <ProfileLocalTime timeZone={zone} className="text-body-sm" />
       </div>
     </>
   );

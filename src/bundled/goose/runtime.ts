@@ -147,6 +147,7 @@ import {
 } from "./goose";
 import { forwardedTurn, type GatewayProvider } from "./forwarded";
 import { marked, sessionTags, unforged } from "./transcript";
+import { reportReplies } from "./usage";
 import {
   absolute,
   abortable,
@@ -1776,6 +1777,7 @@ export class GooseRuntime {
               secrets: ["agent-env"],
             }),
           });
+          reportReplies(goose, agent);
           // Unread, no session resumes and a new one keeps no print.
           await print(goose).catch(() => undefined);
           return goose;

@@ -2148,7 +2148,7 @@ fn save_download(
 /// `image` bounds the WebP canvas but its VP8 decoder allocates Y/U/V planes
 /// from the embedded frame header before comparing that frame to the canvas.
 /// Inspect every embedded lossy frame (including ANMF subchunks) before decode.
-fn check_webp_vp8_frames(bytes: &[u8], max_bytes: usize) -> Result<()> {
+pub(crate) fn check_webp_vp8_frames(bytes: &[u8], max_bytes: usize) -> Result<()> {
     fn chunks(
         mut bytes: &[u8],
         max_bytes: usize,

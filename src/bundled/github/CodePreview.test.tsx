@@ -90,7 +90,7 @@ it("names a file link by its file and lines, and gives a whole file no card", ()
   expect(code.read).not.toHaveBeenCalled();
 });
 
-it("shows a range's first lines with their own numbers in a large card, and opens the file from it", async () => {
+it("shows a range's first lines with their own numbers in a large card, counts the rest, and opens the file from it", async () => {
   const open = vi.fn(() => true);
   const { container } = card(
     `${base}/blob/main/src/a.ts#L12-L30`,
@@ -103,6 +103,8 @@ it("shows a range's first lines with their own numbers in a large card, and open
   );
   expect(screen.getByText("a.ts:12–30")).toBeTruthy();
   expect(screen.getByText("example-org/sample · main")).toBeTruthy();
+  // The lines cut from the card are counted, in the link's own name.
+  expect(screen.getByRole("link", { name: /\+7 lines/ })).toBeTruthy();
   fireEvent.click(screen.getByRole("link"), { metaKey: true });
   expect(open).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("link"));
@@ -114,6 +116,7 @@ it("shows a range's first lines with their own numbers in a large card, and open
     reader({ ref: "main", path: "src/a.ts", text: "a\n\nb\n" }),
   );
   expect(await drawnLines(blank.container)).toEqual(["1", "2"]);
+  expect(screen.queryByText(/^\+\d+ lines?$/)).toBeNull();
 });
 
 it("prefers the small card for up to three lines, and shows at most three in it", async () => {

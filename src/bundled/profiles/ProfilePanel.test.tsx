@@ -765,6 +765,29 @@ it.each([
   },
 );
 
+it("gives the Activity tab no conversation when opened outside one, as from a new message", () => {
+  const dispose = renderAgentActivity(
+    [{ title: "Activity", role: "activity" }],
+    undefined,
+    false,
+    undefined,
+    undefined,
+    false,
+    {
+      body: "",
+      context: { channelId: "", canOpen: () => true, open: () => true },
+      dirty: false,
+      saving: false,
+    },
+  );
+  try {
+    expect(screen.getByText("Echo activity")).toBeVisible();
+    expect(screen.queryByText(/^Opened from/)).toBeNull();
+  } finally {
+    dispose();
+  }
+});
+
 it("lets the Activity tab open a turn's channel or thread in this community, only with navigation", () => {
   const navigate = vi.fn(async () => ({ status: "opened" as const }));
   const tabs = [{ title: "Activity", role: "activity" }];
