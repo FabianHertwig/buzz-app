@@ -54,7 +54,7 @@ import { attachmentDraft } from "../messages/attachment-draft";
 import { UPLOAD_FAILURES, UploadError } from "../relay/attachments";
 import { NewMessage } from "./NewMessage";
 import { MESSAGE_TOKENS_TAG } from "../messages/message-tokens";
-import type { PluginToken } from "../messages/mention-draft";
+import type { MentionDraft, PluginToken } from "../messages/mention-draft";
 import type { PageNavigation } from "../navigation/service";
 import { OutboxStatus } from "../../bundled/channels/OutboxStatus";
 import { useHiddenDms } from "../../bundled/channels/useHiddenDms";
@@ -462,6 +462,7 @@ it("recovers an uncertain first send after localStorage failure and session rest
 async function refusedAsTooOld(
   t: ReturnType<typeof setup>,
   chips?: readonly PluginToken[],
+  newer?: MentionDraft,
 ) {
   t.publish.mockRejectedValueOnce(new Error("Receipt lost"));
   const first = t.create();
@@ -489,6 +490,7 @@ async function refusedAsTooOld(
   const later = Date.now() + 60 * 60 * 1000;
   vi.spyOn(Date, "now").mockImplementation(() => later);
   t.publish.mockRejectedValueOnce(new PublishRejected(OLD_EVENT_NOT_FOUND));
+  if (newer) writeView(scope, `direct-message:draft:${other.pubkey}`, newer);
   const second = t.create();
   const resumed = t.mount(second);
   await t.user.click(await screen.findByRole("button", { name: "Retry send" }));
@@ -652,44 +654,54 @@ it("keeps the plugin chips of both a message too old to retry and a newer draft"
   expect(sentChips(t)).toEqual([chip("a"), chip("b", "new"), chip("c")]);
 });
 
-it("keeps the plugin chips of a message too old to retry that don't fit in the newer draft", async () => {
-  const t = setup();
-  const many = Array.from({ length: 31 }, (_, index) => chip(`old-${index}`));
-  const { owner, page } = await refusedAsTooOld(t, many);
-  page.unmount();
-  writeView(scope, "direct-message:stale-kept", null);
-  writeView(scope, `direct-message:draft:${other.pubkey}`, {
-    text: "Newer edit",
-    recipients: [],
-    chips: [chip("x"), chip("y")],
-  });
-  t.mount(owner);
-  await waitFor(() => expect(send()).toBeEnabled());
-  expect(screen.getByRole("textbox")).toHaveTextContent(/^Newer edit$/);
-  const published = t.publish.mock.calls.length;
-  await t.user.click(send());
-  expect(await screen.findByRole("alert")).toHaveTextContent("doesn’t fit");
-  await waitFor(() => expect(send()).toBeEnabled());
-  await t.user.click(screen.getByRole("button", { name: "Plan x" }));
-  await t.user.click(await screen.findByRole("button", { name: "Remove: x" }));
-  await waitFor(() =>
-    expect(
-      screen.queryByRole("button", { name: "Plan x" }),
-    ).not.toBeInTheDocument(),
-  );
-  await t.user.click(send());
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "is back in this draft",
-  );
-  expect(t.publish).toHaveBeenCalledTimes(published);
-  expect(screen.getByRole("textbox")).toHaveTextContent(
-    /Durable first message.*Newer edit/,
-  );
-  await waitFor(() => expect(send()).toBeEnabled());
-  await t.user.click(send());
-  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
-  expect(sentChips(t)).toEqual([...many, chip("y")]);
-});
+it.each(["opens later", "is open for the retry"])(
+  "keeps the plugin chips of a message too old to retry that don't fit in the newer draft when the page %s",
+  async (when) => {
+    const t = setup();
+    const many = Array.from({ length: 31 }, (_, index) => chip(`old-${index}`));
+    const newer = {
+      text: "Newer edit",
+      recipients: [],
+      chips: [chip("x"), chip("y")],
+    };
+    if (when === "opens later") {
+      const { owner, page } = await refusedAsTooOld(t, many);
+      page.unmount();
+      writeView(scope, "direct-message:stale-kept", null);
+      writeView(scope, `direct-message:draft:${other.pubkey}`, newer);
+      t.mount(owner);
+    } else await refusedAsTooOld(t, many, newer);
+    await waitFor(() => expect(send()).toBeEnabled());
+    await waitFor(() =>
+      expect(screen.getByRole("textbox")).toHaveTextContent(/^Newer edit$/),
+    );
+    const published = t.publish.mock.calls.length;
+    await t.user.click(send());
+    expect(await screen.findByRole("alert")).toHaveTextContent("doesn’t fit");
+    await waitFor(() => expect(send()).toBeEnabled());
+    await t.user.click(screen.getByRole("button", { name: "Plan x" }));
+    await t.user.click(
+      await screen.findByRole("button", { name: "Remove: x" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Plan x" }),
+      ).not.toBeInTheDocument(),
+    );
+    await t.user.click(send());
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "is back in this draft",
+    );
+    expect(t.publish).toHaveBeenCalledTimes(published);
+    expect(screen.getByRole("textbox")).toHaveTextContent(
+      /Durable first message.*Newer edit/,
+    );
+    await waitFor(() => expect(send()).toBeEnabled());
+    await t.user.click(send());
+    await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+    expect(sentChips(t)).toEqual([...many, chip("y")]);
+  },
+);
 
 it("keeps an edit to a message too old to retry as it was left", async () => {
   const t = setup();

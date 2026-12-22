@@ -520,16 +520,15 @@ export function NewMessage({
   // draft save failed, while the saved draft may hold a newer edit. Once per
   // send, before it can be edited or released, its own recipients' draft gets
   // everything in both. Until they fit in one draft, the send keeps its part.
-  // `newer` is that draft as the page shows it, when storage may be behind.
-  function staleDraft(newer?: MentionDraft) {
+  // `shown` is that draft as the page has it, when storage may be behind;
+  // `whole` once it already shows both, so what was removed since stays out.
+  function staleDraft(shown?: MentionDraft, whole = false) {
     if (!stale || !pending || readView(scope, STALE_KEPT, "") === pending.id)
       return;
     const { id, people, attachments, draft } = pending;
     const own = draftKeyFor(people);
-    const joined = joinDrafts(
-      draft,
-      newer ?? mentionDraft(readView(scope, own, "")),
-    );
+    const newer = shown ?? mentionDraft(readView(scope, own, ""));
+    const joined = whole ? newer : joinDrafts(draft, newer);
     const files = keptFiles(keeping, own);
     const missing = imetaAttachments(attachments).filter(
       ({ url }) => !files.snapshot().some((file) => file.uploaded?.url === url),
@@ -539,14 +538,15 @@ export function NewMessage({
       chips &&
       files.snapshot().length + missing.length <= MAX_ATTACHMENT_FILES &&
       mentionDraft(joined).text === joined.text;
-    const keep = (text = joined) => {
+    const keep = () => {
       for (const upload of missing) files.addUploaded(upload);
-      saveDraft(keeping, own, text);
+      saveDraft(keeping, own, joined);
       if (!writeView(scope, STALE_KEPT, id)) throw new Error(DRAFT_NOT_KEPT);
     };
-    return { own, people, joined, missing, chips, fits, keep };
+    return { own, people, newer, joined, missing, chips, fits, keep };
   }
   const staleShown = useRef("");
+  const newerShown = useRef("");
   // biome-ignore lint/correctness/useExhaustiveDependencies: Once each time a draft is shown while a send too old to retry still holds its message.
   useEffect(() => {
     if (!ready || busy) return;
@@ -554,9 +554,16 @@ export function NewMessage({
     const shown = `${pending?.id} ${draftKey}`;
     // Not again after a refused Send, which would undo edits made since.
     if (!kept || staleShown.current === shown) return;
-    // A composer drops chips past the limit, so the newer draft stays as it is
-    // until Send finds that both fit.
-    if (!kept.chips) return;
+    // A composer drops chips past the limit, so it shows the newer draft alone
+    // until Send finds that both fit. A page that retried the send still shows
+    // the old message, which an edit would save over the newer draft.
+    if (!kept.chips) {
+      if (kept.own !== draftKey || newerShown.current === shown) return;
+      newerShown.current = shown;
+      setRestoredDraft(kept.newer);
+      setDraftRevision((revision) => revision + 1);
+      return;
+    }
     staleShown.current = shown;
     // Shown even if it can't be saved; leaving it or its send then tries again.
     if (kept.own === draftKey) {
@@ -699,7 +706,10 @@ export function NewMessage({
           const own = !!pending && draftKeyFor(pending.people) === draftKey;
           // Not shown yet, as its chips and the newer draft's didn't fit.
           const unseen = own && staleShown.current !== shown;
-          const kept = staleDraft(unseen ? savedDraft(draft) : undefined);
+          const kept = staleDraft(
+            own ? savedDraft(draft) : undefined,
+            own && !unseen,
+          );
           if (kept && !kept.fits) throw new Error(noRoom(kept.people));
           if (kept && unseen) {
             kept.keep();
@@ -708,7 +718,7 @@ export function NewMessage({
             setDraftRevision((revision) => revision + 1);
             throw new Error(MESSAGE_RETURNED);
           }
-          kept?.keep(own ? savedDraft(draft) : undefined);
+          kept?.keep();
           if (own && kept?.missing.length) throw new Error(FILES_RETURNED);
           saveDraft(keeping, draftKey, savedDraft(draft));
         }
