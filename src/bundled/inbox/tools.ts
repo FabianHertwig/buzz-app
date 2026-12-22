@@ -22,7 +22,7 @@ export function markReadTool(
   return {
     name: "activity_mark_read",
     description:
-      "Mark one message read for your owner, where it was posted and in Activity. Other unread messages in its thread stay unread.\nUse after your owner answers something you brought them, or when they ask.",
+      "Mark one message read for your owner, where it was posted and in Activity. Other unread messages in its thread stay unread.\nUse after your owner answers something you brought them, or when they ask. Status kept_unread means your owner marked that message unread themselves, so it was left unread; don't retry.",
     inputSchema: {
       type: "object",
       properties: {
@@ -134,9 +134,18 @@ export function markReadTool(
         latest.viewer !== owner
       )
         throw new Error("Your owner's Buzz community changed. Try again.");
+      // The owner's own Mark as unread means they are coming back to it. A mark
+      // on the whole thread or channel is separate, and this read keeps it.
+      const markedUnread = () =>
+        unread.snapshot({ kind: "message", channelId, messageId }).manual !==
+        "none";
+      const kept = JSON.stringify({ status: "kept_unread" });
+      if (markedUnread()) return kept;
       try {
         await unread.markCapturedMessagesRead([messageId]);
       } catch (cause) {
+        // A mark saved meanwhile, as from another window, refuses the read.
+        if (markedUnread()) return kept;
         throw new Error(
           "That message could not be marked read. It may have been deleted, or your owner's read state changed meanwhile. Try again.",
           { cause },

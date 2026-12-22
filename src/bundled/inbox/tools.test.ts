@@ -184,6 +184,27 @@ it("reads only the answered message, in its conversation and in Activity", async
   ]);
   // Already read is a success.
   await expect(h.mark(target.id, answer.id)).resolves.toBe('{"status":"read"}');
+
+  // The owner's own mark on a message wins, even one made while it loads.
+  const { unread } = h.session;
+  const marking = h.mark(sibling.id, answer.id);
+  await unread.markUnreadLocal({
+    kind: "message",
+    channelId: "news",
+    messageId: sibling.id,
+  });
+  await expect(marking).resolves.toBe('{"status":"kept_unread"}');
+  expect(h.unread(sibling.id)).toBe(true);
+  // A mark on the whole thread outlasts reading one message in it.
+  const thread = {
+    kind: "thread",
+    channelId: "news",
+    rootId: root.id,
+  } as const;
+  await unread.markUnreadLocal(thread);
+  await h.mark(nested.id, answer.id);
+  expect(h.unread(nested.id)).toBe(false);
+  expect(unread.snapshot(thread).manual).toBe("local-only");
 });
 
 it("reads a message the owner's app no longer holds", async () => {
