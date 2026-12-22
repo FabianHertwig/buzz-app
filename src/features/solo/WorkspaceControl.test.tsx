@@ -47,7 +47,7 @@ it("moves a saved chat without changing project defaults", async () => {
 it("draws itself as a row of a folded composer's menu, with the workspace at its end", async () => {
   const { session, assign } = fixture();
   const user = userEvent.setup();
-  const menu = { anchor: () => null, hold: () => () => {}, notice: vi.fn() };
+  const menu = { anchor: () => null, hold: () => () => {} };
   render(
     <MenuRoot open>
       <MenuPopup>
@@ -69,32 +69,26 @@ it("draws itself as a row of a folded composer's menu, with the workspace at its
   expect(assign).toHaveBeenCalledWith("chat", undefined);
 });
 
-it("shows a failed save from the folded menu in the composer's notice", async () => {
+it("shows a failed save beside itself outside a composer, until a retry", async () => {
   const { session, assign } = fixture();
   assign.mockRejectedValueOnce(new Error("Couldn't move this chat"));
-  const notice = vi.fn();
   const user = userEvent.setup();
-  render(
-    <MenuRoot open>
-      <MenuPopup>
-        <ComposerMenuContext
-          value={{ anchor: () => null, hold: () => () => {}, notice }}
-        >
-          <WorkspaceControl session={session} channelId="chat" />
-        </ComposerMenuContext>
-      </MenuPopup>
-    </MenuRoot>,
+  render(<WorkspaceControl session={session} channelId="chat" />);
+  const move = async () => {
+    await user.click(
+      screen.getByRole("button", { name: "Workspace: Buzz App" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "No workspace" }),
+    );
+  };
+  await move();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn't move this chat",
   );
-  act(() => screen.getByRole("menuitem", { name: /^Workspace/ }).focus());
-  await user.keyboard("{ArrowRight}");
-  const none = await screen.findByRole("menuitemradio", {
-    name: "No workspace",
-  });
-  act(() => none.focus());
-  await user.keyboard("{Enter}");
-  await waitFor(() =>
-    expect(notice).toHaveBeenCalledWith("Couldn't move this chat"),
-  );
+  await move();
+  expect(assign).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("changes a new-chat project locally instead of moving a saved channel", async () => {

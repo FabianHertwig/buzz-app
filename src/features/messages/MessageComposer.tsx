@@ -240,6 +240,10 @@ import { useShowingDraft } from "./draft-places";
 import { normalizeName } from "../search/person-match";
 import { ComposerAccessories } from "../conversation/ComposerAccessories";
 import { ComposerTools } from "../conversation/ComposerTools";
+import {
+  type ComposerNotice,
+  ComposerNoticeContext,
+} from "../conversation/composer-notice";
 import { ComposerLinkDialog } from "./ComposerLinkDialog";
 import { ComposerLinkMenu } from "./ComposerLinkMenu";
 import { ComposerFormattingTools } from "./ComposerFormattingTools";
@@ -5583,7 +5587,29 @@ function Composer({
   const scheduled =
     (!editing.target && !replacing && schedulingSession?.scheduledSends) ||
     undefined;
-  const project = (!editing.target && trailingTool) || undefined;
+  // A failed control's message, so its retry takes back only that.
+  const controlError = useRef<string>(undefined);
+  const controlNotice = useMemo<ComposerNotice>(
+    () => ({
+      show(message) {
+        controlError.current = message;
+        setError(message);
+      },
+      clear() {
+        const shown = controlError.current;
+        controlError.current = undefined;
+        if (shown !== undefined)
+          setError((now) => (now === shown ? undefined : now));
+      },
+    }),
+    [],
+  );
+  const project = !editing.target && trailingTool && (
+    <ComposerNoticeContext value={controlNotice}>
+      {trailingTool}
+    </ComposerNoticeContext>
+  );
+  const hasProject = !!project;
   const foldSlots = useMemo(() => {
     // The row's own controls, left to right, past the recipients; they leave
     // from the right.
@@ -5592,7 +5618,7 @@ function Composer({
       ...(!markdownAsTyped ? ["formatting"] : []),
       ...(scheduled ? ["schedule"] : []),
       ...(models.shown ? ["model"] : []),
-      ...(project ? ["workspace"] : []),
+      ...(hasProject ? ["workspace"] : []),
     ].reverse();
     const slots: FoldSlot[] = order.map((id) => ({ id, kind: "control" }));
     if (facesShown > 3) slots.push({ id: "faces", kind: "step" });
@@ -5602,7 +5628,7 @@ function Composer({
     markdownAsTyped,
     scheduled,
     models.shown,
-    project,
+    hasProject,
     facesShown,
   ]);
   const [menuRows, setMenuRows] = useState<HTMLDivElement | null>(null);
@@ -6591,7 +6617,6 @@ function Composer({
                         {folded && (
                           <ComposerToolMenu
                             hold={holdFold}
-                            notice={setError}
                             rowsRef={setMenuRows}
                             returnFocus={formatting?.returnFocus}
                             tools={(anchor) => (

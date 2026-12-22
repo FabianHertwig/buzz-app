@@ -84,7 +84,6 @@ export function ComposerToolMenu({
   sendRows,
   returnFocus,
   hold,
-  notice,
   rowsRef,
 }: {
   /** The tool row's rows, given the control a picker opens from. */
@@ -97,8 +96,6 @@ export function ComposerToolMenu({
   returnFocus?: Ref<HTMLButtonElement> | undefined;
   /** Keeps the toolbar's fold until the returned release is called. */
   hold(): () => void;
-  /** Shows a row's failure in the composer's notice. */
-  notice(message: string): void;
   /** Given the element that holds the rows, for the fold to read. */
   rowsRef?: ((element: HTMLDivElement | null) => void) | undefined;
 }) {
@@ -130,8 +127,8 @@ export function ComposerToolMenu({
     [returnFocus],
   );
   const host = useMemo<ComposerMenuHost>(
-    () => ({ anchor: () => trigger, hold, notice }),
-    [trigger, hold, notice],
+    () => ({ anchor: () => trigger, hold }),
+    [trigger, hold],
   );
   return (
     <MenuRoot>

@@ -22,6 +22,7 @@ import {
   MenuTrigger,
 } from "../../shared/design-system/ui/Menu";
 import { useComposerMenu } from "../conversation/composer-menu";
+import { useComposerNotice } from "../conversation/composer-notice";
 import styles from "./WorkspaceControl.module.css";
 import { useRegionWorkspace } from "./chat-workspace";
 
@@ -61,14 +62,17 @@ export function WorkspaceControl({
     "";
   const project = snapshot.data?.sections.find((item) => item.id === projectId);
   // Drawn in a folded composer's menu, it is a row that opens the choices
-  // beside it, with the current workspace at its end. A failure there shows
-  // in the composer's notice, since the menu has closed by then.
+  // beside it, with the current workspace at its end.
   const menu = useComposerMenu();
+  // In a composer a failure shows in its notice: this control can move in or
+  // out of the menu, or lose its row's room, before anyone reads it.
+  const notice = useComposerNotice();
   const fail = (message: string) => {
-    if (menu) menu.notice(message);
+    if (notice) notice.show(message);
     else setError(message);
   };
   const choose = (next: string) => {
+    notice?.clear();
     setError("");
     if (onChange) {
       onChange(next);

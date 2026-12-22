@@ -10,6 +10,7 @@ import type { HostCompletionResult } from "../conversation/completion";
 import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "../conversation/service";
+import { WorkspaceControl } from "../solo/WorkspaceControl";
 import * as emojiPlugin from "../../bundled/emoji";
 import { File as NodeFile } from "node:buffer";
 import { createMemberAdditions } from "../channel-members/operations";
@@ -1146,6 +1147,102 @@ it("types into a mention-heavy draft without redrawing its recipient chips", asy
   expect(renders).not.toHaveBeenCalled();
   expect(h.input()).toHaveValue(`${text}xyz`);
   expect(chips()).toHaveLength(20);
+});
+
+it("keeps a failed workspace move's message when the control folds, until a retry, and leaves other notices", async () => {
+  // jsdom lays nothing out: boxes are 30 wide, and the row is wide or tight.
+  let tight = false;
+  const resizes = new Set<() => void>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly check: () => void) {}
+      observe() {
+        resizes.add(this.check);
+      }
+      unobserve() {}
+      disconnect() {
+        resizes.delete(this.check);
+      }
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    ...new DOMRect(0, 0, 30, 20).toJSON(),
+  });
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() =>
+    tight ? 60 : 1000,
+  );
+  vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(
+    function (this: Element) {
+      return this.querySelectorAll("button:not([hidden])").length * 30;
+    },
+  );
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+  const assign = vi.fn(async () => {});
+  assign.mockRejectedValueOnce(new Error("Couldn't move this chat"));
+  const snapshot = {
+    status: "ready",
+    data: {
+      sections: [{ id: "notes", name: "Notes", order: 0 }],
+      assignments: { channel: "notes" },
+      starred: [],
+      muted: [],
+    },
+  };
+  const session = {
+    sidebarPreferences: {
+      snapshot: () => snapshot,
+      subscribe: () => () => {},
+      assign,
+    },
+  } as unknown as RelaySession;
+  const h = mount({
+    trailingTool: <WorkspaceControl session={session} channelId="channel" />,
+  });
+  await h.user.click(screen.getByRole("button", { name: "Workspace: Notes" }));
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "No workspace" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn't move this chat",
+  );
+
+  await act(async () => {
+    tight = true;
+    for (const check of resizes) check();
+  });
+  expect(screen.queryByRole("button", { name: "Workspace: Notes" })).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Couldn't move this chat",
+  );
+
+  // The retry comes from the menu, where the control is a new one.
+  const retry = async () => {
+    await h.user.click(screen.getByRole("button", { name: "More tools" }));
+    const row = await screen.findByRole("menuitem", { name: /^Workspace/ });
+    act(() => row.focus());
+    await h.user.keyboard("{ArrowRight}");
+    const none = await screen.findByRole("menuitemradio", {
+      name: "No workspace",
+    });
+    act(() => none.focus());
+    await h.user.keyboard("{Enter}");
+  };
+  await retry();
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // Another notice isn't the control's to clear.
+  act(() => {
+    h.commands().insertText("x".repeat(200_000));
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("Message is too long");
+  await retry();
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(3));
+  expect(screen.getByRole("alert")).toHaveTextContent("Message is too long");
 });
 
 it("retires reply controls immediately and preserves the draft when replying again", () => {
