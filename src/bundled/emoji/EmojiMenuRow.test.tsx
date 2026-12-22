@@ -7,6 +7,7 @@ import {
   render,
   screen,
 } from "@testing-library/react";
+import { Activity, useCallback, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "../../features/relay/session";
 import { relayGifRequests } from "../../features/relay/gifs";
@@ -65,7 +66,7 @@ it("keeps the GIF shortcut while emoji is folded into the menu, opening on GIFs 
   }
 });
 
-it("offers GIFs when the picker opens from the menu row", async () => {
+it("offers GIFs from the menu row and stays open when the page returns wider", async () => {
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -87,8 +88,16 @@ it("offers GIFs when the picker opens from the menu row", async () => {
   form.append(more);
   document.body.append(form);
   const owner = createRelaySession(null);
-  try {
-    render(
+  const gifShortcut = createGifShortcut();
+  const addEmoji = createAddEmoji();
+  function Toolbar({ wide }: { wide: boolean }) {
+    const [holds, setHolds] = useState(0);
+    const hold = useCallback(() => {
+      setHolds((count) => count + 1);
+      return () => setHolds((count) => count - 1);
+    }, []);
+    if (wide && !holds) return null;
+    return (
       <EmojiMenuRow
         Row={({ label, onSelect }) => (
           <button type="button" onClick={() => onSelect?.({ keyboard: false })}>
@@ -96,20 +105,34 @@ it("offers GIFs when the picker opens from the menu row", async () => {
           </button>
         )}
         anchor={() => more}
-        hold={() => () => {}}
+        hold={hold}
         session={owner.session}
         scope={`https://example.test:${"ab".repeat(32)}`}
         disabled={false}
         insertText={() => true}
         focus={() => {}}
-        gifShortcut={createGifShortcut()}
-        addEmoji={createAddEmoji()}
-      />,
+        gifShortcut={gifShortcut}
+        addEmoji={addEmoji}
+      />
     );
+  }
+  const view = (mode: "visible" | "hidden", wide = false) => (
+    <Activity mode={mode}>
+      <Toolbar wide={wide} />
+    </Activity>
+  );
+  try {
+    const { rerender } = render(view("visible"));
     fireEvent.click(screen.getByRole("button", { name: "Emoji and GIFs" }));
     expect(
       await screen.findByRole("tab", { name: "GIF", selected: false }),
     ).toBeInTheDocument();
+    rerender(view("hidden"));
+    rerender(view("visible"));
+    rerender(view("visible", true));
+    expect(
+      await screen.findByRole("dialog", { name: "Emoji picker" }),
+    ).toBeVisible();
   } finally {
     owner.dispose?.();
     form.remove();

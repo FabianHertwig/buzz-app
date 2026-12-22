@@ -200,10 +200,13 @@ test("a tall draft gives emoji the same place from More tools as from the toolba
   page,
   app,
 }) => {
-  await page.setViewportSize({ width: 1280, height: 560 });
   await page.goto(app.origin);
   await page.getByRole("button", { name: "Alpha", exact: true }).click();
   const form = page.getByRole("form", { name: /Send a message to/ }).first();
+  await page.setViewportSize({ width: 500, height: 500 });
+  await form.evaluate((el) => {
+    el.style.marginInlineStart = "auto";
+  });
   const more = form.getByRole("button", { name: "More tools", exact: true });
   const picker = page.getByRole("dialog", { name: "Emoji picker" });
   const draft = page.getByRole("textbox", { name: /^Message/ });
@@ -214,20 +217,27 @@ test("a tall draft gives emoji the same place from More tools as from the toolba
     await press();
     await expect(picker).toBeVisible();
     await expect(picker).toHaveCSS("opacity", "1");
-    const { y } = await picker.boundingBox();
+    const box = await picker.boundingBox();
+    const draftBox = await form.boundingBox();
+    expect(box.x + box.width).toBeGreaterThan(draftBox.x);
+    expect(box.x).toBeLessThan(draftBox.x + draftBox.width);
     await page.keyboard.press("Escape");
     await expect(picker).toBeHidden();
-    return y;
+    return box.y;
   };
   await draft.click();
   await draft.evaluate((element) => {
     element.focus();
-    document.execCommand("insertText", false, "long text ".repeat(300));
+    document.execCommand(
+      "insertText",
+      false,
+      Array(16).fill("draft").join("\n"),
+    );
   });
   const fromToolbar = await open(260, () =>
     form.getByRole("button", { name: "Emoji and GIFS", exact: true }).click(),
   );
-  const fromMenu = await open(150, async () => {
+  const fromMenu = await open(140, async () => {
     await more.click();
     await page.getByRole("menuitem", { name: "Emoji and GIFs" }).click();
   });

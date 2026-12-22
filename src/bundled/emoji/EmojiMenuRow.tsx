@@ -1,4 +1,11 @@
-import { useEffect, useId, useRef, useState, type ComponentType } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+} from "react";
 import type {
   ComposerMenuRowProps,
   ComposerToolProps,
@@ -36,18 +43,20 @@ export function EmojiMenuRow({
   const id = useId();
   const origin = useRef<HTMLElement | null>(null);
   const picked = useRef(false);
-  const [open, setOpen] = useState<{
-    tab: "emoji" | "gifs";
-    release(): void;
-  }>();
+  const [open, setOpen] = useState<"emoji" | "gifs">();
   // Turned off while open, the picker closes for good, releasing the fold.
   if (open && disabled) setOpen(undefined);
-  useEffect(() => open && (() => open.release()), [open]);
+  // An effect, so a page hidden and shown again takes the hold back, and a
+  // layout one, so nothing unfolds before it is taken.
+  const holding = !!open;
+  useLayoutEffect(() => {
+    if (holding) return hold();
+  }, [hold, holding]);
   const show = (tab: "emoji" | "gifs") => {
     origin.current = anchor();
     picked.current = false;
     void session.emoji.ensure("foreground");
-    setOpen({ tab, release: hold() });
+    setOpen(tab);
   };
   const showLatest = useRef(show);
   showLatest.current = show;
@@ -74,7 +83,7 @@ export function EmojiMenuRow({
           session={session}
           scope={scope}
           disabled={disabled}
-          startOn={open.tab}
+          startOn={open}
           insert={(value) => {
             const inserted = insertText(value);
             if (inserted !== false) picked.current = true;

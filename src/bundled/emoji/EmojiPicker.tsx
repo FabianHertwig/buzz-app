@@ -128,7 +128,7 @@ export function EmojiPicker({
   }>();
   // Opened from elsewhere, no button of its own is hovered or pressed to ask.
   const [gifDiscoveryRequested, setGifDiscoveryRequested] = useState(
-    !!externalTrigger,
+    !!externalTrigger && !reaction,
   );
   const [{ perLine, availableWidth, scale, emojiSize, slot }, setLayout] =
     useState({
@@ -606,7 +606,7 @@ export function EmojiPicker({
         sideOffset={reaction ? 6 : 4}
         collisionPadding={16}
         collisionAvoidance={
-          externalTrigger?.anchor
+          externalTrigger?.anchor || (!reaction && externalTrigger)
             ? { side: "flip", align: "shift", fallbackAxisSide: "none" }
             : undefined
         }
