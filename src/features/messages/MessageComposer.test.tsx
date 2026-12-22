@@ -11282,8 +11282,19 @@ it.each(["reopened", "left open"])(
       // The chat list has not caught up; the send reads the members again.
       join([second.pubkey], [first.pubkey, second.pubkey]);
     }
-    h.submit();
-    await act(async () => {});
+    const ready = () =>
+      waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Send message" }),
+        ).toBeEnabled(),
+      );
+    if (how === "left open") {
+      await ready();
+      h.submit();
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Tag an agent to send.",
+      );
+    } else h.submit();
     expect(addAgents).not.toHaveBeenCalled();
     expect(h.messages.send).not.toHaveBeenCalled();
     expect(h.input()).toHaveValue("Unsent words");
@@ -11291,6 +11302,7 @@ it.each(["reopened", "left open"])(
     act(() =>
       h.commands().audience?.only([{ pubkey: first.pubkey, name: "Ada" }]),
     );
+    await ready();
     h.submit();
     await waitFor(() => expect(addAgents).toHaveBeenCalledOnce());
     expect(addAgents.mock.calls[0]?.[1]).toEqual([first.pubkey]);
