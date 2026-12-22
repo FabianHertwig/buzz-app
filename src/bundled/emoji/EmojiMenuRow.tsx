@@ -46,6 +46,7 @@ export function EmojiMenuRow({
   const show = (tab: "emoji" | "gifs") => {
     origin.current = anchor();
     picked.current = false;
+    void session.emoji.ensure("foreground");
     setOpen({ tab, release: hold() });
   };
   const showLatest = useRef(show);

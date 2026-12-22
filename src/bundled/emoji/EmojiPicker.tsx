@@ -126,8 +126,9 @@ export function EmojiPicker({
     supported: boolean | undefined;
     error?: string;
   }>();
+  // Opened from elsewhere, no button of its own is hovered or pressed to ask.
   const [gifDiscoveryRequested, setGifDiscoveryRequested] = useState(
-    startOn === "gifs",
+    !!externalTrigger,
   );
   const [{ perLine, availableWidth, scale, emojiSize, slot }, setLayout] =
     useState({
