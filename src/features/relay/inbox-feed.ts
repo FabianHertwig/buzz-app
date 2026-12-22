@@ -5,14 +5,21 @@ import type { ChannelQueries } from "./contracts";
 import type { RelayEvent, ReadFilter } from "./events";
 import type { Priority, RelayReader } from "./reader";
 import { freezeArray } from "../../shared/freeze-array.ts";
-import { isTransientFailure } from "./errors";
+import { isTransientFailure, RelayReadTooLarge } from "./errors";
 
 const mentionKinds = [9, 40002];
 /** DMs and agents' replies tag the viewer too, so a small page fills with them
  * and an older mention never reaches Activity. */
 const MENTION_LIMIT = 500;
-/** Targets per updates walk, each with its own read budget. */
-const UPDATE_TARGETS = 250;
+/** Ids per updates walk, so its filter fits the request budget. */
+const UPDATE_IDS = 250;
+/** Reads over a size budget are halved until they ask for this few. */
+const SMALLEST_READ = 50;
+class UpdatesTooLarge extends Error {
+  constructor() {
+    super("Inbox message updates exceed the read budget. Retry inbox.");
+  }
+}
 const cursorOf = (event: RelayEvent) => ({
   until: event.created_at,
   before_id: event.id,
@@ -79,6 +86,8 @@ export function createInboxFeed({
   let work: Promise<void> | undefined;
   let controller: AbortController | undefined;
   let requested = false;
+  // Kept once reduced, so a reconnect does not fetch an oversized page again.
+  let mentionLimit = MENTION_LIMIT;
   let snapshot: InboxFeedSnapshot = Object.freeze({
     status: "idle",
     incomplete: [],
@@ -119,13 +128,39 @@ export function createInboxFeed({
     });
     for (const listener of listeners) notify(listener);
   }
+  /** Admits every stored update of `ids`; resolves to the edits' ids. */
   async function overlays(
     ids: readonly string[],
     kinds: readonly number[],
     signal: AbortSignal,
     priority: Priority,
-  ) {
+  ): Promise<readonly string[]> {
     if (!ids.length) return [];
+    if (ids.length <= UPDATE_IDS)
+      try {
+        return await walk(ids, kinds, signal, priority);
+      } catch (error) {
+        if (
+          ids.length <= SMALLEST_READ ||
+          !(
+            error instanceof UpdatesTooLarge ||
+            error instanceof RelayReadTooLarge
+          )
+        )
+          throw error;
+      }
+    const middle = Math.ceil(ids.length / 2);
+    return [
+      ...(await overlays(ids.slice(0, middle), kinds, signal, priority)),
+      ...(await overlays(ids.slice(middle), kinds, signal, priority)),
+    ];
+  }
+  async function walk(
+    ids: readonly string[],
+    kinds: readonly number[],
+    signal: AbortSignal,
+    priority: Priority,
+  ) {
     const collected: RelayEvent[] = [];
     let cursor: ReturnType<typeof cursorOf> | undefined;
     for (;;) {
@@ -147,11 +182,12 @@ export function createInboxFeed({
         throw new Error("Inbox message updates did not advance. Retry inbox.");
       collected.push(...page);
       if (collected.length > 2000 || listByteSize(collected) > 4 * 1024 * 1024)
-        throw new Error(
-          "Inbox message updates exceed the read budget. Retry inbox.",
-        );
+        throw new UpdatesTooLarge();
       const last = page.at(-1);
-      if (!last) return collected;
+      if (!last)
+        return collected
+          .filter((event) => event.kind === 40003)
+          .map((event) => event.id);
       cursor = cursorOf(last);
       // Authorized responses can have short pages. Only empty ends the walk.
     }
@@ -169,26 +205,36 @@ export function createInboxFeed({
     work = (async () => {
       try {
         // Bounded addressed chat history; nonchat and approvals belong elsewhere.
-        const mentionFilter: ReadFilter = {
-          kinds: mentionKinds,
-          "#p": [viewer],
-          limit: MENTION_LIMIT,
-        };
-        const mentions = await addressedRead(
-          mentionFilter,
-          owned.signal,
-          (events) => {
-            if (closed || generation !== epoch || owned.signal.aborted) return;
-            const ids = project(events).map((event) => event.id);
-            if (ids.length)
-              publish({
-                incomplete: freezeArray([
-                  ...new Set([...snapshot.incomplete, ...ids]),
-                ]),
-              });
-          },
-          priority,
-        );
+        const readMentions = (limit: number) =>
+          addressedRead(
+            { kinds: mentionKinds, "#p": [viewer], limit },
+            owned.signal,
+            (events) => {
+              if (closed || generation !== epoch || owned.signal.aborted)
+                return;
+              const ids = project(events).map((event) => event.id);
+              if (ids.length)
+                publish({
+                  incomplete: freezeArray([
+                    ...new Set([...snapshot.incomplete, ...ids]),
+                  ]),
+                });
+            },
+            priority,
+          );
+        let mentions: readonly RelayEvent[] | undefined;
+        while (!mentions)
+          try {
+            mentions = await readMentions(mentionLimit);
+          } catch (error) {
+            if (
+              !(error instanceof RelayReadTooLarge) ||
+              mentionLimit <= SMALLEST_READ ||
+              generation !== epoch
+            )
+              throw error;
+            mentionLimit = Math.floor(mentionLimit / 2);
+          }
         if (closed || generation !== epoch) return;
         initial = false;
         // Retry older failed targets even when newer addressed rows pushed them
@@ -199,27 +245,18 @@ export function createInboxFeed({
             ...project(mentions).map((event) => event.id),
           ]),
         ];
-        for (let at = 0; at < targets.length; at += UPDATE_TARGETS) {
-          const batch = targets.slice(at, at + UPDATE_TARGETS);
-          const updates = await overlays(
-            batch,
-            [40003, 5, 9005],
-            owned.signal,
-            priority,
-          );
-          const edits = updates.filter((event) => event.kind === 40003);
-          await overlays(
-            [
-              ...new Set([
-                ...retainedEditIds(batch),
-                ...edits.map((event) => event.id),
-              ]),
-            ],
-            [5, 9005],
-            owned.signal,
-            priority,
-          );
-        }
+        const edits = await overlays(
+          targets,
+          [40003, 5, 9005],
+          owned.signal,
+          priority,
+        );
+        await overlays(
+          [...new Set([...retainedEditIds(targets), ...edits])],
+          [5, 9005],
+          owned.signal,
+          priority,
+        );
         if (closed || generation !== epoch) return;
         publish({
           status: "ready",

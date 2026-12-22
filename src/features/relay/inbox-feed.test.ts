@@ -144,8 +144,87 @@ it("lists an older mention behind hundreds of newer replies that tag the viewer,
     preview: "older mention, edited",
     mentioned: true,
   });
-  // Each batch of targets keeps its own bounded updates walk.
-  expect(Math.max(...targets)).toBe(250);
+  expect(Math.max(...targets)).toBeLessThanOrEqual(250);
+});
+it("shrinks an oversized mention page until it fits, and keeps that size", async () => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const mentions = Array.from({ length: 500 }, (_, i) =>
+    addressed(h, `${i} ${"x".repeat(20 * 1024)}`, 1000 - i),
+  );
+  const limits: (number | undefined)[] = [];
+  h.query.mockImplementation(async ([filter]) => {
+    if (!filter?.["#p"]) return [];
+    limits.push(filter.limit);
+    return mentions.slice(0, filter.limit);
+  });
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  expect(rows(h)).toHaveLength(250);
+  await h.session.inboxFeed.refresh();
+  expect(limits).toEqual([500, 250, 250]);
+});
+it.each([
+  ["many short edits", 4, 10],
+  ["one long edit each", 1, 20 * 1024],
+])("settles a full batch of mentions with %s", async (_, each, size) => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const mentions = Array.from({ length: 250 }, (_, i) =>
+    addressed(h, `mention ${i}`, 1000 - i),
+  );
+  const edits = mentions.flatMap((target, i) =>
+    Array.from({ length: each }, (_, n) =>
+      signed(h.alice, {
+        kind: 40003,
+        created_at: 9000 - i * each - n,
+        content: "e".repeat(size),
+        tags: [
+          ["h", "room"],
+          ["e", target.id],
+        ],
+      }),
+    ),
+  );
+  const last = edits.at(-1);
+  if (!last) throw Error("Missing fixture edit");
+  // Only the deletion lookup for the final batch of edits returns this.
+  const deletion = signed(h.alice, {
+    kind: 5,
+    created_at: 9500,
+    content: "",
+    tags: [
+      ["h", "room"],
+      ["e", last.id],
+    ],
+  });
+  h.query.mockImplementation(async ([filter]) => {
+    if (filter?.["#p"]) return mentions;
+    const ids = new Set(filter?.["#e"]);
+    const { until = Number.POSITIVE_INFINITY, limit } = filter ?? {};
+    return [deletion, ...edits]
+      .filter(
+        (event) =>
+          filter?.kinds?.includes(event.kind) &&
+          event.created_at < until &&
+          event.tags.some(([name, id]) => name === "e" && id && ids.has(id)),
+      )
+      .slice(0, limit);
+  });
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  const previews = rows(h).map((item) => item.preview);
+  expect(previews).toHaveLength(250);
+  // Every mention shows its edit; the last one lost its newest or only edit.
+  expect(previews.filter((text) => text?.startsWith("mention"))).toEqual(
+    each === 1 ? ["mention 249"] : [],
+  );
 });
 it("reconciles live addressed updates and drops membership-revoked history before listeners", async () => {
   const h = setup();
