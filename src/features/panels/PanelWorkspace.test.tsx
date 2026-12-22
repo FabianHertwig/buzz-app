@@ -15,6 +15,7 @@ import closeRequest from "../../../src-tauri/src/close-request.js?raw";
 import switchTabRequest from "../../../src-tauri/src/switch-tab-request.js?raw";
 import { Context } from "@deepseek-ai/cordis";
 import {
+  InlinePanelScope,
   PanelWorkspace,
   usePanelTabHost,
   usePanelTabTitle,
@@ -107,6 +108,50 @@ function Fixture({
 }
 const tabs = () => screen.getByRole("tablist", { name: "Panel tabs" });
 const tab = (name: string) => within(tabs()).getByRole("tab", { name });
+
+test("inline profiles open detail tabs without renaming the conversation", async () => {
+  const user = userEvent.setup();
+  render(
+    <PanelWorkspace
+      value="chat"
+      select={() => {}}
+      items={[
+        {
+          id: "chat",
+          label: "Chat",
+          content: (
+            <InlinePanelScope title={() => {}}>
+              <Profile authorized />
+            </InlinePanelScope>
+          ),
+        },
+      ]}
+    />,
+  );
+  await user.click(screen.getByText("Open log"));
+  expect(tab("Harness log")).toHaveAttribute("aria-selected", "true");
+  await user.click(
+    screen.getByRole("button", { name: "Close Harness log tab" }),
+  );
+  expect(tab("Chat")).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByText("Open log")).toBeVisible();
+});
+
+test.each([false, "", 0])(
+  "a workspace with label content %j keeps its accessible name",
+  (labelContent) => {
+    render(
+      <PanelWorkspace
+        value="chat"
+        select={() => {}}
+        items={[{ id: "chat", label: "Chat", labelContent, content: null }]}
+      />,
+    );
+    expect(
+      within(tab("Chat")).getByText(labelContent === 0 ? "0" : "Chat"),
+    ).toBeVisible();
+  },
+);
 
 test("a plugin panel names its tab with panels.useTabTitle, and renders without one outside a tab", () => {
   const ctx = new Context();

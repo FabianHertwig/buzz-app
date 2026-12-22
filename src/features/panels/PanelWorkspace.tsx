@@ -76,11 +76,8 @@ export function InlinePanelScope({
   title: (label?: string) => void;
   children: ReactNode;
 }) {
-  return (
-    <TabHost value={null}>
-      <InlineTitle value={title}>{children}</InlineTitle>
-    </TabHost>
-  );
+  // Keep the surrounding host available for detail tabs such as transcripts.
+  return <InlineTitle value={title}>{children}</InlineTitle>;
 }
 
 // Built-in panels can name a tab while keeping their own in-body heading
@@ -90,13 +87,12 @@ export function usePluginPanelTitle(
 ) {
   usePanelTabTitle(...args);
   const inline = useContext(InlineTitle);
-  const tab = usePanelTabHost();
   const label = args[0];
   useLayoutEffect(() => {
-    if (!inline || tab) return;
+    if (!inline) return;
     inline(label.trim() || undefined);
     return () => inline();
-  }, [inline, tab, label]);
+  }, [inline, label]);
 }
 
 export function usePanelTabTitle(
@@ -105,7 +101,8 @@ export function usePanelTabTitle(
   actions?: readonly TabAction[],
 ) {
   const host = usePanelTabHost();
-  const title = host?.title;
+  const inline = useContext(InlineTitle);
+  const title = inline ? undefined : host?.title;
   const owner = host?.owner;
   useLayoutEffect(() => {
     if (!title || !owner) return;
@@ -661,7 +658,11 @@ function TabScope({
     () => ({ owner, activate, title, register, slots }),
     [owner, activate, title, register, slots],
   );
-  return <TabHost.Provider value={value}>{children}</TabHost.Provider>;
+  return (
+    <TabHost value={value}>
+      <InlineTitle value={null}>{children}</InlineTitle>
+    </TabHost>
+  );
 }
 function LocalSlot({
   id,

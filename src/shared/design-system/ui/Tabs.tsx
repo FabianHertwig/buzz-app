@@ -161,6 +161,10 @@ export function Tabs<Value extends string>({
           />
         )}
         {items.map((item) => {
+          const hasLabelContent =
+            item.labelContent != null &&
+            typeof item.labelContent !== "boolean" &&
+            item.labelContent !== "";
           const tab = (
             <BaseTabs.Tab
               value={item.value}
@@ -170,10 +174,8 @@ export function Tabs<Value extends string>({
               render={
                 variant === "navigation" ? (
                   <NavigationItem
-                    label={item.labelContent ?? item.label}
-                    aria-label={
-                      item.labelContent != null ? item.label : undefined
-                    }
+                    label={hasLabelContent ? item.labelContent : item.label}
+                    aria-label={hasLabelContent ? item.label : undefined}
                     icon={
                       <>
                         <TabAttention request={item.attentionRequest} />
