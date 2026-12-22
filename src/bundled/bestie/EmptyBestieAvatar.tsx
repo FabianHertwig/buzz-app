@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { agentAvatars, avatarPacks } from "../../features/agents/avatar-packs";
+import { useAvatarsStill } from "../../features/agents/PackedAgentAvatar";
 import { RobotIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import styles from "./EmptyBestieAvatar.module.css";
@@ -18,30 +19,30 @@ const characters = Array.from(
     return avatar ? [avatar] : [];
   });
 
-/** An invitation, not an agent identity. Never plays videos or starts setup. */
+/** An invitation, not an agent identity. Never plays videos or starts setup.
+ * It holds one character while avatars stay still. */
 export function EmptyBestieAvatar({ compact = false }: { compact?: boolean }) {
   const [index, setIndex] = useState(0);
   const container = useRef<HTMLSpanElement>(null);
+  const still = useAvatarsStill();
   useEffect(() => {
-    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (still) return;
     let timer: ReturnType<typeof setInterval> | undefined;
     const update = () => {
       clearInterval(timer);
-      if (media?.matches || document.hidden) return;
+      if (document.hidden) return;
       timer = setInterval(() => {
         if (!container.current?.closest("[data-covered]"))
           setIndex((value) => (value + 1) % characters.length);
       }, 5_000);
     };
     update();
-    media?.addEventListener("change", update);
     document.addEventListener("visibilitychange", update);
     return () => {
       clearInterval(timer);
-      media?.removeEventListener("change", update);
       document.removeEventListener("visibilitychange", update);
     };
-  }, []);
+  }, [still]);
   return (
     <span
       ref={container}

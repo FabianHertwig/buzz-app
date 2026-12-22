@@ -67,6 +67,8 @@ export const TOOL_TITLES = {
   watch_rearm: "Rearm timer",
   watch_show: "Show watch",
   watch_list: "List watches",
+  wake_list: "List wakes",
+  wake_cancel: "Cancel wake",
   solo_worker_connections: "List Solo worker connections",
   solo_worker_readiness: "Check Solo worker readiness",
   solo_worker_create: "Start Solo worker",

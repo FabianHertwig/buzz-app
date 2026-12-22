@@ -201,7 +201,7 @@ it("initial unread markers and evidence bypass held optional profiles without ca
     });
   try {
     await h.session.unread.ensure();
-    expect(h.trace.map(({ kind }) => kind)).toEqual([0, 30078, 9]);
+    expect(h.trace.map(({ kind }) => kind)).toEqual([0, 30078, 9, 40003]);
     expect(profileFinished).toBe(false);
     expect(h.profileSignals).toHaveLength(1);
     expect(h.profileSignals[0]?.aborted).toBe(false);
@@ -233,9 +233,9 @@ it("evidence gets its own deadline after a failed marker read; marker errors sta
     assert(marker);
     marker.abort(new DOMException("Marker deadline expired", "TimeoutError"));
     await done;
-    expect(deadlines).toHaveLength(2);
+    expect(deadlines).toHaveLength(3);
     expect(deadlines[1]?.signal.aborted).toBe(false);
-    expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9]);
+    expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9, 40003]);
     expect(h.snapshot()).toMatchObject({
       observedCount: 1,
       freshness: "observed",
@@ -318,8 +318,11 @@ it("a full early batch does not starve later channels, and later failure retains
   );
   let fail = true;
   const batches: string[][] = [];
+  const editReads: number[] = [];
   h.query.mockImplementation(async (filters) => {
     const filter = filters[0];
+    if (filter?.kinds?.includes(40003))
+      editReads.push(filter["#e"]?.length ?? 0);
     if (!filter?.kinds?.includes(9)) return [];
     const ids = filter["#h"] ?? [];
     batches.push([...ids]);
@@ -337,9 +340,12 @@ it("a full early batch does not starve later channels, and later failure retains
   });
   await h.session.unread.ensure();
   expect(batches).toHaveLength(2); // No automatic retry loop.
+  expect(editReads).toEqual([]);
   fail = false;
   await h.session.unread.refresh();
   expect(batches).toHaveLength(4);
+  // The first, failed pass added the 500 rows; their edits waited for this one.
+  await vi.waitFor(() => expect(editReads[0]).toBe(500));
   expect(h.snapshot()).toMatchObject({
     observedCount: 500,
     freshness: "observed",
@@ -933,7 +939,7 @@ it("concurrent ensure callers share the active marker/evidence work", async () =
   expect(finished).toBe(false);
   release();
   await Promise.all([first, second]);
-  expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9]);
+  expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9, 40003]);
   expect(h.snapshot().observedCount).toBe(1);
 });
 
@@ -1372,7 +1378,9 @@ it("explicit refresh bypasses optional profiles for both markers and evidence", 
   try {
     await h.session.unread.refresh();
     expect(h.profileSignals[0]?.aborted).toBe(false);
-    expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9, 0, 30078, 9]);
+    expect(h.trace.map(({ kind }) => kind)).toEqual([
+      30078, 9, 40003, 0, 30078, 9,
+    ]);
   } finally {
     release();
     await profiles;

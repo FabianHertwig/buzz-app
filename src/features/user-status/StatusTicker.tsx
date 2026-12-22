@@ -22,19 +22,30 @@ export function StatusTicker({
     const slot = viewport.current;
     const label = content.current;
     if (!slot || !label) return;
+    const reducedMotion = window.matchMedia?.(
+      "(prefers-reduced-motion: reduce)",
+    );
     const measure = () => {
+      // Reduced motion wraps the copy to the slot's width, so it never overflows.
+      if (reducedMotion?.matches) {
+        setDistance(0);
+        return;
+      }
       const width =
         label.offsetWidth -
         (Number.parseFloat(getComputedStyle(label).paddingInlineStart) || 0) -
         (Number.parseFloat(getComputedStyle(label).paddingInlineEnd) || 0);
-      // Start scrolling before text enters the 24px safe area on either side.
-      setDistance(width > slot.clientWidth - 48 + 1 ? width : 0);
+      setDistance(width > slot.clientWidth + 1 ? width : 0);
     };
     const observer = new ResizeObserver(measure);
     observer.observe(slot);
     observer.observe(label);
+    reducedMotion?.addEventListener("change", measure);
     measure();
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      reducedMotion?.removeEventListener("change", measure);
+    };
   }, []);
   return (
     <span

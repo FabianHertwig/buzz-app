@@ -14,24 +14,81 @@ it("validates the primary flag and exposes it on registered pages", async () => 
   });
   const fiber = scope.plugin((ctx) => {
     const base = { id: "main", title: "Main", component: () => null };
+    expect(ctx.pages.pageSearchVisibility).toBe(true);
+    for (const searchable of [null, "yes", 1, {}])
+      expect(() =>
+        ctx.pages.register({ ...base, searchable } as never),
+      ).toThrow();
     for (const primary of [null, "yes", 1, {}])
       expect(() => ctx.pages.register({ ...base, primary } as never)).toThrow();
     ctx.pages.register({
       ...base,
       id: "listed",
       primary: true,
+      searchable: false,
       placement: "topbar",
     });
     // Omitting the flag keeps a page registered without a navigation row.
     ctx.pages.register({ ...base, id: "vended" });
   });
   await fiber.await();
+  expect(pages.snapshot()[0]?.searchable).toBe(false);
   expect(pages.snapshot().map((page) => [page.id, page.primary])).toEqual([
     ["listed", true],
     ["vended", undefined],
   ]);
   await fiber.dispose();
   expect(pages.snapshot()).toEqual([]);
+  await root.fiber.dispose();
+});
+
+it("accepts the thread-open opt-in only as a boolean beside a message link resolver", async () => {
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const pages = new PagesService(root);
+  const scope = root.extend({
+    pluginOwner: { id: "example", revision: "one" },
+  });
+  const fiber = scope.plugin((ctx) => {
+    const base = { title: "Board", component: () => null };
+    const route = { version: 1, validate: () => true };
+    const resolveMessageLink = () => "board";
+    for (const offerThreadOpens of [1, "yes", null])
+      expect(() =>
+        ctx.pages.register({
+          ...base,
+          id: "invalid",
+          route: { ...route, resolveMessageLink, offerThreadOpens },
+        } as never),
+      ).toThrow("Invalid page route contract");
+    expect(() =>
+      ctx.pages.register({
+        ...base,
+        id: "unresolved",
+        route: { ...route, offerThreadOpens: true },
+      }),
+    ).toThrow("Invalid page route contract");
+    ctx.pages.register({
+      ...base,
+      id: "threads",
+      route: { ...route, resolveMessageLink, offerThreadOpens: true },
+    });
+    ctx.pages.register({
+      ...base,
+      id: "links",
+      route: { ...route, resolveMessageLink, offerThreadOpens: false },
+    });
+  });
+  await fiber.await();
+  expect(
+    pages.snapshot().map((page) => [page.id, page.route?.offerThreadOpens]),
+  ).toEqual([
+    ["threads", true],
+    ["links", false],
+  ]);
   await root.fiber.dispose();
 });
 

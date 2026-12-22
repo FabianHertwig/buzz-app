@@ -7,9 +7,13 @@ import {
 } from "prosemirror-model";
 import { formatItemTimestamp } from "../../shared/datetime";
 import { parseBuzzLink } from "../navigation/buzz-links";
-import { profileKey } from "../profiles/target";
+import { profileKey, profileTarget } from "../profiles/target";
 import { safeLinkUrl } from "../relay/message-content";
-import { composerSchema, projectComposerDocument } from "./composer-document";
+import {
+  composerSchema,
+  readCopiedTeam,
+  projectComposerDocument,
+} from "./composer-document";
 import {
   composerMarkdown,
   type ComposerMarkdownMode,
@@ -25,7 +29,7 @@ export type CopyFormat = "text" | "markdown" | "html";
  * consumers, marked so `copyDocument` drops it and authored pipes stay. */
 export const spoilerDelimiter = '<span data-spoiler-delimiter="">||</span>';
 
-const wrappers = "[data-profile-target], a, [data-spoiler]";
+const wrappers = "[data-profile-target], [data-buzz-team], a, [data-spoiler]";
 
 /** Serialize every range of a live selection; ranges join like lines. */
 export function serializeSelection(
@@ -145,7 +149,8 @@ function serialize(
       ? sourceTokenHtml(tokenSource)
       : text(tokenSource, format);
   if (tag === "BR") return format === "html" ? "<br>" : "\n";
-  if (tag === "IMG")
+  // A custom emoji that has not loaded yet is an empty box, not an image.
+  if (tag === "IMG" || node.hasAttribute("data-copy-emoji"))
     return text(node.getAttribute("data-copy-emoji") ?? "", format);
   // Blocks the composer has no node for stay semantic HTML for other
   // consumers; `copyDocument` reads them as Markdown source. A rule and a
@@ -190,6 +195,31 @@ function serialize(
     return format === "html"
       ? `<span data-spoiler="">${spoilerDelimiter}${inner}${spoilerDelimiter}</span>`
       : `||${inner}||`;
+  // A team chip copies as its members' names, and keeps who they are for this
+  // app's paste. One that didn't notify everyone copies as separate names, so
+  // a paste keeps those it didn't notify quiet.
+  const copied = node.getAttribute("data-buzz-team");
+  const team = readCopiedTeam(copied);
+  if (copied !== null && team) {
+    if (!whole(node, range)) return inner;
+    const quiet = node.getAttribute("data-team-unnotified")?.split(" ");
+    if (quiet)
+      return team.members
+        .map(({ pubkey, name }) =>
+          link(
+            format,
+            profileTarget(pubkey) ?? "",
+            `@${name}`,
+            undefined,
+            quiet.includes(pubkey),
+          ),
+        )
+        .join(" ");
+    const names = team.members.map(({ name }) => `@${name}`).join(" ");
+    return format === "html"
+      ? `<span data-buzz-team="${escapeHtml(copied)}">${escapeHtml(names)}</span>`
+      : text(names, format);
+  }
   const target = node.getAttribute("data-profile-target");
   if (target !== null)
     return whole(node, range) && profileKey(target)
@@ -197,6 +227,11 @@ function serialize(
           format,
           target,
           `@${node.getAttribute("data-mention-name") ?? node.textContent}`,
+          undefined,
+          // A name the message didn't notify pastes back as a quiet name,
+          // whether it draws as a reference or as a muted chip.
+          node.hasAttribute("data-mention-reference") ||
+            node.hasAttribute("data-muted"),
         )
       : inner;
   if (tag === "A")
@@ -274,14 +309,24 @@ export function unselectable(element: Element): boolean {
   return style.userSelect === "none" || style.webkitUserSelect === "none";
 }
 
-function anchor(node: Element, inner: string, format: CopyFormat): string {
+function anchor(
+  node: Element,
+  inner: string,
+  format: CopyFormat,
+  /** False reads a quiet name as its plain profile link, as an edit does. */
+  quietNames = true,
+): string {
   const target = node.getAttribute("href") ?? "";
   const panel = node.getAttribute("data-panel-target") === target;
   const href = panel ? target : safeHref(target);
   if (!href) return inner;
   // Message links state their label (empty for a raw destination). Other HTML,
   // including this module's own output, is raw when its text is the URL.
-  const label = node.getAttribute("data-link-label") ?? visibleText(node);
+  const shown = node.getAttribute("data-link-label") ?? visibleText(node);
+  const label =
+    !quietNames && node.hasAttribute("data-buzz-quiet")
+      ? shown.replace(/^@\./, "@")
+      : shown;
   // Unknown schemes stay source text in HTML; the editor's existing token
   // parser preserves them without adding an active clipboard destination.
   if (panel && format === "html")
@@ -303,8 +348,12 @@ function anchor(node: Element, inner: string, format: CopyFormat): string {
     profileKey(href) || (buzz?.format === "legacy" && !buzz.messageId)
       ? label
       : `${label} (${href})`;
-  return link(format, href, label, plain);
+  const quiet =
+    quietNames && !!profileKey(href) && node.hasAttribute("data-buzz-quiet");
+  return link(format, href, label, plain, quiet);
 }
+
+const quietLabel = (label: string) => label.replace(/^@(?!\.)/, "@.");
 
 function sourceTokenHtml(source: string): string {
   return `<span data-source="${escapeHtml(source)}">${escapeHtml(source)}</span>`;
@@ -329,9 +378,16 @@ function link(
   href: string,
   label: string,
   plain = label,
+  quiet = false,
 ): string {
+  // A quiet name reads `@.Name` in every flavor, so a paste that keeps only
+  // its label or link still names them without notifying them.
+  if (quiet) {
+    label = quietLabel(label);
+    plain = quietLabel(plain);
+  }
   if (format === "html")
-    return `<a href="${escapeHtml(href)}">${escapeHtml(label)}</a>`;
+    return `<a${quiet ? " data-buzz-quiet" : ""} href="${escapeHtml(href)}">${escapeHtml(label)}</a>`;
   if (format === "markdown")
     return `[${label.replace(/[\\`[\]*_~<>&|]/g, "\\$&")}](${href.replace(/\\|&(?=#?\w+;)/g, "\\$&").replace(/[()]/g, (character) => (character === "(" ? "%28" : "%29"))})`;
   return plain;
@@ -345,8 +401,24 @@ function wrap(format: CopyFormat, inner: string, tag: string): string {
 /** Reuse the send serializer's CommonMark flanking, escaping and code delimiters. */
 function markdown(node: Node, range?: Range): string {
   return composerMarkdown(
-    projectComposerDocument(copyDocument(node, range)).draft,
+    projectComposerDocument(quietLinks(copyDocument(node, range))).draft,
   );
+}
+
+/** Quiet names as `[@.Name](…)` source, the Markdown that pastes back as one. */
+function quietLinks(node: EditorNode): EditorNode {
+  const reference = node.type.name === "token" && node.attrs.reference;
+  if (reference)
+    return composerSchema.nodes.token.create(
+      {
+        source: `[@.${reference.name.replace(/[\\`[\]*_~<>&|]/g, "\\$&")}](${profileTarget(reference.pubkey)})`,
+      },
+      null,
+      node.marks,
+    );
+  return node.isLeaf
+    ? node
+    : node.copy(Fragment.fromArray(node.content.content.map(quietLinks)));
 }
 
 /** The editor document this app's semantic HTML parses to: the nodes a paste
@@ -357,6 +429,8 @@ export function copyDocument(
   node: Node,
   range?: Range,
   mode: ComposerMarkdownMode = "chat",
+  /** False pastes a quiet name as its profile link, as an edit inserts one. */
+  quiet = true,
 ): EditorNode {
   const container = (node.ownerDocument ?? document).createElement("div");
   container.innerHTML = serializeNode(node, "html", range);
@@ -446,11 +520,35 @@ export function copyDocument(
   const parser = new EditorDOMParser(composerSchema, [
     ...listRules,
     {
+      // The composer's own team chip: its members, vetted again on paste.
+      tag: "span[data-buzz-team]",
+      node: "token",
+      getAttrs: (element) => {
+        const team = readCopiedTeam(element.getAttribute("data-buzz-team"));
+        return team ? { source: `@${team.name}`, team } : false;
+      },
+    },
+    {
       tag: "a",
       node: "token",
-      getAttrs: (element) => ({
-        source: anchor(element, element.textContent ?? "", "markdown"),
-      }),
+      getAttrs: (element) => {
+        // The composer's own copy of a quiet name pastes back as one.
+        const pubkey =
+          quiet &&
+          element.hasAttribute("data-buzz-quiet") &&
+          profileKey(element.getAttribute("href") ?? "");
+        const name = element.textContent?.replace(/^@\.?/, "");
+        return pubkey && name
+          ? { source: `@${name}`, reference: { pubkey, name, quiet: true } }
+          : {
+              source: anchor(
+                element,
+                element.textContent ?? "",
+                "markdown",
+                quiet,
+              ),
+            };
+      },
     },
     {
       tag: "pre",
@@ -484,7 +582,7 @@ function text(value: string, format: CopyFormat): string {
   return format === "html" ? escapeHtml(value) : value;
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value.replace(
     /[&<>"]/g,
     (character) =>

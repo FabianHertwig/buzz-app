@@ -633,6 +633,9 @@ it("never shows a resumed row over its own evidence or a retained deletion", asy
   ).toEqual([first.id]);
   expect(resumeAfter(resume, [deletion(root)])).toBeUndefined();
   expect(resumeAfter(resume, [first])).toBe(resume);
+  const answered = { ...resume, earlierOwn: { ...resume.root, id: gone.id } };
+  expect(resumeAfter(answered, [first])?.earlierOwn).toBeDefined();
+  expect(resumeAfter(answered, [deletion(gone)])?.earlierOwn).toBeUndefined();
 });
 
 it("shows a reply sent from a reopened thread before its first read lands", async () => {
@@ -854,8 +857,19 @@ it("purges atomically on access loss, fences late results and allows explicit re
   stale.respond([reply("late", 10), await threadWindowBounds(by, window)]);
   await loading;
   expect(h.view.snapshot().replies).toEqual([]);
+  // After the purge the first lookup must establish the root on its own.
+  const reopening = h.view.refresh();
+  (await h.sent()).respond([root]);
+  const replies = await h.sent();
+  expect(replies.filters[0]?.thread_window).toBe(true);
+  replies.fail(new Error("offline"));
+  await reopening;
+  expect(h.view.snapshot()).toMatchObject({
+    status: "error",
+    root: { id: root.id },
+    rootVerified: true,
+  });
   const fresh = h.view.refresh();
-  h.next().respond([root]);
   await respondThread(h, [reply("fresh", 13)]);
   await fresh;
   expect(h.view.snapshot().replies.map((row) => row.content)).toEqual([

@@ -4,6 +4,7 @@ import type { SectionChoices } from "../../features/agent-harness/sections/choic
 import { describe, expect, it, vi } from "vitest";
 import { modelCache, picks } from "./models";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
+import { actualTurnNotes } from "../../features/agents/mention-context";
 import type { Delivery } from "../../features/agents/service";
 import type { Host } from "../../features/host/service";
 import type { RelayData } from "../../features/relay/service";
@@ -12,6 +13,8 @@ import { fakeHarness } from "./acp-testing";
 import { approve, type Config, DEFAULT_CONFIG } from "./config";
 import manifest from "./manifest.json";
 import { AcpRuntime } from "./runtime";
+import { pubkeyOf } from "../../features/agents/membership";
+import { type AgentReads, ownerReads } from "../../features/agents/reads";
 import { localOwed, localSessions } from "./sessions";
 import { localStore, type AgentStore } from "../../features/agents/store";
 import type { RelayEvent } from "../../features/relay/events";
@@ -106,7 +109,13 @@ function setup(
     agentStore = localStore(storage),
     workflowAuthority = "workflow-authority",
     gone = [],
+    viewer = alice,
+    ownListing,
   }: {
+    /** Who the community session is signed in as. */
+    viewer?: string;
+    /** The memory of the agent connected as itself, through its own reads. */
+    ownListing?: AgentReads["memoryListing"];
     /** Folders that no longer exist. */
     gone?: readonly string[];
     /** Agent storage, which desktop keeps apart from `storage`. */
@@ -189,9 +198,9 @@ function setup(
     snapshot: () => ({
       status: "ready",
       session,
-      viewer: alice,
+      viewer,
       origin: "https://acp.example",
-      scope: `https://acp.example:${alice}`,
+      scope: `https://acp.example:${viewer}`,
     }),
     subscribe: (listener: () => void) => {
       listeners.add(listener);
@@ -226,6 +235,10 @@ function setup(
     cache,
     storage,
     agentStore,
+    (key) => {
+      const reads = ownListing && ownerReads(relay, pubkeyOf(key));
+      return reads && { ...reads, memoryListing: ownListing };
+    },
   );
   const published: { content: string; tags: string[][] }[] = [];
   const agent = {
@@ -346,6 +359,33 @@ describe("AcpRuntime", () => {
     );
   });
 
+  it("runs a turn on a session signed in as the agent itself", async () => {
+    const config = await confirmed();
+    const { fake, deliver, sync } = setup({}, { viewer: self });
+    sync(config);
+    await deliver(message("1", "@Opal hello"), config).run;
+    await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+  });
+
+  it("reads an agent's memory through its own reads when it is signed in as itself", async () => {
+    const config = await confirmed();
+    const ownListing = vi.fn(async () => ({ entries: [], partial: false }));
+    const { fake, deliver, sync, session } = setup(
+      { hold: true },
+      { viewer: self, ownListing },
+    );
+    sync(config);
+    await deliver(message("1", "@Opal hello"), config).run;
+    await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+    const [harness] = fake.harnesses;
+    await harness?.mcp(harness.turns[0]?.sessionId ?? "", "tools/call", {
+      name: "mem_get",
+      arguments: { slug: "notes" },
+    });
+    expect(ownListing).toHaveBeenCalled();
+    expect(session.agentMemories.read).not.toHaveBeenCalled();
+  });
+
   it("keeps each community membership's handle for its own sessions' tools", async () => {
     const config = await confirmed();
     // Both turns run through the tool calls: a call after its turn is refused.
@@ -439,6 +479,196 @@ describe("AcpRuntime", () => {
     answer({ entries: [] });
     expect(JSON.stringify(await call)).toMatch(/turn has ended/i);
     harness?.turns[0]?.finish("cancelled");
+  });
+
+  it.each([
+    "end_turn",
+    "final",
+    "stop",
+    "failure",
+    "shutdown",
+    "removed",
+    "unknown",
+  ])(
+    "exposes completion support before a local receipt, then distinguishes %s",
+    async (ending) => {
+      const config = await confirmed();
+      let signal: AbortSignal | undefined;
+      const saved: string[] = [];
+      const call = async (client: Parameters<AddedTool["call"]>[0]) => {
+        if (!client.signal) throw new Error("Cancellation required");
+        client.signal.throwIfAborted();
+        expect(client.normalCompletionReason).toBe(
+          "The ACP turn completed normally",
+        );
+        signal = client.signal;
+        expect(signal?.aborted).toBe(false);
+        saved.push("operation");
+        return JSON.stringify({ status: "saved", persistence: "device" });
+      };
+      const f = setup(
+        { hold: true },
+        {
+          added: () => [
+            {
+              name: "fixture_save",
+              description: "Save locally",
+              inputSchema: { type: "object" },
+              call,
+            },
+          ],
+        },
+      );
+      const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+      try {
+        f.sync(config);
+        await f.deliver(message("1", "save"), config, undefined, {
+          interruptible,
+        }).run;
+        await vi.waitFor(() =>
+          expect(f.fake.harnesses[0]?.turns).toHaveLength(1),
+        );
+        const harness = f.fake.harnesses[0];
+        const turn = harness?.turns[0];
+        if (!harness || !turn) throw new Error("Missing turn");
+        const receipt = await harness.mcp(turn.sessionId, "tools/call", {
+          name: "fixture_save",
+        });
+        expect(JSON.stringify(receipt)).toContain("saved");
+        expect(signal?.aborted).toBe(false);
+        if (ending === "final") {
+          await harness.mcp(turn.sessionId, "tools/call", {
+            name: "send",
+            arguments: { text: "Done", audience: "everyone", final: true },
+          });
+        } else if (ending === "stop") {
+          await interruptible.mock.calls[0]?.[0]();
+          turn.finish();
+        } else if (ending === "failure") turn.fail(-32000, "Provider failed");
+        else if (ending === "shutdown") f.runtime.dispose();
+        else if (ending === "removed") f.runtime.sync([]);
+        else turn.finish(ending);
+        await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+        expect(Object.getPrototypeOf(signal?.reason)).toBe(Error.prototype);
+        expect(signal?.reason.message).toBe(
+          ending === "end_turn" || ending === "final"
+            ? "The ACP turn completed normally"
+            : "The turn has ended",
+        );
+        if (["failure", "shutdown", "removed"].includes(ending)) {
+          await expect(
+            harness.mcp(turn.sessionId, "tools/call", {
+              name: "fixture_save",
+            }),
+          ).rejects.toThrow("No Buzz MCP server");
+        } else {
+          expect(
+            await harness.mcp(turn.sessionId, "tools/call", {
+              name: "fixture_save",
+            }),
+          ).toMatchObject({ result: { isError: true } });
+        }
+        expect(saved).toEqual(["operation"]);
+        turn.finish();
+      } finally {
+        f.runtime.dispose();
+      }
+    },
+  );
+
+  it("keeps the next saved receipt cancellable after a stopped final send completes", async () => {
+    const config = await confirmed({ scope: "channel" });
+    let signal: AbortSignal | undefined;
+    const f = setup(
+      { hold: true },
+      {
+        added: () => [
+          {
+            name: "fixture_save",
+            description: "Save locally",
+            inputSchema: { type: "object" },
+            call: async (client) => {
+              client.signal?.throwIfAborted();
+              expect(client.normalCompletionReason).toBe(
+                "The ACP turn completed normally",
+              );
+              signal = client.signal;
+              return "saved";
+            },
+          },
+        ],
+      },
+    );
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.agent.publish.mockImplementationOnce(async (template) => {
+      await held;
+      return { ...message("9", template.content), ...template };
+    });
+    const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+    try {
+      f.sync(config);
+      await f.deliver(message("1", "save"), config, undefined, {
+        interruptible,
+      }).run;
+      await vi.waitFor(() =>
+        expect(f.fake.harnesses[0]?.turns).toHaveLength(1),
+      );
+      const harness = f.fake.harnesses[0];
+      const turn = harness?.turns[0];
+      if (!harness || !turn) throw new Error("Missing turn");
+      expect(
+        JSON.stringify(
+          await harness.mcp(turn.sessionId, "tools/call", {
+            name: "fixture_save",
+          }),
+        ),
+      ).toContain("saved");
+      const final = harness.mcp(turn.sessionId, "tools/call", {
+        name: "send",
+        arguments: { text: "Done", audience: "everyone", final: true },
+      });
+      await vi.waitFor(() => expect(f.agent.publish).toHaveBeenCalledTimes(1));
+      await interruptible.mock.calls[0]?.[0]();
+      const firstSignal = signal;
+      const reason = signal?.reason;
+      expect(reason?.message).toBe("The turn has ended");
+      turn.finish("cancelled");
+      await f.workingUntil.mock.calls[0]?.[0];
+      await f.deliver(message("2", "save again"), config, undefined, {
+        interruptible,
+      }).run;
+      await vi.waitFor(() => expect(harness.turns).toHaveLength(2));
+      const next = harness.turns[1];
+      if (!next) throw new Error("Missing next turn");
+      expect(next.sessionId).toBe(turn.sessionId);
+      expect(
+        JSON.stringify(
+          await harness.mcp(next.sessionId, "tools/call", {
+            name: "fixture_save",
+          }),
+        ),
+      ).toContain("saved");
+      const nextSignal = signal;
+      expect(nextSignal).toBeDefined();
+      expect(nextSignal).not.toBe(firstSignal);
+      expect(nextSignal?.aborted).toBe(false);
+      release();
+      await final;
+      await flush();
+      expect(firstSignal?.reason).toBe(reason);
+      expect(nextSignal?.aborted).toBe(false);
+      await vi.waitFor(() => expect(interruptible).toHaveBeenCalledTimes(2));
+      await interruptible.mock.calls[1]?.[0]();
+      expect(nextSignal?.aborted).toBe(true);
+      expect(nextSignal?.reason.message).toBe("The turn has ended");
+      next.finish("cancelled");
+    } finally {
+      release();
+      f.runtime.dispose();
+    }
   });
 
   it("hands a Solo chat's Canvas to each turn, and a shared channel's to none", async () => {
@@ -1491,6 +1721,49 @@ describe("AcpRuntime", () => {
       expect(harness?.turns[1]?.text).not.toContain("@Opal late b");
       expect(localOwed(two.storage, self).get(channel)).not.toContain(b.id);
     });
+  });
+
+  it("adds startup context when ACP opens the mention's root despite host placement", async () => {
+    const config = await confirmed({ scope: "channel" });
+    const { agent, fake, deliver, sync, published, runtime } = setup({
+      hold: true,
+    });
+    sync(config);
+    const earlier = message("1", "@Opal one");
+    const asked = message("2", "@Opal summarize the result");
+    const withStartup = {
+      ...agent,
+      [actualTurnNotes]: (
+        noteChannel: string,
+        noteRoot: string | undefined,
+        replyRoot: string,
+      ) =>
+        noteChannel === channel &&
+        noteRoot === undefined &&
+        replyRoot === asked.id
+          ? ["Context for this request."]
+          : [],
+    };
+    try {
+      await deliver(asked, config, undefined, {
+        place: { channel, root: earlier.id },
+        placement: { root: earlier.id },
+        agent: withStartup as unknown as Delivery["agent"],
+      }).run;
+      await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+      const harness = fake.harnesses[0];
+      const turn = harness?.turns[0];
+      expect(turn?.text).toContain("Context for this request.");
+      await harness?.mcp(turn?.sessionId ?? "", "tools/call", {
+        name: "send",
+        arguments: { text: "summary", audience: "everyone" },
+      });
+      expect(
+        published.find((item) => item.content === "summary")?.tags,
+      ).toContainEqual(["e", asked.id, "", "reply"]);
+    } finally {
+      runtime.dispose();
+    }
   });
 
   it("stamps a pinned session's tool posts with its context size, in its own place", async () => {

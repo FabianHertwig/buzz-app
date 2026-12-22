@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
+import { act, render } from "@testing-library/react";
 import { TableIcon } from "../../shared/design-system/icons/index";
 import styles from "../../shared/InlineReference.module.css";
 import { LinkLabel, linkKind } from "./InlineLink";
@@ -10,6 +11,7 @@ import {
   LinkLabelContext,
   LinkContentContext,
   LinkChannelKindContext,
+  LinkCommunityOriginContext,
 } from "../../features/conversation/LinkLabelContext";
 
 function textOf(markup: string) {
@@ -65,9 +67,16 @@ it.each([
   [docHref, "doc", "Docs", "note"],
   [
     "buzz://plugin?id=com.example.catalog&page=detail",
-    "buzz",
-    "Buzz",
-    "message-circle",
+    "page",
+    "Plugin",
+    "layout-grid",
+  ],
+  ["buzz://settings?section=agents", "settings", "Settings", "settings"],
+  [
+    "buzz://settings?section=plugins&pluginId=com.example.catalog",
+    "settings",
+    "Plugin settings",
+    "settings",
   ],
 ])(
   "renders semantic Buzz labels and icons for %s",
@@ -78,6 +87,35 @@ it.each([
     expect(textOf(html)).toBe(label);
   },
 );
+
+it("names the plugin a plugin link opens while that plugin is on", () => {
+  const listeners = new Set<() => void>();
+  const plugins = {
+    names: new Map<string, string>(),
+    name(id: string) {
+      return this.names.get(id);
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const page = "buzz://plugin?id=com.example.catalog&page=detail&route.slug=a";
+  const settings =
+    "buzz://settings?section=plugins&pluginId=com.example.catalog";
+  const { container } = render(
+    <>
+      <LinkLabel href={page} plugins={plugins} />
+      <LinkLabel href={settings} plugins={plugins} />
+    </>,
+  );
+  expect(container.textContent).toBe("PluginPlugin settings");
+  plugins.names.set("com.example.catalog", "Catalog");
+  act(() => {
+    for (const listener of listeners) listener();
+  });
+  expect(container.textContent).toBe("CatalogCatalog settings");
+});
 
 it.each([
   [
@@ -298,4 +336,35 @@ it("keeps the icon with the whole first character of a label", () => {
     "👩🏽‍💻",
   );
   expect(container.textContent).toBe("👩🏽‍💻-builders");
+});
+
+it("renders same-community HTTPS /open/ links as Buzz links and leaves other origins as web", () => {
+  const origin = "https://community.example";
+  const event = "a".repeat(64);
+  const root = "b".repeat(64);
+  const sameThread = `${origin}/open/message?channel=general&id=${event}&thread=${root}`;
+  const otherThread = `https://other.example/open/message?channel=general&id=${event}&thread=${root}`;
+
+  expect(linkKind(sameThread, origin)).toBe("thread");
+  expect(linkKind(sameThread, "https://other.example")).toBe("web");
+  expect(linkKind(sameThread)).toBe("web");
+
+  const sameMarkup = renderToStaticMarkup(
+    <LinkCommunityOriginContext value={origin}>
+      <LinkLabelContext value="Alice in #general">
+        <LinkLabel href={sameThread} />
+      </LinkLabelContext>
+    </LinkCommunityOriginContext>,
+  );
+  expect(sameMarkup).toContain('data-link-kind="thread"');
+  expect(sameMarkup).toContain("tabler-icon-message-2");
+  expect(textOf(sameMarkup)).toBe("Alice in #general");
+
+  const otherMarkup = renderToStaticMarkup(
+    <LinkCommunityOriginContext value={origin}>
+      <LinkLabel href={otherThread} />
+    </LinkCommunityOriginContext>,
+  );
+  expect(otherMarkup).toContain('data-link-kind="web"');
+  expect(otherMarkup).toContain("tabler-icon-world");
 });

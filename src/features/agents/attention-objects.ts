@@ -1,4 +1,5 @@
 import { sourceCompleted } from "./attention";
+import type { RemovalSource } from "./attention-spend";
 // One-object reads and writes of an agent's attention, with Janet's scoped
 // object contract: a show returns the object and its expected-state token, and
 // every write must present the token of the object it replaces. A token is a
@@ -12,6 +13,7 @@ import {
   timerState,
   validateObject,
   watchSlug,
+  zoneProblem,
   type AttentionValue,
   type EventWatch,
   type Interest,
@@ -90,6 +92,34 @@ export type WatchFilter = Readonly<{
   status?: WatchStatus;
   /** Case-sensitive, over ids and names. */
   search?: string;
+}>;
+/** One wake a watch or timer has running, queued or held (wake_list). */
+export type WakeSummary = Readonly<{
+  /** Names it while it waits; a timer's names its occurrence. */
+  id: string;
+  /** The watch or timer it is for. */
+  watch: string;
+  interest_id: string;
+  /** "event" is one live event, "catch-up" events missed while offline. */
+  kind: "event" | "catch-up" | "source" | "timer";
+  state: "running" | "queued" | "held";
+  /** What a queued or held wake waits for. */
+  reason?: string;
+  /** The events it wakes for. */
+  events?: readonly string[];
+  /** A running wake's start, in Unix seconds. */
+  started_at?: number;
+  /** A timer occurrence's due time, in Unix seconds. */
+  due_at?: number;
+}>;
+export type WakeFilter = Readonly<{ interest?: string; watch?: string }>;
+export type WakeList = Readonly<{
+  /** Why no wake starts now, when one reason stops them all. */
+  paused?: string;
+  wakes: readonly WakeSummary[];
+  /** Events heard but not yet matched to watches: held until a channel's
+   * roster is confirmed, or replayed and waiting for room. */
+  unmatched?: number;
 }>;
 
 function timerObject(
@@ -261,6 +291,8 @@ export function watchSummaries(
 }
 
 export type WriteOptions = Readonly<{
+  /** Conversation and stated reason, supplied by the host tool dispatcher. */
+  removal?: Omit<RemovalSource, "actor">;
   /** The token from the latest show of this object; ABSENT to create. */
   expected: string;
   /** The Interest the caller works for. A watch of another, or another
@@ -289,9 +321,17 @@ export async function checkedWrite(
       "invalid-operation",
       "Every write needs the expected_state of a show",
     );
-  const problem = value && validateObject(slug, value);
-  if (problem) throw new AttentionError("invalid", problem);
   const was = record.attention[slug]?.value;
+  // A zone Stable stored locally stays editable; the agent cannot set a new one.
+  const zone = (v: unknown) =>
+    (v as TimerWatch | undefined)?.schedule?.time_zone;
+  const problem =
+    value &&
+    (validateObject(slug, value) ??
+      (zone(value) !== undefined && zone(value) === zone(was)
+        ? undefined
+        : zoneProblem(value)));
+  if (problem) throw new AttentionError("invalid", problem);
   // An interval the owner set stays editable; the agent cannot set a new one.
   if (
     value?.type === "timer" &&

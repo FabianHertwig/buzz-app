@@ -16,6 +16,8 @@ import type { ReadTransport } from "./transport";
 import { eventDto, type RelayEvent } from "./events";
 import { getLogger, logLevel, setLogLevel } from "../developer/logging";
 import { ByteLru } from "./budget";
+import { FRESH_FOR } from "./store";
+import type { LiveCallbacks } from "./live";
 
 const relay = keypair(),
   viewer = keypair(),
@@ -334,6 +336,18 @@ it("restores the newest saved heads that fit and evicts the oldest first", async
     next().respond(empty("d"));
     await flush();
     expect(pending).toHaveLength(0);
+    // The evicted head takes its preview with it.
+    expect(
+      Object.fromEntries(
+        queries.list().channels.map((row) => [row.id, row.preview]),
+      ),
+    ).toEqual({
+      new: "cached new",
+      mid: "cached mid",
+      old: undefined,
+      oldest: undefined,
+      d: undefined,
+    });
     // Opening a channel paints its held head at once; a missing one waits on its read.
     for (const id of ["new", "mid"]) {
       queries.ensure(id);
@@ -346,6 +360,495 @@ it("restores the newest saved heads that fit and evicts the oldest first", async
       queries.ensure(id);
       expect(queries.window(id)).toMatchObject({ status: "loading", rows: [] });
     }
+  } finally {
+    store.dispose();
+  }
+});
+it("restores a head saved days ago, but not one past a week", async () => {
+  const day = 24 * 60 * 60 * 1000;
+  const saved = (id: string, age: number): SavedHead => ({
+    channelId: id,
+    savedAt: Date.now() - age,
+    events: head(id, `cached ${id}`),
+    profiles: [],
+  });
+  const disk = memoryDisk([
+    saved("recent", 3 * day),
+    saved("expired", 8 * day),
+  ]);
+  const { queries, next, store } = setup({ persistence: disk });
+  try {
+    queries.ensureList();
+    next().respond(discovery(["recent", "expired"]));
+    await vi.waitFor(() => expect(store.diagnostics().heads.entries).toBe(1));
+    // Let the restore finish, so the expired head is absent, not just pending.
+    await flush();
+    queries.ensure("recent");
+    expect(queries.window("recent")).toMatchObject({
+      freshness: "cached",
+      rows: [{ content: "cached recent" }],
+    });
+    queries.ensure("expired");
+    expect(queries.window("expired")).toMatchObject({
+      status: "loading",
+      rows: [],
+    });
+  } finally {
+    store.dispose();
+  }
+});
+it("shows restored heads' previews in the list without opening their channels", async () => {
+  const ids = ["a", "b"];
+  const disk = memoryDisk(
+    ids.map((id) => ({
+      channelId: id,
+      savedAt: Date.now(),
+      events: head(id, `cached ${id}`),
+      profiles: [],
+    })),
+  );
+  const { queries, next, store } = setup({ persistence: disk });
+  try {
+    queries.ensureList();
+    next().respond(discovery(ids));
+    await vi.waitFor(() =>
+      expect(
+        Object.fromEntries(
+          queries.list().channels.map((row) => [row.id, row.preview]),
+        ),
+      ).toEqual({ a: "cached a", b: "cached b" }),
+    );
+  } finally {
+    store.dispose();
+  }
+});
+it("a delayed restore never brings back a message deleted while it read", async () => {
+  const original = message(alice, "a", "deleted text", 20);
+  const disk = memoryDisk();
+  let release!: () => void;
+  const reading = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  disk.read = vi.fn(async () => {
+    await reading;
+    return [
+      {
+        channelId: "a",
+        savedAt: Date.now(),
+        events: [original, ...empty("a")],
+        profiles: [],
+      },
+    ];
+  });
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const store = createRelaySession(
+    {
+      ...scripted.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { prepared: true, maxWindows: 1, persistence: disk },
+  );
+  const queries = store.session.channels;
+  const previews: (string | undefined)[] = [];
+  queries.subscribeList(() =>
+    previews.push(queries.list().channels[0]?.preview),
+  );
+  try {
+    queries.ensureList();
+    scripted.next().respond(discovery(["a"]));
+    await vi.waitFor(() => expect(disk.read).toHaveBeenCalled());
+    live.receive([
+      original,
+      signed(alice, {
+        kind: 5,
+        content: "",
+        created_at: 21,
+        tags: [
+          ["h", "a"],
+          ["e", original.id],
+        ],
+      }),
+    ]);
+    expect(queries.list().channels[0]?.preview).toBeUndefined();
+    release();
+    await vi.waitFor(() => expect(store.diagnostics().heads.entries).toBe(1));
+    await flush();
+    expect(queries.list().channels[0]?.preview).toBeUndefined();
+    expect(previews).not.toContain("deleted text");
+  } finally {
+    store.dispose();
+  }
+});
+it("a trimmed window gives its row back to the newer head", async () => {
+  let clock = 1_000_000;
+  const { queries, next, store, pending } = setup({ now: () => clock });
+  const answer = (id: string, events: RelayEvent[]) => {
+    const read = pending.find((entry) => entry.filters[0]?.["#h"]?.[0] === id);
+    assert(read);
+    pending.splice(pending.indexOf(read), 1);
+    read.respond(events);
+  };
+  const previews = () =>
+    Object.fromEntries(
+      queries.list().channels.map((row) => [row.id, row.preview]),
+    );
+  try {
+    queries.ensureList();
+    next().respond(discovery(["a", "b"]));
+    await flush();
+    queries.ensure("a");
+    answer("a", head("a", "a text"));
+    await flush();
+    expect(previews()).toEqual({ a: "a text", b: undefined });
+    clock += FRESH_FOR;
+    // The open window keeps showing what it read; the head no longer has it.
+    queries.prepare?.("a");
+    answer("a", empty("a"));
+    await flush();
+    expect(previews().a).toBe("a text");
+    clock += FRESH_FOR;
+    queries.prepare?.("b");
+    answer("b", head("b", "b text"));
+    await flush();
+    queries.ensure("b");
+    await flush();
+    expect(previews()).toEqual({ a: undefined, b: "b text" });
+  } finally {
+    store.dispose();
+  }
+});
+it("a deletion naming only its target stays applied after the window trims", async () => {
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const store = createRelaySession(
+    {
+      ...scripted.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { prepared: true, maxWindows: 1 },
+  );
+  const queries = store.session.channels;
+  const answer = (id: string, events: RelayEvent[]) => {
+    const read = scripted.pending.find(
+      (entry) => entry.filters[0]?.["#h"]?.[0] === id,
+    );
+    assert(read);
+    scripted.pending.splice(scripted.pending.indexOf(read), 1);
+    read.respond(events);
+  };
+  const preview = () =>
+    queries.list().channels.find((row) => row.id === "a")?.preview;
+  const first = message(alice, "a", "first", 10);
+  const second = message(alice, "a", "second", 20);
+  try {
+    queries.ensureList();
+    scripted.next().respond(discovery(["a", "b"]));
+    await flush();
+    queries.ensure("a");
+    answer("a", [first, second, ...empty("a")]);
+    await flush();
+    expect(preview()).toBe("second");
+    live.receive([
+      signed(alice, {
+        kind: 5,
+        content: "",
+        created_at: 21,
+        tags: [["e", second.id]],
+      }),
+    ]);
+    live.receive([
+      message(alice, "a", "in a thread", 22, [["e", first.id, "", "reply"]]),
+    ]);
+    expect(preview()).toBe("first");
+    queries.prepare?.("b");
+    answer("b", head("b", "b text"));
+    await flush();
+    queries.ensure("b");
+    await flush();
+    expect(preview()).toBe("first");
+  } finally {
+    store.dispose();
+  }
+});
+it("a reaction without a channel tag follows its target when its channel reopens", async () => {
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const store = createRelaySession(
+    {
+      ...scripted.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { prepared: true, maxWindows: 1 },
+  );
+  const queries = store.session.channels;
+  const answer = (id: string, events: RelayEvent[]) => {
+    const read = scripted.pending.find(
+      (entry) => entry.filters[0]?.["#h"]?.[0] === id,
+    );
+    assert(read);
+    scripted.pending.splice(scripted.pending.indexOf(read), 1);
+    read.respond(events);
+  };
+  const inA = message(alice, "a", "in a", 10);
+  const inB = message(alice, "b", "in b", 10);
+  const reactions = () =>
+    queries.window("b").rows.find((row) => row.id === inB.id)?.reactions;
+  try {
+    queries.ensureList();
+    scripted.next().respond(discovery(["a", "b"]));
+    await flush();
+    queries.ensure("a");
+    answer("a", [inA, ...empty("a")]);
+    await flush();
+    queries.ensure("b");
+    answer("b", [inB, ...empty("b")]);
+    await flush();
+    live.receive([
+      signed(viewer, {
+        kind: 7,
+        content: "+",
+        created_at: 11,
+        tags: [
+          ["e", inA.id],
+          ["e", inB.id],
+        ],
+      }),
+    ]);
+    expect(reactions()).toMatchObject([{ content: "+" }]);
+    queries.ensure("a");
+    await flush();
+    queries.ensure("b");
+    await flush();
+    // Reopening paints the fresh cached head; no head read brings it back.
+    expect(
+      scripted.pending.filter((entry) => entry.filters[0]?.["#h"]),
+    ).toHaveLength(0);
+    expect(reactions()).toMatchObject([{ content: "+" }]);
+  } finally {
+    store.dispose();
+  }
+});
+it("a row mentioning another channel's row stays out of that channel's window", async () => {
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const store = createRelaySession(
+    {
+      ...scripted.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { prepared: true, maxWindows: 2 },
+  );
+  const queries = store.session.channels;
+  const open = async (id: string, events: RelayEvent[] = []) => {
+    queries.ensure(id);
+    const read = scripted.pending.find(
+      (entry) => entry.filters[0]?.["#h"]?.[0] === id,
+    );
+    if (read) {
+      scripted.pending.splice(scripted.pending.indexOf(read), 1);
+      read.respond([...events, ...empty(id)]);
+    }
+    await flush();
+  };
+  const preview = () =>
+    queries.list().channels.find((row) => row.id === "a")?.preview;
+  const inA = message(alice, "a", "in a", 10);
+  const inB = message(alice, "b", "in b", 10);
+  const mention = message(alice, "a", "mentions b", 20, [
+    ["e", inB.id, "", "mention"],
+  ]);
+  try {
+    queries.ensureList();
+    scripted.next().respond(discovery(["a", "b", "c"]));
+    await flush();
+    await open("b", [inB]);
+    await open("a", [inA]);
+    live.receive([mention]);
+    expect(queries.window("b").rows.map((row) => row.id)).toEqual([inB.id]);
+    live.receive([
+      signed(alice, {
+        kind: 5,
+        content: "",
+        created_at: 21,
+        tags: [["e", mention.id]],
+      }),
+    ]);
+    expect(preview()).toBe("in a");
+    await open("c");
+    await open("b");
+    expect(preview()).toBe("in a");
+  } finally {
+    store.dispose();
+  }
+});
+describe("a channel-less reaction and its removal", () => {
+  async function opened() {
+    const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+    let live!: LiveCallbacks;
+    const store = createRelaySession(
+      {
+        ...scripted.transport,
+        subscribe(callbacks) {
+          live = callbacks;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      { prepared: true, maxWindows: 2 },
+    );
+    const queries = store.session.channels;
+    const open = async (id: string, events: RelayEvent[] = []) => {
+      queries.ensure(id);
+      const read = scripted.pending.find(
+        (entry) => entry.filters[0]?.["#h"]?.[0] === id,
+      );
+      if (read) {
+        scripted.pending.splice(scripted.pending.indexOf(read), 1);
+        read.respond([...events, ...empty(id)]);
+      }
+      await flush();
+    };
+    const inA = message(alice, "a", "in a", 10);
+    const inB = message(alice, "b", "in b", 10);
+    queries.ensureList();
+    scripted.next().respond(discovery(["a", "b", "c", "d"]));
+    await flush();
+    await open("a", [inA]);
+    await open("b", [inB]);
+    const reaction = signed(viewer, {
+      kind: 7,
+      content: "+",
+      created_at: 11,
+      tags: [
+        ["e", inA.id],
+        ["e", inB.id],
+      ],
+    });
+    const removal = signed(viewer, {
+      kind: 5,
+      content: "",
+      created_at: 12,
+      tags: [["e", reaction.id]],
+    });
+    const reactions = (id: string, row: RelayEvent) =>
+      queries.window(id).rows.find((entry) => entry.id === row.id)?.reactions;
+    const reopenB = async () => {
+      await open("c");
+      await open("d");
+      await open("b");
+    };
+    return {
+      store,
+      live,
+      reaction,
+      removal,
+      reactions,
+      open,
+      reopenB,
+      inA,
+      inB,
+    };
+  }
+  it("stays removed when its channel reopens", async () => {
+    const t = await opened();
+    try {
+      t.live.receive([t.reaction]);
+      expect(t.reactions("b", t.inB)).toMatchObject([{ content: "+" }]);
+      expect(t.reactions("a", t.inA)).toEqual([]);
+      t.live.receive([t.removal]);
+      expect(t.reactions("b", t.inB)).toEqual([]);
+      await t.reopenB();
+      expect(t.reactions("b", t.inB)).toEqual([]);
+    } finally {
+      t.store.dispose();
+    }
+  });
+  it("stays removed when it arrives with its removal in one batch", async () => {
+    const t = await opened();
+    try {
+      await t.open("c");
+      await t.open("d");
+      t.live.receive([t.removal, t.reaction]);
+      await t.open("b");
+      expect(t.reactions("b", t.inB)).toEqual([]);
+    } finally {
+      t.store.dispose();
+    }
+  });
+  it("is removed after its channel reopens from the cached head", async () => {
+    const t = await opened();
+    try {
+      t.live.receive([t.reaction]);
+      await t.reopenB();
+      expect(t.reactions("b", t.inB)).toMatchObject([{ content: "+" }]);
+      t.live.receive([t.removal]);
+      expect(t.reactions("b", t.inB)).toEqual([]);
+    } finally {
+      t.store.dispose();
+    }
+  });
+});
+it("a thread reply alone cannot keep an evicted head's preview", async () => {
+  const disk = memoryDisk();
+  let release!: () => void;
+  const reading = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  disk.read = vi.fn(async () => {
+    await reading;
+    return [
+      {
+        channelId: "a",
+        savedAt: Date.now(),
+        events: head("a", "saved a"),
+        profiles: [],
+      },
+    ];
+  });
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const store = createRelaySession(
+    {
+      ...scripted.transport,
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    { prepared: true, maxWindows: 1, maxHeads: 1, persistence: disk },
+  );
+  const queries = store.session.channels;
+  const preview = () =>
+    queries.list().channels.find((row) => row.id === "a")?.preview;
+  try {
+    queries.ensureList();
+    scripted.next().respond(discovery(["a", "b"]));
+    await vi.waitFor(() => expect(disk.read).toHaveBeenCalled());
+    live.receive([
+      message(alice, "a", "in a thread", 30, [
+        ["e", "f".repeat(64), "", "reply"],
+      ]),
+    ]);
+    expect(preview()).toBeUndefined();
+    release();
+    await vi.waitFor(() => expect(preview()).toBe("saved a"));
+    queries.prepare?.("b");
+    scripted.next().respond(head("b", "b text"));
+    await flush();
+    expect(store.diagnostics().heads.entries).toBe(1);
+    expect(preview()).toBeUndefined();
   } finally {
     store.dispose();
   }

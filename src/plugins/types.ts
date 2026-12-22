@@ -97,6 +97,11 @@ export type StorageResult =
     }
   | { status: "recovery"; reason: string; canReset: boolean };
 export type ConfigurationState = { status: "loading" } | StorageResult;
+/** A catalog read: the result with its `key`, or `unchanged` while the key it
+ * was given still holds. */
+export type CatalogRead =
+  | (StorageResult & { key?: string })
+  | { status: "unchanged" };
 
 export type ImportPreview = {
   token: string;
@@ -120,13 +125,25 @@ export type ImportFile = { path: string } & (
 export type GitScope = {
   commit?: string | undefined;
   path?: string | undefined;
+  /** With `commit`: the reference must be at that commit, and the installed
+   * source follows the reference rather than saving the commit. */
+  follow?: boolean | undefined;
 };
+/** Update-only precondition read and enforced by the native plugin registry. */
+export type ReviewedUrlUpdate = Readonly<{
+  id: string;
+  installed: Readonly<{ url: string; sha256: string }>;
+  sha256: string;
+}>;
 export type PluginImports = {
   /** Without `path`, the owner picks the folder. */
   folder(path?: string): Promise<ImportPreview | null>;
   /** Reads an absolute folder path without acquiring or replacing an installation preview. */
   checkPath(path: string): Promise<ImportPreview | null>;
-  checkFolder(id: string): Promise<PluginRelease>;
+  /** Reads the saved folder of a folder install; current hosts return its candidate. */
+  checkFolder(
+    id: string,
+  ): Promise<PluginRelease | ImportPreview["candidates"][number]>;
   previewFolder(id: string): Promise<ImportPreview | null>;
   files(source: string, files: ImportFile[]): Promise<ImportPreview | null>;
   /**
@@ -141,7 +158,11 @@ export type PluginImports = {
     scope?: GitScope,
   ): Promise<ImportPreview | null>;
   /** Downloads one plugin artifact; refused unless it hashes to `sha256`. */
-  url(url: string, sha256: string): Promise<ImportPreview | null>;
+  url(
+    url: string,
+    sha256: string,
+    reviewedUpdate?: ReviewedUrlUpdate,
+  ): Promise<ImportPreview | null>;
   /** Reads Git metadata without acquiring or replacing an installation preview. */
   checkGit(
     repository: string,

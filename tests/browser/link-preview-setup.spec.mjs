@@ -24,7 +24,6 @@ test("a link preview that needs setup draws a card that opens its plugin's Setti
   await expect(setups).toHaveCount(2);
   await expect(setups.first()).toContainText("Set up Tracker for previews");
   await expect(row.locator("[data-tracker-card]")).toHaveCount(0);
-  await row.screenshot({ path: test.info().outputPath("needs-setup.png") });
 
   await setups.first().click();
   const settings = settingsDialog(page);
@@ -40,7 +39,6 @@ test("a link preview that needs setup draws a card that opens its plugin's Setti
     "Tracker issue /ENG-1",
     "Tracker issue /ENG-2",
   ]);
-  await row.screenshot({ path: test.info().outputPath("ready.png") });
 
   await page.evaluate(() => window.fixtureLinkSetup?.("checking"));
   await expect(row.locator("[data-tracker-card]")).toHaveCount(0);

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { matchFilters } from "nostr-tools/filter";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
+import { Context } from "@deepseek-ai/cordis";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BuzzClient } from "../../buzz-mcp/client";
 import { appClient } from "../../buzz-mcp/app-client";
@@ -16,8 +17,16 @@ import {
 } from "../../features/agents/activity-transcript";
 import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
 import { withLatest } from "../../features/agents/TranscriptPanel";
-import { ownerReads } from "../../features/agents/reads";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
+import { eventDto } from "../../features/relay/events";
+import { keypair, signed } from "../../features/relay/testing";
 import { fileStore, localStore } from "../../features/agents/state";
+import {
+  createSessionAdmissions,
+  SESSION_ADMISSION_PREFIX,
+  type AgentSessionRouter,
+} from "../../features/agents/session-admission";
+import { memoryStorage } from "../../features/agents/test-fakes";
 import {
   PROMPTS_BUDGET,
   sessionPrompts,
@@ -61,6 +70,7 @@ import {
   TOP_LEVEL_PROMPT,
 } from "../../buzz-mcp/prompt";
 import { ClaudeRuntime, config, DEFAULT_CONFIG, modelName } from "./runtime";
+import { formatClaudeTurnError } from "./turn-errors";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import {
   AgentSessions,
@@ -163,6 +173,8 @@ function setup(
     nativeTail?: string;
     /** Each Claude process's own settings env. */
     env?: Record<string, string>;
+    /** The agent's reads once its community is ready. */
+    readyReads?: ConstructorParameters<typeof ClaudeRuntime>[13];
     /** The agent's route for a session control. */
     gatewayRoute?: ConstructorParameters<typeof ClaudeRuntime>[14];
     resolveDirectory?: Host["resolveDirectory"];
@@ -365,7 +377,7 @@ function setup(
     undefined,
     undefined,
     undefined,
-    undefined,
+    options.readyReads,
     options.gatewayRoute,
   );
   const published: { kind: number; content: string; tags: string[][] }[] = [];
@@ -1322,14 +1334,26 @@ it("discovers models and effort without a turn or retaining a per-agent spare", 
     expect(await runtime.models(self)).toEqual({
       current: "opus",
       models: [
-        { id: "opus", label: "Opus 5.5", efforts: EFFORTS, effort: "high" },
+        {
+          id: "opus",
+          label: "Opus 5.5",
+          resolvedModel: "claude-opus-5-5",
+          efforts: EFFORTS,
+          effort: "high",
+        },
         {
           id: "haiku",
           label: "Haiku 5.5",
+          resolvedModel: "claude-haiku-5-5",
           efforts: [EFFORTS[0], EFFORTS[2]],
           effort: "high",
         },
-        { id: "legacy", label: "Legacy 1", efforts: [] },
+        {
+          id: "legacy",
+          label: "Legacy 1",
+          resolvedModel: "claude-legacy-1",
+          efforts: [],
+        },
       ],
     });
     expect(claudes().filter((process) => !process.killed)).toHaveLength(1);
@@ -2585,6 +2609,14 @@ it("says so in the thread when a turn fails", async () => {
     ],
   });
   const { runtime, deliver, published, claudes, workingUntil } = setup();
+  // As the plugin words credential failures, for the person's own setup.
+  const settings = "buzz://settings?section=agents";
+  runtime.explain = (error) =>
+    formatClaudeTurnError(error, {
+      settings,
+      recovery: { mode: "own-setup", savedKey: false },
+      refusedByBuzz: () => false,
+    });
   runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG } as Agent]);
   await flush(10);
   const [spare] = claudes();
@@ -2600,17 +2632,18 @@ it("says so in the thread when a turn fails", async () => {
   void Promise.resolve(done).then(() => (settled = true));
   await flush(10);
   expect(settled).toBe(false);
-  spare.exit(1, "Error: Invalid API key\n");
+  // A sign-in that ran out, which setup's check of it does not notice.
+  const expired =
+    "Failed to authenticate: OAuth session expired and could not be refreshed";
+  spare.exit(1, `${expired}\n`);
   await flush(10);
   expect(settled).toBe(true);
-  await expect(done).resolves.toMatchObject({
-    ok: false,
-    error: "Error: Invalid API key",
-  });
+  await expect(done).resolves.toMatchObject({ ok: false, error: expired });
   const report = published.find((event) => event.kind === 9);
-  expect(report?.content).toBe(
-    "⚠️ I couldn't finish that: Error: Invalid API key",
-  );
+  // Where to fix it, then Claude's words, once.
+  expect(report?.content).toContain(`[Settings](${settings})`);
+  expect(report?.content).toMatch(/\n\nClaude said:\n> .*$/);
+  expect(report?.content.split(expired)).toHaveLength(2);
   expect(report?.tags).toEqual([
     ["h", channel],
     ["e", mention.id, "", "reply"],
@@ -2864,6 +2897,124 @@ it("stops a routed community wake before Claude receives its prompt", async () =
   } finally {
     release();
     await Promise.allSettled([running]);
+    f.runtime.dispose();
+  }
+});
+
+it("stops a local Claude request while its replacement router is getting ready", async () => {
+  const f = setup();
+  const ctx = new Context();
+  ctx.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const storage = memoryStorage();
+  const admissions = createSessionAdmissions(ctx, storage);
+  const install = (
+    revision: string,
+    router: Pick<AgentSessionRouter, "prepare" | "ready">,
+  ) =>
+    ctx.extend({ pluginOwner: { id: "example", revision } }).plugin((plugin) =>
+      admissions.register(plugin, {
+        id: "tasks",
+        matches: () => true,
+        ...router,
+      }),
+    );
+  let entered!: () => void;
+  let close!: () => void;
+  let readying!: () => void;
+  let open!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const closed = new Promise<void>((resolve) => {
+    close = resolve;
+  });
+  const replacing = new Promise<void>((resolve) => {
+    readying = resolve;
+  });
+  const opening = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const old = install("one", {
+    ready: async () => {},
+    prepare: async () => {
+      entered();
+      await closed;
+      throw new Error("Artifact collection closed");
+    },
+  });
+  await old.await();
+  const lifetime = new AbortController();
+  const running = f.deliver(pluginWake("1".repeat(64)), {
+    config: { ...DEFAULT_CONFIG, scope: "channel" },
+    signal: lifetime.signal,
+    prepareSession: (place, _deferred, requestSignal) =>
+      admissions.prepare({
+        ...place,
+        agent: self as AgentKey,
+        owner: alice,
+        harness: "example/claude",
+        communityOrigin: "https://example.org",
+        invocationId: WAKE_ID,
+        resumed: false,
+        signal: requestSignal ?? lifetime.signal,
+      }),
+  });
+  if (!running) throw new Error("Expected a conversation handoff");
+  let handed = false;
+  void running.then(
+    () => {
+      handed = true;
+    },
+    () => {},
+  );
+  try {
+    await Promise.race([
+      started,
+      running.then(() => {
+        throw new Error("The request skipped session admission");
+      }),
+    ]);
+    await old.dispose();
+    close();
+    await install("two", {
+      ready: async () => {
+        readying();
+        await opening;
+      },
+      prepare: async () => ({
+        association: { task: "replacement" },
+        context: "Replacement session context",
+      }),
+    }).await();
+    await Promise.race([
+      replacing,
+      running.then(() => {
+        throw new Error("The request skipped replacement readiness");
+      }),
+    ]);
+    const stop = f.interruptible.mock.calls[0]?.[0];
+    if (!stop) throw new Error("Expected a request stop control");
+    await stop();
+    await flush();
+    expect(handed).toBe(true);
+    open();
+    await running;
+    const outcomes = await Promise.all(
+      f.workingUntil.mock.calls.map(([done]) => done),
+    );
+    expect(outcomes).toContainEqual({ ok: true, stopped: true });
+    expect(f.claudes().flatMap((process) => process.prompts)).toEqual([]);
+    expect(
+      await storage.scan(`${SESSION_ADMISSION_PREFIX}["session",`),
+    ).toEqual({});
+  } finally {
+    close();
+    open();
+    await Promise.allSettled([running]);
+    await ctx.fiber.dispose();
     f.runtime.dispose();
   }
 });
@@ -6103,7 +6254,7 @@ it("retains a deferred remote community handoff until admission finishes", async
   });
   const order: string[] = [];
   const remote = {
-    target: { signal: new AbortController().signal },
+    target: { signal: new AbortController().signal, workingUntil: () => {} },
     run: vi.fn(async () => {
       order.push("addressed");
     }),
@@ -6774,4 +6925,56 @@ it("starts the next turn in a new process when the agent's MCP list changes", as
     ["00000000000000A1"],
     undefined,
   ]);
+});
+
+it("runs a workflow turn on a session signed in as the agent itself", async () => {
+  const signer = keypair();
+  let open!: () => void;
+  const ready = new Promise<void>((resolve) => (open = resolve));
+  const own = {
+    snapshot: () => ({
+      status: "ready",
+      session: { ...f.session, workflowAuthority: signer.pubkey },
+      viewer: self,
+      origin: "https://agent.example",
+      scope: `https://agent.example:${self}`,
+    }),
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const f = setup([], {
+    readyReads: async (
+      agent: Readonly<{ owner: string; pubkey: string }>,
+      signal: AbortSignal,
+      channelId?: string,
+    ) => {
+      await ready;
+      return readyAgentReads(
+        own,
+        { ...agent, relay: "wss://agent.example" },
+        signal,
+        channelId,
+      );
+    },
+  });
+  const event = eventDto(
+    signed(signer, {
+      kind: 9,
+      content: "@Claude workflow",
+      tags: [
+        ["h", channel],
+        ["p", self],
+        ["buzz:workflow", "true"],
+        ["buzz:workflow-owner", alice],
+        ["buzz:workflow-mention", self],
+      ],
+    }),
+  ) as RelayEvent;
+  const turn = f.deliver({ type: "mention", event });
+  await flush(10);
+  // No turn starts until the agent's own session is ready.
+  expect(f.claudes().some((process) => process.prompts.length)).toBe(false);
+  open();
+  await turn;
+  await flush(10);
+  expect(f.claudes().some((process) => process.prompts.length)).toBe(true);
 });

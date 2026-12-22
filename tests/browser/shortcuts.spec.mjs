@@ -1,4 +1,8 @@
-import { pluginAction } from "./plugin-settings.mjs";
+import {
+  pluginAction,
+  openPluginView,
+  setPluginEnabled,
+} from "./plugin-settings.mjs";
 import {
   closeSettings,
   openPage,
@@ -68,7 +72,7 @@ test("real Settings keys respect dialogs and modifiers, focus Settings, and pres
 test("zoom keys scale text, icons and spacing together and persist/reset", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await open(page, app);
   const modifier = await mod(page);
   const composer = page.getByRole("textbox", {
@@ -154,9 +158,6 @@ test("zoom keys scale text, icons and spacing together and persist/reset", async
   expect(await font(composer)).toBeCloseTo(base.composer * 2, 1);
   expect(await font(message)).toBeCloseTo(base.message * 2, 1);
   await expect(composer).toBeInViewport();
-  await page.screenshot({
-    path: testInfo.outputPath("interface-200-percent.png"),
-  });
   await page.keyboard.press(`${modifier}+0`);
   await scale(page, 1);
   await expectGeometry(1);
@@ -527,6 +528,7 @@ test("independent plugin consumes injected shortcuts; disable/re-enable and edit
   await expect(button(page, "Search Buzz")).toBeFocused();
   await page.keyboard.press(`${modifier}+,`);
   await button(page, "Manage plugins").click();
+  await openPluginView(page, "Installed plugins");
   const toggle = pluginAction(page, "Shortcut counter");
   await toggle.click();
   // Search Buzz lives in the workspace, which is inert behind Settings.
@@ -544,7 +546,7 @@ test("independent plugin consumes injected shortcuts; disable/re-enable and edit
   await page.keyboard.press(`${modifier}+Shift+g`);
   await page.keyboard.press(`${modifier}+,`);
   await selectSettingsSection(page, "Manage plugins");
-  await toggle.click();
+  await setPluginEnabled(page, "Shortcut counter", true);
   await closeSettings(page);
   await openPage(page, "Shortcut counter");
   await expect(count).toHaveText("Shortcut count: 0");
@@ -811,6 +813,13 @@ test.describe("surface reload", () => {
     let generation = await sessionGeneration();
     expect(generation).toBeGreaterThan(0);
 
+    const observed = () => page.evaluate(() => window.fixtureReload);
+    await expect.poll(observed).toEqual({ commands: 0, mounts: 0 });
+    // Activation owns the observer: no plugin page has ever mounted in this chat.
+    await page.keyboard.press(`${modifier}+r`);
+    generation = await waitForCommunityReload(generation);
+    await expect.poll(observed).toEqual({ commands: 1, mounts: 0 });
+
     // On Reload surface A, real Mod+R refreshes only surface A and keeps its draft.
     await openPage(page, "Reload surface A");
     const status = page.getByRole("main").getByRole("status");
@@ -821,6 +830,7 @@ test.describe("surface reload", () => {
     await draftA.fill("Draft A");
     await page.keyboard.press(`${modifier}+r`);
     await expect(status).toHaveText("First reloads: 1; Second reloads: 0");
+    await expect.poll(async () => (await observed()).commands).toBe(2);
     await expect(draftA).toHaveValue("Draft A");
     expect(await sessionGeneration()).toBe(generation);
 
@@ -833,6 +843,7 @@ test.describe("surface reload", () => {
     await draftB.fill("Draft B");
     await page.keyboard.press(`${modifier}+r`);
     await expect(status).toHaveText("First reloads: 1; Second reloads: 1");
+    await expect.poll(async () => (await observed()).commands).toBe(3);
     await expect(draftB).toHaveValue("Draft B");
     expect(await sessionGeneration()).toBe(generation);
 
@@ -842,6 +853,7 @@ test.describe("surface reload", () => {
     await page.keyboard.press(`${modifier}+r`);
     generation = await waitForCommunityReload(generation);
     await expect(status).toHaveText("First reloads: 1; Second reloads: 1");
+    await expect.poll(async () => (await observed()).commands).toBe(4);
     await handleReload.check();
 
     // Behind Search Buzz modal, the covered page does not handle Mod+R; community reload runs.
@@ -986,13 +998,18 @@ test.describe("surface reload", () => {
     await closeSettings(page);
 
     // Returning from Settings preserves the retained page's draft and resumed handler.
+    const beforeRemap = (await observed()).commands;
     await expect(draftB).toHaveValue("Draft B");
     await page.keyboard.press(`${modifier}+r`);
     await expect(status).toHaveText("First reloads: 1; Second reloads: 5");
     expect(await sessionGeneration()).toBe(generation);
+    expect((await observed()).commands).toBe(beforeRemap);
     await page.keyboard.press(`${modifier}+Shift+u`);
     await expect(status).toHaveText("First reloads: 1; Second reloads: 6");
     expect(await sessionGeneration()).toBe(generation);
+    await expect
+      .poll(async () => (await observed()).commands)
+      .toBe(beforeRemap + 1);
 
     // On Messages (ordinary conversation), the remapped Reload Buzz runs community reload
     // while keeping the composer draft.
@@ -1016,13 +1033,16 @@ test.describe("surface reload", () => {
     await expect(status).toHaveText("First reloads: 1; Second reloads: 6");
     await page.keyboard.press(`${modifier}+,`);
     await selectSettingsSection(page, "Manage plugins");
+    await openPluginView(page, "Installed plugins");
     await pluginAction(page, "Reload fixture").click();
     await closeSettings(page);
     await expect(
       page.getByRole("heading", { name: "Reload fixture is turned off" }),
     ).toBeVisible();
+    const beforeDisabled = (await observed()).commands;
     await page.keyboard.press(`${modifier}+r`);
     generation = await waitForCommunityReload(generation);
+    expect((await observed()).commands).toBe(beforeDisabled);
     expect(generation).toBeGreaterThan(1);
   });
 });

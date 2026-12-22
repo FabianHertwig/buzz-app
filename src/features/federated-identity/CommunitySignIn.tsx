@@ -12,7 +12,7 @@ import { serverName, useSignInCommunities } from "./community-servers";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
 import type { CommunityRefusal } from "../relay/http-admission";
-import { RecoveryNotice } from "../relay/RecoveryNotice";
+import { RecoveryAnnouncement, useRecovery } from "../relay/RecoveryNotice";
 import type { RelayRecovery } from "../relay/recovery";
 
 /** Native's rejection when the browser step outlasts its wait (`oauth_callback::TIMED_OUT`). */
@@ -35,20 +35,30 @@ export function recoveryMessage(code: string) {
     return "Couldn’t copy the sign-in link. Try again.";
   if (code === "reauthentication-required")
     return "Your sign-in has expired. Sign in again to continue.";
+  // Device-bound sign-in: the key on this computer, not the network.
+  if (code === "device-key-temporarily-unavailable")
+    return "Buzz can’t use this computer’s secure key right now. Try again in a moment.";
+  if (code === "device-key-unavailable")
+    return "This computer’s secure key for your sign-in is missing or can’t be used. Sign in again.";
+  if (code === "credential-mode-changed")
+    return "Your saved sign-in doesn’t match how this server now signs you in. Sign in again.";
+  if (code === "dpop-refused")
+    return "The server didn’t accept this computer’s sign-in. Sign in again.";
   return "Sign-in did not finish. Try again.";
 }
 
 /** Why a saved sign-in could not be checked, when only this device can
  * fix it: secure storage or the clock did not answer (`Snapshot::unconfirmed`
- * in native). Requests wait and retry meanwhile, so the community's recovery
- * notice says this beside its retry. */
+ * in native). Requests wait and retry meanwhile, so the sidebar says this
+ * while the community's recovery line shows. */
 function savedSignInTrouble(state: SessionSnapshot | undefined) {
   if (state?.status !== "unavailable" || state.cleanup) return undefined;
   if (state.failure === "clock-unavailable")
     return "Buzz can’t read this computer’s clock. Check its date and time settings.";
   if (
     state.failure === "storage-busy" ||
-    state.failure === "storage-unavailable"
+    state.failure === "storage-unavailable" ||
+    state.failure === "device-key-temporarily-unavailable"
   )
     return recoveryMessage(state.failure);
   return undefined;
@@ -62,22 +72,6 @@ function useSavedSignInTrouble(identity: FederatedIdentity | undefined) {
   );
   return savedSignInTrouble(state);
 }
-/** The community's relay recovery notice, saying what on this device keeps
- * its saved sign-in from being checked when that is why it retries. */
-export function CommunityRecoveryNotice({
-  recovery,
-  identity,
-}: {
-  recovery: RelayRecovery | undefined;
-  identity: FederatedIdentity | undefined;
-}) {
-  return (
-    <RecoveryNotice
-      recovery={recovery}
-      detail={useSavedSignInTrouble(identity)}
-    />
-  );
-}
 /** While connecting waits on a saved sign-in this device can't check, why. */
 export function SavedSignInTrouble({
   identity,
@@ -87,6 +81,29 @@ export function SavedSignInTrouble({
   const trouble = useSavedSignInTrouble(identity);
   return trouble ? <p role="status">{trouble}</p> : null;
 }
+/** A connected community's recovery, for the sidebar: its one announcement,
+ * and what on this device keeps its saved sign-in from being checked when
+ * that is why it retries. Only the person can fix that, so the recovery
+ * line alone would say "Retrying automatically" for good. The announcement
+ * says the cause; the visible text is not a second live region. */
+export function CommunityRecoveryNotice({
+  recovery,
+  identity,
+  className,
+}: {
+  recovery: RelayRecovery | undefined;
+  identity: FederatedIdentity | undefined;
+  className?: string | undefined;
+}) {
+  const { shown } = useRecovery(recovery);
+  const trouble = useSavedSignInTrouble(identity);
+  return (
+    <>
+      <RecoveryAnnouncement recovery={recovery} detail={trouble} />
+      {shown && trouble && <p className={className}>{trouble}</p>}
+    </>
+  );
+}
 
 /** Issuer refusals native keeps for the session revision (`refused()` in
  * assertion.rs). An automatic retry repeats them; a person's Try again
@@ -94,11 +111,14 @@ export function SavedSignInTrouble({
  * issuer again. */
 const ISSUER_REFUSALS = new Set([
   "adapter-refused",
+  "fresh-authentication-required",
   "grant-refused",
   "invalid-assertion",
+  "invalid-dpop-proof",
   "invalid-proof",
   "invalid-response",
   "response-too-large",
+  "sign-in-again",
 ]);
 
 const SIGN_IN_REQUIRED =
@@ -145,6 +165,8 @@ export function useExplainedRefusal(
 export function issuerMayAnswerAgain(error: string | undefined) {
   return (
     !!error &&
+    // A recent sign-in fixes this one, not asking again.
+    error !== "fresh-authentication-required" &&
     (ISSUER_REFUSALS.has(error) ||
       error === "clock-skew" ||
       /authorization[-_]denied|binding[-_]mismatch/.test(error))
@@ -297,6 +319,23 @@ function Explanation({
         then try again.
       </p>
     );
+  // The server wants a recent sign-in, which asking again can't give it. The
+  // session stays usable meanwhile, so a held one is renewed in place (no
+  // sign-out): canceling leaves this server's other communities signed in.
+  if (refusal === "fresh-authentication-required" && state.authority)
+    return (
+      <>
+        <p role="alert" className="text-body-sm text-danger">
+          {`${serverName(state.authority)} needs you to sign in again to continue.`}
+        </p>
+        <SignInButton
+          identity={identity}
+          state={state}
+          retry={retry}
+          renew={state.status === "signed-in"}
+        />
+      </>
+    );
   if (ISSUER_REFUSALS.has(refusal))
     return (
       <p role="alert" className="text-body-sm text-danger">
@@ -323,24 +362,38 @@ function SignInButton({
   identity,
   state,
   retry,
+  renew = false,
 }: {
   identity: FederatedIdentity;
   state: SessionSnapshot;
   retry: () => void;
+  /** Sign in again over the held session (`forceLogin`), which native keeps
+   * until a new one is installed. A canceled renewal still answers
+   * signed-in, so only a new revision retries. */
+  renew?: boolean;
 }) {
   const [failure, setFailure] = useState("");
   if (!state.authority) return null;
   const server = serverName(state.authority);
+  // A renewal keeps `signed-in` while the browser is open; it cancels like a
+  // sign-in, and canceling keeps the held session.
+  const pending = state.status === "signing-in" || state.renewing === true;
   return (
     <>
       <Button
         onClick={() => {
           setFailure("");
-          const operation =
-            state.status === "signing-in"
-              ? identity.cancelSignIn()
-              : identity.signIn().then((next) => {
-                  if (next.status === "signed-in") retry();
+          const before = state.revision;
+          const operation = pending
+            ? identity.cancelSignIn()
+            : identity
+                .signIn(renew ? { forceLogin: true } : undefined)
+                .then((next) => {
+                  if (
+                    next.status === "signed-in" &&
+                    (!renew || next.revision !== before)
+                  )
+                    retry();
                 });
           void operation.catch((error: unknown) =>
             setFailure(
@@ -349,11 +402,15 @@ function SignInButton({
           );
         }}
       >
-        {state.status === "signing-in"
+        {pending
           ? "Cancel sign-in"
-          : `Sign in with ${server}`}
+          : renew
+            ? "Sign in again"
+            : `Sign in with ${server}`}
       </Button>
-      {(failure || state.failure) && (
+      {/* A renewal that fails rejects signIn, so `failure` covers it; the held
+          session's own failure is the refusal already explained above. */}
+      {(failure || (!renew && state.failure)) && (
         <p role="alert" className="text-body-sm text-danger">
           {recoveryMessage(failure || state.failure || "")}
         </p>

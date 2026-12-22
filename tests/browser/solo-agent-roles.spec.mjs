@@ -16,11 +16,6 @@ test.use({
   viewport: { width: 1100, height: 900 },
 });
 
-async function capture(dialog, info, name) {
-  await animationsSettled(dialog, { subtree: true });
-  await dialog.screenshot({ path: info.outputPath(name) });
-}
-
 async function openSoloAccess(page, app) {
   await page.goto(app.origin);
   await openPage(page, "Messages");
@@ -35,7 +30,12 @@ async function openSoloAccess(page, app) {
     { chat, viewer: app.viewer },
   );
   await page.getByRole("button", { name: /^Share access to / }).click();
-  return page.getByRole("button", {
+  const dialog = page.getByRole("dialog", {
+    name: "Share access",
+    exact: true,
+  });
+  await dialog.getByRole("tab", { name: "Agents · 1", exact: true }).click();
+  return dialog.getByRole("button", {
     name: "Actions for Owner Agent",
     exact: true,
   });
@@ -47,7 +47,7 @@ async function openSoloAccess(page, app) {
 test("the Solo owner changes an existing agent's access from its menu", async ({
   page,
   app,
-}, info) => {
+}) => {
   const agent = app.ownerAgent;
   expect(agent).toBeDefined();
   app.serveMembers(chat, [agent]);
@@ -88,7 +88,7 @@ test("the Solo owner changes an existing agent's access from its menu", async ({
   await expect(menu).toBeVisible();
   await animationsSettled(menu, { subtree: true });
   const share = page.getByRole("dialog", { name: "Share access", exact: true });
-  await capture(share, info, "agent-access-menu.png");
+  await animationsSettled(share, { subtree: true });
   await expect(
     menu.getByRole("menuitemradio", { name: "Participating", exact: true }),
   ).toHaveAttribute("aria-checked", "true");
@@ -109,7 +109,7 @@ test("the Solo owner changes an existing agent's access from its menu", async ({
   });
   await expect(save).toBeFocused();
   expect(grants()).toHaveLength(0);
-  await capture(confirm, info, "agent-access-confirmation.png");
+  await animationsSettled(confirm, { subtree: true });
   await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(actions).toBeFocused();
   expect(grants()).toHaveLength(0);

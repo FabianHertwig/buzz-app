@@ -24,6 +24,7 @@ import {
   type SetStateAction,
 } from "react";
 import type { Contribution } from "../../plugins/contributions";
+import { isBundledContribution } from "../../plugins/provenance";
 import type {
   ComposerCompletion,
   ComposerCompletionProps,
@@ -38,6 +39,7 @@ import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
 import { IdentityMarks } from "./IdentityMarks";
 import {
   completionEndKeys,
+  completionStyle,
   completionResult,
   matchCompletion,
   type CompletionMatch,
@@ -233,6 +235,8 @@ export function ComposerCompletions({
     /** Mentions still resolving; their `@` is no more an open query. */
     pending?: readonly Readonly<{ start: number; end: number }>[] | undefined;
     tokens?: readonly Readonly<{ start: number; end: number }>[] | undefined;
+    /** Names the draft gives without notifying them: chips all the same. */
+    quiet?: readonly Readonly<{ start: number; end: number }>[] | undefined;
   }>;
   /** `"typed"`: the key landed literally, but the edit did not. */
   replace(
@@ -275,6 +279,7 @@ export function ComposerCompletions({
       ...resolved.recipients,
       ...(resolved.pending ?? []),
       ...(resolved.tokens ?? []),
+      ...(resolved.quiet ?? []),
     ]);
   const scope = JSON.stringify(
     match && observation
@@ -397,10 +402,10 @@ function OwnedCompletion({
   ): boolean | "typed";
 }) {
   const id = useId();
-  const compact = provider.pluginId === "buzz.emoji";
-  const mention = provider.pluginId === "buzz.mentions";
-  const channel = provider.pluginId === "buzz.channels";
-  const named = mention || channel;
+  const style = completionStyle(provider.style);
+  const compact = style === "emoji";
+  const channel = style === "channel";
+  const named = style === "mention" || channel;
   // Typing one of the provider's end keys accepts its verified exact match
   // (spaceId): Space after a name, closing punctuation after a mention, the
   // closing colon after an emoji shortcode.
@@ -711,10 +716,14 @@ function OwnedCompletion({
         setSelected(rows[next]?.key);
         return true;
       }
-      if ((event.key === "Enter" || event.key === "Tab") && count) {
+      // While results are still arriving, plain Enter waits instead of sending.
+      if (
+        (event.key === "Enter" || event.key === "Tab") &&
+        (count || published?.spacePending)
+      ) {
         event.preventDefault();
         event.stopPropagation();
-        accept(selectedIndex, event.nativeEvent, event.key);
+        if (count) accept(selectedIndex, event.nativeEvent, event.key);
         return true;
       }
       return false;
@@ -835,8 +844,9 @@ function OwnedCompletion({
                         // Only the name ellipsizes; the agent mark stays visible.
                         <span className={styles.nameRow}>
                           <span className={styles.name}>{item.label}</span>
-                          {mention &&
+                          {style === "mention" &&
                             source.provider === provider &&
+                            isBundledContribution(provider) &&
                             item.edit.mention && (
                               <IdentityMarks
                                 registry={identityMarks}

@@ -3,7 +3,7 @@ import type { MessageLinkOrigin } from "./MessageRow";
 import { ActivityGroupActions } from "./ActivityGroupActions";
 import { useActivityTypingReplacement } from "../conversation/typing-presentation";
 import { useActivityFocusHandoff } from "./use-activity-focus-handoff";
-import { useRef, type ReactNode } from "react";
+import { memo, useRef, type ReactNode } from "react";
 import {
   ActivityDisclosure,
   ExpandedActivityGroupContext,
@@ -27,12 +27,47 @@ import type { RelaySession } from "../relay/session";
 import { ShimmerText } from "../../shared/design-system/ui/ShimmerText";
 import { TypingDots } from "../../shared/design-system/ui/TypingDots";
 import type { ActivityPresentation } from "./activity-presentation";
+import { effectiveMessageAuthor } from "./activity-groups";
+import { withoutRelayNotice } from "../relay/relayed-from";
 import type { ChannelMessage, Profile } from "../relay/contracts";
 import { avatarMedia } from "../../shared/avatar-source";
 import { messagePreviewText } from "../conversation/message-preview-text";
+import type { MediaSize } from "../relay/transport";
+
+type ActivityGroupPreviewProps = {
+  openActivity?:
+    | ((target: string, origin?: MessageLinkOrigin) => boolean)
+    | undefined;
+  canOpenActivity?: ((target: string) => boolean) | undefined;
+  group: ActivityPresentation;
+  session?: RelaySession | undefined;
+  profiles: ReadonlyMap<string, Profile>;
+  media: (url: string, size?: MediaSize) => string | undefined;
+  expanded: boolean;
+  onToggle: () => void;
+  layout?: "timeline" | "thread";
+  renderHistory?: (row: ChannelMessage) => ReactNode;
+};
+
+/** Hosts rebuild `renderHistory` on every render, and a collapsed preview
+ * draws no history, so only an expanded one compares it. */
+function samePreviewProps(
+  before: ActivityGroupPreviewProps,
+  after: ActivityGroupPreviewProps,
+) {
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+  return [...keys].every(
+    (key) =>
+      (key === "renderHistory" && !after.expanded) ||
+      Object.is(
+        before[key as keyof ActivityGroupPreviewProps],
+        after[key as keyof ActivityGroupPreviewProps],
+      ),
+  );
+}
 
 /** One stable disclosure for a run of activity, showing its latest speaker. */
-export function ActivityGroupPreview({
+export const ActivityGroupPreview = memo(function ActivityGroupPreview({
   group,
   session,
   profiles,
@@ -43,20 +78,7 @@ export function ActivityGroupPreview({
   renderHistory,
   openActivity,
   canOpenActivity,
-}: {
-  openActivity?:
-    | ((target: string, origin?: MessageLinkOrigin) => boolean)
-    | undefined;
-  canOpenActivity?: ((target: string) => boolean) | undefined;
-  group: ActivityPresentation;
-  session?: RelaySession | undefined;
-  profiles: ReadonlyMap<string, Profile>;
-  media: (url: string, size?: "small") => string | undefined;
-  expanded: boolean;
-  onToggle: () => void;
-  layout?: "timeline" | "thread";
-  renderHistory?: (row: ChannelMessage) => ReactNode;
-}) {
+}: ActivityGroupPreviewProps) {
   const container = useRef<HTMLDivElement>(null);
   const disclosure = useRef<HTMLButtonElement>(null);
   const resolveName = useChannelIdentityNames(session, group.latest.channelId);
@@ -76,13 +98,14 @@ export function ActivityGroupPreview({
     group.liveParticipants,
     group.requestId,
   );
+  const rowAuthor = effectiveMessageAuthor(row);
   useActivityTypingReplacement(
     session
       ? {
           session,
           channelId: row.channelId,
           threadRootId: row.threadRootId,
-          pubkey: row.authorId,
+          pubkey: rowAuthor,
           requestId: group.requestId,
         }
       : undefined,
@@ -99,7 +122,7 @@ export function ActivityGroupPreview({
           session,
           channelId: row.channelId,
           threadRootId: row.threadRootId,
-          pubkey: row.authorId,
+          pubkey: rowAuthor,
           requestId: group.requestId,
           presence: true,
         }
@@ -126,15 +149,18 @@ export function ActivityGroupPreview({
     previousTime = time;
     return repeats;
   };
-  const primary = history[0]?.authorId ?? row.authorId;
+  const primary = effectiveMessageAuthor(history[0] ?? row);
   const profile = profiles.get(primary);
   const named = (id: string) =>
     resolveName(id, profiles.get(id)?.name ?? id.slice(0, 10));
   const name = named(primary);
   const previewRow = group.workingUpdate ?? row;
-  const speaker = named(previewRow.authorId);
+  const speaker = named(effectiveMessageAuthor(previewRow));
+  const previewContent = previewRow.relayedFrom?.verified
+    ? withoutRelayNotice(previewRow.content, previewRow.relayedFrom.notice)
+    : previewRow.content;
   const text = Array.from(
-    messagePreviewText(previewRow.content).replace(/\s+/g, " "),
+    messagePreviewText(previewContent).replace(/\s+/g, " "),
   );
   const preview =
     text.length > 280 ? `${text.slice(0, 279).join("")}…` : text.join("");
@@ -155,6 +181,9 @@ export function ActivityGroupPreview({
   return (
     <AgentResponsePreview
       name={name}
+      pubkey={primary}
+      canOpenProfile={canOpenActivity}
+      openProfile={openActivity}
       bylineHint={
         <>
           <RemoteAgentHint
@@ -190,7 +219,7 @@ export function ActivityGroupPreview({
             <RemoteWorkIcon
               session={session}
               viewer={session?.viewer}
-              pubkey={row.authorId}
+              pubkey={effectiveMessageAuthor(row)}
               active={working || live}
             />
             {working && <TypingDots size="message" />}
@@ -254,7 +283,8 @@ export function ActivityGroupPreview({
               {activityOutcomeReason(entry.state, entry.reason)}
             </p>
           ))}
-        {renderHistory &&
+        {expanded &&
+          renderHistory &&
           history.map((entry) => (
             <div key={entry.id}>
               <ExpandedActivityGroupContext.Provider
@@ -267,4 +297,4 @@ export function ActivityGroupPreview({
       </ActivityDisclosure>
     </AgentResponsePreview>
   );
-}
+}, samePreviewProps);

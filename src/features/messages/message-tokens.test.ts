@@ -90,6 +90,36 @@ it("round-trips exact chips with extra metadata in one tag", () => {
   expect(readMessageTokens([["buzz-tokens-v2", "future bytes"]])).toEqual([]);
 });
 
+it("skips chips of kinds a newer build writes and keeps the rest", () => {
+  const newer = {
+    kind: "plugin",
+    id: "plan",
+    label: "Launch plan",
+    owner: "example/plans",
+    context: "Ship it",
+  };
+  const tag = (tokens: unknown[]) => [
+    [MESSAGE_TOKENS_TAG, JSON.stringify(tokens)],
+  ];
+  expect(readMessageTokens(tag([folder, newer, skill]))).toEqual([
+    folder,
+    skill,
+  ]);
+  expect(readMessageTokens(tag([newer]))).toEqual([]);
+  // A misspelt known kind, or a newer chip without a chip's fields, is
+  // malformed, not newer.
+  for (const broken of [
+    { ...folder, kind: "Folder" },
+    { ...folder, kind: "" },
+    { kind: "plugin" },
+    { ...newer, label: "" },
+  ])
+    expect(() => readMessageTokens(tag([folder, broken]))).toThrow();
+  const saved = [folder, newer] as unknown as ComposerToken[];
+  expect(messageTokenTags(saved)).toEqual(messageTokenTags([folder]));
+  expect(messageTokenTags([newer] as unknown as ComposerToken[])).toEqual([]);
+});
+
 it("rejects duplicate tags or chips, malformed shapes and oversized payloads", () => {
   const tag = messageTokenTags([folder])[0];
   if (!tag) throw new Error("Missing tag");
@@ -97,7 +127,6 @@ it("rejects duplicate tags or chips, malformed shapes and oversized payloads", (
     [tag, tag],
     [[MESSAGE_TOKENS_TAG, "{bad"]],
     [[MESSAGE_TOKENS_TAG, "[]"]],
-    [[MESSAGE_TOKENS_TAG, JSON.stringify([{ ...folder, kind: "project" }])]],
     [[MESSAGE_TOKENS_TAG, JSON.stringify([{ ...skill, target: "agent" }])]],
   ])
     expect(() => readMessageTokens(tags)).toThrow();

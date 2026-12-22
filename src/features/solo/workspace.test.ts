@@ -302,6 +302,7 @@ it.each([
     });
     // A new channel gets the same agents, and only the shareable Canvas.
     expect(await loadChannelSetup(f.session, "work")).toEqual({
+      templateId: expect.any(String),
       canvas: "Rules",
       agents: [],
       skipped: [pubkey],

@@ -38,6 +38,13 @@
   height: auto;
   flex-shrink: 0;
 }
+/* What on this device holds up a connected community's saved sign-in. */
+.recoveryCause {
+  @apply text-caption;
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  color: var(--text-subtle);
+}
 .connectionStatus {
   display: flex;
   flex-direction: column;

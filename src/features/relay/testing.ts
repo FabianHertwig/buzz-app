@@ -3,7 +3,9 @@ import { bytesToHex, hexToBytes } from "nostr-tools/utils";
 import {
   finalizeEvent,
   generateSecretKey,
+  getEventHash,
   getPublicKey,
+  verifiedSymbol,
   type EventTemplate,
 } from "nostr-tools";
 import {
@@ -15,6 +17,7 @@ import {
 import { PublishRejected } from "./outbox";
 import { authTagOwner } from "../agents/owner-attestation";
 import type { HeadPersistence } from "./persistence";
+import { mergeEvents } from "./channel-roster-persistence";
 import { threadBinding, type ThreadCursor } from "./thread-window";
 import { selectThreadWindow } from "./thread-window-fixture";
 import type { ReadTransport, Signer } from "./transport";
@@ -34,6 +37,47 @@ export function cachedRoster(
   };
 }
 
+/** A saved roster that keeps what a session writes, as the device store does:
+ * a scan's complete set drops every saved channel it leaves out. `events`
+ * seeds it, as `cachedRoster` does; the result reads back what was saved. */
+export function writableRoster(
+  relayAuthor: string,
+  events: readonly RelayEvent[] = [],
+): NonNullable<HeadPersistence["roster"]> {
+  const rows = new Map<string, readonly RelayEvent[]>();
+  for (const event of events) {
+    const id = event.tags.find(([name]) => name === "d" || name === "h")?.[1];
+    if (id) rows.set(id, [...(rows.get(id) ?? []), event]);
+  }
+  return {
+    author: async () => (rows.size ? relayAuthor : undefined),
+    read: async (author) =>
+      author === relayAuthor && rows.size
+        ? structuredClone([...rows.values()].flat())
+        : undefined,
+    write: async (_source, snapshot, removals, complete) => {
+      for (const [id, entry] of snapshot) {
+        // As the device store does: what is saved is the incoming roster
+        // merged with the newer evidence already in the row.
+        const saved = rows.get(id);
+        rows.set(
+          id,
+          mergeEvents(
+            entry.events,
+            saved ? ({ events: saved, channelId: id } as never) : undefined,
+            relayAuthor,
+          ),
+        );
+      }
+      for (const id of removals?.keys() ?? []) rows.delete(id);
+      if (complete)
+        for (const id of [...rows.keys()])
+          if (!complete.ids.has(id)) rows.delete(id);
+    },
+    forgetBaseline() {},
+  };
+}
+
 /** Test-only signing helpers. Real signatures so the transport's verification stays on. */
 export function keypair() {
   const secret = generateSecretKey();
@@ -45,6 +89,21 @@ export function signed(
   template: Omit<EventTemplate, "created_at"> & { created_at?: number },
 ): RelayEvent {
   return finalizeEvent({ created_at: 1_700_000_000, ...template }, key.secret);
+}
+/** An event as live callbacks receive it, after the transport checked its
+ * signature: a real id but no signature. For tests that hand many events
+ * straight to a store, where signing each one would take most of the time. */
+export function unsigned(
+  key: Key,
+  template: Omit<EventTemplate, "created_at"> & { created_at?: number },
+): RelayEvent {
+  const event = { created_at: 1_700_000_000, ...template, pubkey: key.pubkey };
+  return {
+    ...event,
+    id: getEventHash(event),
+    sig: "0".repeat(128),
+    [verifiedSymbol]: true,
+  };
 }
 /** A real NIP-OA delegation on an agent's signed profile. */
 export async function ownedProfile(

@@ -111,8 +111,9 @@ it("shows unavailable treatment when shared video review playback errors", async
 
   fireEvent.error(video);
 
-  expect(await screen.findByRole("status", { name: "" })).toHaveTextContent(
-    "Media unavailable",
+  expect(await screen.findByText("Media unavailable")).toHaveAttribute(
+    "role",
+    "status",
   );
   expect(document.querySelector("video")).toBeNull();
 });
@@ -211,8 +212,9 @@ it("keeps play available after a rejected playback request", async () => {
   if (!video) throw new Error("Missing video element");
   vi.spyOn(video, "play").mockRejectedValue(new Error("NotAllowedError"));
   fireEvent.click(screen.getByRole("button", { name: "Play video" }));
-  expect(await screen.findByRole("status", { name: "" })).toHaveTextContent(
-    "Press play to try again",
+  expect(await screen.findByText(/Press play to try again/)).toHaveAttribute(
+    "role",
+    "status",
   );
   expect(screen.getByRole("button", { name: "Play video" })).toBeVisible();
 });

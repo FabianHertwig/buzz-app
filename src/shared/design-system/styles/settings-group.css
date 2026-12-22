@@ -6,7 +6,8 @@
     --settings-group-inset: var(--space-4);
     --settings-content-inset: calc(var(--settings-group-inset) + 1px);
   }
-  .buzz-settings-page .buzz-content-header:not(.buzz-settings-group *) {
+  .buzz-settings-page
+    .buzz-content-header:not(.buzz-settings-group *, [data-flush]) {
     padding-inline: var(--settings-content-inset);
   }
   .buzz-settings-page .buzz-content-header {
@@ -44,6 +45,9 @@
     padding: 0 var(--settings-group-inset);
     border: 1px solid var(--border-standard);
     border-radius: var(--radius-container);
+  }
+  .buzz-settings-group[data-layout="plain"] {
+    border: 0;
   }
   .buzz-settings-group:empty {
     display: none;

@@ -114,9 +114,15 @@ async function setup(
   });
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
+  const windowPriorities: (string | undefined)[] = [];
   let traffic!: LiveCallbacks;
   const owner = createRelaySession({
     ...transport,
+    query(filters, signal, id, priority) {
+      if (filters.some((filter) => filter.thread_window))
+        windowPriorities.push(priority);
+      return transport.query(filters, signal, id, priority);
+    },
     subscribe(callbacks) {
       traffic = callbacks;
       return { update() {}, retry() {}, dispose() {} };
@@ -129,6 +135,7 @@ async function setup(
     traffic,
     requests,
     fetcher,
+    windowPriorities,
     view: owner.session.thread(channel, root.id),
     transport,
   };
@@ -1029,9 +1036,14 @@ it("stops an exact view's overlapped window when the root is missing", async () 
   release();
 });
 
-it.each([true, false])(
-  "publishes live root proof without revealing a new root before the strict window (root already visible: %s)",
-  async (rootVisible) => {
+it.each([
+  [true, false],
+  [false, false],
+  [true, true],
+  [false, true],
+])(
+  "publishes live root proof without revealing a new root before the strict window (root already visible: %s, root named: %s)",
+  async (rootVisible, named) => {
     const row = reply(0);
     let admitRoot!: () => void;
     const rootAdmitted = new Promise<void>((resolve) => {
@@ -1058,9 +1070,12 @@ it.each([true, false])(
           return [row, bounds(filter)];
         },
       },
-      seed: undefined,
+      // A named root is read before the target answers, so only a cached
+      // target lets the view keep a root shown from that read.
+      seed: named ? row : undefined,
       local: undefined,
       exact: true,
+      openedRoot: named ? root.id : undefined,
       canAccess: () => true,
       visible: (events) => events,
       notify: () => {},
@@ -1407,12 +1422,7 @@ it("shows a read view's window, then reads older pages for the parent of a loade
       .filter((status) => !status.startsWith("ready")),
   ).toEqual([]);
   expect(windows(h.requests.slice(before))).toEqual([10, 50]);
-  expect(
-    h.fetcher.mock.calls
-      .filter(([, sent]) => String(sent?.body).includes("thread_window"))
-      .map(([, sent]) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["foreground", "background"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["foreground", "background"]);
   expect(view.snapshot().replies.map((row) => row.id)).toContain(parent.id);
   view.dispose();
 });
@@ -1855,14 +1865,7 @@ it("reads a page a person asks for in place of a read view's read for a missing 
   release();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(windows(h.requests)).toEqual([10, 50, 50]);
-  const sent = h.fetcher.mock.calls
-    .map(([, sent]) => sent)
-    .filter((sent) => String(sent?.body).includes("thread_window"));
-  expect(
-    sent
-      .map((sent) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["background", "foreground"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["background", "foreground"]);
   // The page was read from the cursor the read for the parent had: the
   // oldest reply of the first window.
   const cursors = h.requests
@@ -2503,11 +2506,12 @@ it("still recovers HTTP 503 thread reads when the live stream stays retrying, an
     });
     expect(recovery.snapshot().recovering).toBe(true);
 
-    // Server heals while live stream is still retrying: stepping through the
-    // recovery backoff recovers without waiting on live.
+    // Server heals while live stream is still retrying. The recovery read
+    // that failed at 15 s retries after 1 s, without waiting on live.
     failing = false;
-    for (let step = 0; step < 30 && view.snapshot().status !== "ready"; step++)
-      await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Park the clock while WebCrypto verifies the response. Polling by
+    // advancing it can expire the read's deadline before verification settles.
     await vi.waitFor(
       () =>
         expect(view.snapshot()).toMatchObject({
@@ -2649,4 +2653,405 @@ it("retries a stream-drop cancelled older-page read immediately on explicit load
     vi.restoreAllMocks();
     view.dispose();
   }
+});
+
+/** As the thread panel opens a view. */
+const lookingUp = { reading: true, latestOwn: () => true };
+const mine = (content: string, time: number, parent = root.id) =>
+  message(viewer, channel, content, time, [
+    ...(parent === root.id ? [] : [["e", root.id, "", "root"]]),
+    ["e", parent, "", "reply"],
+  ]);
+const overlay = (kind: number, target: string, content = "") =>
+  signed(viewer, {
+    kind,
+    created_at: 500,
+    content,
+    tags: [
+      ["h", channel],
+      ["e", target],
+    ],
+  });
+/** A thread of 30 replies by someone else, whose newest page holds none of the
+ * viewer's messages, on a relay that also answers ordinary filters. */
+function longThread(
+  held: readonly RelayEvent[],
+  lookup?: (events: readonly RelayEvent[]) => Promise<readonly RelayEvent[]>,
+) {
+  const events = [...Array.from({ length: 30 }, (_, n) => reply(n)), ...held];
+  return setup((f) => {
+    if (f.ids || f.thread_window) return serving(events)(f);
+    const found = events
+      .filter(
+        (event) =>
+          (!f.kinds || f.kinds.includes(event.kind)) &&
+          (!f.authors || f.authors.includes(event.pubkey)) &&
+          event.tags.some(
+            ([name, value]) => name === "e" && f["#e"]?.includes(value ?? ""),
+          ) &&
+          (f.until === undefined ||
+            event.created_at < f.until ||
+            (event.created_at === f.until && event.id > (f.before_id ?? ""))),
+      )
+      .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1))
+      .slice(0, f.limit);
+    return f.authors && lookup ? lookup(found) : found;
+  });
+}
+const lookups = (requests: readonly ReadFilter[][]) =>
+  requests.filter(([f]) => f?.authors?.includes(viewer.pubkey)).length;
+
+it("finds the viewer's latest message beyond the loaded replies once, with its edits, without showing it", async () => {
+  const older = mine("older", 2);
+  const latest = mine("latest", 3);
+  const nested = mine("nested", 4, reply(0).id);
+  const h = await longThread([
+    older,
+    latest,
+    nested,
+    overlay(40003, latest.id, "edited"),
+  ]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({
+      id: latest.id,
+      content: "edited",
+    }),
+  );
+  expect(view.snapshot().replies.map((row) => row.id)).not.toContain(latest.id);
+  await view.refresh();
+  expect(lookups(h.requests)).toBe(1);
+  // One read finds it, and one gets its edits, not every candidate's.
+  expect(
+    h.requests.flatMap(([f]) => (f?.kinds?.includes(40003) ? [f["#e"]] : [])),
+  ).toEqual([[latest.id]]);
+  // Deleted while open: no longer known, and never asked again.
+  h.traffic.receive([overlay(5, latest.id)]);
+  expect(view.snapshot().earlierOwn).toBe("unknown");
+  await view.refresh();
+  expect(lookups(h.requests)).toBe(1);
+});
+
+it("reopens a long thread with the message found before, until it asks again", async () => {
+  const older = mine("older", 2);
+  const latest = mine("latest", 3);
+  const newer = mine("newer", 4);
+  let hold: Promise<void> | undefined;
+  const h = await longThread([older, latest], async (found) => {
+    await hold;
+    return hold ? [newer, ...found] : found;
+  });
+  const open = () => h.session.thread(channel, root.id, lookingUp);
+  const first = open();
+  await first.refresh();
+  await vi.waitFor(() =>
+    expect(first.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+  first.dispose();
+  let release!: () => void;
+  hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const again = open();
+  expect(again.snapshot().earlierOwn).toMatchObject({ id: latest.id });
+  await again.refresh();
+  expect(again.snapshot().earlierOwn).toMatchObject({ id: latest.id });
+  // Sent elsewhere meanwhile: the new answer replaces it.
+  release();
+  await vi.waitFor(() =>
+    expect(again.snapshot().earlierOwn).toMatchObject({ id: newer.id }),
+  );
+  expect(lookups(h.requests)).toBe(2);
+});
+
+it("pages past the viewer's nested replies, even ones sent in the same second", async () => {
+  // On the first page, so the view doesn't page on to find it.
+  const parent = message(author, channel, "parent", 701, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const nested = Array.from({ length: 60 }, (_, n) =>
+    mine(`nested ${n}`, 700, parent.id),
+  );
+  // Sent in one second, so only the offset orders them. One of the others has
+  // a lower ID, so the relay lists it first.
+  const pair = ["1", "900"].map((ms) =>
+    message(viewer, channel, `at ${ms}`, 5, [
+      ["e", root.id, "", "reply"],
+      ["ms", ms],
+    ]),
+  );
+  while (pair.every((event) => event.id >= (pair.at(-1)?.id ?? "")))
+    pair.unshift(
+      message(viewer, channel, `at 0 ${pair.length}`, 5, [
+        ["e", root.id, "", "reply"],
+      ]),
+    );
+  const h = await longThread([parent, ...nested, ...pair]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  // The newest page holds only nested replies of theirs, which settle nothing.
+  expect(view.snapshot().replies.every((row) => row.createdAt >= 700)).toBe(
+    true,
+  );
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ content: "at 900" }),
+  );
+  expect(lookups(h.requests)).toBe(2);
+});
+
+it("looks for an earlier message once the loaded one is deleted", async () => {
+  const older = mine("older", 3);
+  const loaded = mine("loaded", 400);
+  const h = await longThread([older, loaded]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(h.requests)).toBe(0);
+  h.traffic.receive([overlay(5, loaded.id)]);
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: older.id }),
+  );
+  expect(lookups(h.requests)).toBe(1);
+});
+
+it("shows the found message once when the pages reach it", async () => {
+  const latest = mine("latest", 3);
+  const h = await longThread([latest]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+  while (view.snapshot().canLoadMore) await view.loadMore();
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+  expect(
+    view.snapshot().replies.filter((row) => row.id === latest.id),
+  ).toHaveLength(1);
+});
+
+it.each([
+  { how: "the next refresh", live: false, cut: "a cancelled read" },
+  { how: "the next refresh", live: false, cut: "an outage" },
+  {
+    how: "a reconnect that needs no refresh",
+    live: true,
+    cut: "a cancelled read",
+  },
+  { how: "a reconnect that needs no refresh", live: true, cut: "an outage" },
+])("asks again on $how after $cut ended the lookup", async ({ live, cut }) => {
+  const latest = mine("latest", 3);
+  let cancelled = false;
+  const h = await longThread([latest], async (found) => {
+    if (cancelled) return found;
+    cancelled = true;
+    throw cut === "an outage"
+      ? // Too long a pause to retry quietly.
+        new ReadError("unavailable", "Relay read failed (503)", 503, 60_000)
+      : new DOMException("Stream dropped", "AbortError");
+  });
+  const connect = () => {
+    h.traffic.state({ status: "connected", routes: [] });
+    h.traffic.established(channel, undefined, [channel]);
+  };
+  connect();
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(view.snapshot().earlierOwn).toBe("unknown"));
+  const windows = () => h.requests.filter(([f]) => f?.thread_window).length;
+  const before = windows();
+  if (live) {
+    h.traffic.state({ status: "retrying", routes: [] });
+    connect();
+  } else await view.refresh();
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+  expect(windows() - before).toBe(live ? 0 : 1);
+  if (live) {
+    h.traffic.state({ status: "retrying", routes: [] });
+    connect();
+  }
+  await view.refresh();
+  // Answered: another reconnect or refresh asks nothing.
+  expect(lookups(h.requests)).toBe(2);
+});
+
+it("keeps an edit and a deletion that arrive while the found messages' own are read", async () => {
+  const older = mine("older", 2);
+  const latest = mine("latest", 3);
+  let answer!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const held = [
+    older,
+    latest,
+    ...Array.from({ length: 30 }, (_, n) => reply(n)),
+  ];
+  let reading = false;
+  const h = await setup(async (f) => {
+    if (f.ids || f.thread_window) return serving(held)(f);
+    if (f.authors) return [latest, older];
+    // Answered from before the live events, and delivered after them.
+    reading = true;
+    await waiting;
+    return [];
+  });
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(reading).toBe(true));
+  h.traffic.receive([
+    overlay(5, latest.id),
+    overlay(40003, older.id, "edited while reading"),
+  ]);
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  answer();
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({
+      id: older.id,
+      content: "edited while reading",
+    }),
+  );
+});
+
+it("tells a thread the viewer never posted in from a failed lookup", async () => {
+  const none = await longThread([mine("nested", 4, reply(0).id)]);
+  const empty = none.session.thread(channel, root.id, lookingUp);
+  await empty.refresh();
+  await vi.waitFor(() => expect(empty.snapshot().earlierOwn).toBe("none"));
+  const failing = await longThread([mine("latest", 3)], async () => {
+    throw new ReadError("invalid-response", "refused");
+  });
+  const view = failing.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(view.snapshot().earlierOwn).toBe("unknown"));
+  await view.refresh();
+  expect(view.snapshot()).toMatchObject({
+    status: "ready",
+    earlierOwn: "unknown",
+  });
+  expect(lookups(failing.requests)).toBe(1);
+});
+
+it("asks nothing when the viewer's message or the whole thread is loaded, or no reply box needs it", async () => {
+  const h = await longThread([mine("latest", 400)]);
+  const loaded = h.session.thread(channel, root.id, lookingUp);
+  await loaded.refresh();
+  expect(loaded.snapshot().canLoadMore).toBe(true);
+  expect(loaded.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(h.requests)).toBe(0);
+  // A reader without a reply box that starts from it, such as a huddle's or
+  // a preview's, whatever is deleted.
+  const last = mine("last", 400);
+  const older = await longThread([mine("latest", 3), last]);
+  let replyBox = false;
+  const reader = older.session.thread(channel, root.id, {
+    reading: true,
+    latestOwn: () => replyBox,
+  });
+  await reader.refresh();
+  older.traffic.receive([overlay(5, last.id)]);
+  await reader.refresh();
+  expect(reader.snapshot().canLoadMore).toBe(true);
+  expect(reader.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(older.requests)).toBe(0);
+  // The viewer joins: the box appears, and the next change asks for it.
+  replyBox = true;
+  older.traffic.receive([reply(90)]);
+  await vi.waitFor(() =>
+    expect(reader.snapshot().earlierOwn).toMatchObject({ content: "latest" }),
+  );
+  expect(lookups(older.requests)).toBe(1);
+  const short = await setup(serving([reply(0)]));
+  const whole = short.session.thread(channel, root.id, lookingUp);
+  await whole.refresh();
+  expect(whole.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(short.requests)).toBe(0);
+});
+
+it("a message sent before the lookup answers settles it", async () => {
+  let answer!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const h = await longThread([mine("latest", 3)], async (found) => {
+    await waiting;
+    return found;
+  });
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  h.traffic.receive([mine("sent now", 600)]);
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+  answer();
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+});
+
+it("looks for the viewer's latest message directly in an opened branch", async () => {
+  const anchor = reply(0);
+  const latest = mine("in branch", 40, anchor.id);
+  const inBranch = Array.from({ length: 12 }, (_, n) =>
+    message(author, channel, `branch ${n}`, 100 + n, [
+      ["e", root.id, "", "root"],
+      ["e", anchor.id, "", "reply"],
+    ]),
+  );
+  const events = [
+    anchor,
+    latest,
+    ...inBranch,
+    mine("deeper", 50, inBranch[0]?.id),
+    mine("in the thread", 60),
+  ];
+  const h = await setup((f) => {
+    if (f.ids)
+      return [root, ...events].filter((event) => f.ids?.includes(event.id));
+    if (f.thread_window) return serving(events)(f);
+    return events.filter(
+      (event) =>
+        !!f.kinds?.includes(event.kind) &&
+        (!f.authors || f.authors.includes(event.pubkey)) &&
+        event.tags.some(
+          ([name, value]) => name === "e" && f["#e"]?.includes(value ?? ""),
+        ),
+    );
+  });
+  const view = h.session.thread(channel, anchor.id, {
+    exact: true,
+    subthread: true,
+    ...lookingUp,
+  });
+  await view.refresh({ messageId: anchor.id });
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+});
+
+it("stops after four pages of replies deleted since the relay answered", async () => {
+  // The relay stops returning a deleted reply; here each page races one.
+  let page = 0;
+  const h = await setup((f) => {
+    if (f.ids || f.thread_window)
+      return serving(Array.from({ length: 30 }, (_, n) => reply(n)))(f);
+    if (f.authors) {
+      const newest = 9_000 - 50 * page++;
+      return Array.from({ length: 50 }, (_, n) =>
+        mine(`deleted ${n}`, newest - n),
+      );
+    }
+    return (f["#e"] ?? []).map((id) => overlay(5, id));
+  });
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(view.snapshot().earlierOwn).toBe("unknown"), {
+    timeout: 4_000,
+  });
+  expect(lookups(h.requests)).toBe(4);
+  // Two reads of deletions a page: the newest reply's, then the others'.
+  expect(h.requests.filter(([f]) => f?.kinds?.includes(40003))).toHaveLength(8);
+  expect(view.snapshot().replies).toHaveLength(10);
 });

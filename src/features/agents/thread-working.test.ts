@@ -12,7 +12,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
-function fixture() {
+function fixture(isFlatChannel?: (channel: string) => boolean) {
   vi.useFakeTimers();
   vi.setSystemTime(1_800_000_000_000);
   let generation = 0,
@@ -36,6 +36,9 @@ function fixture() {
     () => true,
     undefined,
     (id) => messages.get(id),
+    undefined,
+    undefined,
+    isFlatChannel,
   );
   activity.queries.activate();
   const connected = {
@@ -63,17 +66,14 @@ function fixture() {
       },
       generation,
     );
-  const message = (id = request, thread = root) => {
+  const message = (id = request, thread = root, channel = "channel") => {
     const event = {
       id,
       pubkey: agent,
       kind: 9,
       created_at: Date.now() / 1000,
       content: "work",
-      tags: [
-        ["h", "channel"],
-        ["e", thread, "", "reply"],
-      ],
+      tags: [["h", channel], ...(thread ? [["e", thread, "", "reply"]] : [])],
     };
     messages.set(id, event);
     activity.messagesChanged([event]);
@@ -96,6 +96,7 @@ it("uses one request status for both surfaces through tools, thinking, overlappi
   f.message(sibling);
   f.send("turn_started");
   f.send("turn_started", "two", sibling);
+  expect(f.bubble(sibling)).toEqual([]);
   for (const update of [
     "agent_thought_chunk",
     "tool_call",
@@ -124,6 +125,117 @@ it("uses one request status for both surfaces through tools, thinking, overlappi
   expect(f.bubble()[0]?.working).toBe(true);
   f.activity.dispose();
 });
+it("keeps an indicator in each signed thread served by one turn", () => {
+  const f = fixture();
+  f.message();
+  f.message(sibling, "e".repeat(64));
+  f.send("turn_started");
+  f.send("turn_steered", "one", sibling);
+  expect(f.bubble()[0]?.working).toBe(true);
+  expect(f.bubble(sibling)[0]?.working).toBe(true);
+  f.send("turn_completed");
+  expect(f.bubble()).toEqual([]);
+  expect(f.bubble(sibling)).toEqual([]);
+  f.activity.dispose();
+});
+it("keeps a remote chat turn on its latest triggered message regardless of arrival order", () => {
+  const f = fixture();
+  const third = "e".repeat(64);
+  const fourth = "f".repeat(64);
+  f.message(request, "");
+  f.message(sibling, "");
+  f.send("turn_started");
+  expect(f.bubble()[0]?.working).toBe(true);
+  f.send("turn_steered", "one", sibling);
+  expect(f.bubble()).toEqual([]);
+  expect(f.bubble(sibling)[0]?.working).toBe(true);
+  expect(
+    threadWorkingAgents(f.snapshot(), [agent], "channel", request),
+  ).toEqual([]);
+  // Out-of-order admission: fourth arrives before third, yet fourth stays owner.
+  f.send("turn_steered", "one", third);
+  f.send("turn_steered", "one", fourth);
+  f.message(fourth, "");
+  f.message(third, "");
+  expect(f.bubble(third)).toEqual([]);
+  expect(f.bubble(fourth)[0]?.working).toBe(true);
+  f.send("turn_completed");
+  expect(f.bubble(fourth)).toEqual([]);
+  f.activity.dispose();
+});
+
+it("keeps a late start from moving a remote flat indicator backwards when telemetry arrives out of order", () => {
+  const f = fixture((channel) => channel === "channel");
+  f.message(request, "");
+  f.message(sibling, "");
+  // Receive steer for sibling (seq 2) before late start for request (seq 1).
+  f.send("turn_steered", "one", sibling, { seq: 2 });
+  expect(f.bubble(sibling)[0]?.working).toBe(true);
+  f.send("turn_started", "one", request, {
+    seq: 1,
+    timestamp: new Date(Date.now() - 1000).toISOString(),
+  });
+  expect(f.snapshot().turns[0]?.triggeringEventIds).toEqual([sibling, request]);
+  expect(f.bubble(request)).toEqual([]);
+  expect(f.bubble(sibling)[0]?.working).toBe(true);
+  f.send("turn_completed", "one", sibling, { seq: 3 });
+  expect(f.bubble(request)).toEqual([]);
+  expect(f.bubble(sibling)).toEqual([]);
+  f.activity.dispose();
+});
+
+it("shares one live indicator across distinct remote turns and pending claims in a confirmed flat chat while preserving separate thread roots", () => {
+  const f = fixture((channel) => channel === "channel");
+  const threaded = "e".repeat(64);
+  // Two distinct pending turns share one flat scope until messages load.
+  f.send("turn_started", "pending-a", request);
+  f.send("turn_started", "pending-b", sibling);
+  expect(f.bubble(request)[0]?.working).toBe(true);
+  expect(f.bubble(sibling)).toEqual([]);
+  f.send("turn_completed", "pending-a", request);
+  expect(f.bubble(request)).toEqual([]);
+  expect(f.bubble(sibling)[0]?.working).toBe(true);
+  f.send("turn_completed", "pending-b", sibling);
+  expect(f.bubble(sibling)).toEqual([]);
+  // Two distinct resolved flat turns also share one owner, handing off on first completion.
+  f.message(request, "");
+  f.message(sibling, "");
+  f.message(threaded, root);
+  f.send("turn_started", "flat-a", request);
+  f.send("turn_started", "flat-b", sibling);
+  f.send("turn_started", "thread-c", threaded, {
+    payload: { triggeringEventIds: [threaded], threadRootEventId: root },
+  });
+  expect(f.bubble(request)[0]?.working).toBe(true);
+  expect(f.bubble(sibling)).toEqual([]);
+  expect(f.bubble(threaded)[0]?.working).toBe(true);
+  f.send("turn_completed", "flat-a", request);
+  expect(f.bubble(request)).toEqual([]);
+  expect(f.bubble(sibling)[0]?.working).toBe(true);
+  expect(f.bubble(threaded)[0]?.working).toBe(true);
+  f.send("turn_completed", "flat-b", sibling);
+  f.send("turn_completed", "thread-c", threaded);
+  expect(f.bubble(sibling)).toEqual([]);
+  expect(f.bubble(threaded)).toEqual([]);
+  f.activity.dispose();
+});
+
+it("prefers a signed request and retires a fallback rejected at message admission", () => {
+  const f = fixture();
+  f.send("turn_started", "pending", sibling, {
+    payload: { triggeringEventIds: [sibling], threadRootEventId: root },
+  });
+  expect(f.bubble(sibling)[0]?.working).toBe(true);
+  f.message();
+  f.send("turn_started");
+  expect(f.bubble()[0]?.working).toBe(true);
+  expect(f.bubble(sibling)).toEqual([]);
+  f.message(sibling, root, "other");
+  f.send("turn_completed");
+  expect(f.bubble(sibling)).toEqual([]);
+  f.activity.dispose();
+});
+
 it("associates late trigger content immediately, even after completion, without another heartbeat", () => {
   const f = fixture();
   f.send("turn_started");

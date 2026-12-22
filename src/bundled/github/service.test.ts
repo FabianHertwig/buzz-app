@@ -4,7 +4,12 @@ import type { BuzzClient } from "../../buzz-mcp/client";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import type { GitHubCli } from "./gh";
 import { addPullStateTool } from "./pull-state-tool";
-import { createPullStates } from "./pull-states";
+import {
+  createPullStates,
+  PULL_REFRESH_MS,
+  PULL_SLOW_REFRESH_MS,
+} from "./pull-states";
+import { createManualChecks } from "./manual-checks";
 import { gitHubPulls } from "./service";
 
 const pull = "https://github.com/block/buzz-app/pull/7";
@@ -60,6 +65,116 @@ it("gives other plugins the states links read, and never reads GitHub itself", a
   stop();
   for (const end of unwatch) end();
   expect(Object.isFrozen(github)).toBe(true);
+});
+
+it("keeps a pull request a plugin watches read, sharing reads with links", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  let draft = false;
+  const gh = vi.fn(async () => ({
+    r0: rollup("OPEN", draft),
+  })) as unknown as GitHubCli & ReturnType<typeof vi.fn>;
+  const states = createPullStates(gh);
+  const github = gitHubPulls(states);
+  const issue = vi.fn();
+  // An issue, or anything that is not a pull request, watches nothing,
+  // though the store would watch an issue's link.
+  const notPulls = [
+    github.watch("https://github.com/block/buzz-app/issues/7", issue),
+    github.watch("not a link", issue),
+  ];
+  await vi.advanceTimersByTimeAsync(PULL_REFRESH_MS);
+  expect(gh).not.toHaveBeenCalled();
+  for (const release of notPulls) release();
+
+  // A pull request nobody shows is read at once for the watching plugin.
+  const heard = vi.fn();
+  const release = github.watch(`${pull}/files`, heard);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(heard).toHaveBeenCalledOnce();
+  expect(gh).toHaveBeenCalledOnce();
+  expect(github.prState(pull)?.state).toBe("open");
+
+  // A link to the same pull request shares the plugin's reads.
+  const link = vi.fn();
+  const unlink = states.watch("https://github.com/Block/Buzz-App/pull/7", link);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(gh).toHaveBeenCalledOnce();
+
+  // Its next read tells both of the change.
+  draft = true;
+  await vi.advanceTimersByTimeAsync(PULL_REFRESH_MS);
+  expect(gh).toHaveBeenCalledTimes(2);
+  expect(heard).toHaveBeenCalledTimes(2);
+  expect(link).toHaveBeenCalledOnce();
+  expect(github.prState(pull)?.state).toBe("draft");
+
+  // A release only ever ends its own watch: called again after the same
+  // plugin watches anew, it leaves the new watch reading.
+  unlink();
+  release();
+  const again = github.watch(pull, heard);
+  release();
+  draft = false;
+  await vi.advanceTimersByTimeAsync(PULL_REFRESH_MS);
+  expect(gh).toHaveBeenCalledTimes(3);
+
+  // Released by everyone, it is not read again.
+  again();
+  await vi.advanceTimersByTimeAsync(PULL_SLOW_REFRESH_MS * 2);
+  expect(gh).toHaveBeenCalledTimes(3);
+  expect(issue).not.toHaveBeenCalled();
+});
+
+it("tells a plugin that watches anew from its callback once per change", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  let draft = false;
+  const gh = vi.fn(async () => ({
+    r0: rollup("OPEN", draft),
+  })) as unknown as GitHubCli & ReturnType<typeof vi.fn>;
+  const states = createPullStates(gh);
+  const github = gitHubPulls(states);
+  // A link keeps the pull request's watchers alive across the plugin's renewals.
+  const unlink = states.watch(pull, () => {});
+  let calls = 0;
+  let release = () => {};
+  const renew = () => {
+    calls += 1;
+    if (calls > 5) throw new Error("told again in the same pass");
+    release();
+    release = github.watch(pull, renew);
+  };
+  release = github.watch(pull, renew);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(calls).toBe(1);
+  draft = true;
+  await vi.advanceTimersByTimeAsync(PULL_REFRESH_MS);
+  expect(calls).toBe(2);
+  release();
+  unlink();
+});
+
+it("ends every plugin's watch when the GitHub plugin stops", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const gh = vi.fn(async () => ({
+    r0: rollup("OPEN"),
+  })) as unknown as GitHubCli & ReturnType<typeof vi.fn>;
+  const states = createPullStates(gh);
+  let stop = () => {};
+  const github = gitHubPulls(states, (end) => {
+    stop = end;
+  });
+  const release = github.watch(pull, () => {});
+  await vi.advanceTimersByTimeAsync(1);
+  expect(gh).toHaveBeenCalledOnce();
+
+  stop();
+  await vi.advanceTimersByTimeAsync(PULL_SLOW_REFRESH_MS * 2);
+  expect(gh).toHaveBeenCalledOnce();
+  // A watch asked for afterwards, and a late release, do nothing.
+  github.watch(second, () => {});
+  release();
+  await vi.advanceTimersByTimeAsync(PULL_SLOW_REFRESH_MS * 2);
+  expect(gh).toHaveBeenCalledOnce();
 });
 
 it("gives nothing for an issue the links hold, though its read is announced", async () => {
@@ -328,4 +443,18 @@ it("gives each plugin its own copy of the details' lists and objects", async () 
   expect(github.prState(pull, { details: true })).toEqual(expected);
   expect(gh).toHaveBeenCalledOnce();
   unwatch();
+});
+
+it("keeps a check named as a person's until every plugin that named it lets go", () => {
+  const manual = createManualChecks();
+  const states = createPullStates(undefined);
+  const github = gitHubPulls(states, undefined, manual);
+  const first = github.addManualChecks(["review-gate", "deploy-approval"]);
+  const second = github.addManualChecks(["review-gate"]);
+  first();
+  first();
+  expect(manual.has("deploy-approval")).toBe(false);
+  expect(manual.has("review-gate")).toBe(true);
+  second();
+  expect(manual.has("review-gate")).toBe(false);
 });

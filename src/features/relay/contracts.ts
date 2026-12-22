@@ -1,6 +1,6 @@
 import type { ForwardSnapshot } from "./forwarded-message";
 import type { VerifiedProfile } from "./verified-profile";
-import type { ReadFilter } from "./events";
+import type { ReadFilter, RelayEvent } from "./events";
 import type { CustomEmoji } from "./emoji";
 import type { ReadOptions } from "./reader";
 import type { Delivery } from "./outbox";
@@ -66,6 +66,10 @@ export type ChannelSummary = Readonly<{
   archived?: true;
   /** Signed metadata cleanup interval in seconds; absent means ongoing or unknown. */
   ttlSeconds?: number;
+  /** Relay-signed archive deadline in Unix seconds, as of its last metadata
+   * write (creation, lifetime change, unarchive). Activity since moves the
+   * real deadline later without republishing this. */
+  ttlDeadline?: number;
   /** Exact members from the relay-signed roster; absent means unknown. */
   members?: readonly string[];
   /** Members the signed roster marks as owners. Offers lifecycle actions;
@@ -77,6 +81,10 @@ export type ChannelSummary = Readonly<{
   creator?: string;
   /** Relay-written creation time in Unix seconds; compare channel age with this. */
   createdAt?: number;
+  /** NIP-MA: the key that signs this channel's member list in place of the
+   * relay, from its relay-written metadata. Set only when the relay supports
+   * NIP-MA. Membership changes here are requests the authority decides. */
+  membershipAuthority?: string;
   /** Other DM members from the authorized roster; empty for a self-DM. */
   participants?: readonly string[];
 }>;
@@ -119,6 +127,9 @@ export type Attachment = Readonly<{
 /** Signed URL binding a timecoded reply to one attachment in a media gallery. */
 export const MEDIA_TARGET_TAG = "buzz:media";
 export const INVOCATION_INTENT_TAG = "buzz:invocation-intent";
+/** Signed on a failed turn's reply: the model ID its provider said it does
+ * not have, so the agent's owner can pick another one from the reply. */
+export const MODEL_UNAVAILABLE_TAG = "buzz:model-unavailable";
 export const INVOCATION_INTENT_VERSION = 1;
 /** Relay-authored membership activity, not a membership grant or user message. */
 export type MembershipChange = Readonly<{
@@ -131,6 +142,8 @@ export type ChannelMessage = Readonly<{
   channelId: string;
   delivery?: Delivery | undefined;
   deliveryError?: string | undefined;
+  /** This send waits before publishing. Show delivery feedback on failure or uncertainty. */
+  deliveryNoticeOnError?: true | undefined;
   authorId: string;
   /** Actual signing key when relay attribution makes authorId a different identity. */
   signerId?: string | undefined;
@@ -164,11 +177,19 @@ export type ChannelMessage = Readonly<{
   /** Signed `thread-title` tag on a top-level message: the signer's claim
    * that it is only its thread's title. Display metadata, not authority. */
   threadTitle?: true;
+  /** The claim comes from a later edit signed by the original's key, so it
+   * covers whatever content the author keeps: a body of several lines still
+   * shows as one flattened title line. See NIP-TT "Claims in edits". */
+  threadTitleFromEdit?: true;
   /** Signed `buzz:request` tag: the agent's claim of the triggering message
    * this update belongs to, separate from its flattened reply link. */
   request?: string;
   /** Signed display metadata for an automatic execution-failure reply. */
   notice?: "execution-failure";
+  /** Signed `buzz:model-unavailable` tag: the author's claim that its turn
+   * failed because its provider does not have this model ID. Display only;
+   * the viewer's own agent record decides whether anything is offered. */
+  modelUnavailable?: string;
   /** Original kind 40008. Untrusted display metadata; content stays a raw patch. */
   diff?: Readonly<{
     filePath?: string | undefined;
@@ -202,12 +223,18 @@ export type ChannelMessage = Readonly<{
   mentions: readonly string[];
   /** Signed two-field mention tags bind display only; never notification recipients. */
   mentionReferences?: readonly string[];
+  /** Saved teams the message was written to, with the members tagged at send
+   * time that it also tags. Display only: the body names each member. */
+  teamMentions?: readonly import("./team-mentions").TeamMention[];
   /** Frozen display labels inside a forwarded copy; never notification intent. */
   mentionLabels?: readonly {
     id: string;
     names: readonly string[];
     /** Their verified username, which outranks a namesake's other names. */
     handle?: string | undefined;
+    /** Their names the relay verified, which may outrank a handle. Absent
+     * on a forwarded copy, whose names are the ones that bound. */
+    verified?: readonly string[] | undefined;
   }[];
   /** Authorized edit supplying current imeta; absent when sourced from the original. */
   attachmentSourceId?: string;
@@ -219,6 +246,8 @@ export type ChannelMessage = Readonly<{
   threadRootId?: string | undefined;
   /** Immediate signed reply target; separate from the canonical thread root. */
   replyParentId?: string | undefined;
+  /** A signed reply marked to appear in the channel timeline. */
+  channelBroadcast?: true;
   /** Exact signed media target for a timecoded reply. */
   mediaTargetUrl?: string | undefined;
   sentFromThread?:
@@ -425,6 +454,36 @@ export interface ChannelQueries {
     channelId: string,
     options?: ChannelReadOptions,
   ): Promise<boolean>;
+  /** NIP-MA: who signs this channel's roster, and whether that answer is
+   * final. `settled`: the signer the chain of signed lists reached, from
+   * which membership may be read. `transition`: the relay's metadata names
+   * another authority, or a read to catch up on a signed handoff or upgrade
+   * is owed or failed, so membership is unknown. `unknown`: no metadata yet.
+   * Off NIP-MA it is always the relay, settled. Local evidence; never reads. */
+  membership?(channelId: string):
+    | Readonly<{
+        signer: string;
+        status: "settled" | "transition" | "unknown";
+      }>
+    | undefined;
+  /** Applies signed channel metadata and rosters a read returned, as a scan
+   * does, so a decision then reads what discovery took. */
+  acceptDiscovery?(events: readonly RelayEvent[]): void;
+  /** The roster discovery holds for a channel: the newest it took, whoever
+   * signed it. What a decision reads after a response was applied. */
+  appliedRoster?(channelId: string): RelayEvent | undefined;
+  /** NIP-MA: a list an earlier step of its chain signed, which a newer list
+   * from another key replaced. It says who was listed then, not now. */
+  superseded?(event: RelayEvent): boolean;
+  /** NIP-MA: reads until each channel's `membership` is `settled`, or no
+   * further read moves it; check `membership` afterwards. Rejects when a read
+   * fails or is cancelled, which leaves the channel in transition. Resolves
+   * with, per channel a strong read covered, whether it succeeded: a read
+   * another caller started counts, and its failure is reported, not hidden. */
+  settleMembership?(
+    channelIds: readonly string[],
+    options?: ChannelReadOptions,
+  ): Promise<ReadonlyMap<string, "confirmed" | "failed">>;
   /** Lists a Solo chat this device is creating, as `pending`, until the
    * relay's signed metadata and roster for it arrive. It has no history to
    * read meanwhile. Local display and intent only; never saved. */
@@ -444,7 +503,14 @@ export interface ChannelQueries {
    * each channel's `activityKnown` report progress. Absent when the session
    * reads no activity. */
   demandActivity?(): () => void;
-  subscribeList(listener: () => void): () => void;
+  /** `traffic: false` skips the refreshes that move only what messages move,
+   * previews and activity times, for listeners that read neither. */
+  subscribeList(
+    listener: () => void,
+    options?: Readonly<{ traffic?: boolean }>,
+  ): () => void;
+  /** Recent successful history reads in this session, sampled at the next open. */
+  windowLatencyMs?(): number | undefined;
   window(channelId: string): ChannelWindow;
   subscribeWindow(channelId: string, listener: () => void): () => void;
   ensureList(): void;

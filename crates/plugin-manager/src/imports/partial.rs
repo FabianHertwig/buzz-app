@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-fn plain(directory: &Path, args: &[&str], input: &[u8]) -> String {
+pub(crate) fn plain(directory: &Path, args: &[&str], input: &[u8]) -> String {
     let mut child = Command::new("git")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -34,13 +34,13 @@ fn plain(directory: &Path, args: &[&str], input: &[u8]) -> String {
 }
 
 /// A bare repository that serves filtered fetches, like a Git host.
-struct Hosted {
+pub(crate) struct Hosted {
     dir: tempfile::TempDir,
-    heads: BTreeMap<String, String>,
+    pub(crate) heads: BTreeMap<String, String>,
     clock: u64,
 }
 impl Hosted {
-    fn new(format: &str) -> Self {
+    pub(crate) fn new(format: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         plain(
             dir.path(),
@@ -62,17 +62,17 @@ impl Hosted {
         hosted.configure("uploadpack.allowAnySHA1InWant", "true");
         hosted
     }
-    fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.dir.path().join("server.git")
     }
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("file://{}", self.path().display())
     }
     fn configure(&self, key: &str, value: &str) {
         plain(&self.path(), &["config", key, value], b"");
     }
     /// Commits `files` on `branch`, on top of the branch's last commit when it has one.
-    fn commit(&mut self, branch: &str, files: &[(String, String)]) -> String {
+    pub(crate) fn commit(&mut self, branch: &str, files: &[(String, String)]) -> String {
         self.clock += 60;
         let mut stream = format!(
             "commit refs/heads/{branch}\ncommitter Fixture <fixture@example.invalid> {} +0000\ndata 1\nc\n",
@@ -202,6 +202,70 @@ fn a_pin_must_be_reachable_from_the_named_reference() {
     assert!(read(&url, "side", None, Some(&side)).is_ok());
     let missing = read(&url, "gone", None, Some(&old)).err().unwrap();
     assert!(missing.contains("Could not read gone"), "{missing}");
+}
+
+#[test]
+fn a_followed_reference_installs_only_while_it_is_at_the_reviewed_commit() {
+    let mut hosted = Hosted::new("sha1");
+    let old = hosted.commit("main", &plugin_files("plugins/one", "example.one", "old"));
+    let url = hosted.url();
+    let follow = |commit: &str| {
+        prepare_local_required(
+            &url,
+            "main",
+            "plugins/one",
+            RequiredCommit::parse(commit).unwrap().verify_only(),
+        )
+    };
+    let home = tempfile::tempdir().unwrap();
+    let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+    let installed = |catalog: Catalog| {
+        let plugin = catalog
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.one")
+            .unwrap();
+        let Some(InstallSource::Git(saved)) = plugin.update_source else {
+            panic!("the Git source is saved");
+        };
+        (plugin.revision, saved.commit)
+    };
+
+    let followed = follow(&old).unwrap();
+    assert_eq!(followed.preview.commit.as_deref(), Some(old.as_str()));
+    let (first, saved) = installed(
+        followed
+            .install(&manager, &followed.preview.token, "plugins/one")
+            .unwrap(),
+    );
+    assert_eq!(saved, None);
+
+    // A review of the old commit outlives a move of the branch, but its install does not.
+    let reviewed = follow(&old).unwrap();
+    let pinned = prepare_local_git_at(&url, "main", "plugins/one", &old).unwrap();
+    let tip = hosted.commit("main", &plugin_files("plugins/one", "example.one", "new"));
+    let refused = reviewed
+        .install(&manager, &reviewed.preview.token, "plugins/one")
+        .err()
+        .unwrap();
+    assert!(
+        refused.contains(&format!("main moved to commit {tip} after the review")),
+        "{refused}"
+    );
+    assert_eq!(installed(manager.catalog().unwrap()), (first.clone(), None));
+    let refused = follow(&old).err().unwrap();
+    assert!(
+        refused.contains(&format!("main is at commit {tip}, not {old}")),
+        "{refused}"
+    );
+
+    // A pin may be behind the branch, and keeps its commit.
+    let (revision, saved) = installed(
+        pinned
+            .install(&manager, &pinned.preview.token, "plugins/one")
+            .unwrap(),
+    );
+    assert_eq!((revision, saved), (first, Some(old)));
 }
 
 #[test]

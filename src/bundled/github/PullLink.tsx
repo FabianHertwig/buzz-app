@@ -18,9 +18,15 @@ import {
   issueState,
   pullLinkIcon,
 } from "./pull-state-view";
+import { formatDiffLines, parsePullDiffLink } from "./pull-diff-link";
 import type { PullStates } from "./pull-states";
 import { parseGitHubReference } from "./references";
 import styles from "./GitHub.module.css";
+
+// A pull request's changes/files page is the same link to a reader, so it is
+// named as the pull request.
+const changesPage =
+  /^(https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/pull\/[^/?#]+)\/(?:changes|files)\/?(?=[?#]|$)/;
 
 /** A pull request or issue link in a message: the Links label with its state
  * as its icon, in place of the GitHub logo, and a pasted link named by its
@@ -38,7 +44,9 @@ export function PullLink({ url, states }: { url: string; states: PullStates }) {
   );
   const read = useSyncExternalStore(subscribe, () => states.get(identity));
   const state = typeof read === "object" ? read : undefined;
-  const reference = parseGitHubReference(url);
+  const diffLink = parsePullDiffLink(url);
+  const reference =
+    diffLink?.reference ?? parseGitHubReference(url.replace(changesPage, "$1"));
   const issue = reference?.kind === "issue";
   // The plain pull request or issue glyph until read, and when it can't be,
   // so the icon doesn't swap when the state arrives. An issue's shows why it
@@ -64,7 +72,11 @@ export function PullLink({ url, states }: { url: string; states: PullStates }) {
   const name =
     reference &&
     `${reference.repository.slice(reference.repository.indexOf("/") + 1)}${reference.label}`;
-  const label = name && state?.title ? `${name} · ${state.title}` : name;
+  const baseLabel = name && state?.title ? `${name} · ${state.title}` : name;
+  const label =
+    baseLabel && diffLink?.lines
+      ? `${baseLabel} · ${formatDiffLines(diffLink.lines)}`
+      : baseLabel;
   return (
     <LinkLabel
       href={url}

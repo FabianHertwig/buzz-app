@@ -3,6 +3,7 @@ import { cachedRoster } from "../../features/relay/testing";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import type { ComponentProps, ReactElement } from "react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { composerDOMFixture } from "../../features/messages/composer-testing";
 import { createNavigationController } from "../../features/navigation/controller";
@@ -135,10 +136,15 @@ function page(filter: ReadFilter, history: readonly RelayEvent[]) {
 }
 
 /** Channels with alpha's thread root beyond its head page, or, with
- * `root: false`, absent from its history. Alpha's older pages wait for
- * `release()`. A `cached` session has only alpha's saved head until
- * `connect()`. */
-async function channelsPage({ root = true, cached = false } = {}) {
+ * `root: false`, absent from its history. Alpha's older pages, and with
+ * `holdHead` its head too, wait for `release()`. A `cached` session has only
+ * alpha's saved head until `connect()`. */
+async function channelsPage({
+  root = true,
+  cached = false,
+  holdHead = false,
+  prepared = false,
+} = {}) {
   const { viewer, authority, reply, newer, channels } = fixture;
   const alpha = [...(root ? [fixture.root] : []), reply, ...newer];
   const held: ((error?: Error) => void)[] = [];
@@ -156,8 +162,7 @@ async function channelsPage({ root = true, cached = false } = {}) {
       // An older page's background aux read is served without waiting.
       if (
         channelId === "alpha" &&
-        window.until !== undefined &&
-        !window.include_aux
+        (window.until === undefined ? holdHead : !window.include_aux)
       )
         await new Promise<void>((resolve, reject) =>
           held.push((error) => (error ? reject(error) : resolve())),
@@ -168,6 +173,7 @@ async function channelsPage({ root = true, cached = false } = {}) {
   const outboxStorage = { load: () => [], save: () => {} };
   const owner = createRelaySession(transport, {
     outboxStorage,
+    prepared,
     ...(cached && {
       prepared: true,
       cachedOnly: true,
@@ -249,6 +255,7 @@ async function channelsPage({ root = true, cached = false } = {}) {
     const lifetime = new AbortController();
     const navigation: PageNavigation = {
       entryId,
+      openingId: entryId,
       target: to,
       signal: lifetime.signal,
       ...(traversal && { traversal: true as const }),
@@ -276,6 +283,7 @@ async function channelsPage({ root = true, cached = false } = {}) {
   let rerender: ((ui: ReactElement) => void) | undefined;
   return {
     session: owner.session,
+    navigator,
     held,
     /** A thread's channel link: its root in the channel, the thread closed. */
     rootInChannel: () =>
@@ -333,6 +341,39 @@ const latest = (channelId: string) => renders(channelId).at(-1);
 const timeline = (channelId: string) =>
   document.querySelector(`[data-channel-timeline="${channelId}"]`);
 
+it.each([undefined, 40, 120])(
+  "uses recent relay reads for cold channel feedback (%s ms)",
+  async (latency) => {
+    const h = await channelsPage({ holdHead: true, prepared: true });
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      if (latency !== undefined) {
+        // A click joins the sidebar hover's read near the end. Count the
+        // relay response once, even when the click itself waited only 5 ms.
+        h.session.channels.prepare?.("beta");
+        vi.advanceTimersByTime(latency - 5);
+        h.session.channels.ensure("beta");
+        vi.advanceTimersByTime(5);
+        await flush();
+      }
+      vi.useFakeTimers({
+        toFake: ["performance", "setTimeout", "clearTimeout"],
+      });
+      h.go(h.visit(h.target("alpha"), "visit"));
+      expect(h.held).toHaveLength(1);
+      if (latency === 40) {
+        act(() => vi.advanceTimersByTime(149));
+        expect(screen.queryByText(/Loading messages/)).toBeNull();
+        act(() => vi.advanceTimersByTime(1));
+      }
+      expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+    } finally {
+      vi.useRealTimers();
+      if (h.held.length) await h.release();
+    }
+  },
+);
+
 it("holds the list from the visit's start, then reveals the root beside the thread", async () => {
   const h = await channelsPage();
   const first = h.visit(h.inChannel(), "visit");
@@ -359,15 +400,43 @@ it("holds the list from the visit's start, then reveals the root beside the thre
   );
 });
 
-it("shows a thread's root in its channel with the thread closed, from the thread's channel link", async () => {
-  const h = await channelsPage();
-  const first = h.visit(h.rootInChannel(), "visit");
-  h.go(first);
+it("opens a reply's thread from its hint without waiting for the channel's head", async () => {
+  const h = await channelsPage({ holdHead: true });
+  h.go(
+    h.visit(
+      h.target("alpha", {
+        messageId: fixture.reply.id,
+        threadRootId: fixture.root.id,
+      }),
+      "visit",
+    ),
+  );
   await vi.waitFor(() => expect(h.held).toHaveLength(1));
   try {
+    expect(await screen.findByText("Thread reply")).toBeInTheDocument();
+    expect(h.session.channels.window("alpha").status).toBe("loading");
+  } finally {
+    await h.release();
+  }
+});
+
+it("shows a thread's root in its channel with the thread closed, from the thread's channel link", async () => {
+  const h = await channelsPage({ holdHead: true, prepared: true });
+  const first = h.visit(h.rootInChannel(), "visit");
+  vi.useFakeTimers({ toFake: ["performance"] });
+  try {
+    h.go(first);
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+    // A fast first response must not restart the quiet period while
+    // the same opening continues to seek the root on the next page.
+    vi.advanceTimersByTime(40);
+    await h.release();
+    expect(h.held).toHaveLength(1);
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
     expect(renders("alpha").every((body) => body.holding)).toBe(true);
     expect(timeline("alpha")).toBeNull();
   } finally {
+    vi.useRealTimers();
     await h.release();
   }
   // The timeline reveals the root as it does any exact message: the visit is
@@ -426,6 +495,15 @@ it("opens the timeline at its usual place when an older page fails", async () =>
   expect(timeline("alpha")).not.toBeNull();
 });
 
+it("announces an empty channel while the cached session connects", async () => {
+  const h = await channelsPage({ cached: true });
+  h.go(h.visit(h.target("beta"), "connecting"));
+  expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+  h.go(h.visit(h.target("alpha"), "saved"));
+  await vi.waitFor(() => expect(timeline("alpha")).not.toBeNull());
+  expect(screen.queryByText(/Loading messages/)).toBeNull();
+});
+
 it("shows a cached session's rows, then seeks beside them once it connects", async () => {
   const h = await channelsPage({ cached: true });
   const first = h.visit(h.inChannel(), "visit");
@@ -457,6 +535,31 @@ it("shows a cached session's rows, then seeks beside them once it connects", asy
   expect(timeline("alpha")).toBe(list);
 });
 
+it("keeps channel settings opened from cached content through live hydration", async () => {
+  const h = await channelsPage({ cached: true });
+  h.go(h.visit(h.target("alpha"), "visit"));
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole("button", { name: "Channel actions" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "View channel details" }),
+  );
+  expect(
+    screen.getByRole("complementary", { name: "Channel settings" }),
+  ).toBeVisible();
+  await h.connect();
+  expect(
+    screen.getByRole("complementary", { name: "Channel settings" }),
+  ).toBeVisible();
+  await user.click(
+    screen.getByRole("button", { name: "Close Channel settings tab" }),
+  );
+  expect(
+    screen.queryByRole("complementary", { name: "Channel settings" }),
+  ).not.toBeInTheDocument();
+});
+
 it("seeks nothing and holds nothing under Members", async () => {
   const h = await channelsPage();
   h.go(h.visit(h.inChannel({ panel: "members" }), "visit"));
@@ -465,6 +568,26 @@ it("seeks nothing and holds nothing under Members", async () => {
   expect(renders("alpha").some((body) => body.holding)).toBe(false);
   expect(latest("alpha")?.inlineTarget).toBeUndefined();
   expect(h.held).toHaveLength(0);
+});
+
+it("Members steps aside while a join dialog covers its visit, and returns after it", async () => {
+  const h = await channelsPage();
+  const members = h.target("alpha", { panel: "members" });
+  void h.navigator.open(members);
+  h.go(h.visit(members, h.navigator.snapshot().entry.id));
+  const name = { name: "Manage members" };
+  expect(await screen.findByRole("dialog", name)).toBeVisible();
+  act(() => {
+    void h.navigator.open({
+      ...members,
+      join: { viewer: fixture.viewer.pubkey, visit: "v1" },
+    });
+  });
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("dialog", name)).not.toBeInTheDocument(),
+  );
+  act(() => h.navigator.back());
+  expect(await screen.findByRole("dialog", name)).toBeVisible();
 });
 
 it("closing Members reveals the root again in the list already shown", async () => {

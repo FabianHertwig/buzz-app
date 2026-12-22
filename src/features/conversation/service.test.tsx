@@ -1,7 +1,9 @@
+import { SubtaskIcon } from "../../shared/design-system/icons";
 import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, it, vi } from "vitest";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "./service";
+import { resolveLink } from "./link-claims";
 import { SettingsCardsService } from "../settings/service";
 import { PanelsService } from "../panels/service";
 import { ChannelMembersDialog } from "../../bundled/channels/ChannelMembersDialog";
@@ -52,11 +54,17 @@ it("registers both surfaces under the injecting plugin scope, removes and replac
     apply(ctx) {
       const conversation = ctx.conversation;
       expect(conversation.messageOpenActions).toBe(true);
+      expect(conversation.messageActionPopovers).toBe(true);
+      expect(conversation.summaryAccessories).toBe(true);
+      expect(conversation.attachmentSizes).toBe(true);
+      expect(conversation.sendTools).toBe(true);
       expect(conversation.ui.MembersDialog).toBe(ChannelMembersDialog);
       expect(conversation.ui.GeneralAccess).toBe(ChannelGeneralAccess);
       expect(conversation.ui.DocumentEditor).toBe(DocumentEditor);
+      expect(conversation.ui.SubtaskIcon).toBe(SubtaskIcon);
       expect(conversation.ui.Composer).toBe(conversation.ui.Composer);
       expect(conversation.ui.Message).toBe(conversation.ui.Message);
+      expect(conversation.ui.Message.supportsActionHeaderRef).toBe(true);
       expect(conversation.ui.Thread).toBe(conversation.ui.Thread);
       expect(conversation.ui.Conversation).toBe(conversation.ui.Conversation);
       // Plugins get the host's own labels; their output is tested at the owner.
@@ -240,6 +248,34 @@ it("bundled Mentions registers only a chooser and removal leaves the host UI ava
   expect(h.service.ui.Composer).toBe(composer);
 });
 
+it("draws a plugin link with its plugin's renderer, not one a scope registered under that plugin's id", async () => {
+  const renderer = (id: string, order?: number) => ({
+    id,
+    title: id,
+    matches: () => true,
+    order,
+    component: Component,
+  });
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      if (ctx.pluginOwner?.id === "test.owner")
+        ctx.conversation.registerLink(renderer("own"));
+      else
+        ctx
+          .extend({ pluginOwner: { id: "test.owner", revision: "one" } })
+          .conversation.registerLink(renderer("claimed", -100));
+    },
+  });
+  const owner = { ...h.plugin.manifest, id: "test.owner" };
+  h.runtime.reconcile([h.plugin, { ...h.plugin, manifest: owner }]);
+  await vi.waitFor(() => expect(h.service.links.snapshot()).toHaveLength(2));
+  const link = "buzz://plugin?id=test.owner&page=home";
+  expect(resolveLink(link, h.service.links.snapshot())?.key).toBe(
+    "test.owner/own",
+  );
+});
+
 it("bundled Links registers, withdraws, and restores a fresh renderer", async () => {
   const h = harness(links);
   h.runtime.reconcile([h.plugin]);
@@ -260,6 +296,14 @@ it("accepts a boolean ownsSurface on a message renderer and rejects anything els
     inject: ["conversation"],
     apply(ctx) {
       const base = { title: "Card", matches: () => true, component: Component };
+      for (const minimized of [null, { badge: 1 }, { title: "Card" }])
+        expect(() =>
+          ctx.conversation.registerMessage({
+            ...base,
+            id: "bad",
+            minimized,
+          } as never),
+        ).toThrow("minimized");
       for (const ownsSurface of ["true", 1, null, {}])
         expect(() =>
           ctx.conversation.registerMessage({
@@ -293,6 +337,99 @@ it("accepts a boolean ownsSurface on a message renderer and rejects anything els
       ["owned", true],
     ]),
   );
+});
+
+it("rejects a message action whose pressed state is not a function", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = {
+        id: "save",
+        title: "Save",
+        matches: () => true,
+        component: Component,
+      };
+      for (const pressed of [true, "yes", {}, null])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            pressed,
+          } as never),
+        ).toThrow("matcher");
+      ctx.conversation.registerMessageAction({ ...base, pressed: () => false });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
+  );
+});
+
+it("accepts a tool placed beside Send and rejects any other placement", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = { id: "count", title: "Word count", component: Component };
+      for (const placement of ["header", "", 1])
+        expect(() =>
+          ctx.conversation.registerTool({ ...base, placement } as never),
+        ).toThrow("Invalid tool placement");
+      ctx.conversation.registerTool({ ...base, placement: "send" });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
+  );
+  expect(h.service.tools.snapshot().map((tool) => tool.placement)).toEqual([
+    "send",
+  ]);
+});
+
+it("rejects a message action popover without a title and component, or off a menu action, and keeps an accepted one as registered", async () => {
+  const popover = { title: "Other language", component: Component };
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      const base = {
+        id: "translate",
+        title: "Translate",
+        placement: "menu" as const,
+        matches: () => true,
+        component: Component,
+      };
+      for (const popover of [
+        null,
+        { title: "Other language" },
+        { title: " ", component: Component },
+        { component: Component },
+      ])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            popover,
+          } as never),
+        ).toThrow("popover");
+      for (const placement of ["toolbar", "open", undefined])
+        expect(() =>
+          ctx.conversation.registerMessageAction({
+            ...base,
+            placement,
+            popover: { title: "Other language", component: Component },
+          } as never),
+        ).toThrow("popover");
+      ctx.conversation.registerMessageAction({ ...base, popover });
+      popover.title = "";
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.runtime.snapshot()[h.plugin.manifest.id]?.status).toBe("active"),
+  );
+  expect(h.service.actions.snapshot()[0]?.popover).toEqual({
+    title: "Other language",
+    component: Component,
+  });
 });
 
 it("rejects a link renderer order that is neither a number nor a function", async () => {
@@ -440,6 +577,110 @@ it("registers a send gate with only an id and hold, and withdraws it with its pl
   h.runtime.reconcile([]);
   await vi.waitFor(() =>
     expect(h.service.sendGates.snapshot()).toHaveLength(0),
+  );
+});
+
+it("registers a details policy and withdraws it with its plugin", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      expect(() =>
+        ctx.conversation.registerDetailsPolicy({
+          id: "solo",
+          title: "Solo",
+        } as never),
+      ).toThrow("id, title and opensByDefault");
+      expect(() =>
+        ctx.conversation.registerDetailsPolicy({
+          id: "Bad id",
+          title: "Solo",
+          opensByDefault: () => true,
+        }),
+      ).toThrow("id, title and opensByDefault");
+      ctx.conversation.registerDetailsPolicy({
+        id: "solo",
+        title: "Solo",
+        opensByDefault: () => true,
+      });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.service.detailsPolicies.snapshot()).toHaveLength(1),
+  );
+  h.runtime.reconcile([]);
+  await vi.waitFor(() =>
+    expect(h.service.detailsPolicies.snapshot()).toHaveLength(0),
+  );
+});
+
+it("withdraws minimization and thread broadcast policies with their plugin", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      expect(ctx.conversation.minimizedMessages).toBe(true);
+      for (const invalid of [
+        { id: undefined },
+        { subscribe: null },
+        { keepExpanded: true },
+      ])
+        expect(() =>
+          ctx.conversation.registerMinimizationPolicy?.({
+            id: "invalid",
+            keepExpanded: () => false,
+            subscribe: () => () => {},
+            ...invalid,
+          } as never),
+        ).toThrow("minimization");
+      ctx.conversation.registerMinimizationPolicy?.({
+        id: "mentions",
+        keepExpanded: ({ message, viewer }) =>
+          !!viewer && message.mentions.includes(viewer),
+        subscribe: () => () => {},
+      });
+      ctx.conversation.registerThreadBroadcastPolicy?.({
+        id: "private-replies",
+        hide: ({ hasOtherHuman }) => !hasOtherHuman,
+        subscribe: () => () => {},
+      });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(1),
+  );
+  expect(h.service.minimizationPolicies.snapshot()).toHaveLength(1);
+  h.runtime.reconcile([]);
+  await vi.waitFor(() =>
+    expect(h.service.threadBroadcastPolicies.snapshot()).toHaveLength(0),
+  );
+  expect(h.service.minimizationPolicies.snapshot()).toHaveLength(0);
+});
+
+it("registers a composer default and withdraws it with its plugin", async () => {
+  const h = harness({
+    inject: ["conversation"],
+    apply(ctx) {
+      expect(() =>
+        ctx.conversation.registerComposerDefault({
+          id: "owner",
+          recipient: () => undefined,
+        } as never),
+      ).toThrow("id, recipient and subscribe");
+      ctx.conversation.registerComposerDefault({
+        id: "owner",
+        recipient: () => "a".repeat(64),
+        subscribe: () => () => {},
+      });
+    },
+  });
+  h.runtime.reconcile([h.plugin]);
+  await vi.waitFor(() =>
+    expect(h.service.composerDefaults.snapshot()).toHaveLength(1),
+  );
+  h.runtime.reconcile([]);
+  await vi.waitFor(() =>
+    expect(h.service.composerDefaults.snapshot()).toHaveLength(0),
   );
 });
 
@@ -606,7 +847,7 @@ it("makes a supplement only through registerCompletionSupplement", async () => {
 });
 it.each([
   [emoji, ["typeahead"]],
-  [mentions, ["typeahead", "folders", "skills"]],
+  [mentions, ["typeahead", "quiet", "folders", "skills"]],
 ])(
   "bundled plugin registers its own completion providers",
   async (module, ids) => {
@@ -621,52 +862,62 @@ it.each([
   },
 );
 
-it("owns accessories through disable, replacement and failed activation", async () => {
-  const h = harness({
-    inject: ["conversation"],
-    apply(ctx) {
-      ctx.conversation.registerAccessory({
-        id: "status",
-        title: "Status",
-        placement: "message",
-        component: Component,
-      });
-    },
-  });
-  h.runtime.reconcile([h.plugin]);
-  await vi.waitFor(() =>
-    expect(h.service.accessories.snapshot()).toHaveLength(1),
-  );
-  const first = h.service.accessories.snapshot()[0];
-  h.runtime.reconcile([]);
-  await vi.waitFor(() =>
-    expect(h.service.accessories.snapshot()).toHaveLength(0),
-  );
-  h.runtime.reconcile([h.plugin]);
-  await vi.waitFor(() =>
-    expect(h.service.accessories.snapshot()).toHaveLength(1),
-  );
-  expect(h.service.accessories.snapshot()[0]).not.toBe(first);
-  const broken = harness({
-    inject: ["conversation"],
-    apply(ctx) {
-      ctx.conversation.registerAccessory({
-        id: "status",
-        title: "Status",
-        placement: "message",
-        component: Component,
-      });
-      throw new Error("failed after registration");
-    },
-  });
-  broken.runtime.reconcile([broken.plugin]);
-  await vi.waitFor(() =>
-    expect(broken.runtime.snapshot()[broken.plugin.manifest.id]?.status).toBe(
-      "failed",
-    ),
-  );
-  expect(broken.service.accessories.snapshot()).toHaveLength(0);
-});
+it.each(["accessories", "gutterMarks"] as const)(
+  "owns %s through disable, replacement and failed activation",
+  async (registry) => {
+    const register = (ctx: Context) => {
+      if (registry === "gutterMarks") {
+        ctx.conversation.registerGutterMark?.({
+          id: "review",
+          title: "Review",
+          matches: () => true,
+          badge: Component,
+          open: () => false,
+        });
+      } else
+        ctx.conversation.registerAccessory({
+          id: "status",
+          title: "Status",
+          placement: "summary",
+          component: Component,
+        });
+    };
+    const h = harness({
+      inject: ["conversation"],
+      apply(ctx) {
+        register(ctx);
+      },
+    });
+    h.runtime.reconcile([h.plugin]);
+    await vi.waitFor(() =>
+      expect(h.service[registry].snapshot()).toHaveLength(1),
+    );
+    const first = h.service[registry].snapshot()[0];
+    h.runtime.reconcile([]);
+    await vi.waitFor(() =>
+      expect(h.service[registry].snapshot()).toHaveLength(0),
+    );
+    h.runtime.reconcile([h.plugin]);
+    await vi.waitFor(() =>
+      expect(h.service[registry].snapshot()).toHaveLength(1),
+    );
+    expect(h.service[registry].snapshot()[0]).not.toBe(first);
+    const broken = harness({
+      inject: ["conversation"],
+      apply(ctx) {
+        register(ctx);
+        throw new Error("failed after registration");
+      },
+    });
+    broken.runtime.reconcile([broken.plugin]);
+    await vi.waitFor(() =>
+      expect(broken.runtime.snapshot()[broken.plugin.manifest.id]?.status).toBe(
+        "failed",
+      ),
+    );
+    expect(broken.service[registry].snapshot()).toHaveLength(0);
+  },
+);
 
 it("retires plugin chat menu contributions when their plugin is disabled", async () => {
   const h = harness({

@@ -18,6 +18,7 @@ const variants = [
     first: (keys) => keys.first,
     second: (keys) => keys.second,
     value: "@Honey say hello to @Honey ",
+    whole: 0,
   },
   {
     title: "a label with a space",
@@ -25,6 +26,8 @@ const variants = [
     first: (keys) => keys.second,
     second: (keys) => keys.first,
     value: "@Honey say hello to @Mary Jane ",
+    // The first mention is an agent, which a whole-draft selection leaves out.
+    whole: "@Honey ".length,
   },
 ];
 
@@ -125,7 +128,7 @@ for (const variant of variants) {
     await input.press(`${word}+Shift+ArrowLeft`);
     await expect.poll(selection).toEqual([lastWord, end, "backward"]);
     await input.press("Shift+Home");
-    await expect.poll(selection).toEqual([0, end, "backward"]);
+    await expect.poll(selection).toEqual([variant.whole, end, "backward"]);
     await caret(4);
     await input.press("Shift+End");
     await expect.poll(selection).toEqual([4, end, "forward"]);
@@ -198,6 +201,70 @@ for (const variant of variants) {
     }
   });
 }
+
+// The drag and the range it leaves are the browser's, so only a real one shows
+// that the agent drops out on release and that a delete then keeps it.
+test("a drag over the whole draft leaves out the agent it starts with once released", async ({
+  page,
+}) => {
+  const { input, selection, caret, end } = await compose(page, variants[1]);
+  await caret(end);
+  const line = await input.locator("p").boundingBox();
+  const y = line.y + line.height / 2;
+  await page.mouse.move(line.x + line.width - 4, y);
+  await page.mouse.down();
+  await page.mouse.move(line.x + 1, y, { steps: 8 });
+  await expect.poll(selection).toEqual([0, end, "backward"]);
+  await page.mouse.up();
+  await expect.poll(selection).toEqual([variants[1].whole, end, "backward"]);
+  await input.press("Backspace");
+  await expect(input).toHaveJSProperty("value", "@Honey ");
+  await input.press("ControlOrMeta+z");
+  await expect(input).toHaveJSProperty("value", variants[1].value);
+});
+
+// Browsers have no caret position between a line break and an uneditable
+// node. Without the editor's separator, the caret before a mention that starts
+// a line sits on the line above in WebKit and after the mention in Chromium.
+test("the caret moves, types and deletes before a mention that starts a line", async ({
+  page,
+}) => {
+  await page.goto("/tests/fixtures/mentions.html");
+  await page.evaluate(() => window.mentionFixture.releaseProfiles());
+  const key = await page.evaluate(() => window.mentionFixture.first);
+  const input = page.getByRole("textbox", { name: "Message #General" });
+  await input.click();
+  await page.keyboard.type("line one");
+  await page.keyboard.press("Shift+Enter");
+  await page
+    .getByRole("button", { name: "Mention a member", exact: true })
+    .click();
+  await page
+    .getByRole("button")
+    .and(page.locator(`[data-mention-choice="${key}"]`))
+    .click();
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  await expect(input).toHaveJSProperty("value", "line one\n@Honey ");
+
+  const caret = (offset) =>
+    input.evaluate((el, at) => el.setSelectionRange(at, at), offset);
+  await caret(8);
+  await input.press("ArrowRight");
+  await expect(input).toHaveJSProperty("selectionStart", 9);
+  await input.press("ArrowLeft");
+  await expect(input).toHaveJSProperty("selectionStart", 8);
+
+  await caret(15);
+  await input.press("ArrowLeft");
+  await expect(input).toHaveJSProperty("selectionStart", 9);
+  await page.keyboard.type("X");
+  await expect(input).toHaveJSProperty("value", "line one\nX@Honey ");
+  await input.press("Backspace");
+  await expect(input).toHaveJSProperty("value", "line one\n@Honey ");
+  await expect(input).toHaveJSProperty("selectionStart", 9);
+  await input.press("Backspace");
+  await expect(input).toHaveJSProperty("value", "line one@Honey ");
+});
 
 // Only browser paint can prove nested fills remain visible on the real composer.
 // WebKit paints list markers and their indent apart from the selected text.
@@ -433,4 +500,43 @@ test("selection remains visible on outgoing bubbles and their neutral content", 
       expect(wcagRatio(colors.text, colors.fill)).toBeGreaterThanOrEqual(4.5);
     }
   }
+});
+
+// The editor drives drag selection itself, which turns off the browser's own
+// scrolling while a drag holds past the edge of a long draft.
+test("dragging past a long draft's edge scrolls it and extends the selection", async ({
+  page,
+}) => {
+  await page.goto("/tests/fixtures/link-messages.html");
+  const input = page.getByRole("textbox", {
+    name: "Message #design",
+    exact: true,
+  });
+  await input.fill(
+    Array.from({ length: 40 }, (_, line) => `line ${line}`).join("\n"),
+  );
+  await input.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  const box = await input.boundingBox();
+  await page.mouse.move(box.x + 4, box.y + 8);
+  await page.mouse.down();
+  // Just past the edge it creeps, so the lines on the way pass on screen.
+  await page.mouse.move(box.x + 40, box.y + box.height + 3, { steps: 8 });
+  const crept = await input.evaluate(async (el) => {
+    for (let frame = 0; frame < 30; frame++)
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    return el.scrollTop;
+  });
+  expect(crept).toBeGreaterThan(0);
+  expect(crept).toBeLessThan(60);
+  await page.mouse.move(box.x + 40, box.y + box.height + 20, { steps: 4 });
+  const end = await input.evaluate((el) => el.value.length);
+  await expect.poll(() => input.evaluate((el) => el.selectionEnd)).toBe(end);
+  await page.mouse.move(box.x + 40, box.y - 20, { steps: 8 });
+  await expect.poll(() => input.evaluate((el) => el.scrollTop)).toBe(0);
+  await page.mouse.up();
+  await expect
+    .poll(() => input.evaluate((el) => el.selectionEnd))
+    .toBeLessThan(20);
 });

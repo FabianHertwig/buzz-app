@@ -20,6 +20,7 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     left.channelId === right.channelId &&
     left.delivery === right.delivery &&
     left.deliveryError === right.deliveryError &&
+    left.deliveryNoticeOnError === right.deliveryNoticeOnError &&
     left.authorId === right.authorId &&
     left.signerId === right.signerId &&
     left.workflowOwnerId === right.workflowOwnerId &&
@@ -34,6 +35,7 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     left.relayedFrom?.verified === right.relayedFrom?.verified &&
     left.relayedFrom?.notice === right.relayedFrom?.notice &&
     left.threadTitle === right.threadTitle &&
+    left.threadTitleFromEdit === right.threadTitleFromEdit &&
     left.request === right.request &&
     left.messageData === right.messageData &&
     !!left.diff === !!right.diff &&
@@ -50,6 +52,11 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     sameArray(left.attachmentSeams, right.attachmentSeams) &&
     sameArray(left.mentions, right.mentions) &&
     sameArray(left.mentionReferences ?? [], right.mentionReferences ?? []) &&
+    sameArray(
+      left.teamMentions ?? [],
+      right.teamMentions ?? [],
+      (a, b) => a.name === b.name && sameArray(a.members, b.members),
+    ) &&
     sameArray(
       left.attachments,
       right.attachments,
@@ -88,6 +95,7 @@ function sameRow(left: ChannelMessage, right: ChannelMessage) {
     ) &&
     left.threadRootId === right.threadRootId &&
     left.replyParentId === right.replyParentId &&
+    left.channelBroadcast === right.channelBroadcast &&
     left.mediaTargetUrl === right.mediaTargetUrl &&
     left.sentFromThread?.rootId === right.sentFromThread?.rootId &&
     left.sentFromThread?.excerpt === right.sentFromThread?.excerpt &&

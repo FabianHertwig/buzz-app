@@ -6,10 +6,15 @@ import { repositoriesContext } from "../../features/communities/repositories";
 // Claude answers with the in-process Buzz tools.
 import { isTauri } from "@tauri-apps/api/core";
 import { type ComponentType, createElement } from "react";
-import { pubkeyOf } from "../../features/agents/membership";
-import { ownerReads, readyOwnerReads } from "../../features/agents/reads";
+import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import { withProviderWords } from "../../features/agents/failure-words";
 import { PROTECTED_NEEDS, refusedByBuzz } from "./auth";
+import {
+  type ClaudeTurnRecovery,
+  classifyClaudeTurnError,
+  formatClaudeTurnError,
+} from "./turn-errors";
 import type { PluginModule } from "../../plugins/api";
 import { ClaudeLogoIcon } from "../../shared/design-system/icons";
 import { claudeRun, TYPE_ID } from "./run";
@@ -225,7 +230,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     undefined,
     undefined,
     (agent, signal, channelId) =>
-      readyOwnerReads(
+      readyAgentReads(
         agents.relay(agent.key),
         agent,
         signal,
@@ -262,9 +267,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
   };
   // One spare session waits for whichever running agent needs it next.
   if (spawn) {
+    // Another plugin's process at the limit may stop an idle conversation's.
+    host.onProcessLimit?.(() => runtime.room());
     const unsubscribe = agents.subscribe(sync);
     const unsubscribeDefaults = providerDefaults.subscribe(sync);
-    const unsubscribeAuth = setup.auth.subscribe(() => runtime.restart());
+    const unsubscribeAuth = setup.onCredentials(() => runtime.restart());
     sync();
     const timer = setInterval(
       () => void setup.update(needed ?? false),
@@ -288,12 +295,36 @@ export const apply: PluginModule["apply"] = (ctx) => {
     void ctx.navigation.open({ version: 1, kind: "settings", ...destination });
   // Failed turns' reports link to the same place, then quote Claude. Buzz's
   // own refusal to start Claude isn't Claude's words, and the link says it.
+  // The plugin explains them itself, asking authentication only how its
+  // credentials are recovered, and each time: the answer changes with setup.
   runtime.explain = (error) => {
-    const explained = setup.auth.explainTurn(error, settingsLink);
+    // A `ClaudeAuth` without `turnRecovery` that signs in interactively
+    // (`signIn`) recovers by signing in again. Any other keeps its own
+    // explanation (`explainTurn`): Buzz can't guess how its credentials are
+    // recovered.
+    const auth: {
+      turnRecovery?: ClaudeTurnRecovery;
+      signIn?: unknown;
+      explainTurn(error: string, settings: string): string;
+    } = setup.auth;
+    const recovery =
+      auth.turnRecovery ??
+      (auth.signIn ? ({ mode: "interactive" } as const) : undefined);
+    if (recovery)
+      return formatClaudeTurnError(error, {
+        settings: settingsLink,
+        recovery,
+        refusedByBuzz,
+      });
+    const explained = auth.explainTurn(error, settingsLink);
     return explained === error || refusedByBuzz(error)
       ? explained
       : withProviderWords(explained, "Claude", error);
   };
+  // Whatever the setup, Claude's own words or Buzz's refusal to start it say
+  // when it was signed out.
+  runtime.signedOut = (error) =>
+    refusedByBuzz(error) || classifyClaudeTurnError(error) !== "unknown";
   const {
     Create,
     CreateAction,
@@ -522,6 +553,46 @@ export const apply: PluginModule["apply"] = (ctx) => {
         ]);
         return { servers, changed };
       },
+    },
+    // Turns that failed signed out are offered once Claude can sign in
+    // again: a sign-in in Buzz finished, a key was saved, or the person's
+    // own setup has a new sign-in, as a fix in the Claude CLI makes. That is
+    // asked when Buzz is focused again, as a fix made elsewhere returns there.
+    // Only agents that run here: a target signs in on its own.
+    credentialsRenewed: (listener) => {
+      const renew = () =>
+        listener((key: AgentKey) => !agents.executionBinding(key));
+      // Builds may replace authentication without these: then only a
+      // sign-in in Buzz renews.
+      const auth: Pick<typeof setup.auth, "subscribe"> & {
+        login?(): Promise<string | undefined>;
+        onSaved?(listener: () => void): () => void;
+      } = setup.auth;
+      const offSignedIn = setup.onSignedIn(renew);
+      const offSaved = auth.onSaved?.call(auth, renew) ?? (() => {});
+      const { login } = auth;
+      if (!login)
+        return () => {
+          offSignedIn();
+          offSaved();
+        };
+      // The sign-in Claude last told; null until it answers, whose first
+      // answer is no news. One it can't give keeps the last.
+      const ask = () => login.call(auth).catch(() => null);
+      let known = ask();
+      const poll = () => {
+        known = Promise.all([known, ask()]).then(([was, now]) => {
+          if (now === null) return was;
+          if (was !== null && now !== undefined && now !== was) renew();
+          return now;
+        });
+      };
+      globalThis.addEventListener?.("focus", poll);
+      return () => {
+        offSignedIn();
+        offSaved();
+        globalThis.removeEventListener?.("focus", poll);
+      };
     },
     ...claudeRun(runtime, async (signal, agent) => {
       // A remote target runs Recommended on its own default.

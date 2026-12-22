@@ -1,3 +1,4 @@
+import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
 import { eventDto } from "../../src/features/relay/events";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
@@ -68,6 +69,9 @@ const memberMessageProbe = new URLSearchParams(location.search).has(
 // With existing-dm, the viewer already has the DM with Mic, so Message opens
 // it; without, Message drafts one and the DM appears only once opened.
 const existingDmProbe = new URLSearchParams(location.search).has("existing-dm");
+// With archived, the relay's archive snapshot lists Mic; archived=replaced
+// also names Pinky as Mic's replacement.
+const archiveProbe = new URLSearchParams(location.search).get("archived");
 let dmOpened = existingDmProbe;
 const dmOpens: string[][] = [];
 const dmEvents = () => [
@@ -93,6 +97,24 @@ const reply = message(viewer, "one", "Thread @Pinky", 12, [
   ["e", root.id, "", "reply"],
   ["p", pinky.pubkey],
 ]);
+const extraChannels = new URLSearchParams(location.search).has("long-channels")
+  ? Array.from({ length: 48 }, (_, index) => {
+      const id = `extra-${index}`;
+      const name = `Shared channel ${index}`;
+      return {
+        members: roster(authority, id, [viewer.pubkey]),
+        metadata: signed(authority, {
+          kind: 39000,
+          content: JSON.stringify({ name }),
+          tags: [
+            ["d", id],
+            ["name", name],
+            ["t", "stream"],
+          ],
+        }),
+      };
+    })
+  : [];
 const picture = "https://images.test/avatar.png";
 const pinkyPicture = "https://images.test/pinky-animated.gif";
 const pictureFixture = "/tests/fixtures/design-system/assets/avatar.png";
@@ -176,6 +198,7 @@ function session() {
           }
         : {}),
       relayAuthor: authority.pubkey,
+      ...(archiveProbe === null ? {} : { archiveAuthority: authority.pubkey }),
       subscribe(callbacks) {
         callbacks.state({ status: "connected", routes: [] });
         return {
@@ -255,6 +278,7 @@ function session() {
                 pinky.pubkey,
               ]),
               roster(authority, "two", [viewer.pubkey]),
+              ...extraChannels.map((channel) => channel.members),
               ...(existingDmProbe
                 ? dmEvents().filter((event) => event.kind === 39002)
                 : []),
@@ -280,6 +304,7 @@ function session() {
                   ["t", "stream"],
                 ],
               }),
+              ...extraChannels.map((channel) => channel.metadata),
               ...(existingDmProbe
                 ? dmEvents().filter((event) => event.kind === 39000)
                 : []),
@@ -287,12 +312,17 @@ function session() {
           if (
             filter.kinds?.includes(30315) &&
             filter.authors?.includes(viewer.pubkey) &&
-            new URLSearchParams(location.search).has("long-status")
+            (new URLSearchParams(location.search).has("long-status") ||
+              new URLSearchParams(location.search).has("short-status"))
           )
             return [
               signed(viewer, {
                 kind: 30315,
-                content: "Working EST hours until Oct 23",
+                content: new URLSearchParams(location.search).has(
+                  "short-status",
+                )
+                  ? "In a meeting"
+                  : "Working EST hours until Oct 23",
                 tags: [
                   ["d", "general"],
                   ["emoji", "🇺🇸"],
@@ -312,6 +342,21 @@ function session() {
                   }),
                 ]
               : [];
+          if (filter.kinds?.includes(13535))
+            return archiveProbe === null
+              ? []
+              : [
+                  signed(authority, {
+                    kind: 13535,
+                    content: "",
+                    tags: [
+                      ["-"],
+                      archiveProbe === "replaced"
+                        ? ["p", mic.pubkey, pinky.pubkey]
+                        : ["p", mic.pubkey],
+                    ],
+                  }),
+                ];
           if (filter.kinds?.includes(0)) {
             report.profileReads.push([...(filter.authors ?? [])]);
             if (
@@ -555,6 +600,7 @@ Object.assign(window, {
   },
 });
 function Fixture() {
+  useKeyboardFocusVisibility();
   const [dark, setDark] = useState(false);
   return (
     <>

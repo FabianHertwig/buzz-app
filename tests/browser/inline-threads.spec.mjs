@@ -1,3 +1,4 @@
+import { heldAnimations, trackAnimations } from "./animations.mjs";
 import { test, expect } from "./fixture.mjs";
 import { hoverMessage } from "./message-actions.mjs";
 import { anchor, clickRow, expectAnchor, open, settle } from "./timeline.mjs";
@@ -59,6 +60,14 @@ const showMore = (scope, text) =>
     .getByRole("button", { name: "Show more", exact: true });
 const close = (scope) =>
   scope.getByRole("button", { name: "Close", exact: true }).first();
+/** How many script animations moved a sheet, open or closed. */
+const sheetMotions = (page) =>
+  page.evaluate(
+    () =>
+      window.scriptAnimations.filter((animation) =>
+        animation.effect?.target?.matches("[data-details-sheet-surface]"),
+      ).length,
+  );
 /** In a thread, Show more expands the details in place: no sheet or dialog
  * opens over the view, so its reply box stays in reach, and Show less folds
  * them back. `dialogs` counts the dialogs the view itself is drawn in. */
@@ -192,10 +201,53 @@ test.describe("Inline", () => {
     ).toBeVisible();
     await expect(sheet(page)).toHaveCount(0);
     // Opening another thread replaces the inline one; Escape closes it.
-    await clickRow(page, viewThread(page, roots(app)[1]));
+    const second = roots(app)[1];
+    await clickRow(page, viewThread(page, second));
     await expect(sheet(page).getByText("Unread reply 1")).toBeVisible();
+    await expect(reply(sheet(page))).toBeFocused();
+    await page.keyboard.type("Draft before closing");
     await page.keyboard.press("Escape");
     await expect(sheet(page)).toHaveCount(0);
+    await clickRow(page, viewThread(page, second));
+    await expect(reply(sheet(page))).toBeFocused();
+    await expect(reply(sheet(page))).toHaveText("Draft before closing");
+    await page.keyboard.press("End");
+    await page.keyboard.type(" and after reopening");
+    await expect(reply(sheet(page))).toHaveText(
+      "Draft before closing and after reopening",
+    );
+  });
+
+  test("a closed sheet lets go of its motion, also when closed mid-entrance", async ({
+    page,
+    app,
+  }) => {
+    await trackAnimations(page);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await open(page, app);
+    const [first, second] = roots(app);
+    // The entrance finishes before the sheet closes.
+    await clickRow(page, viewThread(page, first));
+    await expect(sheet(page).getByText("Unread reply 0")).toBeVisible();
+    await close(sheet(page)).click();
+    await expect(sheet(page)).toHaveCount(0);
+    // The sheet closes while its entrance still runs: hold it at its start.
+    await page.evaluate(() => {
+      const animate = Element.prototype.animate;
+      Element.prototype.animate = function (...options) {
+        const animation = animate.apply(this, options);
+        if (this.matches("[data-details-sheet-surface]")) {
+          animation.pause();
+          Element.prototype.animate = animate;
+        }
+        return animation;
+      };
+    });
+    await clickRow(page, viewThread(page, second));
+    await close(sheet(page)).click();
+    await expect(sheet(page)).toHaveCount(0);
+    expect(await sheetMotions(page)).toBe(2);
+    expect(await heldAnimations(page)).toBe(0);
   });
 
   test("the conversation's jump control hides under the sheet, not the sheet's own", async ({
@@ -229,8 +281,60 @@ test.describe("Inline", () => {
     const [root] = roots(app);
     await clickRow(page, viewThread(page, root));
     await expect(sheet(page)).toBeVisible();
-    details(app, "Nested findings", root);
-    await expandsInPlace(page, sheet(page), "Nested findings", 1);
+    const findings = details(app, "Nested findings", root);
+    const following = app.append(
+      "primary",
+      "alpha",
+      "Reply below findings",
+      true,
+      false,
+      root.id,
+    );
+    const findingsRow = sheet(page).locator(
+      `[data-message-id="${findings.id}"]`,
+    );
+    const followingRow = sheet(page).locator(
+      `[data-message-id="${following.id}"]`,
+    );
+    await expect(followingRow).toBeVisible();
+    const whole = () =>
+      findingsRow
+        .getByText(filler.trim())
+        .evaluate(
+          (element) => element.scrollHeight <= element.clientHeight + 1,
+        );
+    const rowGap = () =>
+      sheet(page).evaluate(
+        (scope, [firstId, secondId]) => {
+          const first = scope.querySelector(`[data-message-id="${firstId}"]`);
+          const second = scope.querySelector(`[data-message-id="${secondId}"]`);
+          if (!first || !second) return Number.NEGATIVE_INFINITY;
+          return (
+            second.getBoundingClientRect().top -
+            first.getBoundingClientRect().bottom
+          );
+        },
+        [findings.id, following.id],
+      );
+    await expect.poll(whole).toBe(false);
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
+    await findingsRow
+      .getByRole("button", { name: "Show more", exact: true })
+      .click();
+    const less = findingsRow.getByRole("button", {
+      name: "Show less",
+      exact: true,
+    });
+    await expect(less).toHaveAttribute("aria-expanded", "true");
+    await expect.poll(whole).toBe(true);
+    await expect(detailsSheet(page)).toHaveCount(0);
+    await expect(page.getByRole("dialog")).toHaveCount(1);
+    // Expanding inside a content-sized inline sheet must reposition following
+    // rows immediately without overlapping them or looping ResizeObserver.
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
+    await less.click();
+    await expect.poll(whole).toBe(false);
+    await expect.poll(rowGap).toBeGreaterThanOrEqual(-1);
     await expect(reply(sheet(page))).toBeVisible();
     // Opening long details at the latest reply keeps their start in view,
     // rather than following the latest reply past it.
@@ -249,6 +353,11 @@ test.describe("Inline", () => {
     await page.mouse.move(0, 0);
     await showMore(sheet(page), "Long findings").click();
     await expect(sheet(page).getByText("Long findings")).toBeInViewport();
+    expect(
+      app.report.errors.filter((message) =>
+        /ResizeObserver loop/i.test(message),
+      ),
+    ).toEqual([]);
     await page.goBack();
     await expect(sheet(page)).toHaveCount(0);
   });
@@ -257,6 +366,7 @@ test.describe("Inline", () => {
     page,
     app,
   }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await open(page, app);
     const [, long] = roots(app);
     for (let index = 0; index < 30; index++) app.reply(long.id, false, false);
@@ -346,6 +456,21 @@ test.describe("Inline", () => {
         expect(Math.abs(frame.composerTop - before.y)).toBeLessThan(1);
     await close(sheet(page)).click();
     await expect(sheet(page)).toHaveCount(0);
+  });
+
+  test("a long thread never squeezes the sheet's reply box", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const [, long] = roots(app);
+    for (let index = 0; index < 40; index++) app.reply(long.id, false, false);
+    await clickRow(page, viewThread(page, long));
+    await expect(reply(sheet(page))).toBeFocused();
+    await expect(reply(sheet(page))).toBeInViewport({ ratio: 1 });
+    await expect(
+      sheet(page).getByRole("button", { name: "Send message" }),
+    ).toBeInViewport({ ratio: 1 });
   });
 
   test("details in the channel expand in place under its composer", async ({

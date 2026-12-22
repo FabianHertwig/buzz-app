@@ -18,9 +18,11 @@ import {
   signed,
   type Key,
 } from "../relay/testing";
+import { issuedContribution } from "../../plugins/provenance";
 import { MessageRow } from "./MessageRow";
 
 const url = "https://example.test/a";
+const plugin = "buzz://plugin?id=test&page=home";
 const content = `See ${url} and ${url}`;
 const sessions: ReturnType<typeof createRelaySession>[] = [];
 afterEach(() => {
@@ -60,6 +62,8 @@ const previewRegistry = [
     },
   },
 ];
+// The card's plugin registered it, so it may draw `buzz://plugin?id=test` links.
+for (const entry of previewRegistry) issuedContribution(entry);
 const linkPreviews = {
   snapshot: () => previewRegistry as never,
   subscribe: () => () => {},
@@ -353,6 +357,17 @@ it("rewrites from the current text when a dismissal follows an edit", async () =
     expect(h.published).toHaveLength(2);
   });
   expect(edited(h.published[1])).toBe(`See <${url}> and ${url} again`);
+  // Once an edit leaves no links, a card's old dismiss changes nothing.
+  await waitFor(() => expect(faces.at(-1)?.dismiss).toBeDefined());
+  const last = faces.at(-1);
+  await act(async () => {
+    h.owner.session.messages.edit(h.original.id, "No links", h.original.id);
+  });
+  await waitFor(() => expect(h.published).toHaveLength(3));
+  await act(async () => {
+    await expect(last?.dismiss?.()).rejects.toThrow();
+  });
+  expect(h.published).toHaveLength(3);
 });
 
 it("rejects a dismissal that starts while another is still being sent", async () => {
@@ -459,6 +474,12 @@ it.each([
     `||${url}|| ${url}`,
     `||${url}|| <${url}>`,
   ],
+  ["finds a bare plugin link", `Open ${plugin}`, `Open <${plugin}>`],
+  [
+    "finds a labeled plugin link",
+    `Open [the app](${plugin})`,
+    `Open [the app](<${plugin}>)`,
+  ],
   [
     "counts it among the message's links past a chat link",
     `${chat}\n\nSee ${url}`,
@@ -477,10 +498,12 @@ it.each([
   },
 );
 
-it("offers no dismissal on a card for a labeled link", async () => {
+it("keeps a labeled link's label when its card is dismissed", async () => {
   const h = await fixture("viewer", "none", 1, `See [docs](${url})`);
-  await h.settled();
-  await waitFor(() => expect(cards.length).toBeGreaterThan(0));
-  expect(cards.every((card) => card.dismiss === undefined)).toBe(true);
-  expect(face(url)?.dismiss).toBeUndefined();
+  await waitFor(() => expect(cards.at(-1)?.dismiss).toBeDefined());
+  await act(async () => {
+    await cards.at(-1)?.dismiss?.();
+  });
+  await waitFor(() => expect(h.published).toHaveLength(1));
+  expect(edited(h.published[0])).toBe(`See [docs](<${url}>)`);
 });

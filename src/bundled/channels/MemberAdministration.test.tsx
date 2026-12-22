@@ -73,13 +73,15 @@ async function setup(
     | "public"
     | "solo"
     | "view-only-solo"
-    | "dm" = "private",
+    | "dm"
+    | "huddle" = "private",
   targetPicture?: string,
   targetProfiled = true,
+  libraryAgent = false,
 ) {
   const solo = visibility === "solo" || visibility === "view-only-solo";
   const visibilityFlag =
-    visibility === "solo" || visibility === "dm"
+    visibility === "solo" || visibility === "dm" || visibility === "huddle"
       ? "private"
       : visibility === "view-only-solo"
         ? "public"
@@ -139,7 +141,12 @@ async function setup(
         [visibilityFlag],
         ...(solo ? [["t", "buzz.solo"]] : []),
         ...(visibility === "view-only-solo" ? [["join_role", "guest"]] : []),
-        ["name", "Design"],
+        ...(visibility === "huddle"
+          ? [
+              ["name", `huddle-${id.slice(0, 8)}`],
+              ["ttl", "3600"],
+            ]
+          : [["name", "Design"]]),
       ],
     }),
     signed(relay, {
@@ -197,12 +204,18 @@ async function setup(
     (url: string, size?: "small") =>
       `https://media.example/${size ?? "original"}?url=${encodeURIComponent(url)}`,
   );
+  const library = {
+    definitions: [],
+    identities: libraryAgent ? [{ pubkey: target.pubkey, name: "Morgan" }] : [],
+  };
+  const readAgentLibrary = vi.fn(async () => library);
   const sessionOwner = createRelaySession(
     {
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
       media,
       query,
+      ...(libraryAgent ? { readAgentLibrary } : {}),
       ...(supported
         ? {
             memberAdministration: {
@@ -279,10 +292,11 @@ async function setup(
   await user.click(screen.getByRole("button", { name: "Access" }));
   if (roleRead || initialReads)
     await screen.findByRole("status", { name: "Loading members" });
-  else
-    await screen.findByText(
-      targetRole === "absent" || !targetProfiled ? "Carl (you)" : "Morgan",
-    );
+  else {
+    await screen.findByText("Carl (you)");
+    if (targetAgent && targetRole !== "absent" && targetProfiled)
+      await user.click(await screen.findByRole("tab", { name: /^Agents ·/ }));
+  }
   if (!initialReads)
     await vi.waitFor(() =>
       expect(session.memberAdministration.snapshot(id).status).toBe(
@@ -295,6 +309,7 @@ async function setup(
     publish,
     write,
     query,
+    readAgentLibrary,
     onOpenLink,
     onOpenMessage,
     openMessage,
@@ -384,6 +399,8 @@ it.each([
   ["admin", "guest", false],
   ["admin", "member", false],
   ["admin", "admin", false],
+  ["owner", "writer", true],
+  ["admin", "writer", true],
 ] as const)(
   "lets an %s add someone directly as %s from the split menu (Agent: %s)",
   async (actor, role, agent) => {
@@ -399,7 +416,9 @@ it.each([
             ? "View only Read messages and threads."
             : role === "member"
               ? "Participate Send messages, reply, and react."
-              : "Admin Manage this channel and its members.",
+              : role === "writer"
+                ? "Post only Send messages, reply, and react. Can't read the channel."
+                : "Admin Manage this channel and its members.",
       }),
     );
     const dialog = await screen.findByRole("dialog", { name: "Add member?" });
@@ -411,7 +430,9 @@ it.each([
           ? "Add with view-only access"
           : role === "member"
             ? "Add to participate"
-            : "Add as admin",
+            : role === "writer"
+              ? "Add with post-only access"
+              : "Add as admin",
     });
     await vi.waitFor(() => expect(add).toHaveFocus());
     await t.user.click(add);
@@ -426,6 +447,10 @@ it.each([
       ["p", t.target.pubkey],
       ["role", role],
     ]);
+    if (agent)
+      await t.user.click(
+        await screen.findByRole("tab", { name: "Agents · 1" }),
+      );
     await vi.waitFor(() => {
       const row = required(screen.getByText("Morgan").closest("li"));
       expect(
@@ -437,9 +462,43 @@ it.each([
         ).not.toBeInTheDocument();
       else
         expect(row).toHaveTextContent(
-          role === "guest" ? "Viewing only" : "Admin",
+          role === "guest"
+            ? "Viewing only"
+            : role === "writer"
+              ? "Posting only"
+              : "Admin",
         );
     });
+  },
+);
+
+it.each([
+  ["an agent in an open channel", true, "public"],
+  ["a person in a private channel", false, "private"],
+] as const)(
+  "leaves post only out of the split menu for %s",
+  async (_, agent, visibility) => {
+    const t = await setup(
+      "owner",
+      "absent",
+      true,
+      undefined,
+      agent,
+      undefined,
+      false,
+      true,
+      undefined,
+      undefined,
+      visibility,
+    );
+    await t.user.type(screen.getByRole("searchbox"), "Morgan");
+    await t.user.click(
+      await screen.findByRole("button", { name: /^Add Morgan .* as$/ }),
+    );
+    await screen.findByRole("menuitem", { name: /^View only/ });
+    expect(
+      screen.queryByRole("menuitem", { name: /^Post only/ }),
+    ).not.toBeInTheDocument();
   },
 );
 
@@ -555,14 +614,16 @@ it.each([
     const row = screen.getByRole("button", {
       name: /^Open profile for Morgan/,
     });
-    expect(row.closest("section")).toHaveAttribute("aria-label", expected);
+    expect(row.closest("section")).toHaveAccessibleName(
+      agent ? "Agents · 1" : expected,
+    );
     expect(memberOrder()).toEqual(
-      agent ? ["Carl", "Owner", "Morgan"] : ["Carl", "Morgan", "Owner"],
+      agent ? ["Morgan"] : ["Carl", "Morgan", "Owner"],
     );
     await t.user.type(screen.getByRole("searchbox"), "Morgan");
     expect(memberOrder()).toEqual(["Morgan"]);
     expect(
-      screen.getByRole("heading", { name: `${expected} · 1` }),
+      screen.getByRole(agent ? "tab" : "heading", { name: `${expected} · 1` }),
     ).toBeVisible();
     expect(t.publish).not.toHaveBeenCalled();
   },
@@ -584,7 +645,9 @@ it("updates an agent's role label after refresh while keeping it under Agents", 
       ).toHaveAccessibleName(new RegExp(`, ${role}$`)),
     );
     const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
-    expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
+    expect(
+      screen.getByRole("tabpanel", { name: "Agents · 1" }),
+    ).toContainElement(row);
     const labels = within(required(row.closest("li")));
     if (role === "member") {
       expect(labels.queryByText("Admin")).not.toBeInTheDocument();
@@ -1114,9 +1177,9 @@ it.each(["agents", "filtered"] as const)(
         screen.queryByRole("button", { name: "Actions for Morgan" }),
       ).not.toBeInTheDocument(),
     );
-    // The agent was the last row, alone in Agents; People's last row precedes it.
+    // Emptying Agents selects People; focus stays on a surviving dialog control.
     expect(
-      list === "agents" ? actionsFor("Owner") : screen.getByRole("searchbox"),
+      list === "agents" ? actionsFor("Carl") : screen.getByRole("searchbox"),
     ).toHaveFocus();
   },
 );
@@ -1282,6 +1345,41 @@ it("confirms removal and removes only the confirmed roster entry", async () => {
   ).not.toBeInTheDocument();
   expect(t.session.channels.get?.(id)?.members).not.toContain(t.target.pubkey);
 });
+it.each([
+  ["an admin of a private channel", "admin", "private", true],
+  ["the owner of an open channel", "owner", "public", false],
+  ["a member of a private channel", "member", "private", false],
+  ["the owner of a Huddle room", "owner", "huddle", false],
+  ["an admin of a private channel, for a person", "admin", "private", false],
+] as const)(
+  "offers posting only to %s: %s",
+  async (name, actor, visibility, offered) => {
+    const t = await setup(
+      actor,
+      "member",
+      true,
+      undefined,
+      !name.endsWith("for a person"),
+      undefined,
+      false,
+      true,
+      undefined,
+      undefined,
+      visibility,
+    );
+    const row = required(screen.getByText("Morgan").closest("li"));
+    const actions = within(row).queryByRole("button", {
+      name: "Actions for Morgan",
+    });
+    if (actions) {
+      await t.user.click(actions);
+      await screen.findByRole("menu");
+    }
+    expect(
+      screen.queryByRole("menuitemradio", { name: "Posting only" }) !== null,
+    ).toBe(offered);
+  },
+);
 it.each(["member", "guest"])(
   "keeps the %s member directory usable without admin controls",
   async (actor) => {
@@ -1293,7 +1391,7 @@ it.each(["member", "guest"])(
     );
   },
 );
-it.each(["member", "bot", "admin", "guest"] as const)(
+it.each(["member", "bot", "admin", "guest", "writer"] as const)(
   "labels only exceptions in the %s row while retaining its checked role-menu choice",
   async (role) => {
     const t = await setup("owner", role, true, undefined, role === "bot");
@@ -1303,7 +1401,9 @@ it.each(["member", "bot", "admin", "guest"] as const)(
         ? "Participating"
         : role === "guest"
           ? "Viewing only"
-          : "Admin";
+          : role === "writer"
+            ? "Posting only"
+            : "Admin";
     const actions = within(row).getByRole("button", {
       name: "Actions for Morgan",
     });
@@ -1321,7 +1421,13 @@ it.each(["member", "bot", "admin", "guest"] as const)(
     await screen.findByRole("menuitem", { name: "Remove from channel" });
     expect(
       screen.getAllByRole("menuitemradio").map((item) => item.textContent),
-    ).toEqual(["Admin", "Participating", "Viewing only"]);
+    ).toEqual([
+      "Admin",
+      "Participating",
+      "Viewing only",
+      // Writer is offered only to agents (the bot row); a person who has it still sees it checked.
+      ...(role === "writer" || role === "bot" ? ["Posting only"] : []),
+    ]);
     expect(
       screen.getByRole("menuitemradio", { name: caption }),
     ).toHaveAttribute("aria-checked", "true");
@@ -1377,7 +1483,9 @@ it.each([false, true])(
     const t = await setup("owner", "bot", true, undefined, agent);
     const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
     if (agent) {
-      expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
+      expect(
+        screen.getByRole("tabpanel", { name: "Agents · 1" }),
+      ).toContainElement(row);
       expect(
         within(required(row.closest("li"))).queryByText("bot"),
       ).not.toBeInTheDocument();
@@ -1464,7 +1572,9 @@ it.each(["owner"])(
     expect(
       within(required(row.closest("li"))).queryByText(role),
     ).not.toBeInTheDocument();
-    expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
+    expect(
+      screen.getByRole("tabpanel", { name: "Agents · 1" }),
+    ).toContainElement(row);
     expect(row).toHaveAccessibleName(new RegExp(`, ${role}$`));
     expect(t.publish).not.toHaveBeenCalled();
   },
@@ -2129,6 +2239,8 @@ it.each([
       (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
     ).toEqual(offered ? ["View profile", "Send message"] : ["View profile"]);
     await t.user.keyboard("{Escape}");
+    if (agent)
+      await t.user.click(screen.getByRole("tab", { name: "People · 2" }));
     await t.user.click(
       screen.getByRole("button", { name: /^Actions for Carl$/ }),
     );
@@ -2350,116 +2462,111 @@ it("shows action feedback above the member list so a long roster cannot hide it"
   expect(t.publish).not.toHaveBeenCalled();
 });
 
-it("filters by present groups and resets to All on any search input", async () => {
+it("shows member type tabs with counts and retains the selected group while searching", async () => {
   const t = await setup("admin", "member", true, undefined, true);
-  const list = screen.getByRole("region", { name: "Member list" });
-  const filter = () => screen.getByRole("button", { name: /^Filter members:/ });
-  expect(filter()).toHaveAccessibleName("Filter members: All");
-  await t.user.click(filter());
-  await screen.findByRole("menuitemradio", { name: /^All/ });
+  await t.user.click(screen.getByRole("tab", { name: "People · 2" }));
+  const list = memberData();
+  const tabs = screen.getByRole("tablist", { name: "Member type" });
   expect(
-    screen.getAllByRole("menuitemradio").map((item) => item.textContent),
-  ).toEqual([
-    "All · 3",
-    "People · 2",
-    "Agents · 1",
-    "Any access · 3",
-    "Owner · 1",
-    "Admin · 1",
-    "Participating · 1",
-  ]);
-  expect(
-    screen.getByRole("menuitemradio", { name: "All · 3" }),
-  ).toHaveAttribute("aria-checked", "true");
-  await t.user.click(screen.getByRole("menuitemradio", { name: "Agents · 1" }));
-  expect(within(list).getByText("Morgan")).toBeVisible();
-  expect(within(list).queryByText("Carl (you)")).not.toBeInTheDocument();
-  expect(within(list).queryByText("Owner")).not.toBeInTheDocument();
-  expect(filter()).toHaveAccessibleName("Filter members: Agents");
-  // Whitespace still starts search mode, even though matching trims it.
-  await t.user.type(screen.getByRole("searchbox"), " ");
-  expect(
-    screen.queryByRole("button", { name: /^Filter members:/ }),
-  ).not.toBeInTheDocument();
-  expect(within(list).getByText("Carl (you)")).toBeVisible();
-  await t.user.clear(screen.getByRole("searchbox"));
-  expect(filter()).toHaveAccessibleName("Filter members: All");
-  await t.user.click(filter());
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "Agents · 1" }),
+    within(tabs)
+      .getAllByRole("tab")
+      .map((tab) => tab.textContent),
+  ).toEqual(["People · 2", "Agents · 1"]);
+  expect(screen.getByRole("tab", { name: "People · 2" })).toHaveAttribute(
+    "aria-selected",
+    "true",
   );
-  await t.user.type(screen.getByRole("searchbox"), "Carl");
+  expect(within(list).getByText("Carl (you)")).toBeVisible();
+  expect(within(list).queryByText("Morgan")).toBeNull();
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
+  expect(screen.getByRole("tabpanel", { name: "Agents · 1" })).toContainElement(
+    within(list).getByText("Morgan"),
+  );
+  expect(within(list).queryByText("Carl (you)")).toBeNull();
+  expect(
+    within(list).queryByRole("button", { name: /^Open profile for Owner/ }),
+  ).not.toBeInTheDocument();
+  const search = screen.getByRole("searchbox");
+  // Whitespace still starts search mode, even though matching trims it.
+  await t.user.type(search, " ");
   expect(
     screen.queryByRole("button", { name: /^Filter members:/ }),
   ).not.toBeInTheDocument();
-  expect(within(list).getByText("Carl (you)")).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await t.user.type(search, "Carl");
+  expect(screen.getByRole("tab", { name: "Agents · 0" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tab", { name: "People · 1" })).toBeVisible();
+  expect(
+    screen.getByRole("tabpanel", { name: "Agents · 0" }),
+  ).toHaveTextContent("No members match your search.");
+  expect(
+    within(screen.getByRole("tabpanel", { name: "Agents · 0" })).queryByRole(
+      "list",
+    ),
+  ).not.toBeInTheDocument();
+  await t.user.click(screen.getByRole("tab", { name: "People · 1" }));
+  const carl = within(list).getByText("Carl (you)");
+  expect(carl).toBeVisible();
   expect(within(list).queryByText("Morgan")).not.toBeInTheDocument();
   await t.user.clear(screen.getByRole("searchbox"));
-  expect(within(list).getByText("Carl (you)")).toBeVisible();
-  expect(within(list).getByText("Morgan")).toBeVisible();
-  expect(
-    within(list).getByRole("button", { name: /^Open profile for Owner/ }),
-  ).toBeVisible();
+  expect(screen.getByRole("tab", { name: "People · 2" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   expect(t.publish).not.toHaveBeenCalled();
 });
 
-it("hides the identity filter when everyone is a person, including owners", async () => {
+it("keeps a heading without tabs when everyone is a person, including owners", async () => {
   await setup("owner", "owner");
   expect(
     screen.queryByRole("button", { name: /^Filter members:/ }),
   ).not.toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "People · 3" })).toBeVisible();
+  expect(screen.queryByRole("tablist", { name: "Member type" })).toBeNull();
 });
 
-it("filters by access and combines with the identity filter", async () => {
+it("filters access within the selected member tab and resets access on search", async () => {
   const t = await setup("admin", "guest", true, undefined, true);
-  const list = screen.getByRole("region", { name: "Member list" });
+  await t.user.click(screen.getByRole("tab", { name: "People · 2" }));
   const filter = () => screen.getByRole("button", { name: /^Filter members:/ });
   await t.user.click(filter());
   await screen.findByRole("menuitemradio", { name: "Any access · 3" });
   expect(
-    screen.getByRole("menuitemradio", { name: "Any access · 3" }),
-  ).toHaveAttribute("aria-checked", "true");
+    screen.getAllByRole("menuitemradio").map((item) => item.textContent),
+  ).toEqual(["Any access · 3", "Owner · 1", "Admin · 1", "Viewing only · 1"]);
+  expect(screen.queryByRole("group", { name: "People and agents" })).toBeNull();
   await t.user.click(
     screen.getByRole("menuitemradio", { name: "Viewing only · 1" }),
   );
   expect(filter()).toHaveAccessibleName("Filter members: Viewing only");
-  expect(within(list).getByText("Morgan")).toBeVisible();
-  expect(within(list).queryByText("Carl (you)")).not.toBeInTheDocument();
-  expect(
-    within(list).queryByRole("button", { name: /^Open profile for Owner/ }),
-  ).not.toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: "Agents · 1" })).toBeVisible();
-  expect(
-    screen.queryByRole("heading", { name: /^People/ }),
-  ).not.toBeInTheDocument();
-  await t.user.click(filter());
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "People · 2" }),
+  expect(screen.getByRole("tab", { name: "People · 0" })).toHaveAttribute(
+    "aria-selected",
+    "true",
   );
-  expect(filter()).toHaveAccessibleName("Filter members: People, Viewing only");
-  expect(within(list).queryByText("Morgan")).not.toBeInTheDocument();
-  expect(screen.getByText("No members match this filter.")).toBeVisible();
-  await t.user.click(filter());
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "Admin · 1" }),
+  expect(screen.getByRole("tabpanel")).toHaveTextContent(
+    "No members match this filter.",
   );
-  expect(filter()).toHaveAccessibleName("Filter members: People, Admin");
-  expect(within(list).getByText("Carl (you)")).toBeVisible();
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
+  const activePanel = screen.getByRole("tabpanel", { name: "Agents · 1" });
+  expect(within(activePanel).getByText("Morgan")).toBeVisible();
+  expect(screen.queryByText("Carl (you)")).not.toBeInTheDocument();
   expect(
-    within(list).queryByRole("button", { name: /^Open profile for Owner/ }),
+    screen.queryByRole("button", { name: /^Open profile for Owner/ }),
   ).not.toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: "People · 1" })).toBeVisible();
   await t.user.type(screen.getByRole("searchbox"), "M");
-  expect(
-    screen.queryByRole("button", { name: /^Filter members:/ }),
-  ).not.toBeInTheDocument();
-  expect(within(list).getByText("Morgan")).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   await t.user.clear(screen.getByRole("searchbox"));
   expect(filter()).toHaveAccessibleName("Filter members: All");
-  expect(
-    within(list).getByRole("button", { name: /^Open profile for Owner/ }),
-  ).toBeVisible();
+  expect(screen.getByRole("tabpanel")).toHaveTextContent("Morgan");
   expect(t.publish).not.toHaveBeenCalled();
 });
 
@@ -2501,12 +2608,9 @@ it("drops an access filter whose members are gone and keeps it through refresh",
   ).toEqual(["Any access · 3", "Owner · 1", "Admin · 2"]);
 });
 
-it("keeps agent owners in the Agents filter", async () => {
+it("keeps agent owners in the Agents tab", async () => {
   const t = await setup("owner", "owner", true, undefined, true);
-  await t.user.click(screen.getByRole("button", { name: /^Filter members:/ }));
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "Agents · 1" }),
-  );
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
   expect(
     screen.getByRole("button", { name: /^Open profile for Morgan/ }),
   ).toBeVisible();
@@ -2515,25 +2619,99 @@ it("keeps agent owners in the Agents filter", async () => {
   ).not.toBeInTheDocument();
 });
 
-it("preserves the identity filter through role changes and resets on reopen", async () => {
-  const t = await setup("admin", "member", true, undefined, true);
-  const filter = () => screen.getByRole("button", { name: /^Filter members:/ });
-  await t.user.click(filter());
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "Agents · 1" }),
+it("preserves the selected agent tab while a role retry reloads the existing library", async () => {
+  const t = await setup(
+    "admin",
+    "member",
+    true,
+    undefined,
+    false,
+    undefined,
+    false,
+    true,
+    undefined,
+    undefined,
+    "private",
+    undefined,
+    true,
+    true,
   );
+  await t.user.click(await screen.findByRole("tab", { name: "Agents · 1" }));
+  await vi.waitFor(() =>
+    expect(memberData()).toHaveAttribute("data-refreshing", "false"),
+  );
+  const query = required(t.query.getMockImplementation());
+  t.query.mockImplementation(async (filters) => {
+    if (filters.some((filter) => filter.kinds?.includes(39001)))
+      throw new Error("Role read failed");
+    return query(filters);
+  });
+  await act(async () => {
+    await t.session.memberAdministration.refresh(id);
+  });
+  await screen.findByText("Role read failed");
+  t.query.mockImplementation(query);
+  const delayedLibrary = deferred();
+  const library = await t.readAgentLibrary();
+  t.readAgentLibrary.mockImplementation(async () => {
+    await delayedLibrary.promise;
+    return library;
+  });
+  try {
+    await t.user.click(
+      screen.getByRole("button", { name: "Retry member data" }),
+    );
+    await vi.waitFor(() =>
+      expect(t.session.memberAdministration.snapshot(id).status).toBe("ready"),
+    );
+    expect(memberData()).toHaveAttribute("data-refreshing", "true");
+  } finally {
+    await act(async () => delayedLibrary.resolve());
+  }
+  await vi.waitFor(() =>
+    expect(memberData()).toHaveAttribute("data-refreshing", "false"),
+  );
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tabpanel")).toHaveTextContent("Morgan");
+});
+
+it("focuses the surviving group heading when a focused person leaves a one-group roster", async () => {
+  const t = await setup();
+  const actions = screen.getByRole("button", { name: "Actions for Morgan" });
+  actions.focus();
+  expect(actions).toHaveFocus();
+  t.confirm(undefined);
+  await act(async () => {
+    await t.session.memberAdministration.refresh(id);
+  });
+  expect(
+    screen.queryByRole("button", { name: "Actions for Morgan" }),
+  ).toBeNull();
+  expect(screen.getByRole("heading", { name: "People · 2" })).toHaveFocus();
+});
+
+it("preserves the member tab through role changes and selects People on reopen", async () => {
+  const t = await setup("admin", "member", true, undefined, true);
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
   t.confirm("admin");
   await act(async () => {
     await t.session.memberAdministration.refresh(id);
   });
-  expect(filter()).toHaveAccessibleName("Filter members: Agents");
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   expect(
     screen.getByRole("button", { name: /Open profile for Morgan/ }),
   ).toHaveAccessibleName(/, admin$/);
   await t.user.click(screen.getByRole("button", { name: "Close" }));
   await t.user.click(screen.getByRole("button", { name: "Access" }));
-  await screen.findByText("Morgan");
-  expect(filter()).toHaveAccessibleName("Filter members: All");
+  expect(
+    await screen.findByRole("tab", { name: "People · 2" }),
+  ).toHaveAttribute("aria-selected", "true");
 });
 
 it.each(["bot", "member"])(
@@ -2552,7 +2730,7 @@ it.each(["bot", "member"])(
       "own",
     );
     await screen.findByRole("button", {
-      name: "Open owner profile: Carl (you)",
+      name: "Your agent, open owner profile: Carl (you)",
     });
     await t.user.click(
       screen.getByRole("button", { name: /^Actions for Morgan$/ }),
@@ -2650,7 +2828,9 @@ it.each(["owner", "admin"])(
       screen.queryByText("Member change confirmed."),
     ).not.toBeInTheDocument();
     const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
-    expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
+    expect(
+      screen.getByRole("tabpanel", { name: "Agents · 1" }),
+    ).toContainElement(row);
     expect(row).toHaveAccessibleName(/, admin$/);
     expect(t.publish).toHaveBeenCalledOnce();
   },

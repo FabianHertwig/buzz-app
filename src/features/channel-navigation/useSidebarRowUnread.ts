@@ -10,10 +10,23 @@ export function useSidebarRowUnread(unread: UnreadCapability, ids: string) {
       })),
     [ids],
   );
+  // One store change can notify every target at once; each notice would make
+  // React reread all of them. Notices within a task count as one.
   const subscribe = useCallback(
     (listener: () => void) => {
-      const stops = targets.map((target) => unread.subscribe(target, listener));
+      let queued = false;
+      let live = true;
+      const notify = () => {
+        if (queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          if (live) listener();
+        });
+      };
+      const stops = targets.map((target) => unread.subscribe(target, notify));
       return () => {
+        live = false;
         for (const stop of stops) stop();
       };
     },

@@ -44,6 +44,9 @@ type Reading = {
   /** The newest row catch-up may read through, when it is not the bottom
    * row (a channel's newest top-level post). Defaults to the bottom row. */
   catchUpMessageId?: string | undefined;
+  /** The latest message, when the list shows it from its start if it is too
+   * tall to fit: filling most of the view then catches up as the bottom does. */
+  startMessageId?: string | undefined;
   /** The thread this list shows: its bottom catches up that thread, and its
    * DM reads stop before unread messages it does not show. */
   rootId?: string | undefined;
@@ -78,6 +81,7 @@ export function useReading({
   channelId,
   latestMessageId,
   catchUpMessageId,
+  startMessageId,
   rootId,
   scroller,
   settled,
@@ -91,6 +95,7 @@ export function useReading({
   // already remeasures in the next frame, so it must not restart observation.
   const latestId = useEffectEvent(() => latestMessageId);
   const catchUpId = useEffectEvent(() => catchUpMessageId ?? latestMessageId);
+  const startId = useEffectEvent(() => startMessageId);
   // A ref, not an effect event: unread attention asks whether a row is shown
   // while it renders.
   const trailingEdge = useRef(trailing);
@@ -115,10 +120,13 @@ export function useReading({
     let visited = false;
     // Whether the visit's last completed measurement showed any row.
     let showing = false;
+    // The start message this visit caught up to, or is still saving.
+    let startRead: { id: string; saving: boolean } | undefined;
     function depart() {
       if (visited) session.unread.leave(visit);
       visit = {};
       visited = showing = false;
+      startRead = undefined;
     }
     // A thread shown in its pane is presented for the whole visit, whatever
     // its rows measure: a thread marked unread then stays so until departure.
@@ -206,6 +214,8 @@ export function useReading({
         !covered(bounds, covers) &&
         row.dataset.membershipRow === undefined &&
         row.dataset.huddleRow === undefined &&
+        // A held root keeps its box but is out of sight.
+        !row.closest("[data-held-root]") &&
         bounds.height > 0 &&
         bounds.width > 0 &&
         bounds.top >= Math.max(viewport.top, 0) - 1 &&
@@ -336,6 +346,37 @@ export function useReading({
         ? latest
         : undefined;
     }
+    /** The start message, while it is too tall to fit and fills most of the
+     * view. */
+    function fillingId() {
+      const id = startId();
+      const row =
+        id &&
+        element.querySelector<HTMLElement>(
+          `[data-message-id="${CSS.escape(id)}"]`,
+        );
+      if (!row) return;
+      const viewport = element.getBoundingClientRect();
+      const bounds = row.getBoundingClientRect();
+      const top = Math.max(viewport.top, 0);
+      const bottom = Math.min(shownBottom(viewport), window.innerHeight);
+      return !covered(bounds, covering.current()) &&
+        bounds.height > bottom - top &&
+        Math.min(bounds.bottom, bottom) - Math.max(bounds.top, top) >
+          element.clientHeight / 2 &&
+        bounds.width > 0 &&
+        bounds.left >= Math.max(viewport.left, 0) &&
+        bounds.right <= Math.min(viewport.right, window.innerWidth)
+        ? id
+        : undefined;
+    }
+    /** Whether this visit already caught up to the start message, so pausing
+     * part way down it again saves nothing, and leaves an unread mark made
+     * since. Reaching the end always catches up: this device may not know of
+     * a mark made on another, and the relay skips a read it already has. */
+    function caughtUpTo(id: string | undefined, atBottom: boolean) {
+      return !atBottom && startRead?.id === id;
+    }
     // A discrete action (focus, pointer, key, visibility, settling) starts
     // dwell at once. Scroll, list mutations and resizes arrive many times per
     // frame: each cancels dwell at once but measures rows only in the next
@@ -387,7 +428,8 @@ export function useReading({
       }
       const ids = visibleIds();
       const bottom = bottomId();
-      if (!ids.length && !bottom) {
+      const filling = fillingId();
+      if (!ids.length && !bottom && !filling) {
         // A completed measurement that shows no row, unlike a handoff's.
         const empty = lease ?? (showing ? acquire() : undefined);
         try {
@@ -416,7 +458,14 @@ export function useReading({
         const visible = new Set(visibleIds());
         // A row appearing only at the end of the interval has not had a dwell.
         const remained = ids.filter((id) => visible.has(id));
-        const caughtUp = bottom && bottom === bottomId() && !restoring?.();
+        const atBottom = !!bottom && bottom === bottomId();
+        const reached = atBottom
+          ? bottom
+          : filling && filling === fillingId()
+            ? filling
+            : undefined;
+        const caughtUp =
+          reached && !restoring?.() && !caughtUpTo(reached, atBottom);
         if (
           (remained.length || caughtUp) &&
           session.unread.sync().capability === "frontier-sync" &&
@@ -439,8 +488,22 @@ export function useReading({
             handle = undefined;
           }
           const through = caughtUp ? catchUpId() : undefined;
+          const starting =
+            caughtUp && reached === startId()
+              ? { id: reached, saving: true }
+              : undefined;
+          if (starting) startRead = starting;
           void (async () => {
-            if (through) await observed.catchUp(through, rootId);
+            try {
+              const read =
+                !!through &&
+                (await observed.catchUp(through, rootId)) !== false;
+              if (starting && read) starting.saving = false;
+            } finally {
+              // A declined or failed read is tried again.
+              if (starting?.saving && startRead === starting)
+                startRead = undefined;
+            }
             await observed.observe(remained);
           })()
             .catch(() => {})

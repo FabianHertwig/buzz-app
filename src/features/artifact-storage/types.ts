@@ -33,7 +33,10 @@ export type ArtifactCollectionDefinition = Readonly<{
   name: string;
   /** The shared artifact type admitted by this collection. */
   type: string;
-  /** Increase when the projection changes. Saved rows are reindexed atomically. */
+  /**
+   * Increase when the projection changes. Saved rows are reindexed atomically
+   * and relay sync continues from its saved progress.
+   */
   version: number;
   project(entry: ArtifactEntry): readonly ArtifactIndex[];
 }>;
@@ -79,6 +82,12 @@ export type ArtifactCollection = {
    * index and value. Order and cursors follow page(). Optional on older hosts.
    */
   pageMatching?(query: ArtifactMatchingPageQuery): Promise<ArtifactPage>;
+  /**
+   * Check up to 1000 exact values of one index using keys in a single read
+   * transaction. Results follow input order, including duplicates. A later
+   * page() reads separately and can differ. Optional on older hosts.
+   */
+  hasEntries?(index: string, values: readonly string[]): Promise<boolean[]>;
   /** Subscribe before the first read. Each notification requires a fresh read. */
   subscribe(listener: () => void): () => void;
   /**
@@ -95,6 +104,20 @@ export type ArtifactCollection = {
     update(
       id: string,
       change: (current: JsonValue | undefined) => JsonValue,
+    ): Promise<void>;
+    /**
+     * Read the target and up to 16 input IDs in this collection's write
+     * transaction. Inputs preserve order and missing entries are undefined,
+     * as in get(). Return undefined to skip the write. A throw aborts it.
+     * The callback is synchronous. Optional on older hosts.
+     */
+    updateWithArtifacts?(
+      id: string,
+      inputIds: readonly string[],
+      change: (
+        target: ArtifactEntry | undefined,
+        inputs: readonly (ArtifactEntry | undefined)[],
+      ) => JsonValue | undefined,
     ): Promise<void>;
   };
   /** Inserts absent refreshs and preferences. Retries preserve later edits. */
@@ -126,8 +149,10 @@ export type ArtifactBatch = Readonly<{
 }>;
 /** Host-only writes. Plugins submit shared changes through the delivery service. */
 export type HostArtifactCollection = ArtifactCollection & {
+  preferences: Required<ArtifactCollection["preferences"]>;
   getMany: NonNullable<ArtifactCollection["getMany"]>;
   pageMatching: NonNullable<ArtifactCollection["pageMatching"]>;
+  hasEntries: NonNullable<ArtifactCollection["hasEntries"]>;
   subscribeChanges: NonNullable<ArtifactCollection["subscribeChanges"]>;
   applyBatch(batch: ArtifactBatch, signal?: AbortSignal): Promise<void>;
   checkpoint(): Promise<string | null>;
