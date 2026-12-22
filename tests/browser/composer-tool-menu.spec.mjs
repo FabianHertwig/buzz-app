@@ -195,3 +195,41 @@ test.describe("in Solo", () => {
     await expect(more).toHaveCount(0);
   });
 });
+
+test("a tall draft gives emoji the same place from More tools as from the toolbar", async ({
+  page,
+  app,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 560 });
+  await page.goto(app.origin);
+  await page.getByRole("button", { name: "Alpha", exact: true }).click();
+  const form = page.getByRole("form", { name: /Send a message to/ }).first();
+  const more = form.getByRole("button", { name: "More tools", exact: true });
+  const picker = page.getByRole("dialog", { name: "Emoji picker" });
+  const draft = page.getByRole("textbox", { name: /^Message/ });
+  const open = async (width, press) => {
+    await form.evaluate((el, width) => {
+      el.style.width = `${width}px`;
+    }, width);
+    await press();
+    await expect(picker).toBeVisible();
+    await expect(picker).toHaveCSS("opacity", "1");
+    const { y } = await picker.boundingBox();
+    await page.keyboard.press("Escape");
+    await expect(picker).toBeHidden();
+    return y;
+  };
+  await draft.click();
+  await draft.evaluate((element) => {
+    element.focus();
+    document.execCommand("insertText", false, "long text ".repeat(300));
+  });
+  const fromToolbar = await open(260, () =>
+    form.getByRole("button", { name: "Emoji and GIFS", exact: true }).click(),
+  );
+  const fromMenu = await open(150, async () => {
+    await more.click();
+    await page.getByRole("menuitem", { name: "Emoji and GIFs" }).click();
+  });
+  expect(fromMenu).toBeCloseTo(fromToolbar, 0);
+});

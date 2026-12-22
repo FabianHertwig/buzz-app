@@ -597,9 +597,10 @@ export function EmojiPicker({
             ? (externalTrigger?.anchor ?? externalTrigger?.ref)
             : () => {
                 const form = composerForm();
-                return form && trigger.current
-                  ? composerAnchor(form, trigger.current)
-                  : (form ?? trigger.current);
+                const from = externalTrigger?.ref.current ?? trigger.current;
+                return form && from
+                  ? composerAnchor(form, from)
+                  : (form ?? from);
               }
         }
         sideOffset={reaction ? 6 : 4}
