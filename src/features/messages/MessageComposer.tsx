@@ -5758,18 +5758,25 @@ function Composer({
       return !!token && changeRow(owner, chip.id, token);
     },
     removeChip: (owner: string, id: string) => changeRow(owner, id),
-    /** A row chip's own controls: `remove` and `update` are false once it
-     * has left the row. */
-    rowEdit: (token: PluginToken): PluginChipEdit => ({
-      remove: () => changeRow(token.owner, token.id),
-      update: (next) => changeRow(token.owner, token.id, next),
-      returnCaret: () => {
-        if (!input.current) return false;
-        input.current.focus();
-        return true;
-      },
-    }),
+    changeRow,
+    focusInput: () => {
+      if (!input.current) return false;
+      input.current.focus();
+      return true;
+    },
   });
+  /** A row chip's own controls: `remove` and `update` are false once it has
+   * left the row. The row draws before this render's commands are in place, so
+   * each control finds the latest when it is used, not when it is drawn. */
+  const rowEdit = useCallback(
+    (token: PluginToken): PluginChipEdit => ({
+      remove: () => accessoryCommands.changeRow(token.owner, token.id),
+      update: (next) =>
+        accessoryCommands.changeRow(token.owner, token.id, next),
+      returnCaret: accessoryCommands.focusInput,
+    }),
+    [accessoryCommands],
+  );
   const row = value.chips ?? noChips;
   const pluginChips = useMemo(
     () => row.map((token) => ({ ...pluginChip(token), owner: token.owner })),
@@ -6246,7 +6253,7 @@ function Composer({
               key={`${chipGeneration}:${replacing?.id ?? ""}:${!!editing.target}`}
               tokens={row}
               registry={extensions?.accessories}
-              edit={accessoryCommands.rowEdit}
+              edit={rowEdit}
             />
             {!editing.target && value.forward && (
               <ComposerForward

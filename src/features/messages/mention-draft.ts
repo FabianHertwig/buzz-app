@@ -280,7 +280,8 @@ export function hasDraftContent(value: MentionDraft, files = 0): boolean {
   );
 }
 /** One draft with everything in both: `first`, then `second`, unless one's
- * text only continues the other's. */
+ * text only continues the other's. A plugin chip in both is as `second`, the
+ * newer, has it. */
 export function joinDrafts(
   first: MentionDraft,
   second: MentionDraft,
@@ -300,11 +301,20 @@ export function joinDrafts(
     ...new Set([...(first.chatCards ?? []), ...(second.chatCards ?? [])]),
   ];
   const gifs = [...new Set([...(first.gifs ?? []), ...(second.gifs ?? [])])];
+  const chips = [
+    ...new Map(
+      [...(first.chips ?? []), ...(second.chips ?? [])].map((chip) => [
+        JSON.stringify([chip.owner, chip.id]),
+        chip,
+      ]),
+    ).values(),
+  ];
   return {
     ...joined,
     ...(forward ? { forward } : {}),
     ...(chatCards.length ? { chatCards } : {}),
     ...(gifs.length ? { gifs } : {}),
+    ...(chips.length ? { chips } : {}),
   };
 }
 /** A remembered-agent follow-up that a release through preview.177.1 saved

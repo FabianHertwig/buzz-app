@@ -1,5 +1,10 @@
 import { composerMarkdown } from "./composer-markdown";
-import type { MentionDraft } from "./mention-draft";
+import { draftTeams, type MentionDraft } from "./mention-draft";
+import {
+  distinctTokens,
+  draftTokens,
+  messageTokenTags,
+} from "./message-tokens";
 
 /** Whether a draft holds anything the user put in: text, a mention, a
  * forward, a chat card, a GIF or a plugin chip. With `whitespace`, text of
@@ -35,4 +40,20 @@ export function sameDraftContent(a: MentionDraft, b: MentionDraft): boolean {
       draft.chips ?? [],
     ]);
   return content(a) === content(b);
+}
+
+/** Whether a draft put together from two still fits its chips in one message,
+ * beside its text. A draft without plugin chips always does. */
+export function chipsFit(draft: MentionDraft): boolean {
+  if (!draft.chips?.length) return true;
+  try {
+    messageTokenTags(
+      distinctTokens(draftTokens(draft)),
+      composerMarkdown(draft),
+      draftTeams(draft),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }

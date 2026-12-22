@@ -39,6 +39,7 @@ import {
 } from "../messages/attachment-draft";
 import { MessageComposer } from "../messages/MessageComposer";
 import { TOO_OLD_TO_RETRY, tooOldToRetry } from "../messages/delivery";
+import { chipsFit } from "../messages/draft-content";
 import {
   draftTeams,
   hasDraftContent,
@@ -79,9 +80,11 @@ const STALE_KEPT = "direct-message:stale-kept";
 const DRAFT_NOT_KEPT =
   "Your draft couldn’t be kept for its recipients. Try again.";
 const noRoom = (people: readonly Recipient[]) =>
-  `Your unsent message to ${people.map((person) => person.name).join(", ")} doesn’t fit in your newer draft to them. Remove some of that draft’s files or text, then send again.`;
+  `Your unsent message to ${people.map((person) => person.name).join(", ")} doesn’t fit in your newer draft to them. Remove some of that draft’s files, chips or text, then send again.`;
 const FILES_RETURNED =
   "Files from the message that wasn’t sent are back in this draft. Check them, then send again.";
+const MESSAGE_RETURNED =
+  "The message that wasn’t sent is back in this draft. Check it, then send again.";
 /** Where the draft to `people` is kept, shown or not. A draft to nobody yet,
  * which only earlier builds saved, keeps the page's former single key. */
 const draftKeyFor = ([first, ...rest]: readonly Recipient[]) =>
@@ -517,17 +520,23 @@ export function NewMessage({
   // draft save failed, while the saved draft may hold a newer edit. Once per
   // send, before it can be edited or released, its own recipients' draft gets
   // everything in both. Until they fit in one draft, the send keeps its part.
-  function staleDraft() {
+  // `newer` is that draft as the page shows it, when storage may be behind.
+  function staleDraft(newer?: MentionDraft) {
     if (!stale || !pending || readView(scope, STALE_KEPT, "") === pending.id)
       return;
     const { id, people, attachments, draft } = pending;
     const own = draftKeyFor(people);
-    const joined = joinDrafts(draft, mentionDraft(readView(scope, own, "")));
+    const joined = joinDrafts(
+      draft,
+      newer ?? mentionDraft(readView(scope, own, "")),
+    );
     const files = keptFiles(keeping, own);
     const missing = imetaAttachments(attachments).filter(
       ({ url }) => !files.snapshot().some((file) => file.uploaded?.url === url),
     );
+    const chips = chipsFit(joined);
     const fits =
+      chips &&
       files.snapshot().length + missing.length <= MAX_ATTACHMENT_FILES &&
       mentionDraft(joined).text === joined.text;
     const keep = (text = joined) => {
@@ -535,7 +544,7 @@ export function NewMessage({
       saveDraft(keeping, own, text);
       if (!writeView(scope, STALE_KEPT, id)) throw new Error(DRAFT_NOT_KEPT);
     };
-    return { own, people, joined, missing, fits, keep };
+    return { own, people, joined, missing, chips, fits, keep };
   }
   const staleShown = useRef("");
   // biome-ignore lint/correctness/useExhaustiveDependencies: Once each time a draft is shown while a send too old to retry still holds its message.
@@ -545,6 +554,9 @@ export function NewMessage({
     const shown = `${pending?.id} ${draftKey}`;
     // Not again after a refused Send, which would undo edits made since.
     if (!kept || staleShown.current === shown) return;
+    // A composer drops chips past the limit, so the newer draft stays as it is
+    // until Send finds that both fit.
+    if (!kept.chips) return;
     staleShown.current = shown;
     // Shown even if it can't be saved; leaving it or its send then tries again.
     if (kept.own === draftKey) {
@@ -683,11 +695,21 @@ export function NewMessage({
         validateAgents();
         if (refused(record)) {
           // Until the new message is queued, its draft is the only copy.
-          const kept = staleDraft();
+          const shown = `${current.id} ${draftKey}`;
+          const own = !!pending && draftKeyFor(pending.people) === draftKey;
+          // Not shown yet, as its chips and the newer draft's didn't fit.
+          const unseen = own && staleShown.current !== shown;
+          const kept = staleDraft(unseen ? savedDraft(draft) : undefined);
           if (kept && !kept.fits) throw new Error(noRoom(kept.people));
-          const own = kept?.own === draftKey;
+          if (kept && unseen) {
+            kept.keep();
+            staleShown.current = shown;
+            setRestoredDraft(kept.joined);
+            setDraftRevision((revision) => revision + 1);
+            throw new Error(MESSAGE_RETURNED);
+          }
           kept?.keep(own ? savedDraft(draft) : undefined);
-          if (own && kept.missing.length) throw new Error(FILES_RETURNED);
+          if (own && kept?.missing.length) throw new Error(FILES_RETURNED);
           saveDraft(keeping, draftKey, savedDraft(draft));
         }
         await outbox?.dismiss(
