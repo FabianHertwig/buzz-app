@@ -148,7 +148,8 @@ const same = (a: readonly string[], b: readonly string[]) =>
  *
  * `out` are the tools in use, which the fold leaves on the row: one that shows
  * something of its own (see `inUse`), whether its row, its button or its
- * keyboard shortcut started it, and then until focus has left it too. `rows` are the buttons each draws, in order. `press`
+ * keyboard shortcut started it, and then until its popup has faded out and
+ * focus has left it too. `rows` are the buttons each draws, in order. `press`
  * brings a folded tool back and presses one of them; a tool that opens nothing
  * leaves again before a frame paints. One that opens something without taking
  * focus gets it on that button, so the keyboard goes on from there as on a wide
@@ -171,6 +172,12 @@ export function useInstalledTools(
   );
   /** The button that got focus as its tool opened, until pressed directly. */
   const lent = useRef<HTMLElement | undefined>(undefined);
+  /** The id of the popup each tool last had open: it is drawn elsewhere, and
+   * hands focus back to its button only once it has faded out. `undefined`
+   * once it has gone, until the frame after, when that has happened. */
+  const popups = useRef(new Map<string, string | undefined>());
+  const fading = useRef<MutationObserver | undefined>(undefined);
+  const soon = useRef(() => {});
   const pointer = useRef(false);
   const leftLatest = useRef(left);
   leftLatest.current = left;
@@ -191,69 +198,123 @@ export function useInstalledTools(
     [row],
   );
   const lend = useCallback(() => {
-    const button = awaited.current?.button;
+    const { id = "", button } = awaited.current ?? {};
     awaited.current = undefined;
     if (!button?.isConnected) return;
+    // Into its popup, which hands it back to the button.
+    const popup = popups.current.get(id);
+    if (
+      popup &&
+      document.getElementById(popup)?.contains(document.activeElement)
+    ) {
+      lent.current = button;
+      return;
+    }
     // Unless the tool moved focus itself, inside it or elsewhere.
     if (movedOn()) return;
     lent.current = button;
     button.focus();
   }, [movedOn]);
-  const check = useCallback(() => {
-    const before = latest.current;
-    const out: string[] = [];
-    const rows = new Map<string, readonly InstalledButton[]>();
-    const slots = new Map<string, Element>();
-    let opened = false;
-    for (const slot of row.current?.querySelectorAll(slotSelector) ?? []) {
-      const id = slot.getAttribute("data-fold-slot");
-      if (!id) continue;
-      slots.set(id, slot);
-      const was = before.out.includes(id);
-      const open = inUse(slot);
-      if (open && awaited.current?.id === id) opened = true;
-      if (
-        pressing.current === id ||
-        open ||
-        // Leaving under a held pointer would move what it is about to click.
-        (was &&
-          (pointer.current ||
-            (slot.contains(document.activeElement) &&
-              document.activeElement !== lent.current)))
-      )
-        out.push(id);
-      rows.set(
-        id,
-        buttons(slot).map((element) => ({
-          element,
-          name: buttonName(element),
-          disabled: !enabled(element),
-        })),
-      );
+  /** Whether the popup a tool had open is still on its way out. */
+  const closing = useCallback((id: string, settled: boolean) => {
+    const popup = popups.current.get(id);
+    const element = popup ? document.getElementById(popup) : null;
+    if (
+      element?.matches(popupSelector) &&
+      getComputedStyle(element).display !== "none"
+    )
+      return true;
+    if (!popups.current.has(id)) return false;
+    if (settled && !popup) {
+      popups.current.delete(id);
+      return false;
     }
-    if (same(out, before.out) && sameRows(rows, before.rows)) {
+    popups.current.set(id, undefined);
+    soon.current();
+    return true;
+  }, []);
+  const check = useCallback(
+    (settled = false) => {
+      const before = latest.current;
+      const out: string[] = [];
+      const rows = new Map<string, readonly InstalledButton[]>();
+      let fades = false;
+      const slots = new Map<string, Element>();
+      let opened = false;
+      for (const slot of row.current?.querySelectorAll(slotSelector) ?? []) {
+        const id = slot.getAttribute("data-fold-slot");
+        if (!id) continue;
+        slots.set(id, slot);
+        const was = before.out.includes(id);
+        const opener = [
+          ...slot.querySelectorAll('[aria-expanded="true"][aria-controls]'),
+        ].find((item) => drawn(item, slot));
+        const popup = opener?.getAttribute("aria-controls");
+        if (popup) popups.current.set(id, popup);
+        const open = inUse(slot);
+        const fade = !open && closing(id, settled);
+        fades ||= fade;
+        const used = open || fade;
+        if (open && awaited.current?.id === id) opened = true;
+        if (
+          pressing.current === id ||
+          used ||
+          // Leaving under a held pointer would move what it is about to click.
+          (was &&
+            (pointer.current ||
+              (slot.contains(document.activeElement) &&
+                document.activeElement !== lent.current)))
+        )
+          out.push(id);
+        rows.set(
+          id,
+          buttons(slot).map((element) => ({
+            element,
+            name: buttonName(element),
+            disabled: !enabled(element),
+          })),
+        );
+      }
+      for (const id of popups.current.keys())
+        if (!slots.has(id)) popups.current.delete(id);
+      // A popup goes from wherever it was drawn, so watch everywhere, briefly.
+      if (!fades) {
+        fading.current?.disconnect();
+        fading.current = undefined;
+      } else if (!fading.current) {
+        fading.current = new MutationObserver(() => check());
+        fading.current.observe(document.body, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ["hidden", "style", "class"],
+        });
+      }
+      if (same(out, before.out) && sameRows(rows, before.rows)) {
+        if (opened) lend();
+        return;
+      }
+      const next = { out, rows };
+      latest.current = next;
+      const button = lent.current;
+      const home = button?.closest(slotSelector);
+      const returned = !!home && !out.some((id) => slots.get(id) === home);
+      if (returned) lent.current = undefined;
+      // Observers and events run outside React: render before a frame paints.
+      flushSync(() => setState(next));
+      for (const id of out) {
+        const slot = slots.get(id);
+        if (slot && !before.out.includes(id)) focusDialog(slot);
+      }
+      // Browsers drop focus from what is hidden only later. With room for the
+      // tool again, its button is still there and keeps it.
+      if (returned && document.activeElement === button && !shown(home))
+        leftLatest.current();
+      else if (before.out.some((id) => !out.includes(id))) recoverFocus();
       if (opened) lend();
-      return;
-    }
-    const next = { out, rows };
-    latest.current = next;
-    const button = lent.current;
-    const home = button?.closest(slotSelector);
-    const returned = !!home && !out.some((id) => slots.get(id) === home);
-    if (returned) lent.current = undefined;
-    // Observers and events run outside React: render before a frame paints.
-    flushSync(() => setState(next));
-    for (const id of out) {
-      const slot = slots.get(id);
-      if (slot && !before.out.includes(id)) focusDialog(slot);
-    }
-    // Browsers drop focus from what is hidden only later. With room for the
-    // tool again, its button is still there and keeps it.
-    if (returned && document.activeElement === button && !shown(home))
-      leftLatest.current();
-    else if (before.out.some((id) => !out.includes(id))) recoverFocus();
-    if (opened) lend();
-  }, [row, recoverFocus, lend]);
+    },
+    [row, recoverFocus, lend, closing],
+  );
   useLayoutEffect(() => {
     const element = row.current;
     if (!element || !active) {
@@ -268,8 +329,9 @@ export function useInstalledTools(
     let frame = 0;
     const later = () => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => check());
+      frame = requestAnimationFrame(() => check(true));
     };
+    soon.current = later;
     const down = () => {
       pointer.current = true;
       awaited.current = undefined;
@@ -319,6 +381,10 @@ export function useInstalledTools(
     queueMicrotask(look);
     return () => {
       cancelAnimationFrame(frame);
+      fading.current?.disconnect();
+      fading.current = undefined;
+      popups.current.clear();
+      soon.current = () => {};
       pointer.current = false;
       mutations.disconnect();
       element.removeEventListener("toggle", look, true);

@@ -122,8 +122,11 @@ test("a narrow composer folds an installed plugin's buttons, and brings one back
   await expect(button("Stamp")).toBeVisible();
 });
 
-// Browser-only: the host's own parts, whose popups are drawn elsewhere.
-test("each button a folded tool draws has its own row", async ({ page }) => {
+// Browser-only: the popups fade out before they hand focus back.
+test("a folded tool keeps its own menu's focus, and each of its buttons has a row", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/installed-tools.html?parts");
   const form = page.getByRole("form").first();
   const button = (name) => form.getByRole("button", { name, exact: true });
@@ -145,6 +148,25 @@ test("each button a folded tool draws has its own row", async ({ page }) => {
     "Share tool: Share options",
   ]);
   await page.keyboard.press("Escape");
+
+  // Closed from the keyboard or with a click elsewhere, focus lands on More
+  // tools once the tool has left, not on the page.
+  await pick("Color tool");
+  const red = page.getByRole("menuitem", { name: "Red" });
+  await expect(red).toBeVisible();
+  await expect(button("Color")).toBeVisible();
+  await red.click();
+  await expect(red).toBeHidden();
+  await expect(button("Color")).toBeHidden();
+  await expect(more).toBeFocused();
+
+  await pick("Note tool");
+  const note = page.getByRole("dialog", { name: "New note" });
+  await expect(note).toBeVisible();
+  await page.getByRole("heading", { name: "Design" }).click();
+  await expect(note).toBeHidden();
+  await expect(button("Note")).toBeHidden();
+  await expect(more).toBeFocused();
 
   // The main action runs from its own row, and the caret's row opens its menu.
   await pick("Share tool: Share draft");
