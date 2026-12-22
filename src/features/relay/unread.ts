@@ -3888,7 +3888,7 @@ export function createUnread({
       const ids = deletionsByTarget.get(target);
       if (!ids) continue;
       for (const id of ids) {
-        if (incoming.has(id) || events.has(id) || seen.has(id)) continue;
+        if (incoming.has(id) || seen.has(id)) continue;
         seen.add(id);
         const deletion = sentDeletions.get(id);
         if (deletion && visible(deletion)) batch.push(deletion);
