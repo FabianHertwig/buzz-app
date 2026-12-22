@@ -995,7 +995,10 @@ it("marks a prior-batch send as posted when its full read returns", async () => 
   const finish = startCompaction();
   try {
     const report = () =>
-      screen.getByText("Sample report", transcriptSummary).closest("summary");
+      screen
+        .getByText("Sample report")
+        .closest("details")
+        ?.querySelector(":scope > summary");
     await vi.waitFor(() => expect(report()).toBeVisible());
     const read = holdNextFileProcess("read");
     try {
@@ -1009,10 +1012,7 @@ it("marks a prior-batch send as posted when its full read returns", async () => 
       read.release();
     }
     await vi.waitFor(() => expect(report()).toHaveTextContent("Posted"));
-    expectTurnStatus(
-      screen.getByText("Sample report", transcriptSummary),
-      "Working",
-    );
+    expectTurnStatus(screen.getByText("Sample report"), "Working");
   } finally {
     vi.useRealTimers();
     await act(finish);

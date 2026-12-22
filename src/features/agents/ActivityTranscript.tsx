@@ -35,6 +35,10 @@ import { Badge } from "../../shared/design-system/ui/Badge";
 import { ShimmerText } from "../../shared/design-system/ui/ShimmerText";
 import { TypingDots } from "../../shared/design-system/ui/TypingDots";
 import referenceStyles from "../../shared/InlineReference.module.css";
+import {
+  flushOverflowChecks,
+  OverflowBatchContext,
+} from "../markdown/code-blocks";
 import { fitsDocumentRenderBudget } from "../markdown/document-profile";
 import {
   MarkdownDocument,
@@ -62,6 +66,8 @@ import { AgentsContext } from "./react";
 import type { AgentViewProps } from "./service";
 import {
   describePromptOrigin,
+  firstTurnReadInFull,
+  holdsReply,
   formatTokens,
   humanizeTool,
   isToolRunning,
@@ -81,6 +87,7 @@ import {
   Disclosure,
   duration,
   known,
+  RepliesShown,
   Stamp,
   time,
 } from "./transcript-primitives";
@@ -102,6 +109,9 @@ const RowContext = createContext<{
   picture?: string | undefined;
   focused?: string | undefined;
 }>({});
+
+/** Whether a turn's posted replies and person's prompts start open. */
+const ReadsInFull = createContext(false);
 
 /** The Buzz events a profile was opened for, most wanted first, and the
  * reader's input count then. A transcript showing one of their turns shows it
@@ -154,7 +164,7 @@ const END_SLACK = 32;
 
 /** Opens at the latest step and keeps it in view as the transcript grows,
  * unless the reader has scrolled up to read earlier turns. */
-function useFollowLatest(content: unknown, enabled: boolean) {
+function useFollowLatest(content: unknown, replies: unknown, enabled: boolean) {
   const timeline = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const restoredTop = useRef<number | undefined>(undefined);
@@ -171,11 +181,11 @@ function useFollowLatest(content: unknown, enabled: boolean) {
     view.addEventListener("scroll", read, { passive: true });
     return () => view.removeEventListener("scroll", read);
   }, [enabled]);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: content is the change to follow.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: content and replies are the changes to follow.
   useLayoutEffect(() => {
     const view = enabled && following.current && scroller(timeline.current);
     if (view) view.scrollTop = view.scrollHeight;
-  }, [content, enabled]);
+  }, [content, replies, enabled]);
   return { timeline, following, restoredTop };
 }
 
@@ -185,15 +195,27 @@ type HistoryAnchor = {
 };
 
 /** Keeps the reader's visible row anchored when earlier history prepends above
- * a partial preview. */
+ * a partial preview, and when every reply opens or folds. */
 class TranscriptTimeline extends Component<{
   scroll: ReturnType<typeof useFollowLatest>;
   partial: boolean;
   focused: boolean;
+  replies: { open: boolean } | undefined;
   children: ReactNode;
 }> {
-  getSnapshotBeforeUpdate({ partial }: { partial: boolean }) {
-    if (!partial || this.props.partial || this.props.focused) return null;
+  getSnapshotBeforeUpdate({
+    partial,
+    replies,
+  }: {
+    partial: boolean;
+    replies: { open: boolean } | undefined;
+  }) {
+    const repliesChanged = replies !== this.props.replies;
+    if (
+      !repliesChanged &&
+      (!partial || this.props.partial || this.props.focused)
+    )
+      return null;
     const { timeline, following } = this.props.scroll;
     const body = timeline.current;
     const view = scroller(body);
@@ -219,17 +241,33 @@ class TranscriptTimeline extends Component<{
       ...body.querySelectorAll<HTMLElement>(":scope > article"),
     ].find((article) => visible(article.getBoundingClientRect()));
     if (!turn) return null;
+    // A long reply that folds comes back to the top instead of leaving view.
+    const least =
+      repliesChanged && !this.props.replies?.open
+        ? visibleTop - top
+        : Number.NEGATIVE_INFINITY;
+    const offset = (rect: DOMRect, folds: boolean) =>
+      folds ? Math.max(rect.top - top, least) : rect.top - top;
     const candidates: HistoryAnchor["candidates"] = [];
     for (const row of turn.querySelectorAll<HTMLElement>("[data-entry]")) {
       const rect = row.getBoundingClientRect();
       if (rect.top >= bottom) break;
-      if (visible(rect)) candidates.push({ row, offset: rect.top - top });
+      if (visible(rect))
+        candidates.push({
+          row,
+          offset: offset(rect, row.hasAttribute("data-reply")),
+        });
     }
     candidates.push({
       row: turn,
-      offset: turn.getBoundingClientRect().top - top,
+      offset: offset(turn.getBoundingClientRect(), true),
     });
     return { view, candidates };
+  }
+
+  // Before anything here or in the parent reads the rows' heights.
+  componentDidMount() {
+    flushOverflowChecks();
   }
 
   componentDidUpdate(
@@ -237,6 +275,7 @@ class TranscriptTimeline extends Component<{
     _state: unknown,
     anchor?: HistoryAnchor | null,
   ) {
+    flushOverflowChecks();
     if (!anchor) return;
     const top = anchor.view.getBoundingClientRect().top + anchor.view.clientTop;
     const target = anchor.candidates.find(({ row }) => row.isConnected);
@@ -422,6 +461,7 @@ export function ActivityTranscript({
   state,
   before,
   follow = true,
+  replies,
   openConversation,
   agentPicture,
   agentKey,
@@ -435,6 +475,8 @@ export function ActivityTranscript({
   before?: ReactNode;
   /** Keep the latest step scrolled into view while the reader is at the end. */
   follow?: boolean;
+  /** The reader's last choice to show or fold every reply. */
+  replies?: { open: boolean } | undefined;
   /** Opens a turn's Buzz conversation when viewing activity across channels. */
   openConversation?: AgentViewProps["openConversation"];
   agentPicture?: string | undefined;
@@ -442,7 +484,7 @@ export function ActivityTranscript({
   community?: string | undefined;
 }) {
   const partial = transcript.partial === true;
-  const scroll = useFollowLatest(transcript, follow);
+  const scroll = useFollowLatest(transcript, replies, follow);
   const focused = useShowFocused(
     transcript,
     scroll.timeline,
@@ -478,42 +520,53 @@ export function ActivityTranscript({
     [poster, picture, focused],
   );
 
+  const fullFrom = useMemo(
+    () => firstTurnReadInFull(transcript.turns),
+    [transcript.turns],
+  );
+
   return (
     <PeopleContext.Provider value={peopleContext}>
       <RowContext.Provider value={rowContext}>
-        <TranscriptTimeline
-          scroll={scroll}
-          partial={partial}
-          focused={focused !== undefined}
-        >
-          {before}
-          {!transcript.turns.length && (
-            <p className="text-body text-secondary">
-              No turns captured for this scope yet.
-            </p>
-          )}
-          {transcript.turns.map((turn) => (
-            <Fragment key={turn.turnId}>
-              {(turn.newSession || turn.continued) && (
-                <p className={`text-caption ${styles.session}`}>
-                  {turn.newSession
-                    ? "New session"
-                    : "Session continued; earlier turns not shown"}
+        <RepliesShown value={replies}>
+          <OverflowBatchContext value={true}>
+            <TranscriptTimeline
+              scroll={scroll}
+              partial={partial}
+              focused={focused !== undefined}
+              replies={replies}
+            >
+              {before}
+              {!transcript.turns.length && (
+                <p className="text-body text-secondary">
+                  No turns captured for this scope yet.
                 </p>
               )}
-              <MemoizedTurn
-                turn={turn}
-                state={
-                  turn.endedAt || turn.outcome
-                    ? "ended"
-                    : (state(turn.turnId) ?? "unknown")
-                }
-                agentName={agentName}
-                openConversation={openConversation}
-              />
-            </Fragment>
-          ))}
-        </TranscriptTimeline>
+              {transcript.turns.map((turn, index) => (
+                <Fragment key={turn.turnId}>
+                  {(turn.newSession || turn.continued) && (
+                    <p className={`text-caption ${styles.session}`}>
+                      {turn.newSession
+                        ? "New session"
+                        : "Session continued; earlier turns not shown"}
+                    </p>
+                  )}
+                  <MemoizedTurn
+                    turn={turn}
+                    newest={index >= fullFrom}
+                    state={
+                      turn.endedAt || turn.outcome
+                        ? "ended"
+                        : (state(turn.turnId) ?? "unknown")
+                    }
+                    agentName={agentName}
+                    openConversation={openConversation}
+                  />
+                </Fragment>
+              ))}
+            </TranscriptTimeline>
+          </OverflowBatchContext>
+        </RepliesShown>
       </RowContext.Provider>
     </PeopleContext.Provider>
   );
@@ -521,16 +574,21 @@ export function ActivityTranscript({
 
 function Turn({
   turn,
+  newest,
   state,
   agentName,
   openConversation,
 }: {
   turn: TranscriptTurn;
+  newest: boolean;
   state: TurnState;
   agentName: string;
   openConversation?: AgentViewProps["openConversation"];
 }) {
   useClockFormat();
+  // Kept from the first render, so a turn never folds as newer ones arrive,
+  // and a reply still opens when a turn that was working posts it.
+  const [readsInFull] = useState(newest || state === "working");
   const { focused } = useContext(RowContext);
   const { channelId, threadRootId } = turn;
   const openPlace =
@@ -730,7 +788,7 @@ function Turn({
           ) : null
         }
       >
-        {turnContent}
+        <ReadsInFull value={readsInFull}>{turnContent}</ReadsInFull>
       </Disclosure>
     </article>
   );
@@ -753,12 +811,18 @@ function StatusIndicator({
       : status === "failed"
         ? XCircleIcon
         : QuestionIcon;
+  // Completed is the expected outcome, so it shows as a quiet check and the
+  // duration; its name stays available to assistive technology.
+  const quiet = status === "completed";
   return (
     <span className={`text-caption ${styles.statusDot}`} data-status={status}>
       <Icon size={14} aria-hidden="true" />
-      <span>{label}</span>
+      <span className={quiet ? "sr-only" : undefined}>{label}</span>
       {durationMs !== undefined && durationMs > 0 && (
-        <span>· {duration(durationMs)}</span>
+        <span>
+          {quiet ? "" : "· "}
+          {duration(durationMs)}
+        </span>
       )}
     </span>
   );
@@ -768,14 +832,14 @@ function TurnMetaBadges({ turn }: { turn: TranscriptTurn }) {
   return (
     <span className={`text-caption ${styles.metaCluster}`}>
       {turn.config.map((value) => (
-        <Badge key={value} tone="neutral">
+        <span key={value} className={styles.metaDetail}>
           {value}
-        </Badge>
+        </span>
       ))}
       {turn.context && turn.context.size > 0 && (
-        <Badge tone="neutral">
+        <span className={styles.metaDetail}>
           {`${formatTokens(turn.context.used)} / ${formatTokens(turn.context.size)}`}
-        </Badge>
+        </span>
       )}
       {turn.endedAt !== undefined && <Stamp at={turn.endedAt} />}
     </span>
@@ -891,6 +955,7 @@ function PromptBody({
   onToggle: (id: string, open: boolean, pinStandalone?: boolean) => void;
 }) {
   const { focused } = useContext(RowContext);
+  const readsInFull = useContext(ReadsInFull);
   const isFocused = focused === `item:${item.id}`;
   const origin = useMemo(() => describePromptOrigin(item), [item]);
   const handleOpenChange = useCallback(
@@ -903,7 +968,9 @@ function PromptBody({
       dataType="prompt"
       summaryClassName={`text-body-sm ${styles.stepRow}`}
       bodyClassName={styles.nestedBox}
-      initialOpen={initialOpen}
+      // A person's recent ask reads in full; automated prompts stay folded.
+      initialOpen={initialOpen || (readsInFull && origin.kind === "person")}
+      isReply={origin.kind === "person"}
       forceOpen={isFocused}
       onOpenChange={handleOpenChange}
       summary={(open) => (
@@ -1056,7 +1123,12 @@ function ItemViewInner({
   onToggle: (id: string, open: boolean, pinStandalone?: boolean) => void;
 }) {
   const { picture: avatarSource, focused } = useContext(RowContext);
+  const readsInFull = useContext(ReadsInFull);
   const isFocused = focused === `item:${item.id}`;
+  const isReply = holdsReply(item);
+  // A recent reply posted to Buzz is what a reader came for, so it opens,
+  // including when the post is confirmed after the row first shows.
+  const opensReply = isFocused || (readsInFull && isReply);
   const handleOpenChange = useCallback(
     (open: boolean) => onToggle(item.id, open, pinOnOpen),
     [onToggle, item.id, pinOnOpen],
@@ -1135,7 +1207,8 @@ function ItemViewInner({
         <ToolRow
           item={item}
           initialOpen={initialOpen}
-          forceOpen={isFocused}
+          forceOpen={opensReply}
+          isReply={isReply}
           pinOnOpen={pinOnOpen}
           onToggle={onToggle}
           renderChild={renderChild}
@@ -1230,7 +1303,8 @@ function ItemViewInner({
           summaryClassName={styles.answerSummary}
           bodyClassName={styles.answerBody}
           initialOpen={initialOpen}
-          forceOpen={isFocused}
+          forceOpen={opensReply}
+          isReply={isReply}
           onOpenChange={handleOpenChange}
           summary={(open) => (
             <>
@@ -1246,11 +1320,12 @@ function ItemViewInner({
                   />
                 </span>
                 <span className="text-label-sm text-primary">{agentName}</span>
-                {item.posted && <Badge tone="success">Posted</Badge>}
+                {item.posted && (
+                  <span className="text-caption text-subtle">Posted</span>
+                )}
                 <Stamp
                   at={item.at}
-                  className="text-caption text-subtle"
-                  alignEnd
+                  className={`text-caption text-subtle ${styles.cardTime}`}
                 />
               </span>
               {!open && preview && (
@@ -1291,14 +1366,14 @@ const transcriptMarkdownProfile: MarkdownProfile = {
 };
 
 const promptMarkdownProfile: MarkdownProfile = {
-  syntax: [remarkGfm, remarkBreaks],
-  transforms: [],
+  syntax: [remarkGfm],
+  transforms: [remarkBreaks],
   html: "literal",
 };
 
 const MARKDOWN_CAPABILITIES = { copy: true };
 
-function Reply({ text }: { text: string }) {
+const Reply = memo(function Reply({ text }: { text: string }) {
   if (!fitsDocumentRenderBudget(text, transcriptMarkdownProfile)) {
     return <p className={styles.plain}>{text}</p>;
   }
@@ -1312,11 +1387,11 @@ function Reply({ text }: { text: string }) {
       className={styles.markdown}
     />
   );
-}
+});
 
 /** Renders prompt text verbatim: keeps literal XML framing lines as plain text
  * (Markdown treats leading `<tag>` blocks as raw HTML) and preserves single line breaks. */
-function PromptText({ text }: { text: string }) {
+const PromptText = memo(function PromptText({ text }: { text: string }) {
   if (
     !fitsDocumentRenderBudget(text, promptMarkdownProfile) ||
     /^\s*<[a-z][\w-]*[\s>]/i.test(text)
@@ -1333,4 +1408,4 @@ function PromptText({ text }: { text: string }) {
       className={styles.markdown}
     />
   );
-}
+});

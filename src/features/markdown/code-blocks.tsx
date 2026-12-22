@@ -37,8 +37,8 @@ const defaultClasses: CodeClasses = {
   actions: styles.codeActions,
 };
 
-/** True inside containers (`ThreadPanel`, `MarkdownDocument`) whose
- * `useLayoutEffect` synchronously flushes queued table overflow checks on the
+/** True inside containers (`ThreadPanel`, `ActivityTranscript`) whose
+ * layout effect synchronously flushes queued table overflow checks on the
  * same commit. Virtualized lists (`ChannelTimeline`) mount rows inside child
  * renders without re-rendering the parent, so they keep synchronous table
  * measurement to guarantee WebKit first-layout scrollbar containment. */

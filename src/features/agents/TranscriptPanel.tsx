@@ -1,12 +1,17 @@
 import {
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
   useRef,
   useState,
 } from "react";
-import { ArrowsClockwiseIcon } from "../../shared/design-system/icons";
+import {
+  ArrowsClockwiseIcon,
+  FoldIcon,
+  UnfoldIcon,
+} from "../../shared/design-system/icons";
 import { InlineHeader } from "../../shared/design-system/ui/Header";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
@@ -439,6 +444,56 @@ export function useLiveTranscript<T extends Transcript>({
   };
 }
 
+/** Opens every reply and person's prompt loaded in `panel`, or folds them once
+ * all are open. */
+function RepliesButton({
+  panel,
+  transcript,
+  onShow,
+}: {
+  panel: RefObject<HTMLElement | null>;
+  transcript: Transcript | null | undefined;
+  onShow: (open: boolean) => void;
+}) {
+  // Undefined without any to open.
+  const [allOpen, setAllOpen] = useState<boolean>();
+  const [said, setSaid] = useState("");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new transcript can add folded rows, which report no toggle.
+  useEffect(() => {
+    const element = panel.current;
+    if (!element) return;
+    const read = () => {
+      const rows = [
+        ...element.querySelectorAll<HTMLDetailsElement>("details[data-reply]"),
+      ];
+      setAllOpen(rows.length ? rows.every((row) => row.open) : undefined);
+    };
+    read();
+    // `toggle` doesn't bubble.
+    element.addEventListener("toggle", read, true);
+    return () => element.removeEventListener("toggle", read, true);
+  }, [panel, transcript]);
+  if (allOpen === undefined) return null;
+  const label = allOpen ? "Fold replies" : "Show all replies";
+  const Icon = allOpen ? FoldIcon : UnfoldIcon;
+  return (
+    <>
+      <IconButton
+        aria-label={label}
+        title={label}
+        icon={<Icon size="1rem" aria-hidden="true" />}
+        onClick={() => {
+          onShow(!allOpen);
+          setSaid(allOpen ? "Replies folded" : "All replies shown");
+        }}
+      />
+      <span className="sr-only" role="status">
+        {said}
+      </span>
+    </>
+  );
+}
+
 /** One conversation's transcript as an agent type reads it, kept current
  * while the agent works, under a header whose Refresh stays in view. */
 export function TranscriptPanel<T extends Transcript>({
@@ -496,6 +551,8 @@ export function TranscriptPanel<T extends Transcript>({
     agentKey: agent.key,
     onRefreshRequested,
   });
+  const panel = useRef<HTMLDivElement>(null);
+  const [replies, setReplies] = useState<{ key: string; open: boolean }>();
   const holding = !working && Boolean(shown.working);
   const [holdExpired, setHoldExpired] = useState(false);
   useEffect(() => {
@@ -507,18 +564,26 @@ export function TranscriptPanel<T extends Transcript>({
   const isWorking = shown.working && (working || !holdExpired);
   const { transcript, error } = shown;
   return (
-    <div className={activityStyles.transcript} data-transcript>
+    <div ref={panel} className={activityStyles.transcript} data-transcript>
       <div className={activityStyles.transcriptHeader} data-transcript-header>
         <InlineHeader
           title="Transcript"
           actions={
-            <IconButton
-              hint="familiar"
-              aria-label="Refresh transcript"
-              title="Refresh transcript"
-              onClick={refresh}
-              icon={<ArrowsClockwiseIcon size="1rem" aria-hidden="true" />}
-            />
+            <>
+              <RepliesButton
+                key={readKey}
+                panel={panel}
+                transcript={transcript}
+                onShow={(open) => setReplies({ key: readKey, open })}
+              />
+              <IconButton
+                hint="familiar"
+                aria-label="Refresh transcript"
+                title="Refresh transcript"
+                onClick={refresh}
+                icon={<ArrowsClockwiseIcon size="1rem" aria-hidden="true" />}
+              />
+            </>
           }
         />
       </div>
@@ -545,6 +610,7 @@ export function TranscriptPanel<T extends Transcript>({
             community={agent.relay}
             state={() => (isWorking ? "working" : undefined)}
             before={notes?.(transcript)}
+            replies={replies?.key === readKey ? replies : undefined}
             openConversation={openConversation}
           />
         ) : (

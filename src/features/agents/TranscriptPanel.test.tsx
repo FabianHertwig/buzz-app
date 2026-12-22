@@ -4,6 +4,7 @@ import "@testing-library/jest-dom/vitest";
 import {
   act,
   cleanup,
+  fireEvent,
   render,
   renderHook,
   screen,
@@ -947,4 +948,130 @@ it("loads a transcript opened in a PanelWorkspace local tab and pauses while cov
   view.rerender(tree(false));
   await act(async () => vi.advanceTimersByTime(LIVE_READ_MS * 3));
   expect(read).toHaveBeenCalledTimes(3);
+});
+
+it("opens the newest three turns' replies and prompts, and shows or folds them all", async () => {
+  const reply = (index: number): TranscriptTurn["items"][number] => ({
+    id: `m${index}`,
+    at: index,
+    type: "message",
+    text: "Shipped.",
+    posted: true,
+  });
+  const scripted = [2, 5];
+  const turn = (index: number): TranscriptTurn => ({
+    turnId: `t${index}`,
+    channelId: "ch",
+    threadRootId: null,
+    triggeringEventIds: [],
+    startedAt: index,
+    endedAt: index + 1,
+    outcome: "ended",
+    newSession: false,
+    partial: false,
+    config: [],
+    items: [
+      {
+        id: `p${index}`,
+        at: index,
+        type: "prompt",
+        // The name has not loaded yet.
+        authorPubkey: "a".repeat(64),
+        text: "Ship it.",
+        sections: [],
+        steer: false,
+      },
+      {
+        id: `run${index}`,
+        toolCallId: `run${index}`,
+        at: index,
+        type: "tool",
+        title: "ls",
+        kind: "execute",
+        status: "completed",
+        input: "",
+        output: "",
+        paths: [],
+        diffs: [],
+        truncated: false,
+        ...(scripted.includes(index) ? { children: [reply(index)] } : {}),
+      },
+      ...(scripted.includes(index) ? [] : [reply(index)]),
+    ],
+  });
+  // A timer's turn has nothing to read, so it doesn't count.
+  const quiet: TranscriptTurn = {
+    ...turn(0),
+    turnId: "quiet",
+    items: [
+      {
+        id: "timer",
+        at: 0,
+        type: "prompt",
+        text: "Timer fired.",
+        sections: [],
+        steer: false,
+      },
+    ],
+  };
+  const { calls, read } = reads<Transcript>();
+  render(
+    <TranscriptPanel
+      agent={{ key: "agent", name: "Atlas" } as never}
+      read={read("a")}
+      readKey="a"
+      working={false}
+      reading="Reading…"
+      missing="None"
+      failed="Failed"
+    />,
+  );
+  const open = () =>
+    [...document.querySelectorAll<HTMLDetailsElement>("details[data-entry]")]
+      .filter((row) => row.open)
+      .map((row) => row.dataset.entry?.slice("item:".length));
+  const press = (name: string) =>
+    act(async () => {
+      fireEvent.click(screen.getByRole("button", { name }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+  await settle(nth(calls, 0), {
+    turns: [turn(2), turn(3), turn(4), quiet, turn(5)],
+  });
+  // A script opens around the reply it posted.
+  const newest = ["p3", "m3", "p4", "m4", "p5", "run5", "m5"];
+  expect(open()).toEqual(newest);
+
+  // Rows already open stay open as more turns arrive.
+  await press("Refresh transcript");
+  await settle(nth(calls, 1), {
+    turns: [2, 3, 4, 5, 6].map(turn),
+  });
+  expect(open()).toEqual([...newest, "p6", "m6"]);
+
+  await press("Show all replies");
+  const all = ["p2", "run2", "m2", ...newest, "p6", "m6"];
+  expect(open()).toEqual(all);
+  expect(screen.getByText("All replies shown")).toHaveRole("status");
+
+  // Earlier turns loaded after that choice follow it.
+  await press("Refresh transcript");
+  await settle(nth(calls, 2), {
+    turns: [1, 2, 3, 4, 5, 6].map(turn),
+  });
+  expect(open()).toEqual(["p1", "m1", ...all]);
+
+  await press("Fold replies");
+  expect(open()).toEqual([]);
+
+  // A reply that arrives later still opens, and leaves the rest to show.
+  await press("Refresh transcript");
+  await settle(nth(calls, 3), {
+    turns: [1, 2, 3, 4, 5, 6, 7].map(turn),
+  });
+  expect(open()).toEqual(["p7", "m7"]);
+  expect(
+    screen.getByRole("button", { name: "Show all replies" }),
+  ).toBeInTheDocument();
 });

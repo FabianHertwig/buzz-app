@@ -118,7 +118,10 @@ function ToolDetailBody({
       item.title.trim() !== displayedSummary);
 
   const hasStructuredDiff = diffSummary.hunks.length > 0;
-  const ownFailed = isToolOwnFailure(item);
+  // An edit's diff is the content; what the tool echoed back is kept one step
+  // away unless the edit failed.
+  const foldOutput =
+    hasStructuredDiff && item.kind === "edit" && !isToolOwnFailure(item);
   const showInput =
     Boolean(item.input) && item.input !== "{}" && !redundantCommandInput;
   const missingPaths = item.paths.filter(
@@ -184,43 +187,27 @@ function ToolDetailBody({
         />
       ))}
 
-      {outputPanel &&
-        (hasStructuredDiff && item.kind === "edit" && !ownFailed ? (
-          <Disclosure
-            summaryClassName={`text-caption text-subtle ${styles.stepRow}`}
-            bodyClassName={styles.nestedBox}
-            summary={
-              <>
-                <Caret />
-                <span>
-                  {item.truncated ? "Raw output (truncated)" : "Raw output"}
-                </span>
-              </>
-            }
-          >
-            {outputPanel}
-          </Disclosure>
-        ) : (
-          outputPanel
-        ))}
-
-      {inputPanel &&
-        (hasStructuredDiff ? (
-          <Disclosure
-            summaryClassName={`text-caption text-subtle ${styles.stepRow}`}
-            bodyClassName={styles.nestedBox}
-            summary={
-              <>
-                <Caret />
-                <span>Raw input</span>
-              </>
-            }
-          >
-            {inputPanel}
-          </Disclosure>
-        ) : (
-          inputPanel
-        ))}
+      {!foldOutput && outputPanel}
+      {!hasStructuredDiff && inputPanel}
+      {((foldOutput && outputPanel) || (hasStructuredDiff && inputPanel)) && (
+        <Disclosure
+          summaryClassName={`text-caption text-subtle ${styles.stepRow}`}
+          bodyClassName={styles.detailStack}
+          summary={
+            <>
+              <Caret />
+              <span>
+                {foldOutput && item.truncated
+                  ? "Raw data (truncated)"
+                  : "Raw data"}
+              </span>
+            </>
+          }
+        >
+          {foldOutput && outputPanel}
+          {inputPanel}
+        </Disclosure>
+      )}
 
       {item.children && item.children.length > 0 && (
         <div className={styles.nestedBox}>
@@ -240,6 +227,7 @@ export const ToolRow = memo(function ToolRow({
   item,
   initialOpen,
   forceOpen,
+  isReply,
   pinOnOpen,
   onToggle,
   renderChild,
@@ -247,6 +235,8 @@ export const ToolRow = memo(function ToolRow({
   item: ToolItem;
   initialOpen: boolean;
   forceOpen: boolean;
+  /** Whether it is a script that posted a reply. */
+  isReply: boolean;
   pinOnOpen: boolean;
   onToggle: (id: string, open: boolean, pinStandalone: boolean) => void;
   renderChild: (child: TranscriptItem) => ReactNode;
@@ -356,9 +346,7 @@ export const ToolRow = memo(function ToolRow({
           <Badge tone={ownFailed ? "danger" : "neutral"}>{statusLabel}</Badge>
         )}
       {failure?.exitCode !== undefined && (
-        <span className={`text-caption ${styles.exitTag}`}>
-          exit {failure.exitCode}
-        </span>
+        <Badge tone="danger">exit {failure.exitCode}</Badge>
       )}
       {(elapsed !== undefined || known(item.at)) && (
         <span className={`text-caption ${styles.stepMeta}`}>
@@ -379,6 +367,7 @@ export const ToolRow = memo(function ToolRow({
       bodyClassName={bodyClass}
       initialOpen={initialOpen}
       forceOpen={forceOpen}
+      isReply={isReply}
       onOpenChange={handleOpenChange}
       summary={
         ownFailed ? (

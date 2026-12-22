@@ -208,18 +208,12 @@ export function describePromptOrigin(
     };
   }
 
-  if (item.author) {
-    return {
-      kind: "person",
-      label: item.author,
-      preview: previewText(trimmed, 140) || item.author,
-    };
-  }
-
+  // An author's name can load after the prompt first shows.
+  const label = item.author ?? "Request";
   return {
-    kind: "request",
-    label: "Request",
-    preview: previewText(trimmed, 140) || "Request",
+    kind: item.author || item.authorPubkey ? "person" : "request",
+    label,
+    preview: previewText(trimmed, 140) || label,
   };
 }
 
@@ -736,6 +730,30 @@ export function countFailedChildren(item: ToolItem): number {
 
 export function isToolRunning(item: ToolItem): boolean {
   return item.status === "in_progress" || item.status === "pending";
+}
+
+/** Whether `item` is a reply posted to Buzz, or a script that posted one. */
+export function holdsReply(item: TranscriptItem): boolean {
+  return item.type === "message"
+    ? item.posted === true
+    : item.type === "tool" && !!item.children?.some(holdsReply);
+}
+
+const TURNS_READ_IN_FULL = 3;
+
+/** Index of the first turn whose posted replies and person's prompts start
+ * open: the newest few turns that have one. */
+export function firstTurnReadInFull(turns: readonly TranscriptTurn[]): number {
+  let left = TURNS_READ_IN_FULL;
+  for (let index = turns.length - 1; index > 0; index--) {
+    const has = turns[index]?.items.some((item) =>
+      item.type === "prompt"
+        ? describePromptOrigin(item).kind === "person"
+        : holdsReply(item),
+    );
+    if (has && --left === 0) return index;
+  }
+  return 0;
 }
 
 const QUIET_ORIGIN_KINDS = new Set<PromptOriginKind>([

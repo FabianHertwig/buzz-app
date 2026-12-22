@@ -401,9 +401,7 @@ it("names the person whose message prompted a turn", () => {
   } as unknown as IdentityNameView;
   render(<ActivityPanel agent={agent} activity={activity} names={names} />);
   expect(screen.getByText("Salman")).toBeInTheDocument();
-  expect(
-    screen.getByText("go", { selector: "summary span" }),
-  ).toBeInTheDocument();
+  expect(screen.getByText("go")).toBeInTheDocument();
 });
 
 it("pauses live feed updates while covered and reuses unchanged turns when new records arrive", () => {

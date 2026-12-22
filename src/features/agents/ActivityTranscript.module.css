@@ -120,9 +120,6 @@
   font-weight: var(--type-weight-medium);
   white-space: nowrap;
 }
-.statusDot[data-status="completed"] {
-  color: var(--text-success);
-}
 .statusDot[data-status="failed"] {
   color: var(--text-danger);
 }
@@ -166,9 +163,6 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding-inline-start: var(--space-4);
-  margin-inline-start: var(--space-2);
-  border-inline-start: 2px solid var(--border-standard);
   min-width: 0;
 }
 
@@ -196,10 +190,6 @@
   border-radius: var(--radius-md);
   overflow: hidden;
 }
-.cluster[open] {
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-inset-subtle);
-}
 
 .flatRun {
   display: block;
@@ -219,15 +209,9 @@
   border-radius: var(--radius-md);
   overflow: hidden;
 }
-.editCard[open] {
-  border: 1px solid var(--border-subtle);
-  background: var(--surface-panel);
-}
 
 .failureCard {
-  border-inline-start: 2px solid var(--border-danger);
   border-radius: var(--radius-md);
-  background: var(--surface-inset-subtle);
   overflow: hidden;
 }
 
@@ -259,8 +243,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
-  padding: var(--space-1) var(--space-3) var(--space-3);
-  border-block-start: 1px solid var(--border-standard);
+  padding: var(--space-1) 0 var(--space-2) var(--space-6);
   min-width: 0;
 }
 
@@ -304,11 +287,20 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* A row's clock time is secondary: it shows when the row is pointed at or
+ * focused, and the duration stays. */
+.stepMeta > time {
+  display: none;
+}
+summary:is(:hover, :focus-visible) .stepMeta > time {
+  display: inline;
+}
+
 .failureSummary {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
-  padding: var(--space-2) var(--space-3);
+  gap: var(--space-half);
+  padding: var(--space-1) var(--space-2);
   color: var(--text-danger);
   min-width: 0;
 }
@@ -348,15 +340,13 @@
   gap: var(--space-1);
   padding: var(--space-2) var(--space-3);
   background: var(--surface-inset-subtle);
-  border: 1px solid var(--border-standard);
   border-radius: var(--radius-lg);
   min-width: 0;
 }
 
 .answerCard {
   background: var(--surface-inset-subtle);
-  border-inline-start: 3px solid var(--border-accent);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   overflow: hidden;
   min-width: 0;
 }
@@ -385,8 +375,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3) var(--space-3);
-  border-top: 1px solid var(--border-subtle);
+  padding: 0 var(--space-3) var(--space-3);
 }
 
 .cardHead {
@@ -394,6 +383,9 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
+}
+.cardTime {
+  margin-inline-start: auto;
 }
 
 .avatarBox {
@@ -412,22 +404,11 @@
   text-overflow: ellipsis;
 }
 
-.exitTag {
-  color: var(--text-danger);
-  padding: 0 var(--space-1);
-  border-radius: var(--radius-sm);
-  background: var(--affordance-danger);
-  font-weight: var(--type-weight-medium);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
 .errorNote {
   margin: 0;
   padding: var(--space-2) var(--space-3);
-  border-inline-start: 2px solid var(--border-danger);
   background: var(--affordance-danger);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-md);
   color: var(--text-danger);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -438,8 +419,7 @@
   flex-direction: column;
   gap: var(--space-2);
   margin-block-start: var(--space-1);
-  padding-inline-start: var(--space-3);
-  border-inline-start: 2px solid var(--border-standard);
+  padding-inline-start: var(--space-6);
   min-width: 0;
 }
 
@@ -642,11 +622,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border-accent);
-  border-radius: var(--radius-lg);
-  background: var(--affordance-accent);
-  color: var(--text-accent);
+  padding: var(--space-1) var(--space-2);
+  color: var(--text-secondary);
   min-width: 0;
 }
 
@@ -681,7 +658,8 @@ html[data-keyboard-navigation]
 }
 
 @container transcript (max-width: 520px) {
-  .cwdTag {
+  .cwdTag,
+  .metaDetail {
     display: none;
   }
 }
@@ -690,25 +668,25 @@ html[data-keyboard-navigation]
   .turnBody {
     padding: var(--space-2);
   }
-  .rail {
-    padding-inline-start: var(--space-2);
-    margin-inline-start: var(--space-half);
+  .clusterBody,
+  .nestedBox {
+    padding-inline-start: var(--space-3);
   }
   .stepRow {
     padding-inline: var(--space-1);
     gap: var(--space-1);
   }
-  .clusterHead {
-    padding: var(--space-2);
-  }
+  /* Every row's caret sits on one left edge. */
+  .clusterHead,
   .failureSummary {
-    padding: var(--space-2);
+    padding-inline: var(--space-1);
+    gap: var(--space-1);
+  }
+  .failureTop {
+    gap: var(--space-1);
   }
   .failureExcerptLine {
     padding-inline-start: 0;
-  }
-  .stepMeta > time {
-    display: none;
   }
 }
 
