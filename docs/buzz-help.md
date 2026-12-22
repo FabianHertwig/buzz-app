@@ -530,6 +530,19 @@ if that desktop app is up and running.
   Private files need the `gh` CLI signed in (desktop only). Turn off
   **Settings → Plugins → GitHub → Links → Show GitHub cards** to hide those
   preview cards on this device; links stay clickable.
+- **Online documents.** With the Online documents plugin on (off by default),
+  links to Google Docs, Sheets, Slides and Drive, Microsoft 365 (SharePoint
+  and OneDrive), and GitHub Markdown files open beside the conversation in
+  Buzz's browser view where available (today, the macOS app), with **Open in
+  browser** for the original link. Google Docs, Sheets and Slides and
+  SharePoint `Doc.aspx`/`doc2.aspx`/`WopiFrame.aspx` links open read-only first
+  with a **View** / **Edit** switch. GitHub Markdown links (blob, raw, and
+  anchor forms) open on GitHub's rendered page ahead of the GitHub plugin's
+  file viewer (using your GitHub sign-in in the panel for private files rather
+  than the `gh` CLI), while non-Markdown files stay with GitHub's file viewer.
+  Elsewhere, when **Settings → Appearance → Open links in your browser** is on,
+  or (for GitHub Markdown) when **Settings → Plugins → GitHub → Links → Open
+  GitHub links in Buzz** is off, they open in your default browser.
 
 - **Video playback.** You can play a video while other previews are still loading.
   A spinner appears if playback has to wait for data, both in a message and in

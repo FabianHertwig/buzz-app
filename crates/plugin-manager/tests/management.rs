@@ -1504,6 +1504,7 @@ fn bundled_defaults_preserve_saved_choices_and_only_channels_is_required() {
             id,
             "buzz.acp"
                 | "buzz.docs"
+                | "buzz.online-documents"
                 | "buzz.pi"
                 | "buzz.usage"
                 | "buzz.reminders"

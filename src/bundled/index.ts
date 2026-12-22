@@ -73,6 +73,7 @@ import performanceDiagnosticsManifest from "./performance-diagnostics/manifest.j
 
 import bittiesManifest from "./bitties/manifest.json";
 import docsManifest from "./docs/manifest.json";
+import onlineDocumentsManifest from "./online-documents/manifest.json";
 import smartRoutingManifest from "./smart-routing/manifest.json";
 
 const codexHarness: BundledPlugin = {
@@ -190,6 +191,11 @@ export const bundledPlugins: readonly BundledPlugin[] = [
   {
     manifest: { ...docsManifest, apiVersion: 1 },
     load: () => import("./docs"),
+    enabledByDefault: false,
+  },
+  {
+    manifest: { ...onlineDocumentsManifest, apiVersion: 1 },
+    load: () => import("./online-documents"),
     enabledByDefault: false,
   },
   {
