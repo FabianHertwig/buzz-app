@@ -43,6 +43,7 @@ import { ProfilePeek } from "../profiles/ProfilePeek";
 import { profileTarget } from "../profiles/target";
 import styles from "./NewMessage.module.css";
 import { avatarMedia } from "../../shared/avatar-source";
+import { usePresenceStatus } from "../presence/react";
 
 export type RecipientChannel = Readonly<{
   id: string;
@@ -505,7 +506,7 @@ export function RecipientPicker({
       discriminator={discriminator(person)}
       verified={verifiedDetail(person)}
       query={needle}
-      media={session.media}
+      session={session}
       position={index + 1}
       count={keys.length}
     />
@@ -930,7 +931,8 @@ function optionKey(target: EventTarget | null) {
     : undefined;
 }
 
-/** Hover changes two rows; the other avatars and labels keep their render. */
+/** Hover changes two rows; the other avatars and labels keep their render.
+ * Presence subscribes per row, so only rows the list mounts watch. */
 const RecipientOption = memo(function RecipientOption({
   person,
   id,
@@ -938,7 +940,7 @@ const RecipientOption = memo(function RecipientOption({
   discriminator,
   verified,
   query,
-  media,
+  session,
   position,
   count,
 }: {
@@ -949,10 +951,12 @@ const RecipientOption = memo(function RecipientOption({
   /** The verified full name and handle, never an editable profile name. */
   verified: string | undefined;
   query: string;
-  media: RelaySession["media"];
+  session: RelaySession;
   position: number;
   count: number;
 }) {
+  const presence = usePresenceStatus(session.presence, person.pubkey);
+  const descriptionId = useId();
   return (
     <NavigationItem
       id={id}
@@ -962,6 +966,9 @@ const RecipientOption = memo(function RecipientOption({
       aria-posinset={position}
       aria-setsize={count}
       aria-label={`${[person.name, discriminator].filter(Boolean).join(" ")}${verified ? `, ${verified}` : ""}${person.isAgent ? ", Agent" : ""}`}
+      // A description rather than the name, as in channel members: the name
+      // stays the identity while presence arrives and changes.
+      aria-describedby={presence === "unknown" ? undefined : descriptionId}
       tabIndex={-1}
       selected={active}
       aria-selected={active}
@@ -970,9 +977,10 @@ const RecipientOption = memo(function RecipientOption({
         <Avatar
           alt=""
           fallback={person.name}
-          src={avatarMedia(person.picture, media)}
+          src={avatarMedia(person.picture, session.media)}
           size="default"
           shape={person.isAgent ? "squircle" : "circle"}
+          statusBadge={presence === "unknown" ? undefined : presence}
         />
       }
       label={
@@ -990,6 +998,11 @@ const RecipientOption = memo(function RecipientOption({
             />
           </span>
           {verified && <small className={styles.agent}>{verified}</small>}
+          {presence !== "unknown" && (
+            <span className="sr-only" id={descriptionId}>
+              Presence: {presence}
+            </span>
+          )}
         </span>
       }
       trailing={
