@@ -2,7 +2,8 @@
 // their replies. goose owns the sessions; nothing here writes them. What each
 // session said is kept while the app runs, so a later read exports only the
 // sessions goose updated since, and what settled is kept in the usage cache
-// for the next time the app starts. A read lists only the sessions with a
+// for the next time the app starts, each session as it is read, so a read that
+// stops keeps what it had. A read lists only the sessions with a
 // message since the last listing the app made while running, so it pages
 // through goose's history once per start and then about once a day, not on
 // every read.
@@ -226,6 +227,9 @@ type Workspace = {
         stop: AbortController;
         /** The caches of the communities taking part in it, saved to. */
         targets: Set<UsageCache>;
+        /** The settled sessions it has read so far, for an agent or a
+         * community that joins it after they were saved. */
+        saved: Map<string, Read>;
       }
     | undefined;
 };
@@ -270,25 +274,17 @@ async function refresh(
       ? read
       : undefined;
   };
-  const { rows, messages } = await history.workspace(
-    workspaces,
-    from,
-    (row) => !kept(row),
-    signal,
-  );
   let before = startedAt;
   // Into what earlier reads found: sessions outside this read's range stay
   // for a wider one, and those listed before stay as they were.
-  for (const row of rows) {
-    const messagesRead = messages.get(row.sessionId);
-    if (!messagesRead) continue;
+  const add = async (row: GooseSessionRow, messages: readonly Message[]) => {
     const previous = state.reads.get(row.sessionId);
     const staleCached =
       !!previous?.settled &&
       previous.at === row.at &&
       !!previous.cached &&
       missingPrompt(previous.session);
-    const session = sessionUsage(row.sessionId, messagesRead);
+    const session = sessionUsage(row.sessionId, messages);
     if (staleCached && !session?.observations.length) {
       state.reads.set(row.sessionId, {
         at: previous.at,
@@ -296,13 +292,13 @@ async function refresh(
         owner: previous.owner,
         session: previous.session,
       });
-      continue;
+      return;
     }
     const next = session && (await withRevision(session));
     const read: Read = {
       at: row.at,
       settled: row.at < startedAt - SETTLE_MS,
-      owner: ownerOf(messagesRead),
+      owner: ownerOf(messages),
       session: next,
     };
     state.reads.set(row.sessionId, read);
@@ -314,7 +310,8 @@ async function refresh(
       )
         save(row.sessionId, read);
     } else before = Math.min(before, row.lastAt);
-  }
+  };
+  await history.workspace(workspaces, from, (row) => !kept(row), add, signal);
   return before;
 }
 
@@ -489,6 +486,13 @@ async function listing(
       }
     }
   }
+  const saveTo = (target: UsageCache, sessionId: string, read: Read) =>
+    save(
+      target,
+      sessionId,
+      read,
+      !!read.owner && !!current.members.get(target)?.has(read.owner),
+    );
   let reading = current.reading;
   // One stopped because every agent waiting on it was cancelled is ending; a
   // read that starts meanwhile, as when the page opens again, starts anew, as
@@ -496,11 +500,10 @@ async function listing(
   if (!reading || reading.stop.signal.aborted || reading.since > since) {
     const stop = new AbortController();
     const targets = new Set<UsageCache>();
-    const member = (target: UsageCache, read: Read) =>
-      !!read.owner && !!current.members.get(target)?.has(read.owner);
+    const saved = new Map<string, Read>();
     const saveSettled = (sessionId: string, read: Read) => {
-      for (const target of targets)
-        save(target, sessionId, read, member(target, read));
+      saved.set(sessionId, read);
+      for (const target of targets) saveTo(target, sessionId, read);
     };
     // Lists only what is new since the last listing, when it covers the
     // period and the same folders and lists the whole period daily; else
@@ -526,6 +529,7 @@ async function listing(
       since,
       stop,
       targets,
+      saved,
       done: refresh(history, paths, current, from, stop.signal, saveSettled)
         .then((before) => {
           // Memory lost sessions since: the listing no longer holds.
@@ -563,7 +567,12 @@ async function listing(
     current.reading = reading = started;
   }
   const shared = reading;
-  if (usage) shared.targets.add(usage);
+  if (usage) {
+    const joined = !shared.targets.has(usage);
+    shared.targets.add(usage);
+    for (const [sessionId, read] of shared.saved)
+      if (joined || read.owner === agent) saveTo(usage, sessionId, read);
+  }
   shared.readers += 1;
   const leave = () => {
     shared.readers -= 1;
