@@ -3,7 +3,7 @@ import type {
   ConversationExtensions,
   MinimizationPolicy,
 } from "../conversation/contracts";
-import type { Agents } from "./types";
+import type { Agent, Agents } from "./types";
 
 const id = "shared-channel-mentions";
 
@@ -21,11 +21,42 @@ export function mentionPolicyActive(
 }
 
 export function mentionPolicy(
-  agents: Pick<Agents, "subscribe" | "find">,
+  agents: Pick<Agents, "subscribe" | "find" | "snapshot">,
 ): MinimizationPolicy {
+  // Timers, activity and other agent updates don't affect the timeline.
+  const preferences = (list: readonly Agent[]) =>
+    new Map(
+      list.map(({ pubkey, owner, sharedChannels }) => [
+        pubkey,
+        {
+          owner,
+          minimize: !!sharedChannels?.minimizeMentions,
+          expand: !!sharedChannels?.keepExpandedForOwner,
+        },
+      ]),
+    );
   return {
     id,
-    subscribe: (listener) => agents.subscribe(listener),
+    subscribe(listener) {
+      let previous = preferences(agents.snapshot().agents);
+      return agents.subscribe(() => {
+        const next = agents.snapshot().agents;
+        if (
+          previous.size === next.length &&
+          next.every(({ pubkey, owner, sharedChannels }) => {
+            const old = previous.get(pubkey);
+            return (
+              old?.owner === owner &&
+              old.minimize === !!sharedChannels?.minimizeMentions &&
+              old.expand === !!sharedChannels?.keepExpandedForOwner
+            );
+          })
+        )
+          return;
+        previous = preferences(next);
+        listener();
+      });
+    },
     keepExpanded: ({ layout, message, viewer }) =>
       layout === "timeline" &&
       !!message.threadTitle &&

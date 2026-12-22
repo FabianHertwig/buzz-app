@@ -24,7 +24,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
 import { SubtaskIcon } from "../../shared/design-system/icons";
 import { mentionPolicy } from "../agents/mention-policy";
-import type { Agent } from "../agents/types";
+import type { Agent, AgentsSnapshot } from "../agents/types";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 import type {
   ConversationExtensions,
@@ -775,16 +775,23 @@ it("leaves an ineligible card full size and falls back through a failed title, b
 });
 
 it("keeps a minimized mention expanded only for its author while both switches are on", () => {
-  let sharedChannels: Agent["sharedChannels"];
+  let agent = { pubkey: "nova", owner: VIEWER } as Agent;
   const listeners = new Set<() => void>();
-  const policy = mentionPolicy({
-    find: (key) =>
-      key === "nova" ? ({ owner: VIEWER, sharedChannels } as Agent) : undefined,
-    subscribe(listener) {
+  const source = {
+    snapshot: (): AgentsSnapshot => ({
+      status: "ready",
+      agents: [agent],
+      running: [],
+      interrupted: [],
+      teams: [],
+    }),
+    find: (key: string) => (key === agent.pubkey ? agent : undefined),
+    subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-  });
+  };
+  const policy = mentionPolicy(source);
   const options = {
     additions: { minimizationPolicies: contribution(policy) },
     gutterMode: false,
@@ -801,17 +808,32 @@ it("keeps a minimized mention expanded only for its author while both switches a
     screen.queryByRole("button", { name: /Thread by .*Review the plan/ });
   const owner = createHarness(options);
   expect(title()).toBeVisible();
-  const change = (minimizeMentions: boolean, keepExpandedForOwner: boolean) => {
-    sharedChannels = { minimizeMentions, keepExpandedForOwner };
+  const update = (changes: Partial<Agent>) => {
+    agent = { ...agent, ...changes };
     act(() => {
       for (const notify of listeners) notify();
     });
   };
+  const change = (minimizeMentions: boolean, keepExpandedForOwner: boolean) =>
+    update({ sharedChannels: { minimizeMentions, keepExpandedForOwner } });
+  const refresh = vi.fn();
+  const off = policy.subscribe(refresh);
+  update({ name: "Nova" });
+  expect(refresh).not.toHaveBeenCalled();
   change(true, false);
   expect(title()).toBeVisible();
   change(true, true);
   expect(title()).toBeNull();
   expect(screen.getByText("Review the plan")).toBeVisible();
+  refresh.mockClear();
+  update({ name: "Renamed" });
+  change(true, true);
+  expect(refresh).not.toHaveBeenCalled();
+  off();
+  update({ owner: PEER });
+  expect(title()).toBeVisible();
+  update({ owner: VIEWER });
+  expect(title()).toBeNull();
   change(false, true);
   expect(title()).toBeVisible();
   change(true, true);
