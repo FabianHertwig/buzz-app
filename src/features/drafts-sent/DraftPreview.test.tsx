@@ -1496,7 +1496,7 @@ it.each(["deny", "omit", "all"] as const)(
     else if (loss === "omit")
       discovery.retain(new Set(), discovery.rosterVersions());
     else discovery.denyAll();
-    discovery.resume("room", details);
+    discovery.resumeAccepted("room", [details]);
     const preview = discovery.get("room");
     expect(preview?.members).toContain(viewer);
     expect(preview?.viewerMembership?.joined).toBe(false);

@@ -18,7 +18,7 @@ export type DraftAttachment = Readonly<{
   status: "queued" | "preparing" | "uploading" | "ready" | "error";
   uploaded?: UploadedAttachment;
   error?: string | undefined;
-  missingEncoder?: boolean | undefined;
+  encoderIssue?: "ffmpeg" | "broken_ffmpeg" | undefined;
   /** The relay refused this file's type, so the same bytes cannot upload. */
   unsupported?: true | undefined;
   /** Host-reported bytes for the current prepared transfer. */
@@ -355,8 +355,11 @@ export function attachmentDraft(
             error instanceof Error
               ? error.message
               : "Upload failed. Retry or remove this file.",
-          missingEncoder:
-            error instanceof UploadError && error.code === "ffmpeg",
+          encoderIssue:
+            error instanceof UploadError &&
+            (error.code === "ffmpeg" || error.code === "broken_ffmpeg")
+              ? error.code
+              : undefined,
           unsupported:
             (error instanceof UploadError && error.code === "type") ||
             undefined,
@@ -541,7 +544,7 @@ export function attachmentDraft(
         status: "queued",
         error: undefined,
         transfer: undefined,
-        missingEncoder: undefined,
+        encoderIssue: undefined,
         unsupported: undefined,
       });
       paused = false;

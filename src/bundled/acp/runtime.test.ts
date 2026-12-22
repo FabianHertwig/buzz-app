@@ -487,6 +487,196 @@ describe("AcpRuntime", () => {
     harness?.turns[0]?.finish("cancelled");
   });
 
+  it.each([
+    "end_turn",
+    "final",
+    "stop",
+    "failure",
+    "shutdown",
+    "removed",
+    "unknown",
+  ])(
+    "exposes completion support before a local receipt, then distinguishes %s",
+    async (ending) => {
+      const config = await confirmed();
+      let signal: AbortSignal | undefined;
+      const saved: string[] = [];
+      const call = async (client: Parameters<AddedTool["call"]>[0]) => {
+        if (!client.signal) throw new Error("Cancellation required");
+        client.signal.throwIfAborted();
+        expect(client.normalCompletionReason).toBe(
+          "The ACP turn completed normally",
+        );
+        signal = client.signal;
+        expect(signal?.aborted).toBe(false);
+        saved.push("operation");
+        return JSON.stringify({ status: "saved", persistence: "device" });
+      };
+      const f = setup(
+        { hold: true },
+        {
+          added: () => [
+            {
+              name: "fixture_save",
+              description: "Save locally",
+              inputSchema: { type: "object" },
+              call,
+            },
+          ],
+        },
+      );
+      const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+      try {
+        f.sync(config);
+        await f.deliver(message("1", "save"), config, undefined, {
+          interruptible,
+        }).run;
+        await vi.waitFor(() =>
+          expect(f.fake.harnesses[0]?.turns).toHaveLength(1),
+        );
+        const harness = f.fake.harnesses[0];
+        const turn = harness?.turns[0];
+        if (!harness || !turn) throw new Error("Missing turn");
+        const receipt = await harness.mcp(turn.sessionId, "tools/call", {
+          name: "fixture_save",
+        });
+        expect(JSON.stringify(receipt)).toContain("saved");
+        expect(signal?.aborted).toBe(false);
+        if (ending === "final") {
+          await harness.mcp(turn.sessionId, "tools/call", {
+            name: "send",
+            arguments: { text: "Done", audience: "everyone", final: true },
+          });
+        } else if (ending === "stop") {
+          await interruptible.mock.calls[0]?.[0]();
+          turn.finish();
+        } else if (ending === "failure") turn.fail(-32000, "Provider failed");
+        else if (ending === "shutdown") f.runtime.dispose();
+        else if (ending === "removed") f.runtime.sync([]);
+        else turn.finish(ending);
+        await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+        expect(Object.getPrototypeOf(signal?.reason)).toBe(Error.prototype);
+        expect(signal?.reason.message).toBe(
+          ending === "end_turn" || ending === "final"
+            ? "The ACP turn completed normally"
+            : "The turn has ended",
+        );
+        if (["failure", "shutdown", "removed"].includes(ending)) {
+          await expect(
+            harness.mcp(turn.sessionId, "tools/call", {
+              name: "fixture_save",
+            }),
+          ).rejects.toThrow("No Buzz MCP server");
+        } else {
+          expect(
+            await harness.mcp(turn.sessionId, "tools/call", {
+              name: "fixture_save",
+            }),
+          ).toMatchObject({ result: { isError: true } });
+        }
+        expect(saved).toEqual(["operation"]);
+        turn.finish();
+      } finally {
+        f.runtime.dispose();
+      }
+    },
+  );
+
+  it("keeps the next saved receipt cancellable after a stopped final send completes", async () => {
+    const config = await confirmed({ scope: "channel" });
+    let signal: AbortSignal | undefined;
+    const f = setup(
+      { hold: true },
+      {
+        added: () => [
+          {
+            name: "fixture_save",
+            description: "Save locally",
+            inputSchema: { type: "object" },
+            call: async (client) => {
+              client.signal?.throwIfAborted();
+              expect(client.normalCompletionReason).toBe(
+                "The ACP turn completed normally",
+              );
+              signal = client.signal;
+              return "saved";
+            },
+          },
+        ],
+      },
+    );
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    f.agent.publish.mockImplementationOnce(async (template) => {
+      await held;
+      return { ...message("9", template.content), ...template };
+    });
+    const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+    try {
+      f.sync(config);
+      await f.deliver(message("1", "save"), config, undefined, {
+        interruptible,
+      }).run;
+      await vi.waitFor(() =>
+        expect(f.fake.harnesses[0]?.turns).toHaveLength(1),
+      );
+      const harness = f.fake.harnesses[0];
+      const turn = harness?.turns[0];
+      if (!harness || !turn) throw new Error("Missing turn");
+      expect(
+        JSON.stringify(
+          await harness.mcp(turn.sessionId, "tools/call", {
+            name: "fixture_save",
+          }),
+        ),
+      ).toContain("saved");
+      const final = harness.mcp(turn.sessionId, "tools/call", {
+        name: "send",
+        arguments: { text: "Done", audience: "everyone", final: true },
+      });
+      await vi.waitFor(() => expect(f.agent.publish).toHaveBeenCalledTimes(1));
+      await interruptible.mock.calls[0]?.[0]();
+      const firstSignal = signal;
+      const reason = signal?.reason;
+      expect(reason?.message).toBe("The turn has ended");
+      turn.finish("cancelled");
+      await f.workingUntil.mock.calls[0]?.[0];
+      await f.deliver(message("2", "save again"), config, undefined, {
+        interruptible,
+      }).run;
+      await vi.waitFor(() => expect(harness.turns).toHaveLength(2));
+      const next = harness.turns[1];
+      if (!next) throw new Error("Missing next turn");
+      expect(next.sessionId).toBe(turn.sessionId);
+      expect(
+        JSON.stringify(
+          await harness.mcp(next.sessionId, "tools/call", {
+            name: "fixture_save",
+          }),
+        ),
+      ).toContain("saved");
+      const nextSignal = signal;
+      expect(nextSignal).toBeDefined();
+      expect(nextSignal).not.toBe(firstSignal);
+      expect(nextSignal?.aborted).toBe(false);
+      release();
+      await final;
+      await flush();
+      expect(firstSignal?.reason).toBe(reason);
+      expect(nextSignal?.aborted).toBe(false);
+      await vi.waitFor(() => expect(interruptible).toHaveBeenCalledTimes(2));
+      await interruptible.mock.calls[1]?.[0]();
+      expect(nextSignal?.aborted).toBe(true);
+      expect(nextSignal?.reason.message).toBe("The turn has ended");
+      next.finish("cancelled");
+    } finally {
+      release();
+      f.runtime.dispose();
+    }
+  });
+
   it("hands a Solo chat's Canvas to each turn, and a shared channel's to none", async () => {
     const config = await confirmed();
     for (const solo of [true, false]) {

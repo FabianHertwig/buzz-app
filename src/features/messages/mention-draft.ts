@@ -1,7 +1,10 @@
 import { forwardReference, type ForwardReference } from "./forward-clipboard";
 import { canonicalChatCard } from "./chat-cards";
+import { chipLabel } from "./composer-token";
+import type { TeamMention } from "../relay/team-mentions";
 import {
   projectComposerDocument,
+  readComposerDocument,
   readComposerSnapshot,
 } from "./composer-document";
 
@@ -12,9 +15,17 @@ export type MentionRecipient = Readonly<{
   explicit?: true;
   /** The chooser offered this recipient as an agent. */
   agent?: true;
+  /** Typed with `@.`: the message names them without notifying them, as a
+   * reference. A quiet span is kept in the draft's `quiet`, never in its
+   * `recipients`. */
+  quiet?: true;
+  /** Suggested by a recipient set, not chosen by the viewer. */
+  automatic?: true;
 }>;
+/** One recipient on a span. A team chip projects one per member, each with
+ * the team's name as `team`: then the span is `@team`, not `@name`. */
 export type DraftRecipient = MentionRecipient &
-  Readonly<{ start: number; end: number }>;
+  Readonly<{ start: number; end: number; team?: string }>;
 
 let humanMentionSelection = false;
 /** The host's own composer entry points can collect local send evidence. */
@@ -35,16 +46,32 @@ export function editorMention({
   pubkey,
   name,
   agent,
+  quiet,
 }: MentionRecipient): MentionRecipient {
   return {
     pubkey,
     name,
     ...(humanMentionSelection ? { explicit: true } : {}),
     ...(agent === true ? { agent } : {}),
+    ...(quiet === true ? { quiet } : {}),
   };
 }
 
 export const hasHumanMentionSelection = () => humanMentionSelection;
+/** `text` without the spans `recipients` cover; a team's span counts once. */
+export function withoutSpans(
+  text: string,
+  recipients: readonly Readonly<{ start: number; end: number }>[],
+) {
+  const spans = [
+    ...new Map(
+      recipients.map((item) => [`${item.start}:${item.end}`, item]),
+    ).values(),
+  ].sort((a, b) => b.start - a.start);
+  for (const { start, end } of spans)
+    text = text.slice(0, start) + text.slice(end);
+  return text;
+}
 // Serializable draft metadata must not expose editor implementation types to plugins.
 export type ComposerSnapshot = { version: 1; content: unknown };
 /** A name Space committed before the chooser could decide. The editor resolves
@@ -65,6 +92,9 @@ export type MentionDraft = {
   /** GIF image Markdown staged in the attachment row; sent after the caption. */
   gifs?: readonly string[];
   recipients: readonly DraftRecipient[];
+  /** People named with `@.`: sent as references, so the message names them
+   * without notifying them. Never recipients. */
+  quiet?: readonly DraftRecipient[];
   /** Projection of the live document only; `mentionDraft()` never restores one. */
   pending?: readonly PendingMention[];
   document?: ComposerSnapshot;
@@ -116,27 +146,31 @@ export function mentionDraft(value: unknown): MentionDraft {
   if (!value || typeof value !== "object") return { text: "", recipients: [] };
   const record = value as Record<string, unknown>;
   const doc = readComposerSnapshot(record.document);
-  const { text, recipients, document } = doc
+  const { text, recipients, quiet, document } = doc
     ? projectComposerDocument(doc).draft
     : record;
   if (typeof text !== "string") return { text: "", recipients: [] };
-  const safe = Array.isArray(recipients)
-    ? recipients.filter(
-        (item): item is DraftRecipient =>
-          !!item &&
-          typeof item === "object" &&
-          typeof item.pubkey === "string" &&
-          /^[0-9a-f]{64}$/.test(item.pubkey) &&
-          typeof item.name === "string" &&
-          !!item.name.trim() &&
-          Number.isInteger(item.start) &&
-          Number.isInteger(item.end) &&
-          item.start >= 0 &&
-          item.end <= text.length &&
-          text.slice(item.start, item.end) === `@${item.name}` &&
-          mentionBoundary(text, item.end),
-      )
-    : [];
+  const spans = (list: unknown, teams: boolean) =>
+    Array.isArray(list)
+      ? list.filter(
+          (item): item is DraftRecipient =>
+            !!item &&
+            typeof item === "object" &&
+            typeof item.pubkey === "string" &&
+            /^[0-9a-f]{64}$/.test(item.pubkey) &&
+            typeof item.name === "string" &&
+            !!item.name.trim() &&
+            (item.team === undefined || (teams && chipLabel(item.team))) &&
+            Number.isInteger(item.start) &&
+            Number.isInteger(item.end) &&
+            item.start >= 0 &&
+            item.end <= text.length &&
+            text.slice(item.start, item.end) === `@${item.team ?? item.name}` &&
+            mentionBoundary(text, item.end),
+        )
+      : [];
+  const safe = spans(recipients, true).filter((item) => item.quiet !== true);
+  const named = spans(quiet, false).filter((item) => item.quiet === true);
   // Drafts saved before the rename keep their cards under `sessionCards`.
   const cards = Array.isArray(record.chatCards)
     ? record.chatCards
@@ -167,17 +201,37 @@ export function mentionDraft(value: unknown): MentionDraft {
           ),
         }
       : {}),
-    ...(doc ? { document: document as ComposerSnapshot } : {}),
+    // See `savedDraft`: a generated document only carries the suggestions.
+    ...(doc && record.generated !== true
+      ? { document: document as ComposerSnapshot }
+      : {}),
     recipients: safe
       .slice(0, 32)
-      .map(({ pubkey, name, start, end, explicit, agent }) => ({
-        pubkey,
-        name,
-        start,
-        end,
-        ...(explicit === true ? { explicit } : {}),
-        ...(agent === true ? { agent } : {}),
-      })),
+      .map(
+        ({ pubkey, name, team, start, end, explicit, agent, automatic }) => ({
+          pubkey,
+          name,
+          ...(team === undefined ? {} : { team }),
+          start,
+          end,
+          ...(explicit === true ? { explicit } : {}),
+          ...(agent === true ? { agent } : {}),
+          ...(automatic === true ? { automatic } : {}),
+        }),
+      ),
+    ...(named.length
+      ? {
+          // Not trimmed: a paste over the limit is refused whole, never cut
+          // short into plain text.
+          quiet: named.map(({ pubkey, name, start, end }) => ({
+            pubkey,
+            name,
+            start,
+            end,
+            quiet: true as const,
+          })),
+        }
+      : {}),
   };
 }
 /** What counts as a draft everywhere: text, an attached chat or GIF, or `files`.
@@ -198,24 +252,53 @@ export function hasDraftContent(value: MentionDraft, files = 0): boolean {
 export function legacyFollowupDraft(value: MentionDraft): boolean {
   return !value.document && addressingOnly(value);
 }
+/** Where a draft keeps the agents the viewer picked in its Solo toolbar. */
+export const draftAgentsKey = (draftKey: string) => `${draftKey}:agents`;
+/** `draft` as every save writes it: whom a set suggested is only in the
+ * document, where an earlier build doesn't look, never in `recipients`. A draft
+ * the editor never wrote, as a send leaves, gets a document for this alone,
+ * marked `generated` so reading it back doesn't make the draft the viewer's.
+ * Suggested tags alone are not a draft: the set gives them again. */
+export function savedDraft(
+  draft: MentionDraft,
+): MentionDraft & { generated?: true } {
+  const recipients = draft.recipients.filter((person) => !person.automatic);
+  if (recipients.length === draft.recipients.length) return draft;
+  if (draft.document) return { ...draft, recipients };
+  if (!recipients.length && addressingOnly(draft))
+    return { ...draft, text: "", recipients };
+  const { document } = projectComposerDocument(
+    readComposerDocument(draft, [...draft.recipients, ...(draft.quiet ?? [])]),
+  ).draft;
+  return { ...draft, recipients, document, generated: true };
+}
+/** What storage holds once `draft` is saved. Compare storage with this, never
+ * with the open draft, which keeps its suggestions among its recipients. */
+export const draftRevision = (draft: MentionDraft) =>
+  JSON.stringify(savedDraft(draft));
+/** Whether a saved draft is the viewer's, even emptied by hand: the editor
+ * saves its document snapshot. What a send leaves behind has none, and nor
+ * does a follow-up an earlier release saved. Pass null for nothing saved. */
+export function authoredDraft(saved: unknown): boolean {
+  if (saved === null) return false;
+  const draft = mentionDraft(saved);
+  return !!draft.document || !!draft.quiet?.length || hasDraftContent(draft);
+}
 /** Selected recipients and nothing else: no prose outside their spans and no
  * attached chat or GIF. */
 export function addressingOnly(value: MentionDraft): boolean {
   if (
     value.forward ||
     !value.recipients.length ||
+    value.quiet?.length ||
     value.chatCards?.length ||
     value.gifs?.length
   )
     return false;
-  let rest = value.text;
-  for (const { start, end } of [...value.recipients].sort(
-    (a, b) => b.start - a.start,
-  ))
-    rest = rest.slice(0, start) + rest.slice(end);
-  return !rest.trim();
+  return !withoutSpans(value.text, value.recipients).trim();
 }
-/** Prefill exact, already-selected identities; never infer recipients from prose. */
+/** Prefill exact, already-selected identities; never infer recipients from prose.
+ * Whoever a set suggested stays suggested, unless the viewer tagged them too. */
 export function followupDraft(
   recipients: readonly MentionRecipient[],
 ): MentionDraft {
@@ -227,7 +310,30 @@ export function followupDraft(
     const text = `@${name} `;
     if (start + text.length > 16000) break;
     next.text += text;
-    spans.push({ pubkey, name, start, end: next.text.length - 1 });
+    const automatic = recipients.every(
+      (item) => item.pubkey !== pubkey || item.automatic,
+    );
+    spans.push({
+      pubkey,
+      name,
+      start,
+      end: next.text.length - 1,
+      ...(automatic ? { automatic } : {}),
+    });
   }
   return mentionDraft({ text: next.text, recipients: spans });
+}
+
+/** The saved teams `draft` tags, each with every member its chips tag. */
+export function draftTeams(
+  draft: Pick<MentionDraft, "recipients">,
+): readonly TeamMention[] {
+  const teams = new Map<string, Set<string>>();
+  for (const { team, pubkey } of draft.recipients)
+    if (team !== undefined)
+      teams.set(team, (teams.get(team) ?? new Set()).add(pubkey));
+  return [...teams].map(([name, members]) => ({
+    name,
+    members: [...members],
+  }));
 }

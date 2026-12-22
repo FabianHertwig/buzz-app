@@ -54,6 +54,7 @@ import {
   type SyntheticEvent,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
+import { useRelayMutes } from "../../features/relay/useNeedsYou";
 import { readView, writeView } from "../../shared/view-state";
 import { Button } from "../../shared/design-system/ui/Button";
 import { NavigationSectionHeading } from "../../shared/design-system/ui/NavigationSection";
@@ -329,9 +330,10 @@ export function SoloWorkspaces({
   };
   const showsUnreadsFirst = useSidebarUnreadsFirst(scope);
   const notify = useToastNotification();
+  const relayMutes = useRelayMutes(session);
   const waiting = useWaitingChannels(
     session.unread,
-    snapshot.data?.muted,
+    relayMutes ?? snapshot.data?.muted,
     openChat,
   );
   const assigned = snapshot.data?.assignments ?? {};

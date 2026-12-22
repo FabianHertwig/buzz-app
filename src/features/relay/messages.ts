@@ -30,6 +30,7 @@ import { canClaimThreadTitle } from "../messages/thread-title-line";
 import type { AgentInvocationIntent } from "../agents/session-admission";
 import { PIN_KIND, UNPIN_KIND } from "./pins";
 import type { RelaySession } from "./session";
+import { teamMentionTags } from "./team-mentions";
 
 /** The agent service binds its active matcher to each live relay session. */
 export const replyInvocationIntents = new WeakMap<
@@ -803,6 +804,8 @@ export function createMessages(
               ? []
               : [...row.mentions, ...(row.mentionReferences ?? [])],
           ),
+          // Its members are references above, so a team's names still read as one chip.
+          ...(row.edited ? [] : teamMentionTags(row.teamMentions ?? [])),
           ...(row.emoji ?? []).map((emoji) => [
             "emoji",
             emoji.shortcode,

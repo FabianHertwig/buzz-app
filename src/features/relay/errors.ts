@@ -16,6 +16,11 @@ export class ReadError extends Error {
     this.name = "ReadError";
   }
 }
+export class RelayReadTooLarge extends ReadError {
+  constructor() {
+    super("invalid-response", "Relay response exceeds the read budget");
+  }
+}
 /** A request the relay or a validator refused as written: sending it again
  * unchanged fails the same way. */
 export class RefusalError extends Error {

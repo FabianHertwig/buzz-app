@@ -1,14 +1,21 @@
-import { publishStable } from "../../shared/freeze-array.ts";
+import { isStableArray, publishStable } from "../../shared/freeze-array.ts";
+import { channelAt } from "../relay/list-index";
 import { checkedHandle } from "./profile-mentions";
 import { useChannelIdentityNames } from "../identity-names/react";
-import { useMemo, useSyncExternalStore, type ReactNode } from "react";
+import {
+  Fragment,
+  useMemo,
+  useSyncExternalStore,
+  type ComponentPropsWithRef,
+  type ReactNode,
+} from "react";
 import { AtIcon, RobotIcon } from "../../shared/design-system/icons/index";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { avatarMedia } from "../../shared/avatar-source";
 import type { RelaySession } from "../relay/session";
 import type { ComposerSession } from "./composer-session";
 import type { ChannelList, ChannelSummary, Profile } from "../relay/contracts";
-import { messageReferences } from "./message-references";
+import { mentionedChannels, messageReferences } from "./message-references";
 import { MessageLink } from "../conversation/MessageLink";
 import type { ConversationExtensions } from "../conversation/contracts";
 import { parseBuzzLink } from "../navigation/buzz-links";
@@ -92,6 +99,7 @@ export function ProfileMention({
   signed = false,
   reference = false,
   handles,
+  hideAvatar,
   media,
 }: {
   text: string;
@@ -107,7 +115,9 @@ export function ProfileMention({
   viewer: string | undefined;
   resolveName: (pubkey: string, fallback: string) => string;
   onOpen?: ((target: string) => unknown) | undefined;
-  /** Without it the chip keeps its icon. */
+  /** Suppress even inline pictures in text-only previews. */
+  hideAvatar?: boolean;
+  /** Resolves remote avatars. Inline pictures need no media lookup. */
   media?: ((url: string, size: "small") => string | undefined) | undefined;
 }) {
   const key = profileKey(target);
@@ -145,9 +155,10 @@ export function ProfileMention({
               ? (profiles.get(key)?.name ?? shown)
               : shown,
         );
-  const avatar = key
-    ? avatarMedia(profiles.get(key)?.picture, media)
-    : undefined;
+  const avatar =
+    key && !hideAvatar
+      ? avatarMedia(profiles.get(key)?.picture, media)
+      : undefined;
   const Mention = onOpen ? "button" : "span";
   // Selection copy reads the identity and the whole label (selection-copy.ts).
   return (
@@ -155,7 +166,8 @@ export function ProfileMention({
       type={onOpen ? "button" : undefined}
       className={styles.link}
       data-mention-kind={agent ? "agent" : "person"}
-      data-mention-self={key && key === viewer ? "" : undefined}
+      // A name that wasn't notified reads as not notified, you included.
+      data-mention-self={key && key === viewer && !reference ? "" : undefined}
       data-mention-reference={reference ? "" : undefined}
       title={reference ? `${label} wasn't notified` : undefined}
       data-profile-target={target}
@@ -173,6 +185,45 @@ export function ProfileMention({
     >
       <MentionLabel agent={agent} label={label} avatar={avatar} />
     </Mention>
+  );
+}
+/** A tagged team's chip, as messages show it: the team's name as sent, with
+ * an agent mention's look. It stands for its members' names in the text;
+ * `copied` is what a copy of it keeps of them, and `unnotified` the ones a
+ * copy must not notify either. A button with no action of its own, so a peek
+ * can take it as its trigger: extra props and `ref` go to the button. Inert
+ * previews draw a span. A `reference` is a team whose message notified none of its members. */
+export function TeamMentionChip({
+  name,
+  copied,
+  unnotified,
+  reference = false,
+  interactive = true,
+  ...rest
+}: {
+  name: string;
+  copied: string;
+  unnotified: readonly string[];
+  reference?: boolean;
+  interactive?: boolean;
+} & Omit<ComponentPropsWithRef<"button">, "children">) {
+  const chip = {
+    className: styles.link,
+    "data-mention-kind": "agent",
+    "data-buzz-team": copied,
+    "data-team-unnotified": unnotified.join(" ") || undefined,
+    "data-mention-reference": reference ? "" : undefined,
+    title: reference ? `${name} wasn't notified` : undefined,
+    // Selection copy reads the label as the text it shows.
+    "data-mention-name": name,
+  };
+  const label = <MentionLabel agent label={name} />;
+  return interactive ? (
+    <button type="button" aria-label={`Team ${name}`} {...rest} {...chip}>
+      {label}
+    </button>
+  ) : (
+    <span {...chip}>{label}</span>
   );
 }
 /** The only channel fields a reference may read; the rest can be out of date. */
@@ -195,7 +246,7 @@ export const emptyReferenceDirectory = {
 const noop = () => () => {};
 const profilesSnapshot = () => emptyProfiles;
 const channelsSnapshot = () => emptyChannels;
-const agentsSnapshot = () => undefined;
+const agentsSnapshot = () => emptyAgents;
 type ChannelLists = Pick<RelaySession["channels"], "list" | "openDirectory">;
 const referenced = new WeakMap<
   ChannelLists,
@@ -254,17 +305,126 @@ function referenceChannels(queries: ChannelLists) {
       )
     : channels;
   const named =
-    combined === prior?.named || combined === channels
+    combined === prior?.named
       ? combined
-      : publishStable(combined);
+      : isStableArray(combined)
+        ? combined
+        : publishStable(combined);
   const entry = { list, open, channels, named };
   referenced.set(queries, entry);
   return entry;
 }
 
+const identitiesOf = new WeakMap<
+  object,
+  { source: AgentLibrary["identities"]; stable: AgentLibrary["identities"] }
+>();
+const sameIdentity = (
+  a: AgentLibrary["identities"][number],
+  b: AgentLibrary["identities"][number] | undefined,
+) =>
+  a.pubkey === b?.pubkey &&
+  a.name === b.name &&
+  a.avatar === b.avatar &&
+  a.definitionId === b.definitionId;
+/** Every inventory read replaces the identity list, and a read's own progress
+ * replaces the snapshot around it. Keep the prior list while every identity a
+ * reference reads is unchanged, so mounted rows render only for a real change. */
+function agentIdentities(library: NonNullable<RelaySession["agentLibrary"]>) {
+  const source = library.snapshot().identities;
+  const prior = identitiesOf.get(library);
+  if (prior?.source === source) return prior.stable;
+  const stable =
+    prior &&
+    prior.stable.length === source.length &&
+    source.every((identity, index) =>
+      sameIdentity(identity, prior.stable[index]),
+    )
+      ? prior.stable
+      : source;
+  identitiesOf.set(library, { source, stable });
+  return stable;
+}
+
+/** Whether markdown entities or backslash escapes could spell a `#name` or URL
+ * differently after parsing; callers keep the original shared directory then. */
+const hasMarkdownEscapes = (texts: readonly string[]) =>
+  texts.some((text) => /[\\&]/.test(text));
+
+/** Whether any text can carry a Buzz or community `/open/` destination (including
+ * scheme-less bare hosts like `example.com/open/...`). External-only URLs like
+ * `https://example.org/docs` skip joined-channel subscriptions completely. */
+const hasBuzzLink = (texts: readonly string[]) =>
+  texts.some((text) => /buzz:|\/open(?:[/?#]|$)/i.test(text));
+
+/** `read`, narrowed to the `#name` channels `texts` actually mention using the
+ * shared Aho-Corasick index on the directory. Plain prose without `#` skips
+ * scanning completely, and texts with escapes keep the original shared array. */
+function narrowedNamed(
+  read: () => readonly ReferenceChannel[],
+  texts: readonly string[],
+) {
+  let source: readonly ReferenceChannel[] | undefined;
+  let result: readonly ReferenceChannel[] = emptyChannels;
+  return () => {
+    const all = read();
+    if (all !== source) {
+      source = all;
+      const seen = new Set<string>();
+      const matched: ReferenceChannel[] = [];
+      for (const text of texts) {
+        if (!text.includes("#")) continue;
+        for (const channel of mentionedChannels(text, all)) {
+          if (seen.has(channel.id)) continue;
+          seen.add(channel.id);
+          matched.push(channel);
+        }
+      }
+      result = matched.length ? retained(matched, result) : emptyChannels;
+    }
+    return result;
+  };
+}
+
+/** `read`, narrowed to explicit `channelIds` in O(1) via `channelAt`. */
+function narrowedChannelsById(
+  read: () => readonly ReferenceChannel[],
+  channelIds: readonly string[],
+) {
+  let source: readonly ReferenceChannel[] | undefined;
+  let result: readonly ReferenceChannel[] = emptyChannels;
+  return () => {
+    const all = read();
+    if (all !== source) {
+      source = all;
+      const seen = new Set<string>();
+      const matched: ReferenceChannel[] = [];
+      for (const id of channelIds) {
+        const channel = channelAt(all, id);
+        if (channel && !seen.has(channel.id)) {
+          seen.add(channel.id);
+          matched.push(channel);
+        }
+      }
+      result = matched.length ? retained(matched, result) : emptyChannels;
+    }
+    return result;
+  };
+}
+
+export type ReferenceDirectoryScope = {
+  texts?: readonly string[];
+  channelIds?: readonly string[];
+};
+
+/** The people, channels and agents a message's references resolve against.
+ * Pass `scope` when the reader renders only known texts or channel IDs: plain
+ * prose skips directory scans on mount, `#name` lookups reuse the shared
+ * directory index, and unrelated channel changes leave the row untouched. */
 export function useReferenceDirectory(
   session: RelaySession | ComposerSession | undefined,
   selectedProfiles?: ReadonlyMap<string, Profile>,
+  scope?: readonly string[] | ReferenceDirectoryScope,
 ) {
   const profiles = useSyncExternalStore(
     selectedProfiles ? noop : (session?.profiles?.subscribe ?? noop),
@@ -274,26 +434,65 @@ export function useReferenceDirectory(
     profilesSnapshot,
   );
   const queries = session?.channels;
+  const isScopeObject = (
+    value: typeof scope,
+  ): value is ReferenceDirectoryScope =>
+    value !== undefined && !Array.isArray(value);
+  const scopedTexts = isScopeObject(scope) ? scope.texts : scope;
+  const scopedIds = isScopeObject(scope) ? scope.channelIds : undefined;
+  const textsKey =
+    scopedTexts === undefined
+      ? undefined
+      : scopedTexts.length === 0
+        ? null
+        : scopedTexts.join("\0");
+  const idsKey =
+    scopedIds === undefined || scopedIds.length === 0
+      ? ""
+      : scopedIds.join("\0");
+
   // Two snapshots: each list stays identical while its labels are unchanged,
   // so a message that only replaces the joined list re-renders no row.
-  const channels = useSyncExternalStore(
-    queries?.subscribeList ?? noop,
-    queries?.list
+  const readChannels = useMemo(() => {
+    const read = queries?.list
       ? () => referenceChannels(queries).channels
-      : channelsSnapshot,
+      : channelsSnapshot;
+    if (textsKey === undefined && !idsKey) return read;
+    const texts = textsKey ? textsKey.split("\0") : [];
+    if (hasMarkdownEscapes(texts) || hasBuzzLink(texts)) return read;
+    const ids = idsKey ? idsKey.split("\0") : [];
+    if (!ids.length) return channelsSnapshot;
+    return narrowedChannelsById(read, ids);
+  }, [queries, textsKey, idsKey]);
+
+  const readNamed = useMemo(() => {
+    const read = queries?.list
+      ? () => referenceChannels(queries).named
+      : channelsSnapshot;
+    if (textsKey === undefined) return read;
+    if (textsKey === null) return channelsSnapshot;
+    const texts = textsKey.split("\0");
+    if (hasMarkdownEscapes(texts)) return read;
+    if (!texts.some((text) => text.includes("#"))) return channelsSnapshot;
+    return narrowedNamed(read, texts);
+  }, [queries, textsKey]);
+
+  const channels = useSyncExternalStore(
+    readChannels === channelsSnapshot ? noop : (queries?.subscribeList ?? noop),
+    readChannels,
     channelsSnapshot,
   );
   const named = useSyncExternalStore(
-    queries?.subscribeList ?? noop,
-    queries?.list ? () => referenceChannels(queries).named : channelsSnapshot,
+    readNamed === channelsSnapshot ? noop : (queries?.subscribeList ?? noop),
+    readNamed,
     channelsSnapshot,
   );
-  const agents = useSyncExternalStore(
-    session?.agentLibrary?.subscribe ?? noop,
-    session?.agentLibrary?.snapshot ?? agentsSnapshot,
+  const library = session?.agentLibrary;
+  const identities = useSyncExternalStore(
+    library?.subscribe ?? noop,
+    library ? () => agentIdentities(library) : agentsSnapshot,
     agentsSnapshot,
   );
-  const identities = agents?.identities ?? emptyAgents;
   // One object per snapshot set, so memoized consumers skip unchanged renders.
   return useMemo(
     () => ({ profiles, channels, named, agents: identities }),
@@ -301,7 +500,6 @@ export function useReferenceDirectory(
   );
 }
 
-/** Buzz links carry no community, so they always name a channel in the receiving one. */
 export function channelForLink(
   url: string,
   channels: readonly ReferenceChannel[],
@@ -336,6 +534,7 @@ export function ReferenceText({
   scope,
   channelId,
   interactive = true,
+  previewLink,
 }: {
   text: string;
   mentions: readonly string[];
@@ -347,6 +546,7 @@ export function ReferenceText({
   scope?: string | undefined;
   channelId?: string | undefined;
   interactive?: boolean;
+  previewLink?: ((url: string, label: ReactNode) => ReactNode) | undefined;
 }) {
   const resolveName = useChannelIdentityNames(session, channelId);
   const references = messageReferences(
@@ -366,7 +566,7 @@ export function ReferenceText({
       </span>,
     );
     const avatar =
-      reference.kind === "channel"
+      reference.kind === "channel" || previewLink
         ? undefined
         : avatarMedia(
             directory.profiles.get(reference.id)?.picture,
@@ -376,19 +576,26 @@ export function ReferenceText({
       reference.kind === "channel"
         ? reference.label.slice(1)
         : resolveName(reference.id, reference.label.slice(1));
+    const url = `buzz://channel/${encodeURIComponent(reference.id)}`;
     parts.push(
       reference.kind === "channel" ? (
-        <MessageLink
-          key={reference.start}
-          url={`buzz://channel/${encodeURIComponent(reference.id)}`}
-          label={reference.label}
-          registry={extensions?.links}
-          onOpenLink={onOpenLink}
-          session={session}
-          scope={scope}
-          interactive={interactive}
-          channelPrivate={!!reference.private}
-        />
+        previewLink ? (
+          <Fragment key={reference.start}>
+            {previewLink(url, reference.label)}
+          </Fragment>
+        ) : (
+          <MessageLink
+            key={reference.start}
+            url={url}
+            label={reference.label}
+            registry={extensions?.links}
+            onOpenLink={onOpenLink}
+            session={session}
+            scope={scope}
+            interactive={interactive}
+            channelPrivate={!!reference.private}
+          />
+        )
       ) : (
         <span
           key={reference.start}

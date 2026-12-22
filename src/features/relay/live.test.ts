@@ -3210,6 +3210,76 @@ it("reports a global route continuous only when it resumed from a cursor and its
   }
 });
 
+it("asks the membership route for the viewer's reminder deletions, and stays continuous when one replays", async () => {
+  vi.useFakeTimers({ now: 1_700_000_000_000 });
+  const h = setup([], undefined, undefined);
+  const globals = () =>
+    h.callbacks.established.mock.calls.flatMap(([channels, global]) =>
+      channels === undefined ? [global] : [],
+    );
+  const deletion = (tags: string[][]) =>
+    signed(h.key, {
+      kind: 5,
+      content: "",
+      tags,
+      created_at: Math.floor(Date.now() / 1000),
+    });
+  // Resumes from the last connection's cursor and replays one event.
+  const replay = async (socket: number, event: ReturnType<typeof signed>) => {
+    h.callbacks.established.mockClear();
+    h.sockets[socket - 1]?.close();
+    await vi.advanceTimersByTimeAsync(500);
+    const next = h.sockets[socket];
+    assert.exists(next);
+    await next.auth();
+    await vi.advanceTimersByTimeAsync(750);
+    const membership = next.requests().find((r) => !isProfiles(r));
+    assert.exists(membership);
+    for (const request of next.requests())
+      if (request !== membership) await next.receive(["EOSE", request[1]]);
+    await next.receive(["EVENT", membership[1], event]);
+    await next.receive(["EOSE", membership[1]]);
+    return globals().find((global) => global.route === "membership");
+  };
+  try {
+    age();
+    await establish(h.first);
+    const membership = h.first.requests().find((r) => !isProfiles(r));
+    assert.exists(membership);
+    // NIP-ER's hard delete. The relay takes at most 10 filters per REQ.
+    expect(filtersOf(membership)).toContainEqual({
+      kinds: [5],
+      authors: [h.key.pubkey],
+      "#k": ["30300"],
+      since: expect.any(Number),
+      limit: 500,
+    });
+    expect(filtersOf(membership).length).toBeLessThanOrEqual(10);
+    // A reminder deletion changes no channel, so it owes no repair read.
+    await expect(
+      replay(
+        1,
+        deletion([
+          ["a", `30300:${h.key.pubkey}:${"0".repeat(32)}`],
+          ["k", "30300"],
+        ]),
+      ),
+    ).resolves.toEqual({ route: "membership", continuous: true });
+    // Any other deletion still does.
+    await expect(
+      replay(
+        2,
+        deletion([
+          ["e", "f".repeat(64)],
+          ["k", "9"],
+        ]),
+      ),
+    ).resolves.toEqual({ route: "membership", continuous: false });
+  } finally {
+    h.owner.dispose();
+  }
+});
+
 it("reports per channel which replays closed their gap: a cursor and fewer events than the limit", async () => {
   vi.useFakeTimers({ now: 1_700_000_000_000 });
   const h = setup([], undefined, 10);
@@ -6540,7 +6610,7 @@ it("reserves the silence probe when a profile sync starts at channel capacity", 
       await h.first.receive(["EOSE", h.first.requests()[i]?.[1]]);
     assert.exists(h.owner.syncVerifiedProfiles);
     release = h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)])],
       { event() {}, eose() {}, closed() {} },
     );
     await Promise.resolve();
@@ -6576,7 +6646,7 @@ it("bounds profile syncs even without channel routes", async () => {
     const filter = verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]);
     for (let i = 0; i < VERIFIED_PROFILE_MAX_SYNCS; i++)
       release.push(
-        h.owner.syncVerifiedProfiles(filter, {
+        h.owner.syncVerifiedProfiles([filter], {
           event() {},
           eose() {},
           closed() {},
@@ -6584,7 +6654,7 @@ it("bounds profile syncs even without channel routes", async () => {
       );
     const refused = vi.fn();
     release.push(
-      h.owner.syncVerifiedProfiles(filter, {
+      h.owner.syncVerifiedProfiles([filter], {
         event() {},
         eose() {},
         closed: refused,
@@ -6619,7 +6689,7 @@ it("admits a full directory's profile syncs without refusing artifact views", as
     expect(VERIFIED_PROFILE_MAX_SYNCS).toBe(80);
     const filter = verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]);
     for (let i = 0; i < VERIFIED_PROFILE_MAX_SYNCS; i++)
-      release.push(h.owner.syncVerifiedProfiles(filter, sink));
+      release.push(h.owner.syncVerifiedProfiles([filter], sink));
     for (let i = 0; i < 32; i++)
       release.push(h.owner.syncArtifacts(artifact, sink));
     await Promise.resolve();
@@ -6661,7 +6731,7 @@ it("does not forward a relay CLOSED as local socket loss", async () => {
     assert.exists(h.owner.syncVerifiedProfiles);
     const closed = vi.fn();
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)])],
       { event() {}, eose() {}, closed },
     );
     await Promise.resolve();
@@ -7242,6 +7312,43 @@ it("ends a renewal's quiet state when an interest change replaces a carried batc
   }
 });
 
+it("sends a profile sync's two filters in one REQ and gives a live one's release a resume point", async () => {
+  vi.useFakeTimers();
+  const h = setup([]);
+  try {
+    await establish(h.first);
+    assert.exists(h.owner.syncVerifiedProfiles);
+    const sink = { event() {}, eose() {}, closed() {} };
+    const known = verifiedProfileFilter("a".repeat(64), ["b".repeat(64)], 1234);
+    const fresh = verifiedProfileFilter("a".repeat(64), ["c".repeat(64)]);
+    const live = h.owner.syncVerifiedProfiles([known, fresh], sink);
+    const unanswered = h.owner.syncVerifiedProfiles([fresh], sink);
+    await Promise.resolve();
+    const sent = h.first
+      .requests()
+      .filter((request) => request[1].startsWith("sync-"));
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.slice(2)).toEqual([known, fresh]);
+    await h.first.receive(["EOSE", sent[0]?.[1]]);
+    const heard = Math.floor(Date.now() / 1000);
+    const resume = live();
+    expect(resume?.since).toBeLessThanOrEqual(heard - LIVE_RESUME_LAG);
+    expect(resume?.since).toBeGreaterThanOrEqual(heard - LIVE_RESUME_LAG - 60);
+    // No EOSE: nothing proves it delivered every head.
+    expect(unanswered()).toBeUndefined();
+    // A second release is not a second resume.
+    expect(live()).toBeUndefined();
+    expect(() =>
+      h.owner.syncVerifiedProfiles?.(
+        [verifiedProfileFilter("d".repeat(64), ["b".repeat(64)]), fresh],
+        sink,
+      ),
+    ).toThrow("Invalid verified-profile subscription");
+  } finally {
+    h.owner.dispose();
+  }
+});
+
 it("gives a profile sync that reached EOSE its resume point, and resends its cursor", async () => {
   vi.useFakeTimers();
   const h = setup([]);
@@ -7253,11 +7360,11 @@ it("gives a profile sync that reached EOSE its resume point, and resends its cur
     const pending = vi.fn();
     const artifacts = vi.fn();
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)])],
       { event() {}, eose() {}, closed: live },
     );
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["c".repeat(64)]),
+      [verifiedProfileFilter("a".repeat(64), ["c".repeat(64)])],
       { event() {}, eose() {}, closed: pending },
     );
     h.owner.syncArtifacts(
@@ -7291,7 +7398,7 @@ it("gives a profile sync that reached EOSE its resume point, and resends its cur
     const second = h.sockets[1];
     assert.exists(second);
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter("a".repeat(64), ["b".repeat(64)], 1234),
+      [verifiedProfileFilter("a".repeat(64), ["b".repeat(64)], 1234)],
       { event() {}, eose() {}, closed() {} },
     );
     await second.auth();
@@ -7329,7 +7436,7 @@ it("gives no resume point to a profile sync whose EOSE is still being verified",
     assert.exists(h.owner.syncVerifiedProfiles);
     const closed = vi.fn();
     h.owner.syncVerifiedProfiles(
-      verifiedProfileFilter(h.key.pubkey, ["b".repeat(64)]),
+      [verifiedProfileFilter(h.key.pubkey, ["b".repeat(64)])],
       { event() {}, eose() {}, closed },
     );
     await Promise.resolve();

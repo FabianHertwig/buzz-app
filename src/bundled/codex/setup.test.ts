@@ -136,6 +136,22 @@ it("reports the version and whether it is signed in", async () => {
   expect(ready.calls.map((call) => call.id)).toEqual(["codex", "codex"]);
 });
 
+it("reports the process limit, not a missing sign-in, when it can't start Codex", async () => {
+  const { spawn } = scripted({
+    "codex --version": { stdout: "codex-cli 0.163.0\n" },
+    "codex login status": { stderr: "Not logged in\n", code: 1 },
+  });
+  const full: Spawn = async (id, options) => {
+    if (id === "app-server") throw "Too many processes are running";
+    return spawn(id, options);
+  };
+  await expect(checkCodex(full)).resolves.toEqual({
+    state: "error",
+    message: "Too many processes are running",
+    version: "0.163.0",
+  });
+});
+
 it("is ready without an OpenAI sign-in when its model provider needs none", async () => {
   const signedOut = {
     "codex --version": { stdout: "codex-cli 0.163.0\n" },
@@ -445,7 +461,12 @@ it("keeps the previous release active while a candidate waits for sign-in", asyn
     current: "0.168.0",
     authError: REFRESH_ERROR,
   });
-  const setup = new CodexSetup(spawn, request, store, signIn);
+  // The host refuses the copy in use's sign-in check at its process limit.
+  const full: Spawn = async (id, options) => {
+    if (options?.args?.[0] === "login") throw "Too many processes are running";
+    return spawn(id, options);
+  };
+  const setup = new CodexSetup(full, request, store, signIn);
   await setup.run("install");
   expect(state.current).toBe("0.168.0");
   expect(state.used).toEqual([]);

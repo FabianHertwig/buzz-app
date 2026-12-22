@@ -29,6 +29,14 @@ import type {
   Delivery,
 } from "../agents/service";
 import { newChat, soloChat } from "../agents/solo-chat";
+import type { AgentStore } from "../agents/store";
+import {
+  hasFolderFallback,
+  resolveTurnFolder,
+  TurnFolderError,
+  type TurnFolder,
+} from "../agents/turn-folder-fallback";
+import { MODEL_UNAVAILABLE_TAG } from "../relay/contracts";
 import type { EventData } from "../relay/events";
 import type { RelayData } from "../relay/service";
 import { threadReference } from "../relay/thread-reference";
@@ -67,6 +75,13 @@ export type HarnessPrompt = Readonly<{
   cursor: string;
   /** Puts back the notes the prompt took, for a turn that never started. */
   restore(): void;
+}>;
+
+/** Result when a message opted in to missing-folder fallback. Its presence
+ * tells a steering harness not to steer the turn even when `folder` is absent
+ * because the conversation has no assigned folder. */
+export type ConversationFolderFallback = Readonly<{
+  folder?: TurnFolder;
 }>;
 
 export type HarnessKit = Readonly<{
@@ -118,19 +133,43 @@ export type HarnessKit = Readonly<{
     conversation?: HarnessConversation,
     options?: Readonly<{
       read?(path: string): Promise<Uint8Array>;
+      /** Opt in for tools bound to this session's own conversation. */
+      workspaceAccess?: true;
       /** The calling session's context size now: the tokens of its last
        * model call, which each message it posts carries; undefined when
        * unknown. A harness feeds in what its protocol reports per call. */
       contextTokens?(): number | undefined;
     }>,
   ): McpHandler;
+  /** Checks whether the owner's message opted in to missing-folder fallback
+   * (`outbox.turnFolderFallback`), and resolves the turn's folder with the
+   * caller's own `probe` (from `ctx.host.probeDirectory`) when `assigned` is
+   * set. Returns `undefined` when the message did not opt in (wakes, ordinary
+   * mentions, or missing scope). Returns `{}` without probing when opted in
+   * and `assigned` is undefined so callers still disable steering, or
+   * `{ folder }` with the resolved `TurnFolder` when `assigned` is set.
+   * Rejects with an `Error` carrying a path-free `code: TurnFolderErrorCode`
+   * when the fallback target changed or a directory could not be verified.
+   * Absent on older hosts. */
+  resolveConversationFolder?(
+    delivery: Delivery,
+    conversation: HarnessConversation,
+    options: Readonly<{
+      assigned?: string;
+      workspace: string;
+      probe: (path: string) => Promise<string | null>;
+    }>,
+  ): Promise<ConversationFolderFallback | undefined>;
   /** Posts `text` as the agent in the conversation: in the event's thread, or
-   * at the top level. `notifyOwner` tags the owner, as for a failed turn. */
+   * at the top level. `notifyOwner` tags the owner, as for a failed turn.
+   * `modelUnavailable` attaches the model-unavailable tag for that model ID
+   * (up to 200 characters) so the owner can pick another model inline; older
+   * hosts ignore it and post `text` without the tag. */
   reply(
     agent: AgentHandle,
     conversation: HarnessConversation,
     text: string,
-    options?: Readonly<{ notifyOwner?: boolean }>,
+    options?: Readonly<{ notifyOwner?: boolean; modelUnavailable?: string }>,
   ): Promise<void>;
 }>;
 
@@ -142,10 +181,14 @@ type Sources = Readonly<{
   added(): readonly AddedTool[];
   /** The repositories folder section for a relay's partition. */
   repositories(partition: string | undefined): string;
+  /** Local agent storage for verifying device-local folder fallbacks. */
+  storage(): AgentStore;
 }>;
 
 /** What the kit keeps of a conversation it admitted. */
 type Admitted = Readonly<{
+  agentKey: AgentKey;
+  scope?: string;
   event: EventData;
   solo: boolean;
   dm: boolean;
@@ -205,6 +248,35 @@ const NO_TOOLS = `<buzz-tools-unavailable>
 This session has no Buzz tools: the tools named above, such as send and read, do not exist here. Your final message is posted as your reply in the conversation, so write it as that reply, and say there what you need from anyone.
 </buzz-tools-unavailable>`;
 const CONVERSATION_READ_TIMEOUT_MS = 4_000;
+const MODEL_UNAVAILABLE_MAX_LENGTH = 200;
+
+function isLocalDirectoryPath(path: string) {
+  if (!path || path.includes("\0")) return false;
+  if (path.split(/[\\/]/).includes("..")) return false;
+  return (
+    /^~(?:[\\/]|$)/.test(path) ||
+    path.startsWith("/") ||
+    /^[A-Za-z]:[\\/]/.test(path) ||
+    /^\\\\\?\\(?:[A-Za-z]:[\\/]|UNC\\[^\\/]+\\[^\\/]+|Volume\{[0-9a-fA-F-]+\}\\)/i.test(
+      path,
+    ) ||
+    /^\\\\(?![?.](?:[\\/]|$))[^\\/]+\\[^\\/]+/.test(path)
+  );
+}
+
+function unavailableModelTag(model: string | undefined) {
+  const trimmed = model?.trim();
+  return trimmed && trimmed.length <= MODEL_UNAVAILABLE_MAX_LENGTH
+    ? ([MODEL_UNAVAILABLE_TAG, trimmed] as const)
+    : undefined;
+}
+
+function deliveryTriggerId(trigger: Delivery["trigger"]) {
+  if (trigger.type === "mention") return trigger.event.id;
+  if (trigger.type === "plugin" || trigger.type === "attention")
+    return trigger.id;
+  return undefined;
+}
 
 export function harnessKit(sources: Sources): HarnessKit {
   const admitted = new WeakMap<HarnessConversation, Admitted>();
@@ -285,7 +357,10 @@ export function harnessKit(sources: Sources): HarnessKit {
         topLevel,
         where: found?.name ? `#${found.name}` : dm ? "DM" : channel.slice(0, 8),
       });
+      const relayScope = sources.relay(agent.key)?.snapshot().scope;
       admitted.set(conversation, {
+        agentKey: agent.key,
+        ...(relayScope ? { scope: relayScope } : {}),
         event,
         solo,
         dm,
@@ -509,6 +584,7 @@ export function harnessKit(sources: Sources): HarnessKit {
         const client = () => {
           const ready = session(agent.key);
           return appClient(agent, {
+            ...(options.workspaceAccess && { workspaceContext: context }),
             ...(options.contextTokens
               ? { contextTokens: () => contextSize(options.contextTokens?.()) }
               : {}),
@@ -544,8 +620,52 @@ export function harnessKit(sources: Sources): HarnessKit {
       };
     },
 
+    async resolveConversationFolder(
+      delivery,
+      conversation,
+      { assigned, workspace, probe },
+    ) {
+      const admittedFor = known(conversation);
+      if (
+        delivery.agent.key !== admittedFor.agentKey ||
+        deliveryTriggerId(delivery.trigger) !== admittedFor.event.id
+      )
+        throw new Error("This conversation was not admitted for this delivery");
+      if (admittedFor.wake || delivery.trigger.type !== "mention")
+        return undefined;
+      const scope =
+        sources.relay(delivery.agent.key)?.snapshot().scope ??
+        admittedFor.scope;
+      if (!scope) return undefined;
+      const authorized = await hasFolderFallback(
+        sources.storage(),
+        {
+          scope,
+          event: delivery.trigger.event,
+          owner: delivery.agent.owner,
+        },
+        {
+          agent: delivery.agent.key,
+          conversation: {
+            channelId: conversation.channel,
+            ...(conversation.root ? { root: conversation.root } : {}),
+          },
+        },
+      );
+      if (!authorized) return undefined;
+      if (assigned === undefined) return Object.freeze({});
+      if (!isLocalDirectoryPath(assigned))
+        throw new TurnFolderError("assigned-folder-unavailable");
+      if (!isLocalDirectoryPath(workspace))
+        throw new TurnFolderError("fallback-workspace-unavailable");
+      return Object.freeze({
+        folder: await resolveTurnFolder(probe, assigned, workspace),
+      });
+    },
+
     async reply(agent, conversation, text, options = {}) {
       const { event } = known(conversation);
+      const unavailable = unavailableModelTag(options.modelUnavailable);
       await agent.publish({
         kind: 9,
         content: text,
@@ -567,6 +687,7 @@ export function harnessKit(sources: Sources): HarnessKit {
                 ],
               ]),
           ...(options.notifyOwner ? [["p", agent.owner]] : []),
+          ...(unavailable ? [[...unavailable]] : []),
         ],
       });
     },

@@ -220,6 +220,37 @@ describe("navigation attempts over one history driver", () => {
     },
   );
 
+  it.each([true, false])(
+    "Settings opens over Members and Back returns to Members (warm: %s)",
+    (warm) => {
+      const { navigation: nav } = setup();
+      const conversation: OpenTarget = {
+        version: 1,
+        kind: "conversation",
+        scope: {
+          viewer: "a".repeat(64),
+          communityOrigin: "https://relay.example",
+        },
+        channelId: "alpha",
+      };
+      const members: OpenTarget = { ...conversation, panel: "members" };
+      if (warm) void nav.open(conversation);
+      void nav.open(members);
+      const shown = nav.snapshot().entry;
+      void nav.open(settings);
+      expect(nav.snapshot().entry.target.kind).toBe("settings");
+      nav.back();
+      expect(nav.snapshot().entry).toEqual(shown);
+      nav.forward();
+      nav.back();
+      expect(nav.snapshot().entry).toEqual(shown);
+      nav.back();
+      expect(nav.snapshot().entry.target).toEqual(
+        warm ? conversation : homeTarget,
+      );
+    },
+  );
+
   it("a join over a Settings card's action keeps the card's visit without the action, so Close and Back skip it", () => {
     const { navigation: nav } = setup();
     void nav.open(page);

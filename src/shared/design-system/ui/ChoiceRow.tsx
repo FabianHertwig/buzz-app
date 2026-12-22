@@ -7,14 +7,21 @@ export function ChoiceRow({
   description,
   leading,
   trailing,
+  responsive,
 }: {
   label: ReactNode;
   description?: ReactNode;
   leading?: ReactNode;
   trailing?: ReactNode;
+  /** Stack trailing detail below the label in narrow inline-size containers. */
+  responsive?: boolean;
 }) {
   return (
-    <span data-buzz-ui="" className="buzz-choice-row">
+    <span
+      data-buzz-ui=""
+      className="buzz-choice-row"
+      data-responsive={responsive || undefined}
+    >
       {leading && (
         <span className="buzz-choice-row-leading" aria-hidden="true">
           {leading}

@@ -1,3 +1,4 @@
+import type { MinimizedMessages } from "./minimized-messages";
 import {
   useCallback,
   useEffect,
@@ -12,6 +13,7 @@ import {
   observeOverlays,
 } from "../../shared/design-system/overlayLayer";
 import type { ChannelMessage, ChannelWindow } from "../relay/contracts";
+import { gutterRunRowSide } from "./activity-groups";
 import {
   ARRIVAL_BURST_EXTEND_MS,
   ARRIVAL_ENTER_MS,
@@ -26,7 +28,6 @@ import {
   type GutterArrivalSide,
   type GutterArrivalState,
 } from "./gutter-arrival-preview";
-import { readingDocumentActive } from "./use-reading";
 
 export type ArrivalPauseSource =
   | "mark-hover"
@@ -62,12 +63,27 @@ const REDUCED_MOTION_QUERY = "(prefers-reduced-motion: reduce)";
 const CONCEALED = '[inert], [hidden], [aria-hidden="true"]';
 
 /** Whether the conversation pane is currently visible and uncovered. */
-export function isGutterPaneVisible(element: Element | null): boolean {
+export function isGutterPaneVisible(
+  element: Element | null,
+  onScrollBehind?: (surface: Element) => void,
+): boolean {
   if (!element) return true;
-  if (!element.isConnected) return false;
-  if (element.closest(CONCEALED)) return false;
-  if (behindActiveOverlay(element)) return false;
-  return true;
+  if (!element.isConnected || element.closest(CONCEALED)) return false;
+  return !behindActiveOverlay(element, null, (popup) => {
+    // Only ComposerSheet is pane-local. Menus and popovers opened inside
+    // the sheet still own interaction across the window.
+    if (!popup.hasAttribute("data-details-sheet-surface")) return true;
+    const samePane =
+      popup.closest("[data-overlay-boundary]") ===
+      element.closest("[data-overlay-boundary]");
+    if (!samePane) return false;
+    const scrollBehind = popup
+      .closest("[data-details-sheet]")
+      ?.querySelector(":scope > [data-sheet-scrim][data-scroll-behind]");
+    if (!scrollBehind) return true;
+    onScrollBehind?.(popup);
+    return false;
+  });
 }
 
 function subscribeReducedMotion(listener: () => void) {
@@ -115,17 +131,17 @@ function snapshot(state: MutableArrival): GutterArrivalState {
 
 /** Coordinates live gutter-mark arrival previews for one mounted ChannelTimeline.
  * Ensures at most one active arrival preview per timeline, coalesces same-seam
- * bursts, suppresses initial hydration / pagination / scrolled-up / unfocused
+ * bursts, suppresses initial hydration / pagination / scrolled-up / hidden
  * arrivals, and drives smooth 60fps R1 rim countdown without React re-renders. */
 export function useGutterArrivalPreview({
   enabled,
   runs,
+  minimized,
   rows,
   windowStatus,
   awaitingHead,
   loadingOlder,
   detached,
-  documentActive,
   scrollerRef,
   isAtBottom,
   viewer,
@@ -134,12 +150,12 @@ export function useGutterArrivalPreview({
 }: {
   enabled: boolean;
   runs: readonly GutterRunEntry[];
+  minimized?: MinimizedMessages;
   rows: readonly ChannelMessage[];
   windowStatus: ChannelWindow["status"];
   awaitingHead: boolean;
   loadingOlder: boolean;
   detached: boolean;
-  documentActive: boolean;
   scrollerRef: RefObject<HTMLElement | null>;
   isAtBottom(): boolean;
   viewer?: string | undefined;
@@ -282,22 +298,19 @@ export function useGutterArrivalPreview({
     stopLoop();
     const tick = () => {
       const current = activeRef.current;
-      if (!current || current.phase === "exit") {
+      if (!current || current.paused || current.phase === "exit") {
         rafId.current = undefined;
         return;
       }
       const now = performance.now();
-      if (!current.paused) {
-        const dt = Math.max(0, now - current.lastTick);
-        current.remainingMs = Math.max(0, current.remainingMs - dt);
-        emitProgress(current);
-        if (current.remainingMs <= 0) {
-          current.lastTick = now;
-          beginExit();
-          return;
-        }
-      }
+      const dt = Math.max(0, now - current.lastTick);
       current.lastTick = now;
+      current.remainingMs = Math.max(0, current.remainingMs - dt);
+      emitProgress(current);
+      if (current.remainingMs <= 0) {
+        beginExit();
+        return;
+      }
       rafId.current = requestAnimationFrame(tick);
     };
     rafId.current = requestAnimationFrame(tick);
@@ -311,7 +324,10 @@ export function useGutterArrivalPreview({
     ) => {
       if (!arrivedRows.length) return;
       const baseHold = Math.max(
-        ...arrivedRows.map((row) => describeArrivalPreview(row).holdMs),
+        ...arrivedRows.map(
+          (row) =>
+            describeArrivalPreview(row, minimized?.get(row.id)?.title).holdMs,
+        ),
       );
       const current = activeRef.current;
       const now = performance.now();
@@ -345,7 +361,7 @@ export function useGutterArrivalPreview({
         current.lastTick = now;
         emitProgress(current);
         setActive(snapshot(current));
-        startLoop();
+        if (!current.paused) startLoop();
         return;
       }
 
@@ -400,7 +416,7 @@ export function useGutterArrivalPreview({
       }, enterMs);
       startLoop();
     },
-    [clearActiveTimers, emitProgress, startLoop],
+    [clearActiveTimers, emitProgress, startLoop, minimized],
   );
 
   const setPaused = useCallback(
@@ -409,8 +425,16 @@ export function useGutterArrivalPreview({
       // Ignore stale pause/unpause events from a superseded callout version.
       if (version !== undefined && current?.version !== version) return;
       if (paused) {
+        // A blurred window remembers activeElement. It can show arrivals,
+        // but remembered focus must not pause a new burst indefinitely.
+        if (
+          (source === "mark-focus" || source === "card-focus") &&
+          !document.hasFocus()
+        )
+          return;
         pauseSources.current.add(source);
         if (!current) return;
+        stopLoop();
         const now = performance.now();
         if (current.phase === "exit") {
           if (exitTimer.current !== undefined) {
@@ -426,7 +450,6 @@ export function useGutterArrivalPreview({
           current.lastTick = now;
           emitProgress(current);
           setActive(snapshot(current));
-          startLoop();
           return;
         }
         if (!current.paused) {
@@ -451,7 +474,7 @@ export function useGutterArrivalPreview({
       emitProgress(current);
       if (current.phase !== "exit") startLoop();
     },
-    [emitProgress, startLoop],
+    [emitProgress, startLoop, stopLoop],
   );
 
   // Baseline tracking for live arrivals vs initial hydration / pagination.
@@ -537,7 +560,12 @@ export function useGutterArrivalPreview({
 
     recordCurrentWindow();
 
-    // Reconcile an existing active preview if its run changed or disappeared.
+    const sideOfRunRow = (
+      runRows: readonly ChannelMessage[],
+      row: ChannelMessage,
+    ): GutterArrivalSide => gutterRunRowSide(runRows, row, { compact, viewer });
+
+    // Reconcile an existing active preview if its run or seam side changed or disappeared.
     if (activeRef.current) {
       const current = activeRef.current;
       const matchingRun = runs.find((run) =>
@@ -547,8 +575,18 @@ export function useGutterArrivalPreview({
         dismiss();
       } else {
         const nextRunId = matchingRun.ids[0];
-        if (nextRunId && nextRunId !== current.runId) {
-          current.runId = nextRunId;
+        const matchedRow = [...matchingRun.gutter]
+          .reverse()
+          .find((row) => current.rowIds.includes(row.id));
+        const nextSide = matchedRow
+          ? sideOfRunRow(matchingRun.gutter, matchedRow)
+          : current.side;
+        if (
+          (nextRunId && nextRunId !== current.runId) ||
+          nextSide !== current.side
+        ) {
+          if (nextRunId) current.runId = nextRunId;
+          current.side = nextSide;
           setActive(snapshot(current));
         }
       }
@@ -557,7 +595,7 @@ export function useGutterArrivalPreview({
     if (!newRowIds.size) return;
     if (
       !isAtBottomRef.current() ||
-      !readingDocumentActive() ||
+      document.visibilityState !== "visible" ||
       !isGutterPaneVisible(scrollerRef.current)
     )
       return;
@@ -568,13 +606,11 @@ export function useGutterArrivalPreview({
       if (!run || !runId || expandedIds.has(runId)) continue;
       const arrivedInRun = run.gutter.filter((row) => newRowIds.has(row.id));
       if (!arrivedInRun.length) continue;
-      const sideOf = (row: ChannelMessage): GutterArrivalSide =>
-        compact || row.authorId === viewer ? "right" : "left";
       const newestRow = arrivedInRun.at(-1);
       if (!newestRow) continue;
-      const newestSide = sideOf(newestRow);
+      const newestSide = sideOfRunRow(run.gutter, newestRow);
       const winnerRows = arrivedInRun.filter(
-        (row) => sideOf(row) === newestSide,
+        (row) => sideOfRunRow(run.gutter, row) === newestSide,
       );
       enqueue(runId, newestSide, winnerRows);
       break;
@@ -628,16 +664,33 @@ export function useGutterArrivalPreview({
     };
   }, [enabled, scrollerRef, dismiss]);
 
-  // Dismiss when a run expands, presentation switches off, or window loses focus.
+  // Reading requires focus, but an arrival can be seen in an unfocused window.
   useLayoutEffect(() => {
-    if (!enabled || !documentActive) {
-      if (activeRef.current) dismiss();
+    if (!enabled) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") dismiss();
+    };
+    const releaseFocus = () => {
+      setPaused("card-focus", false);
+      setPaused("mark-focus", false);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("blur", releaseFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("blur", releaseFocus);
+    };
+  }, [enabled, dismiss, setPaused]);
+
+  useLayoutEffect(() => {
+    if (activeRef.current && detached) {
+      dismiss();
       return;
     }
     if (activeRef.current && expandedIds.has(activeRef.current.runId)) {
       dismiss(activeRef.current.runId);
     }
-  }, [enabled, documentActive, expandedIds, dismiss]);
+  }, [detached, expandedIds, dismiss]);
 
   // Clean up timers, transient previews, and arrival baseline on unmount or
   // React `<Activity mode="hidden">` concealment so revealing a retained page

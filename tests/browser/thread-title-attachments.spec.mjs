@@ -48,6 +48,9 @@ test("authors can collapse attachment-bearing and file-only roots into thread ti
   });
 
   await open(page, app);
+  await page.getByRole("button", { name: "Channel actions" }).click();
+  await page.getByRole("menuitemradio", { name: "Compact rows" }).click();
+  await page.keyboard.press("Escape");
   const history = page.getByRole("region", { name: "Channel message history" });
   const row = (event, surface = history) =>
     surface.locator(`[data-message-id="${event.id}"]`);

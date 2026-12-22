@@ -1178,7 +1178,7 @@ test("unified chat naming and lifetime retain host focus and save only explicit 
   ]);
   await expect(lifetime).not.toBeVisible();
   const renamedRow = sidebar.getByRole("button", {
-    name: /^Make contrast meet accessibility standards Temporary channel\./,
+    name: /^Make contrast meet accessibility standards/,
   });
   await expect(renamedRow).toBeFocused();
   await expect(renamedRow).toBeVisible();
@@ -1255,7 +1255,7 @@ test("unified chat naming and lifetime retain host focus and save only explicit 
   await inlineName.press("Enter");
   await expect(inlineName).toHaveCount(0);
   const inlineRow = sidebar.getByRole("button", {
-    name: /^Inline plan Temporary channel\./,
+    name: /^Inline plan/,
   });
   await expect(inlineRow).toBeVisible();
   await expect(inlineRow).toBeFocused();

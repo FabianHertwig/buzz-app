@@ -7,7 +7,9 @@ import {
   memo,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useState,
   useSyncExternalStore,
   type ComponentType,
   type ReactElement,
@@ -22,14 +24,20 @@ import {
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
-import { useLiveChannelSummary } from "../../features/relay/react";
+import type { ThreadActivityItem } from "../../features/relay/unread";
+import {
+  sameRosterChannel,
+  useLiveChannelSummary,
+} from "../../features/relay/react";
 import {
   ClockIcon,
   DotsThreeIcon,
 } from "../../shared/design-system/icons/index";
 import { channelIcon } from "../../features/channels/channel-icon";
 import { ChannelActivityPopover } from "./ChannelActivityPopover";
-import { channelDurationLabel } from "./ChannelDurationField";
+import { Tooltip } from "../../shared/design-system/ui/Tooltip";
+import { archiveDeadline } from "./archive-countdown";
+import { useArchiveCountdown } from "./useArchiveCountdown";
 import { ChatSharedMark, soloSharedMarkId } from "./ChatSharedMark";
 import { ChannelSidebarRow } from "./ChannelSidebarRow";
 import { ChannelSidebarTile } from "./ChannelSidebarTile";
@@ -80,7 +88,7 @@ type ItemProps = {
   pendingClick?:
     | RefObject<ReturnType<typeof setTimeout> | undefined>
     | undefined;
-  onOpenThread: (channelId: string, rootId: string) => void;
+  onOpenThread: (item: ThreadActivityItem) => void;
   onOpenMessage: (channelId: string, messageId: string) => void;
   onOpenWorkingAgent?: (
     channelId: string,
@@ -147,7 +155,20 @@ export const ChannelSidebarItem = memo(function ChannelSidebarItem(
       muted={muted}
     />
   );
-});
+}, sameChannelSidebarItemProps);
+
+function sameChannelSidebarItemProps(prev: ItemProps, next: ItemProps) {
+  const keys = Object.keys(next) as (keyof ItemProps)[];
+  if (keys.length !== Object.keys(prev).length) return false;
+  for (const key of keys) {
+    if (key === "channel") {
+      if (!sameRosterChannel(prev.channel, next.channel)) return false;
+    } else if (!Object.is(prev[key], next[key])) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Only the boolean the row styles on; counts and thread activity stay in the badge. */
 function useOrdinaryUnread(
@@ -305,6 +326,16 @@ function ChannelSidebarItemCore({
         ) : undefined
       }
       tooltip={dmAgentsLabel}
+      tileDetail={
+        tiled &&
+        channel.ttlSeconds !== undefined && (
+          <TemporaryCountdown
+            session={session}
+            channel={channel}
+            prefix=" · "
+          />
+        )
+      }
       menuAction={menuAction}
       rowActionKind={rowActionKind}
       actionMenuOpen={actionsMenuOpen}
@@ -404,7 +435,11 @@ function ChannelSidebarItemCore({
             />
           </span>
           {channel.ttlSeconds !== undefined && agents.length === 0 && (
-            <TemporaryMarker ttlSeconds={channel.ttlSeconds} />
+            <TemporaryMarker
+              session={session}
+              channel={channel}
+              focusHint={!tiled}
+            />
           )}
         </>
       }
@@ -418,7 +453,7 @@ function ChannelSidebarItemCore({
             agentProfiles={agentProfiles}
             {...(onOpenWorkingAgent ? { onOpenWorkingAgent } : {})}
             {...(onOpenAgentActivity ? { onOpenAgentActivity } : {})}
-            onOpenThread={(item) => onOpenThread(item.channelId, item.rootId)}
+            onOpenThread={onOpenThread}
             onOpenMention={(item) =>
               onOpenMessage(item.channelId, item.messageId)
             }
@@ -575,18 +610,88 @@ function ContributedChannelRow({
   );
 }
 
-/** Quiet lifetime metadata; the working badge takes the trailing slot while agents work. */
-function TemporaryMarker({ ttlSeconds }: { ttlSeconds: number }) {
-  const label = `Temporary channel. Cleans up after ${channelDurationLabel(ttlSeconds)} without activity.`;
+/** The temporary clock's label, as text, for a tile's name hint. */
+function TemporaryCountdown({
+  session,
+  channel,
+  prefix,
+}: {
+  session: RelaySession;
+  channel: ChannelSummary;
+  prefix: string;
+}) {
+  const label = useTemporaryCountdown(session, channel);
+  return label ? `${prefix}${label}` : null;
+}
+
+function useTemporaryCountdown(session: RelaySession, channel: ChannelSummary) {
+  return useArchiveCountdown(
+    archiveDeadline(useLiveChannelSummary(session.channels, channel)),
+  );
+}
+
+/** Quiet warning that cleanup is near; the working badge takes the trailing
+ * slot while agents work. Its hint and accessible name share one label that
+ * stays current as time passes. */
+function TemporaryMarker({
+  session,
+  channel,
+  focusHint,
+}: {
+  session: RelaySession;
+  channel: ChannelSummary;
+  /** List rows open the hint on keyboard focus; a tile's name hint already
+   * carries the time, and a second hint would replace it. */
+  focusHint: boolean;
+}) {
+  const label = useTemporaryCountdown(session, channel);
+  const [marker, setMarker] = useState<HTMLElement | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  // Keyboard focus on the row opens the clock's hint at once, as hover content
+  // does for focus elsewhere. The row's name already carries the label, so
+  // the hint adds sight, not speech. A click focuses without opening it.
+  useEffect(() => {
+    const row = focusHint ? marker?.closest("button") : undefined;
+    if (!row) return;
+    const focus = () =>
+      setFocused(
+        document.documentElement.hasAttribute("data-keyboard-navigation") &&
+          !row.closest("[data-action-menu-open]"),
+      );
+    const blur = () => setFocused(false);
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFocused(false);
+    };
+    if (row.matches(":focus")) focus();
+    row.addEventListener("focus", focus);
+    row.addEventListener("blur", blur);
+    row.addEventListener("keydown", key);
+    return () => {
+      row.removeEventListener("focus", focus);
+      row.removeEventListener("blur", blur);
+      row.removeEventListener("keydown", key);
+    };
+  }, [marker, focusHint]);
+  if (!label) return null;
   return (
-    <span
-      className={styles.temporaryMarker}
-      data-channel-temporary=""
-      role="img"
-      aria-label={label}
-      title={label}
+    <Tooltip
+      content={label}
+      open={hovered || focused}
+      onOpenChange={(open) => {
+        setHovered(open);
+        if (!open) setFocused(false);
+      }}
     >
-      <ClockIcon size={16} />
-    </span>
+      <span
+        ref={setMarker}
+        className={styles.temporaryMarker}
+        data-channel-temporary=""
+        role="img"
+        aria-label={label}
+      >
+        <ClockIcon size={16} />
+      </span>
+    </Tooltip>
   );
 }

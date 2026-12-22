@@ -1,5 +1,6 @@
 import { Context } from "@deepseek-ai/cordis";
 import { afterEach, expect, it, vi } from "vitest";
+import { REPLACEMENT_WAIT_MS } from "../../plugins/contributions";
 import { SessionControls } from "../agent-harness/session-control";
 import { eventDto } from "../relay/events";
 import { keypair, message } from "../relay/testing";
@@ -9,10 +10,12 @@ import {
   type AgentSessionAdmission,
   type AgentSessionRouter,
 } from "./session-admission";
-import { memoryStorage } from "./test-fakes";
+import { loadAgentStorage, type AgentStore } from "./state";
+import { memoryStorage, sharedFiles } from "./test-fakes";
 
 const roots: Context[] = [];
 afterEach(async () => {
+  vi.useRealTimers();
   for (const root of roots.splice(0)) await root.fiber.dispose();
 });
 const agent = "a".repeat(64) as AgentKey;
@@ -38,7 +41,7 @@ function gate() {
 }
 async function setup(
   callbacks: Partial<AgentSessionRouter> = {},
-  storage = memoryStorage(),
+  storage: AgentStore = memoryStorage(),
 ) {
   const root = new Context();
   roots.push(root);
@@ -51,19 +54,37 @@ async function setup(
     association: input.association ?? { task: input.sessionKey },
     context: "Session context",
   }));
-  await root
-    .extend({ pluginOwner: { id: "example", revision: "one" } })
-    .plugin((ctx) =>
+  const install = async (
+    router: Partial<AgentSessionRouter>,
+    revision: string,
+    id = "example",
+  ) => {
+    const fiber = root.extend({ pluginOwner: { id, revision } }).plugin((ctx) =>
       admissions.register(ctx, {
         id: "tasks",
         ready: async () => {},
         matches: () => true,
         prepare,
-        ...callbacks,
+        ...router,
       }),
-    )
-    .await();
-  return { admissions, prepare, storage };
+    );
+    await fiber.await();
+    return fiber;
+  };
+  const plugin = await install(callbacks, "one");
+  return { admissions, prepare, storage, plugin, install };
+}
+
+/** A router call that fails as a plugin update closes its storage. */
+function closedMidCall(message = "Artifact collection closed") {
+  const started = gate();
+  const closed = gate();
+  const call = async () => {
+    started.resolve();
+    await closed.promise;
+    throw new Error(message);
+  };
+  return { call, started: started.promise, close: closed.resolve };
 }
 
 it("keeps the native association and context across follow-up and restore", async () => {
@@ -110,20 +131,32 @@ it("hands over a router's context as text that cannot open Buzz's own sections",
 });
 
 it("adopts a default lifetime and waits only for router readiness", async () => {
-  const ready = gate();
-  const matched = vi.fn(() => true);
-  const f = await setup({ ready: () => ready.promise, matches: matched });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const opening = gate();
+  let opened = false;
+  const association = { task: "adopted" };
+  const f = await setup({
+    ready: async () => {
+      await opening.promise;
+      opened = true;
+    },
+    matches: () => opened,
+    prepare: async ({ intent, adopted, source: from }) =>
+      intent === "existing" &&
+      adopted &&
+      from.channelId === source.channelId &&
+      from.root === source.root
+        ? { association }
+        : undefined,
+  });
   const resolving = f.admissions.prepare({
     ...request("first"),
     conversation: { channelId: "channel" },
   });
-  expect(matched).not.toHaveBeenCalled();
-  ready.resolve();
-  await resolving;
-  expect(f.prepare.mock.calls[0]?.[0]).toMatchObject({
-    intent: "existing",
-    adopted: true,
-    source,
+  await vi.advanceTimersByTimeAsync(0);
+  opening.resolve();
+  await expect(resolving).resolves.toMatchObject({
+    session: { association },
   });
 });
 
@@ -363,5 +396,377 @@ it.each([
       }),
     ).toBeUndefined();
     expect(route).not.toHaveBeenCalled();
+  },
+);
+
+it("keeps saved receipts through a first move, so after New a restart refuses the older request and keeps its subthread", async () => {
+  const route = { root: source.root, parent: "d".repeat(64) };
+  const resolve = vi.fn<NonNullable<AgentSessionRouter["route"]>>(
+    async (input) => input.savedRoute ?? route,
+  );
+  // Another program on the same files admits and routes a request, then New.
+  const shared = sharedFiles();
+  const host = await setup({ route: resolve }, shared.open());
+  expect(await host.admissions.route(request("first"))).toEqual(route);
+  await host.admissions.prepare(request("first"));
+  await host.admissions.reset(agent, "example/native", source, async () => {});
+  // A window without agent storage saved other receipts for that request.
+  const local = memoryStorage();
+  const offline = await setup(
+    { route: async () => ({ ...route, parent: "e".repeat(64) }) },
+    local,
+  );
+  await offline.admissions.prepare(request("other"));
+  await offline.admissions.reset(
+    agent,
+    "example/native",
+    source,
+    async () => {},
+  );
+  await offline.admissions.route(request("first"));
+  await offline.admissions.prepare(request("first"));
+
+  // Its first start with agent storage moves them, with no move marker saved.
+  const storage = await loadAgentStorage(local, {
+    load: async (key?: string, skip: readonly string[] = []) =>
+      Object.fromEntries(
+        [...shared.disk].filter(([saved]) =>
+          key === undefined
+            ? !skip.some((prefix) => saved.startsWith(prefix))
+            : saved === key,
+        ),
+      ),
+    set: async (key: string, value: string | null) => {
+      if (value === null) shared.disk.delete(key);
+      else shared.disk.set(key, value);
+    },
+    add: async (key: string, value: string) => {
+      const held = shared.disk.get(key);
+      if (held !== undefined) return held;
+      shared.disk.set(key, value);
+      return null;
+    },
+  });
+  const restarted = await setup({ route: resolve }, storage);
+  await expect(restarted.admissions.prepare(request("first"))).rejects.toThrow(
+    "earlier session",
+  );
+  expect(
+    await restarted.admissions.route({ ...request("first"), resumed: true }),
+  ).toEqual(route);
+});
+
+const replacementPlacement = { root: source.root, parent: "d".repeat(64) };
+const replacementRoute = async () => replacementPlacement;
+
+function routerWithStoredPlacement() {
+  const storage = memoryStorage();
+  return {
+    route: async () => {
+      await storage.add("placement", JSON.stringify(replacementPlacement));
+      return replacementPlacement;
+    },
+    storage,
+  };
+}
+
+it("routes on the replacement after it becomes ready", async () => {
+  const old = closedMidCall();
+  const f = await setup({ route: old.call });
+  const routing = f.admissions.route(request("update"));
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  const opening = gate();
+  let opened = false;
+  await f.install(
+    {
+      route: replacementRoute,
+      ready: async () => {
+        await opening.promise;
+        opened = true;
+      },
+      matches: () => opened,
+    },
+    "two",
+  );
+  opening.resolve();
+  await expect(routing).resolves.toEqual(replacementPlacement);
+});
+
+it("keeps the original error when the replacement goes away during readiness", async () => {
+  const old = closedMidCall();
+  const f = await setup({ route: old.call });
+  const failed = expect(f.admissions.route(request("update"))).rejects.toThrow(
+    "Artifact collection closed",
+  );
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  const readying = gate();
+  const opening = gate();
+  const second = await f.install(
+    {
+      route: replacementRoute,
+      ready: async () => {
+        readying.resolve();
+        await opening.promise;
+      },
+    },
+    "two",
+  );
+  await readying.promise;
+  await second.dispose();
+  opening.resolve();
+  await failed;
+});
+
+it("keeps the original error when the replacement goes away after it accepts the request", async () => {
+  const old = closedMidCall();
+  const f = await setup({ route: old.call });
+  const failed = expect(f.admissions.route(request("update"))).rejects.toThrow(
+    "Artifact collection closed",
+  );
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  const opening = gate();
+  const second = await f.install(
+    {
+      route: replacementRoute,
+      ready: () => opening.promise,
+      matches: () => {
+        queueMicrotask(() => void second.dispose());
+        return true;
+      },
+    },
+    "two",
+  );
+  opening.resolve();
+  await failed;
+});
+
+it("keeps the router's error when the new instance does not take the request", async () => {
+  const old = closedMidCall();
+  const f = await setup({ route: old.call });
+  const failed = expect(f.admissions.route(request("update"))).rejects.toThrow(
+    "Artifact collection closed",
+  );
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  await f.install({ route: replacementRoute, matches: () => false }, "two");
+  await failed;
+});
+
+it("keeps the original error when another router also claims the route", async () => {
+  const old = closedMidCall();
+  const f = await setup({ route: old.call });
+  let competing = false;
+  await f.install(
+    { route: replacementRoute, matches: () => competing },
+    "one",
+    "other",
+  );
+  const failed = expect(f.admissions.route(request("update"))).rejects.toThrow(
+    "Artifact collection closed",
+  );
+  await old.started;
+  competing = true;
+  await f.plugin.dispose();
+  old.close();
+  await f.install({ route: replacementRoute }, "two");
+  await failed;
+});
+
+it("returns the same rejection immediately when the router is still active", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const refused = new Error("Router refused the request");
+  const f = await setup({
+    route: async () => {
+      throw refused;
+    },
+  });
+  await expect(f.admissions.route(request("refused"))).rejects.toBe(refused);
+});
+
+it("keeps the router's error when the new instance drops invocation intent for a marked request", async () => {
+  const owner = keypair();
+  const event = eventDto(
+    message(owner, source.channelId, "Reply", 1700000001, [
+      ["e", source.root, "", "reply"],
+      ["p", agent],
+      ["buzz:invocation-intent", "1", agent],
+    ]),
+  );
+  const old = closedMidCall();
+  const f = await setup({ invocationIntent: () => true, route: old.call });
+  const failed = expect(
+    f.admissions.route({ ...request(event.id), owner: owner.pubkey, event }),
+  ).rejects.toThrow("Artifact collection closed");
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  await f.install({ route: replacementRoute }, "two");
+  await failed;
+});
+
+it("reuses a prepared session key when an update closes the router after a keyed write", async () => {
+  const old = closedMidCall();
+  const effects = new Map<string, { task: string }>();
+  const prepare = async ({ sessionKey }: AgentSessionAdmission) => {
+    const association = effects.get(sessionKey) ?? { task: sessionKey };
+    effects.set(sessionKey, association);
+    return { association };
+  };
+  const f = await setup({
+    prepare: async (input) => {
+      await prepare(input);
+      return old.call();
+    },
+  });
+  const preparing = f.admissions.prepare(request("update"));
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  await f.install({ prepare }, "two");
+  const accepted = await preparing;
+  expect(accepted?.session).toMatchObject({
+    router: "example/tasks",
+    association: { task: accepted?.session.sessionKey },
+  });
+  expect([...effects.keys()]).toEqual([accepted?.session.sessionKey]);
+  const restored = await setup({}, f.storage);
+  expect(
+    (await restored.admissions.prepare(request("after-update")))?.session,
+  ).toEqual(accepted?.session);
+});
+
+it("retries a saved association on its bound router even when another router matches", async () => {
+  const old = closedMidCall();
+  const association = { task: "saved" };
+  const f = await setup({
+    prepare: (input) =>
+      input.association ? old.call() : Promise.resolve({ association }),
+  });
+  const first = await f.admissions.prepare(request("first"));
+  await f.install(
+    { prepare: async () => ({ association: { task: "other" } }) },
+    "one",
+    "other",
+  );
+  const preparing = f.admissions.prepare(request("update"));
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  await f.install({ matches: () => false }, "two");
+  expect((await preparing)?.session).toEqual(first?.session);
+});
+
+it("admits a waiting request after the other request stops during replacement readiness", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const old = closedMidCall();
+  const f = await setup({ prepare: old.call });
+  const turn = new AbortController();
+  const stopped = expect(
+    f.admissions.prepare({ ...request("first"), signal: turn.signal }),
+  ).rejects.toThrow("Turn stopped");
+  await old.started;
+  const association = { task: "next" };
+  const accepted = expect(
+    f.admissions.prepare(request("next")),
+  ).resolves.toMatchObject({
+    session: { association },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  await f.plugin.dispose();
+  old.close();
+  const readying = gate();
+  const opening = gate();
+  await f.install(
+    {
+      ready: async () => {
+        readying.resolve();
+        await opening.promise;
+      },
+      prepare: async ({ invocationId }) => ({
+        association: { task: invocationId },
+      }),
+    },
+    "two",
+  );
+  await readying.promise;
+  turn.abort(new Error("Turn stopped"));
+  opening.resolve();
+  await Promise.all([stopped, accepted]);
+});
+
+it.each(["registration", "readiness"] as const)(
+  "keeps the original error when replacement %s times out",
+  async (phase) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const old = closedMidCall();
+    const f = await setup({ route: old.call });
+    const failed = expect(
+      f.admissions.route(request("removed")),
+    ).rejects.toThrow("Artifact collection closed");
+    await old.started;
+    await f.plugin.dispose();
+    old.close();
+    const opening = gate();
+    const { route, storage } = routerWithStoredPlacement();
+    if (phase === "readiness")
+      await f.install({ route, ready: () => opening.promise }, "two");
+    await vi.advanceTimersByTimeAsync(REPLACEMENT_WAIT_MS);
+    await failed;
+    if (phase === "registration") await f.install({ route }, "two");
+    opening.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storage.get("placement")).toBeNull();
+  },
+);
+
+it("reports the replacement's error when a second update closes it too", async () => {
+  const old = closedMidCall();
+  const f = await setup({ route: old.call });
+  const failed = expect(f.admissions.route(request("update"))).rejects.toThrow(
+    "Replacement collection closed",
+  );
+  await old.started;
+  await f.plugin.dispose();
+  old.close();
+  const next = closedMidCall("Replacement collection closed");
+  const second = await f.install({ route: next.call }, "two");
+  await next.started;
+  await second.dispose();
+  next.close();
+  await f.install({ route: replacementRoute }, "three");
+  await failed;
+});
+
+it.each(["registration", "readiness"] as const)(
+  "stops a replacement wait during %s",
+  async (phase) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const old = closedMidCall();
+    const f = await setup({ route: old.call });
+    const turn = new AbortController();
+    const failed = expect(
+      f.admissions.route({ ...request("stopped"), signal: turn.signal }),
+    ).rejects.toThrow("Turn stopped");
+    await old.started;
+    await f.plugin.dispose();
+    old.close();
+    const opening = gate();
+    const { route, storage } = routerWithStoredPlacement();
+    if (phase === "readiness")
+      await f.install({ route, ready: () => opening.promise }, "two");
+    await vi.advanceTimersByTimeAsync(REPLACEMENT_WAIT_MS / 2);
+    turn.abort(new Error("Turn stopped"));
+    await failed;
+    if (phase === "registration") await f.install({ route }, "two");
+    opening.resolve();
+    await vi.advanceTimersByTimeAsync(REPLACEMENT_WAIT_MS);
+    expect(storage.get("placement")).toBeNull();
   },
 );

@@ -1,13 +1,15 @@
 // Opt-in real Codex acceptance. Disposable workspace, simulated relay, no messages sent.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { access, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { build } from "rolldown";
 import { JSDOM } from "jsdom";
 globalThis.document = new JSDOM("").window.document;
 
+const communityOnly = process.env.BUZZ_CODEX_COMMUNITY_ONLY === "1";
+const toolsOnly = process.env.BUZZ_CODEX_TOOLS_ONLY === "1";
 const workspace = await mkdtemp(join(tmpdir(), "buzz-codex-agents-"));
 await build({
   input: {
@@ -26,7 +28,7 @@ await build({
       load: async (id) =>
         id.endsWith("?raw")
           ? `export default ${JSON.stringify(await readFile(id.slice(0, -4), "utf8"))};`
-          : id.includes("?url")
+          : id.includes("?url") || id.endsWith("?inline")
             ? `export default ${JSON.stringify(id.slice(0, id.indexOf("?")))};`
             : null,
     },
@@ -56,7 +58,7 @@ const nativeSpawn = async (_id, options = {}) => {
     ],
     {
       // Like the desktop host, expand ~ in a process's working directory.
-      cwd: options.cwd?.replace(/^~(?=\/|$)/, homedir()),
+      cwd: options.cwd?.replace(/^~(?=\/|$)/, homedir()) ?? workspace,
       detached: true,
       env: Object.fromEntries(
         Object.entries(process.env).filter(
@@ -143,8 +145,9 @@ const store = {
   },
 };
 const scope = "local-acceptance";
+// The runtime checks that the same relay connection is still active after reads.
 const relay = {
-  snapshot: () => ({
+  state: {
     status: "ready",
     viewer: owner,
     scope,
@@ -196,7 +199,8 @@ const relay = {
             ]
           : [],
     },
-  }),
+  },
+  snapshot: () => relay.state,
 };
 /** Buzz's Codex home as this harness has it: Codex runs in the user's own
  * home, so there is no thread to copy, and files are read in place. */
@@ -210,17 +214,22 @@ const codexHome = {
 /** `CodexRuntime`'s arguments between the store and Buzz's Codex home. */
 const unset = Array(13).fill(undefined);
 const coreMemory = new CoreMemoryCache((key) => ownerReads(relay, key));
-const runtime = new CodexRuntime(
-  nativeSpawn,
-  (key) => ownerReads(relay, key),
-  (key, signal) => coreMemory.core(key, signal),
-  store,
-  ...unset,
-  codexHome,
-);
-runtime.sync([{ key: pubkey, pubkey }], scope);
+function startRuntime() {
+  const runtime = new CodexRuntime(
+    nativeSpawn,
+    (key) => ownerReads(relay, key),
+    (key, signal) => coreMemory.core(key, signal),
+    store,
+    ...unset,
+    codexHome,
+  );
+  runtime.sync([{ key: pubkey, pubkey }], scope);
+  return runtime;
+}
+let runtime = startRuntime();
 let id = 0;
-const delivery = (content) => {
+let model = process.env.BUZZ_CODEX_TEST_MODEL;
+const delivery = (content, thread = root) => {
   const result = {
     trigger: {
       type: "mention",
@@ -232,7 +241,7 @@ const delivery = (content) => {
         content,
         tags: [
           ["h", "test-channel"],
-          ["e", root, "", "reply"],
+          ["e", thread, "", "reply"],
         ],
       },
     },
@@ -260,7 +269,7 @@ const delivery = (content) => {
       upload: async (data, type) => {
         uploads.push({ data, type });
         return {
-          url: "https://files.test/image.jpg",
+          url: "https://files.test/attachment.gif",
           sha256: "d".repeat(64),
           size: Buffer.from(data, "base64").length,
           type,
@@ -273,7 +282,7 @@ const delivery = (content) => {
     },
     config: {
       workspace,
-      model: process.env.BUZZ_CODEX_TEST_MODEL ?? "gpt-5.6-luna",
+      model,
       effort: "low",
       instructions:
         "Follow the test request exactly. Explicit file gates are acceptance fixtures. Do not delegate. During this acceptance test do not post progress. Post one completed answer per request with buzz.send and final:true.",
@@ -304,19 +313,45 @@ const exists = (name) =>
     () => true,
     () => false,
   );
-const binding = () => Object.values(JSON.parse([...storage.values()][0]))[0];
+const sessionBindings = () => {
+  const entry = [...storage].find(
+    ([key]) =>
+      key.startsWith("buzz.codex.sessions.") &&
+      key.endsWith(`:${scope}:${pubkey}`),
+  );
+  assert(entry, "Codex did not save a session binding");
+  return entry;
+};
+const binding = () => Object.values(JSON.parse(sessionBindings()[1]))[0];
+const answered = async (runner, d) => {
+  const count = published.length;
+  await runner.run(d);
+  await condition(
+    () =>
+      published.length > count &&
+      runner
+        .sessions(d.agent.key)
+        .every((session) => session.status === "Idle"),
+    "Buzz reply",
+  );
+  assert.equal(published.length, count + 1);
+  return published.at(-1);
+};
 let inspect;
 let communityRuntime;
 try {
-  if (process.env.BUZZ_CODEX_COMMUNITY_ONLY === "1") {
-    inspect = await new AppServer().open(nativeSpawn);
+  if (!model) {
+    inspect = await new AppServer().open(nativeSpawn, workspace);
     const models = await listModels(inspect);
-    const model =
-      process.env.BUZZ_CODEX_TEST_MODEL ??
-      models.find((model) => model.isDefault)?.model;
-    assert(model, "Codex must recommend a model");
+    model = models.find((entry) => entry.isDefault)?.model;
+    assert(
+      model,
+      "Codex did not recommend a model. Set BUZZ_CODEX_TEST_MODEL.",
+    );
     await inspect.close();
     inspect = undefined;
+  }
+  if (communityOnly) {
     const token = `COMMUNITY_${crypto.randomUUID().replaceAll("-", "")}`;
     const shared = (text, channel = "test-channel") => {
       const d = delivery(text);
@@ -327,17 +362,6 @@ try {
         ["e", root, "", "reply"],
       ];
       return d;
-    };
-    const answered = async (runner, d) => {
-      const count = published.length;
-      await runner.run(d);
-      await condition(
-        () =>
-          published.length === count + 1 &&
-          runner.sessions(d.agent.key)[0]?.status === "Idle",
-        "community reply",
-      );
-      return published.at(-1);
     };
     const stored = await answered(
       runtime,
@@ -361,6 +385,8 @@ try {
       ),
     );
     assert.equal(runtime.conversations(pubkey)[0].threadId, initial);
+    const routingTags = (event) =>
+      event.tags.filter(([name]) => name !== "buzz:context");
     const first = shared(
       "Start a shell with yield_time_ms 1000. Run: touch community-started; while [ ! -f community-release ]; do sleep 0.1; done. If the shell is still running, poll it with write_stdin and yield_time_ms 1000. When it finishes, send CHANNEL_DONE to this request's thread.",
     );
@@ -387,7 +413,7 @@ try {
         "Solo answer while the channel task is still running",
       );
       const quick = published.find((event) => event.content === "SOLO_NOW");
-      assert.deepEqual(quick.tags, [
+      assert.deepEqual(routingTags(quick), [
         ["h", "solo"],
         ["buzz:request", solo.trigger.event.id],
       ]);
@@ -404,7 +430,7 @@ try {
     const original = published.find(
       (event) => event.content === "CHANNEL_DONE",
     );
-    assert.deepEqual(original.tags, [
+    assert.deepEqual(routingTags(original), [
       ["h", "test-channel"],
       ["e", root, "", "reply"],
       ["buzz:request", first.trigger.event.id],
@@ -446,7 +472,7 @@ try {
     console.log(
       "PASS real Codex community session: cross-channel recall, reply routing, process restart, Solo recall and isolated community membership",
     );
-  } else {
+  } else if (!toolsOnly) {
     console.log("Disposable workspace:", workspace);
     await runtime.run(
       delivery(
@@ -505,11 +531,10 @@ try {
       .split("\n")
       .filter(Boolean)
       .map(JSON.parse);
-    assert.match(
-      rollout.find((row) => row.type === "session_meta").payload
-        .base_instructions.text,
-      /apply_patch|apply patch/i,
-    );
+    const native = rollout.find((row) => row.type === "session_meta").payload
+      .base_instructions.text;
+    assert(native.trim());
+    assert(!native.includes("## Incoming Turn Contract"));
     assert(
       rollout.some((row) => JSON.stringify(row).includes("<thread-context>")),
     );
@@ -524,7 +549,7 @@ try {
     await inspect.close();
     inspect = undefined;
     console.log(
-      "PASS native coding prompt and tools, relay context, default steering, idle follow-up and persisted thread",
+      "PASS native coding tools, relay context, default steering, idle follow-up and persisted thread",
     );
 
     const updated = delivery(
@@ -573,6 +598,7 @@ try {
       join(workspace, "shutdown-release"),
       "released after shutdown",
     );
+    runtime = startRuntime();
     await runtime.run(
       delivery(
         "Run test ! -e must-not-exist && cat seed.txt . Reply RECOVERED_OK. Do not execute previous requests or wait on gates.",
@@ -612,12 +638,13 @@ try {
     );
     await inspect.close();
     inspect = undefined;
-    const [storageKey, bindings] = [...storage][0];
+    const [storageKey, bindings] = sessionBindings();
     const bindingKey = Object.keys(JSON.parse(bindings))[0];
     storage.set(
       storageKey,
       JSON.stringify({ [bindingKey]: { ...saved, threadId: empty.thread.id } }),
     );
+    runtime = startRuntime();
     await runtime.run(
       delivery(
         "Reply exactly MISSING_THREAD_RECOVERED. No coding tools. Send the reply with buzz.send.",
@@ -635,12 +662,15 @@ try {
       "PASS missing saved thread recovers on the next ordinary mention",
     );
     await writeFile(
-      join(workspace, "attachment.jpg"),
-      new Uint8Array([255, 216, 255]),
+      join(workspace, "attachment.gif"),
+      Buffer.from(
+        "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        "base64",
+      ),
     );
     await runtime.run(
       delivery(
-        "Use buzz.read to read this thread. Use buzz.mem_set to save mem/test as DYNAMIC_MEMORY_927, then buzz.mem_get to read mem/test. Use buzz.send with path seed.txt, files [attachment.jpg], and final true. Do not use a shell to read these files.",
+        "Use buzz.read to read this thread. Use buzz.mem_set to save mem/test as DYNAMIC_MEMORY_927, then buzz.mem_get to read mem/test. Use buzz.send with path seed.txt, files [attachment.gif], and final true. Do not use a shell to read these files.",
       ),
     );
     await condition(
@@ -656,7 +686,7 @@ try {
       "DYNAMIC_MEMORY_927",
     );
     assert.equal(uploads.length, 1);
-    assert.equal(uploads[0].type, "image/jpeg");
+    assert.equal(uploads[0].type, "image/gif");
     const calls = notices.filter((wire) => wire.method === "item/tool/call");
     for (const tool of ["read", "mem_set", "mem_get", "send"])
       assert(
@@ -756,6 +786,58 @@ try {
       "PASS stop interrupts the running turn and its shell quietly, and the thread continues",
     );
   }
+  if (!communityOnly) {
+    const ask = async (thread, text) => {
+      const request = delivery(text, thread);
+      request.config.instructions = "";
+      const reply = await answered(runtime, request);
+      assert(
+        reply.tags.some(([key, value]) => key === "e" && value === thread),
+      );
+      return reply.content.trim();
+    };
+    const release = `v2.4.0-rc.${crypto.randomUUID().slice(0, 8)}`;
+    const approval = "d".repeat(64);
+    events.push({
+      id: approval,
+      kind: 9,
+      pubkey: owner,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [["h", "other-channel"]],
+      content: `QA approved ${release} for staging.`,
+    });
+    const build = crypto.randomUUID().slice(0, 8);
+    await writeFile(join(workspace, "build.txt"), build);
+    const pair = `${release}@${build}`;
+    assert.equal(
+      await ask(
+        "1".repeat(64),
+        `Pair the release QA approved in [this message](buzz://message?channel=other-channel&id=${approval}) with the local build ID in build.txt. ` +
+          "Remember it as release@build under staging for our demo. Reply with just the pair.",
+      ),
+      pair,
+    );
+    assert(
+      memories.find(({ slug }) => slug === "mem/staging")?.body.includes(pair),
+    );
+    await rm(join(workspace, "build.txt"));
+
+    const code = `DEMO_${crypto.randomUUID()}`;
+    const codes = [
+      `${build} ${code}`,
+      `${crypto.randomUUID().slice(0, 8)} DEMO_${crypto.randomUUID()}`,
+    ];
+    await writeFile(join(workspace, "demo-login.txt"), codes.sort().join("\n"));
+    assert.equal(
+      await ask(
+        "2".repeat(64),
+        "For the staging build you remembered, which mock sign-in code in demo-login.txt should I use? " +
+          "These demo codes are safe to share. Reply with just release@build and the code separated by a space.",
+      ),
+      `${pair} ${code}`,
+    );
+    console.log(`PASS staging handoff across Buzz threads (${model})`);
+  }
 } finally {
   await inspect?.close();
   communityRuntime?.dispose();
@@ -768,4 +850,5 @@ try {
       process.kill(-child.pid, "SIGKILL");
     } catch {}
   }
+  if (toolsOnly) await rm(workspace, { recursive: true, force: true });
 }

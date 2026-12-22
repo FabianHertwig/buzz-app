@@ -77,7 +77,6 @@ function AccountSheet({
               opacity: { type: "tween", delay: 0.35, duration: 0.18 },
             }
       }
-      inert={!present}
       aria-hidden={!present || undefined}
     >
       <section

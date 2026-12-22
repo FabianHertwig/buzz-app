@@ -78,7 +78,7 @@ function ReaderAttachments({
   const { session, extensions, canOpenLink, onOpenMediaReview } =
     useConversation();
   const renderers = useAttachmentRenderers(extensions?.attachments);
-  const { groups, drawn } = useReaderAttachments(
+  const { groups } = useReaderAttachments(
     message,
     extensions,
     !!onOpenMediaReview,
@@ -92,7 +92,7 @@ function ReaderAttachments({
     session.media(url, size, message.channelId);
   const cards = attachmentCards({
     row: message,
-    attachments: groups.filter(inRail).flat(),
+    attachments: groups.filter((group) => inRail(group, renderers)).flat(),
     reader: true,
     extensions,
     renderers,
@@ -113,10 +113,8 @@ function ReaderAttachments({
       <MessageAttachments
         reader
         row={message}
-        groups={groups.filter((group) => !inRail(group))}
-        drawn={drawn}
+        groups={groups.filter((group) => !inRail(group, renderers))}
         session={session}
-        extensions={extensions}
         media={media}
         onOpenLink={onOpenLink}
         canOpenLink={canOpenLink}

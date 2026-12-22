@@ -5,7 +5,10 @@ import {
   subscribeAttachmentDraftCounts,
 } from "../../features/messages/attachment-draft";
 import { draftCounts } from "../../features/messages/draft-places";
-import { mentionDraft } from "../../features/messages/mention-draft";
+import {
+  draftAgentsKey,
+  mentionDraft,
+} from "../../features/messages/mention-draft";
 import type { RelaySession } from "../../features/relay/session";
 import {
   clearView,
@@ -214,11 +217,11 @@ export function readDrafts(
   };
 }
 
-/** Erases one saved draft and this window's files for it. A mounted composer
+/** Erases one saved draft, its picked agents and this window's files for it. A mounted composer
  * reloads the empty draft, or keeps unsaved edits as a conflict. Throws when
  * storage could not forget it, before discarding any files. */
 export function clearDraft(session: Session, key: string) {
-  clearView(session.scope, key, `${key}:files`);
+  clearView(session.scope, key, `${key}:files`, draftAgentsKey(key));
   clearAttachmentDraft(
     session as Parameters<typeof clearAttachmentDraft>[0],
     `${session.scope}:${key}`,

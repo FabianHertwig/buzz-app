@@ -446,6 +446,8 @@ it("a read of a chat that is still starting waits for the create instead of losi
   const message = h.session.messages.send(id, "@Agent go", [h.agent.pubkey]);
   // As a local agent does when it takes the first message: read the Canvas.
   const canvas = h.session.canvas.read(id);
+  const thread = h.session.thread(id, message);
+  const opening = thread.refresh();
   await vi.advanceTimersByTimeAsync(1_000);
   expect(
     h.query.mock.calls.some(([filters]) =>
@@ -455,6 +457,15 @@ it("a read of a chat that is still starting waits for the create instead of losi
   h.release();
   await settle(ready);
   await expect(canvas).resolves.toBeUndefined();
+  await opening;
+  expect(
+    h.query.mock.calls.filter(([filters]) =>
+      filters.some(
+        (filter) => filter["#h"]?.includes(id) && filter.ids?.includes(message),
+      ),
+    ),
+  ).toHaveLength(1);
+  thread.dispose();
   const listed = h.session.channels
     .list()
     .channels.find((channel) => channel.id === id);

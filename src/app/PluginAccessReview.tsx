@@ -1,4 +1,9 @@
 import { type Ref, useContext, useSyncExternalStore } from "react";
+import {
+  type EnvNamesState,
+  IDLE_ENV_NAMES,
+  useDeviceEnvNames,
+} from "../bundled/agents/agent-env";
 import { AgentsContext } from "../features/agents/react";
 import type { RegisteredAgentType } from "../features/agents/service";
 
@@ -7,6 +12,7 @@ import type { PluginManifest } from "../plugins/api";
 import { Accordion } from "../shared/design-system/ui/Accordion";
 import { Button } from "../shared/design-system/ui/Button";
 import {
+  BrainIcon,
   GlobeIcon,
   FolderOpenIcon,
   LockIcon,
@@ -17,6 +23,131 @@ import {
 } from "../shared/design-system/icons/index";
 import styles from "./PluginImport.module.css";
 import { type SecretSlot, slotPolicy } from "../features/host/secrets";
+
+type DeclaredProcess = NonNullable<
+  NonNullable<PluginManifest["host"]>["processes"]
+>[number];
+
+const DEVICE_ENV_PREVIEW_LIMIT = 5;
+
+export function hasProcessAgentEnv(manifest: PluginManifest | undefined) {
+  return (
+    manifest?.host?.processes?.some((process) => process.agentEnv === true) ??
+    false
+  );
+}
+
+function agentEnvProcessSignatures(manifest: PluginManifest | undefined) {
+  const origins = manifest?.host?.networkOrigins ?? [];
+  return new Set(
+    (manifest?.host?.processes ?? [])
+      .filter((process) => process.agentEnv === true)
+      .map((process) => processSignature(process, origins, true)),
+  );
+}
+
+/** Whether approving `manifest` over `previousManifest` grants `agentEnv` to
+ * any process declaration not already approved with `agentEnv`. */
+export function grantsNewProcessAgentEnv(
+  manifest: PluginManifest | undefined,
+  previousManifest?: PluginManifest | undefined,
+) {
+  const next = agentEnvProcessSignatures(manifest);
+  if (next.size === 0) return false;
+  const previous = agentEnvProcessSignatures(previousManifest);
+  for (const signature of next) {
+    if (!previous.has(signature)) return true;
+  }
+  return false;
+}
+
+/** Coordinates device-wide variable name loading, Retry, and approval gating
+ * for any review dialog rendering `PluginAccessReview`. */
+export function useAgentEnvReview(
+  active: boolean,
+  pairs: readonly (readonly [
+    PluginManifest | undefined,
+    PluginManifest | undefined,
+  ])[],
+  approvalPairs = pairs,
+) {
+  const needs =
+    active &&
+    pairs.some(
+      ([manifest, previous]) =>
+        hasProcessAgentEnv(manifest) || hasProcessAgentEnv(previous),
+    );
+  const grantsNew =
+    active &&
+    approvalPairs.some(([manifest, previous]) =>
+      grantsNewProcessAgentEnv(manifest, previous),
+    );
+  const { state, retry } = useDeviceEnvNames(needs);
+  return {
+    deviceEnv: state,
+    onRetryDeviceEnv: retry,
+    awaitingDeviceEnv: grantsNew && state.status !== "loaded",
+  };
+}
+
+function formatDeviceEnvPreview(names: readonly string[]) {
+  const shown = names.slice(0, DEVICE_ENV_PREVIEW_LIMIT).join(", ");
+  const rest = names.length - DEVICE_ENV_PREVIEW_LIMIT;
+  return rest > 0 ? `${shown}, +${rest} more` : shown;
+}
+
+function processHint(process: DeclaredProcess, deviceEnv: EnvNamesState) {
+  if (!process.agentEnv)
+    return "Can start a background process with additional arguments, using your account’s full access.";
+  if (deviceEnv.status === "loading")
+    return "Can start a background process with your account’s full access, and can read your saved agent API keys and environment variables (loading saved variable names…).";
+  if (deviceEnv.status === "error")
+    return "Can start a background process with your account’s full access, and can read your saved agent API keys and environment variables (couldn’t load saved variable names).";
+  if (deviceEnv.status === "loaded" && deviceEnv.names.length > 0)
+    return `Can start a background process with your account’s full access, and can read your saved agent API keys and environment variables (device-wide: ${formatDeviceEnvPreview(deviceEnv.names)}).`;
+  return "Can start a background process with additional arguments, using your account’s full access, and can read your saved agent API keys and environment variables.";
+}
+
+function deviceEnvNote(deviceEnv: Exclude<EnvNamesState, { status: "idle" }>) {
+  switch (deviceEnv.status) {
+    case "loading":
+      return "Loading saved device-wide variable names…";
+    case "error":
+      return "Couldn’t load the saved device-wide variable names on this computer.";
+    case "loaded":
+      return deviceEnv.names.length > 0 ? (
+        <>
+          Device-wide variables currently saved on this computer:{" "}
+          <code className={styles.sourcePath}>
+            {deviceEnv.names.join(", ")}
+          </code>
+        </>
+      ) : (
+        "No device-wide agent environment variables are saved on this computer yet."
+      );
+  }
+}
+
+function processSignature(
+  process: DeclaredProcess,
+  networkOrigins: readonly string[],
+  agentEnv = Boolean(process.agentEnv),
+) {
+  return `Process ${process.id}: ${JSON.stringify([process.program, ...(process.args ?? [])])}${process.bundled ? " (bundled with Buzz)" : ""}${process.chosen ? " (any program the plugin names)" : ""}${agentEnv ? " · agentEnv" : ""} · artifact: ${JSON.stringify(process.artifact ?? null)} · managed: ${JSON.stringify(process.managed ? { ...process.managed, origins: networkOrigins } : null)} and any further arguments · stdin, full user access`;
+}
+
+/** Whether a previously reviewed process already granted everything this one
+ * asks for: identical except that this one drops `agentEnv`. */
+function processCovered(
+  process: DeclaredProcess,
+  networkOrigins: readonly string[],
+  granted: ReadonlySet<string>,
+) {
+  return (
+    !process.agentEnv &&
+    granted.has(processSignature(process, networkOrigins, true))
+  );
+}
 
 /** Whether a previously reviewed slot already allowed every request this one
  * allows. An empty method or path list allows them all. */
@@ -122,6 +253,7 @@ function ExecutableArtifactDetails({
 function hostDeclarations(
   manifest: PluginManifest,
   types: readonly RegisteredAgentType[],
+  deviceEnv: EnvNamesState = IDLE_ENV_NAMES,
 ) {
   return [
     ...(manifest.host?.agentExecution ?? []).map((harness) => ({
@@ -345,6 +477,25 @@ function hostDeclarations(
           },
         ]
       : []),
+    ...(manifest.host?.agentInstructionReads
+      ? [
+          {
+            key: "agentInstructionReads",
+            signature:
+              "Agent instructions: read what your local agents' turns carry",
+            title: "Agent instructions:",
+            label: "Read your agents' instructions and memory",
+            hint: "Can read what your agents on this device get with each turn: their instructions and memory, team notes, a Solo chat's Canvas and other plugins' instructions.",
+            icon: BrainIcon,
+            details: (
+              <p className="m-0">
+                The plugin can show these to you, and could send them anywhere
+                it can reach. This permission only lets it read them.
+              </p>
+            ),
+          },
+        ]
+      : []),
     ...(manifest.host?.federatedIdentity?.operations ?? []).map(
       (operation) => ({
         key: `federated:${operation.method} ${operation.path}`,
@@ -358,12 +509,12 @@ function hostDeclarations(
     ),
     ...(manifest.host?.processes ?? []).map((process) => ({
       key: `process:${process.id}`,
-      signature: `Process ${process.id}: ${JSON.stringify([process.program, ...(process.args ?? [])])}${process.bundled ? " (bundled with Buzz)" : ""}${process.chosen ? " (any program the plugin names)" : ""} · artifact: ${JSON.stringify(process.artifact ?? null)} · managed: ${JSON.stringify(process.managed ? { ...process.managed, origins: manifest.host?.networkOrigins ?? [] } : null)} and any further arguments · stdin, full user access`,
+      signature: processSignature(process, manifest.host?.networkOrigins ?? []),
       title: `Process ${process.id}:`,
       label: process.chosen
         ? "Start any program the plugin names"
         : `Start ${process.program}`,
-      hint: "Can start a background process with additional arguments, using your account’s full access.",
+      hint: processHint(process, deviceEnv),
       icon: TerminalWindowIcon,
       details: (
         <>
@@ -417,6 +568,19 @@ function hostDeclarations(
               )}
             </div>
           )}
+          {process.agentEnv && (
+            <>
+              <p className="mb-0 mt-2">
+                May receive the device-wide agent environment variables and the
+                environment variables saved for this plugin’s own local agents.
+                These variables often hold API keys and other secrets, and the
+                plugin can read them through its spawned process.
+              </p>
+              {deviceEnv.status !== "idle" && (
+                <p className="mb-0 mt-2">{deviceEnvNote(deviceEnv)}</p>
+              )}
+            </>
+          )}
           {!process.chosen && (
             <p className="mb-0 mt-2">
               Allows further arguments and standard input, with your account’s
@@ -452,7 +616,7 @@ function hostDeclarations(
               "Managed files: temporary private saves · no file reading",
             title: "Managed files:",
             label: "Save temporary plugin files",
-            hint: "Save up to 16 MiB at a time in host-selected private storage, without file-reading access.",
+            hint: "Save files in host-selected private storage, up to 16 MiB at a time or 50 MiB downloaded, without file-reading access.",
             icon: FolderOpenIcon,
             details: (
               <p className="m-0">
@@ -524,14 +688,24 @@ export function pluginAccessIncreases(
     hostDeclarations(previous, []).map((item) => item.signature),
   );
   const slots = previous.host?.secrets ?? [];
-  // A narrowed slot is a change to review, not more access.
+  const origins = manifest.host?.networkOrigins ?? [];
+  // A narrowed slot or a process dropping `agentEnv` is a change to review,
+  // not more access.
   const narrowed = new Set(
     (manifest.host?.secrets ?? [])
       .filter((slot) => slotCovered(slot, slots))
       .map((slot) => `secret:${slot.id}`),
   );
+  const narrowedProcesses = new Set(
+    (manifest.host?.processes ?? [])
+      .filter((process) => processCovered(process, origins, granted))
+      .map((process) => processSignature(process, origins)),
+  );
   return hostDeclarations(manifest, []).some(
-    (item) => !granted.has(item.signature) && !narrowed.has(item.key),
+    (item) =>
+      !granted.has(item.signature) &&
+      !narrowed.has(item.key) &&
+      !narrowedProcesses.has(item.signature),
   );
 }
 
@@ -581,14 +755,45 @@ function ComputerAccessAccordion({ accordionKey }: { accordionKey: string }) {
   );
 }
 
+function DeviceEnvErrorAlert({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div
+      role="alert"
+      className="mt-3 flex flex-wrap items-center justify-between gap-2 text-body-sm"
+    >
+      <span>
+        Couldn’t load the saved device-wide variable names on this computer.
+      </span>
+      <Button size="sm" onClick={onRetry}>
+        Retry
+      </Button>
+    </div>
+  );
+}
+
 export function PluginBatchAccessReview({
   manifests,
+  deviceEnv,
+  onRetryDeviceEnv,
 }: {
   manifests: readonly PluginManifest[];
+  deviceEnv?: EnvNamesState | undefined;
+  onRetryDeviceEnv?: (() => void) | undefined;
 }) {
+  const anyAgentEnv = manifests.some((manifest) =>
+    hasProcessAgentEnv(manifest),
+  );
+  const ownedDeviceEnv = useDeviceEnvNames(
+    deviceEnv === undefined && anyAgentEnv,
+  );
+  const resolvedDeviceEnv = deviceEnv ?? ownedDeviceEnv.state;
+  const retryDeviceEnv = onRetryDeviceEnv ?? ownedDeviceEnv.retry;
   return (
     <section aria-label="Computer access" className="text-body-sm">
       <ComputerAccessAccordion accordionKey="computer-batch" />
+      {anyAgentEnv && resolvedDeviceEnv.status === "error" && (
+        <DeviceEnvErrorAlert onRetry={retryDeviceEnv} />
+      )}
       <div className="mt-4 flex flex-col gap-4">
         {manifests.map((manifest) => (
           <section key={manifest.id} aria-label={manifest.name}>
@@ -597,6 +802,8 @@ export function PluginBatchAccessReview({
               manifest={manifest}
               declarationsOnly
               declarationsLabel={`${manifest.name} declared scopes`}
+              deviceEnv={resolvedDeviceEnv}
+              onRetryDeviceEnv={retryDeviceEnv}
             />
           </section>
         ))}
@@ -613,6 +820,8 @@ export function PluginAccessReview({
   declarationsLabel,
   unchangedTrigger,
   onShowUnchanged,
+  deviceEnv: providedDeviceEnv,
+  onRetryDeviceEnv,
 }: {
   manifest: PluginManifest;
   previousManifest?: PluginManifest | undefined;
@@ -621,6 +830,8 @@ export function PluginAccessReview({
   declarationsLabel?: string;
   unchangedTrigger?: Ref<HTMLButtonElement>;
   onShowUnchanged?: () => void;
+  deviceEnv?: EnvNamesState | undefined;
+  onRetryDeviceEnv?: (() => void) | undefined;
 }) {
   const agents = useContext(AgentsContext);
   const types = useSyncExternalStore(
@@ -628,10 +839,17 @@ export function PluginAccessReview({
     agents?.types ?? noTypes,
     noTypes,
   );
+  const needsDeviceEnv =
+    hasProcessAgentEnv(manifest) || hasProcessAgentEnv(previousManifest);
+  const ownedDeviceEnv = useDeviceEnvNames(
+    providedDeviceEnv === undefined && needsDeviceEnv,
+  );
+  const deviceEnv = providedDeviceEnv ?? ownedDeviceEnv.state;
+  const retryDeviceEnv = onRetryDeviceEnv ?? ownedDeviceEnv.retry;
   const updating = !!previousManifest;
-  const declaredDetails = hostDeclarations(manifest, types);
+  const declaredDetails = hostDeclarations(manifest, types, deviceEnv);
   const previousDetails = previousManifest
-    ? hostDeclarations(previousManifest, types)
+    ? hostDeclarations(previousManifest, types, deviceEnv)
     : [];
   const previousGrants = previousDetails.map((grant) => grant.signature);
   const removedDetails = previousDetails.filter(
@@ -779,6 +997,9 @@ export function PluginAccessReview({
             </Button>
           )
         : allDeclarations}
+      {needsDeviceEnv && deviceEnv.status === "error" && (
+        <DeviceEnvErrorAlert onRetry={retryDeviceEnv} />
+      )}
     </section>
   );
 }

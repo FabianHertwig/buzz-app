@@ -1,5 +1,6 @@
 import { plainText, shortText } from "../markdown/plain-text";
 import type { Attachment, ChannelMessage } from "../relay/contracts";
+import { withoutRelayNotice } from "../relay/relayed-from";
 import type { MediaSize } from "../relay/transport";
 import { threadTitleText } from "./thread-title-line";
 
@@ -73,8 +74,14 @@ function compactAttachmentLabel(attachments: readonly Attachment[]): string {
  * extracts its display title, optional body excerpt, and attachment label. */
 export function describeArrivalPreview(
   row: ChannelMessage,
+  rendererTitle?: string,
 ): ArrivalPreviewContent {
-  const trimmed = row.content.trim();
+  const content =
+    rendererTitle ??
+    (row.relayedFrom?.verified
+      ? withoutRelayNotice(row.content, row.relayedFrom.notice)
+      : row.content);
+  const trimmed = content.trim();
   const hasNewline = /[\r\n]/.test(trimmed);
   // Splitting Markdown before spoiler redaction can break a `||...||` pair
   // across a soft line break and expose hidden text; redact intact instead.
@@ -87,10 +94,12 @@ export function describeArrivalPreview(
           .filter(Boolean)
       : [];
   const multiline = lines.length >= 2;
-  const title = multiline
-    ? plainText(lines[0] ?? "", { limit: TITLE_LIMIT }) ||
-      threadTitleText(row.content, row.attachments)
-    : threadTitleText(row.content, row.attachments);
+  const title =
+    rendererTitle ??
+    (multiline
+      ? plainText(lines[0] ?? "", { limit: TITLE_LIMIT }) ||
+        threadTitleText(content, row.attachments)
+      : threadTitleText(content, row.attachments));
   const excerpt = multiline
     ? plainText(lines.slice(1).join(" "), { limit: TITLE_LIMIT })
     : "";

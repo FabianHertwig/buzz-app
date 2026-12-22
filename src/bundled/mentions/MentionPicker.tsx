@@ -1,3 +1,9 @@
+import { selectProfiles } from "../../features/relay/profile-selection";
+import type { Profile } from "../../features/relay/contracts";
+
+const noAudienceSubscribe = () => () => {};
+const emptyProfilesMap: ReadonlyMap<string, Profile> = new Map();
+const emptyAudienceProfiles = () => emptyProfilesMap;
 import { useProfileGeneration } from "../../features/relay/react";
 import { TeamMentionAvatars } from "./TeamMentionAvatars";
 import {
@@ -17,7 +23,15 @@ import {
   CheckIcon,
   RobotIcon,
 } from "../../shared/design-system/icons/index";
-import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useContext,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTeamMentions } from "./use-team-mentions";
 import { useMentionChoices } from "./use-mention-choices";
 import type { ComposerSession } from "../../features/messages/composer-session";
@@ -41,6 +55,7 @@ import "../../shared/design-system/styles/scrollbars.css";
 import styles from "./Mentions.module.css";
 
 import type { ComposerToolProps } from "../../features/conversation/contracts";
+import type { InsertTeam } from "../../features/conversation/insert-team";
 import { avatarMedia } from "../../shared/avatar-source";
 
 /** Select identities from the shared relay roster, never from display-name matching. */
@@ -61,7 +76,7 @@ export function MentionPicker({
   inviteAgents?: boolean | undefined;
   audience?: ComposerToolProps["audience"];
   select: ComposerToolProps["insertMention"];
-  selectTeam?: ComposerToolProps["insertMentions"];
+  selectTeam?: InsertTeam | undefined;
   /** Return typing to the draft when the agent menu closes. */
   focusDraft?: ComposerToolProps["focus"];
 }) {
@@ -111,6 +126,24 @@ export function MentionPicker({
     search,
     model,
     open && !disabled && !!selectTeam,
+  );
+  // The closed agent menu only renders an avatar for a single recipient; when
+  // several are addressed, the composer's avatar strip follows them instead.
+  const triggerRecipient =
+    audience?.recipients.length === 1
+      ? (audience.recipients[0]?.pubkey ?? "")
+      : "";
+  const audienceSelection = useMemo(
+    () =>
+      triggerRecipient
+        ? selectProfiles(session.profiles, [triggerRecipient])
+        : undefined,
+    [session.profiles, triggerRecipient],
+  );
+  const audienceProfiles = useSyncExternalStore(
+    audienceSelection?.subscribe ?? noAudienceSubscribe,
+    audienceSelection?.snapshot ?? emptyAudienceProfiles,
+    audienceSelection?.snapshot ?? emptyAudienceProfiles,
   );
   const parentAdmission = !!channel && channel.channelType !== "solo";
   // A DM adds the agents tagged in it; its people stay references.
@@ -167,7 +200,7 @@ export function MentionPicker({
       setOpen(false);
       return;
     }
-    if (team.canSelect() && selectTeam?.(team.recipients)) {
+    if (team.canSelect() && selectTeam?.(team.recipients, team.name)) {
       accepted.current = true;
       setOpen(false);
     }
@@ -351,7 +384,7 @@ export function MentionPicker({
                     id: person.pubkey,
                     name: person.name,
                     src: avatarMedia(
-                      profiles.get(person.pubkey)?.picture,
+                      audienceProfiles.get(person.pubkey)?.picture,
                       session.media,
                     ),
                     shape: "squircle",

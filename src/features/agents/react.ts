@@ -10,7 +10,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import type { ChannelQueries } from "../relay/contracts";
+import type { ChannelList, ChannelQueries } from "../relay/contracts";
 import type { ChannelChoice } from "./attention";
 import type { Agents, Models, SessionPlace, SessionState } from "./service";
 import {
@@ -259,25 +259,35 @@ export function useMentionModels(
       });
 }
 
-const noList = () => undefined;
+const choiceKeys = new WeakMap<ChannelList, string>();
+function choicesKey(list: ChannelList | undefined) {
+  if (!list) return "[]";
+  let key = choiceKeys.get(list);
+  if (key === undefined) {
+    key = JSON.stringify(
+      list.channels
+        .filter((channel) => !channel.readOnly)
+        .map(({ id, name }) => ({ id, name }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    );
+    choiceKeys.set(list, key);
+  }
+  return key;
+}
 /** Channels a watch can be scoped to, by name, from the viewer's joined roster. */
 export function useChannelChoices(
   queries: ChannelQueries | undefined,
 ): readonly ChannelChoice[] {
   useEffect(() => queries?.ensureList(), [queries]);
-  const list = useSyncExternalStore(
+  // Each discovery commit is a new list; the choices change only with a
+  // writable channel's id or name, so the caller skips the other commits.
+  const snapshot = () => choicesKey(queries?.list());
+  const key = useSyncExternalStore(
     queries?.subscribeList ?? noSubscribe,
-    queries?.list ?? noList,
-    queries?.list ?? noList,
+    snapshot,
+    snapshot,
   );
-  return useMemo(
-    () =>
-      (list?.channels ?? [])
-        .filter((channel) => !channel.readOnly)
-        .map(({ id, name }) => ({ id, name }))
-        .sort((a, b) => a.name.localeCompare(b.name)),
-    [list],
-  );
+  return useMemo(() => JSON.parse(key) as ChannelChoice[], [key]);
 }
 
 /** The host's reads of what each local agent's next turn carries, for the

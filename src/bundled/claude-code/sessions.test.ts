@@ -1021,6 +1021,31 @@ it("tells which one-off turn a new session was started for", async () => {
   expect(started.mock.calls).toEqual([["new-1", "prompt", "timer/a"]]);
 });
 
+it.each(["no longer current", "deadline expired"] as const)(
+  "leaves a one-off reminder unsent when %s during attribution",
+  async (reason) => {
+    const { pool, claudes } = sessions();
+    const stop = new AbortController();
+    let current = true;
+    const result = await pool.runOnce(
+      "timer/a",
+      () => "reminder",
+      stop.signal,
+      async () => {
+        if (reason === "deadline expired") stop.abort(new Error(reason));
+        else current = false;
+      },
+      () => current,
+    );
+    expect(claudes().flatMap((process) => process.prompts)).toEqual([]);
+    expect(result).toEqual(
+      reason === "deadline expired"
+        ? { ok: false, error: reason, undelivered: true }
+        : { ok: true, undelivered: true },
+    );
+  },
+);
+
 it("asks a one-off turn for its prompt only once its process is ready", async () => {
   let release!: () => void;
   const launched = new Promise<void>((resolve) => {

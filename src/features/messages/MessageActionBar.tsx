@@ -93,6 +93,9 @@ type Props = {
   replyDisabled?: boolean | undefined;
   link?: string | undefined;
   copyText(): string;
+  /** This app's clipboard HTML for Copy message, when its plain text alone
+   * would paste differently. */
+  copyHtml?: (() => string | undefined) | undefined;
   quickControls?: ReactNode;
   toolbarItems?: ReactNode;
   /** Menu items by group. `share` sits between the group's built-in reply
@@ -204,6 +207,7 @@ function MessageActionBarControls({
   replyDisabled,
   link,
   copyText,
+  copyHtml,
   quickControls,
   toolbarItems,
   menuItems,
@@ -462,7 +466,7 @@ function MessageActionBarControls({
           {menuItems?.share}
           <MenuItem
             disabled={copying}
-            onClick={() => void copy(copyText, "Message")}
+            onClick={() => void copy(copyText, "Message", copyHtml?.())}
           >
             <MenuIcon>
               <CopyIcon />
@@ -632,6 +636,7 @@ function MessageActionBarControls({
                 contextFocus.current = event.target as HTMLElement;
                 setContextAnchor(contextFocus.current);
                 setHandingOffFocus(false);
+                afterClose.current = undefined;
                 setOpen(true);
               }
             }}
@@ -692,6 +697,8 @@ function MessageActionBarControls({
                   setContextLink(undefined);
                   if (quote) contextFocus.current = quote.element;
                   setHandingOffFocus(false);
+                  // A reopen cancels the closing menu's completion, and its item.
+                  afterClose.current = undefined;
                   // Base UI opens on mousedown, so a real pointer press carries a
                   // click count; keyboard and assistive presses arrive as a click
                   // with 0.

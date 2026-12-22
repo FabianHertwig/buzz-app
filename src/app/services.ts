@@ -23,8 +23,13 @@ import {
   createCommunityUnreads,
   type UnreadGates,
 } from "../features/notifications/community-unread";
+import { NavigationToolbarService } from "../features/navigation/toolbar";
 import { provideNavigation } from "../features/navigation/service";
 import { openPluginsForRequest } from "./plugin-request-settings";
+import {
+  inlineMarketplaceSlug,
+  legacyPublisherMarketplaceTarget,
+} from "../features/marketplace/publisher-catalog";
 import {
   bindDeepLinks,
   createRejectedLinks,
@@ -35,7 +40,7 @@ import {
   resolveCommunity,
 } from "../features/communities/destination";
 import { NotificationsService } from "../features/notifications/service";
-import { UnreadService } from "../features/relay/unread-service";
+import { provideUnread } from "../features/relay/unread-service";
 import {
   bindMessageNotifications,
   notificationAuthorized,
@@ -152,8 +157,13 @@ export function createServices() {
   new PluginDevelopmentService(ctx, () => plugins);
   const localAgents = createLocalAgents();
   const localActivity = createLocalAgentActivity();
-  const navigationHost = provideNavigation(ctx);
+  const navigationHost = provideNavigation(ctx, undefined, (target) => {
+    const listing = legacyPublisherMarketplaceTarget(target);
+    // Admit listing links as overlays before the controller replaces the chat visit.
+    if (listing && inlineMarketplaceSlug(listing)) return listing;
+  });
   const navigation = navigationHost.navigation;
+  const navigationToolbar = new NavigationToolbarService(ctx);
   const browser = new BrowserService(ctx);
   const shortcuts = new ShortcutsService(ctx, undefined, shortcutBindings);
   const commands = new CommandsService(ctx);
@@ -182,7 +192,30 @@ export function createServices() {
   const settingsCards = new SettingsCardsService(ctx);
   const identityNames = new IdentityNamesService(ctx, localAgents.agents);
   const identity = nativeIdentityEnabled() ? createIdentity() : undefined;
-  const unread = new UnreadService(ctx);
+  const unread = provideUnread(ctx);
+  let notificationsRef: NotificationsService | undefined;
+  const pendingGateListeners = new Map<
+    () => void,
+    (stop: () => void) => void
+  >();
+  const unreadGates: UnreadGates = {
+    allows: (target) =>
+      notificationsRef ? notificationsRef.gated(target) : true,
+    subscribe: (listener) => {
+      if (notificationsRef) return notificationsRef.subscribeGates(listener);
+      let stopBound: (() => void) | undefined;
+      let cancelled = false;
+      pendingGateListeners.set(listener, (stop) => {
+        if (cancelled) stop();
+        else stopBound = stop;
+      });
+      return () => {
+        cancelled = true;
+        pendingGateListeners.delete(listener);
+        stopBound?.();
+      };
+    },
+  };
   const communities = createCommunities(
     ctx,
     import.meta.env.VITE_BUZZ_LIVE === "1",
@@ -195,6 +228,8 @@ export function createServices() {
     identity ? verifyNativeStored : undefined,
     identity ? askAgain : undefined,
     unread.quietAgents,
+    unread.shadowReports,
+    unreadGates,
   );
   const seen = new SeenService(
     ctx,
@@ -278,6 +313,7 @@ export function createServices() {
     agentRestart,
   );
   ctx.effect(() => plugins.holdUpdates(agents.workingPlugins));
+  ctx.effect(() => plugins.drainReplaced(agents.drainExecutions));
   ctx.effect(() =>
     plugins.protectRemoval({
       protects: (id) => agents.protectedBy(id),
@@ -298,6 +334,10 @@ export function createServices() {
     undefined,
     (target) => notificationAuthorized(communities, target),
   );
+  notificationsRef = notifications;
+  for (const [listener, bind] of pendingGateListeners)
+    bind(notifications.subscribeGates(listener));
+  pendingGateListeners.clear();
   ctx.effect(() =>
     bindMessageNotifications(notifications, communities, localActivity.reader),
   );
@@ -522,10 +562,6 @@ export function createServices() {
         : undefined;
     }),
   );
-  const unreadGates: UnreadGates = {
-    allows: (target) => notifications.gated(target),
-    subscribe: notifications.subscribeGates,
-  };
   if (notifications.indicator.available)
     ctx.effect(() =>
       bindUnreadIndicator(
@@ -545,6 +581,7 @@ export function createServices() {
     agentActivity: localActivity.reader,
     navigation,
     navigationHost,
+    navigationToolbar,
     shortcuts,
     commands,
     uiContext,
@@ -572,6 +609,7 @@ export function createServices() {
     relay,
     communities,
     communityUnreads,
+    shadowReports: unread.shadowReports,
     invites,
     rejectedLinks,
     deepLinks,

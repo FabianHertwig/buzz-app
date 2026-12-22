@@ -1158,7 +1158,6 @@ function WorkflowListTransition({
       ref={ref}
       className="workflow-list-transition"
       layout={instant ? false : "position"}
-      inert={!present}
       aria-hidden={!present || undefined}
       initial={{ opacity: instant ? 1 : 0, scale: instant ? 1 : 0.98 }}
       animate={{ opacity: 1, scale: 1 }}

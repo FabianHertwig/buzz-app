@@ -233,6 +233,32 @@ it("returns focus to the card when the app exits before the owner cancels", asyn
   await waitFor(() => expect(card).toHaveFocus());
 });
 
+it("says why a saved approval could not be restored", async () => {
+  const connection = createExternalApps();
+  connection.bind({
+    connect: async () => {
+      throw new Error("This agent is not running in this copy of Buzz.");
+    },
+    deny: async () => {},
+    pairing: async () => saved,
+  });
+  render(<ExternalConnectionSettings connection={connection} />);
+  act(() =>
+    connection.open(
+      {
+        ...request("Saved client"),
+        resume: { id: saved.id, counter: 1, proof: "D".repeat(43) },
+      },
+      "viewer",
+    ),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This agent is not running in this copy of Buzz.",
+  );
+  expect(screen.getByText("Saved client")).toBeVisible();
+  expect(screen.queryByText(/can restore this connection/)).toBeNull();
+});
+
 it("does not show an earlier, unrelated error inside the confirmation", async () => {
   const { connection, aborted } = await connected();
   // Approving with nothing pending fails without touching the grant.

@@ -4,6 +4,7 @@ import {
   act,
   cleanup,
   fireEvent,
+  isInaccessible,
   render,
   renderHook,
   screen,
@@ -14,6 +15,8 @@ import { StrictMode, type ReactNode } from "react";
 import { renderToString } from "react-dom/server";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ThreadPanel, type ThreadPanelProps } from "./ThreadPanel";
+import { setThreadTitlePresentation } from "./thread-title-preference";
+import { setRememberAgentsPreference } from "./mention-preferences";
 import { type SheetReveal, SheetRevealContext } from "./sheet-reveal";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import { selectNewestMessage } from "./message-selection";
@@ -106,6 +109,7 @@ vi.mock("./MessageComposer", () => ({
       data-root={threadRootId}
       data-seed={threadSeed?.mentions.join(",")}
       data-seed-id={threadSeed?.id}
+      data-seed-stand-in={threadSeed?.standIn}
       data-channel={channelId}
       data-scope={scope}
       data-own-solo={ownSoloConversation}
@@ -122,6 +126,7 @@ vi.mock("./MessageComposer", () => ({
 }));
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -341,14 +346,58 @@ function messagesHarness(
     },
   };
 }
+it("switches between recent replies and history without replacing the reply composer", () => {
+  const h = messagesHarness();
+  const props: ThreadPanelProps = h.props;
+  h.snapshot.replies = Array.from({ length: 9 }, (_, i) => ({
+    ...row,
+    id: String(i),
+    content: `reply ${i}`,
+    createdAt: 2 + i,
+    threadRootId: row.id,
+  }));
+  h.render();
+  const composer = screen.getByRole("region", { name: "Composer" });
+  const history = screen.getByRole("region", { name: "Thread messages" });
+  props.body = (recent) => (
+    <p>{recent.map((message) => message.content).join(", ")}</p>
+  );
+  h.rerenderProps();
+  act(() => {
+    expect(selectNewestMessage(history)).toBe(false);
+  });
+  expect(screen.queryByRole("region", { name: "Thread messages" })).toBeNull();
+  expect(
+    screen.getByText(
+      "reply 1, reply 2, reply 3, reply 4, reply 5, reply 6, reply 7, reply 8",
+    ),
+  ).toBeVisible();
+  expect(screen.getByRole("region", { name: "Composer" })).toBe(composer);
+  props.body = undefined;
+  h.rerenderProps();
+  const restored = screen.getByRole("region", { name: "Thread messages" });
+  act(() => {
+    expect(selectNewestMessage(restored)).toBe(true);
+  });
+  expect(document.activeElement).toHaveTextContent("reply 8");
+  expect(screen.getByRole("region", { name: "Composer" })).toBe(composer);
+});
 it("allocates only after commit and disposes distinct owned views under StrictMode", () => {
   const h = messagesHarness();
   renderToString(<ThreadPanel {...h.props} />);
   expect(h.thread).not.toHaveBeenCalled();
   h.render(true);
   expect(h.thread.mock.calls).toEqual([
-    ["channel", row.id, { exact: false, reading: true }],
-    ["channel", row.id, { exact: false, reading: true }],
+    [
+      "channel",
+      row.id,
+      { exact: false, reading: true, latestOwn: expect.any(Function) },
+    ],
+    [
+      "channel",
+      row.id,
+      { exact: false, reading: true, latestOwn: expect.any(Function) },
+    ],
   ]);
   expect(h.views[0]).not.toBe(h.views[1]);
   expect(h.views[0]?.dispose).toHaveBeenCalledOnce();
@@ -406,6 +455,48 @@ it("allocation failure exposes an effective retry rather than leaving a spinner"
   expect(screen.queryByRole("alert")).toBeNull();
   expect(h.thread).toHaveBeenCalledTimes(2);
   expect(h.view.refresh).toHaveBeenCalledOnce();
+});
+it("offers retry beside the alternate body before the root loads", () => {
+  const h = messagesHarness();
+  const props: ThreadPanelProps = h.props;
+  props.body = () => <p>Outline</p>;
+  h.snapshot.root = undefined;
+  h.snapshot.status = "error";
+  h.snapshot.error = "offline";
+  h.render();
+  expect(screen.getByText("Outline")).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent("offline");
+  fireEvent.click(screen.getByRole("button", { name: "Retry thread" }));
+  expect(h.view.refresh).toHaveBeenCalledTimes(2);
+  h.snapshot.root = row;
+  h.snapshot.status = "ready";
+  h.snapshot.error = undefined;
+  h.render();
+  expect(screen.queryByRole("button", { name: "Retry thread" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Composer" })).toBeVisible();
+});
+it("recovers an unavailable subthread beside the alternate body", () => {
+  const h = messagesHarness();
+  const props: ThreadPanelProps = h.props;
+  props.body = () => <p>Outline</p>;
+  // With no selected reply the workspace opens at the branch anchor itself.
+  props.subthreadId = props.messageId;
+  props.sourceThreadId = "source";
+  props.threadRootId = "source";
+  h.snapshot.root = undefined;
+  h.snapshot.targetStatus = "unavailable";
+  h.render();
+  expect(screen.getByText("Outline")).toBeVisible();
+  expect(screen.getByText(/isn’t available/i)).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  h.view.refresh.mockImplementationOnce(async () => {
+    h.snapshot.root = { ...row, threadRootId: "source" };
+    h.snapshot.targetStatus = "ready";
+    h.render();
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(screen.getByRole("region", { name: "Composer" })).toBeVisible();
 });
 it("offers error-only retry and no routine history controls", () => {
   const h = messagesHarness();
@@ -517,7 +608,8 @@ it("reads the next older page for a first window shorter than the screen, measur
   expect(h.view.loadMore).not.toHaveBeenCalled();
   // A window that becomes shorter than the screen is, even when only its
   // geometry changed in a commit that the resize observer reports after it.
-  h.resize(900);
+  // The held root counts too, and this harness gives it the same geometry.
+  h.resize(700);
   h.rerenderProps();
   h.deliverResize();
   expect(h.view.loadMore).toHaveBeenCalledOnce();
@@ -1160,20 +1252,30 @@ it("pages past an own or individually read reply until history or a thread-wide 
   h.unmount();
   cleanup();
 
-  // Past the page limit the first unread reply is unknown: no line.
+  // Past the page limit the first unread reply is unknown: no line. The
+  // reply the opener showed is still revealed in its branch.
   const limited = messagesHarness(ordinaryNavigation());
   const limits = unreadReplies(limited);
-  limits.unread.add("later unread");
+  const shown = {
+    ...limits.reply("shown unread", 5),
+    replyParentId: "later unread",
+  };
+  limits.unread.add("later unread").add(shown.id);
+  Object.assign(limited.props, { revealReply: shown.id });
   limited.snapshot.direction = "older";
   limited.snapshot.limited = true;
   limited.snapshot.replies = [
     limits.reply("own", 3),
     limits.reply("later unread", 4),
+    shown,
   ];
   limited.render();
   expect(limited.view.loadMore).not.toHaveBeenCalled();
   expect(screen.queryByRole("separator", { name: "New messages" })).toBeNull();
   expect(limited.element).not.toHaveAttribute("data-positioning");
+  expect(
+    limited.element.querySelector(`[data-message-id="${shown.id}"]`),
+  ).not.toBeNull();
 });
 it("leaves focus the person moved while the first unread reply loads", () => {
   const h = messagesHarness(ordinaryNavigation());
@@ -1261,6 +1363,7 @@ it("decides the line once a hidden reader is shown, and again for each ordinary 
   expect(h.element.scrollTop).toBe(300);
 });
 it("keeps the day divider above a relayed group that starts a day, open or closed", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness();
   const { reply } = unreadReplies(h);
   const later = row.createdAt + 2 * 86_400;
@@ -1286,6 +1389,7 @@ it("keeps the day divider above a relayed group that starts a day, open or close
   expect(dividers()).toEqual(closed);
 });
 it("a kept line still splits relayed replies while a late navigation decides it again", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness();
   const { reply, unread } = unreadReplies(h);
   const relayed = ["a", "b", "c", "d"].map((name, index) => ({
@@ -1315,7 +1419,49 @@ it("a kept line still splits relayed replies while a late navigation decides it 
   ]);
   expect(groups()).toHaveLength(2);
 });
+it("reveals a linked relay folded below the unread line when a relay above has a child", async () => {
+  const h = messagesHarness(ordinaryNavigation());
+  h.props.scope = "relay-unread-link";
+  setThreadTitlePresentation(h.props.scope, h.props.channelId, "rows");
+  Object.assign(h.props, { retainThread: true });
+  const { reply, unread } = unreadReplies(h);
+  const relay = (name: string, time: number) => ({
+    ...reply(name, time),
+    authorId: viewer,
+    relayedFrom: { agent: "zerk", verified: true },
+  });
+  const parent = relay("read relay", 2);
+  const first = relay("first unread relay", 3);
+  const target = relay("linked relay", 4);
+  unread.add(first.id).add(target.id);
+  h.snapshot.direction = "older";
+  h.snapshot.replies = [
+    parent,
+    first,
+    target,
+    // The nested reply is loaded before its parent's reply count arrives.
+    { ...reply("nested", 5), replyParentId: parent.id },
+  ];
+  h.render();
+  const line = screen.getByRole("separator", { name: "New messages" });
+  expect(
+    screen.getByRole("button", { name: /^Show 2 messages by zerk\./ }),
+  ).toBeVisible();
+  const replyAction = () =>
+    screen.queryByRole("button", { name: "Reply to linked relay" });
+  expect(replyAction()).toBeNull();
+
+  h.snapshot.target = target;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  h.props.messageId = target.id;
+  h.props.navigation = visitPlaces().linked("exact", undefined, target.id);
+  await act(async () => h.rerenderProps());
+  expect(line).toBeVisible();
+  expect(replyAction()).toBeVisible();
+});
 it("an opening's line keeps its place when relayed replies around it fold later", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness(ordinaryNavigation());
   const { reply, unread } = unreadReplies(h);
   const relayed = (verified: boolean) =>
@@ -1473,6 +1619,71 @@ it("waits for resumed rows to refresh and a failed read to recover before decidi
   ).toBeTruthy();
   expect(h.element.scrollTop).toBe(300);
 });
+// Reply IDs are their names.
+it.each([
+  [
+    "its tab",
+    () => {
+      const navigation = ordinaryNavigation();
+      return messagesHarness({
+        ...navigation,
+        target: { ...navigation.target, revealReply: "other unread" },
+      });
+    },
+  ],
+  [
+    "the inline sheet",
+    () => {
+      const h = messagesHarness();
+      Object.assign(h.props, { revealReply: "other unread" });
+      return h;
+    },
+  ],
+])(
+  "reveals the reply its opener showed below the line in %s, and only that branch",
+  (_, harness) => {
+    const h = harness();
+    const { reply, unread } = unreadReplies(h);
+    const top = reply("read", 2);
+    const nested = { ...reply("nested unread", 4), replyParentId: top.id };
+    const other = reply("other read", 3);
+    const otherNested = {
+      ...reply("other unread", 5),
+      replyParentId: other.id,
+    };
+    unread.add(nested.id);
+    unread.add(otherNested.id);
+    h.snapshot.direction = "older";
+    h.snapshot.replies = [top, other, nested, otherNested];
+    h.render();
+    const line = screen.getByRole("separator", { name: "New messages" });
+    const shown = h.element.querySelector(
+      `[data-message-id="${otherNested.id}"]`,
+    );
+    expect(shown).not.toBeNull();
+    expect(
+      line.compareDocumentPosition(shown as Node) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      h.element.querySelector(`[data-message-id="${nested.id}"]`),
+    ).toBeNull();
+  },
+);
+it("keeps an ordinary opening's unread branch collapsed", () => {
+  const h = messagesHarness(ordinaryNavigation());
+  const { reply, unread } = unreadReplies(h);
+  const top = reply("read", 2);
+  const nested = { ...reply("nested unread", 4), replyParentId: top.id };
+  unread.add(nested.id);
+  h.snapshot.direction = "older";
+  h.snapshot.replies = [top, nested];
+  h.render();
+  screen.getByRole("separator", { name: "New messages" });
+  expect(
+    h.element.querySelector(`[data-message-id="${nested.id}"]`),
+  ).toBeNull();
+});
 it("keeps a place the reader chose after a failed read when it recovers", () => {
   const h = messagesHarness(ordinaryNavigation());
   const { reply, unread } = unreadReplies(h);
@@ -1619,6 +1830,8 @@ it("a retained panel shown at a reply places a requested read time's line once i
   asOf.set(2, new Set([later.id, newest.id]));
   asOf.set(5, new Set([newest.id]));
   h.snapshot.replies = [earlier, later, newest];
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
   const above = (message: ChannelMessage) =>
     screen
       .getByRole("separator", { name: "New messages" })
@@ -1646,9 +1859,17 @@ it("a retained panel shown at a reply places a requested read time's line once i
     unreadRequest: { readThrough: 2 },
   });
   h.rerenderProps();
+  // Retargeting to the root marks it as the ready target.
+  h.snapshot.targetStatus = "ready";
+  h.snapshot.target = row;
   await act(async () => release("selected"));
+  h.render();
   expect(above(later)).toBeTruthy();
   expect(above(earlier)).toBeFalsy();
+  // Only reopened, not revealed: the root waits for older replies.
+  const root = screen.getByText("root").closest("article");
+  if (!root) throw new Error("Missing root");
+  expect(isInaccessible(root)).toBe(true);
 
   // The root is already shown: the next request needs no relay selection.
   h.view.retarget.mockClear();
@@ -1660,12 +1881,25 @@ it("a retained panel shown at a reply places a requested read time's line once i
   expect(above(later)).toBeFalsy();
   expect(h.view.retarget).not.toHaveBeenCalled();
 });
-it("keeps older-page loading quiet and retry between root and replies", () => {
+it("holds the root behind a loading row until the oldest reply loads, with older-page retry above the replies", () => {
   const h = messagesHarness();
   h.snapshot.direction = "older";
   h.snapshot.canLoadMore = true;
   h.snapshot.replies = [{ ...row, id: "older-reply", content: "older reply" }];
+  Object.assign(h.props as ThreadPanelProps, {
+    intro: <p>thread intro</p>,
+  });
   const section = h.render();
+  const root = screen.getByText("root").closest("article");
+  const reply = screen.getByText("older reply").closest("article");
+  if (!root || !reply) throw new Error("Missing root or older reply");
+  expect(isInaccessible(root)).toBe(true);
+  // Only the root waits; the thread's intro does not depend on older replies.
+  expect(screen.getByText("thread intro")).toBeVisible();
+  expect(isInaccessible(screen.getByText("thread intro"))).toBe(false);
+  expect(reply).toBeVisible();
+  // Older pages wait for the reader: nothing is loading or announced yet.
+  expect(section.querySelector('[aria-busy="true"]')).toBeNull();
   fireEvent.wheel(section, { deltaY: -1 });
   h.scroll(0);
   expect(h.view.loadMore).toHaveBeenCalledOnce();
@@ -1673,12 +1907,9 @@ it("keeps older-page loading quiet and retry between root and replies", () => {
   h.snapshot.status = "loading";
   h.snapshot.readKind = "older";
   h.render();
-  const root = screen.getByText("root").closest("article");
-  const reply = screen.getByText("older reply").closest("article");
-  if (!root || !reply) throw new Error("Missing root or older reply");
-  expect(within(section).queryByText("Loading older replies…")).toBeNull();
-  expect(root).toBeVisible();
+  expect(isInaccessible(root)).toBe(true);
   expect(reply).toBeVisible();
+  expect(section.querySelector('[aria-busy="true"]')).not.toBeNull();
   expect(within(section).queryByText("Loading thread…")).toBeNull();
 
   h.snapshot.status = "error";
@@ -1686,9 +1917,6 @@ it("keeps older-page loading quiet and retry between root and replies", () => {
   h.render();
   const alert = within(section).getByRole("alert");
   expect(alert).toHaveTextContent("offline");
-  expect(
-    root.compareDocumentPosition(alert) & Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
   expect(
     alert.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
@@ -1698,10 +1926,105 @@ it("keeps older-page loading quiet and retry between root and replies", () => {
   expect(h.view.loadMore).toHaveBeenCalledTimes(2);
   expect(h.view.refresh).toHaveBeenCalledOnce();
 
+  // The oldest reply is read: the root shows above it.
   h.snapshot.status = "ready";
   h.snapshot.error = undefined;
+  h.snapshot.readKind = undefined;
+  h.snapshot.canLoadMore = false;
   h.render();
-  expect(within(section).queryByText("Loading older replies…")).toBeNull();
+  const shown = screen.getByText("root").closest("article");
+  if (!shown) throw new Error("Missing root");
+  // The same row is revealed, not rebuilt, so its state and media survive.
+  expect(shown).toBe(root);
+  expect(isInaccessible(shown)).toBe(false);
+  expect(
+    shown.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+});
+it("keeps the reader on a reply, not the held root, when the panel resizes", () => {
+  const h = messagesHarness();
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [{ ...row, id: "older-reply", content: "older reply" }];
+  // The held root keeps its full-height box at the top of the reader, over
+  // the reply, which reflows lower after the resize.
+  let replyTop = 100;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      const id = this.dataset.messageId;
+      if (id === row.id) return new DOMRect(0, -10, 500, 200);
+      if (id === "older-reply") return new DOMRect(0, replyTop, 500, 40);
+      return new DOMRect(0, 0, 500, 40);
+    },
+  );
+  h.render();
+  h.scroll(1000);
+  replyTop = 160;
+  h.resize(4060);
+  h.deliverResize();
+  expect(h.element.scrollTop).toBe(1060);
+  h.unmount();
+});
+it("never shows the root above a thread cut off at its page limit, unless a link reveals it", () => {
+  const h = messagesHarness();
+  h.snapshot.direction = "older";
+  // The root link reveals it, once its target is ready.
+  Object.assign(h.props as ThreadPanelProps, { revealSelected: true });
+  h.snapshot.limited = true;
+  h.snapshot.replies = [{ ...row, id: "later-reply", content: "later reply" }];
+  h.render();
+  expect(screen.getByText("later reply")).toBeVisible();
+  const root = screen.getByText("root").closest("article");
+  if (!root) throw new Error("Missing root");
+  expect(isInaccessible(root)).toBe(true);
+  h.snapshot.targetStatus = "ready";
+  h.snapshot.target = row;
+  h.render();
+  const linked = screen.getByText("root").closest("article");
+  if (!linked) throw new Error("Missing root");
+  expect(isInaccessible(linked)).toBe(false);
+});
+it("keeps the root hidden from a link to a reply until the first page shows whether older replies remain", () => {
+  const h = messagesHarness();
+  const linked = {
+    ...row,
+    id: "linked-reply",
+    content: "linked reply",
+    threadRootId: row.id,
+  };
+  Object.assign(h.props as ThreadPanelProps, {
+    messageId: linked.id,
+    revealSelected: true,
+  });
+  const hidden = () => {
+    const root = screen.getByText("root").closest("article");
+    if (!root) throw new Error("Missing root");
+    return isInaccessible(root);
+  };
+  h.snapshot.direction = "older";
+  h.snapshot.status = "loading";
+  h.snapshot.readKind = "refresh";
+  h.snapshot.targetStatus = "loading";
+  h.render();
+  expect(hidden()).toBe(true);
+
+  h.snapshot.targetStatus = "ready";
+  h.snapshot.target = linked;
+  h.snapshot.replies = [linked];
+  h.render();
+  expect(screen.getByText("linked reply")).toBeVisible();
+  expect(hidden()).toBe(true);
+
+  h.snapshot.status = "ready";
+  h.snapshot.readKind = undefined;
+  h.snapshot.canLoadMore = true;
+  h.render();
+  expect(hidden()).toBe(true);
+
+  // A short thread's first page reaches the oldest reply: the root shows.
+  h.snapshot.canLoadMore = false;
+  h.render();
+  expect(hidden()).toBe(false);
 });
 it("keeps retained-range repair quiet and retry after the replies", () => {
   const h = messagesHarness();
@@ -2020,6 +2343,7 @@ it("seeds with the viewer's own agent in a thread only that agent wrote in, keye
   const composer = screen.getByRole("region", { name: "Composer" });
   expect(composerSeed()).toBe(agent);
   expect(composer).toHaveAttribute("data-seed-id", row.id);
+  expect(composer).toHaveAttribute("data-seed-stand-in", "true");
   // The agent's next reply must not reseed a tag the viewer removed.
   h.snapshot.replies = [
     ...h.snapshot.replies,
@@ -2027,6 +2351,14 @@ it("seeds with the viewer's own agent in a thread only that agent wrote in, keye
   ];
   h.render();
   expect(composer).toHaveAttribute("data-seed-id", row.id);
+  // The viewer's own message is a real seed.
+  h.snapshot.replies = [
+    ...h.snapshot.replies,
+    { ...row, id: "r3", authorId: viewer, createdAt: 4 },
+  ];
+  h.render();
+  expect(composer).toHaveAttribute("data-seed-id", "r3");
+  expect(composer).not.toHaveAttribute("data-seed-stand-in");
 });
 it.each([
   { case: "another author", author: "e".repeat(64) },
@@ -2110,6 +2442,40 @@ it.each([
     expect(composerSeed()).toBeNull();
   },
 );
+it("seeds from the viewer's latest message beyond the loaded replies, and no one until it is known", () => {
+  const h = messagesHarness();
+  h.snapshot.root = { ...row, authorId: viewer, mentions: ["d".repeat(64)] };
+  h.snapshot.replies = [{ ...row, id: "r9", createdAt: 9 }];
+  h.snapshot.canLoadMore = true;
+  h.snapshot.earlierOwn = "pending";
+  h.render();
+  expect(composerSeed()).toBeNull();
+  h.snapshot.earlierOwn = {
+    ...row,
+    id: "r2",
+    createdAt: 2,
+    authorId: viewer,
+    mentions: ["f".repeat(64)],
+  };
+  h.render();
+  expect(composerSeed()).toBe("f".repeat(64));
+  // Nothing on screen names that agent, so its profile is asked for here.
+  expect(h.ensure).toHaveBeenLastCalledWith(
+    expect.arrayContaining(["f".repeat(64)]),
+    "background",
+    { withStatuses: true },
+  );
+  // No reply of theirs, or no way to tell: the message they started the
+  // thread with is the latest one known.
+  for (const answer of ["none", "unknown"] as const) {
+    h.snapshot.earlierOwn = "pending";
+    h.render();
+    expect(composerSeed()).toBeNull();
+    h.snapshot.earlierOwn = answer;
+    h.render();
+    expect(composerSeed()).toBe("d".repeat(64));
+  }
+});
 it("passes no seed until the first page lands", () => {
   const h = messagesHarness();
   h.snapshot.status = "loading";
@@ -2365,11 +2731,13 @@ it.each([false, true])(
     h.snapshot.root = undefined;
     h.snapshot.replies = [reply];
     h.resize(600);
-    const observe = vi.fn(async () => {});
-    const catchUp = vi.fn(async (_id: string, rootId?: string) => {
-      if (rootId !== physicalRoot)
-        throw new Error("The reply belongs to a different thread");
-    });
+    const observe = vi.fn(async () => undefined);
+    const catchUp = vi.fn(
+      async (_id: string, rootId?: string): Promise<undefined> => {
+        if (rootId !== physicalRoot)
+          throw new Error("The reply belongs to a different thread");
+      },
+    );
     h.props.session = {
       ...h.session,
       unread: {
@@ -2419,7 +2787,65 @@ it.each([false, true])(
   },
 );
 
+it("never reads a held root in view, and reads it once the oldest reply shows it", async () => {
+  vi.useFakeTimers();
+  const h = messagesHarness();
+  const reply = {
+    ...row,
+    id: "c".repeat(64),
+    content: "older reply",
+    createdAt: 2,
+    threadRootId: row.id,
+    replyParentId: row.id,
+  };
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [reply];
+  h.resize(600);
+  const observe = vi.fn(async () => undefined);
+  h.props.session = {
+    ...h.session,
+    unread: {
+      ...h.session.unread,
+      sync: () =>
+        ({ capability: "frontier-sync" }) as ReturnType<
+          RelaySession["unread"]["sync"]
+        >,
+      reading: () => ({
+        view() {},
+        observe,
+        catchUp: vi.fn(async () => undefined),
+        dispose() {},
+      }),
+      leave() {},
+    },
+  };
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([
+    new DOMRect(0, 0, 500, 500),
+  ] as unknown as DOMRectList);
+  // The held root keeps a box inside the viewport.
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 500, 500),
+  );
+  h.render();
+  screen.getByRole("button", { name: "Close thread" }).focus();
+  await act(async () => {});
+  await act(() => vi.advanceTimersToNextFrame());
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(observe).toHaveBeenCalledExactlyOnceWith([reply.id]);
+
+  h.snapshot.canLoadMore = false;
+  h.render();
+  await act(() => vi.advanceTimersToNextFrame());
+  await act(() => vi.advanceTimersToNextFrame());
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(observe).toHaveBeenLastCalledWith([row.id, reply.id]);
+});
+
 it("a closed relayed group at the bottom catches up through its latest reply, same-second ties included", async () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   vi.useFakeTimers();
   const h = messagesHarness();
   // Sent in the same second, so the id breaks the tie as the rows are shown.
@@ -2436,7 +2862,7 @@ it("a closed relayed group at the bottom catches up through its latest reply, sa
   }));
   h.snapshot.replies = relayed;
   h.resize(600);
-  const catchUp = vi.fn(async () => {});
+  const catchUp = vi.fn(async () => undefined);
   h.props.session = {
     ...h.session,
     unread: {
@@ -2488,6 +2914,7 @@ it("inline Inbox reveal opts into exact reader and composes origin action withou
   expect(h.thread).toHaveBeenCalledWith("channel", row.id, {
     exact: true,
     reading: true,
+    latestOwn: expect.any(Function),
   });
   const thread = screen.getByRole("complementary", { name: "Thread" });
   expect(
@@ -2524,8 +2951,15 @@ it("passes readiness through to thread composition, and gives a Solo thread none
   view.rerender(<ThreadPanel {...h.props} disabled={false} />);
   expect(composer).toHaveAttribute("data-disabled", "false");
   view.rerender(<ThreadPanel {...h.props} />);
+  // Only a panel with a reply box looks up whom it should address.
+  const looksUp = () => h.thread.mock.lastCall?.[2].latestOwn();
+  expect(looksUp()).toBe(true);
+  setRememberAgentsPreference(false);
+  expect(looksUp()).toBe(false);
+  setRememberAgentsPreference(true);
   // Solo agents answer at top level: its threads are read-only.
   view.rerender(<ThreadPanel {...h.props} soloConversation />);
+  expect(looksUp()).toBe(false);
   expect(
     screen.queryByRole("region", { name: "Composer" }),
   ).not.toBeInTheDocument();
@@ -2597,6 +3031,7 @@ it.each([
       ).toBeVisible();
     }
     expect(screen.queryByRole("region", { name: "Composer" })).toBeNull();
+    expect(h.thread.mock.lastCall?.[2].latestOwn()).toBe(false);
     expect(!!screen.queryByRole("button", { name: "Join" })).toBe(joinable);
     // With no reply box to take it, a focus request moves into the history.
     Object.assign(h.props, { focusRequest: 1 });
@@ -2934,6 +3369,43 @@ it("a workspace diverts a wrong-root link without replacing its confirmed reader
   expect(next.complete).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["takes focus", false],
+  ["leaves focus where the person moved it meanwhile", true],
+])("an inline opening's reply that loads late %s", async (_, interrupted) => {
+  const h = messagesHarness();
+  const reply = { ...row, id: "d".repeat(64), content: "the reply" };
+  // Inline, the opening is presented, not routed: there is no navigation.
+  const opening = { interrupted: false };
+  Object.assign(h.props as ThreadPanelProps, {
+    messageId: reply.id,
+    revealSelected: true,
+    opening,
+  });
+  h.snapshot.replies = [reply];
+  h.snapshot.targetStatus = "loading";
+  h.render();
+  const header = screen.getByRole("button", { name: "Close thread" });
+  if (interrupted) {
+    header.focus();
+    opening.interrupted = true;
+  }
+  h.snapshot.target = reply;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  const shown = () =>
+    h.element.querySelector<HTMLElement>(`[data-message-id="${reply.id}"]`);
+  await waitFor(() =>
+    expect(
+      vi
+        .mocked(HTMLElement.prototype.scrollIntoView)
+        .mock.contexts.some((context) => context === shown()),
+    ).toBe(true),
+  );
+  if (interrupted) expect(header).toHaveFocus();
+  else await waitFor(() => expect(shown()).toHaveFocus());
+});
+
 it("a retained reader reveals its exact selected message, again for each new request", async () => {
   const h = messagesHarness();
   const reply = { ...row, id: "d".repeat(64), content: "the reply" };
@@ -2951,6 +3423,7 @@ it("a retained reader reveals its exact selected message, again for each new req
   expect(h.thread).toHaveBeenCalledWith("channel", reply.id, {
     exact: true,
     reading: true,
+    latestOwn: expect.any(Function),
   });
   const revealedReply = () =>
     vi
@@ -2979,6 +3452,7 @@ it("a retained reader reveals its exact selected message, again for each new req
 });
 
 it("an open relayed group stays open when paging adds an earlier member", async () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const h = messagesHarness();
   const relayed = ["d", "e", "f"].map((id, index) => ({
     ...row,
@@ -3180,6 +3654,7 @@ it.each([
 });
 
 it("Back to a place inside a folded relayed group reopens that group at it", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const { places, visit } = visitPlaces();
   const relayed = ["d", "e", "f"].map((id, index) => ({
     ...threadReply(id, row.id),
@@ -3207,6 +3682,7 @@ it("Back to a place inside a folded relayed group reopens that group at it", () 
 });
 
 it("Back keeps a restored reply shown when it joins a relayed group later", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const { places, visit } = visitPlaces();
   const relayed = (verified: boolean) =>
     ["d", "e", "f"].map((id, index) => ({
@@ -3304,6 +3780,7 @@ it("Back keeps a restored reply's place when its group opens around it later", (
 });
 
 it("Back shows a reply saved as a tall row that is a group's line by now", () => {
+  setThreadTitlePresentation("scope", "channel", "rows");
   const { places, visit } = visitPlaces();
   const relayed = ["d", "e", "f"].map((id, index) => ({
     ...threadReply(id, row.id),
@@ -3432,6 +3909,24 @@ it.each([
   ).toBe(true);
 });
 
+it("Back to a place at a root still held reveals its linked reply", async () => {
+  const { places, linked } = visitPlaces();
+  const reply = threadReply("d", row.id);
+  places.set("thread-visit:thread", {
+    anchor: { id: row.id, top: -100, ancestors: [] },
+  });
+  const h = messagesHarness(linked("thread-visit", true, reply.id));
+  Object.assign(h.props as ThreadPanelProps, { messageId: reply.id });
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [reply];
+  h.snapshot.target = reply;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  const shown = h.element.querySelector(`[data-message-id="${reply.id}"]`);
+  await waitFor(() => expect(shown).toHaveFocus());
+});
+
 it("records a visit's place only once that visit was presented", async () => {
   const { places, visit, linked } = visitPlaces();
   const reply = threadReply("d", row.id);
@@ -3492,6 +3987,83 @@ it("a reader still shown after its route is withdrawn records its place when it 
   expect(h.element.scrollTop).toBe(1000);
 });
 
+it("a linked root stays shown when only its route is withdrawn, and a new opening holds it again", async () => {
+  const { linked } = visitPlaces();
+  const reply = threadReply("d", row.id);
+  const h = messagesHarness(linked("root-link"));
+  const props = h.props as ThreadPanelProps;
+  Object.assign(props, { retainThread: true });
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [reply];
+  h.snapshot.target = row;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  const held = () => h.element.querySelector("[data-held-root]");
+  expect(held()).toBeNull();
+  // A link in the timeline routes elsewhere; the thread stays open beside it.
+  Object.assign(props, { navigation: undefined });
+  h.rerenderProps();
+  expect(held()).toBeNull();
+  Object.assign(props, {
+    messageId: reply.id,
+    navigation: linked("reply-link", undefined, reply.id),
+  });
+  h.snapshot.target = reply;
+  await act(async () => h.rerenderProps());
+  expect(held()).not.toBeNull();
+});
+
+it("a thread at its page cap shows its limit note at the top, with no blank row for the held root", () => {
+  const h = messagesHarness();
+  h.snapshot.direction = "older";
+  h.snapshot.limited = true;
+  h.snapshot.replies = [threadReply("d", row.id)];
+  h.render();
+  const rows = h.element.querySelector("[data-thread-rows]") as HTMLElement;
+  const note = within(rows).getByText("Thread history limit reached.");
+  expect(rows.querySelector("[data-held-root]")).not.toBeNull();
+  expect(rows.querySelector(".buzz-loading-region")).toBeNull();
+  expect(
+    note.compareDocumentPosition(rows.querySelector("ol") as HTMLElement) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(screen.getAllByText("Thread history limit reached.")).toHaveLength(1);
+});
+
+it("a reveal of a reply keeps the shown root held while that reply's lookup is pending or fails", async () => {
+  const reply = threadReply("d", row.id);
+  const h = messagesHarness();
+  const props = h.props as ThreadPanelProps;
+  Object.assign(props, { retainThread: true });
+  h.snapshot.direction = "older";
+  h.snapshot.canLoadMore = true;
+  h.snapshot.replies = [reply];
+  h.snapshot.target = row;
+  h.snapshot.targetStatus = "ready";
+  h.render();
+  const held = () => h.element.querySelector("[data-held-root]");
+  expect(held()).not.toBeNull();
+  let release!: (value: "unavailable") => void;
+  h.view.retarget.mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  // Open link on a reply not loaded yet, while the root is still the opening.
+  Object.assign(props, {
+    messageId: "e".repeat(64),
+    revealSelected: true,
+    revealRequest: 1,
+  });
+  h.rerenderProps();
+  expect(h.view.retarget).toHaveBeenCalledOnce();
+  expect(held()).not.toBeNull();
+  await act(async () => release("unavailable"));
+  expect(held()).not.toBeNull();
+});
+
 it.each([
   ["withdrawn, then hidden", ["navigation", "active"]],
   ["hidden, then withdrawn", ["active", "navigation"]],
@@ -3548,6 +4120,58 @@ it("a withdrawn reader shown again records where it then reads", async () => {
   await act(async () => h.rerenderProps());
   expect(h.view.retarget).toHaveBeenCalledOnce();
   expect(h.element.scrollTop).toBe(2000);
+});
+
+it("a covered reader reads no layout for live replies and is shown again at its place", () => {
+  const replies = ["d", "e", "f"].map((id) => threadReply(id, row.id));
+  layOutRows([row.id, ...replies.map((reply) => reply.id)]);
+  const h = messagesHarness(ordinaryNavigation());
+  h.snapshot.replies = replies.slice(0, 1);
+  h.render();
+  h.scroll(1000);
+  // Layout reads on the reader's own rows are the cost a covered tab, which
+  // the browser skips, must not pay for each live reply.
+  const reads = () =>
+    [
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect"),
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get"),
+      vi.spyOn(HTMLElement.prototype, "scrollHeight", "get"),
+    ].flatMap((spy) =>
+      spy.mock.contexts.filter((element) =>
+        h.element.contains(element as Node),
+      ),
+    );
+  const clearReads = () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockClear();
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockClear();
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockClear();
+  };
+  clearReads();
+  h.snapshot.replies = replies.slice(0, 2);
+  h.render();
+  expect(reads().length).toBeGreaterThan(0);
+
+  const pane = h.element.parentElement as HTMLElement;
+  pane.setAttribute("data-covered", "");
+  h.props.active = false;
+  h.rerenderProps();
+  clearReads();
+  h.snapshot.replies = replies;
+  h.render();
+  expect(
+    screen.getByRole("button", { name: "2 new messages" }),
+  ).toBeInTheDocument();
+  expect(reads()).toEqual([]);
+
+  // WebKit drops the covered reader's scroll offset.
+  h.element.scrollTop = 0;
+  pane.removeAttribute("data-covered");
+  h.props.active = true;
+  h.rerenderProps();
+  expect(h.element.scrollTop).toBe(1000);
+  expect(
+    h.element.querySelector(`[data-message-id="${replies[2]?.id}"]`),
+  ).not.toBeNull();
 });
 
 it("a reader first shown while its route retargets stays hidden until the route restores its place", async () => {
@@ -3700,12 +4324,37 @@ it("reveals a completed step selected by an exact thread link", async () => {
     ...row,
     id: "d".repeat(64),
     content: "Completed tool result",
+    request: row.id,
+    authorId: "9".repeat(64),
     audience: "agents" as const,
     threadRootId: row.id,
     replyParentId: row.id,
     createdAt: 2,
   };
+  // The adjacent step belongs to a different request and has a nested
+  // reply. Its visible branch must not prevent revealing the folded target.
+  const request = {
+    ...row,
+    id: "1".repeat(64),
+    content: "Another request",
+    threadRootId: row.id,
+    replyParentId: row.id,
+  };
+  const step = {
+    ...target,
+    id: "2".repeat(64),
+    content: "First step",
+    request: request.id,
+  };
   h.snapshot.replies = [
+    request,
+    step,
+    {
+      ...request,
+      id: "3".repeat(64),
+      content: "Nested reply",
+      replyParentId: step.id,
+    },
     target,
     {
       ...row,
@@ -4193,4 +4842,426 @@ it("remounts the status indicator when recovery ends in a terminal error and kee
   expect(alertEl).toHaveTextContent("Relay request failed (404)");
   expect(screen.getByRole("button", { name: "Retry thread" })).toHaveFocus();
   h.unmount();
+});
+
+it("folds first-level verified relays into gutter marks in thread gutter mode while keeping reply-bearing and nested relays visible", () => {
+  localStorage.clear();
+  setThreadTitlePresentation("scope", "channel", "gutter");
+  const h = messagesHarness();
+  try {
+    const topRelay1 = {
+      ...threadReply("1", row.id),
+      authorId: viewer,
+      threadRootId: row.id,
+      replyCount: 0,
+      createdAt: 2,
+      content: "Relayed for Nova\n\nFirst relayed reply",
+      relayedFrom: {
+        agent: "nova",
+        verified: true,
+        notice: "Relayed for Nova",
+      },
+    };
+    const topRelay2 = {
+      ...threadReply("2", row.id),
+      authorId: viewer,
+      threadRootId: row.id,
+      replyCount: 0,
+      createdAt: 3,
+      content: "Relayed for Nova\n\nSecond relayed reply",
+      relayedFrom: {
+        agent: "nova",
+        verified: true,
+        notice: "Relayed for Nova",
+      },
+    };
+    // Reply-bearing top-level relay stays visible inline so its nested branch stays usable.
+    const branchParent = {
+      ...threadReply("3", row.id),
+      authorId: viewer,
+      threadRootId: row.id,
+      replyCount: 1,
+      createdAt: 4,
+      content: "Relayed parent with child",
+      relayedFrom: { agent: "nova", verified: true },
+    };
+    const nestedRelay = {
+      ...threadReply("4", branchParent.id),
+      authorId: viewer,
+      threadRootId: row.id,
+      replyCount: 0,
+      createdAt: 5,
+      content: "Nested branch relay",
+      relayedFrom: { agent: "nova", verified: true },
+    };
+    h.snapshot.replies = [topRelay1, topRelay2, branchParent, nestedRelay];
+    h.render();
+
+    // First-level replyless relays fold into ONE gutter mark while reply-bearing and nested relays stay visible inline.
+    const mark = screen.getByRole("button", { name: "2 updates" });
+    expect(mark).toBeVisible();
+    expect(screen.queryByText(/First relayed reply/)).toBeNull();
+    expect(screen.queryByText(/Second relayed reply/)).toBeNull();
+    // Reply-bearing top-level relay remains visible inline.
+    expect(screen.getByText("Relayed parent with child")).toBeVisible();
+    // Expanding the branch shows the nested relay inline (never a nested gutter mark).
+    fireEvent.click(screen.getByRole("button", { name: "View 1 reply" }));
+    expect(screen.getByText("Nested branch relay")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: /updates?$/ })).toHaveLength(
+      1,
+    );
+
+    // Expanding the gutter mark reveals the two relays inside the tray;
+    // pressing Escape inside the tray collapses it without closing the thread.
+    fireEvent.click(mark);
+    expect(mark).toHaveAttribute("aria-expanded", "true");
+    const tray = screen.getByRole("region", { name: "2 updates" });
+    const replyButton = within(tray).getByRole("button", {
+      name: /Reply to .*First relayed reply/,
+    });
+    expect(replyButton).toBeVisible();
+    expect(
+      within(tray).getByRole("button", {
+        name: /Reply to .*Second relayed reply/,
+      }),
+    ).toBeVisible();
+    replyButton.focus();
+    fireEvent.keyDown(replyButton, { key: "Escape" });
+    expect(mark).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Relayed parent with child")).toBeVisible();
+  } finally {
+    h.unmount();
+    localStorage.clear();
+  }
+});
+
+it("handles deep-link reveal, Back/Forward restoration, late verification, and selection filtering for thread gutter marks", () => {
+  localStorage.clear();
+  setThreadTitlePresentation("scope", "channel", "gutter");
+  const { places, visit, linked } = visitPlaces();
+  const makeReplies = (verified: boolean) =>
+    ["e", "f"].map((id, index) => ({
+      ...threadReply(id, row.id),
+      authorId: viewer,
+      threadRootId: row.id,
+      replyCount: 0,
+      createdAt: 2 + index,
+      content: `Relayed ${id}`,
+      relayedFrom: { agent: "nova", verified },
+    }));
+  try {
+    const initialReplies = makeReplies(true);
+    const [firstReply, targetReply] = initialReplies;
+    if (!firstReply || !targetReply)
+      throw new Error("Missing thread relay fixture");
+    // 1. Deep-link reveal expands the gutter mark containing the target reply.
+    const h1 = messagesHarness(
+      linked("thread-deep", undefined, targetReply.id),
+    );
+    h1.props.messageId = targetReply.id;
+    h1.snapshot.replies = initialReplies;
+    h1.snapshot.target = targetReply;
+    h1.snapshot.targetStatus = "ready";
+    h1.render();
+    expect(screen.getByRole("button", { name: "2 updates" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      within(screen.getByRole("region", { name: "2 updates" })).getByText(
+        "Relayed f",
+      ),
+    ).toBeVisible();
+    h1.unmount();
+
+    // 2. Back/Forward restores a reply and keeps it shown when late verification folds it into a gutter mark.
+    places.set("thread-gutter:thread", {
+      anchor: { id: targetReply.id, top: -100, ancestors: [] },
+    });
+    const h2 = messagesHarness(visit("thread-gutter", true));
+    h2.snapshot.replies = makeReplies(false);
+    h2.render();
+    expect(screen.getByText("Relayed f")).toBeVisible();
+    h2.snapshot.replies = makeReplies(true);
+    h2.render();
+    const mark = screen.getByRole("button", { name: "2 updates" });
+    expect(mark).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Relayed f")).toBeVisible();
+
+    // Collapsing excludes folded gutter replies from keyboard message selection;
+    // expanding includes them again.
+    fireEvent.click(mark);
+    expect(mark).toHaveAttribute("aria-expanded", "false");
+    act(() => {
+      expect(selectNewestMessage(h2.element)).toBe(true);
+    });
+    expect(document.activeElement).toHaveTextContent(row.content);
+    fireEvent.click(mark);
+    expect(mark).toHaveAttribute("aria-expanded", "true");
+    act(() => {
+      expect(selectNewestMessage(h2.element)).toBe(true);
+    });
+    expect(document.activeElement).toHaveTextContent("Relayed f");
+    h2.unmount();
+  } finally {
+    localStorage.clear();
+  }
+});
+
+it("keeps a folded gutter mark near the top edge after a day divider in view on plain click", () => {
+  localStorage.clear();
+  setThreadTitlePresentation("scope", "channel", "gutter");
+  const earlierReply: ChannelMessage = {
+    ...threadReply("1", row.id),
+    authorId: "f".repeat(64),
+    threadRootId: row.id,
+    createdAt: 1_700_000_000,
+    content: "Earlier day reply",
+  };
+  const relay1: ChannelMessage = {
+    ...threadReply("2", row.id),
+    authorId: viewer,
+    threadRootId: row.id,
+    replyCount: 0,
+    createdAt: 1_700_100_000,
+    content: "First next-day relay",
+    relayedFrom: { agent: "nova", verified: true },
+  };
+  const relay2: ChannelMessage = {
+    ...threadReply("3", row.id),
+    authorId: viewer,
+    threadRootId: row.id,
+    replyCount: 0,
+    createdAt: 1_700_100_060,
+    content: "Second next-day relay",
+    relayedFrom: { agent: "pixel", verified: true },
+  };
+  const laterReply: ChannelMessage = {
+    ...threadReply("4", row.id),
+    authorId: "f".repeat(64),
+    threadRootId: row.id,
+    createdAt: 1_700_100_120,
+    content: "Later reply below the mark",
+  };
+  const h = messagesHarness(ordinaryNavigation());
+  try {
+    h.snapshot.replies = [earlierReply, relay1, relay2, laterReply];
+    h.render();
+    const scroller = h.element;
+    const mark = screen.getByRole("button", { name: "2 updates" });
+    const groupWrapper = mark.closest<HTMLElement>("[data-activity-group-id]");
+    const earlierEl = scroller.querySelector<HTMLElement>(
+      `[data-message-id="${earlierReply.id}"]`,
+    );
+    const laterEl = scroller.querySelector<HTMLElement>(
+      `[data-message-id="${laterReply.id}"]`,
+    );
+    if (!groupWrapper || !earlierEl || !laterEl)
+      throw new Error("Missing expected thread elements");
+
+    // Simulate a scrolled thread where the earlier reply and the day divider
+    // inside the group wrapper sit above the viewport top, the mark sits just
+    // inside the top edge, and opening the tray grows the group downward by 220px.
+    const trayGrowth = 220;
+    const rect = (top: number, height: number) =>
+      ({
+        top,
+        bottom: top + height,
+        height,
+        left: 0,
+        right: 400,
+        width: 400,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const isExpanded = () => mark.getAttribute("aria-expanded") === "true";
+    vi.spyOn(scroller, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, 600),
+    );
+    vi.spyOn(earlierEl, "getBoundingClientRect").mockImplementation(() =>
+      rect(100 - scroller.scrollTop, 80),
+    );
+    vi.spyOn(groupWrapper, "getBoundingClientRect").mockImplementation(() =>
+      rect(276 - scroller.scrollTop, isExpanded() ? 60 + trayGrowth : 60),
+    );
+    vi.spyOn(mark, "getBoundingClientRect").mockImplementation(() =>
+      rect(308 - scroller.scrollTop, 28),
+    );
+    vi.spyOn(laterEl, "getBoundingClientRect").mockImplementation(() =>
+      rect((isExpanded() ? 340 + trayGrowth : 340) - scroller.scrollTop, 80),
+    );
+
+    // Scroll until earlierEl is offscreen (bottom = -120 < 0), groupWrapper
+    // starts at -24 (DayDivider offscreen, mark just inside top edge), and
+    // laterEl is the first visible [data-message-id] row at +40.
+    scroller.scrollTop = 300;
+    fireEvent.scroll(scroller);
+
+    // Plain-clicking the mark opens its tray without jumping scrollTop down to
+    // keep laterEl pinned (which would push the opened tray out of view).
+    fireEvent.click(mark);
+    expect(mark).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(screen.getByRole("region", { name: "2 updates" })).getByRole(
+        "button",
+        { name: /First next-day relay/ },
+      ),
+    ).toBeVisible();
+    expect(scroller.scrollTop).toBe(300);
+  } finally {
+    h.unmount();
+    localStorage.clear();
+  }
+});
+
+it("keeps a topmost folded gutter mark and its opened tray in view during in-flight older-reply paging", () => {
+  localStorage.clear();
+  setThreadTitlePresentation("scope", "channel", "gutter");
+  const prependedOlder: ChannelMessage = {
+    ...threadReply("0", row.id),
+    authorId: "f".repeat(64),
+    threadRootId: row.id,
+    createdAt: 1_700_099_970,
+    content: "Prepended same-day earlier reply",
+  };
+  const relay1: ChannelMessage = {
+    ...threadReply("2", row.id),
+    authorId: viewer,
+    threadRootId: row.id,
+    replyCount: 0,
+    createdAt: 1_700_100_000,
+    content: "First top relay",
+    relayedFrom: { agent: "nova", verified: true },
+  };
+  const relay2: ChannelMessage = {
+    ...threadReply("3", row.id),
+    authorId: viewer,
+    threadRootId: row.id,
+    replyCount: 0,
+    createdAt: 1_700_100_060,
+    content: "Second top relay",
+    relayedFrom: { agent: "pixel", verified: true },
+  };
+  const laterReply: ChannelMessage = {
+    ...threadReply("4", row.id),
+    authorId: "f".repeat(64),
+    threadRootId: row.id,
+    createdAt: 1_700_100_120,
+    content: "Ordinary reply below the topmost mark",
+  };
+  const h = messagesHarness(ordinaryNavigation());
+  try {
+    h.snapshot.replies = [relay1, relay2, laterReply];
+    h.snapshot.canLoadMore = true;
+    h.snapshot.status = "ready";
+    h.render();
+
+    const scroller = h.element;
+    const mark = screen.getByRole("button", { name: "2 updates" });
+    const groupWrapper = mark.closest<HTMLElement>("[data-activity-group-id]");
+    const gutterRun =
+      groupWrapper?.querySelector<HTMLElement>("[data-gutter-run]");
+    const laterEl = scroller.querySelector<HTMLElement>(
+      `[data-message-id="${laterReply.id}"]`,
+    );
+    if (!groupWrapper || !gutterRun || !laterEl)
+      throw new Error("Missing expected thread elements");
+
+    const dividerHeight = 28;
+    const trayGrowth = 220;
+    const prependGrowth = 300;
+    let prepended = false;
+    const rect = (top: number, height: number) =>
+      ({
+        top,
+        bottom: top + height,
+        height,
+        left: 0,
+        right: 400,
+        width: 400,
+        x: 0,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const isExpanded = () => mark.getAttribute("aria-expanded") === "true";
+    const prependOffset = () => (prepended ? prependGrowth : 0);
+    // Before prepend, DayDivider sits inside groupWrapper (28px tall above
+    // [data-gutter-run]). When a same-day earlier reply prepends, DayDivider
+    // moves off groupWrapper onto that reply, so [data-gutter-run] now sits at
+    // groupWrapper's top edge.
+    const wrapperDividerOffset = () => (prepended ? 0 : dividerHeight);
+    vi.spyOn(scroller, "getBoundingClientRect").mockImplementation(() =>
+      rect(0, 600),
+    );
+    vi.spyOn(groupWrapper, "getBoundingClientRect").mockImplementation(() =>
+      rect(
+        40 + prependOffset() - scroller.scrollTop,
+        wrapperDividerOffset() + (isExpanded() ? 40 + trayGrowth : 40),
+      ),
+    );
+    vi.spyOn(gutterRun, "getBoundingClientRect").mockImplementation(() =>
+      rect(
+        40 + wrapperDividerOffset() + prependOffset() - scroller.scrollTop,
+        isExpanded() ? 40 + trayGrowth : 40,
+      ),
+    );
+    vi.spyOn(mark, "getBoundingClientRect").mockImplementation(() =>
+      rect(
+        44 + wrapperDividerOffset() + prependOffset() - scroller.scrollTop,
+        28,
+      ),
+    );
+    vi.spyOn(laterEl, "getBoundingClientRect").mockImplementation(() =>
+      rect(
+        (isExpanded() ? 90 + trayGrowth : 90) +
+          wrapperDividerOffset() +
+          prependOffset() -
+          scroller.scrollTop,
+        80,
+      ),
+    );
+
+    // Reader wheels up near the top edge, triggering an in-flight older page
+    // while the folded gutter mark is topmost above laterEl.
+    scroller.scrollTop = 36;
+    fireEvent.wheel(scroller, { deltaY: -40 });
+    fireEvent.scroll(scroller);
+    h.snapshot.status = "loading";
+    h.render();
+
+    // Click the topmost folded mark BEFORE older replies arrive: scrollTop must
+    // stay anchored on the mark (36), NOT jump by +220 to pin laterEl.
+    fireEvent.click(mark);
+    expect(mark).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(screen.getByRole("region", { name: "2 updates" })).getByRole(
+        "button",
+        { name: /First top relay/ },
+      ),
+    ).toBeVisible();
+    expect(scroller.scrollTop).toBe(36);
+    const gutterTopBeforePrepend = gutterRun.getBoundingClientRect().top;
+
+    // Older same-day reply arrives and prepends 300px above the opened mark,
+    // taking the 28px day divider off groupWrapper: scrollTop advances by
+    // prependGrowth - dividerHeight so [data-gutter-run] / mark keeps its exact
+    // viewport offset instead of shifting up by the lost divider height.
+    prepended = true;
+    h.snapshot.replies = [prependedOlder, relay1, relay2, laterReply];
+    h.snapshot.canLoadMore = false;
+    h.snapshot.status = "ready";
+    h.render();
+    expect(scroller.scrollTop).toBe(36 + prependGrowth - dividerHeight);
+    expect(gutterRun.getBoundingClientRect().top).toBe(gutterTopBeforePrepend);
+    expect(
+      within(screen.getByRole("region", { name: "2 updates" })).getByRole(
+        "button",
+        { name: /First top relay/ },
+      ),
+    ).toBeVisible();
+  } finally {
+    h.unmount();
+    localStorage.clear();
+  }
 });

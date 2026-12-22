@@ -1,6 +1,7 @@
 import { afterEach, assert, expect, it, onTestFinished, vi } from "vitest";
 import { getPublicKey } from "nostr-tools";
 import { createRelaySession } from "./session";
+import { createRelayReader } from "./reader";
 import { CapturedReadWouldWidenError, createReadState } from "./read-state";
 import { deletionApplies, foldMessages } from "./fold";
 import {
@@ -426,24 +427,38 @@ it("owner deletion reconciles agent message unread evidence but keeps agent reac
 });
 
 it.each([5, 9005])(
-  "later kind-%s deletions resolve repair-only evidence without seeding a window",
+  "kind-%s deletions during or after a repair resolve its evidence without seeding a window",
   async (kind) => {
     const h = setup();
     h.grant("room");
     const row = message(h.alice, "room", "repair only", 11);
-    h.query.mockImplementation(async (filters) =>
-      filters[0]?.kinds?.includes(9) ? [row] : [],
-    );
-    await h.session.unread.ensure();
-    expect(h.snapshot().observedCount).toBe(1);
-    const window = h.session.channels.window("room");
-    expect(window.rows).toHaveLength(0);
-    const deletion = (author: typeof h.alice, ids = [row.id]) =>
+    const deletedMidRead = message(h.alice, "room", "deleted mid-read", 12);
+    const deletion = (author: typeof h.alice, ids = [row.id], scoped = true) =>
       signed(author, {
         kind,
         content: "",
-        tags: [["h", "room"], ...ids.map((id) => ["e", id])],
+        tags: [
+          ...(scoped ? [["h", "room"]] : []),
+          ...ids.map((id) => ["e", id]),
+        ],
       });
+    let reads = 0;
+    h.query.mockImplementation(async (filters) => {
+      if (!filters[0]?.kinds?.includes(9)) return [];
+      if (reads++ === 0) {
+        const valid = deletion(h.alice, [deletedMidRead.id], kind !== 5);
+        const invalid = deletion(h.viewer, [deletedMidRead.id], kind !== 5);
+        h.emit(kind === 5 ? [valid, invalid] : [invalid, valid]);
+        // Joining a channel abandons this read; the next one still returns it.
+        h.grant("other");
+      }
+      return [row, deletedMidRead];
+    });
+    await h.session.unread.ensure();
+    await vi.waitFor(() => expect(h.snapshot().observedCount).toBe(1));
+    expect(reads).toBeGreaterThan(1);
+    const window = h.session.channels.window("room");
+    expect(window.rows).toHaveLength(0);
     h.emit([deletion(h.viewer)]);
     expect(h.snapshot().observedCount).toBe(1);
     h.emit([deletion(h.alice, [row.id, "f".repeat(64)])]);
@@ -453,6 +468,35 @@ it.each([5, 9005])(
     expect(h.session.channels.window("room")).toBe(window);
   },
 );
+
+it("drops the oldest remembered deletions first and all of them on a cache clear", async () => {
+  const h = setup();
+  h.grant("room");
+  const deleted = (at: number) => {
+    const row = message(h.alice, "room", `row ${at}`, at);
+    const deletion = signed(h.alice, {
+      kind: 5,
+      content: "x".repeat(240_000),
+      tags: [
+        ["h", "room"],
+        ["e", row.id],
+      ],
+    });
+    return { row, deletion };
+  };
+  const [oldest, next, newest] = [deleted(11), deleted(12), deleted(15)];
+  // Four fit in the byte limit; a fifth does not.
+  const four = [oldest, next, deleted(13), deleted(14)];
+  for (const { deletion } of [...four, oldest, newest]) h.emit([deletion]);
+  h.emit([oldest.row]);
+  expect(h.snapshot().observedCount).toBe(0);
+  h.emit([next.row]);
+  expect(h.snapshot().observedCount).toBe(1);
+  await h.clearCache();
+  h.grant("room");
+  h.emit([newest.row]);
+  expect(h.snapshot().observedCount).toBe(1);
+});
 
 it("a deletion cannot use revoked unread evidence to delete an accessible target", async () => {
   const h = setup();
@@ -1580,13 +1624,16 @@ it.each([
   },
 );
 
-it("Inbox rows carry their preview message's signed mentions and edit state", () => {
+it("Inbox rows carry their preview message's signed mentions, custom emoji and edit state", () => {
   const h = setup();
   h.grant("room");
-  const mention = message(h.alice, "room", "@viewer look", 12, [
+  const party = { shortcode: "party", url: "https://example.org/party.png" };
+  const mention = message(h.alice, "room", "@viewer look :party:", 12, [
     ["p", h.viewer.pubkey],
     ["p", "not-a-pubkey"],
     ["mention", h.alice.pubkey],
+    ["buzz:team", "Crew", h.alice.pubkey],
+    ["emoji", party.shortcode, party.url],
   ]);
   h.emit([mention]);
   const preview = () =>
@@ -1597,17 +1644,29 @@ it("Inbox rows carry their preview message's signed mentions and edit state", ()
   expect(preview()).toMatchObject({
     mentions: [h.viewer.pubkey],
     mentionReferences: [h.alice.pubkey],
+    teamMentions: [{ name: "Crew", members: [h.alice.pubkey] }],
+    emoji: [party],
   });
   expect(preview()?.edited).toBeUndefined();
-  // An edited body no longer binds its original recipients, as in a message.
+  const activity = () =>
+    h.session.unread.activity("room").mentions?.[0]?.previewMentions;
+  expect(activity()).toMatchObject({
+    mentions: [h.viewer.pubkey],
+    mentionReferences: [h.alice.pubkey],
+    teamMentions: [{ name: "Crew", members: [h.alice.pubkey] }],
+    emoji: [party],
+  });
+  // An edited body no longer binds its original recipients, as in a message,
+  // even when its text is unchanged.
   h.emit([
     signed(h.alice, {
       kind: 40003,
-      content: "@viewer edited",
+      content: "@viewer look :party:",
       tags: [["e", mention.id]],
     }),
   ]);
   expect(preview()?.edited).toBe(true);
+  expect(activity()?.edited).toBe(true);
 });
 
 it("Inbox previews apply each channel's own edits and deletions across several channels", () => {
@@ -1719,7 +1778,59 @@ it("activity previews use edited and unwrapped current message content and notif
   });
 });
 
-it("repair-retained reference-only edits admit a later deletion without seeding a window", async () => {
+it.each([
+  ["", 2_500_000, 0],
+  [" with a deletion sent during their read", 2_300_000, 200_000],
+])(
+  "a full window reads edits only after a pass that evicts nothing, and drops those that do not fit%s",
+  async (_, editSize, deletionSize) => {
+    const h = setup();
+    h.grant("room");
+    // Eight of these fit in the 8 MiB window; twelve arrive.
+    const rows = Array.from({ length: 12 }, (_, i) =>
+      message(h.alice, "room", "x".repeat(1_000_000), 11 + i),
+    );
+    const edit = signed(h.alice, {
+      kind: 40003,
+      content: "y".repeat(editSize),
+      tags: [
+        ["h", "room"],
+        ["e", rows.at(-1)?.id ?? ""],
+      ],
+    });
+    const deletion = signed(h.alice, {
+      kind: 5,
+      content: "z".repeat(deletionSize),
+      tags: [
+        ["h", "room"],
+        ["e", edit.id],
+      ],
+    });
+    h.emit(rows.slice(0, 4));
+    let found = rows.slice(4);
+    let editReads = 0;
+    h.query.mockImplementation(async (filters) => {
+      if (filters[0]?.kinds?.includes(9)) return found;
+      if (!filters[0]?.kinds?.includes(40003)) return [];
+      editReads++;
+      if (deletionSize) h.emit([deletion]);
+      return [edit];
+    });
+    await h.session.unread.ensure();
+    await flush();
+    const held = h.snapshot().observedCount;
+    expect(held).toBeLessThan(8);
+    expect(editReads).toBe(0);
+
+    found = [];
+    await h.session.unread.refresh();
+    await vi.waitFor(() => expect(editReads).toBe(1));
+    await flush();
+    expect(h.snapshot().observedCount).toBe(held);
+  },
+);
+
+it("repair-retained edits admit a later deletion without seeding a window", async () => {
   const h = setup();
   h.grant("room");
   const root = message(h.viewer, "room", "root", 10);
@@ -1729,14 +1840,27 @@ it("repair-retained reference-only edits admit a later deletion without seeding 
   const edit = signed(h.alice, {
     kind: 40003,
     content: "EDITED",
-    tags: [["e", reply.id]],
+    tags: [
+      ["h", "room"],
+      ["e", reply.id],
+    ],
   });
   h.query.mockImplementation(async (filters) =>
-    filters[0]?.kinds?.includes(9) ? [root, reply, edit] : [],
+    [root, reply, edit].filter(({ kind }) =>
+      filters.some(
+        (filter) =>
+          filter.kinds?.includes(kind) &&
+          (filter["#h"]?.includes("room") || filter["#e"]?.includes(reply.id)),
+      ),
+    ),
   );
 
   await h.session.unread.ensure();
-  expect(h.session.unread.activity("room").items?.[0]?.preview).toBe("EDITED");
+  await vi.waitFor(() =>
+    expect(h.session.unread.activity("room").items?.[0]?.preview).toBe(
+      "EDITED",
+    ),
+  );
   const window = h.session.channels.window("room");
   expect(window.rows).toHaveLength(0);
   const changes: ThreadActivitySnapshot[] = [];
@@ -2122,7 +2246,9 @@ it("late reading leases cannot clear a newer manual unread action", async () => 
   h.emit([row]);
   const handle = h.session.unread.reading("room");
   await h.session.unread.markUnreadLocal(h.target);
-  await handle.observe([row.id]);
+  // Each call says it read nothing, so no relay mark follows it.
+  expect(await handle.observe([row.id])).toEqual([]);
+  expect(await handle.catchUp(row.id)).toBe(false);
   expect(h.journal()?.state.frontiers).toEqual({});
   expect(h.snapshot().manual).toBe("local-only");
 });
@@ -4465,7 +4591,7 @@ it("catch-up rejects historical heads, failed storage and expired leases without
   const bottom = message(h.alice, "room", "bottom", 20);
   h.emit([old, bottom]);
   const lease = h.session.unread.reading("room");
-  await lease.catchUp(old.id);
+  expect(await lease.catchUp(old.id)).toBe(false);
   expect(h.journal()?.state.frontiers ?? {}).toEqual({});
   await flush();
   h.failSave();
@@ -5048,6 +5174,32 @@ it.each([
     expect(unread.attention("dm", marked.id).unread).toBe(true);
   },
 );
+
+it("a DM reading lease reports nothing read for a message it never retained", async () => {
+  const h = setup();
+  h.grant("dm");
+  h.emit([metadata(h.relay, "dm", "DM", 11, [["t", "dm"]])]);
+  const unread = h.session.unread;
+  const shown = message(h.alice, "dm", "Retained", 20);
+  h.emit([shown]);
+  // Never emitted, so no evidence verifies it.
+  const missing = message(h.alice, "dm", "Not retained", 21);
+  const lease = unread.reading("dm");
+  expect(await lease.catchUp(missing.id)).toBe(false);
+  expect(await lease.observe([missing.id])).toEqual([]);
+  expect(h.journal()?.state.frontiers.dm).toBeUndefined();
+  // A retained one still reads, and only it is reported.
+  expect(await lease.observe([shown.id, missing.id])).toEqual([shown.id]);
+  expect(h.journal()?.state.frontiers.dm).toBe(20);
+  expect(await lease.catchUp(shown.id)).toBe(true);
+  // One lease shares its first cutoff: a later message is not reported.
+  const later = message(h.alice, "dm", "Later", 30);
+  h.emit([later]);
+  expect(await lease.observe([later.id])).toEqual([]);
+  expect(await lease.catchUp(later.id)).toBe(false);
+  expect(h.journal()?.state.frontiers.dm).toBe(20);
+  lease.dispose();
+});
 
 it("a DM thread's explicit read stops where its reader would", async () => {
   const h = setup();
@@ -7383,6 +7535,19 @@ it("catch-up applies to agent-audience rows, and unread intent cannot make them 
   expect(unread.inbox().items).toHaveLength(0);
 });
 
+function joined(
+  h: ReturnType<typeof setup>,
+  root: RelayEvent,
+  reply: RelayEvent,
+) {
+  expect(h.session.unread.following("room", root.id)).toBe(true);
+  expect(h.session.unread.attention("room", reply.id)).toMatchObject({
+    status: "eligible",
+    category: "thread",
+    unread: true,
+  });
+}
+
 it("live content events extend the evidence index and match a full rebuild", () => {
   const run = (live: boolean) => {
     const h = setup();
@@ -7394,18 +7559,6 @@ it("live content events extend the evidence index and match a full rebuild", () 
     const old = [1, 2].map((i) =>
       message(alice, "other", `old ${i}`, 20 + i, mention),
     );
-    // A rebuild of the index reads every retained event, including these
-    // messages of another channel.
-    let tagReads = 0;
-    for (const event of old) {
-      const tags = event.tags;
-      Object.defineProperty(event, "tags", {
-        get() {
-          tagReads++;
-          return tags;
-        },
-      });
-    }
     const replyTo = (id: string) => [["e", id, "", "reply"]];
     const m1 = message(alice, "room", "live one", 40, mention);
     const quiet = message(alice, "room", "quiet reply", 41, replyTo(root.id));
@@ -7450,25 +7603,60 @@ it("live content events extend the evidence index and match a full rebuild", () 
       for (const [id, label] of labels) text = text.split(id).join(label);
       return text;
     };
-    h.emit([root, ...old]);
-    read();
     if (live) {
-      tagReads = 0;
-      h.emit([m1]);
-      h.session.unread.attention("room", m1.id);
-      // The index was extended by the new message, not rebuilt over the rest.
-      expect(tagReads).toBe(0);
+      h.emit([root, ...old]);
       read();
-      for (const event of sequence.slice(1)) {
+      for (const event of sequence) {
         h.emit([event]);
+        // Before the removal forces a rebuild, the extended index alone
+        // made the viewer's reply join the conversation.
+        if (event === answer) joined(h, root, answer);
         read();
       }
     } else {
-      h.emit(sequence);
+      h.emit([root, ...old, ...sequence]);
     }
     return read();
   };
   expect(run(true)).toBe(run(false));
+});
+
+it("the viewer's reply arriving with its own deletion does not restore the conversation it witnessed", async () => {
+  const h = setup();
+  h.grant("room");
+  const replyTo = (id: string) => [["e", id, "", "reply"]];
+  const root = message(h.alice, "room", "peer root", 10);
+  const own = message(h.viewer, "room", "only reply", 11, replyTo(root.id));
+  h.query.mockImplementation(async (filters) =>
+    filters.some((filter) => filter.authors && filter["#e"]?.includes(root.id))
+      ? [own]
+      : [],
+  );
+  const stop = h.session.unread.subscribeInbox(() => {});
+  const first = message(h.alice, "room", "first", 20, replyTo(root.id));
+  h.emit([root, first]);
+  await vi.waitFor(() =>
+    expect(h.session.unread.following("room", root.id)).toBe(true),
+  );
+  const removal = signed(h.viewer, {
+    kind: 5,
+    content: "",
+    created_at: 21,
+    tags: [
+      ["h", "room"],
+      ["e", own.id],
+      ["k", "9"],
+    ],
+  });
+  h.emit([own, removal]);
+  expect(h.session.unread.following("room", root.id)).toBe(false);
+  const sibling = message(h.alice, "room", "sibling", 22, replyTo(root.id));
+  h.emit([sibling]);
+  expect(h.session.unread.following("room", root.id)).toBe(false);
+  const quiet = h.session.unread.attention("room", sibling.id);
+  expect(quiet.category).toBeUndefined();
+  expect(quiet.status).not.toBe("eligible");
+  stop();
 });
 
 it("opening a channel quiets its row while its messages and threads stay unread", async () => {
@@ -8637,4 +8825,1350 @@ it("marking a reply unread follows its thread, for good, unless agents coordinat
   });
   await flush();
   expect(unread.following("room", agents.id)).toBe(false);
+});
+
+it("shadowState matches capability.snapshot() and capability.activity() across channel and thread states without issuing relay lookups", async () => {
+  const viewer = keypair();
+  const peer = keypair();
+  let journal: ReadJournal | undefined;
+  const readerRead = vi.fn(async () => []);
+  const channels = {
+    list: () => ({
+      channels: [
+        {
+          id: "room",
+          name: "room",
+          channelType: "stream" as const,
+          members: [viewer.pubkey, peer.pubkey],
+        },
+      ],
+    }),
+    byId: (id: string) =>
+      id === "room"
+        ? {
+            id: "room",
+            name: "room",
+            channelType: "stream" as const,
+            members: [viewer.pubkey, peer.pubkey],
+          }
+        : undefined,
+    subscribeList: () => () => {},
+  };
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => 0,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: readerRead } as never,
+    reads,
+    channels: channels as never,
+  });
+  try {
+    await reads.ready;
+    // Unobserved channel with no marks returns undefined without touching reader.
+    expect(unread.shadowState("room")).toBeUndefined();
+    expect(readerRead).not.toHaveBeenCalled();
+
+    const ownRoot = message(viewer, "room", "my root", 10);
+    const reply = message(peer, "room", "reply to me", 11, [
+      ["e", ownRoot.id, "", "root"],
+    ]);
+    const mention = message(peer, "room", "ping", 12, [["p", viewer.pubkey]]);
+    const plain = message(peer, "room", "plain", 13);
+    unread.accept([ownRoot, reply, mention, plain]);
+
+    const assertParity = () => {
+      const shadow = unread.shadowState("room");
+      const snap = unread.capability.snapshot({
+        kind: "channel",
+        channelId: "room",
+      });
+      const act = unread.capability.activity("room");
+      expect(shadow).toBeDefined();
+      expect(shadow?.snapshot.observedCount).toBe(snap.observedCount);
+      expect(shadow?.snapshot.attentionCount).toBe(snap.attentionCount);
+      expect(shadow?.snapshot.coverage).toBe(snap.coverage);
+      expect(shadow?.snapshot.manual).toBe(snap.manual);
+      expect(shadow?.snapshot.row).toEqual(snap.row);
+      const actThreads = new Set(
+        (act.items ?? [])
+          .filter((item) => item.unreadCount > 0 || !!item.marked)
+          .map((item) => item.rootId),
+      );
+      const shadowThreads = new Set(
+        [...(shadow?.threads.entries() ?? [])]
+          .filter(([, info]) => info.unread)
+          .map(([id]) => id),
+      );
+      expect(shadowThreads).toEqual(actThreads);
+    };
+
+    // 1. Unread channel with mention + unread reply in viewer's thread.
+    assertParity();
+    expect(readerRead).not.toHaveBeenCalled();
+
+    // 2. Caught up to all messages (all read).
+    await reads.read("room", 13, () => true);
+    await reads.read(`thread:${ownRoot.id}`, 11, () => true);
+    assertParity();
+
+    // 3. Device-marked read message.
+    await unread.capability.markUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: plain.id,
+    });
+    assertParity();
+
+    // 4. Manual channel unread mark.
+    await unread.capability.clearUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: plain.id,
+    });
+    await unread.capability.markUnreadLocal({
+      kind: "channel",
+      channelId: "room",
+    });
+    assertParity();
+
+    // 5. Device mark on an ALREADY-UNREAD ordinary message (must keep row.markedCount === 1
+    // so muted-stream rowUnread parity with compute() holds).
+    await unread.capability.clearUnreadLocal({
+      kind: "channel",
+      channelId: "room",
+    });
+    const freshUnread = message(peer, "room", "fresh unread", 20);
+    unread.accept([freshUnread]);
+    await unread.capability.markUnreadLocal({
+      kind: "message",
+      channelId: "room",
+      messageId: freshUnread.id,
+    });
+    assertParity();
+    expect(unread.shadowState("room")?.snapshot.row?.markedCount).toBe(1);
+  } finally {
+    unread.dispose();
+  }
+});
+
+it("subscribeShadowDirty invalidates only cached channels whose messages cross the read floor", async () => {
+  const viewer = keypair();
+  const peer = keypair();
+  let floor = 0;
+  let journal: ReadJournal | undefined;
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => floor,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const channels = {
+    list: () => ({
+      status: "ready" as const,
+      channels: ["room-a", "room-b", "room-c"].map((id) => ({
+        id,
+        channelType: "stream" as const,
+        members: [viewer.pubkey],
+      })),
+    }),
+    subscribeList: () => () => {},
+  };
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] } as never,
+    reads,
+    channels: channels as never,
+  });
+  try {
+    await reads.ready;
+    unread.accept([
+      message(peer, "room-a", "in a", 10),
+      message(peer, "room-b", "in b", 15),
+      message(peer, "room-c", "in c", 30),
+    ]);
+    const dirtySets: (ReadonlySet<string> | undefined)[] = [];
+    const stop = unread.subscribeShadowDirty((ids) => dirtySets.push(ids));
+    // Warm shadowState for all three channels so their floor bounds are recorded.
+    expect(unread.shadowState("room-a")?.snapshot.observedCount).toBe(1);
+    expect(unread.shadowState("room-b")?.snapshot.observedCount).toBe(1);
+    expect(unread.shadowState("room-c")?.snapshot.observedCount).toBe(1);
+
+    // Raise retention floor past room-b's post (15) while reading room-a; room-c (30) stays unaffected.
+    floor = 20;
+    await reads.read("room-a", 20, () => true);
+
+    const dirtyChannels = new Set<string>();
+    for (const set of dirtySets) {
+      expect(set).toBeDefined();
+      for (const id of set ?? []) dirtyChannels.add(id);
+    }
+    expect(dirtyChannels.has("room-a")).toBe(true);
+    expect(dirtyChannels.has("room-b")).toBe(true);
+    expect(dirtyChannels.has("room-c")).toBe(false);
+    expect(unread.shadowState("room-b")?.snapshot.observedCount).toBe(0);
+    expect(unread.shadowState("room-c")?.snapshot.observedCount).toBe(1);
+    stop();
+  } finally {
+    unread.dispose();
+  }
+});
+
+function activityRows(
+  list: readonly Readonly<{
+    kind: "channel" | "dm" | "solo" | "thread";
+    id: string;
+    channelId: string;
+    rootId?: string;
+    at?: number;
+    unread?: boolean;
+    muted?: boolean;
+    preview?: Readonly<{
+      id: string;
+      pubkey: string;
+      createdAt: number;
+    }> | null;
+  }>[],
+) {
+  return new Map(
+    list.map((row) => [
+      `${row.kind}:${row.id}`,
+      {
+        kind: row.kind,
+        id: row.id,
+        channelId: row.channelId,
+        ...(row.rootId ? { rootId: row.rootId } : {}),
+        at: row.at ?? 100,
+        unread: row.unread ?? false,
+        muted: row.muted ?? false,
+        preview: row.preview ?? null,
+      },
+    ]),
+  );
+}
+
+it("planCarryover covers sharedRow mark-only exclusions, unfollowed thread mentions, read-past marks, failed lookup waits, and cut-off seen/muted previews", async () => {
+  vi.useFakeTimers();
+  const viewer = keypair();
+  const peer = keypair();
+  let journal: ReadJournal | undefined;
+  const room = "11111111-1111-4111-8111-111111111101";
+  const seenPlain = message(peer, room, "seen ordinary", 15);
+  const unseenMention = message(peer, room, "mention", 25, [
+    ["p", viewer.pubkey],
+  ]);
+  const unfollowedRoot = message(peer, room, "unfollowed root", 12);
+  const unfollowedMention = message(peer, room, "mention in unfollowed", 18, [
+    ["e", unfollowedRoot.id, "", "root"],
+    ["e", unfollowedRoot.id, "", "reply"],
+    ["p", viewer.pubkey],
+  ]);
+  const quietRoot = message(viewer, room, "quiet root", 11);
+  const agentsReply = signed(peer, {
+    kind: 9,
+    created_at: 30,
+    tags: [
+      ["h", room],
+      ["e", quietRoot.id, "", "root"],
+      ["e", quietRoot.id, "", "reply"],
+      ["audience", "agents"],
+    ],
+    content: "agent coordination",
+  });
+  const ownParent = message(viewer, room, "my older root", 10);
+  const peerReply = message(peer, room, "reply to my older root", 35, [
+    ["e", ownParent.id, "", "reply"],
+  ]);
+
+  let lookupAttempts = 0;
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => 0,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: {
+      read: async (filters: readonly { ids?: readonly string[] }[]) => {
+        const asksParent = filters.some((f) => f.ids?.includes(ownParent.id));
+        if (asksParent) {
+          lookupAttempts++;
+          if (lookupAttempts === 1) throw new Error("transient relay error");
+          return [ownParent];
+        }
+        return [];
+      },
+    } as never,
+    reads,
+    channels: {
+      list: () => ({
+        status: "ready" as const,
+        channels: [
+          {
+            id: room,
+            channelType: "stream" as const,
+            members: [viewer.pubkey],
+          },
+        ],
+      }),
+      subscribeList: () => () => {},
+    } as never,
+  });
+  try {
+    await reads.ready;
+    await unread.capability.ensure();
+    // Mark seenPlain as read via `seen:` and add a device-local mark on it:
+    // shadowState.sharedRow must stay 0, and carryover must NOT carry it.
+    unread.accept([seenPlain, quietRoot, agentsReply]);
+    await reads.read(room, 10, () => true);
+    await reads.read(`seen:${room}`, 20, () => true);
+    await unread.capability.markUnreadLocal({
+      kind: "message",
+      channelId: room,
+      messageId: seenPlain.id,
+    });
+    expect(unread.shadowState(room)?.sharedRow).toEqual({
+      observedCount: 0,
+      attentionCount: 0,
+    });
+    const plan0 = await unread.planCarryover({
+      channels: [{ id: room, dm: false }],
+      rows: activityRows([
+        {
+          kind: "channel",
+          id: room,
+          channelId: room,
+          preview: {
+            id: seenPlain.id,
+            pubkey: peer.pubkey,
+            createdAt: seenPlain.created_at,
+          },
+        },
+        {
+          kind: "thread",
+          id: quietRoot.id,
+          channelId: room,
+          rootId: quietRoot.id,
+          preview: {
+            id: agentsReply.id,
+            pubkey: peer.pubkey,
+            createdAt: agentsReply.created_at,
+          },
+        },
+      ]),
+      muted: new Set(),
+    });
+    expect(plan0).toEqual({ kind: "ready", targets: [] });
+
+    // Adding an unread mention and a manual whole-thread mark on an unfollowed
+    // thread that holds a mention carries both channel and thread.
+    unread.accept([unseenMention, unfollowedRoot, unfollowedMention]);
+    await unread.capability.follow(room, unfollowedRoot.id, false);
+    await unread.capability.markUnreadLocal({
+      kind: "thread",
+      channelId: room,
+      rootId: unfollowedRoot.id,
+    });
+    const plan1 = await unread.planCarryover({
+      channels: [{ id: room, dm: false }],
+      rows: activityRows([]),
+      muted: new Set(),
+    });
+    expect(plan1.kind).toBe("ready");
+    if (plan1.kind === "ready") {
+      expect(plan1.targets).toContainEqual({ channelId: room });
+      expect(plan1.targets).not.toContainEqual({
+        channelId: room,
+        rootId: unfollowedRoot.id,
+      });
+      expect(plan1.manualThreads).toContainEqual({
+        channelId: room,
+        rootId: unfollowedRoot.id,
+      });
+    }
+
+    // Pending / failed thread lookup makes planCarryover return "wait" until
+    // retry succeeds and wakes via subscribeEvidence, then carries ownParent.
+    const woke = vi.fn();
+    const stop = unread.subscribeEvidence(woke);
+    unread.accept([peerReply]);
+    await reads.read(room, 28, () => true);
+    expect(
+      await unread.planCarryover({
+        channels: [{ id: room, dm: false }],
+        rows: activityRows([]),
+        muted: new Set(),
+      }),
+    ).toEqual({ kind: "wait" });
+
+    // First attempt fails -> still "wait".
+    await vi.advanceTimersByTimeAsync(0);
+    expect(
+      await unread.planCarryover({
+        channels: [{ id: room, dm: false }],
+        rows: activityRows([]),
+        muted: new Set(),
+      }),
+    ).toEqual({ kind: "wait" });
+
+    // Retry at 1 s succeeds -> wakes subscribeEvidence and carries ownParent.
+    woke.mockClear();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(woke).toHaveBeenCalled();
+    const plan2 = await unread.planCarryover({
+      channels: [{ id: room, dm: false }],
+      rows: activityRows([]),
+      muted: new Set(),
+    });
+    expect(plan2.kind).toBe("ready");
+    if (plan2.kind === "ready") {
+      expect(plan2.targets).toContainEqual({
+        channelId: room,
+        rootId: ownParent.id,
+      });
+    }
+    stop();
+  } finally {
+    unread.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps serial exponential backoff on failing lookups through createRelayReader", async () => {
+  vi.useFakeTimers();
+  const viewer = keypair();
+  const peer = keypair();
+  let journal: ReadJournal | undefined;
+  const channelIds = [
+    "22222222-1111-1111-1111-111111111101",
+    "22222222-1111-1111-1111-111111111102",
+    "22222222-1111-1111-1111-111111111103",
+  ];
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => 0,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  let queryCalls = 0;
+  const relayReader = createRelayReader({
+    viewer: viewer.pubkey,
+    relayAuthor: peer.pubkey,
+    media: () => undefined,
+    query: async () => {
+      queryCalls++;
+      throw new Error("relay down");
+    },
+  });
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: relayReader.reader,
+    reads,
+    channels: {
+      list: () => ({
+        status: "ready" as const,
+        channels: channelIds.map((id) => ({
+          id,
+          channelType: "stream" as const,
+          members: [viewer.pubkey],
+        })),
+      }),
+      subscribeList: () => () => {},
+    } as never,
+  });
+  try {
+    await reads.ready;
+    unread.accept(
+      channelIds.map((id, i) =>
+        message(peer, id, `orphan ${i}`, 25, [
+          ["e", `${i}`.padStart(64, "c"), "", "reply"],
+        ]),
+      ),
+    );
+    for (const id of channelIds) await reads.read(id, 10, () => true);
+    expect(
+      await unread.planCarryover({
+        channels: channelIds.map((id) => ({ id, dm: false })),
+        rows: activityRows([]),
+        muted: new Set(),
+      }),
+    ).toEqual({ kind: "wait" });
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(queryCalls).toBeGreaterThan(0);
+    expect(queryCalls).toBeLessThanOrEqual(24);
+  } finally {
+    relayReader.dispose();
+    unread.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("planCarryover closes all 7 carryover blockers: pinned floor, per-read 10 s lookup deadline, broadcast previewThreadRoot after newer reply, foreign-device receipts, missing kind-45001 preview history scan, all-deleted page cursor advance, and conservative page-cap carry", async () => {
+  vi.useFakeTimers();
+  const viewer = keypair();
+  const peer = keypair();
+  let journal: ReadJournal | undefined;
+  let currentFloor = 10;
+
+  const chSlow = "99999999-9999-4999-8999-999999999901";
+  const chBroadcast = "99999999-9999-4999-8999-999999999902";
+  const chForeign = "99999999-9999-4999-8999-999999999903";
+  const chForum = "99999999-9999-4999-8999-999999999904";
+  const chCap = "99999999-9999-4999-8999-999999999905";
+  const chModDel = "99999999-9999-4999-8999-999999999906";
+
+  // 1b: 5.1 s ID read + 5.1 s viewerReplies (10.2 s combined) must succeed.
+  const peerRoot = message(peer, chSlow, "peer root", 110);
+  const viewerEarlierReply = message(viewer, chSlow, "my reply", 115, [
+    ["e", peerRoot.id, "", "root"],
+    ["e", peerRoot.id, "", "reply"],
+  ]);
+  const peerLaterReply = message(peer, chSlow, "peer follow-up", 225, [
+    ["e", peerRoot.id, "", "root"],
+    ["e", peerRoot.id, "", "reply"],
+  ]);
+
+  // 4 + 1a: broadcast preview read in its thread + newer non-broadcast reply
+  // moving thread.preview.id + floor ticking mid-scan -> still detects thread
+  // coverage via previewThreadRootOf, scans history once, and carries chBroadcast.
+  const bRoot = message(peer, chBroadcast, "b root", 115);
+  const bBroadcast = message(peer, chBroadcast, "broadcast reply", 260, [
+    ["e", bRoot.id, "", "root"],
+    ["e", bRoot.id, "", "reply"],
+    ["broadcast", "1"],
+  ]);
+  const bNewerReply = message(peer, chBroadcast, "newer non-broadcast", 270, [
+    ["e", bRoot.id, "", "root"],
+    ["e", bRoot.id, "", "reply"],
+  ]);
+  const bOlderPost = message(peer, chBroadcast, "older unread post", 150);
+
+  // 5: foreign-device msg:<id> receipt outside local history.
+  const foreignMsg = message(peer, chForeign, "read on phone", 130);
+  const foreignLaterMention = message(peer, chForeign, "later mention", 280, [
+    ["p", viewer.pubkey],
+  ]);
+
+  // 6 + 7a: missing preview (kind 45001 forum post not returned by contentKinds)
+  // -> after 3 empty reads scans history past 200 deleted messages to find olderMention.
+  let syntheticSeq = 1;
+  const syntheticEvent = (
+    pubkey: string,
+    kind: number,
+    created_at: number,
+    tags: string[][],
+    content = "",
+  ): RelayEvent =>
+    ({
+      id: (syntheticSeq++).toString(16).padStart(64, "0"),
+      pubkey,
+      created_at,
+      kind,
+      tags,
+      content,
+      sig: "0".repeat(128),
+    }) as unknown as RelayEvent;
+  const forumPreviewId = "a".repeat(64);
+  const deletedPageMessages = Array.from({ length: 200 }, (_, i) =>
+    syntheticEvent(peer.pubkey, 9, 390 - i, [["h", chForum]], `deleted-${i}`),
+  );
+  const deletedPageKinds5 = deletedPageMessages.map((m) =>
+    syntheticEvent(peer.pubkey, 5, 391, [
+      ["h", chForum],
+      ["e", m.id],
+    ]),
+  );
+  const forumOlderMention = message(peer, chForum, "forwarded mention", 150, [
+    ["p", viewer.pubkey],
+  ]);
+
+  // 7b: 10 full pages of non-unread messages without exhausting history ->
+  // carries conservatively as unread (true).
+  const capPreviewId = "b".repeat(64);
+  const capPages = Array.from({ length: 10 }, (_, pageIdx) =>
+    Array.from({ length: 200 }, (_, i) =>
+      syntheticEvent(
+        peer.pubkey,
+        9,
+        4000 - pageIdx * 200 - i,
+        [["h", chCap]],
+        `noise-${pageIdx}-${i}`,
+      ),
+    ),
+  );
+
+  // Moderator kind-5 k-tag deletion on only older post -> settles false (no carry).
+  const modPreviewId = "c".repeat(64);
+  const modTarget = message(peer, chModDel, "moderated post", 150);
+  const modDeletion = signed(viewer, {
+    kind: 5,
+    created_at: 155,
+    tags: [
+      ["h", chModDel],
+      ["e", modTarget.id],
+      ["k", "9"],
+    ],
+    content: "",
+  });
+
+  // Seed 200 filler messages per cut-off channel at created_at >= 200 so
+  // repair hits REPAIR_LIMIT with `cut = 200 > frontier (140)`.
+  const fillerFor = (ch: string) =>
+    Array.from({ length: 200 }, (_, i) =>
+      syntheticEvent(viewer.pubkey, 9, 200 + i, [["h", ch]], `filler-${i}`),
+    );
+
+  let slowLookupCalls = 0;
+  let broadcastScans = 0;
+  let forumPages = 0;
+  let capPagesRead = 0;
+  let foreignReads = 0;
+
+  const reads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => journal,
+      close() {},
+      async update(change) {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+    },
+    floor: () => currentFloor,
+    now: () => 500,
+    debounceMs: 60_000,
+  });
+
+  const allChannels = [
+    chSlow,
+    chBroadcast,
+    chForeign,
+    chForum,
+    chCap,
+    chModDel,
+  ];
+  const unread = createUnread({
+    viewer: viewer.pubkey,
+    reader: {
+      read: async (
+        filters: readonly {
+          ids?: readonly string[];
+          authors?: readonly string[];
+          "#h"?: readonly string[];
+          limit?: number;
+          since?: number;
+        }[],
+        opts?: { signal?: AbortSignal },
+      ) => {
+        const f = filters[0];
+        // Repair read: fill cut-off channels to cap (200 events) so cutOff() is true.
+        if (f?.["#h"] && f.limit !== 200 && !f.authors) {
+          const out: RelayEvent[] = [
+            peerLaterReply,
+            foreignLaterMention,
+            bBroadcast,
+            ...fillerFor(chBroadcast),
+            ...fillerFor(chForum),
+            ...fillerFor(chCap),
+            ...fillerFor(chModDel),
+          ];
+          return out;
+        }
+        // 1b: Slow 5.1 s lookup reads for chSlow.
+        if (
+          f?.ids?.includes(peerRoot.id) ||
+          f?.authors?.includes(viewer.pubkey)
+        ) {
+          slowLookupCalls++;
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => reject(new Error("aborted"));
+            opts?.signal?.addEventListener("abort", onAbort, { once: true });
+            setTimeout(() => {
+              opts?.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, 5_100);
+          });
+          return f.ids?.includes(peerRoot.id)
+            ? [peerRoot]
+            : [viewerEarlierReply];
+        }
+        // 5: resolveUnattributedReceipts fetches foreignMsg by ID.
+        if (f?.ids?.includes(foreignMsg.id)) {
+          foreignReads++;
+          return [foreignMsg];
+        }
+        // 6: Missing preview for chForum returns [].
+        if (f?.ids?.includes(forumPreviewId)) return [];
+        // 4 + 1a: the first chBroadcast history scan ticks the floor past
+        // the channel frontier and a read elsewhere lands mid-scan; the
+        // recompute pass reuses the scan under the plan's pinned floor.
+        if (f?.["#h"]?.includes(chBroadcast) && f.limit === 200) {
+          broadcastScans++;
+          if (broadcastScans === 1) {
+            currentFloor = 145;
+            await reads.read(`seen:msg:${"e".repeat(64)}`, 1, () => true);
+          }
+          return [bOlderPost];
+        }
+        // 7a: hasUnreadAfter for chForum returns 200 deleted messages on page 1,
+        //     then forumOlderMention on page 2.
+        if (f?.["#h"]?.includes(chForum) && f.limit === 200) {
+          forumPages++;
+          return forumPages === 1
+            ? [...deletedPageMessages, ...deletedPageKinds5]
+            : [forumOlderMention];
+        }
+        // 7b: hasUnreadAfter for chCap returns 10 full pages of non-mentions.
+        if (f?.["#h"]?.includes(chCap) && f.limit === 200) {
+          const page = capPages[capPagesRead++] ?? [];
+          return page;
+        }
+        // Moderator k-tag deletion on chModDel.
+        if (f?.["#h"]?.includes(chModDel) && f.limit === 200) {
+          return [modTarget, modDeletion];
+        }
+        return [];
+      },
+    } as never,
+    reads,
+    signingAuthority: viewer.pubkey,
+    channels: {
+      list: () => ({
+        status: "ready" as const,
+        channels: allChannels.map((id) => ({
+          id,
+          channelType: "stream" as const,
+          members: [viewer.pubkey],
+        })),
+      }),
+      subscribeList: () => () => {},
+    } as never,
+  });
+
+  try {
+    await reads.ready;
+    await unread.capability.ensure();
+    await reads.read(chSlow, 190, () => true);
+    await reads.read(chBroadcast, 140, () => true);
+    await reads.read(`thread:${bRoot.id}`, 265, () => true);
+    await reads.read(`msg:${foreignMsg.id}`, 130, () => true);
+    await reads.read(chForum, 140, () => true);
+    await reads.read(chCap, 140, () => true);
+    await reads.read(`msg:${capPreviewId}`, 5000, () => true);
+    await reads.read(chModDel, 140, () => true);
+    await reads.read(`msg:${modPreviewId}`, 5000, () => true);
+
+    const rows = activityRows([
+      {
+        kind: "channel",
+        id: chSlow,
+        channelId: chSlow,
+      },
+      {
+        kind: "channel",
+        id: chBroadcast,
+        channelId: chBroadcast,
+        preview: {
+          id: bBroadcast.id,
+          pubkey: peer.pubkey,
+          createdAt: bBroadcast.created_at,
+        },
+      },
+      {
+        kind: "thread",
+        id: bRoot.id,
+        channelId: chBroadcast,
+        rootId: bRoot.id,
+        preview: {
+          id: bNewerReply.id,
+          pubkey: peer.pubkey,
+          createdAt: bNewerReply.created_at,
+        },
+      },
+      {
+        kind: "channel",
+        id: chForeign,
+        channelId: chForeign,
+      },
+      {
+        kind: "channel",
+        id: chForum,
+        channelId: chForum,
+        preview: {
+          id: forumPreviewId,
+          pubkey: peer.pubkey,
+          createdAt: 400,
+        },
+      },
+      {
+        kind: "channel",
+        id: chCap,
+        channelId: chCap,
+        preview: {
+          id: capPreviewId,
+          pubkey: peer.pubkey,
+          createdAt: 5000,
+        },
+      },
+      {
+        kind: "channel",
+        id: chModDel,
+        channelId: chModDel,
+        preview: {
+          id: modPreviewId,
+          pubkey: peer.pubkey,
+          createdAt: 5000,
+        },
+      },
+    ]);
+    const input = {
+      channels: allChannels.map((id) => ({ id, dm: false })),
+      rows,
+      muted: new Set([chForum, chCap]),
+    };
+
+    // 1b: Initially chSlow's 5.1 s + 5.1 s lookup is in flight -> "wait".
+    expect(await unread.planCarryover(input)).toEqual({ kind: "wait" });
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(slowLookupCalls).toBe(2);
+
+    // 6: Forum preview returns empty on passes 1 and 2 (the read during the
+    //    chBroadcast scan adds a pass; the plan returns "retry"), then falls
+    //    back to a history scan on pass 3 and settles "ready".
+    expect(await unread.planCarryover(input)).toEqual({ kind: "retry" });
+    expect(broadcastScans).toBe(1);
+    // Back under every frontier, so the next plan's scan keys stay put.
+    currentFloor = 10;
+    const plan = await unread.planCarryover(input);
+    expect(plan.kind).toBe("ready");
+    expect(foreignReads).toBe(1);
+    expect(broadcastScans).toBe(1);
+    expect(forumPages).toBe(2);
+    expect(capPagesRead).toBe(10);
+
+    if (plan.kind === "ready") {
+      // chSlow thread carried (5.1 s + 5.1 s lookup succeeded)
+      expect(plan.targets).toContainEqual({
+        channelId: chSlow,
+        rootId: peerRoot.id,
+      });
+      // chBroadcast carried (broadcast previewThreadRoot + pinned floor)
+      expect(plan.targets).toContainEqual({ channelId: chBroadcast });
+      // chForeign carried (foreign-device receipt attributed)
+      expect(plan.targets).toContainEqual({ channelId: chForeign });
+      // chForum carried (missing 45001 preview -> 200 deleted page -> older mention)
+      expect(plan.targets).toContainEqual({ channelId: chForum });
+      // chCap carried conservatively (hit 10-page cap without exhausting history)
+      expect(plan.targets).toContainEqual({ channelId: chCap });
+      // chModDel NOT carried (moderator kind-5 k-tag deleted the only older post)
+      expect(plan.targets).not.toContainEqual({ channelId: chModDel });
+    }
+  } finally {
+    unread.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("planCarryover preserves local-only explicit marks with empty synced maps, scans history behind viewer-authored previews on cut-off channels, resolves unseen read broadcasts when thread preview moved, and retries if reads change mid-plan", async () => {
+  const viewer = keypair();
+  const peer = keypair();
+
+  // 1. P2 r4952253004: local-only channel mark with empty synced frontiers & overrides.
+  let localJournal: ReadJournal | undefined;
+  const chMarked = "88888888-8888-4888-8888-888888888801";
+  const chUnmarked = "88888888-8888-4888-8888-888888888802";
+  const localReads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => localJournal,
+      close() {},
+      async update(change) {
+        localJournal = readJournal(change(localJournal), viewer.pubkey);
+        return localJournal;
+      },
+    },
+    floor: () => 0,
+    now: () => 100,
+    debounceMs: 60_000,
+  });
+  const localUnread = createUnread({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] } as never,
+    reads: localReads,
+    channels: {
+      list: () => ({
+        status: "ready" as const,
+        channels: [chMarked, chUnmarked].map((id) => ({
+          id,
+          channelType: "stream" as const,
+          members: [viewer.pubkey],
+        })),
+      }),
+      subscribeList: () => () => {},
+    } as never,
+  });
+  try {
+    await localReads.ready;
+    await localUnread.capability.ensure();
+    await localUnread.capability.markUnreadLocal({
+      kind: "channel",
+      channelId: chMarked,
+    });
+    expect(Object.keys(localReads.state().frontiers)).toHaveLength(0);
+    expect(Object.keys(localReads.state().overrides)).toHaveLength(0);
+    const localPlan = await localUnread.planCarryover({
+      channels: [
+        { id: chMarked, dm: false },
+        { id: chUnmarked, dm: false },
+      ],
+      rows: activityRows([
+        { kind: "channel", id: chMarked, channelId: chMarked },
+        { kind: "channel", id: chUnmarked, channelId: chUnmarked },
+      ]),
+      muted: new Set(),
+    });
+    expect(localPlan).toEqual({
+      kind: "ready",
+      targets: [{ channelId: chMarked }],
+    });
+  } finally {
+    localUnread.dispose();
+  }
+
+  // 2. P2 r4952242405 (viewer-authored preview on cut-off channel),
+  //    P2 r4952252979 (unseen broadcast read in thread whose preview moved),
+  //    P2 r4952142683 (reads.version() changing mid-plan invalidates plan).
+  let cutJournal: ReadJournal | undefined;
+  const chOwnPreview = "88888888-8888-4888-8888-888888888803";
+  const chUnseenBroadcast = "88888888-8888-4888-8888-888888888804";
+  const ownPreview = message(viewer, chOwnPreview, "my post", 300);
+  const olderPeerPost = message(peer, chOwnPreview, "unread peer post", 150);
+  const tRoot = message(peer, chUnseenBroadcast, "thread root", 110);
+  const unseenBroadcast = message(peer, chUnseenBroadcast, "broadcast", 250, [
+    ["e", tRoot.id, "", "root"],
+    ["e", tRoot.id, "", "reply"],
+    ["broadcast", "1"],
+  ]);
+  const newerThreadReply = message(
+    peer,
+    chUnseenBroadcast,
+    "later reply",
+    260,
+    [
+      ["e", tRoot.id, "", "root"],
+      ["e", tRoot.id, "", "reply"],
+    ],
+  );
+  let seq = 1;
+  const filler = (ch: string) =>
+    Array.from(
+      { length: 300 },
+      (_, i) =>
+        ({
+          id: (seq++).toString(16).padStart(64, "0"),
+          pubkey: viewer.pubkey,
+          created_at: 200 + i,
+          kind: 9,
+          tags: [["h", ch]],
+          content: `f-${i}`,
+          sig: "0".repeat(128),
+        }) as unknown as RelayEvent,
+    );
+
+  const cutReads = createReadState({
+    viewer: viewer.pubkey,
+    reader: { read: async () => [] },
+    host: {
+      decode: async () => [],
+      sign: async () => {
+        throw new Error("Not signed here");
+      },
+      publish: async () => {},
+    },
+    lock: async (_signal, work) => work(),
+    storage: {
+      capture: async () => cutJournal,
+      close() {},
+      async update(change) {
+        cutJournal = readJournal(change(cutJournal), viewer.pubkey);
+        return cutJournal;
+      },
+    },
+    floor: () => 0,
+    now: () => 500,
+    debounceMs: 60_000,
+  });
+
+  let mutateDuringRead = false;
+  let seenCutMention: RelayEvent | undefined;
+  const fetchedIds: string[] = [];
+  const cutUnread = createUnread({
+    viewer: viewer.pubkey,
+    reader: {
+      read: async (
+        filters: readonly {
+          ids?: readonly string[];
+          "#h"?: readonly string[];
+          limit?: number;
+        }[],
+      ) => {
+        const f = filters[0];
+        if (f?.ids) fetchedIds.push(...f.ids);
+        if (f?.["#h"] && f.limit !== 200) {
+          // Repair sample omits unseenBroadcast and olderPeerPost.
+          return [...filler(chOwnPreview), ...filler(chUnseenBroadcast)];
+        }
+        if (f?.ids?.includes(unseenBroadcast.id)) {
+          return [unseenBroadcast];
+        }
+        if (f?.["#h"]?.includes(chOwnPreview) && f.limit === 200) {
+          if (mutateDuringRead) {
+            mutateDuringRead = false;
+            await cutReads.read(chOwnPreview, 400, () => true);
+          }
+          return [olderPeerPost];
+        }
+        if (f?.["#h"]?.includes(chUnseenBroadcast) && f.limit === 200) {
+          return seenCutMention ? [seenCutMention] : [];
+        }
+        return [];
+      },
+    } as never,
+    reads: cutReads,
+    channels: {
+      list: () => ({
+        status: "ready" as const,
+        channels: [chOwnPreview, chUnseenBroadcast].map((id) => ({
+          id,
+          channelType: "stream" as const,
+          members: [viewer.pubkey],
+        })),
+      }),
+      subscribeList: () => () => {},
+    } as never,
+  });
+  try {
+    await cutReads.ready;
+    await cutUnread.capability.ensure();
+    await cutReads.read(chOwnPreview, 100, () => true);
+    await cutReads.read(chUnseenBroadcast, 100, () => true);
+    await cutReads.read(`thread:${tRoot.id}`, 260, () => true);
+
+    const cutInput = {
+      channels: [
+        { id: chOwnPreview, dm: false },
+        { id: chUnseenBroadcast, dm: false },
+      ],
+      rows: activityRows([
+        {
+          kind: "channel",
+          id: chOwnPreview,
+          channelId: chOwnPreview,
+          preview: {
+            id: ownPreview.id,
+            pubkey: viewer.pubkey,
+            createdAt: ownPreview.created_at,
+          },
+        },
+        {
+          kind: "channel",
+          id: chUnseenBroadcast,
+          channelId: chUnseenBroadcast,
+          preview: {
+            id: unseenBroadcast.id,
+            pubkey: peer.pubkey,
+            createdAt: unseenBroadcast.created_at,
+          },
+        },
+        {
+          kind: "thread",
+          id: tRoot.id,
+          channelId: chUnseenBroadcast,
+          rootId: tRoot.id,
+          preview: {
+            id: newerThreadReply.id,
+            pubkey: peer.pubkey,
+            createdAt: newerThreadReply.created_at,
+          },
+        },
+      ]),
+      muted: new Set<string>(),
+    };
+
+    // First pass:
+    // - chOwnPreview carries (olderPeerPost at 150 behind viewer preview at 300)
+    // - chUnseenBroadcast does NOT carry (unseen broadcast at 250 read via
+    //   thread:260, no older posts after 100)
+    const plan = await cutUnread.planCarryover(cutInput);
+    expect(plan).toEqual({
+      kind: "ready",
+      targets: [{ channelId: chOwnPreview }],
+    });
+
+    // A receipt on the message that made the scan positive leaves the
+    // channel's own read state alone, but the cached scan is not reused.
+    await cutReads.read(`msg:${olderPeerPost.id}`, 150, () => true);
+    expect(await cutUnread.planCarryover(cutInput)).toEqual({
+      kind: "ready",
+      targets: [],
+    });
+
+    // Second pass: if reads.version() mutates during an async history scan
+    // (user reads chOwnPreview while planCarryover is awaiting network I/O),
+    // planCarryover recomputes in place (no backoff retry!) and returns the
+    // updated plan with chOwnPreview read, reusing cached scans for unchanged
+    // channels (chUnseenBroadcast is NOT rescanned).
+    mutateDuringRead = true;
+    // Clear cache via a fresh preview ID so hasUnreadAfter runs again on chOwnPreview.
+    const cutInput2 = {
+      ...cutInput,
+      rows: activityRows([
+        {
+          kind: "channel",
+          id: chOwnPreview,
+          channelId: chOwnPreview,
+          preview: {
+            id: "d".repeat(64),
+            pubkey: viewer.pubkey,
+            createdAt: 310,
+          },
+        },
+        {
+          kind: "channel",
+          id: chUnseenBroadcast,
+          channelId: chUnseenBroadcast,
+          preview: {
+            id: unseenBroadcast.id,
+            pubkey: peer.pubkey,
+            createdAt: unseenBroadcast.created_at,
+          },
+        },
+        {
+          kind: "thread",
+          id: tRoot.id,
+          channelId: chUnseenBroadcast,
+          rootId: tRoot.id,
+          preview: {
+            id: newerThreadReply.id,
+            pubkey: peer.pubkey,
+            createdAt: newerThreadReply.created_at,
+          },
+        },
+      ]),
+    };
+    expect(await cutUnread.planCarryover(cutInput2)).toEqual({
+      kind: "ready",
+      targets: [],
+    });
+
+    // Third pass (Codex r4952887907): cut-off channel whose ordinary preview
+    // is covered by `seen:<ch>` still scans history after channel frontier and
+    // carries an older unretained mention.
+    const ordinaryAt300 = message(peer, chUnseenBroadcast, "plain 300", 300);
+    const olderMentionAt150 = message(peer, chUnseenBroadcast, "ping", 150, [
+      ["p", viewer.pubkey],
+    ]);
+    cutUnread.accept([ordinaryAt300]);
+    await cutReads.read(`seen:${chUnseenBroadcast}`, 300, () => true);
+    // Point history scan of chUnseenBroadcast to return olderMentionAt150.
+    seenCutMention = olderMentionAt150;
+    const cutInput3 = {
+      channels: [{ id: chUnseenBroadcast, dm: false }],
+      rows: activityRows([
+        {
+          kind: "channel",
+          id: chUnseenBroadcast,
+          channelId: chUnseenBroadcast,
+          preview: {
+            id: ordinaryAt300.id,
+            pubkey: peer.pubkey,
+            createdAt: ordinaryAt300.created_at,
+          },
+        },
+      ]),
+      muted: new Set<string>(),
+    };
+    expect(await cutUnread.planCarryover(cutInput3)).toEqual({
+      kind: "ready",
+      targets: [{ channelId: chUnseenBroadcast }],
+    });
+
+    // Fourth pass: on a cut-off channel, an unloaded thread listed by the relay
+    // is never fetched or carried (even when the channel has a read mark),
+    // while a loaded unread thread and an explicit whole-thread manual mark
+    // still carry.
+    const unloadedRoot = message(viewer, chUnseenBroadcast, "old root", 105);
+    const unloadedReply = message(peer, chUnseenBroadcast, "old reply", 150, [
+      ["e", unloadedRoot.id, "", "root"],
+      ["e", unloadedRoot.id, "", "reply"],
+    ]);
+    const manualRoot = message(
+      viewer,
+      chUnseenBroadcast,
+      "manual old root",
+      90,
+    );
+    const loadedRoot = message(viewer, chUnseenBroadcast, "loaded root", 310);
+    const loadedReply = message(peer, chUnseenBroadcast, "loaded reply", 320, [
+      ["e", loadedRoot.id, "", "root"],
+      ["e", loadedRoot.id, "", "reply"],
+    ]);
+    cutUnread.accept([manualRoot, loadedRoot, loadedReply]);
+    await cutUnread.capability.markUnreadLocal({
+      kind: "thread",
+      channelId: chUnseenBroadcast,
+      rootId: manualRoot.id,
+    });
+    fetchedIds.length = 0;
+    const cutPlan4 = await cutUnread.planCarryover({
+      channels: [{ id: chUnseenBroadcast, dm: false }],
+      rows: activityRows([
+        {
+          kind: "channel",
+          id: chUnseenBroadcast,
+          channelId: chUnseenBroadcast,
+          preview: {
+            id: ordinaryAt300.id,
+            pubkey: peer.pubkey,
+            createdAt: ordinaryAt300.created_at,
+          },
+        },
+        {
+          kind: "thread",
+          id: unloadedRoot.id,
+          channelId: chUnseenBroadcast,
+          rootId: unloadedRoot.id,
+          preview: {
+            id: unloadedReply.id,
+            pubkey: peer.pubkey,
+            createdAt: unloadedReply.created_at,
+          },
+        },
+        {
+          kind: "thread",
+          id: loadedRoot.id,
+          channelId: chUnseenBroadcast,
+          rootId: loadedRoot.id,
+          preview: {
+            id: loadedReply.id,
+            pubkey: peer.pubkey,
+            createdAt: loadedReply.created_at,
+          },
+        },
+      ]),
+      muted: new Set<string>(),
+    });
+    expect(cutPlan4.kind).toBe("ready");
+    if (cutPlan4.kind === "ready") {
+      expect(cutPlan4.targets).toContainEqual({
+        channelId: chUnseenBroadcast,
+        rootId: loadedRoot.id,
+      });
+      expect(cutPlan4.targets).not.toContainEqual({
+        channelId: chUnseenBroadcast,
+        rootId: manualRoot.id,
+      });
+      expect(cutPlan4.targets).not.toContainEqual({
+        channelId: chUnseenBroadcast,
+        rootId: unloadedRoot.id,
+      });
+      expect(cutPlan4.manualThreads).toEqual([
+        { channelId: chUnseenBroadcast, rootId: manualRoot.id },
+      ]);
+    }
+    expect(fetchedIds).not.toContain(unloadedRoot.id);
+    expect(fetchedIds).not.toContain(unloadedReply.id);
+  } finally {
+    cutUnread.dispose();
+  }
 });

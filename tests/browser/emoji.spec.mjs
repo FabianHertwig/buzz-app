@@ -15,6 +15,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     await page.route("**/emoji-media/**", async (route) => {
       if (
         route.request().url().includes("original.png") &&
+        route.request().resourceType() === "image" &&
         ++historicRequests === 1
       ) {
         await historicFailure;
@@ -1126,4 +1127,36 @@ test("a tone chosen at the first toned pick inserts even when it cannot be saved
   await expect(toneMenu).toHaveCount(0);
   await expect(draft).toContainText("👍🏽");
   expect(errors.unexplained()).toEqual([]);
+});
+
+test("a tall draft in a short window leaves the composer picker room to browse", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1100, height: 700 });
+  await page.goto(`/tests/fixtures/emoji.html`);
+  const draft = page.getByRole("textbox", { name: /Message #general/ });
+  await draft.click();
+  for (let line = 0; line < 30; line++) {
+    await page.keyboard.type(`line ${line}`);
+    await page.keyboard.press("Shift+Enter");
+  }
+  await page
+    .getByRole("button", { name: "Emoji and GIFS", exact: true })
+    .click();
+  // Above a draft this tall the picker overlaps it rather than shrinking to a
+  // row: the second Smileys & People row is reachable without scrolling.
+  const halo = page.locator(
+    'em-emoji-picker .category button[aria-label="😇"]',
+  );
+  await expect(halo).toBeVisible();
+  expect(
+    await halo.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return el.contains(
+        el
+          .getRootNode()
+          .elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
+      );
+    }),
+  ).toBe(true);
 });

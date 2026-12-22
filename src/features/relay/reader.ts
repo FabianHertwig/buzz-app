@@ -6,7 +6,7 @@ import { createRelayProfiler, type RelayProfiler } from "./profiling";
 import type { ReadFilter, RelayEvent } from "./events";
 import type { ReadTransport } from "./transport";
 import { listByteSize } from "./budget";
-import { ReadError } from "./errors";
+import { ReadError, RelayReadTooLarge } from "./errors";
 import type { AgentLibrary } from "../agents/library";
 import { freezeArray } from "../../shared/freeze-array.ts";
 
@@ -61,6 +61,7 @@ type Job = {
   timer: ReturnType<typeof setTimeout>;
   deadlineMs: number;
   running: boolean;
+  windowStarted?: number;
   snapshot: boolean;
   library: boolean;
   /** Set for a name-only profile search; `filters` then hold the equivalent
@@ -71,6 +72,7 @@ const cancelled = () => new DOMException("Relay read cancelled", "AbortError");
 
 /** The most serialized events one read may return. */
 export const RELAY_READ_BYTES = 8 * 1024 * 1024;
+export const RELAY_READ_TIMEOUT_MS = 10_000;
 /** For reads whose result can approach RELAY_READ_BYTES: the native
  * transport's per-request ceiling (src-tauri/src/relay.rs). Ten seconds needs
  * about 800 KB/s for such a result, so a slow relay link would fail the read
@@ -94,7 +96,7 @@ const isCount = (count: number) => Number.isInteger(count) && count >= 1;
 export function createRelayReader(
   transport: ReadTransport | null,
   {
-    timeoutMs = 10_000,
+    timeoutMs = RELAY_READ_TIMEOUT_MS,
     queueMs = READ_QUEUE_MS,
     backgroundReads = BACKGROUND_READS,
     maxPending = 128,
@@ -113,6 +115,7 @@ export function createRelayReader(
   )
     throw new Error("Invalid relay read budget");
   let sequence = 0;
+  let windowLatencyMs: number | undefined;
   const jobs = new Map<string, Job>();
   let closed = false;
   let recovering = false;
@@ -162,6 +165,15 @@ export function createRelayReader(
   }
   function finish(job: Job, events?: ReadValue, error?: unknown) {
     if (jobs.get(job.key) !== job) return;
+    // A hover and a click can share a single window read. Sample it once,
+    // weighting the latest response as much as all previous ones together.
+    if (events && job.windowStarted !== undefined) {
+      const elapsed = performance.now() - job.windowStarted;
+      windowLatencyMs =
+        windowLatencyMs === undefined
+          ? elapsed
+          : (windowLatencyMs + elapsed) / 2;
+    }
     job.queued(error ? "error" : "ok");
     job.fetched?.(error ? "error" : "ok");
     jobs.delete(job.key);
@@ -196,6 +208,14 @@ export function createRelayReader(
       job.timer = setTimeout(() => timedOut(job), job.deadlineMs);
       job.queued();
       job.fetched = profiling.start("read.fetch", job.id);
+      // Measure history pages at dispatch, excluding queueing, retry backoff
+      // and the separate auxiliary reads that enrich already-shown rows.
+      if (
+        job.filters.some(
+          (filter) => filter.top_level && filter.include_summaries,
+        )
+      )
+        job.windowStarted = performance.now();
       // Catch synchronous adapter failures as well as rejected promises.
       try {
         if (job.library) {
@@ -236,10 +256,7 @@ export function createRelayReader(
         void query
           .then(async (events) => {
             if (listByteSize(events) > RELAY_READ_BYTES)
-              throw new ReadError(
-                "invalid-response",
-                "Relay response exceeds the read budget",
-              );
+              throw new RelayReadTooLarge();
             await verifyThreadWindows(
               job.filters,
               events,
@@ -440,6 +457,7 @@ export function createRelayReader(
   });
   return {
     reader,
+    windowLatencyMs: () => windowLatencyMs,
     /** A send must check current access even when regular reads fill admission. */
     readMentionRoster: (
       filter: ReadFilter,

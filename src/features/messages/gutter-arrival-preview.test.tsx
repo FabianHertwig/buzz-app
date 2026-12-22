@@ -19,6 +19,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
 import { SubtaskIcon } from "../../shared/design-system/icons";
@@ -26,10 +27,14 @@ import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 import type {
   ConversationExtensions,
   GutterMark,
+  MessageRenderer,
+  MinimizationPolicy,
+  ContributionReader,
 } from "../conversation/contracts";
 import type { ChannelMessage, ChannelWindow } from "../relay/contracts";
 import { createRelaySession } from "../relay/session";
 import { ChannelTimeline } from "./ChannelTimeline";
+import { ComposerSheet } from "./ComposerSheet";
 import {
   ARRIVAL_HOLD_BOUNDED_MS,
   ARRIVAL_HOLD_FULL_MS,
@@ -42,9 +47,11 @@ vi.mock("virtua", () => ({
     {
       children,
       data = [],
+      keepMounted = [],
     }: {
       children: ReactNode | ((row: unknown, index: number) => ReactNode);
       data?: readonly unknown[];
+      keepMounted?: readonly number[];
     },
     ref,
   ) {
@@ -62,9 +69,11 @@ vi.mock("virtua", () => ({
       <ol>
         {Children.toArray(
           typeof children === "function" ? data.map(children) : children,
-        ).map((child) => (
-          <li key={(child as ReactElement).key}>{child}</li>
-        ))}
+        ).map((child, index) =>
+          index < firstVisible && !keepMounted.includes(index) ? null : (
+            <li key={(child as ReactElement).key}>{child}</li>
+          ),
+        )}
       </ol>
     );
   }),
@@ -73,11 +82,13 @@ vi.mock("virtua", () => ({
 stubAvatarBrowserApis();
 
 const owners: { dispose(): void }[] = [];
+let firstVisible = 0;
 let reducedMotion = false;
 let originalShowPopover: typeof HTMLElement.prototype.showPopover;
 let originalHidePopover: typeof HTMLElement.prototype.hidePopover;
 
 beforeEach(() => {
+  firstVisible = 0;
   reducedMotion = false;
   vi.useFakeTimers();
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
@@ -178,13 +189,19 @@ function makeWindow(
 function HarnessView({
   session,
   rows,
+  revealMessageId,
   winOverrides,
+  additions,
+  startsThreads,
   withTaskMark,
   onMarkActivated,
 }: {
   session: ReturnType<typeof createRelaySession>["session"];
   rows: readonly ChannelMessage[];
+  revealMessageId?: string | undefined;
   winOverrides?: Partial<ChannelWindow> | undefined;
+  additions?: Partial<ConversationExtensions> | undefined;
+  startsThreads?: boolean;
   withTaskMark?: boolean | undefined;
   onMarkActivated?: ((message: ChannelMessage) => void) | undefined;
 }) {
@@ -217,17 +234,20 @@ function HarnessView({
       inline: empty,
       tools: empty,
       gutterMarks: { snapshot: () => entries, subscribe: () => () => {} },
+      ...additions,
     };
-  }, [withTaskMark, onMarkActivated]);
+  }, [withTaskMark, onMarkActivated, additions]);
 
   return (
     <>
       {opened && <output aria-label="Opened destination">{opened}</output>}
       <ChannelTimeline
         transient
+        revealMessageId={revealMessageId}
         channelId={CHANNEL}
         scope={SCOPE}
-        viewer={VIEWER}
+        viewer={session.viewer || VIEWER}
+        startsThreads={startsThreads ?? true}
         queries={session}
         window={makeWindow(rows, winOverrides)}
         extensions={extensions}
@@ -244,20 +264,43 @@ function HarnessView({
 
 function createHarness(options?: {
   initialRows?: ChannelMessage[];
+  revealMessageId?: string;
   gutterMode?: boolean;
+  viewer?: string;
+  sourceChat?: boolean;
+  startsThreads?: boolean;
+  additions?: Partial<ConversationExtensions>;
   withTaskMark?: boolean;
   onMarkActivated?: (message: ChannelMessage) => void;
 }) {
   const owner = createRelaySession({
-    viewer: VIEWER,
+    viewer: options?.viewer ?? VIEWER,
     relayAuthor: "relay-pubkey",
     query: async () => [],
     media: (url) =>
       `https://media.example.org/thumb?src=${encodeURIComponent(url)}`,
   });
+  let session = owner.session;
+  if (options?.sourceChat) {
+    const list = {
+      ...owner.session.channels.list(),
+      status: "ready" as const,
+      channels: [
+        { id: "source", name: "outdoors", channelType: "stream" as const },
+      ],
+    };
+    session = {
+      ...session,
+      channels: { ...session.channels, list: () => list },
+    };
+  }
   owners.push(owner);
-  if (options?.gutterMode !== false) {
-    setThreadTitlePresentation(SCOPE, CHANNEL, "gutter");
+  if (options?.gutterMode !== undefined) {
+    setThreadTitlePresentation(
+      SCOPE,
+      CHANNEL,
+      options.gutterMode ? "gutter" : "rows",
+    );
   }
   const initialRows = options?.initialRows ?? [
     makeMessage("seed-1", { createdAt: 1792152000, content: "Earlier chat" }),
@@ -272,9 +315,12 @@ function createHarness(options?: {
     winOverrides?: Partial<ChannelWindow>,
   ) => (
     <HarnessView
-      session={owner.session}
+      session={session}
       rows={rows}
+      revealMessageId={options?.revealMessageId}
       winOverrides={winOverrides}
+      additions={options?.additions}
+      startsThreads={options?.startsThreads ?? true}
       withTaskMark={options?.withTaskMark}
       onMarkActivated={options?.onMarkActivated}
     />
@@ -291,6 +337,440 @@ function createHarness(options?: {
     initialRows,
   };
 }
+
+function contribution<T extends { id: string }>(
+  value: T,
+): ContributionReader<T> {
+  const entries = [
+    {
+      ...value,
+      key: `example/${value.id}`,
+      pluginId: "example",
+      revision: "one",
+    },
+  ];
+  return { snapshot: () => entries, subscribe: () => () => {} };
+}
+
+const update = makeMessage("update", {
+  createdAt: 1792152020,
+  content: "Plain text\nAdditional information",
+  messageData: "sample",
+  threadTitle: true,
+});
+const renderer: MessageRenderer = {
+  id: "weather",
+  title: "Weather",
+  matches: (message) => message.messageData === "sample",
+  component: () => <div>Detailed forecast</div>,
+  minimized: {
+    title: () => "Rain tomorrow",
+    badge: ({ message }) => <span>{message.id} badge</span>,
+  },
+};
+
+it("shows a renderer's badge and title on arrival and opens its full card from the gutter preview", async () => {
+  const h = createHarness({
+    sourceChat: true,
+    additions: { messages: contribution(renderer) },
+    initialRows: [
+      makeMessage("seed", {
+        messageData: "sample",
+        createdAt: update.createdAt - 1,
+      }),
+    ],
+    gutterMode: true,
+  });
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  h.update([
+    ...h.initialRows,
+    {
+      ...update,
+      authorId: VIEWER,
+      mentions: [PEER],
+      relayedFrom: {
+        agent: "agent-nova",
+        verified: true,
+        notice: "Relayed for Nova",
+        channelId: "source",
+      },
+    },
+  ]);
+  const mark = screen.getByRole("button", {
+    name: /Rain tomorrow/,
+    expanded: false,
+  });
+  expect(within(mark).getByText("update badge")).toBeVisible();
+  const arrival = screen.getByRole("group", { name: /New message from/ });
+  expect(within(arrival).getByText("Rain tomorrow")).toBeVisible();
+  expect(within(arrival).getByText("update badge")).toBeVisible();
+  expect(screen.queryByText(/Additional information/)).toBeNull();
+  act(() => vi.advanceTimersByTime(5000));
+  vi.useRealTimers();
+  await userEvent.setup().hover(mark);
+  const preview = await screen.findByRole("button", {
+    name: /Show message: agent-nova from #outdoors: Rain tomorrow/,
+  });
+  expect(within(preview).getByText("update badge")).toBeVisible();
+  fireEvent.click(preview);
+  const line = screen.getByRole("button", {
+    name: /Weather by .*Rain tomorrow/,
+  });
+  expect(line).toHaveFocus();
+  expect(screen.getByRole("link", { name: /outdoors/ })).toBeVisible();
+  expect(screen.getByText(/Sent as you · to peer/)).toBeVisible();
+  expect(screen.getAllByText("Detailed forecast")).toHaveLength(2);
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+});
+
+it("opens a multiline renderer inline without threads and refreshes its title and eligibility", () => {
+  let title = "Rain tomorrow";
+  let refresh = () => {};
+  let handled = true;
+  createHarness({
+    initialRows: [{ ...update, edited: true }],
+    startsThreads: false,
+    gutterMode: false,
+    additions: {
+      messages: contribution<MessageRenderer>({
+        ...renderer,
+        minimized: {
+          ...renderer.minimized,
+          eligible: (_, { layout }) => layout === "timeline" && !!title,
+          title: () => title,
+          open: () => handled,
+          subscribe: (listener) => {
+            refresh = listener;
+            return () => {};
+          },
+        },
+      }),
+    },
+  });
+  expect(screen.getByText("update badge")).toBeVisible();
+  const line = screen.getByRole("button", { name: /Rain tomorrow/ });
+  expect(line).toHaveAccessibleName(/Rain tomorrow \(edited\)/);
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+  handled = false;
+  fireEvent.click(line);
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+  title = "Clear skies";
+  act(refresh);
+  expect(line).toHaveAccessibleName(/Clear skies/);
+  title = "";
+  act(refresh);
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  expect(line).not.toBeInTheDocument();
+});
+
+it.each(["rows", "gutter"] as const)(
+  "keeps a viewer's messages and response controls visible until a policy clears in %s",
+  (mode) => {
+    let active = true;
+    const listeners = new Set<() => void>();
+    const additions: Partial<ConversationExtensions> = {
+      messages: contribution(renderer),
+      accessories: contribution({
+        id: "reply",
+        title: "Reply",
+        placement: "response" as const,
+        component: () => <button type="button">Respond</button>,
+      }),
+      minimizationPolicies: contribution<MinimizationPolicy>({
+        id: "highlight",
+        keepExpanded: ({ viewer }) => active && viewer === VIEWER,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+      }),
+    };
+    const options = {
+      additions,
+      gutterMode: mode === "gutter",
+      initialRows: [
+        makeMessage("previous", {
+          audience: "agents",
+          createdAt: update.createdAt - 1,
+        }),
+        mode === "rows"
+          ? {
+              ...update,
+              relayedFrom: {
+                agent: "agent-nova",
+                verified: true as const,
+                notice: "Relayed for Nova",
+              },
+            }
+          : { ...update, audience: "agents" as const },
+        makeMessage("plain", {
+          content: "Plain title",
+          threadTitle: true,
+          createdAt: update.createdAt + 1,
+        }),
+      ],
+    };
+    const minimized = () => {
+      expect(screen.queryByText("Detailed forecast")).toBeNull();
+      expect(
+        screen.getByRole("button", {
+          name:
+            mode === "gutter"
+              ? "2 updates"
+              : /Weather by agent-nova: Rain tomorrow/,
+          expanded: false,
+        }),
+      ).toBeVisible();
+      if (mode === "rows")
+        expect(
+          screen.getByRole("button", { name: /Thread by .*Plain title/ }),
+        ).toBeVisible();
+    };
+    const other = createHarness({ ...options, viewer: PEER_TWO });
+    minimized();
+    other.view.unmount();
+    const current = createHarness({ ...options, revealMessageId: update.id });
+    expect(screen.getByText("Detailed forecast")).toBeVisible();
+    if (mode === "rows") {
+      // Policy-only expansion must survive eviction without pinning the card.
+      firstVisible = options.initialRows.length;
+      current.update([...options.initialRows]);
+      expect(screen.queryByText("Detailed forecast")).toBeNull();
+      firstVisible = 0;
+      current.update([...options.initialRows]);
+      expect(screen.getByText("Detailed forecast")).toBeVisible();
+    }
+    if (mode === "rows") expect(screen.getByText("agent-nova")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Respond" })).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: /Thread by .*Plain title/ }),
+    ).toBeNull();
+    active = false;
+    act(() => {
+      for (const listener of listeners) listener();
+    });
+    minimized();
+  },
+);
+
+it.each(["rows", "gutter"] as const)(
+  "opens a plain Solo title inline after the viewer responds in %s",
+  async (mode) => {
+    let pending = true;
+    let refresh = () => {};
+    const message = makeMessage("b".repeat(64), {
+      reactions: [{ content: "👍", events: [{ id: "r1", authorId: PEER }] }],
+      ...(mode === "rows" && {
+        audience: "agents",
+        relayedFrom: {
+          agent: "agent-iris",
+          verified: true,
+          notice: "Relayed for Iris",
+        },
+      }),
+      threadTitle: true,
+      content: "Saturday picnic",
+    });
+    const h = createHarness({
+      startsThreads: false,
+      gutterMode: mode === "gutter",
+      initialRows: [message],
+      additions: {
+        accessories: contribution({
+          id: "invitation",
+          title: "Invitation",
+          placement: "response" as const,
+          component: () =>
+            pending ? (
+              <button
+                type="button"
+                onClick={() => {
+                  pending = false;
+                  refresh();
+                }}
+              >
+                Accept
+              </button>
+            ) : (
+              <span>Accepted</span>
+            ),
+        }),
+        minimizationPolicies: contribution<MinimizationPolicy>({
+          id: "pending",
+          keepExpanded: ({ viewer }) => viewer === VIEWER && pending,
+          subscribe(listener) {
+            refresh = listener;
+            return () => {};
+          },
+        }),
+      },
+    });
+    if (mode === "rows") expect(screen.getByText("agent-iris")).toBeVisible();
+    const accept = screen.getByRole("button", { name: "Accept" });
+    act(() => accept.focus());
+    fireEvent.click(accept);
+    expect(
+      screen.getByRole("button", { name: /Saturday picnic/ }),
+    ).toHaveFocus();
+    vi.useRealTimers();
+    if (mode === "gutter") {
+      expect(screen.queryByText("Accepted")).toBeNull();
+      expect(screen.queryByText("👍")).toBeNull();
+      await userEvent
+        .setup()
+        .hover(screen.getByRole("button", { name: /Saturday picnic/ }));
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: /Show message: .*Saturday picnic/,
+        }),
+      );
+    }
+    const line = screen.getByRole("button", {
+      name: /Message by .*Saturday picnic/,
+    });
+    if (mode === "rows") {
+      expect(line).toHaveAccessibleName(/agent-iris/);
+      expect(screen.getByText("Accepted")).toBeVisible();
+      expect(screen.getByText("👍")).toBeVisible();
+      fireEvent.click(line);
+    }
+    expect(line).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Accepted")).toBeVisible();
+    expect(screen.getByText("👍")).toBeVisible();
+    expect(screen.getAllByText("Saturday picnic")).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: /^(Reply|View thread)/ }),
+    ).toBeNull();
+    fireEvent.click(line);
+    expect(line).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Accepted")).toBeVisible();
+    expect(screen.getByText("👍")).toBeVisible();
+    expect(
+      screen.queryByRole("status", { name: "Opened destination" }),
+    ).toBeNull();
+    h.update([{ ...message, replyCount: 1 }]);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Thread by .*Saturday picnic/ }),
+    );
+    expect(
+      screen.getByRole("status", { name: "Opened destination" }),
+    ).toHaveTextContent("Opened thread");
+  },
+);
+
+it("lets a matching mark handle a plain Solo title and falls back inline on error", () => {
+  let claimed = true;
+  const destination = render(<output />);
+  const note = makeMessage("note", {
+    content: "Weekly notes",
+    threadTitle: true,
+    createdAt: update.createdAt,
+  });
+  const h = createHarness({
+    startsThreads: false,
+    gutterMode: true,
+    initialRows: [makeMessage("seed")],
+    additions: {
+      gutterMarks: contribution<GutterMark>({
+        id: "notes",
+        title: "Notes",
+        matches: () => true,
+        badge: () => <span>Bookmark</span>,
+        open(message) {
+          if (!claimed) throw new Error("Unavailable");
+          destination.rerender(<output>Reading {message.content}</output>);
+          return true;
+        },
+      }),
+    },
+  });
+  h.update([...h.initialRows, note]);
+  const arrival = screen.getByRole("group", { name: /New message from/ });
+  fireEvent.click(
+    within(arrival).getByRole("button", { name: /Notes: .*Weekly notes/ }),
+  );
+  expect(screen.getByText("Reading Weekly notes")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Notes by/ })).toBeNull();
+  act(() => setThreadTitlePresentation(SCOPE, CHANNEL, "rows"));
+  const line = screen.getByRole("button", { name: /Notes by .*Weekly notes/ });
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+  claimed = false;
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getAllByText("Weekly notes")).toHaveLength(2);
+});
+
+it("leaves an ineligible card full size and falls back through a failed title, badge and policy", () => {
+  const fail = (): never => {
+    throw new Error("Unavailable");
+  };
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  createHarness({
+    initialRows: [
+      {
+        ...update,
+        content: `Relayed for Nova\n\n${update.content}`,
+        relayedFrom: {
+          agent: "agent-nova",
+          verified: true,
+          notice: "Relayed for Nova",
+        },
+      },
+      { ...update, id: "other" },
+      {
+        ...update,
+        id: "file",
+        content: "",
+        attachments: [
+          {
+            kind: "file",
+            name: "notes.txt",
+            url: "https://example.org/notes.txt",
+          },
+        ],
+      },
+    ],
+    gutterMode: false,
+    additions: {
+      messages: contribution<MessageRenderer>({
+        ...renderer,
+        minimized: {
+          eligible: (message) => message.id !== "other" || fail(),
+          title: fail,
+          badge: fail,
+        },
+      }),
+      gutterMarks: contribution<GutterMark>({
+        id: "flag",
+        title: "Flag",
+        matches: () => true,
+        badge: ({ message }) => <span>Flag {message?.id}</span>,
+      }),
+      minimizationPolicies: contribution<MinimizationPolicy>({
+        id: "pinned",
+        keepExpanded: fail,
+        subscribe: () => () => {},
+      }),
+    },
+  });
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  expect(
+    screen.getByRole("button", {
+      name: /agent-nova: Plain text Additional information/,
+    }),
+  ).toBeVisible();
+  expect(screen.getByText("Flag update")).toBeVisible();
+  expect(screen.getByText("notes.txt")).toBeVisible();
+  expect(screen.queryByText("Flag file")).toBeNull();
+});
 
 it("classifies short single-line titles as full and longer, multi-line, or attachment titles as bounded previews", () => {
   const short = describeArrivalPreview(
@@ -725,7 +1205,7 @@ it("silently pauses on hover or mid-exit with zero extra UI, resumes with floor,
   expect(mark).toHaveAttribute("aria-expanded", "true");
 });
 
-it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams, and respects unfocused windows and reduced motion", () => {
+it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams, and respects document visibility and reduced motion", () => {
   const h = createHarness();
 
   // 3 consecutive arrivals on the same seam coalesce into one callout with newest 2 + "+1 earlier".
@@ -835,20 +1315,21 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     within(activeAfterNewSeam[0] as HTMLElement).getByText("Fresh seam below"),
   ).toBeVisible();
 
-  // Dismiss via focused Escape, then verify unfocused window settles silently without replaying on focus return.
-  const activeItem = within(
-    requireElement<HTMLElement>('[data-gutter-arrival="active"]'),
-  ).getByRole("button");
-  activeItem.focus();
-  fireEvent.keyDown(activeItem, { key: "Escape" });
+  // A window switch leaves activeElement on the mark. The preview should
+  // keep counting down and the next arrival should still appear.
+  const mark = requireElement<HTMLButtonElement>(
+    '[data-preview-message-id="newer-seam"]',
+  );
+  mark.focus();
+  expect(mark).toHaveFocus();
   vi.spyOn(document, "hasFocus").mockReturnValue(false);
   fireEvent(window, new Event("blur"));
-  const whileBlurred = makeMessage("blurred-arrival", {
-    createdAt: 1792152040,
-    content: "Arrived while unfocused",
-    threadTitle: true,
+  expect(activeAfterNewSeam[0]).toBeVisible();
+  act(() => {
+    vi.advanceTimersByTime(5000);
   });
-  h.update([
+  expect(activeAfterNewSeam[0]).not.toBeInTheDocument();
+  const rows = [
     ...h.initialRows,
     b1,
     b2,
@@ -857,14 +1338,56 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     b4,
     dividerChat,
     newerSeam,
-    whileBlurred,
-  ]);
-  expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
-  act(() => {
-    vi.advanceTimersByTime(2000);
+    makeMessage("blurred-arrival", {
+      createdAt: 1792152040,
+      content: "Arrived while unfocused",
+      threadTitle: true,
+    }),
+  ];
+  h.update(rows);
+  const blurredItem = screen.getByRole("button", {
+    name: /Open thread: Arrived while unfocused/,
   });
+  expect(blurredItem).toBeVisible();
+  act(() => {
+    vi.advanceTimersByTime(5000);
+  });
+  expect(blurredItem).not.toBeInTheDocument();
+
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
   fireEvent(window, new Event("focus"));
+  const visibleRows = [
+    ...rows,
+    makeMessage("visible-arrival", {
+      createdAt: 1792152045,
+      content: "Visible arrival",
+      threadTitle: true,
+    }),
+  ];
+  h.update(visibleRows);
+  const item = screen.getByRole("button", {
+    name: /Open thread: Visible arrival/,
+  });
+  item.focus();
+  expect(item).toHaveFocus();
+
+  // Hiding the document unmounts the focused card directly. The mark must
+  // receive focus before closing the native popover can reset it.
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  visibility.mockReturnValue("hidden");
+  fireEvent(document, new Event("visibilitychange"));
+  expect(item).not.toBeInTheDocument();
+  expect(mark).toHaveFocus();
+  h.update([
+    ...visibleRows,
+    makeMessage("hidden-arrival", {
+      createdAt: 1792152050,
+      threadTitle: true,
+    }),
+  ]);
+  expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
+  visibility.mockReturnValue("visible");
+  fireEvent(document, new Event("visibilitychange"));
   expect(document.querySelector('[data-gutter-arrival="active"]')).toBeNull();
 
   // Reduced motion omits the SVG rim sweep while still showing and auto-fading the callout.
@@ -880,6 +1403,65 @@ it("coalesces bursts to newest 2 items + earlier footer, supersedes older seams,
     '[data-gutter-arrival="active"]',
   );
   expect(rmCallout.querySelector("[data-gutter-arrival-rim]")).toBeNull();
+});
+
+it("keeps previews beside a sibling sheet but dismisses them under a local scrim or a modal", async () => {
+  const h = createHarness();
+  const pane = h.view.container;
+  pane.setAttribute("data-overlay-boundary", "");
+  const sibling = render(<div />).container;
+  sibling.setAttribute("data-overlay-boundary", "");
+  const dock = sibling.appendChild(document.createElement("div"));
+  const composer = dock.appendChild(document.createElement("div"));
+  const sheet = (scrollBehind = false) => (
+    <ComposerSheet
+      open
+      onOpenChange={() => {}}
+      host={{ dock, composer }}
+      title="Details"
+      scrollBehind={scrollBehind}
+    >
+      Message details
+    </ComposerSheet>
+  );
+  const rows = [...h.initialRows];
+  const arrive = () => {
+    rows.push(
+      makeMessage(`arrival-${rows.length}`, {
+        threadTitle: true,
+        createdAt: 1792152020 + rows.length,
+      }),
+    );
+    h.update([...rows]);
+  };
+  const card = () => document.querySelector('[data-gutter-arrival="active"]');
+  arrive();
+  const reader = render(sheet());
+  expect(screen.getByRole("dialog")).toBeVisible();
+  expect(card()).toBeVisible();
+  arrive();
+  expect(
+    within(
+      requireElement<HTMLElement>('[data-gutter-arrival="active"]'),
+    ).getAllByRole("button"),
+  ).toHaveLength(2);
+
+  await act(async () => {
+    pane.append(dock);
+  });
+  expect(card()).toBeNull();
+  arrive();
+  expect(card()).toBeNull();
+
+  reader.rerender(sheet(true));
+  arrive();
+  expect(card()).toBeVisible();
+  await act(async () => {
+    render(<div role="dialog" aria-modal="true" aria-label="Media viewer" />);
+  });
+  expect(card()).toBeNull();
+  arrive();
+  expect(card()).toBeNull();
 });
 
 it("baselines after refresh and presentation enablement and dismisses when pane is concealed", async () => {
@@ -939,17 +1521,21 @@ it("baselines after refresh and presentation enablement and dismisses when pane 
     content: "Live title after returning to tab",
     threadTitle: true,
   });
-  h.update([
+  const revealedRows = [
     ...h.initialRows,
     refreshed,
     liveAfterRefresh,
     whileConcealed,
     afterReveal,
-  ]);
+  ];
+  h.update(revealedRows);
   const callout = requireElement<HTMLElement>('[data-gutter-arrival="active"]');
   expect(
     within(callout).getByText("Live title after returning to tab"),
   ).toBeVisible();
+
+  h.update(revealedRows, { hasNewer: true });
+  expect(callout).not.toBeInTheDocument();
 
   // 3. Disabled presentation skips tracking and establishes a clean baseline when enabled.
   cleanup();
@@ -1235,4 +1821,403 @@ it("scopes Tab handoff to each timeline's own callout and preserves focused card
       name: /^Open thread: Pane B live arrival by /,
     }),
   );
+});
+
+it("coalesces a mixed viewer-title and verified-relay arrival onto the unified Bubbles mark and reveals the relay inline on click", () => {
+  setThreadTitlePresentation(SCOPE, CHANNEL, "gutter");
+  const owner = createRelaySession(null);
+  owners.push(owner);
+  const seed = [
+    makeMessage("mixed-seed", {
+      createdAt: 1792152000,
+      content: "Deployment status thread",
+    }),
+  ];
+  const view = render(<HarnessView session={owner.session} rows={seed} />);
+  // 1. Viewer-authored title arrives first.
+  const viewerTitle = makeMessage("mixed-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Release checklist",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView session={owner.session} rows={[...seed, viewerTitle]} />,
+  );
+  const singleCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(
+    within(singleCallout).getByRole("button", {
+      name: /^Open thread: Release checklist by /,
+    }),
+  ).toBeVisible();
+  // 2. A verified agent relay signed by the viewer joins the same run, shifting
+  //    the run onto the unified left mark and coalescing both arrivals together.
+  const relayRow = makeMessage("mixed-relay", {
+    authorId: VIEWER,
+    createdAt: 1792152012,
+    content: "Relayed for Nova\n\nStaging checks green\nAll 42 suites passed.",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...seed, viewerTitle, relayRow]}
+    />,
+  );
+  const burstCallout = screen.getByRole("group", { name: "2 new messages" });
+  expect(
+    within(burstCallout).getByRole("button", {
+      name: /^Open thread: Release checklist by /,
+    }),
+  ).toBeVisible();
+  const relayButton = within(burstCallout).getByRole("button", {
+    name: /^Show message: .*: Staging checks green$/,
+  });
+  expect(relayButton).toBeVisible();
+  expect(within(burstCallout).queryByText("Relayed for Nova")).toBeNull();
+  // 3. Clicking the relay arrival item dismisses the callout and reveals the
+  //    relay body inline inside the expanded gutter tray.
+  fireEvent.click(relayButton);
+  expect(screen.queryByRole("group", { name: "2 new messages" })).toBeNull();
+  const tray = screen.getByRole("region", { name: "2 updates" });
+  expect(within(tray).getByText(/All 42 suites passed\./)).toBeVisible();
+  // 4. Close the tray, then deliver a new viewer-authored title into the now
+  //    mixed run: it still surfaces a live arrival callout on the unified mark.
+  fireEvent.click(screen.getByRole("button", { name: "2 updates" }));
+  const followUpTitle = makeMessage("mixed-viewer-followup", {
+    authorId: VIEWER,
+    createdAt: 1792152020,
+    content: "Production sign-off",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...seed, viewerTitle, relayRow, followUpTitle]}
+    />,
+  );
+  const followUpCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(
+    within(followUpCallout).getByRole("button", {
+      name: /^Open thread: Production sign-off by /,
+    }),
+  ).toBeVisible();
+});
+
+it("keeps keyboard focus across side changes when a verified relay joins an active viewer title, coalesces same-batch mixed arrivals, and keeps unverified relay notices intact", () => {
+  setThreadTitlePresentation(SCOPE, CHANNEL, "gutter");
+  const owner = createRelaySession(null);
+  owners.push(owner);
+  const seed = [
+    makeMessage("focus-seed", {
+      createdAt: 1792152000,
+      content: "Launch coordination",
+    }),
+  ];
+  const view = render(<HarnessView session={owner.session} rows={seed} />);
+  // 0. An unverified relayed title keeps its notice intact in the live arrival callout.
+  const unverifiedTitle = makeMessage("unverified-notice", {
+    authorId: PEER,
+    createdAt: 1792152005,
+    content: "Relayed for Nova\n\nUnverified title headline",
+    threadTitle: true,
+    threadTitleFromEdit: true,
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: false,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView session={owner.session} rows={[...seed, unverifiedTitle]} />,
+  );
+  const unverifiedCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(
+    within(unverifiedCallout).getByRole("button", {
+      name: /^Open thread: Relayed for Nova by /,
+    }),
+  ).toBeVisible();
+  expect(
+    within(unverifiedCallout).getByText("Unverified title headline"),
+  ).toBeVisible();
+  const focusSeparator = makeMessage("focus-separator", {
+    createdAt: 1792152008,
+    content: "Moving to release cut",
+  });
+  const baseRows = [...seed, unverifiedTitle, focusSeparator];
+  view.rerender(<HarnessView session={owner.session} rows={baseRows} />);
+  // 1. Viewer's title arrives, user focuses its mark and Tabs into the callout.
+  const viewerTitle = makeMessage("focus-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Cut release branch",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView session={owner.session} rows={[...baseRows, viewerTitle]} />,
+  );
+  const initialMark = screen.getByRole("button", {
+    name: /thread: Cut release branch$/,
+  });
+  initialMark.focus();
+  expect(initialMark).toHaveFocus();
+  fireEvent.keyDown(initialMark, { key: "Tab" });
+  const titleCalloutButton = within(
+    screen.getByRole("group", { name: /^New message from / }),
+  ).getByRole("button", {
+    name: /^Open thread: Cut release branch by /,
+  });
+  expect(titleCalloutButton).toHaveFocus();
+  // 2. A verified relay joins the run, shifting the run to the unified left
+  //    mark: keyboard focus remains on the callout item and Escape returns
+  //    focus to the surviving unified mark button.
+  const relayRow = makeMessage("focus-relay", {
+    authorId: VIEWER,
+    createdAt: 1792152012,
+    content: "Relayed for Nova\n\nArtifact build uploaded",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...baseRows, viewerTitle, relayRow]}
+    />,
+  );
+  const burstCallout = screen.getByRole("group", { name: "2 new messages" });
+  expect(
+    within(burstCallout).getByRole("button", {
+      name: /^Open thread: Cut release branch by /,
+    }),
+  ).toHaveFocus();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(screen.queryByRole("group", { name: "2 new messages" })).toBeNull();
+  const unifiedMark = screen.getByRole("button", { name: "2 updates" });
+  expect(unifiedMark).toHaveFocus();
+
+  // 3. Focusing the viewer mark directly, then having a verified relay join
+  //    transfers focus cleanly to the surviving unified mark button.
+  const divider = makeMessage("focus-divider", {
+    createdAt: 1792152020,
+    content: "Break run",
+  });
+  const secondViewerTitle = makeMessage("focus-viewer-2", {
+    authorId: VIEWER,
+    createdAt: 1792152030,
+    content: "Tag v1.2",
+    threadTitle: true,
+  });
+  const baseWithDivider = [...baseRows, viewerTitle, relayRow, divider];
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...baseWithDivider, secondViewerTitle]}
+    />,
+  );
+  const viewerMark = screen.getByRole("button", { name: /thread: Tag v1\.2$/ });
+  viewerMark.focus();
+  expect(viewerMark).toHaveFocus();
+  const secondRelay = makeMessage("focus-relay-2", {
+    authorId: VIEWER,
+    createdAt: 1792152032,
+    content: "Relayed for Nova\n\nChecksums published",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...baseWithDivider, secondViewerTitle, secondRelay]}
+    />,
+  );
+  const survivingMarks = screen.getAllByRole("button", { name: "2 updates" });
+  expect(survivingMarks.at(-1)).toHaveFocus();
+
+  // 4. Same-batch mixed arrival [relay, viewerTitle] ending in the viewer's
+  //    title shows both items together in the unified live callout.
+  const divider2 = makeMessage("batch-divider", {
+    createdAt: 1792152040,
+    content: "Next stage",
+  });
+  const beforeBatch = [
+    ...baseWithDivider,
+    secondViewerTitle,
+    secondRelay,
+    divider2,
+  ];
+  view.rerender(<HarnessView session={owner.session} rows={beforeBatch} />);
+  const batchRelay = makeMessage("batch-relay", {
+    authorId: VIEWER,
+    createdAt: 1792152050,
+    content: "Relayed for Nova\n\nCanary verified",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  const batchViewerTitle = makeMessage("batch-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152051,
+    content: "Promote canary",
+    threadTitle: true,
+  });
+  view.rerender(
+    <HarnessView
+      session={owner.session}
+      rows={[...beforeBatch, batchRelay, batchViewerTitle]}
+    />,
+  );
+  const batchCallout = screen.getByRole("group", { name: "2 new messages" });
+  expect(
+    within(batchCallout).getByRole("button", {
+      name: /^Show message: .*: Canary verified$/,
+    }),
+  ).toBeVisible();
+  expect(
+    within(batchCallout).getByRole("button", {
+      name: /^Open thread: Promote canary by /,
+    }),
+  ).toBeVisible();
+
+  // 5. Reverse split: an older peer title shares a unified left mark with a
+  //    live [viewerTitle, relay] arrival; when the relay receives a reply and
+  //    moves inline, the remaining run splits into left + right marks while
+  //    keeping the live callout open, focused on the viewer's title, and
+  //    returning Escape focus to the viewer's right mark.
+  const splitOwner = createRelaySession(null);
+  owners.push(splitOwner);
+  const splitSeed = [
+    makeMessage("split-peer-title", {
+      authorId: PEER,
+      createdAt: 1792152000,
+      content: "Earlier peer thread",
+      threadTitle: true,
+    }),
+  ];
+  view.unmount();
+  const splitView = render(
+    <HarnessView session={splitOwner.session} rows={splitSeed} />,
+  );
+  const splitViewerTitle = makeMessage("split-viewer-title", {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Hotfix checklist",
+    threadTitle: true,
+  });
+  const splitRelay = makeMessage("a".repeat(64), {
+    authorId: VIEWER,
+    createdAt: 1792152012,
+    content: "Relayed for Nova\n\nHotfix verified",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  splitView.rerender(
+    <HarnessView
+      session={splitOwner.session}
+      rows={[...splitSeed, splitViewerTitle, splitRelay]}
+    />,
+  );
+  const splitUnifiedMark = screen.getByRole("button", { name: "3 updates" });
+  splitUnifiedMark.focus();
+  fireEvent.keyDown(splitUnifiedMark, { key: "Tab" });
+  const splitViewerItem = within(
+    screen.getByRole("group", { name: "2 new messages" }),
+  ).getByRole("button", {
+    name: /^Open thread: Hotfix checklist by /,
+  });
+  expect(splitViewerItem).toHaveFocus();
+  // Relay gets its first reply and moves inline, splitting the run into two marks.
+  splitView.rerender(
+    <HarnessView
+      session={splitOwner.session}
+      rows={[...splitSeed, splitViewerTitle, { ...splitRelay, replyCount: 1 }]}
+    />,
+  );
+  const splitCallout = screen.getByRole("group", {
+    name: /^New message from /,
+  });
+  expect(splitCallout).toBeVisible();
+  expect(
+    within(splitCallout).getByRole("button", {
+      name: /^Open thread: Hotfix checklist by /,
+    }),
+  ).toHaveFocus();
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(
+    screen.queryByRole("group", { name: /^New message from / }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: /thread: Hotfix checklist$/ }),
+  ).toHaveFocus();
+
+  // 6. Lone live relay leaving a settled mark restores focus to the surviving
+  //    mark when the relay gets its first reply and moves inline.
+  const loneOwner = createRelaySession(null);
+  owners.push(loneOwner);
+  const loneSeed = [
+    makeMessage("lone-settled-title", {
+      authorId: PEER,
+      createdAt: 1792152000,
+      content: "Settled release notes",
+      threadTitle: true,
+    }),
+  ];
+  splitView.unmount();
+  const loneView = render(
+    <HarnessView session={loneOwner.session} rows={loneSeed} />,
+  );
+  const loneRelay = makeMessage("b".repeat(64), {
+    authorId: VIEWER,
+    createdAt: 1792152010,
+    content: "Relayed for Nova\n\nLone relay status",
+    relayedFrom: {
+      agent: "agent-nova",
+      verified: true,
+      notice: "Relayed for Nova",
+    },
+  });
+  loneView.rerender(
+    <HarnessView session={loneOwner.session} rows={[...loneSeed, loneRelay]} />,
+  );
+  const loneMark = screen.getByRole("button", { name: "2 updates" });
+  loneMark.focus();
+  fireEvent.keyDown(loneMark, { key: "Tab" });
+  expect(
+    within(screen.getByRole("group", { name: /^New message from / })).getByRole(
+      "button",
+      { name: /^Show message: .*: Lone relay status$/ },
+    ),
+  ).toHaveFocus();
+  loneView.rerender(
+    <HarnessView
+      session={loneOwner.session}
+      rows={[...loneSeed, { ...loneRelay, replyCount: 1 }]}
+    />,
+  );
+  expect(
+    screen.queryByRole("group", { name: /^New message from / }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: /thread: Settled release notes$/ }),
+  ).toHaveFocus();
 });

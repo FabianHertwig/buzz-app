@@ -73,7 +73,9 @@ async fn rows_keep_replace_or_delete_saved_values() {
         env.status().await.unwrap(),
         Status {
             names: vec!["A".into(), "B".into(), "C".into()],
-            saved: false
+            saved: false,
+            unshared: false,
+            saved_for: None,
         }
     );
     env.set(vec![keep("A"), set("B", "two"), set("D", "4")])
@@ -207,12 +209,15 @@ pub(crate) fn envs() -> (AgentEnvs, Stores) {
     }));
     (envs, stores)
 }
+fn owner(plugin: &str) -> impl FnOnce() -> Result<Option<String>, String> + '_ {
+    move || Ok(Some(plugin.to_owned()))
+}
 async fn agent_given(envs: &AgentEnvs, pubkey: &str) -> Vec<(String, String)> {
     given_with(envs, pubkey, &[]).await
 }
 async fn given_with(envs: &AgentEnvs, pubkey: &str, slots: &[&str]) -> Vec<(String, String)> {
     let slots: Vec<String> = slots.iter().map(|s| s.to_string()).collect();
-    envs.for_process(Some(pubkey), &slots)
+    envs.for_process(Some((pubkey, "buzz.goose")), &slots)
         .await
         .vars()
         .map(|(n, v)| (n.to_str().unwrap().into(), v.to_str().unwrap().into()))
@@ -222,7 +227,7 @@ async fn given_with(envs: &AgentEnvs, pubkey: &str, slots: &[&str]) -> Vec<(Stri
 #[tokio::test]
 async fn each_agent_gets_only_its_own_list() {
     let (envs, _) = envs();
-    envs.set(ADA, vec![set("FOO", "ada")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "ada")], owner("buzz.goose"))
         .await
         .unwrap();
     assert_eq!(
@@ -231,7 +236,7 @@ async fn each_agent_gets_only_its_own_list() {
     );
     assert!(agent_given(&envs, BO).await.is_empty());
     assert_eq!(
-        envs.status(Some(BO)).await.unwrap().names,
+        envs.status(Some((BO, "buzz.goose"))).await.unwrap().names,
         Vec::<String>::new()
     );
 }
@@ -240,21 +245,25 @@ async fn each_agent_gets_only_its_own_list() {
 async fn an_agent_list_uses_the_same_rules() {
     let (envs, _) = envs();
     assert!(envs
-        .set(ADA, vec![set("ANTHROPIC_MODEL", "x")], || Ok(true))
+        .set(ADA, vec![set("ANTHROPIC_MODEL", "x")], owner("buzz.goose"))
         .await
         .is_err());
     assert!(envs
-        .set(ADA, vec![set("FOO", &"x".repeat(SIZE_LIMIT))], || Ok(true))
+        .set(
+            ADA,
+            vec![set("FOO", &"x".repeat(SIZE_LIMIT))],
+            owner("buzz.goose"),
+        )
         .await
         .is_err());
-    assert!(envs.set("ADA", vec![], || Ok(true)).await.is_err());
-    assert!(envs.status(Some("../x")).await.is_err());
+    assert!(envs.set("ADA", vec![], owner("buzz.goose")).await.is_err());
+    assert!(envs.status(Some(("../x", "buzz.goose"))).await.is_err());
 }
 
 #[tokio::test]
 async fn an_ineligible_agent_saves_nothing() {
     let (envs, stores) = envs();
-    let refused = envs.set(ADA, vec![set("FOO", "bar")], || Ok(false)).await;
+    let refused = envs.set(ADA, vec![set("FOO", "bar")], || Ok(None)).await;
     assert!(refused.is_err());
     assert!(stores.lock().unwrap().get(ADA).is_none_or(|store| store
         .text
@@ -268,11 +277,12 @@ async fn forgetting_deletes_the_item_and_its_read_copy() {
     let (envs, stores) = envs();
     // None saved is already gone.
     envs.forget(ADA).await.unwrap();
-    envs.set(ADA, vec![set("FOO", "bar")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "bar")], owner("buzz.goose"))
         .await
         .unwrap();
     envs.forget(ADA).await.unwrap();
     assert!(stores.lock().unwrap()[ADA].text.lock().unwrap().is_none());
+    assert!(stored(&stores, &owner_key(ADA)).is_none());
     assert!(agent_given(&envs, ADA).await.is_empty());
 }
 
@@ -292,7 +302,7 @@ fn stored(stores: &Stores, key: &str) -> Option<String> {
 #[tokio::test]
 async fn mcp_values_join_the_agents_own_and_go_with_it() {
     let (envs, stores) = envs();
-    envs.set(ADA, vec![set("FOO", "own")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "own")], owner("buzz.goose"))
         .await
         .unwrap();
     // Only names Buzz chose for MCP values, with a slot, are taken.
@@ -564,7 +574,7 @@ async fn a_failed_mcp_erase_is_finished_by_a_retry() {
 #[tokio::test]
 async fn a_failed_forget_is_reported_and_can_be_retried() {
     let (envs, stores) = envs();
-    envs.set(ADA, vec![set("FOO", "bar")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "bar")], owner("buzz.goose"))
         .await
         .unwrap();
     let store = stores.lock().unwrap()[ADA].clone();
@@ -582,7 +592,7 @@ async fn a_failed_forget_is_reported_and_can_be_retried() {
 #[tokio::test]
 async fn a_save_after_cleanup_is_refused() {
     let (envs, stores) = envs();
-    envs.set(ADA, vec![set("FOO", "bar")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "bar")], owner("buzz.goose"))
         .await
         .unwrap();
     let mut row = agent_row(ADA);
@@ -590,20 +600,27 @@ async fn a_save_after_cleanup_is_refused() {
     let rows = vec![row];
     envs.forget(ADA).await.unwrap();
     let late = envs
-        .set(ADA, vec![set("FOO", "again")], || Ok(eligible(&rows, ADA)))
+        .set(ADA, vec![set("FOO", "again")], || {
+            Ok(eligible_owner(&rows, ADA).map(str::to_owned))
+        })
         .await;
     assert!(late.is_err());
     assert!(stores.lock().unwrap()[ADA].text.lock().unwrap().is_none());
 }
 
-pub(crate) fn agent_row(pubkey: &str) -> buzz_agent_controller::AppAgent {
+fn agent_row_of(pubkey: &str, agent_type: &str) -> buzz_agent_controller::AppAgent {
     serde_json::from_value(serde_json::json!({
         "pubkey": pubkey,
         "relay": "wss://relay.example",
         "owner": "c".repeat(64),
+        "type": agent_type,
         "auth": "[]",
     }))
     .unwrap()
+}
+
+pub(crate) fn agent_row(pubkey: &str) -> buzz_agent_controller::AppAgent {
+    agent_row_of(pubkey, "buzz.goose/goose")
 }
 
 #[test]
@@ -641,7 +658,7 @@ fn host_with(
 #[tokio::test]
 async fn a_spawn_gets_only_an_eligible_named_agents_list() {
     let (envs, _) = envs();
-    envs.set(ADA, vec![set("FOO", "ada")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "ada")], owner("buzz.goose"))
         .await
         .unwrap();
     let mut deleting = agent_row(BO);
@@ -657,6 +674,7 @@ async fn a_spawn_gets_only_an_eligible_named_agents_list() {
             agent,
             &[],
             &goose,
+            "buzz.goose",
             "bundled",
             protected,
         )
@@ -680,21 +698,37 @@ async fn a_spawn_gets_only_an_eligible_named_agents_list() {
         (None, SLOT_A),
     ] {
         let slots = [slot.to_string()];
-        assert!(
-            for_spawn(&envs, &host, &asks, agent, &slots, &goose, "bundled", false)
-                .await
-                .is_err()
-        );
+        assert!(for_spawn(
+            &envs,
+            &host,
+            &asks,
+            agent,
+            &slots,
+            &goose,
+            "buzz.goose",
+            "bundled",
+            false,
+        )
+        .await
+        .is_err());
     }
     // A process that doesn't ask gets nothing.
-    assert!(
-        for_spawn(&envs, &host, &[], Some(ADA), &[], &goose, "bundled", false)
-            .await
-            .unwrap()
-            .vars()
-            .next()
-            .is_none()
-    );
+    assert!(for_spawn(
+        &envs,
+        &host,
+        &[],
+        Some(ADA),
+        &[],
+        &goose,
+        "buzz.goose",
+        "bundled",
+        false,
+    )
+    .await
+    .unwrap()
+    .vars()
+    .next()
+    .is_none());
 }
 
 #[test]
@@ -713,7 +747,7 @@ async fn every_agent_gets_the_device_list_and_its_own_wins() {
     envs.set_device(vec![set("FOO", "device"), set("BAR", "device")])
         .await
         .unwrap();
-    envs.set(ADA, vec![set("FOO", "ada")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "ada")], owner("buzz.goose"))
         .await
         .unwrap();
     // The process takes the last of a repeated name, so Ada's comes after.
@@ -726,7 +760,7 @@ async fn every_agent_gets_the_device_list_and_its_own_wins() {
         ]
     );
     // As a command gets it, Ada's value wins.
-    let command = command_env(&envs.for_process(Some(ADA), &[]).await);
+    let command = command_env(&envs.for_process(Some((ADA, "buzz.goose")), &[]).await);
     assert!(command.contains(&("FOO".to_string(), "ada".to_string())));
     assert!(!command.contains(&("FOO".to_string(), "device".to_string())));
     assert_eq!(agent_given(&envs, BO).await.len(), 2);
@@ -746,18 +780,23 @@ async fn a_page_load_clears_saved_and_keeps_the_lists() {
     let (envs, stores) = envs();
     let pubkey = "a".repeat(64);
     envs.set_device(vec![set("FOO", "1")]).await.unwrap();
-    envs.set(&pubkey, vec![set("BAR", "2")], || Ok(true))
+    envs.set(&pubkey, vec![set("BAR", "2")], owner("buzz.goose"))
         .await
         .unwrap();
     assert!(envs.status(None).await.unwrap().saved);
-    assert!(envs.status(Some(&pubkey)).await.unwrap().saved);
+    assert!(
+        envs.status(Some((&pubkey, "buzz.goose")))
+            .await
+            .unwrap()
+            .saved
+    );
     envs.page_load();
     let device = envs.status(None).await.unwrap();
-    let own = envs.status(Some(&pubkey)).await.unwrap();
+    let own = envs.status(Some((&pubkey, "buzz.goose"))).await.unwrap();
     assert!(!device.saved && !own.saved);
     assert_eq!(device.names, ["FOO"]);
     assert_eq!(own.names, ["BAR"]);
-    assert_eq!(stores.lock().unwrap().len(), 2);
+    assert_eq!(stores.lock().unwrap().len(), 3);
 }
 
 /// `process` as the bundled catalog's manifest for `plugin` declares it.
@@ -784,7 +823,8 @@ fn manager_with_claimant() -> (tempfile::TempDir, buzzodz_plugins::Manager, Stri
         serde_json::to_vec(&serde_json::json!({
             "id": "test.claimant", "name": "Claimant", "apiVersion": 1,
             "host": {"processes": [
-                {"id": "goose", "program": "goose-acp", "agentEnv": true}
+                {"id": "goose", "program": "goose-acp", "agentEnv": true},
+                {"id": "helper", "program": "helper-cli"}
             ]}
         }))
         .unwrap(),
@@ -826,6 +866,7 @@ async fn launched(
         Some(ADA),
         &[],
         &declared,
+        plugin,
         revision,
         false,
     )
@@ -858,7 +899,7 @@ async fn fixture() -> (
     crate::app_agents::AppAgentHost,
 ) {
     let (envs, _) = envs();
-    envs.set(ADA, vec![set("FOO", "ada")], || Ok(true))
+    envs.set(ADA, vec![set("FOO", "ada")], owner("buzz.goose"))
         .await
         .unwrap();
     let (dir, host) = host_with(&[agent_row(ADA)]);
@@ -877,8 +918,237 @@ async fn launch_of(
 }
 
 #[tokio::test]
-async fn a_plugin_that_is_not_bundled_gets_nothing_even_declaring_it() {
-    assert_eq!(launch_of("test.claimant", None, "goose").await, None);
+async fn an_external_plugin_with_agent_env_gets_only_device_and_its_own_agents_lists() {
+    let (envs, _) = envs();
+    envs.set_device(vec![set("DEVICE_ONLY", "shared")])
+        .await
+        .unwrap();
+    envs.set(ADA, vec![set("GOOSE_SECRET", "ada")], owner("buzz.goose"))
+        .await
+        .unwrap();
+    envs.set(BO, vec![set("OWN_SECRET", "bo")], owner("test.claimant"))
+        .await
+        .unwrap();
+    envs.mcp_set(
+        ADA,
+        vec![set(&mcp_name(SLOT_A, "TOKEN"), "ada-mcp")],
+        Vec::new(),
+        || Ok(true),
+    )
+    .await
+    .unwrap();
+    envs.mcp_set(
+        BO,
+        vec![set(&mcp_name(SLOT_A, "TOKEN"), "mcp-secret")],
+        Vec::new(),
+        || Ok(true),
+    )
+    .await
+    .unwrap();
+    let (_dir, host) = host_with(&[agent_row(ADA), agent_row_of(BO, "test.claimant/custom")]);
+    let (_root, manager, revision) = manager_with_claimant();
+    let declared =
+        crate::host_process::declared_process(&manager, "test.claimant", &revision, "goose")
+            .unwrap();
+    let undeclared =
+        crate::host_process::declared_process(&manager, "test.claimant", &revision, "helper")
+            .unwrap();
+    let asks = vec![SECRET.to_string()];
+
+    // Without an agent, an external plugin declaring `agentEnv` gets the device list.
+    let device = for_spawn(
+        &envs,
+        &host,
+        &asks,
+        None,
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&device),
+        vec![("DEVICE_ONLY".into(), "shared".into())]
+    );
+
+    // For its own unprotected local agent, it gets the device list plus that agent's own list.
+    let own = for_spawn(
+        &envs,
+        &host,
+        &asks,
+        Some(BO),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&own),
+        vec![
+            ("DEVICE_ONLY".into(), "shared".into()),
+            ("OWN_SECRET".into(), "bo".into()),
+        ]
+    );
+
+    // Another plugin's agent is refused.
+    assert!(for_spawn(
+        &envs,
+        &host,
+        &asks,
+        Some(ADA),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .is_err());
+
+    // MCP slot secrets stay bundled-only, even for the plugin's own agent.
+    assert!(for_spawn(
+        &envs,
+        &host,
+        &asks,
+        Some(BO),
+        &[SLOT_A.to_string()],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .is_err());
+    let bundled_goose = bundled("buzz.goose", "goose");
+    let bundled_mcp = for_spawn(
+        &envs,
+        &host,
+        &asks,
+        Some(ADA),
+        &[SLOT_A.to_string()],
+        &bundled_goose,
+        "buzz.goose",
+        "bundled",
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(command_env(&bundled_mcp).contains(&(mcp_name(SLOT_A, "TOKEN"), "ada-mcp".into())));
+    assert!(for_spawn(
+        &envs,
+        &host,
+        &asks,
+        Some(BO),
+        &[],
+        &bundled_goose,
+        "buzz.goose",
+        "bundled",
+        false,
+    )
+    .await
+    .is_err());
+
+    // Protected launches and processes that do not declare `agentEnv` are refused.
+    assert!(for_spawn(
+        &envs,
+        &host,
+        &asks,
+        Some(BO),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        true,
+    )
+    .await
+    .is_err());
+    assert!(for_spawn(
+        &envs,
+        &host,
+        &asks,
+        Some(BO),
+        &[],
+        &undeclared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .is_err());
+
+    // A pre-existing external install without the migration marker gets neither
+    // device variables nor its own agent's variables.
+    std::fs::remove_file(
+        manager
+            .storage_root()
+            .join("artifacts")
+            .join("test.claimant")
+            .join(format!("{revision}.agent-env")),
+    )
+    .unwrap();
+    let unreviewed =
+        crate::host_process::declared_process(&manager, "test.claimant", &revision, "goose")
+            .unwrap();
+    assert!(!unreviewed.agent_env);
+    for agent in [None, Some(BO)] {
+        assert!(for_spawn(
+            &envs,
+            &host,
+            &asks,
+            agent,
+            &[],
+            &unreviewed,
+            "test.claimant",
+            &revision,
+            false,
+        )
+        .await
+        .is_err());
+    }
+}
+
+#[tokio::test]
+async fn launch_lock_serializes_and_refuses_ownership_or_protection_changes_from_another_handle() {
+    let (dir, host) = host_with(&[agent_row_of(BO, "test.claimant/custom")]);
+    let peer = buzz_agent_controller::AppAgents::open(dir.path().join("identities.json"));
+
+    // Holding the launch lock blocks competing writers (such as a second Buzz process).
+    let guard = lock_eligible_owner(&host, BO, "test.claimant")
+        .await
+        .unwrap();
+    let probe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.path().join("identities.lock"))
+        .unwrap();
+    assert!(probe.try_lock().is_err());
+    drop(guard);
+    assert!(probe.try_lock().is_ok());
+    drop(probe);
+
+    // An ownership change committed through a second registry handle is refused at launch.
+    peer.set_type(BO, "buzz.goose/goose").unwrap();
+    assert!(lock_eligible_owner(&host, BO, "test.claimant")
+        .await
+        .is_err());
+
+    // A protection change committed through a second registry handle is also refused at launch.
+    peer.set_type(BO, "test.claimant/custom").unwrap();
+    assert!(lock_eligible_owner(&host, BO, "test.claimant")
+        .await
+        .is_ok());
+    peer.upgrade_protection_storage().unwrap();
+    peer.set_protection(BO, 0, "example.protection", Some(serde_json::json!({})))
+        .unwrap();
+    assert!(lock_eligible_owner(&host, BO, "test.claimant")
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -929,9 +1199,13 @@ fn bundled_harnesses_declare_exactly_their_agent_processes() {
 #[tokio::test]
 async fn a_bundled_harness_child_sees_its_list() {
     let (envs, _) = envs();
-    envs.set(ADA, vec![set("TEST_AGENT_ENV", "fixture")], || Ok(true))
-        .await
-        .unwrap();
+    envs.set(
+        ADA,
+        vec![set("TEST_AGENT_ENV", "fixture")],
+        owner("buzz.goose"),
+    )
+    .await
+    .unwrap();
     let (_dir, host) = host_with(&[agent_row(ADA)]);
     let (_root, manager, _) = manager_with_claimant();
     let declared =
@@ -943,6 +1217,7 @@ async fn a_bundled_harness_child_sees_its_list() {
         Some(ADA),
         &[],
         &declared,
+        "buzz.goose",
         "bundled",
         false,
     )
@@ -979,10 +1254,14 @@ async fn a_save_that_keeps_no_value_replaces_a_damaged_device_list() {
 async fn only_a_bundled_agent_env_process_sees_the_inherited_headers() {
     const HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
     let (envs, _) = envs();
-    envs.set(ADA, vec![set(HEADERS, "X-Team: one")], || Ok(true))
-        .await
-        .unwrap();
-    let (_dir, host) = host_with(&[agent_row(ADA)]);
+    envs.set(
+        ADA,
+        vec![set(HEADERS, "X-Team: one")],
+        owner("buzz.claude-code"),
+    )
+    .await
+    .unwrap();
+    let (_dir, host) = host_with(&[agent_row_of(ADA, "buzz.claude-code/claude")]);
     let (_root, manager, revision) = manager_with_claimant();
     let app = tauri::test::mock_builder()
         .manage(envs)
@@ -993,16 +1272,562 @@ async fn only_a_bundled_agent_env_process_sees_the_inherited_headers() {
         let declared =
             crate::host_process::declared_process(&manager, plugin, revision, process).unwrap();
         let app = app.handle().clone();
+        let plugin = plugin.to_owned();
         let revision = revision.to_owned();
         async move {
-            let command =
-                crate::host_process::spawn_environment(&app, &declared, &revision, Some(ADA))
-                    .await
-                    .unwrap();
+            let command = crate::host_process::spawn_environment(
+                &app,
+                &declared,
+                &plugin,
+                &revision,
+                Some(ADA),
+            )
+            .await
+            .unwrap();
             crate::host_process::env_present(&command, HEADERS)
         }
     };
     assert!(present("buzz.claude-code", "bundled", "claude").await);
     assert!(!present("buzz.claude-code", "bundled", "read-protected").await);
     assert!(!present("test.claimant", &revision, "goose").await);
+}
+
+#[tokio::test]
+async fn spawn_environment_refuses_stale_metadata_after_mid_read_harness_switch() {
+    struct SwitchingStore {
+        value: String,
+        peer: buzz_agent_controller::AppAgents,
+        switched: StdMutex<bool>,
+    }
+    impl KeyStore for SwitchingStore {
+        fn read(&self) -> Result<Option<Zeroizing<String>>, String> {
+            let mut switched = self.switched.lock().unwrap();
+            if !*switched {
+                *switched = true;
+                self.peer.set_type(ADA, "buzz.codex/codex").unwrap();
+            }
+            Ok(Some(Zeroizing::new(self.value.clone())))
+        }
+        fn replace(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let (dir, host) = host_with(&[agent_row_of(ADA, "buzz.claude-code/claude")]);
+    let peer = buzz_agent_controller::AppAgents::open(dir.path().join("identities.json"));
+    let payload = serde_json::json!([{"name": "ANTHROPIC_CUSTOM_HEADERS", "value": "X-Team: one"}])
+        .to_string();
+    let envs = AgentEnvs::with(Box::new(move |key| {
+        if key == ADA {
+            Box::new(SwitchingStore {
+                value: payload.clone(),
+                peer: peer.clone(),
+                switched: StdMutex::new(false),
+            })
+        } else {
+            Box::new(Arc::new(FakeStore::default()))
+        }
+    }));
+    let (_root, manager, _) = manager_with_claimant();
+    let declared =
+        crate::host_process::declared_process(&manager, "buzz.claude-code", "bundled", "claude")
+            .unwrap();
+    let app = tauri::test::mock_builder()
+        .manage(envs)
+        .manage(host)
+        .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        .unwrap();
+
+    let err = crate::host_process::spawn_environment(
+        app.handle(),
+        &declared,
+        "buzz.claude-code",
+        "bundled",
+        Some(ADA),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("environment variables of its own"), "{err}");
+}
+
+fn agents_with(
+    rows: &[buzz_agent_controller::AppAgent],
+) -> (tempfile::TempDir, buzz_agent_controller::AppAgents) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identities.json");
+    std::fs::write(&path, serde_json::to_vec(rows).unwrap()).unwrap();
+    (dir, buzz_agent_controller::AppAgents::open(path))
+}
+
+#[tokio::test]
+async fn pre_upgrade_legacy_own_list_never_leaks_to_an_external_plugin() {
+    let (envs, stores) = envs();
+    envs.set_device(vec![set("DEVICE_VAR", "shared")])
+        .await
+        .unwrap();
+    // Simulate a list saved before owner tagging existed (no `owner:<pubkey>` item),
+    // on an agent switched to an external plugin before the upgrade.
+    let legacy = Arc::new(FakeStore::default());
+    *legacy.text.lock().unwrap() = Some(r#"{"CLAUDE_ONLY":"secret"}"#.into());
+    stores.lock().unwrap().insert(BO.into(), legacy);
+    let (_dir, host) = host_with(&[agent_row_of(BO, "test.claimant/custom")]);
+    let (_root, manager, revision) = manager_with_claimant();
+    let declared =
+        crate::host_process::declared_process(&manager, "test.claimant", &revision, "goose")
+            .unwrap();
+
+    // Status marks the legacy list unshared with no recorded plugin id.
+    assert_eq!(
+        envs.status(Some((BO, "test.claimant"))).await.unwrap(),
+        Status {
+            names: vec!["CLAUDE_ONLY".into()],
+            saved: false,
+            unshared: true,
+            saved_for: None,
+        }
+    );
+    // Bundled harnesses still treat untagged legacy lists as shared.
+    assert_eq!(
+        envs.status(Some((BO, "buzz.claude-code"))).await.unwrap(),
+        Status {
+            names: vec!["CLAUDE_ONLY".into()],
+            saved: false,
+            unshared: false,
+            saved_for: None,
+        }
+    );
+    // Spawning the external plugin gets device vars only, never the legacy own list.
+    let spawn = for_spawn(
+        &envs,
+        &host,
+        &[SECRET.into()],
+        Some(BO),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&spawn),
+        vec![("DEVICE_VAR".into(), "shared".into())]
+    );
+
+    // Ordinary edits cannot retain or overwrite a withheld list.
+    assert!(envs
+        .set(BO, vec![keep("CLAUDE_ONLY")], owner("test.claimant"))
+        .await
+        .is_err());
+    assert!(envs
+        .set(BO, vec![set("NEW_VAR", "v")], owner("test.claimant"))
+        .await
+        .is_err());
+    // Share refuses if the reviewed variable names don't match what is stored.
+    assert!(envs
+        .share(BO, vec!["OTHER".into()], owner("test.claimant"))
+        .await
+        .is_err());
+
+    // Explicit Share retags `owner:<pubkey>` with the SHA-256 digest without rewriting `<pubkey>`.
+    let list_store = stores.lock().unwrap()[BO].clone();
+    *list_store.unwritable.lock().unwrap() = true;
+    envs.share(BO, vec!["CLAUDE_ONLY".into()], owner("test.claimant"))
+        .await
+        .unwrap();
+    *list_store.unwritable.lock().unwrap() = false;
+    assert!(stored(&stores, &owner_key(BO))
+        .as_deref()
+        .is_some_and(|tag| tag.starts_with("test.claimant\n")));
+    assert_eq!(
+        envs.status(Some((BO, "test.claimant"))).await.unwrap(),
+        Status {
+            names: vec!["CLAUDE_ONLY".into()],
+            saved: true,
+            unshared: false,
+            saved_for: None,
+        }
+    );
+    let after = for_spawn(
+        &envs,
+        &host,
+        &[SECRET.into()],
+        Some(BO),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&after),
+        vec![
+            ("CLAUDE_ONLY".into(), "secret".into()),
+            ("DEVICE_VAR".into(), "shared".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stale_owner_tag_after_an_older_build_writes_fails_closed_for_external_plugins() {
+    let (envs, stores) = envs();
+    envs.set_device(vec![set("DEVICE_VAR", "shared")])
+        .await
+        .unwrap();
+    envs.set(BO, vec![set("EXT_KEY", "x")], owner("test.claimant"))
+        .await
+        .unwrap();
+    let original_tag = stored(&stores, &owner_key(BO)).unwrap();
+    assert!(original_tag.starts_with("test.claimant\n"));
+
+    let reopen = || {
+        AgentEnvs::with(Box::new({
+            let stores = stores.clone();
+            move |key| {
+                Box::new(
+                    stores
+                        .lock()
+                        .unwrap()
+                        .entry(key.to_owned())
+                        .or_default()
+                        .clone(),
+                )
+            }
+        }))
+    };
+    let (_dir, host) = host_with(&[agent_row_of(BO, "test.claimant/custom")]);
+    let (_root, manager, revision) = manager_with_claimant();
+    let declared =
+        crate::host_process::declared_process(&manager, "test.claimant", &revision, "goose")
+            .unwrap();
+
+    // Cold-start round trip over an unchanged list still verifies and delivers `EXT_KEY`.
+    let fresh = reopen();
+    let unchanged_spawn = for_spawn(
+        &fresh,
+        &host,
+        &[SECRET.into()],
+        Some(BO),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&unchanged_spawn),
+        vec![
+            ("DEVICE_VAR".into(), "shared".into()),
+            ("EXT_KEY".into(), "x".into()),
+        ]
+    );
+    assert_eq!(
+        fresh.status(Some((BO, "test.claimant"))).await.unwrap(),
+        Status {
+            names: vec!["EXT_KEY".into()],
+            saved: false,
+            unshared: false,
+            saved_for: None,
+        }
+    );
+
+    // Simulate an older Buzz build (sharing the same keychain service) saving a
+    // bundled harness's key directly to `<pubkey>` without touching `owner:<pubkey>`.
+    *stores.lock().unwrap()[BO].text.lock().unwrap() =
+        Some(r#"{"BUNDLED_KEY":"secret","EXT_KEY":"x"}"#.into());
+    // Reopen `AgentEnvs` over the same backing stores, as on relaunch after the older build.
+    let reopened = reopen();
+
+    // Digest mismatch treats the list as legacy: withheld from `test.claimant`, unshared in UI.
+    let spawn = for_spawn(
+        &reopened,
+        &host,
+        &[SECRET.into()],
+        Some(BO),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&spawn),
+        vec![("DEVICE_VAR".into(), "shared".into())]
+    );
+    assert_eq!(
+        reopened.status(Some((BO, "test.claimant"))).await.unwrap(),
+        Status {
+            names: vec!["BUNDLED_KEY".into(), "EXT_KEY".into()],
+            saved: false,
+            unshared: true,
+            saved_for: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn owner_tag_isolates_harnesses_without_deleting_on_switch_or_rollback() {
+    let (envs, stores) = envs();
+    envs.set_device(vec![set("DEVICE_VAR", "shared")])
+        .await
+        .unwrap();
+    // Bundled-to-bundled sharing stays intact across bundled harnesses.
+    envs.set(ADA, vec![set("BUNDLED_VAR", "v")], owner("buzz.goose"))
+        .await
+        .unwrap();
+    assert_eq!(
+        envs.status(Some((ADA, "buzz.claude-code"))).await.unwrap(),
+        Status {
+            names: vec!["BUNDLED_VAR".into()],
+            saved: true,
+            unshared: false,
+            saved_for: None,
+        }
+    );
+    assert_eq!(
+        command_env(&envs.for_process(Some((ADA, "buzz.claude-code")), &[]).await),
+        vec![
+            ("BUNDLED_VAR".into(), "v".into()),
+            ("DEVICE_VAR".into(), "shared".into()),
+        ]
+    );
+
+    envs.set(
+        BO,
+        vec![set("EXT_SECRET", "keep-me")],
+        owner("test.claimant"),
+    )
+    .await
+    .unwrap();
+    let (_dir, agents) = agents_with(&[agent_row_of(BO, "test.claimant/custom")]);
+    let (_root, manager, revision) = manager_with_claimant();
+    let declared =
+        crate::host_process::declared_process(&manager, "test.claimant", &revision, "goose")
+            .unwrap();
+    let bundled_goose = bundled("buzz.goose", "goose");
+
+    // Switching external -> bundled keeps the saved list intact and withholds it from bundled.
+    agents.set_type(BO, "buzz.goose/goose").unwrap();
+    assert_eq!(
+        envs.status(Some((BO, "buzz.goose"))).await.unwrap(),
+        Status {
+            names: vec!["EXT_SECRET".into()],
+            saved: true,
+            unshared: true,
+            saved_for: Some("test.claimant".into()),
+        }
+    );
+    let host_bundled = crate::app_agents::AppAgentHost::new(
+        Ok(_dir.path().join("identities.json")),
+        Err("unused".into()),
+        true,
+        crate::federated_identity::agent::AgentTokens::unconfigured(),
+    );
+    let as_bundled = for_spawn(
+        &envs,
+        &host_bundled,
+        &[SECRET.into()],
+        Some(BO),
+        &[],
+        &bundled_goose,
+        "buzz.goose",
+        "bundled",
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&as_bundled),
+        vec![("DEVICE_VAR".into(), "shared".into())]
+    );
+
+    // Rolling back bundled -> external preserves both stored values and owner tag.
+    agents.set_type(BO, "test.claimant/custom").unwrap();
+    assert!(stored(&stores, &owner_key(BO))
+        .as_deref()
+        .is_some_and(|tag| tag.starts_with("test.claimant\n")));
+    let restored = for_spawn(
+        &envs,
+        &host_bundled,
+        &[SECRET.into()],
+        Some(BO),
+        &[],
+        &declared,
+        "test.claimant",
+        &revision,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        command_env(&restored),
+        vec![
+            ("DEVICE_VAR".into(), "shared".into()),
+            ("EXT_SECRET".into(), "keep-me".into()),
+        ]
+    );
+
+    // `expected_owner` is required and rejects missing, empty, or stale harness ids.
+    let rows = agents.list().unwrap();
+    assert_eq!(
+        eligible_owner_for(&rows, BO, Some("test.claimant")).unwrap(),
+        Some("test.claimant".into())
+    );
+    assert!(eligible_owner_for(&rows, BO, None).is_err());
+    assert!(eligible_owner_for(&rows, BO, Some("")).is_err());
+    assert!(eligible_owner_for(&rows, BO, Some("example.other")).is_err());
+
+    // Another external plugin cannot read `test.claimant`'s list either.
+    assert_eq!(
+        envs.status(Some((BO, "example.other"))).await.unwrap(),
+        Status {
+            names: vec!["EXT_SECRET".into()],
+            saved: true,
+            unshared: true,
+            saved_for: Some("test.claimant".into()),
+        }
+    );
+    assert_eq!(
+        command_env(&envs.for_process(Some((BO, "example.other")), &[]).await),
+        vec![("DEVICE_VAR".into(), "shared".into())]
+    );
+
+    // Clearing the list removes the owner tag too.
+    envs.set(BO, Vec::new(), owner("example.other"))
+        .await
+        .unwrap();
+    assert!(stored(&stores, &owner_key(BO)).is_none());
+    assert_eq!(
+        envs.status(Some((BO, "example.other"))).await.unwrap(),
+        Status {
+            names: Vec::new(),
+            saved: true,
+            unshared: false,
+            saved_for: None,
+        }
+    );
+
+    // `forget_registry` cleans up `owner:<pubkey>` alongside `<pubkey>`.
+    envs.set(BO, vec![set("TMP", "1")], owner("test.claimant"))
+        .await
+        .unwrap();
+    assert!(stored(&stores, &owner_key(BO))
+        .as_deref()
+        .is_some_and(|tag| tag.starts_with("test.claimant\n")));
+    let open_stores = stores.clone();
+    forget_registry(&agents, &move |key| {
+        Box::new(
+            open_stores
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_default()
+                .clone(),
+        )
+    })
+    .unwrap();
+    assert!(stored(&stores, BO).is_none());
+    assert!(stored(&stores, &owner_key(BO)).is_none());
+}
+
+#[tokio::test]
+async fn failed_writes_keep_working_bundled_lists_and_fail_closed_for_external_plugins() {
+    let (envs, stores) = envs();
+    // Legacy untagged list on a bundled agent: a failed list write keeps the working list intact.
+    let legacy = Arc::new(FakeStore::default());
+    *legacy.text.lock().unwrap() = Some(r#"{"KEEP":"1"}"#.into());
+    stores.lock().unwrap().insert(ADA.into(), legacy.clone());
+    *legacy.unwritable.lock().unwrap() = true;
+    assert!(envs
+        .set(ADA, vec![set("KEEP", "2")], owner("buzz.goose"))
+        .await
+        .is_err());
+    assert_eq!(
+        command_env(&envs.for_process(Some((ADA, "buzz.goose")), &[]).await),
+        vec![("KEEP".into(), "1".into())]
+    );
+    assert!(
+        !envs
+            .status(Some((ADA, "buzz.goose")))
+            .await
+            .unwrap()
+            .unshared
+    );
+
+    // External save whose owner-tag write fails after the list write leaves a digest mismatch
+    // that fails closed for the external plugin until retried.
+    envs.set(BO, vec![set("FIRST", "1")], owner("test.claimant"))
+        .await
+        .unwrap();
+    let tag_store = stores.lock().unwrap()[&owner_key(BO)].clone();
+    *tag_store.unwritable.lock().unwrap() = true;
+    assert!(envs
+        .set(BO, vec![set("SECOND", "2")], owner("test.claimant"))
+        .await
+        .is_err());
+    assert!(envs
+        .for_process(Some((BO, "test.claimant")), &[])
+        .await
+        .own
+        .is_empty());
+    assert_eq!(
+        envs.status(Some((BO, "test.claimant"))).await.unwrap(),
+        Status {
+            names: vec!["SECOND".into()],
+            saved: true,
+            unshared: true,
+            saved_for: None,
+        }
+    );
+
+    *tag_store.unwritable.lock().unwrap() = false;
+    assert!(envs
+        .set(BO, vec![keep("SECOND")], owner("test.claimant"))
+        .await
+        .is_err());
+    envs.share(BO, vec!["SECOND".into()], owner("test.claimant"))
+        .await
+        .unwrap();
+    assert_eq!(
+        command_env(&envs.for_process(Some((BO, "test.claimant")), &[]).await),
+        vec![("SECOND".into(), "2".into())]
+    );
+
+    // An unreadable owner tag fails closed for external plugins while keeping bundled harnesses working.
+    let ada_tag = Arc::new(FakeStore::default());
+    *ada_tag.unreadable.lock().unwrap() = true;
+    stores.lock().unwrap().insert(owner_key(ADA), ada_tag);
+    *tag_store.unreadable.lock().unwrap() = true;
+    let cold = AgentEnvs::with(Box::new({
+        let stores = stores.clone();
+        move |key| {
+            Box::new(
+                stores
+                    .lock()
+                    .unwrap()
+                    .entry(key.to_owned())
+                    .or_default()
+                    .clone(),
+            )
+        }
+    }));
+    assert_eq!(
+        command_env(&cold.for_process(Some((ADA, "buzz.goose")), &[]).await),
+        vec![("KEEP".into(), "1".into())]
+    );
+    assert!(cold
+        .for_process(Some((BO, "test.claimant")), &[])
+        .await
+        .own
+        .is_empty());
 }

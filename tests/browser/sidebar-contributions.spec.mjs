@@ -213,6 +213,64 @@ test.describe("plugin sidebar contributions", () => {
   );
 
   appTest(
+    "runs a card body's item from its header's More actions menu",
+    async ({ page, app }) => {
+      await page.addInitScript(() => {
+        window.fixtureMenuCard = true;
+      });
+      await page.goto(app.origin);
+      await openPage(page, "Messages");
+
+      const card = page.locator(
+        '[data-sidebar-section="plugin:fixture.sidebar-sections/builds"]',
+      );
+      await expect(card.getByText("Showing: All builds")).toBeVisible();
+      await clickSidebarHeadingAction(moreActionsButton(card, "Builds"));
+      const menu = openMenu(page, "More actions for Builds");
+      await menu.getByRole("menuitem", { name: "Edit filter…" }).click();
+
+      // The menu closes first, so the dialog the item opens keeps focus.
+      const dialog = page.getByRole("dialog", { name: "Edit filter" });
+      await expect(dialog).toBeVisible();
+      await expect
+        .poll(() =>
+          dialog.evaluate((node) => node.contains(document.activeElement)),
+        )
+        .toBe(true);
+      await dialog.getByRole("button", { name: "Failing only" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(card.getByText("Showing: Failing only")).toBeVisible();
+      await expect(
+        card.getByRole("button", { name: /release\/1\.2/ }),
+      ).toBeVisible();
+      await expect(card.getByRole("button", { name: /^main/ })).toHaveCount(0);
+
+      // By keyboard too, and closing the dialog returns focus to the menu's
+      // button.
+      const more = moreActionsButton(card, "Builds");
+      await more.focus();
+      await page.keyboard.press("Enter");
+      await expect(
+        menu.getByRole("menuitem", { name: "Edit filter…" }),
+      ).toBeVisible();
+      await page.keyboard.press("End");
+      await expect(
+        menu.getByRole("menuitem", { name: "Edit filter…" }),
+      ).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(dialog).toBeVisible();
+      await expect
+        .poll(() =>
+          dialog.evaluate((node) => node.contains(document.activeElement)),
+        )
+        .toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+      await expect(more).toBeFocused();
+    },
+  );
+
+  appTest(
     "moves a card without a header by its body",
     async ({ page, app }) => {
       await page.addInitScript(() => {

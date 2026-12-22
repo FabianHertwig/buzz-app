@@ -31,7 +31,7 @@ afterEach(() => {
 
 /** Each Copy button in the profile, with the text it must put on the clipboard. */
 const fields = [
-  ["Public key", "Copy npub", () => screen.getByText(/^npub1/).textContent],
+  ["Public key", "Copy npub", () => profileTarget(person.pubkey)?.slice(6)],
   ["NIP-05", `Copy NIP-05: ${nip05}`, () => nip05],
 ] as const;
 

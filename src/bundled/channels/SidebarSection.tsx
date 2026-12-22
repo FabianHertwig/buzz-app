@@ -68,11 +68,14 @@ function SectionMenuContents() {
 
 export function SidebarSection({
   sectionKey,
+  hold,
   title,
   icon,
   session,
   open,
   onToggle,
+  collapsible = true,
+  headerMetadata,
   headerActions,
   headerNotice,
   hideMoreActions = false,
@@ -105,6 +108,10 @@ export function SidebarSection({
   session?: RelaySession | undefined;
   open: boolean;
   onToggle: (open: boolean) => void;
+  /** False keeps the card permanently expanded with no disclosure control. */
+  collapsible?: boolean;
+  /** Quiet text shown in the heading's trailing slot at rest. */
+  headerMetadata?: string | undefined;
   headerActions?: ReactNode;
   headerNotice?: ReactNode;
   onRemove?: (() => unknown) | undefined;
@@ -149,7 +156,7 @@ export function SidebarSection({
   dropEdge?: "before" | "after" | undefined;
   dragHandle?:
     | {
-        ref: Ref<HTMLElement>;
+        ref: (node: HTMLElement | null) => void;
         listeners?: DOMAttributes<HTMLElement> | undefined;
       }
     | undefined;
@@ -168,6 +175,9 @@ export function SidebarSection({
         stop(focus: boolean): void;
       }
     | undefined;
+  /** Called while someone is working in the card: focus is in it, its menus
+   * or dialogs, or one of its dialogs is open. Returns the release. */
+  hold?: ((sectionKey: string) => () => void) | undefined;
   /** Single-pointer and keyboard reordering; an absent direction is disabled. */
   move?:
     | { up?: (() => void) | undefined; down?: (() => void) | undefined }
@@ -210,6 +220,49 @@ export function SidebarSection({
   useEffect(() => () => clearTimeout(pendingToggle.current), []);
   const [removing, setRemoving] = useState(false);
   const [removeError, setRemoveError] = useState("");
+  // Focus moving between two parts of the card leaves and enters in turn, so
+  // leaving takes effect only if nothing re-entered by the next task.
+  const [focused, setFocused] = useState(false);
+  const leaving = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const settling = useRef<number>(undefined);
+  const stopLeaving = () => {
+    clearTimeout(leaving.current);
+    if (settling.current !== undefined) cancelAnimationFrame(settling.current);
+    settling.current = undefined;
+  };
+  const focusChange = (inside: boolean) => {
+    stopLeaving();
+    if (inside) setFocused(true);
+    else leaving.current = setTimeout(() => setFocused(false));
+  };
+  useEffect(
+    () => () => {
+      clearTimeout(leaving.current);
+      if (settling.current !== undefined)
+        cancelAnimationFrame(settling.current);
+    },
+    [],
+  );
+  // Removing the focused element moves focus to the body without a blur. A
+  // closing menu does that too, then returns focus a frame later, so let go
+  // only if the body still has focus after that.
+  useEffect(() => {
+    if (!focused || settling.current !== undefined) return;
+    const onBody = () =>
+      !document.activeElement || document.activeElement === document.body;
+    if (!onBody()) return;
+    settling.current = requestAnimationFrame(() => {
+      settling.current = undefined;
+      leaving.current = setTimeout(() => {
+        if (onBody()) setFocused(false);
+      });
+    });
+  });
+  const held =
+    !!hold && (focused || customFilterOpen || removeOpen || removing);
+  useEffect(() => {
+    if (held) return hold?.(sectionKey);
+  }, [held, hold, sectionKey]);
   const canRemove = !!onRemove && sectionKey.startsWith("group:");
   const remove = async () => {
     if (!onRemove || removing) return;
@@ -478,6 +531,13 @@ export function SidebarSection({
       )}
     </>
   );
+  const isOpen = collapsible ? open : true;
+  const headingMetadata =
+    !inSubnav && headerMetadata?.trim() ? (
+      <span className={styles.sectionMetadata} data-card-metadata="">
+        {headerMetadata}
+      </span>
+    ) : undefined;
   return (
     <SidebarCardFrame
       sectionKey={sectionKey}
@@ -487,16 +547,18 @@ export function SidebarSection({
       dragging={dragging}
       menuOpen={menuOpen && !inSubnav}
       unpadded={unpadded}
+      onFocusChange={hold && focusChange}
     >
       <NavigationSectionHeading
         disclosure
         revealActions
         actions={inSubnav ? undefined : headingActions}
+        trailing={headingMetadata ? { metadata: headingMetadata } : undefined}
       >
         {nameEditor && !inSubnav ? (
           nameEditor
-        ) : (
-          <details open={open}>
+        ) : collapsible ? (
+          <details open={isOpen}>
             {/* biome-ignore lint/a11y/noStaticElementInteractions: summary has native keyboard activation. */}
             <summary
               ref={dragHandle?.ref}
@@ -508,10 +570,10 @@ export function SidebarSection({
                 event.preventDefault();
                 clearTimeout(pendingToggle.current);
                 // Keyboard activation has no click count and toggles at once.
-                if (!rename || event.detail === 0) onToggle(!open);
+                if (!rename || event.detail === 0) onToggle(!isOpen);
                 else if (event.detail === 1)
                   pendingToggle.current = setTimeout(
-                    () => onToggle(!open),
+                    () => onToggle(!isOpen),
                     DOUBLE_CLICK_MS,
                   );
               }}
@@ -533,14 +595,24 @@ export function SidebarSection({
               </span>
             </summary>
           </details>
+        ) : (
+          <div
+            ref={dragHandle?.ref}
+            {...dragHandle?.listeners}
+            data-static-heading=""
+            data-sidebar-static-heading=""
+            tabIndex={-1}
+          >
+            {titleLabel}
+          </div>
         )}
       </NavigationSectionHeading>
       {headerNotice}
       <div
         id={id}
         className={styles.sectionContent}
-        inert={!open}
-        hidden={!open}
+        inert={!isOpen}
+        hidden={!isOpen}
       >
         {display === "icons" ? (
           // Tiles keep the list's size, rounded up to fill their last row.
@@ -573,7 +645,7 @@ export function SidebarSection({
           <div>{children}</div>
         )}
       </div>
-      {heightScope && open && (
+      {heightScope && isOpen && (
         <SidebarSectionSubnav
           card={sectionKey}
           title={title}

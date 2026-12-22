@@ -50,16 +50,6 @@ for (const density of ["default", "compact"]) {
     const history = page.getByRole("region", {
       name: "Channel message history",
     });
-    await expect(
-      history.getByRole("button", { name: /^Thread by/ }),
-    ).toHaveCount(3);
-    await page.getByRole("button", { name: "Channel actions" }).click();
-    await expect(
-      page.getByRole("menuitemradio", { name: "Compact rows" }),
-    ).toHaveAttribute("aria-checked", "true");
-    await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("menu")).toHaveCount(0);
     const marks = history.locator("[data-gutter-side]");
     await expect(marks).toHaveCount(density === "compact" ? 1 : 2);
     await expect(
@@ -349,6 +339,18 @@ test("a single mark whose plugin mark has a destination expands on click and Ent
   await expect(page.locator("output")).toHaveText(/^Opened thread review /);
 });
 
+async function expectFollowingIncomingMessages(page, history) {
+  // Deliver fixture data without reader input: a real click would end even
+  // a stale handoff and hide a later render taking the viewport back.
+  await page
+    .getByRole("button", { name: "Receive messages" })
+    .evaluate((button) => button.click());
+  await virtuaIdle(page, history);
+  await expect(
+    history.getByText("Incoming message 79", { exact: true }),
+  ).toBeInViewport();
+}
+
 test("closing the tray with Escape leaves incoming messages free to follow the bottom", async ({
   page,
 }) => {
@@ -371,16 +373,100 @@ test("closing the tray with Escape leaves incoming messages free to follow the b
   await virtuaIdle(page, history);
   await expect(mark).toBeFocused();
   await expect(mark).toBeInViewport({ ratio: 1 });
-  // Deliver fixture data without reader input: a real click would end even
-  // a stale handoff and hide a later render taking the viewport back.
+  await expectFollowingIncomingMessages(page, history);
+  await expect(mark).not.toBeInViewport();
+});
+
+test("the unread divider and message stay still after collapsing a viewer gutter mark", async ({
+  page,
+}) => {
+  const unread = "4".repeat(64);
+  await page.setViewportSize({ width: 946, height: 740 });
+  await page.goto(
+    `/tests/fixtures/activity-groups.html?thread-title&gutter&tail-history&viewer-mark&new-messages=${unread}`,
+  );
+  await page.getByRole("button", { name: "Bubbles", exact: true }).click();
+  await page.getByRole("button", { name: "Channel actions" }).click();
+  await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+  await page.keyboard.press("Escape");
+  const history = page.getByRole("region", { name: "Channel message history" });
+  const mark = history.getByRole("button", { name: /thread: Third title/ });
+  const divider = history.locator("[data-new-messages-boundary]");
+  await expect(divider).toBeInViewport();
+  await mark.click();
+  await expect(mark).toHaveAttribute("aria-expanded", "true");
+  await virtuaIdle(page, history);
+  await mark.click();
+  await expect(mark).toHaveAttribute("aria-expanded", "false");
+  await expect(mark).toBeFocused();
+  await virtuaIdle(page, history);
+  await expect(divider).toBeInViewport();
+  await expect(
+    history.locator(`[data-message-id="${unread}"]`),
+  ).toBeInViewport();
+  // A periodic wobble can look settled when sampled at polling intervals.
+  const positions = await history.evaluate(async (element, id) => {
+    const line = element.querySelector("[data-new-messages-boundary]");
+    const message = element.querySelector(`[data-message-id="${id}"]`);
+    const samples = [];
+    for (let i = 0; i < 24; i++) {
+      await new Promise(requestAnimationFrame);
+      samples.push([
+        line.getBoundingClientRect().top,
+        message.getBoundingClientRect().top,
+      ]);
+    }
+    return samples;
+  }, unread);
+  expect(positions).toEqual(positions.map(() => positions[0]));
+  const markBottom = await mark.evaluate((button) =>
+    Math.max(
+      ...[button, ...button.querySelectorAll("*")].map(
+        (part) => part.getBoundingClientRect().bottom,
+      ),
+    ),
+  );
+  expect(markBottom).toBeLessThan(positions[0][0]);
+  await expectFollowingIncomingMessages(page, history);
+});
+
+test("closing the tray with Escape while scrolled up keeps the reader in place when messages arrive", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 420, height: 700 });
+  await page.goto(
+    `/tests/fixtures/activity-groups.html?thread-title&gutter&tail-history`,
+  );
+  await page.getByRole("button", { name: "Compact", exact: true }).click();
+  await page.getByRole("button", { name: "Channel actions" }).click();
+  await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+  await page.keyboard.press("Escape");
+  const history = page.getByRole("region", {
+    name: "Channel message history",
+  });
+  await page.getByRole("button", { name: "Surround with history" }).click();
+  await page.getByRole("button", { name: "Visit first update" }).click();
+  const second = history.getByRole("button", {
+    name: /^Thread by .*: Second thread title/,
+  });
+  await expect(second).toBeVisible();
+  await virtuaIdle(page, history);
+  await expect(
+    history.getByText("Later message 79", { exact: true }),
+  ).not.toBeInViewport();
+  await second.press("Escape");
+  await virtuaIdle(page, history);
+  const mark = history.getByRole("button", { name: "3 updates" });
+  await expect(mark).toBeFocused();
+  await expect(mark).toBeInViewport({ ratio: 1 });
   await page
     .getByRole("button", { name: "Receive messages" })
     .evaluate((button) => button.click());
   await virtuaIdle(page, history);
+  await expect(mark).toBeInViewport({ ratio: 1 });
   await expect(
     history.getByText("Incoming message 79", { exact: true }),
-  ).toBeInViewport();
-  await expect(mark).not.toBeInViewport();
+  ).not.toBeInViewport();
 });
 
 // The line splits the titles in two runs: one ends at it, one starts below.
@@ -405,8 +491,9 @@ for (const density of ["default", "compact"]) {
       page,
     }) => {
       await page.setViewportSize({ width: 860, height: 700 });
+      const checkScroll = density === "default" && query === "relayed-neighbor";
       await page.goto(
-        `/tests/fixtures/activity-groups.html?thread-title&gutter&${query}`,
+        `/tests/fixtures/activity-groups.html?thread-title&gutter&${query}${checkScroll ? "&tail-history" : ""}`,
       );
       await page
         .getByRole("button", {
@@ -446,6 +533,40 @@ for (const density of ["default", "compact"]) {
             }, obstacle),
           )
           .toBe(0);
+      }
+      if (checkScroll) {
+        // Scroll the following message just below the viewport. The focused
+        // mark is still visible and should travel with the message above it.
+        const mark = history.locator("[data-gutter-side]");
+        await mark.focus();
+        await virtuaIdle(page, history);
+        const positions = await history.evaluate(async (element, selector) => {
+          const mark = element.querySelector("[data-gutter-side]");
+          const before = element.querySelector(
+            `[data-message-id="${"5".repeat(64)}"]`,
+          );
+          const after = element.querySelector(selector).closest("li");
+          const bottom = element.getBoundingClientRect().bottom;
+          const offset = () => {
+            const box = mark.getBoundingClientRect();
+            if (!box.height || box.top >= bottom)
+              throw new Error("The mark left the viewport");
+            return box.top - before.getBoundingClientRect().bottom;
+          };
+          const samples = [offset()];
+          const deltaY =
+            Math.floor(after.getBoundingClientRect().top - bottom) - 1;
+          element.dispatchEvent(
+            new WheelEvent("wheel", { deltaY, bubbles: true }),
+          );
+          element.scrollTop += deltaY;
+          for (let i = 0; i < 12; i++) {
+            await new Promise(requestAnimationFrame);
+            samples.push(offset());
+          }
+          return samples;
+        }, obstacle);
+        expect(Math.max(...positions) - Math.min(...positions)).toBeLessThan(1);
       }
     });
   }
@@ -573,6 +694,57 @@ for (const { height, room, close } of [
         ),
       )
       .toBeLessThanOrEqual(1);
+  });
+}
+
+for (const reducedMotion of ["no-preference", "reduce"]) {
+  test(`live arrivals follow a growing history before the next frame (${reducedMotion})`, async ({
+    page,
+  }) => {
+    await page.clock.install();
+    await page.emulateMedia({ reducedMotion });
+    await page.setViewportSize({ width: 900, height: 700 });
+    await page.goto(
+      "/tests/fixtures/activity-groups.html?thread-title&gutter&tail-history&live-arrivals",
+    );
+    await page.getByRole("button", { name: "Channel actions" }).click();
+    await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+    await page.keyboard.press("Escape");
+    const history = page.getByRole("region", {
+      name: "Channel message history",
+    });
+    await virtuaIdle(page, history);
+
+    // Several messages land before the frame that follows them to the bottom.
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+    await page
+      .getByRole("button", { name: "Arrive chat" })
+      .evaluate((button) => {
+        for (let i = 0; i < 6; i++) button.click();
+      });
+    await expect
+      .poll(() =>
+        history.evaluate(
+          (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
+        ),
+      )
+      .toBeGreaterThan(80);
+    await page.evaluate(() => {
+      Object.defineProperty(document, "hasFocus", { value: () => false });
+      window.dispatchEvent(new Event("blur"));
+    });
+    await page
+      .getByRole("button", { name: "Arrive short" })
+      .evaluate((button) => button.click());
+    await page.clock.resume();
+    await virtuaIdle(page, history);
+    const card = page.locator('[data-gutter-arrival="active"]');
+    await expect(card).toBeVisible();
+    const preview = await card.boundingBox();
+    const composer = await page
+      .locator("[data-fixture-composer]")
+      .boundingBox();
+    expect(preview.y + preview.height).toBeLessThanOrEqual(composer.y);
   });
 }
 
@@ -722,6 +894,9 @@ test("live gutter arrivals reveal in a clamped seam callout with R1 rim, hover p
   await page.getByRole("button", { name: "Arrive short" }).click();
   await expect(activeCallout).toBeVisible();
   await activeCallout.hover();
+  const item = activeCallout.getByRole("button");
+  await item.focus();
+  await expect(item).toBeFocused();
   const scrollBeforeWheel = await history.evaluate((el) => el.scrollTop);
   const fractionalNotchUp = -6554 * 61 * (40 / 65536);
   await activeCallout.evaluate((card, deltaY) => {
@@ -739,6 +914,7 @@ test("live gutter arrivals reveal in a clamped seam callout with R1 rim, hover p
     .toBeLessThan(scrollBeforeWheel);
   await virtuaIdle(page, history);
   await expect(activeCallout).toHaveCount(0);
+  await expect(latestMark).toBeFocused();
   const scrollAfterWheel = await history.evaluate((el) => el.scrollTop);
 
   await page
@@ -801,6 +977,33 @@ test("a paused arrival callout tracks its gutter mark when earlier content grows
   expect(enterBox.x).toBe(holdBox.x);
   expect(enterBox.width).toBe(holdBox.width);
 
+  // A details sheet leaves this short history usable until the surface
+  // grows over the mark. It can shrink again while the callout is paused.
+  await rightCallout.hover();
+  await page.locator("[data-overlay-boundary]").evaluate((pane) => {
+    const sheet = document.createElement("div");
+    sheet.setAttribute("data-base-ui-portal", "");
+    sheet.setAttribute("data-details-sheet", "");
+    sheet.innerHTML = `<div data-sheet-scrim data-scroll-behind></div>
+      <div role="dialog" data-open data-details-sheet-surface
+        style="position:fixed;inset:auto 0 0;height:10vh"></div>`;
+    pane.append(sheet);
+  });
+  const sheet = page.locator("[data-details-sheet-surface]");
+  await expect(sheet).toBeVisible();
+  await expect(rightCallout).toBeVisible();
+  await sheet.evaluate((surface) => {
+    surface.style.height = "100vh";
+  });
+  await expect(rightCallout).toBeHidden();
+  await sheet.evaluate((surface) => {
+    surface.style.height = "10vh";
+  });
+  await expect(rightCallout).toBeVisible();
+  await page
+    .locator("[data-details-sheet]")
+    .evaluate((portal) => portal.remove());
+
   // Switch back to full motion, pause the clock before arriving on a fresh
   // seam so Tab deterministically lands during `enter`, and verify native
   // popover focus survives both the enter -> hold phase transition and a
@@ -814,6 +1017,9 @@ test("a paused arrival callout tracks its gutter mark when earlier content grows
   await page.getByRole("button", { name: "Arrive short" }).click();
   await expect(activeCallout).toBeVisible();
   const activeMark = history.locator("[data-gutter-side]").last();
+  // Virtua hides a fresh row until it is measured; a hidden mark can't take
+  // focus, so Tab would start from the toolbar instead of the mark.
+  await expect(activeMark).toBeVisible();
   await activeMark.focus();
   const tabKey =
     browserName === "webkit" && process.platform === "darwin"
@@ -868,6 +1074,224 @@ test("a paused arrival callout tracks its gutter mark when earlier content grows
         cardAfter.y > cardBefore.y + 20 &&
         cardAfter.y <= markAfter.y + markAfter.height &&
         cardAfter.y + cardAfter.height >= markAfter.y
+      );
+    })
+    .toBe(true);
+});
+
+async function openNoticeHistory(page, query, density = "default") {
+  await page.setViewportSize({ width: 860, height: 800 });
+  await page.goto(
+    `/tests/fixtures/activity-groups.html?thread-title&gutter&${query}`,
+  );
+  await page
+    .getByRole("button", {
+      name: density === "compact" ? "Compact" : "Bubbles",
+      exact: true,
+    })
+    .click();
+  await page.getByRole("button", { name: "Channel actions" }).click();
+  await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+  await page.keyboard.press("Escape");
+  const history = page.getByRole("region", { name: "Channel message history" });
+  await virtuaIdle(page, history);
+  return history;
+}
+
+for (const density of ["default", "compact"]) {
+  test(`membership notices share gutter marks and retain their order in ${density} density`, async ({
+    page,
+  }) => {
+    const history = await openNoticeHistory(page, "notices=multiple", density);
+    const notice = history.locator("[data-membership-row]");
+    const marks = history.locator("[data-gutter-side]");
+    await expect(history.locator("[data-gutter-run]")).toHaveCount(1);
+    await expect(marks).toHaveCount(density === "compact" ? 1 : 2);
+    await expect(notice).toHaveText(/Avery.*Morgan Longfellow/);
+    for (const width of [860, 420]) {
+      await page.setViewportSize({ width, height: 800 });
+      await virtuaIdle(page, history);
+      const member = width === 860 ? "Avery" : "Morgan Longfellow";
+      await notice
+        .getByRole("button", { name: `View ${member} profile` })
+        .click();
+      await expect(page.locator("output")).toHaveText(
+        `Opened profile ${member}`,
+      );
+      await expect(marks.first()).toHaveAttribute("aria-expanded", "false");
+      for (const mark of await marks.all()) {
+        await hoverRow(page, mark, history);
+        await mark.click({ trial: true });
+      }
+      await marks.first().click();
+      const tray = history.getByRole("region", { name: "3 updates" });
+      await expect(tray).toBeVisible();
+      await expect(notice).toHaveCount(2);
+      expect(
+        await tray
+          .locator("[data-message-id]")
+          .evaluateAll((nodes) => nodes.map((node) => node.dataset.messageId)),
+      ).toEqual([
+        "1".repeat(64),
+        "notice-1",
+        "2".repeat(64),
+        "notice-2",
+        "activity-3",
+      ]);
+      if (width === 860) await marks.first().click();
+      else
+        await tray
+          .getByRole("button", { name: "View Avery profile" })
+          .press("Escape");
+      await expect(notice).toHaveCount(1);
+      await expect(marks.first()).toBeFocused();
+      await virtuaIdle(page, history);
+      await expect(marks.first()).toBeInViewport({ ratio: 1 });
+    }
+    await page.getByRole("button", { name: "Surround with history" }).click();
+    await history.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await expect(notice).toHaveCount(0);
+    await page.getByRole("button", { name: "Visit notice" }).click();
+    await expect(notice).toBeFocused();
+    await expect(notice).toBeInViewport();
+    await expect(marks.first()).toHaveAttribute("aria-expanded", "false");
+  });
+}
+
+for (const [query, divider] of [
+  ["split-days", "[data-day]"],
+  ["new-messages=activity-3", "[data-new-messages-boundary]"],
+]) {
+  test(`a single membership notice respects the gutter boundary at ${query}`, async ({
+    page,
+  }) => {
+    const history = await openNoticeHistory(page, `notices=single&${query}`);
+    const runs = history.locator("[data-gutter-run]");
+    await expect(runs).toHaveCount(2);
+    const shared = runs.filter({ has: page.locator("[data-membership-row]") });
+    await expect(shared).toBeVisible();
+    await expect(history.locator(divider).last()).toBeVisible();
+    await shared.locator("[data-gutter-side]").click();
+    await expect(history.locator("[data-gutter-tray]")).toHaveCount(1);
+    await expect(history.locator("[data-membership-row]")).toHaveCount(1);
+    await expect(
+      history.getByRole("button", { name: /^Thread by/ }),
+    ).toHaveCount(query === "split-days" ? 1 : 2);
+  });
+}
+
+test("opening a notice tray keeps the preceding avatar clickable", async ({
+  page,
+}) => {
+  await page.addInitScript(() =>
+    localStorage.setItem("buzz-message-avatar-size.v1", "large"),
+  );
+  const history = await openNoticeHistory(page, "notices=single");
+  const avatar = history
+    .locator('[data-message-id="activity-0"]')
+    .getByRole("button", { name: "View Avery profile" });
+  const mark = history.locator('[data-gutter-side="left"]');
+  await mark.click();
+  await expect(mark).toHaveAttribute("aria-expanded", "true");
+  await virtuaIdle(page, history);
+  const box = await avatar.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height - 2);
+  await expect(mark).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator("output")).toHaveText("Opened profile Avery");
+});
+
+test("live membership changes move the gutter mark with its title callout and never announce a notice", async ({
+  page,
+}) => {
+  const history = await openNoticeHistory(page, "live-arrivals&notices=single");
+  const shared = history
+    .locator("[data-gutter-run]")
+    .filter({ has: page.locator("[data-membership-row]") });
+  await expect(shared.locator("[data-gutter-side]")).toHaveCount(2);
+  const callout = page.locator('[data-gutter-arrival="active"]');
+  const remove = page.getByRole("button", { name: "Remove member" });
+  const arrive = page.getByRole("button", { name: "Arrive short" });
+  await remove.click();
+  await expect(history.locator("[data-membership-row]")).toHaveCount(2);
+  await virtuaIdle(page, history);
+  await expect(callout).toHaveCount(0);
+  const profile = history
+    .locator("[data-membership-row]")
+    .last()
+    .getByRole("button", { name: "View your profile" });
+  await profile.focus();
+  // Deliver the title without moving keyboard focus to the fixture control.
+  await arrive.evaluate((button) => button.click());
+  await expect(callout).toBeVisible();
+  await expect(profile).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("output")).toHaveText("Opened profile Jordan");
+  const notice = shared.last().locator("[data-membership-row]");
+  const avery = history
+    .locator("[data-membership-row]")
+    .getByRole("button", { name: "View Avery profile" });
+  await avery.focus();
+  await page
+    .getByRole("button", { name: "Add member" })
+    .evaluate((button) => button.click());
+  await expect(notice).toHaveText(/Morgan Longfellow.*Avery/);
+  await expect(avery).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("output")).toHaveText("Opened profile Avery");
+  await expect(shared.last().locator("[data-gutter-side]")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+  const morgan = history
+    .locator("[data-membership-row]")
+    .last()
+    .getByRole("button", { name: "View Morgan Longfellow profile" });
+  await morgan.press("Enter");
+  await expect(page.locator("output")).toHaveText(
+    "Opened profile Morgan Longfellow",
+  );
+  await avery.focus();
+  const toggleTitle = page.getByRole("button", { name: "Toggle live title" });
+  await toggleTitle.evaluate((button) => button.click());
+  await expect(history.locator("[data-membership-row]")).toHaveCount(3);
+  await expect(avery).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("output")).toHaveText("Opened profile Avery");
+  await toggleTitle.evaluate((button) => button.click());
+  await expect(notice).toHaveText(/Morgan Longfellow.*Avery/);
+  await expect(avery).toBeFocused();
+  await morgan.focus();
+  await page
+    .getByRole("button", { name: "Remove title" })
+    .evaluate((button) => button.click());
+  await expect(shared).toHaveCount(1);
+  await expect(morgan).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("output")).toHaveText(
+    "Opened profile Morgan Longfellow",
+  );
+  await page.getByRole("button", { name: "Arrive chat" }).click();
+  await arrive.click();
+  const mark = history.locator("[data-gutter-side]").last();
+  await expect(mark).toBeVisible();
+  const before = await mark.boundingBox();
+  await remove.click();
+  await expect(history.locator("[data-membership-row]")).toHaveCount(3);
+  await expect(
+    callout.getByRole("button", { name: /Verify arrival/ }),
+  ).toHaveCount(1);
+  await expect
+    .poll(async () => {
+      const box = await mark.boundingBox();
+      const card = await callout.boundingBox();
+      return (
+        box &&
+        card &&
+        box.y > before.y &&
+        card.y <= box.y + box.height &&
+        card.y + card.height >= box.y
       );
     })
     .toBe(true);

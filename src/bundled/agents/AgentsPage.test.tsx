@@ -37,6 +37,7 @@ import {
   type ReactNode,
 } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentAvatars } from "../../features/agents/avatar-packs";
 import type {
   Agent,
   AgentCreateProps,
@@ -432,6 +433,7 @@ function setup(
     interruptible: () => false,
     hostedInstructions: () => undefined,
     hostedAttention: () => undefined,
+    callHostedTool: () => Promise.reject(new Error("unused")),
     interrupt: vi.fn(async () => false),
     assignConversationFolder: vi.fn(async () => "/folder"),
     conversationFolder: () => undefined,
@@ -4844,6 +4846,45 @@ it("shows the archive notice for your agent that runs on another device", async 
   }
 });
 
+it("plays an agent's animated picture once when its preview opens, and again when pointed at", () => {
+  const load = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const pause = vi
+    .spyOn(HTMLMediaElement.prototype, "pause")
+    .mockImplementation(() => {});
+  vi.useFakeTimers();
+  try {
+    setup([
+      {
+        ...agent("Ada", 1),
+        place: "elsewhere",
+        picture: agentAvatars[0]?.url ?? "",
+      },
+    ]);
+    const grid = screen.getByRole("grid", { name: "Agents" });
+    fireEvent.click(within(grid).getByText("Ada"));
+    const preview = screen.getByRole("region", { name: "Agent profile" });
+    const opening = preview.querySelector("video");
+    const portrait = opening?.closest("span");
+    if (!opening || !portrait) throw new Error("Missing opening play");
+    Object.defineProperty(opening, "duration", { value: 10 });
+    fireEvent.playing(opening);
+    // Pointing at it meanwhile, then leaving, changes nothing.
+    fireEvent.pointerEnter(portrait);
+    fireEvent.pointerLeave(portrait);
+    act(() => vi.advanceTimersByTime(4_999));
+    expect(preview.querySelectorAll("video")).toHaveLength(1);
+    expect(opening).toHaveAttribute("data-phase", "playing");
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(preview.querySelector("video")).toBeNull();
+    fireEvent.pointerEnter(portrait);
+    expect(preview.querySelectorAll("video")).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    load.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it("asks before choosing another agent discards an unsaved draft", async () => {
   const user = userEvent.setup();
   const { agents } = setup([agent("Ada", 1), agent("Bo", 2)], {
@@ -7141,6 +7182,78 @@ describe("team editor visits", () => {
     expect(screen.queryByRole("form", { name: "Edit Crew" })).toBeNull();
     show(at(visit, "team"));
     expect(screen.getByRole("form", { name: "Edit Crew" })).toBeInTheDocument();
+  });
+
+  it("opens on Your teams when routed to the tab", () => {
+    setup([agent("Ada", 1)], {
+      teams: [crew("r1", "Hi.")],
+      page: at(
+        { ...page, route: { version: 1, params: { tab: "teams" } } },
+        "teams",
+      ),
+    });
+    expect(screen.getByRole("tab", { name: "Your teams" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.getByRole("list", { name: "Teams" })).toBeInTheDocument();
+  });
+
+  it("opens an agent on its Memory tab when routed there", () => {
+    const ada = agent("Ada", 1);
+    setup([ada], {
+      page: at(
+        {
+          ...page,
+          route: { version: 1, params: { agent: ada.pubkey, tab: "memory" } },
+        },
+        "memory",
+      ),
+    });
+    expect(screen.getByRole("tab", { name: "Memory" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  });
+
+  it("asks before an agent's visit discards another agent's unsaved settings", async () => {
+    const user = userEvent.setup();
+    const ada = agent("Ada", 1);
+    const bo = agent("Bo", 2);
+    const memory = {
+      ...page,
+      route: { version: 1, params: { agent: ada.pubkey, tab: "memory" } },
+    } as const;
+    const view = setup([ada, bo], {
+      dirtySettings: true,
+      page: at(memory, "memory"),
+    });
+    const show = (where: ReturnType<typeof at>) =>
+      view.rerender(
+        <AgentsPage agents={view.agents} relay={view.relay} {...where} />,
+      );
+    await user.click(
+      within(screen.getByRole("grid", { name: "Agents" })).getByText("Bo"),
+    );
+    await user.click(screen.getByRole("tab", { name: "Identity" }));
+    await user.type(screen.getByRole("textbox", { name: "Reply" }), "!");
+    // Back to Ada's Memory tab asks; Keep editing stays on Bo's edit.
+    show(at(memory, "memory-back"));
+    await user.click(
+      within(
+        await screen.findByRole("alertdialog", { name: "Discard changes?" }),
+      ).getByRole("button", { name: "Keep editing" }),
+    );
+    expect(screen.getByRole("textbox", { name: "Reply" })).toHaveValue(
+      "Bo says hi!",
+    );
+    show(at(memory, "memory-again"));
+    await user.click(
+      within(
+        await screen.findByRole("alertdialog", { name: "Discard changes?" }),
+      ).getByRole("button", { name: "Discard changes" }),
+    );
+    expect(screen.getByRole("heading", { name: "Ada" })).toBeInTheDocument();
   });
 
   it("ends the team's visit when its editor closes", async () => {

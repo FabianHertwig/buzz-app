@@ -11,7 +11,9 @@ import {
   historyActive,
   historyRoute,
   historyTarget,
+  agentMemoryRoute,
   teamRoute,
+  teamsTabRoute,
 } from "./routes";
 import {
   historyPresentation,
@@ -60,6 +62,7 @@ import { AgentCard, AgentPortrait, TeamCard } from "./AgentCard";
 import { AgentInventoryDrag, DraggableAgentRow } from "./AgentInventoryDrag";
 import { useAgentOrder } from "./agent-order";
 import { AgentCreateDialog, TypeIcon } from "./AgentCreateDialog";
+import { usePlayOnOpen } from "../../features/profiles/use-pointed-play";
 import { NewAgentTile } from "./NewAgentTile";
 import type { ChannelChoice } from "../../features/agents/attention";
 import {
@@ -434,10 +437,15 @@ export function AgentsPage({
         show();
       });
   };
-  // Opened for one of your agents, such as from a card sent in chat.
+  // Opened for one of your agents, such as from a card sent in chat, or on
+  // its Memory tab, such as from a plugin showing its memory.
+  const routedMemory =
+    routed && navigation.target.kind === "page"
+      ? agentMemoryRoute(navigation.target.route?.params)
+      : undefined;
   const routedAgent =
     routed && navigation.target.kind === "page"
-      ? agentRoute(navigation.target.route?.params)
+      ? (agentRoute(navigation.target.route?.params) ?? routedMemory)
       : undefined;
   const routedEntry = navigation?.entryId;
   // Opened for one of your teams, such as from a version link.
@@ -445,6 +453,11 @@ export function AgentsPage({
     routed && navigation.target.kind === "page"
       ? teamRoute(navigation.target.route?.params)
       : undefined;
+  // Opened on Your teams, such as from a plugin offering to add a team.
+  const routedTeams =
+    routed &&
+    navigation.target.kind === "page" &&
+    teamsTabRoute(navigation.target.route?.params);
   // An editor with unsaved edits or a Save running, which Back leaves open
   // as it leaves an agent's panel.
   const teamBusy = useRef(false);
@@ -535,13 +548,23 @@ export function AgentsPage({
     // another agent's visit leaves a running save or restart open, so its
     // failure still shows.
     if (!routedAgent || !routedEntry || teamBusy.current) return;
-    const { selectedKey, unsaved } = leave.current;
+    const { browse, selectedKey, unsaved } = leave.current;
     if (unsaved.saving && routedAgent !== selectedKey) return;
-    setEditingTeam(undefined);
-    setSharedSelection(undefined);
-    setTab("yours");
-    setSelectedKey(routedAgent);
+    // Another agent's unsaved edits are asked about first, as choosing it is.
+    browse(routedAgent, () => {
+      setEditingTeam(undefined);
+      setSharedSelection(undefined);
+      setTab("yours");
+    });
   }, [routedAgent, routedEntry]);
+  useEffect(() => {
+    if (!routedTeams || !routedEntry) return;
+    // An agent's unsaved edits are asked about first, as choosing a team is.
+    leave.current.browse(undefined, () => {
+      setSharedSelection(undefined);
+      setTab("teams");
+    });
+  }, [routedTeams, routedEntry]);
   const returnTo = (next: Tab) => () => {
     setFlow(undefined);
     changeTab(next);
@@ -802,6 +825,9 @@ export function AgentsPage({
           />
         )}
         key={selected.pubkey}
+        memoryRequest={
+          routedMemory === selected.pubkey ? routedEntry : undefined
+        }
         agents={agents}
         agent={selected}
         type={typeOf(selected)}
@@ -1825,10 +1851,15 @@ function PeekIdentity({
   detail: string;
   onClose(): void;
 }) {
+  const [portrait, play, point] = usePlayOnOpen<HTMLSpanElement>(agent.picture);
   return (
     <div className={styles.peekIdentity}>
-      <span className={styles.portraitLarge}>
-        <AgentPortrait agent={agent} community={agent.relay || undefined} />
+      <span ref={portrait} {...point} className={styles.portraitLarge}>
+        <AgentPortrait
+          agent={agent}
+          community={agent.relay || undefined}
+          play={play}
+        />
       </span>
       <div className="grid min-w-0 flex-1 gap-0.5">
         <h3 className="m-0 truncate text-heading">{agent.name}</h3>

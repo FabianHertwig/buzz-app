@@ -721,20 +721,48 @@ test("reads each page's preferences in one bounded request", async ({
         .filter((_, n) => n % 2 === 0)
         .map((id) => ({ id, value: { pinned: true } })),
     });
-    // Two selected entries span 255 preferences. The read must stay cheap
-    // on the first page and when the same page is read again.
-    const spread = window.artifactTest.open("viewer", "relay", "test", {
+    // A repeated ID and an ID with no preference sit between the first and
+    // last selected entries. The range batch fills before the last two IDs.
+    const definition = {
       name: "spread",
-      project: ({ record }) =>
-        record.id === name(0) || record.id === name(254)
-          ? [{ index: "spread", value: "", order: record.id }]
-          : [],
-    });
+      project: ({ record }) => {
+        const orders = record.local?.orders ?? [];
+        return orders.length
+          ? [
+              ...orders.map((order) => ({ index: "spread", value: "", order })),
+              { index: "member", value: "yes", order: record.id },
+            ]
+          : [];
+      },
+    };
+    const spread = window.artifactTest.open(
+      "viewer",
+      "relay",
+      "test",
+      definition,
+    );
     const many = Array.from({ length: 255 }, (_, n) => name(n));
     await spread.importBatch({
-      records: many.map((id) => ({ id, local: {} })),
-      preferences: many.map((id) => ({ id, value: { seen: id } })),
+      records: many.map((id, n) => ({
+        id,
+        local: {
+          orders: { 0: ["b", "d"], 250: ["c"], 254: ["a"] }[n] ?? [],
+        },
+      })),
+      preferences: many
+        .filter((id) => id !== name(250))
+        .map((id) => ({ id, value: { seen: id } })),
     });
+    const other = window.artifactTest.open(
+      "other",
+      "relay",
+      "test",
+      definition,
+    );
+    await other.importBatch({
+      preferences: [{ id: name(250), value: { seen: "other viewer" } }],
+    });
+    other.close();
     const counts = { requests: 0, transactions: 0, batchedPreferences: 0 };
     const methods = ["get", "getAll", "getAllKeys", "openCursor", "count"];
     const originals = methods.map((method) => IDBObjectStore.prototype[method]);
@@ -761,6 +789,11 @@ test("reads each page's preferences in one bounded request", async ({
       const page = await read();
       return {
         ...counts,
+        copies: new Set(
+          page.entries
+            .filter(({ record }) => record.id === name(0))
+            .map(({ preference }) => preference),
+        ).size,
         rows: page.entries.map(({ record, preference }) => [
           record.id,
           preference ?? null,
@@ -768,7 +801,7 @@ test("reads each page's preferences in one bounded request", async ({
       };
     };
     const query = { index: "archive", value: "false", limit: 20 };
-    const spreadQuery = { index: "spread", value: "", limit: 2 };
+    const spreadQuery = { index: "spread", value: "", limit: 4 };
     try {
       return {
         page: await measure(() => c.page(query)),
@@ -781,6 +814,12 @@ test("reads each page's preferences in one bounded request", async ({
         ),
         spread: await measure(() => spread.page(spreadQuery)),
         spreadRepeated: await measure(() => spread.page(spreadQuery)),
+        spreadMatching: await measure(() =>
+          spread.pageMatching({
+            ...spreadQuery,
+            membership: { index: "member", value: "yes" },
+          }),
+        ),
       };
     } finally {
       for (const [n, method] of methods.entries())
@@ -798,6 +837,7 @@ test("reads each page's preferences in one bounded request", async ({
     transactions: 1,
     requests: 2 + 20 + 1,
     batchedPreferences: 10,
+    copies: 1,
     rows: rows(range(20)),
   });
   expect(result.repeated).toEqual(result.page);
@@ -806,19 +846,290 @@ test("reads each page's preferences in one bounded request", async ({
     transactions: 1,
     requests: 3 + 20 + 1,
     batchedPreferences: 20,
+    copies: 1,
     rows: rows(range(20, 2)),
   });
-  // The batch ends at task-002. The last entry reads its own preference.
+  // The range batch ends at task-003. Read both later IDs directly.
   expect(result.spread).toEqual({
     transactions: 1,
-    requests: 2 + 2 + 1 + 1,
-    batchedPreferences: 3,
-    rows: [name(0), name(254)].map((id) => [id, { seen: id }]),
+    requests: 2 + 4 + 1 + 2,
+    batchedPreferences: 4,
+    copies: 2,
+    rows: [
+      [name(254), { seen: name(254) }],
+      [name(0), { seen: name(0) }],
+      [name(250), null],
+      [name(0), { seen: name(0) }],
+    ],
   });
-  // After a full batch, each entry reads its own preference.
-  expect(result.spreadRepeated).toEqual({
+  // Each read decides from its own rows, so a repeat costs the same.
+  expect(result.spreadRepeated).toEqual(result.spread);
+  expect(result.spreadMatching).toEqual({
     ...result.spread,
-    batchedPreferences: 0,
+    requests: result.spread.requests + 1,
+  });
+});
+
+// Both windows project the same way, so a preference write reindexes alike.
+function installProbeCollection() {
+  const name = (n) => `task-${String(n).padStart(3, "0")}`;
+  const selections = {
+    wide: [0, 1, 2, 280, 290, 450, 550],
+    sparse: [280, 282, 284, 286, 288, 400, 450, 500, 550, 599],
+  };
+  const members = Object.entries(selections).map(([index, numbers]) => [
+    index,
+    new Set(numbers.map(name)),
+  ]);
+  window.probeName = name;
+  window.openProbe = () =>
+    window.artifactTest.open("viewer", "relay", "test", {
+      name: "probe",
+      project: ({ record }) => [
+        { index: "all", value: "", order: record.id },
+        ...members
+          .filter(([, ids]) => ids.has(record.id))
+          .map(([index]) => ({ index, value: "", order: record.id })),
+      ],
+    });
+}
+
+// Past a full value batch, keys show which selected IDs need a read. A page
+// that finds most of its preferences sets the handle's dense hint; a page
+// read under the hint that finds many missing clears it.
+test("reads only the preferences each page selects, decided per page", async ({
+  page,
+  context,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const other = await context.newPage();
+  await open(other, storageUrl);
+  await page.evaluate(installProbeCollection);
+  await other.evaluate(installProbeCollection);
+  await page.evaluate(async () => {
+    const name = window.probeName;
+    const c = window.openProbe();
+    const ids = Array.from({ length: 600 }, (_, n) => name(n));
+    await c.importBatch({
+      records: ids.map((id) => ({ id, local: {} })),
+      preferences: [...ids.slice(0, 300), name(550), name(580)].map((id) => ({
+        id,
+        value: { seen: id },
+      })),
+    });
+    const counts = new Map();
+    const methods = ["get", "getAll", "getAllKeys", "openCursor", "count"];
+    const originals = methods.map((method) => IDBObjectStore.prototype[method]);
+    for (const [n, method] of methods.entries())
+      IDBObjectStore.prototype[method] = function (...args) {
+        const label = `${this.name}.${method}`;
+        counts.set(label, (counts.get(label) ?? 0) + 1);
+        return originals[n].apply(this, args);
+      };
+    window.measure = async (index, limit) => {
+      counts.clear();
+      const result = await c.page({ index, value: "", limit });
+      const reads = Object.fromEntries(counts);
+      const direct = await c.getMany(
+        result.entries.map(({ record }) => record.id),
+      );
+      return {
+        requests: Object.values(reads).reduce((sum, n) => sum + n, 0),
+        preferences: {
+          getAll: reads["preferences.getAll"] ?? 0,
+          getAllKeys: reads["preferences.getAllKeys"] ?? 0,
+          get: reads["preferences.get"] ?? 0,
+        },
+        rows: result.entries.map(({ record, preference }) => [
+          record.id,
+          preference ?? null,
+        ]),
+        sameAsDirect: JSON.stringify(result.entries) === JSON.stringify(direct),
+      };
+    };
+  });
+  const measured = await page.evaluate(async () => ({
+    wide: await window.measure("wide", 7),
+    sparse: await window.measure("sparse", 10),
+    all: await window.measure("all", 20),
+    sparseAgain: await window.measure("sparse", 10),
+  }));
+  const name = (n) => `task-${String(n).padStart(3, "0")}`;
+  const saved = new Set([
+    ...Array.from({ length: 300 }, (_, n) => n),
+    550,
+    580,
+  ]);
+  const rows = (numbers, changed = {}) =>
+    numbers.map((n) => [
+      name(n),
+      changed[n] ?? (saved.has(n) ? { seen: name(n) } : null),
+    ]);
+  // The first batch ends at task-007 and the key batch is full at task-263.
+  // Every later ID reads directly, including the missing task-450. Six of
+  // seven IDs have a preference, which sets the dense hint.
+  expect(measured.wide).toEqual({
+    requests: 2 + 7 + 1 + 1 + 4,
+    preferences: { getAll: 1, getAllKeys: 1, get: 4 },
+    rows: rows([0, 1, 2, 280, 290, 450, 550]),
+    sameAsDirect: true,
+  });
+  const sparseRows = rows([280, 282, 284, 286, 288, 400, 450, 500, 550, 599]);
+  // Under the hint each ID reads directly. Four of ten miss, which clears it.
+  expect(measured.sparse).toEqual({
+    requests: 2 + 10 + 10,
+    preferences: { getAll: 0, getAllKeys: 0, get: 10 },
+    rows: sparseRows,
+    sameAsDirect: true,
+  });
+  // The first batch ends at task-290. Of the later IDs, only task-550 has a key.
+  const sparse = {
+    requests: 2 + 10 + 1 + 1 + 1,
+    preferences: { getAll: 1, getAllKeys: 1, get: 1 },
+    rows: sparseRows,
+    sameAsDirect: true,
+  };
+  expect(measured.all).toEqual({
+    requests: 2 + 20 + 1,
+    preferences: { getAll: 1, getAllKeys: 0, get: 0 },
+    rows: rows(Array.from({ length: 20 }, (_, n) => n)),
+    sameAsDirect: true,
+  });
+  expect(measured.sparseAgain).toEqual(sparse);
+  await other.evaluate(async () => {
+    const c = window.openProbe();
+    const value = () => ({ seen: "other window" });
+    await c.preferences.update(window.probeName(400), value);
+    await c.preferences.update(window.probeName(550), value);
+  });
+  const afterWrite = await page.evaluate(() => window.measure("sparse", 10));
+  const written = { seen: "other window" };
+  expect(afterWrite).toEqual({
+    requests: 2 + 10 + 1 + 1 + 2,
+    preferences: { getAll: 1, getAllKeys: 1, get: 2 },
+    rows: rows([280, 282, 284, 286, 288, 400, 450, 500, 550, 599], {
+      400: written,
+      550: written,
+    }),
+    sameAsDirect: true,
+  });
+});
+
+// In a dense collection, a page's ID range holds mostly unselected
+// preferences. The hint only picks the reads: every page equals the same page
+// from a new handle and a direct lookup.
+test("reads each ID directly while a handle's pages stay dense", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const result = await page.evaluate(async () => {
+    const name = (n) => `task-${String(n).padStart(3, "0")}`;
+    const openDense = () =>
+      window.artifactTest.open("viewer", "relay", "test", {
+        name: "dense",
+        project: ({ record }) => [
+          ...(record.local?.listed
+            ? [{ index: "listed", value: "", order: record.id }]
+            : []),
+          // One entry listed twice, which gets its own preference copy.
+          ...(record.id === name(10)
+            ? [{ index: "listed", value: "", order: `${record.id}~` }]
+            : []),
+        ],
+      });
+    const c = openDense();
+    const ids = Array.from({ length: 200 }, (_, n) => name(n));
+    await c.importBatch({
+      records: ids.map((id, n) => ({ id, local: { listed: n % 5 === 0 } })),
+      preferences: ids.map((id) => ({ id, value: { seen: id } })),
+    });
+    const listed = (numbers) => ({
+      records: numbers.map((n) => ({
+        id: `${name(n)}-new`,
+        local: { listed: true },
+      })),
+    });
+    const counts = new Map();
+    // Runs once, as the next preference request is queued.
+    let onPreferenceRead;
+    const methods = ["get", "getAll", "getAllKeys"];
+    const originals = methods.map((method) => IDBObjectStore.prototype[method]);
+    for (const [n, method] of methods.entries())
+      IDBObjectStore.prototype[method] = function (...args) {
+        const request = originals[n].apply(this, args);
+        if (this.name !== "preferences") return request;
+        counts.set(method, (counts.get(method) ?? 0) + 1);
+        onPreferenceRead?.();
+        onPreferenceRead = undefined;
+        return request;
+      };
+    const first = { index: "listed", value: "", limit: 20 };
+    const second = { ...first, after: { id: name(90), order: name(90) } };
+    const read = async (query) => {
+      counts.clear();
+      const { entries } = await c.page(query);
+      const preferences = Object.fromEntries(counts);
+      const copies = entries
+        .filter(({ record }) => record.id === name(10))
+        .map(({ preference }) => preference);
+      const fresh = await openDense().page(query);
+      const direct = await c.getMany(entries.map(({ record }) => record.id));
+      const text = JSON.stringify(entries);
+      return {
+        preferences,
+        copies: [copies.length, new Set(copies).size],
+        sameAsFresh: text === JSON.stringify(fresh.entries),
+        sameAsDirect: text === JSON.stringify(direct),
+      };
+    };
+    try {
+      const dense = await read(first);
+      const hinted = await read(first);
+      onPreferenceRead = () =>
+        window.dispatchEvent(
+          new PageTransitionEvent("pageshow", { persisted: true }),
+        );
+      const resetDuring = await read(first);
+      const afterReset = await read(first);
+      await c.importBatch(listed([100]));
+      const mixed = await read(second);
+      await c.importBatch(listed(Array.from({ length: 9 }, (_, n) => n * 5)));
+      const turned = await read(first);
+      const sparse = await read(first);
+      return { dense, hinted, resetDuring, afterReset, mixed, turned, sparse };
+    } finally {
+      for (const [n, method] of methods.entries())
+        IDBObjectStore.prototype[method] = originals[n];
+    }
+  });
+  const same = { sameAsFresh: true, sameAsDirect: true };
+  // Nineteen IDs from task-000 to task-090. The value batch ends at task-019
+  // and the probe finds all 15 later IDs, so the page sets the hint.
+  const ranged = {
+    preferences: { getAll: 1, getAllKeys: 1, get: 15 },
+    copies: [2, 2],
+    ...same,
+  };
+  expect(result).toEqual({
+    dense: ranged,
+    hinted: { preferences: { get: 19 }, copies: [2, 2], ...same },
+    // A reset arrives after this hinted page queued its first read. It clears
+    // the hint, and the page, which chose its reads before it, cannot set the
+    // hint again: the next page reads a range and sets it.
+    resetDuring: { preferences: { get: 19 }, copies: [2, 2], ...same },
+    afterReset: ranged,
+    // One of 20 IDs misses, which keeps the hint.
+    mixed: { preferences: { get: 20 }, copies: [0, 0], ...same },
+    // Nine of 19 IDs miss, which clears the hint.
+    turned: { preferences: { get: 19 }, copies: [2, 2], ...same },
+    // The value batch ends at task-019; six later IDs have a key.
+    sparse: {
+      preferences: { getAll: 1, getAllKeys: 1, get: 6 },
+      copies: [2, 2],
+      ...same,
+    },
   });
 });
 
@@ -1097,8 +1408,16 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
       if (this.name === "entries") writes.push(this.name);
       return remove.apply(this, args);
     };
+    let preferenceReads = 0;
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (...args) {
+      if (this.name === "preferences") preferenceReads++;
+      return get.apply(this, args);
+    };
     try {
       await c.applyBatch(structuredClone(batch));
+      // Unchanged records return before they read a preference.
+      const batchPreferenceReads = preferenceReads;
       await c.preferences.update("task", () => ({ rank: 0, pinned: false }));
       await c.importBatch({
         records: [{ id: "task", local: { title: "discarded retry" } }],
@@ -1108,6 +1427,7 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
       return {
         writes,
         projections,
+        batchPreferenceReads,
         before,
         after: await c.get("task"),
         indexed: await c.page({
@@ -1123,10 +1443,12 @@ test("reuses unchanged stored state and indexes after repeat delivery", async ({
     } finally {
       IDBObjectStore.prototype.put = put;
       IDBObjectStore.prototype.delete = remove;
+      IDBObjectStore.prototype.get = get;
     }
   });
   expect(result.writes).toEqual([]);
   expect(result.projections).toBe(0);
+  expect(result.batchPreferenceReads).toBe(0);
   expect(result.after).toEqual(result.before);
   expect(result.indexed.entries).toEqual([result.before]);
   expect(result.imported).toBe(true);
@@ -1271,6 +1593,202 @@ test("changes only affected index keys and rolls back an invalid projection", as
   ]);
   expect(result.removed.next.entries).toEqual([]);
   expect(result.removed.stable.entries).toEqual([]);
+});
+
+for (const changed of ["target access", "input revision"]) {
+  test(`checks committed ${changed} before a peer notice arrives`, async ({
+    page,
+    context,
+    storageUrl,
+  }) => {
+    const peer = await context.newPage();
+    await open(peer, storageUrl);
+    await peer.evaluate(async () => {
+      const c = window.artifactTest.open();
+      const refresh = await c.beginRefresh("all");
+      const records = ["article", "section", "unrelated"].map((id) => ({
+        id,
+        channelId: "channel",
+        type: "test.task",
+        revision: { id: "A", content: "{}" },
+      }));
+      await c.applyBatch({
+        source: "all",
+        refresh,
+        records,
+        availability: [
+          {
+            id: "article",
+            expectedRevision: "A",
+            value: { state: "available" },
+          },
+        ],
+      });
+      await c.importBatch({
+        preferences: [{ id: "section", value: { rank: 1 } }],
+      });
+      const foreign = window.artifactTest.open("viewer", "relay", "other");
+      await foreign.importBatch({ records: [{ id: "foreign", local: {} }] });
+      window.commitChange = (changed) =>
+        c.applyBatch({
+          source: "all",
+          refresh,
+          ...(changed === "target access"
+            ? {
+                availability: [
+                  {
+                    id: "article",
+                    expectedRevision: "A",
+                    value: { state: "unavailable", reason: "access" },
+                  },
+                ],
+              }
+            : {
+                records: [
+                  {
+                    ...records[1],
+                    revision: { id: "B", content: '{"section":"moved"}' },
+                  },
+                ],
+              }),
+        });
+    });
+    await open(page, storageUrl);
+    const prepared = await page.evaluate(async () => {
+      const Channel = BroadcastChannel;
+      window.heldHints = 0;
+      window.BroadcastChannel = class extends Channel {
+        set onmessage(_listener) {
+          super.onmessage = () => window.heldHints++;
+        }
+      };
+      const c = window.artifactTest.open();
+      let notices = 0;
+      c.subscribe(() => notices++);
+      window.deliveredHints = [];
+      c.subscribeChanges((change) => window.deliveredHints.push(change));
+      const inputIds = ["foreign", "section"];
+      const [before, parent] = await c.getMany(["article", "section"]);
+      window.write = async (pinned) => {
+        const reads = [];
+        const transactions = new Set();
+        const methods = [
+          "get",
+          "getAll",
+          "getAllKeys",
+          "openCursor",
+          "openKeyCursor",
+        ];
+        const original = methods.map((name) => [
+          name,
+          IDBObjectStore.prototype[name],
+        ]);
+        for (const [name, method] of original) {
+          IDBObjectStore.prototype[name] = function (key, ...args) {
+            if (this.name === "records" || this.name === "preferences") {
+              reads.push([this.name, name, key?.at?.(-1)]);
+              transactions.add(this.transaction);
+            }
+            return method.call(this, key, ...args);
+          };
+        }
+        let observed;
+        try {
+          const ids = [...inputIds];
+          const update = c.preferences.updateWithArtifacts(
+            "article",
+            ids,
+            (target, [foreign, section]) => {
+              observed = {
+                access: target?.record.availability.state,
+                revision: section?.record.current.id,
+                rank: section?.preference.rank,
+                foreign: foreign?.record.id,
+              };
+              if (
+                observed.access === before.record.availability.state &&
+                observed.revision === parent.record.current.id
+              )
+                return { ...target.preference, pinned };
+            },
+          );
+          ids[1] = "unrelated";
+          await update;
+        } finally {
+          for (const [name, method] of original)
+            IDBObjectStore.prototype[name] = method;
+        }
+        return {
+          reads: reads.sort(),
+          transactions: transactions.size,
+          observed,
+          preference: await c.preferences.get("article"),
+          notices,
+          hints: window.deliveredHints.slice(),
+        };
+      };
+      return window.write(true);
+    });
+    const reads = [
+      ["preferences", "get", "article"],
+      ["preferences", "get", "section"],
+      ["records", "get", "article"],
+      ["records", "get", "foreign"],
+      ["records", "get", "section"],
+    ];
+    expect(prepared).toEqual({
+      reads,
+      transactions: 1,
+      observed: {
+        access: "available",
+        revision: "A",
+        rank: 1,
+        foreign: undefined,
+      },
+      preference: { pinned: true },
+      notices: 1,
+      hints: [{ ids: ["article"] }],
+    });
+
+    await peer.evaluate((changed) => window.commitChange(changed), changed);
+    await page.waitForFunction(() => window.heldHints === 1);
+    const guarded = await page.evaluate(() => window.write(false));
+    expect(guarded).toEqual({
+      reads,
+      transactions: 1,
+      observed: {
+        access: changed === "target access" ? "unavailable" : "available",
+        revision: changed === "input revision" ? "B" : "A",
+        rank: 1,
+        foreign: undefined,
+      },
+      preference: { pinned: true },
+      notices: prepared.notices,
+      hints: prepared.hints,
+    });
+  });
+}
+
+test("aborts guarded preference updates and rejects oversized input lists", async ({
+  page,
+  storageUrl,
+}) => {
+  await open(page, storageUrl);
+  const result = await page.evaluate(async () => {
+    const c = window.artifactTest.open();
+    const oversized = await c.preferences
+      .updateWithArtifacts("article", Array(17).fill("section"), () => true)
+      .catch((error) => error.message);
+    const aborted = await c.preferences
+      .updateWithArtifacts("article", [], () => {
+        throw new Error("Input check failed");
+      })
+      .catch((error) => error.message);
+    return { oversized, aborted, entry: await c.get("article") };
+  });
+  expect(result.oversized).toContain("at most 16 input IDs");
+  expect(result.aborted).toBe("Input check failed");
+  expect(result.entry).toBeUndefined();
 });
 
 test("commits changed local data, preferences, revisions and availability", async ({
