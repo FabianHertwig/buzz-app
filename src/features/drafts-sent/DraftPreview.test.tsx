@@ -761,6 +761,12 @@ it.each([false, true])(
     const region = screen.getByRole("region", { name: "Draft for #Design" });
     const editor = await within(region).findByRole("textbox");
     await waitFor(() => expect(editor).toHaveTextContent("Cleanup later"));
+    // A thread's composer sends once its thread has loaded.
+    await waitFor(() =>
+      expect(
+        within(region).getByRole("button", { name: "Send message" }),
+      ).toBeEnabled(),
+    );
     const stored = `buzz-view.v1:${JSON.stringify([h.session.scope, key])}`;
     const setItem = Storage.prototype.setItem;
     const fail = vi
