@@ -6069,6 +6069,12 @@ it("combines nested groups across plugins by parent path, flattens singletons an
       .getAllByRole("menuitem")
       .map((item) => item.textContent),
   ).toEqual(["Archive CSV", "Archive JSON"]);
+  // Focus enters a submenu just after it appears; until then ArrowLeft closes its parent.
+  await waitFor(() =>
+    expect(
+      within(archiveFormats).getByRole("menuitem", { name: "Archive CSV" }),
+    ).toHaveFocus(),
+  );
   await user.keyboard("{ArrowLeft}");
   await waitFor(() =>
     expect(
