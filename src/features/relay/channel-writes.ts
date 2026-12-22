@@ -18,7 +18,7 @@ import { withdraw } from "./withdraw";
 import type { ChannelQueries, ChannelSummary } from "./contracts";
 import { RELAY_READ_TIMEOUT_MS, type RelayReader } from "./reader";
 import { ReadError, RelayReadTooLarge } from "./errors";
-import type { EventData, RelayEvent } from "./events";
+import { newer, type EventData, type RelayEvent } from "./events";
 import type { ProfileQueries } from "./profile-directory";
 
 export const DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS = 7 * 24 * 60 * 60;
@@ -683,7 +683,9 @@ export function createChannelWrites(
       // A failed read says nothing about the channel: only a completed strong
       // read that came back without metadata means the owner can't read it.
       let settleFailed = false;
-      let read: ReadonlyMap<string, "confirmed" | "failed"> | undefined;
+      let read:
+        | ReadonlyMap<string, "confirmed" | "failed" | "empty">
+        | undefined;
       if (unsettled.length)
         read = await channels
           .settleMembership?.(unsettled, {
@@ -698,14 +700,14 @@ export function createChannelWrites(
       const unconfirmed: string[] = [];
       for (const [id, lists] of named) {
         const answer = channels.membership?.(id);
-        const held = channels.appliedRoster?.(id);
+        const held = channels.currentRoster?.(id)?.roster;
         if (answer?.status === "settled") {
           if (!held) unconfirmed.push(id);
           else if (names(held)) list(id, held);
         } else if (
           answer?.status === "unknown" &&
           !settleFailed &&
-          read?.get(id) === "confirmed"
+          (read?.get(id) === "confirmed" || read?.get(id) === "empty")
         ) {
           // Still no metadata after a strong read: a viewer removed from a
           // private channel can't read it. With only the relay's own lists
@@ -823,7 +825,7 @@ export function createChannelWrites(
       if (
         answer?.status === "unknown" &&
         !failed &&
-        read?.get(id) === "confirmed"
+        (read?.get(id) === "confirmed" || read?.get(id) === "empty")
       ) {
         unknown = true;
         return relayAuthor;
@@ -835,24 +837,32 @@ export function createChannelWrites(
       return answer.signer;
     };
     const signer = await settledSigner();
+    // The signer's list, and the outgoing authority's handoff, which is the
+    // list that counts until the signer publishes its own.
+    const authors =
+      unknown || !membershipAuthority
+        ? [signer]
+        : (channels.currentRoster?.(id)?.authors ?? [signer]);
     const events = await discovery.read(
       [
         {
           kinds: [39002],
-          authors: [signer],
+          authors: [...authors],
           "#d": [id],
-          limit: 1,
+          limit: authors.length,
           consistency: "strong",
         },
       ],
       { signal: asked, fresh: true, priority: "foreground" },
     );
-    const roster = events.find(
-      (event) =>
-        event.kind === 39002 &&
-        event.pubkey === signer &&
-        event.tags.some(([name, value]) => name === "d" && value === id),
-    );
+    const roster = events
+      .filter(
+        (event) =>
+          event.kind === 39002 &&
+          authors.includes(event.pubkey) &&
+          event.tags.some(([name, value]) => name === "d" && value === id),
+      )
+      .reduce<RelayEvent | undefined>(newer, undefined);
     if (!roster)
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
@@ -881,8 +891,10 @@ export function createChannelWrites(
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
       );
-    const held: RelayEvent | undefined = channels.appliedRoster?.(id);
-    if (!held || held.pubkey !== (stays ? relayAuthor : answer?.signer))
+    const held: RelayEvent | undefined = stays
+      ? channels.appliedRoster?.(id)
+      : channels.currentRoster?.(id)?.roster;
+    if (!held || (stays && held.pubkey !== relayAuthor))
       throw new Error(
         "Could not refresh channel membership. Retry to continue.",
       );

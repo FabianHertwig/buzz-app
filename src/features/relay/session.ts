@@ -166,9 +166,11 @@ import type {
   LiveSubscription,
 } from "./live";
 import { RESUME_READ_AGE } from "./live";
+import { MEMBERSHIP_UNCONFIRMED, type HeldAnswer } from "./held-answer";
 import {
   hasEventProof,
   hasTag,
+  newer,
   type ReadFilter,
   type RelayEvent,
   type EventData,
@@ -1883,12 +1885,24 @@ export function createRelaySession(
     // NIP-34/NIP-MP metadata is global; channel tags are associations, not ACLs.
     return events;
   });
+  // Settled first, like the write check: a channel whose authority is changing
+  // has no signer yet, and these report the change as unconfirmed.
+  const rosterAuthors = (id: string, signal?: AbortSignal) =>
+    settledAuthors(id, signal, false).then(({ authors }) => authors);
+  // What discovery holds for a channel's roster after a response was applied,
+  // for the readers that decide from it.
+  // Only where a channel can have an authority: elsewhere the response a read
+  // returns is the relay's own list, and what it says is applied as before.
+  const nipMa = transport?.membershipAuthority === true;
+  const heldRoster: HeldAnswer = (id) => channels.queries.currentRoster?.(id);
   const details = createChannelDetails({
     reader: transport && !options.cachedOnly ? requests.reader : undefined,
     writer: transport?.channelDetails,
     labels: transport?.channelIdentity === true,
     viewer: transport?.viewer ?? "",
     relayAuthor: transport?.relayAuthor ?? "",
+    rosterAuthors,
+    held: nipMa ? heldRoster : undefined,
     canAccess: (id) => !closed && channels.canParticipate(id),
     acceptDiscovery: (events) => channels.acceptDiscovery(events),
   });
@@ -1897,6 +1911,12 @@ export function createRelaySession(
     writer: transport?.channelLifecycle,
     viewer: transport?.viewer ?? "",
     relayAuthor: transport?.relayAuthor ?? "",
+    rosterAuthors,
+    held: nipMa ? heldRoster : undefined,
+    confirmLeft: nipMa
+      ? async (id, signal) =>
+          (await channels.unlisted([id], signal)).includes(id)
+      : undefined,
     canAccess: (id) => !closed && channels.canParticipate(id),
     acceptDiscovery: (events) => channels.acceptDiscovery(events),
     removed: (id) => {
@@ -1910,6 +1930,8 @@ export function createRelaySession(
     writer: transport?.memberAdministration,
     viewer: transport?.viewer ?? "",
     relayAuthor: transport?.relayAuthor ?? "",
+    rosterAuthors,
+    held: nipMa ? heldRoster : undefined,
     canAccess: (id) =>
       !closed && !revoking && !cacheClearing && canReadRemote(id),
     acceptDiscovery: (events) => channels.acceptDiscovery(events),
@@ -3003,15 +3025,19 @@ export function createRelaySession(
     // the next authority), so the check repeats against the signer it moved
     // to: the handoff list says who was a member before, not now.
     for (let attempt = 0; ; attempt++) {
-      const signer = await settledSigner(channelId, signal, waits);
+      const { signer, authors } = await settledAuthors(
+        channelId,
+        signal,
+        waits,
+      );
       const events = await requests
         .readMentionRoster(
           {
             kinds: [39002],
             consistency: "strong",
-            authors: [signer],
+            authors: [...authors],
             "#d": [channelId],
-            limit: 1,
+            limit: authors.length,
           },
           waits ? "background" : "foreground",
           signal,
@@ -3033,14 +3059,20 @@ export function createRelaySession(
         throw new PublishDeferred(MEMBERSHIP_MOVED);
       // Transport verifies signatures. Require positive evidence at this exact
       // authority/coordinate; an empty or failed read is unknown, never permission.
-      const roster = events[0];
+      // During a handoff the outgoing authority's list is current until the
+      // next one publishes, so either key's list is evidence: the newest.
+      const roster = events.reduce<RelayEvent | undefined>(newer, undefined);
       const coordinates = roster?.tags.filter(([name]) => name === "d");
       if (
-        events.length !== 1 ||
+        !events.length ||
+        events.length > authors.length ||
+        events.some(
+          (item) =>
+            item.kind !== 39002 ||
+            !authors.includes(item.pubkey) ||
+            !hasTag(item, "d", channelId),
+        ) ||
         !roster ||
-        roster.kind !== 39002 ||
-        roster.pubkey !== signer ||
-        !hasTag(roster, "d", channelId) ||
         coordinates?.length !== 1 ||
         coordinates[0]?.length !== 2
       )
@@ -3062,8 +3094,8 @@ export function createRelaySession(
       // The recipients are judged by the roster discovery holds after applying
       // this response, never the raw one: a list discovery refused already put
       // the channel in transition above.
-      const held = channels.appliedRoster(channelId);
-      if (!held || held.pubkey !== signer)
+      const held = channels.queries.currentRoster?.(channelId)?.roster;
+      if (!held)
         throw new PublishDeferred(
           "Could not verify current channel membership; refresh and retry",
         );
@@ -3080,21 +3112,24 @@ export function createRelaySession(
     }
   }
   const MENTION_HOPS = 4;
-  /** The key to ask for this channel's roster: the signer discovery's chain
-   * reached, after following the chain to what the relay says. A channel
-   * still in transition has no answer: the check defers. */
-  async function settledSigner(
+  /** The keys to ask for this channel's roster (`currentRoster`'s `authors`:
+   * the signer discovery's chain reached, and the outgoing authority whose
+   * handoff list is current until the next one publishes), after following
+   * the chain to what the relay says; `signer` is the first. A channel still
+   * in transition has no answer: the check defers. */
+  async function settledAuthors(
     channelId: string,
     signal: AbortSignal | undefined,
     waits: boolean,
-  ) {
+  ): Promise<{ signer: string; authors: readonly string[] }> {
     const queries = channels.queries;
-    if (!queries.membership)
-      return (
+    if (!queries.membership || !queries.currentRoster) {
+      const signer =
         queries.get?.(channelId)?.membershipAuthority ??
         transport?.relayAuthor ??
-        ""
-      );
+        "";
+      return { signer, authors: [signer] };
+    }
     if (queries.membership(channelId)?.status !== "settled")
       await queries
         .settleMembership?.([channelId], {
@@ -3109,11 +3144,10 @@ export function createRelaySession(
           );
         });
     const answer = queries.membership(channelId);
-    if (answer?.status !== "settled")
-      throw new PublishDeferred(
-        "Channel membership is changing; refresh and retry",
-      );
-    return answer.signer;
+    const current = queries.currentRoster(channelId);
+    if (answer?.status !== "settled" || current?.status !== "settled")
+      throw new PublishDeferred(MEMBERSHIP_UNCONFIRMED);
+    return { signer: answer.signer, authors: current.authors };
   }
   const channelWrites = createChannelWrites(
     writes?.outbox,
@@ -4824,7 +4858,7 @@ export function createRelaySession(
         (summary.channelType !== "stream" && summary.channelType !== "forum")
       )
         return "denied";
-      const roster = channels.appliedRoster(channel);
+      const roster = channels.queries.currentRoster?.(channel)?.roster;
       if (!roster) return "unknown";
       const entries = roster.tags.filter(
         ([name, key]) => name === "p" && key === caller,
