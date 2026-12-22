@@ -11095,6 +11095,246 @@ it("keeps an agent the viewer tagged again after removing Buzz's tag, when the r
   });
 });
 
+const onHoney = {
+  replyParentId: "honey",
+  threadSeed: { id: "root:honey", mentions: [first.pubkey] },
+};
+const onBob = {
+  replyParentId: "bob",
+  threadSeed: { id: "root:bob", mentions: [] },
+};
+const onThread = {
+  replyParentId: undefined,
+  threadSeed: { id: "root", mentions: [first.pubkey] },
+};
+const sendDraft = async (h: ReturnType<typeof mount>) => {
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  return sentReply(h);
+};
+
+it("leaves a tag the viewer removed out after a reply to someone else's message is chosen and cancelled", () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(honeyAgent);
+  expect(h.input()).toHaveValue("@Honey ");
+  removeHoney();
+  h.retarget(onBob);
+  h.retarget(onThread);
+  expect(h.input()).toHaveValue("");
+});
+
+it("leaves a tag the viewer removed out when the thread's seed is read again", () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(honeyAgent);
+  removeHoney();
+  // The viewer's latest message is looked up again, as after a disconnect.
+  h.retarget({ threadSeed: { id: "root:", mentions: [] } });
+  h.retarget(onThread);
+  expect(h.input()).toHaveValue("");
+});
+
+it("tags the agent whose message Reply is chosen on in a box typed in and cleared", async () => {
+  const h = mount({
+    threadRootId: "root",
+    threadSeed: { id: "root:", mentions: [] },
+  });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "hi");
+  await h.user.clear(h.input());
+  h.retarget(onHoney);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("tags the thread's agent again in a typed draft once a reply to someone else's message is cancelled", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  h.retarget(onBob);
+  expect(h.input().value).not.toContain("@Honey");
+  h.retarget(onThread);
+  expect(await sendDraft(h)).toMatchObject({
+    text: "@Honey thanks",
+    mentions: [first.pubkey],
+  });
+});
+
+it("adds no tag to a draft typed after a send, though Buzz swapped a tag in the draft sent before it", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  h.holdReplies(false);
+  await h.user.type(h.input(), "thanks");
+  h.retarget(onBob);
+  await sendDraft(h);
+  h.retarget({ replyParentId: undefined, threadSeed: onBob.threadSeed });
+  await h.user.type(h.input(), "more");
+  h.retarget(onHoney);
+  expect(h.input()).toHaveValue("more");
+});
+
+it("drops the tag Buzz added, and keeps the viewer's own for the same agent, when the reply moves to someone else's message", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  act(() => {
+    h.commands().insertMention(first);
+  });
+  expect(h.input().value.match(/@Honey/g)).toHaveLength(2);
+  h.retarget(onBob);
+  expect(h.input().value.match(/@Honey/g)).toHaveLength(1);
+  expect(await sendDraft(h)).toMatchObject({
+    mentions: [first.pubkey],
+    parent: "bob",
+  });
+});
+
+it("tags another of the viewer's agents in a typed draft once the agent list loads after its message was chosen", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  h.setLibrary([], "loading");
+  h.retarget({
+    replyParentId: "bea",
+    threadSeed: { id: "root:bea", mentions: [second.pubkey] },
+  });
+  expect(h.input().value).not.toContain("@Honey");
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  h.setLibrary([], "ready");
+  expect(await sendDraft(h)).toMatchObject({
+    text: "@Bea thanks",
+    mentions: [second.pubkey],
+    parent: "bea",
+  });
+});
+
+it("drops the agent Buzz tagged from a draft holding only a file when the reply moves to someone else's message", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  h.retarget({
+    session: {
+      ...h.session,
+      attachments: { upload: vi.fn(async () => uploadDescriptor("notes")) },
+    } as unknown as RelaySession,
+  });
+  attachByPaste(h.input());
+  await screen.findByText("notes.txt");
+  expect(h.input()).toHaveValue("@Honey ");
+  h.retarget(onBob);
+  expect(h.input().value).not.toContain("@Honey");
+});
+
+it("drops the agent Buzz tagged from a draft put back when its upload fails after the reply moved to someone else's message", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  const upload = deferred<ReturnType<typeof uploadDescriptor>>();
+  h.retarget({
+    session: {
+      ...h.session,
+      attachments: { upload: vi.fn(() => upload.promise) },
+    } as unknown as RelaySession,
+  });
+  await h.user.type(h.input(), "thanks");
+  attachByPaste(h.input());
+  await screen.findByText("notes.txt");
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+  h.retarget(onBob);
+  await act(async () => upload.reject(new Error("offline")));
+  await waitFor(() => expect(h.input().value).toContain("thanks"));
+  expect(h.input().value).not.toContain("@Honey");
+});
+
+it("keeps the agent Buzz tagged in a typed draft when the reply moves to another of that agent's messages while a set is on", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  h.setWorkspaceDefault({ source: "latest-message" });
+  h.retarget({
+    replyParentId: "honey-2",
+    threadSeed: { id: "root:honey-2", mentions: [first.pubkey] },
+  });
+  expect(await sendDraft(h)).toMatchObject({
+    mentions: [first.pubkey],
+    parent: "honey-2",
+  });
+});
+
+it("drops the agent Buzz tagged from a typed draft restored after its reply target was dropped while the thread was closed", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(honeyAgent);
+  await h.user.type(h.input(), "thanks");
+  act(() => h.input().blur());
+  h.unmount();
+  const reopened = mount({
+    threadRootId: "root",
+    threadSeed: { id: "root:", mentions: [] },
+  });
+  reopened.setProfiles(honeyAgent);
+  expect(await sendDraft(reopened)).toMatchObject({
+    text: "thanks",
+    mentions: [],
+  });
+});
+
+it("tags the reply target's agent again in an untouched box once a page default that took over clears", () => {
+  const h = mount({
+    threadRootId: "root",
+    threadSeed: { id: "root:", mentions: [] },
+  });
+  h.holdReplies(false);
+  h.retarget(onHoney);
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("@Honey ");
+  h.setWorkspaceDefault(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+  h.setWorkspaceDefault(undefined);
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("drops the agent Buzz tagged before a page default turned on, when the reply moves to someone else's message", async () => {
+  const h = mount({ threadRootId: "root", ...onHoney });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  await h.user.type(h.input(), "thanks");
+  h.setWorkspaceDefault(second.pubkey);
+  h.retarget(onBob);
+  expect(await sendDraft(h)).toEqual({
+    text: "thanks",
+    mentions: [],
+    parent: "bob",
+  });
+});
+
+it("tags the thread's agent again in a typed draft when a reply target is cancelled after a page default cleared", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  await h.user.type(h.input(), "thanks");
+  h.setWorkspaceDefault(second.pubkey);
+  h.retarget(onBob);
+  h.setWorkspaceDefault(undefined);
+  h.retarget(onThread);
+  expect(await sendDraft(h)).toMatchObject({
+    text: "@Honey thanks",
+    mentions: [first.pubkey],
+  });
+});
+
 it.each(["idle", "loading", "error"] as const)(
   "withdraws the tagged agent for a reply to someone else's message while the agent list is %s",
   async (status) => {

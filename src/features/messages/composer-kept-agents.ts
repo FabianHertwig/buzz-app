@@ -109,6 +109,7 @@ function agentsAt(child: EditorNode, agent: KeepsAgent) {
     agent: chosen,
     automatic,
     seeded,
+    seededFor,
   } = recipient;
   return {
     keys: [pubkey],
@@ -122,6 +123,9 @@ function agentsAt(child: EditorNode, agent: KeepsAgent) {
         ...(chosen === true ? { agent: chosen } : {}),
         ...(automatic === true ? { automatic } : {}),
         ...(seeded === true ? { seeded } : {}),
+        ...(seeded === true && typeof seededFor === "string"
+          ? { seededFor }
+          : {}),
       },
       editAsText: false,
     }),

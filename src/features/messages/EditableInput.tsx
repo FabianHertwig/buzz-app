@@ -1887,27 +1887,36 @@ export function EditableInput({
       const added = recipients.filter((person) => !existing.has(person.pubkey));
       const tr = closeHistory(editor.state.tr);
       deleteMentions(tr, source, (pubkey) => !requested.has(pubkey));
-      if (added.length) {
-        const at = Selection.atStart(tr.doc).from;
-        const code = tr.doc.resolve(at).parent.type.spec.code;
-        tr.insert(
-          at,
-          Fragment.fromArray(
-            added.flatMap((person) => [
-              code
-                ? composerSchema.text(`@${person.name}`, [
-                    composerSchema.marks.recipient.create(person),
-                  ])
-                : composerSchema.nodes.token.create({
-                    source: `@${person.name}`,
-                    recipient: person,
-                    editAsText: false,
-                  }),
-              composerSchema.text(" "),
-            ]),
-          ),
-        );
-      }
+      insertMentions(tr, added);
+      return commitWithinLimits(tr);
+    };
+    /** Mentions at the start of the draft, each followed by a space. */
+    const insertMentions = (
+      tr: Transaction,
+      added: readonly MentionRecipient[],
+    ) => {
+      if (!added.length) return;
+      const at = Selection.atStart(tr.doc).from;
+      const code = tr.doc.resolve(at).parent.type.spec.code;
+      tr.insert(
+        at,
+        Fragment.fromArray(
+          added.flatMap((person) => [
+            code
+              ? composerSchema.text(`@${person.name}`, [
+                  composerSchema.marks.recipient.create(person),
+                ])
+              : composerSchema.nodes.token.create({
+                  source: `@${person.name}`,
+                  recipient: person,
+                  editAsText: false,
+                }),
+            composerSchema.text(" "),
+          ]),
+        ),
+      );
+    };
+    const commitWithinLimits = (tr: Transaction) => {
       const next = projectComposerDocument(tr.doc).draft;
       if (
         next.recipients.length > 32 ||
@@ -1915,6 +1924,28 @@ export function EditableInput({
       )
         return false;
       return commitMentions(tr);
+    };
+    const replaceSeeded = (recipients: readonly MentionRecipient[]) => {
+      if (!editable() || composing.current || editor.composing) return false;
+      const source = projection();
+      const tr = closeHistory(editor.state.tr);
+      const staying = new Set<string>();
+      // Later tags first: earlier positions stay valid.
+      for (const span of [...source.draft.recipients].reverse()) {
+        if (!span.seeded || span.team !== undefined) continue;
+        const token = source.tokens.find((item) => item.start === span.start);
+        const next = recipients.find((item) => item.pubkey === span.pubkey);
+        // The same agent keeps its place, now tagged for the new target.
+        if (token && next && !staying.has(span.pubkey)) {
+          staying.add(span.pubkey);
+          tr.setNodeAttribute(token.from, "recipient", next);
+        } else deleteSpan(tr, source, span);
+      }
+      insertMentions(
+        tr,
+        recipients.filter((person) => !staying.has(person.pubkey)),
+      );
+      return !tr.docChanged || commitWithinLimits(tr);
     };
     /** The typed `@name` becomes one atom the host resolves later: one undo
      * step, like a selected mention, and the caret moves past the key that
@@ -4029,6 +4060,7 @@ export function EditableInput({
       setSelectionRange: { configurable: true, value: setRange },
       insertText: { configurable: true, value: insert },
       replaceRecipients: { configurable: true, value: replaceRecipients },
+      replaceSeeded: { configurable: true, value: replaceSeeded },
       insertPendingMention: {
         configurable: true,
         value: insertPendingMention,

@@ -118,6 +118,9 @@ export type ComposerInputElement = HTMLDivElement & {
     focus?: boolean,
   ): boolean | "typed";
   replaceRecipients(recipients: readonly MentionRecipient[]): boolean;
+  /** Swap the tags Buzz seeded for `recipients`, tag by tag: every other tag
+   * stays, even one for the same person. */
+  replaceSeeded(recipients: readonly MentionRecipient[]): boolean;
   /** Replace the typed `@name` with a chip the host is still resolving,
    * followed by the key that ended it (a space by default); the returned id
    * names it until `settlePendingMention`. One undo step. */

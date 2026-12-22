@@ -224,6 +224,7 @@ export const composerSchema = new Schema<
         agent: { default: null },
         automatic: { default: null },
         seeded: { default: null },
+        seededFor: { default: null },
       },
       inclusive: false,
       toDOM: () => ["span", { spellcheck: "false" }, 0],
@@ -891,7 +892,8 @@ function project(doc: EditorNode) {
         !!previous.explicit === (identity.attrs.explicit === true) &&
         !!previous.agent === (identity.attrs.agent === true) &&
         !!previous.automatic === (identity.attrs.automatic === true) &&
-        !!previous.seeded === (identity.attrs.seeded === true)
+        !!previous.seeded === (identity.attrs.seeded === true) &&
+        (previous.seededFor ?? null) === (identity.attrs.seededFor ?? null)
       )
         recipients[recipients.length - 1] = { ...previous, end: text.length };
       else
@@ -902,6 +904,10 @@ function project(doc: EditorNode) {
           ...(identity.attrs.agent === true ? { agent: true } : {}),
           ...(identity.attrs.automatic === true ? { automatic: true } : {}),
           ...(identity.attrs.seeded === true ? { seeded: true } : {}),
+          ...(identity.attrs.seeded === true &&
+          typeof identity.attrs.seededFor === "string"
+            ? { seededFor: identity.attrs.seededFor }
+            : {}),
           start,
           end: text.length,
         });

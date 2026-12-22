@@ -17,6 +17,10 @@ export type MentionRecipient = Readonly<{
    * recipient set's suggestion is `automatic` instead, never both: it is saved and
    * sent differently. */
   seeded?: true;
+  /** The reply target a `seeded` tag was added for: the message Reply was
+   * chosen on, or "" for the thread's own reply box. A tag saved before this
+   * was recorded has none. */
+  seededFor?: string;
   /** The chooser offered this recipient as an agent. */
   agent?: true;
   /** Typed with `@.`: the message names them without notifying them, as a
@@ -52,15 +56,29 @@ export function editorMention({
   agent,
   quiet,
   seeded,
+  seededFor,
 }: MentionRecipient): MentionRecipient {
+  const buzz = seeded === true && !humanMentionSelection;
   return {
     pubkey,
     name,
     ...(humanMentionSelection ? { explicit: true } : {}),
     ...(agent === true ? { agent } : {}),
     ...(quiet === true ? { quiet } : {}),
-    ...(seeded === true && !humanMentionSelection ? { seeded } : {}),
+    ...(buzz ? { seeded } : {}),
+    ...(buzz && typeof seededFor === "string" ? { seededFor } : {}),
   };
+}
+
+/** A seeded tag, marked with the reply target it was added for; the thread's
+ * own reply box is the empty target. */
+export function seededFor<T extends MentionRecipient>(
+  recipient: T,
+  target: string | undefined,
+): T {
+  return recipient.seeded
+    ? { ...recipient, seededFor: target ?? "" }
+    : recipient;
 }
 
 export const hasHumanMentionSelection = () => humanMentionSelection;
@@ -217,6 +235,7 @@ export function mentionDraft(value: unknown): MentionDraft {
           agent,
           automatic,
           seeded,
+          seededFor,
         }) => ({
           pubkey,
           name,
@@ -227,6 +246,11 @@ export function mentionDraft(value: unknown): MentionDraft {
           ...(agent === true ? { agent } : {}),
           ...(automatic === true ? { automatic } : {}),
           ...(seeded === true && automatic !== true ? { seeded } : {}),
+          ...(seeded === true &&
+          automatic !== true &&
+          typeof seededFor === "string"
+            ? { seededFor }
+            : {}),
         }),
       ),
     ...(named.length
