@@ -3,6 +3,7 @@ import { createRelaySession } from "./session";
 import { ReadError } from "./errors";
 import { keypair, profile } from "./testing";
 import type { ReadFilter, RelayEvent } from "./events";
+import type { LiveCallbacks } from "./live";
 
 const owners: ReturnType<typeof createRelaySession>[] = [];
 beforeEach(() => {
@@ -21,19 +22,29 @@ function setup(options?: Parameters<typeof createRelaySession>[1]) {
     async (_filters: readonly ReadFilter[], _signal?: AbortSignal) =>
       [] as RelayEvent[],
   );
+  let live: LiveCallbacks | undefined;
   const owner = createRelaySession(
     {
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
       query,
       media: () => undefined,
-      subscribe: () => ({ update() {}, retry() {}, dispose() {} }),
+      subscribe: (callbacks) => {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
     },
     options,
   );
   owners.push(owner);
   const filter = [{ kinds: [0], authors: [viewer.pubkey], limit: 1 }];
-  return { owner, query, viewer, filter };
+  /** Connects and completes the first reconnect refresh. */
+  const establish = async () => {
+    live?.state({ status: "connected", routes: [] });
+    live?.established?.(undefined);
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  return { owner, query, viewer, filter, establish, live: () => live };
 }
 
 it("retries a finite public read without changing transport edge classification", async () => {
@@ -160,6 +171,36 @@ it("surfaces a cached-only inbox failure without retrying it", async () => {
   expect(h.query).not.toHaveBeenCalled();
 });
 
+it("recovers Activity feeds only on demand, one read per recovery tick", async () => {
+  const h = setup();
+  const reads = (kind: number) =>
+    h.query.mock.calls.filter(([filters]) =>
+      filters.some((filter) => filter["#p"] && filter.kinds?.includes(kind)),
+    ).length;
+  // Session recovery owns reads that start after the first reconnect refresh.
+  await h.establish();
+  // Nobody asked for Activity: a credential change reads neither feed.
+  h.owner.session.recovery?.retryAll();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect([reads(40002), reads(7)]).toEqual([0, 0]);
+  h.query.mockRejectedValue(new ReadError("unavailable", "offline", 503));
+  void h.owner.session.inboxFeed.refresh();
+  await vi.advanceTimersByTimeAsync(5_250);
+  expect(reads(40002)).toBe(4);
+  expect(h.owner.session.inboxFeed.snapshot()).toMatchObject({
+    status: "error",
+    transient: true,
+  });
+  // Each tick reads once; recovery's own backoff spaces them.
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(reads(40002)).toBe(5);
+  await vi.advanceTimersByTimeAsync(1_999);
+  expect(reads(40002)).toBe(5);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(reads(40002)).toBe(6);
+  expect(reads(7)).toBe(0);
+});
+
 it("retries a transient inbox read through the session", async () => {
   const h = setup();
   h.query.mockRejectedValueOnce(new TypeError("offline"));
@@ -167,4 +208,160 @@ it("retries a transient inbox read through the session", async () => {
   await vi.advanceTimersByTimeAsync(750);
   await pending;
   expect(h.owner.session.inboxFeed.snapshot().status).toBe("ready");
+});
+
+const activityReads = (
+  query: ReturnType<typeof setup>["query"],
+  kind: number,
+) =>
+  query.mock.calls.filter(([filters]) =>
+    filters.some((filter) => filter["#p"] && filter.kinds?.includes(kind)),
+  ).length;
+const signIn = () =>
+  new ReadError("denied", "Federated sign-in is required", 403);
+
+it.each([
+  ["feed", 40002],
+  ["reactions", 7],
+] as const)(
+  "rereads a refused %s read when credentials change",
+  async (name, kind) => {
+    const h = setup();
+    const source =
+      name === "feed"
+        ? h.owner.session.inboxFeed
+        : h.owner.session.inboxFeed.reactions;
+    // Settle the roster first, so a credential change has only this to read.
+    h.owner.session.channels.refreshList?.();
+    await vi.advanceTimersByTimeAsync(0);
+    let denied = true;
+    h.query.mockImplementation(async (filters) => {
+      if (denied && filters.some((filter) => filter.kinds?.includes(kind)))
+        throw signIn();
+      return [];
+    });
+    await source.refresh();
+    expect(source.snapshot().status).toBe("error");
+    denied = false;
+    h.owner.session.recovery?.retryAll();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.snapshot().status).toBe("ready");
+  },
+);
+
+it.each([
+  ["feed", 40002],
+  ["reactions", 7],
+] as const)(
+  "rereads a %s read refused while credentials changed",
+  async (name, kind) => {
+    const h = setup();
+    const source =
+      name === "feed"
+        ? h.owner.session.inboxFeed
+        : h.owner.session.inboxFeed.reactions;
+    let release!: () => void;
+    let held = true;
+    h.query.mockImplementation(async (filters) => {
+      if (held && filters.some((filter) => filter.kinds?.includes(kind))) {
+        held = false;
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        throw signIn();
+      }
+      return [];
+    });
+    const pending = source.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    h.owner.session.recovery?.retryAll();
+    release();
+    await pending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(source.snapshot().status).toBe("ready");
+    expect(activityReads(h.query, kind)).toBe(2);
+  },
+);
+
+const unavailable = () => new ReadError("unavailable", "offline", 503);
+/** Which Activity feed a query is the initial read of: 0 feed, 1 reactions. */
+const initialRead = (filters: readonly ReadFilter[]) =>
+  !filters[0]?.["#p"]
+    ? -1
+    : filters[0].kinds?.includes(7)
+      ? 1
+      : filters[0].kinds?.includes(40002)
+        ? 0
+        : -1;
+
+it.each(["first", "second"])(
+  "recovers both feeds when startup reads fail after the %s connection is established",
+  async (connection) => {
+    const h = setup();
+    const { inboxFeed: feed } = h.owner.session;
+    if (connection === "second") {
+      await h.establish();
+      h.live()?.state({ status: "retrying", routes: [] });
+    }
+    let down = true;
+    const attempts = [0, 0];
+    const held: (() => void)[] = [];
+    h.query.mockImplementation(async (filters) => {
+      const index = initialRead(filters);
+      if (index < 0 || !down) return [];
+      attempts[index] = (attempts[index] ?? 0) + 1;
+      // The last finite attempt is still running when replay finishes.
+      if (attempts[index] === 4) {
+        await new Promise<void>((resolve) => held.push(resolve));
+        throw unavailable();
+      }
+      throw unavailable();
+    });
+    void feed.refresh();
+    void feed.reactions.refresh();
+    for (let i = 0; i < 100 && held.length < 2; i++)
+      await vi.advanceTimersByTimeAsync(100);
+    expect(held).toHaveLength(2);
+    // The reconnect refresh joins the reads still running.
+    await h.establish();
+    down = false;
+    for (const release of held) release();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(feed.snapshot().status).toBe("ready");
+    expect(feed.reactions.snapshot().status).toBe("ready");
+  },
+);
+
+it("recovers reactions when the pass queued by establishment fails", async () => {
+  const h = setup();
+  const { reactions } = h.owner.session.inboxFeed;
+  // A dropped connection: the next replay has not finished.
+  await h.establish();
+  h.live()?.state({ status: "retrying", routes: [] });
+  let down = true;
+  let reads = 0;
+  let release!: () => void;
+  h.query.mockImplementation(async (filters) => {
+    if (initialRead(filters) !== 1) return [];
+    reads++;
+    // The startup read succeeds after establishment queues another pass.
+    if (reads === 1)
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    else if (down) throw unavailable();
+    return [];
+  });
+  void reactions.refresh();
+  await vi.advanceTimersByTimeAsync(0);
+  await h.establish();
+  release();
+  await vi.advanceTimersByTimeAsync(5_250);
+  expect(reactions.snapshot()).toMatchObject({
+    status: "error",
+    transient: true,
+  });
+  down = false;
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(reactions.snapshot().status).toBe("ready");
 });

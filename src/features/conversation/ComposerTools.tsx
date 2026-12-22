@@ -1,3 +1,4 @@
+import { isBundledContribution } from "../../plugins/provenance";
 import {
   memo,
   useLayoutEffect,
@@ -15,9 +16,13 @@ import type {
   TargetOpener,
 } from "./contracts";
 import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
+import { InsertTeamContext, type InsertTeam } from "./insert-team";
 import { useTargetOpener } from "./opener";
 
-type HostToolProps = Omit<ComposerToolProps, keyof TargetOpener>;
+type HostToolProps = Omit<ComposerToolProps, keyof TargetOpener> & {
+  /** Reaches bundled tools alone, through `InsertTeamContext`. */
+  insertTeam?: InsertTeam;
+};
 
 const order = (tool: ComposerTool) =>
   Number.isFinite(tool.order) ? (tool.order ?? 0) : 0;
@@ -66,25 +71,34 @@ export const ComposerTools = memo(function ComposerTools({
     </>
   );
 });
+/** Just the fields the contract gives a tool's mention: a tool inserts a
+ * mention that notifies, never one named without notifying. Anything else
+ * passes through for the composer to reject. */
+const notifying = <T,>(recipient: T): T => {
+  if (!recipient || typeof recipient !== "object") return recipient;
+  const { pubkey, name, agent } = recipient as Record<string, unknown>;
+  return { pubkey, name, ...(agent ? { agent } : {}) } as T;
+};
 // Props are stable across keystrokes when the host passes stable commands.
 const OwnedTool = memo(function OwnedTool({
   tool,
   registry,
+  insertTeam,
   ...props
 }: HostToolProps & {
   tool: Contribution<ComposerTool>;
   registry: ContributionReader<ComposerTool>;
 }) {
-  const current = useRef(props);
+  const current = useRef({ ...props, insertTeam });
   useLayoutEffect(() => {
-    current.current = props;
+    current.current = { ...props, insertTeam };
   });
   // Made during render, so the tool draws on its first render instead of
   // after a second commit. A set works only between its commit and cleanup;
   // a reveal after cleanup renders a fresh set, so retired ones stay retired.
   const [generation, renew] = useReducer((count: number) => count + 1, 0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new generation replaces a retired set.
-  const { commands, lifetime } = useMemo(() => {
+  const { commands, teams, lifetime } = useMemo(() => {
     const lifetime: {
       live: boolean;
       retired: boolean;
@@ -127,9 +141,15 @@ const OwnedTool = memo(function OwnedTool({
       insertText: (text) =>
         active() ? current.current.insertText(text) : false,
       insertMention: (recipient) =>
-        active() ? current.current.insertMention(recipient) : false,
+        active() ? current.current.insertMention(notifying(recipient)) : false,
       insertMentions: (recipients) =>
-        active() ? current.current.insertMentions(recipients) : false,
+        active()
+          ? current.current.insertMentions(
+              Array.isArray(recipients)
+                ? recipients.map(notifying)
+                : recipients,
+            )
+          : false,
       replaceRecipients: (recipients) =>
         active() ? current.current.replaceRecipients(recipients) : false,
       replaceRecipientsIfEmpty: (recipients) =>
@@ -144,7 +164,13 @@ const OwnedTool = memo(function OwnedTool({
         if (active()) current.current.focus();
       },
     };
-    return { commands, lifetime };
+    const teams: InsertTeam | undefined = isBundledContribution(tool)
+      ? (recipients, team) =>
+          active()
+            ? (current.current.insertTeam?.(recipients, team) ?? false)
+            : false
+      : undefined;
+    return { commands, teams, lifetime };
   }, [tool, registry, generation]);
   useLayoutEffect(() => {
     if (lifetime.retired) return renew();
@@ -161,11 +187,13 @@ const OwnedTool = memo(function OwnedTool({
   // A host that cannot attach withholds capture, so capture tools hide.
   const { capture, ...rest } = commands;
   return (
-    <Tool
-      {...props}
-      {...rest}
-      {...(props.capture && capture ? { capture } : {})}
-      {...opener}
-    />
+    <InsertTeamContext value={insertTeam && teams}>
+      <Tool
+        {...props}
+        {...rest}
+        {...(props.capture && capture ? { capture } : {})}
+        {...opener}
+      />
+    </InsertTeamContext>
   );
 });

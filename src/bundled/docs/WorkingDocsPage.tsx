@@ -658,6 +658,7 @@ function DocPanelContents({
       <DocDocument
         address={initial}
         workspace={workspace}
+        autoFocus={false}
         onChange={(doc) => setTitle(docDisplayTitle(doc))}
         onUnavailable={() => setTitle("Doc")}
         onOpen={open}

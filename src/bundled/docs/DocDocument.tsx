@@ -116,6 +116,7 @@ export function DocDocument({
   view,
   onViewChange,
   active = true,
+  autoFocus = true,
   headerActionsTarget,
   created,
 }: {
@@ -130,6 +131,8 @@ export function DocDocument({
   view?: DocumentView | undefined;
   onViewChange?: ((view: DocumentView) => void) | undefined;
   active?: boolean;
+  /** A side panel leaves opening focus with its host's main conversation. */
+  autoFocus?: boolean;
   headerActionsTarget?: HTMLElement | null;
   created?: CreatedDoc | undefined;
 }) {
@@ -157,10 +160,10 @@ export function DocDocument({
   });
   const titleInput = useRef<HTMLTextAreaElement>(null);
   const pendingFocus = useRef(created?.focus);
-  const needsFocus = useRef(true);
+  const needsFocus = useRef(autoFocus);
   useLayoutEffect(() => {
-    if (active) needsFocus.current = true;
-  }, [active]);
+    if (active) needsFocus.current = autoFocus;
+  }, [active, autoFocus]);
   const [canEdit, setCanEdit] = useState(!!initialDoc?.editable);
   const [blocking, setBlocking] = useState(false);
   const [refreshing, setRefreshing] = useState(true);

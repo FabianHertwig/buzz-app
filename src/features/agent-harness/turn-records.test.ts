@@ -73,6 +73,16 @@ it("leaves out tags naming the thread root in thread context only", () => {
   expect(contentFields("hi", tags).tags).toEqual(tags);
 });
 
+it("says in history which mentions were a team, by its name", () => {
+  const ada = "c".repeat(64);
+  const team = ["buzz:team", "Honey Crew", pubkey, ada];
+  const tags = [["p", pubkey], ["p", ada], team, ["client-id", "1"]];
+  expect(contentFields("@Mic @Ada hi", tags)).toEqual({
+    content: "@Mic @Ada hi",
+    tags: [["p", pubkey], ["p", ada], team],
+  });
+});
+
 it("keeps an event's meaning tags and drops its channel and transport tags", () => {
   const tags = [
     ["h", "chan"],

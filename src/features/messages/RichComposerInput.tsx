@@ -11,8 +11,10 @@ import { avatarMedia } from "../../shared/avatar-source";
 import type { ConversationExtensions } from "../conversation/contracts";
 import type { Profile } from "../relay/contracts";
 import { emojiMatches, type CustomEmoji } from "../relay/emoji";
-import type { ComposerSession } from "./composer-session";
+import { fullSession, type ComposerSession } from "./composer-session";
+import { useHostTargetOpener } from "../conversation/opener";
 import { profileKey } from "../profiles/target";
+import { TeamPeek } from "../profiles/TeamPeek";
 import { scanMarkdown } from "../relay/message-content";
 import { MessageMarkdown } from "./MessageMarkdown";
 import type { MentionDraft } from "./mention-draft";
@@ -20,6 +22,7 @@ import { useReferenceDirectory } from "./ReferenceText";
 import {
   readComposerSnapshot,
   composerMarkdownContext,
+  tokenRecipients,
 } from "./composer-document";
 import { messageLinkParts } from "./message-link-parts";
 import { parseBuzzLink } from "../navigation/buzz-links";
@@ -124,6 +127,80 @@ const TokenChip = memo(function TokenChip({
   );
 });
 
+type TeamChipProps = {
+  name: string;
+  /** Named as the draft's other chips name them; `muted` ones won't be
+   * notified. */
+  members: readonly { pubkey: string; name: string; muted: boolean }[];
+  /** Why the chip is muted, when none of its members will be notified. */
+  muted: string | undefined;
+  session: ComposerSession;
+  channelId: string;
+  /** Where its span starts in the draft. */
+  start: number;
+  /** Removes the whole team at `start`; absent while the draft can't change. */
+  onRemove: ((start: number) => void) | undefined;
+};
+/** Members are read anew on each keystroke; the same ones are no change. */
+const sameTeamChip = (a: TeamChipProps, b: TeamChipProps) =>
+  a.name === b.name &&
+  a.muted === b.muted &&
+  a.session === b.session &&
+  a.channelId === b.channelId &&
+  a.start === b.start &&
+  a.onRemove === b.onRemove &&
+  a.members.length === b.members.length &&
+  a.members.every(
+    (member, index) =>
+      member.pubkey === b.members[index]?.pubkey &&
+      member.name === b.members[index]?.name &&
+      member.muted === b.members[index]?.muted,
+  );
+/** A saved team's one chip; hovering it peeks at the agents it tags. */
+const TeamChip = memo(function TeamChip({
+  name,
+  members,
+  muted,
+  session,
+  channelId,
+  start,
+  onRemove,
+}: TeamChipProps) {
+  const opener = useHostTargetOpener();
+  return (
+    <TeamPeek
+      hoverOnly
+      trigger={
+        <span>
+          <InlineChip
+            address={{ kind: "group", id: name }}
+            face={{ label: name, loading: false, resolved: true }}
+            qualifier={{
+              accessibleLabel: `includes ${new Intl.ListFormat(undefined, {
+                type: "conjunction",
+              }).format(members.map((member) => member.name))}`,
+            }}
+            muted={muted}
+            interactive={false}
+            onRemove={onRemove && (() => onRemove(start))}
+          />
+        </span>
+      }
+      name={name}
+      members={members.map((member) => member.pubkey)}
+      unnotified={members.flatMap((member) =>
+        member.muted ? [member.pubkey] : [],
+      )}
+      session={fullSession(session)}
+      channelId={channelId}
+      resolveName={(pubkey, fallback) =>
+        members.find((member) => member.pubkey === pubkey)?.name ?? fallback
+      }
+      onOpen={opener.open}
+    />
+  );
+}, sameTeamChip);
+
 /** Decorations never change source text or infer notification recipients from names. */
 export function RichComposerInput({
   draft,
@@ -136,6 +213,8 @@ export function RichComposerInput({
   mutedPlace = "channel",
   notified,
   onRemoveMention,
+  onRemoveQuiet,
+  onRemoveTeam,
   ...input
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -154,6 +233,10 @@ export function RichComposerInput({
   notified?: readonly string[] | undefined;
   /** A stable callback; each recipient chip offers it while editable. */
   onRemoveMention?: ((pubkey: string) => void) | undefined;
+  /** A quiet chip's X, by the draft offset its span starts at. */
+  onRemoveQuiet?: ((start: number) => void) | undefined;
+  /** A team chip's X, by the draft offset its span starts at. */
+  onRemoveTeam?: ((start: number) => void) | undefined;
 }) {
   const gifDraftPreview = useGifDraftPreview(extensions?.tools);
   const directory = useReferenceDirectory(session);
@@ -167,7 +250,10 @@ export function RichComposerInput({
   // Recipients, not keystrokes, change chip names: typing prose must not
   // copy every profile or scan every member of a large channel.
   const recipientKey = JSON.stringify(
-    draft.recipients.map(({ pubkey, name }) => [pubkey, name]),
+    [...draft.recipients, ...(draft.quiet ?? [])].map(({ pubkey, name }) => [
+      pubkey,
+      name,
+    ]),
   );
   // Chip labels and facts come from names.lookup.
   const names = useNamesRevision(session.names, recipientKey !== "[]");
@@ -348,6 +434,12 @@ export function RichComposerInput({
     };
     for (const recipient of draft.recipients)
       add(recipient.start, recipient.end, recipient.pubkey);
+    // Names typed with `@.` are chips too, drawn as references.
+    const quiet = new Set<number>();
+    for (const person of draft.quiet ?? []) {
+      quiet.add(person.start);
+      add(person.start, person.end, person.pubkey);
+    }
     // Identity links are display references, not new notification recipients.
     // Keep their exact source token so editing surrounding prose preserves it.
     const profileLinks = new Map<number, { pubkey: string; label: string }>();
@@ -413,6 +505,38 @@ export function RichComposerInput({
         const preview = gifPreviews.get(start);
         if (preview && preview.end === end && !mention)
           return { start, end, editAsText: false, content: preview.content };
+        const { team } = tokenRecipients(
+          draft.recipients,
+          draft.text.slice(start, end),
+          { start, end },
+        );
+        if (team) {
+          const members = team.members.map((item) => ({
+            pubkey: item.pubkey,
+            name: labels.get(item.pubkey) ?? item.name,
+            muted: !!muted?.includes(item.pubkey),
+          }));
+          return {
+            start,
+            end,
+            editAsText: false,
+            content: (
+              <TeamChip
+                name={team.name}
+                members={members}
+                session={session}
+                channelId={channelId}
+                muted={
+                  members.every((member) => member.muted)
+                    ? `not in this ${mutedPlace}, won't be notified`
+                    : undefined
+                }
+                start={start}
+                onRemove={input.disabled ? undefined : onRemoveTeam}
+              />
+            ),
+          };
+        }
         const profile = mention ? undefined : profileLinks.get(start);
         const identity = mention ?? profile?.pubkey;
         const label = profile?.label ?? draft.text.slice(start + 1, end);
@@ -442,21 +566,24 @@ export function RichComposerInput({
               qualifier={qualifier}
               reveal={!!mention && reveal.has(mention)}
               muted={
-                // A profile link names someone without notifying them, as
-                // the sent message will show it (profile-mentions.ts).
-                profile
-                  ? namedWithoutNotifying(
-                      { mentions: notified ?? [] },
-                      profile.pubkey,
-                    )
-                    ? "won't be notified"
-                    : undefined
+                // A quiet name or a profile link names someone, notified
+                // only when the message also tags them, as the sent message
+                // will show it (profile-mentions.ts).
+                (profile || quiet.has(start)) &&
+                namedWithoutNotifying({ mentions: notified ?? [] }, identity)
+                  ? "won't be notified"
                   : mention && muted?.includes(mention)
                     ? `not in this ${mutedPlace}, won't be notified`
                     : undefined
               }
               onRemove={
-                mention && !input.disabled ? onRemoveMention : undefined
+                input.disabled
+                  ? undefined
+                  : quiet.has(start)
+                    ? onRemoveQuiet && (() => onRemoveQuiet(start))
+                    : mention
+                      ? onRemoveMention
+                      : undefined
               }
             />
           ) : (

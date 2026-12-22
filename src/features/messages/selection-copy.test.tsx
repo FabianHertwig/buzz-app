@@ -255,19 +255,19 @@ describe("serializeNode", () => {
     },
   );
 
-  it("writes custom emoji as shortcodes", () => {
+  it("writes custom emoji as shortcodes, loaded or still waiting", () => {
     const paragraph = query(
       "p",
       mount(
         row(
-          '<p>Party <img data-copy-emoji=":party:" alt=":party:" src="x"> on <img alt="plain" src="y"></p>',
+          '<p>Party <img data-copy-emoji=":party:" alt=":party:" src="x"> on <span data-copy-emoji=":wave:"></span><img alt="plain" src="y"></p>',
         ),
       ),
     );
     expect(each(paragraph)).toEqual({
-      text: "Party :party: on ",
-      markdown: "Party :party: on ",
-      html: "<p>Party :party: on </p>",
+      text: "Party :party: on :wave:",
+      markdown: "Party :party: on :wave:",
+      html: "<p>Party :party: on :wave:</p>",
     });
   });
 

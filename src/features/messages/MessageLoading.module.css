@@ -1,3 +1,9 @@
+.timeline {
+  --timeline-measure: var(--buzz-message-width, 52rem);
+  width: 100%;
+  padding: var(--space-4);
+  pointer-events: none;
+}
 .messages {
   display: flex;
   flex-direction: column;

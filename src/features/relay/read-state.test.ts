@@ -32,6 +32,7 @@ import {
 } from "./read-state-host";
 import { acceptReadStatePublish } from "./transport";
 import { PublishNotSent } from "./outbox";
+import { createTimingSamples } from "./timing-samples";
 import { ApiPaused } from "./http-admission";
 import vectors from "../../../tests/fixtures/read-state-vectors.json";
 
@@ -437,7 +438,8 @@ describe("durable read-state owner", () => {
         readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
       );
       now += elapsed;
-      const second = f.make({ now: () => now });
+      const publishTiming = createTimingSamples(true);
+      const second = f.make({ now: () => now, publishTiming });
       await second.ready;
       if (newerIntent) await second.read("room", 13, () => true);
       // Include marker refresh as well as explicit retry, like Retry sync.
@@ -464,6 +466,10 @@ describe("durable read-state owner", () => {
         revision,
         acceptedRevision: revision,
       });
+      // A refused retry that finds the original stored is no publish sample.
+      expect(publishTiming.samples()).toHaveLength(
+        originalStored && !newerIntent ? 0 : 1,
+      );
     },
   );
   it.each(["readback", "decode", "storage", "sign", "replacement-save"])(

@@ -190,6 +190,7 @@ it("exposes sortModifiers and menuGroups capabilities and applies stacked modifi
   const registry = new SidebarRowsService(root);
   expect(registry.sortModifiers).toBe(true);
   expect(registry.menuGroups).toBe(true);
+  expect(registry.hideSections).toBe(true);
   const fiber = root
     .extend({ pluginOwner: { id: "example.plugin", revision: "one" } })
     .plugin((ctx) => {

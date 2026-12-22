@@ -38,7 +38,7 @@ import { GifPicker } from "./GifPicker";
 import type { EmojiSearchSelection } from "./emoji-mart";
 import { PREVIEW_ACTION_SLOT, type AddEmoji } from "./add-emoji";
 import { SKIN_TONE_SLOT, defaultSkinTone, toneHand } from "./skin-tone";
-import { rootFontSize, spaciousGrid } from "./picker-layout";
+import { composerAnchor, rootFontSize, spaciousGrid } from "./picker-layout";
 const NO_ADD_EMOJI = {
   snapshot: () => undefined,
   subscribe: () => () => {},
@@ -581,7 +581,12 @@ export function EmojiPicker({
         anchor={
           reaction
             ? (externalTrigger?.anchor ?? externalTrigger?.ref)
-            : () => controls.current?.closest("form") ?? trigger.current
+            : () => {
+                const form = controls.current?.closest("form");
+                return form && trigger.current
+                  ? composerAnchor(form, trigger.current)
+                  : (form ?? trigger.current);
+              }
         }
         sideOffset={reaction ? 6 : 4}
         collisionPadding={16}

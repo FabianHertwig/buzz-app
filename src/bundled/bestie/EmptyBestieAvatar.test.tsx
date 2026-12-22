@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { animateAvatarsPreference } from "../../features/profiles/animate-avatars-preference";
 import { EmptyBestieAvatar } from "./EmptyBestieAvatar";
 
 afterEach(() => {
@@ -11,7 +12,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("cycles still artwork only while visible and motion is allowed", () => {
+it("cycles still artwork only while visible, motion is allowed and avatars animate", () => {
   vi.useFakeTimers();
   const change = new EventTarget();
   let reduced = false;
@@ -45,13 +46,17 @@ it("cycles still artwork only while visible and motion is allowed", () => {
     document.dispatchEvent(new Event("visibilitychange"));
     reduced = true;
     change.dispatchEvent(new Event("change"));
-    vi.advanceTimersByTime(10_000);
   });
+  act(() => vi.advanceTimersByTime(10_000));
   expect(source()).toBe(second);
   act(() => {
     reduced = false;
+    animateAvatarsPreference.set(false);
     change.dispatchEvent(new Event("change"));
-    vi.advanceTimersByTime(5_000);
   });
+  act(() => vi.advanceTimersByTime(10_000));
+  expect(source()).toBe(second);
+  act(() => animateAvatarsPreference.set(true));
+  act(() => vi.advanceTimersByTime(5_000));
   expect(source()).not.toBe(second);
 });

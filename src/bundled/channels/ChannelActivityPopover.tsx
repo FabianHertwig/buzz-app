@@ -45,7 +45,11 @@ import { AgentActivityRow } from "../../features/agents/AgentActivityRow";
 import { workingAgentDetails } from "./working-agents";
 import { isSteppingConversation } from "./conversation-rows";
 import { avatarMedia } from "../../shared/avatar-source";
-import { incompletePreview } from "../inbox/InboxRow";
+import { incompletePreview, rowPreview } from "../inbox/InboxRow";
+import {
+  PreviewText,
+  withMentionedIds,
+} from "../../features/messages/PreviewText";
 import { shortRelativeTimestamp } from "../../shared/relative-timestamp";
 
 const workingDuration = (startedAt: number, now: number) => {
@@ -56,6 +60,7 @@ const workingDuration = (startedAt: number, now: number) => {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${seconds % 60}s`;
 };
 const noSubscribe = () => () => {};
+const noMentions = { content: "", mentions: [] };
 
 function ActivityRow({
   item,
@@ -99,7 +104,8 @@ function ActivityRow({
     session.inboxFeed.snapshot,
     session.inboxFeed.snapshot,
   );
-  const preview = incompletePreview(feed, [previewId]) ?? item.preview;
+  const incomplete = incompletePreview(feed, [previewId]);
+  const descriptionId = useId();
   const isAgent =
     agents.includes(item.authorId) ||
     !!profile?.isAgent ||
@@ -128,7 +134,9 @@ function ActivityRow({
       >
         <NavigationItem
           type="button"
-          aria-label={`Open unread ${noun} from ${name}: ${preview}`}
+          aria-label={`Open unread ${noun} from ${name}`}
+          // The preview as shown, so its mention chips read by their names.
+          aria-describedby={descriptionId}
           onClick={onOpen}
           icon={
             item.workflowOwnerId ? (
@@ -155,7 +163,16 @@ function ActivityRow({
                   {shortRelativeTimestamp(item.createdAt)}
                 </span>
               </span>
-              <span className={styles.activityItemPreview}>{preview}</span>
+              <span id={descriptionId} className={styles.activityItemPreview}>
+                {incomplete ?? (
+                  <PreviewText
+                    text={rowPreview(item.preview)}
+                    mentions={item.previewMentions ?? noMentions}
+                    session={session}
+                    channelId={item.channelId}
+                  />
+                )}
+              </span>
             </span>
           }
           trailing={
@@ -242,26 +259,6 @@ type ActivityPopoverHost = {
 const ActivityPopoverHostContext = createContext<
   ActivityPopoverHost | undefined
 >(undefined);
-
-function ensureActivityProfiles(
-  session: RelaySession,
-  items: readonly ThreadActivityItem[],
-  mentions: readonly MentionActivityItem[],
-) {
-  if (!items.length && !mentions.length) return;
-  void session.profiles
-    .ensure(
-      [
-        ...new Set(
-          [...mentions, ...items].map(
-            ({ authorId, workflowOwnerId }) => workflowOwnerId ?? authorId,
-          ),
-        ),
-      ],
-      "background",
-    )
-    .catch(() => {});
-}
 
 /**
  * Hosts a single Base UI PopoverRoot for every ChannelActivityPopover inside
@@ -458,8 +455,6 @@ function SharedActivityPopover({ host }: { host: ActivityPopoverHost }) {
         setOpen(next);
         if (next) {
           handoff.current = false;
-          if (entry)
-            ensureActivityProfiles(entry.session, entry.items, entry.mentions);
           // Only manually focus on press→press switches; hover→press enables
           // FloatingFocusManager so Base UI's native initialFocus handles it.
           if (
@@ -732,6 +727,27 @@ const ActivityPopupBody = memo(function ActivityPopupBody({
     label?: string;
   } | null)[];
   const keyLabels = publicKeyLabels(activeAgents);
+  // While open, read the people its rows name: authors and the identities
+  // their previews bind, also for rows that arrive or fold while it is open.
+  const rows = [...mentions, ...items];
+  const profileIds = rows.length
+    ? JSON.stringify(
+        withMentionedIds(
+          rows.map(
+            ({ authorId, workflowOwnerId }) => workflowOwnerId ?? authorId,
+          ),
+          rows.flatMap(({ previewMentions }) =>
+            previewMentions ? [previewMentions] : [],
+          ),
+        ),
+      )
+    : "";
+  useEffect(() => {
+    if (!profileIds) return;
+    void session.profiles
+      .ensure(JSON.parse(profileIds) as string[], "background")
+      .catch(() => {});
+  }, [session, profileIds]);
   return (
     <div className={activityStyles.activityList}>
       {stale && <p className={styles.activityStale}>May be out of date</p>}

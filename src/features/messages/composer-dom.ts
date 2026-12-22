@@ -1,5 +1,6 @@
 import type { MentionDraft, MentionRecipient } from "./mention-draft";
 import type { ComposerResource } from "../conversation/contracts";
+import type { ComposerTeam } from "./composer-document";
 import type { ComposerToken } from "./composer-token";
 import type { AnnotationMark } from "./composer-annotations";
 import type { AnnotationObservation } from "../conversation/contracts";
@@ -107,7 +108,7 @@ export type ComposerInputElement = HTMLDivElement & {
   /** `"typed"`: only the terminator landed; the text did not fit. */
   insertText(
     text: string,
-    recipient?: MentionRecipient | readonly MentionRecipient[],
+    recipient?: MentionRecipient | readonly MentionRecipient[] | ComposerTeam,
     range?: { start: number; end: number },
     /** The key typed to end the query. A closing colon is recorded before
      * conversion for one-step undo; after recipients, it takes the place of
@@ -124,6 +125,8 @@ export type ComposerInputElement = HTMLDivElement & {
     name: string,
     range: { start: number; end: number },
     terminator?: string,
+    /** Typed as `@.name`: the chip settles as a name given without notifying. */
+    quiet?: boolean,
   ): string | false;
   /** Turn a pending chip into its recipient, or back into its typed text.
    * Outside undo history and allowed while sending; false once the chip is
@@ -159,6 +162,10 @@ export type ComposerInputElement = HTMLDivElement & {
    * the caret on a new line after it; false when the draft cannot take it. */
   insertQuote(html: string, sourceLinks?: readonly string[]): boolean;
   removeRecipient(pubkey: string): void;
+  /** Remove the quiet name whose span starts at this draft offset. */
+  removeQuiet(start: number): void;
+  /** A team chip's X: removes the team chip that starts at `start`. */
+  removeTeam(start: number): void;
   undo(redo: boolean): void;
   reset(draft: MentionDraft): void;
   /** Retain this editor's document, selection and undo state across a temporary edit. */

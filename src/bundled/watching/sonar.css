@@ -152,6 +152,8 @@
   display: block;
   inline-size: var(--sonar-avatar-size);
   block-size: var(--sonar-avatar-size);
+  /* Pointing at it plays an animated picture again. */
+  pointer-events: auto;
 }
 @media (prefers-reduced-motion: reduce) {
   .attention-sonar-sweep {

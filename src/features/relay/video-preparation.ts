@@ -1,4 +1,8 @@
+import { MIB } from "./attachment-limits.ts";
+
 export const VIDEO_PREPARATION_MS = 600_000;
+// Small enough for an agent join to copy.
+export const ANIMATION_MAX = 3.5 * MIB;
 
 /** Container bytes choose a fixed demuxer, never a caller-supplied ffmpeg argument. */
 export function videoDemuxer(bytes: Uint8Array): string | undefined {

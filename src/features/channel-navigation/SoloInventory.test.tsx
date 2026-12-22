@@ -549,7 +549,8 @@ it("offers unread thread navigation and mark-read through the shared activity po
   );
   await user.click(
     within(popup).getByRole("button", {
-      name: "Open unread thread from Owned Agent: Needs review",
+      name: "Open unread thread from Owned Agent",
+      description: "Needs review",
     }),
   );
   expect(f.open).toHaveBeenLastCalledWith(
@@ -585,7 +586,8 @@ it("opens an unread mention from the shared activity popover at its message, wit
     within(
       screen.getByRole("dialog", { name: "Activity in Planning" }),
     ).getByRole("button", {
-      name: "Open unread mention from Owned Agent: Can you sign off?",
+      name: "Open unread mention from Owned Agent",
+      description: "Can you sign off?",
     }),
   );
   expect(f.open).toHaveBeenLastCalledWith(

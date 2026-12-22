@@ -84,7 +84,7 @@ import type {
 } from "../../features/agents/service";
 import type { EventData } from "../../features/relay/events";
 import { CREDENTIAL_ENV } from "../../features/host/service";
-import { withRoom } from "../../features/host/process-room";
+import { startWithJoinedRoom } from "../../features/host/process-room";
 import { isRetryableRead } from "../../features/relay/read-retry";
 import { threadReference } from "../../features/relay/thread-reference";
 import type { ChannelLabel } from "../../features/channels/channel-icon";
@@ -2073,7 +2073,7 @@ export class CodexRuntime {
           closed.abort(new Error("Codex connection closed"));
       });
       try {
-        return await withRoom(spawn, () =>
+        return await startWithJoinedRoom(spawn, () =>
           server.room ? { signal: closed.signal } : undefined,
         )(id, options);
       } finally {

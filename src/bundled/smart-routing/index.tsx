@@ -893,6 +893,16 @@ export const apply: PluginModule["apply"] = (ctx) => {
       ...base(event, channelId, channel.name),
       flow: thread ? "who" : "who+where",
     } as const;
+    // A reference with no `p` tag: the owner named people and chose to
+    // notify none of them, so no one is picked in their place.
+    if (event.tags.some(([name]) => name === "mention")) {
+      record(scope, {
+        ...entry,
+        status: "skipped",
+        reason: "it names people without notifying them",
+      });
+      return;
+    }
     // Only messages the owner typed in this app copy.
     if (!(await confirmedOwnerSend(session, event, channelId, signal))) {
       if (signal.aborted) return;

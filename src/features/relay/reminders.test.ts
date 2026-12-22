@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReadFilter, RelayEvent } from "./events";
 import {
   createReminders,
+  isReminderDeletion,
   parseNotBefore,
   parseReminder,
+  type ReminderDeletionIntent,
   type ReminderIntent,
 } from "./reminders";
 
@@ -182,6 +184,19 @@ function harness(history: RelayEvent[] = []) {
   };
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+/** Answers the store's catch-up read of deletions with none, so a test of
+ * how it reads saved items counts only those reads. */
+const savedOnly =
+  (
+    query: (
+      filters: ReadFilter[],
+      signal: AbortSignal,
+    ) => Promise<RelayEvent[]>,
+  ) =>
+  (filters: ReadFilter[], signal: AbortSignal) =>
+    filters[0]?.kinds?.includes(5)
+      ? Promise.resolve([])
+      : query(filters, signal);
 
 describe("reminder writes and reconciliation", () => {
   afterEach(() => vi.useRealTimers());
@@ -512,11 +527,11 @@ describe("reminder history paging", () => {
         },
         sign: async () => wire("e", 1, "pending", "d"),
       },
-      query: async ([filter]) => {
+      query: savedOnly(async ([filter]) => {
         if (!filter) return [];
         filters.push(filter);
         return serve(filter);
-      },
+      }),
       publish: async () => {},
     });
     model.capability.subscribe(() =>
@@ -755,7 +770,7 @@ describe("resume after a continuous membership replay", () => {
           throw new Error("unused");
         },
       },
-      query,
+      query: savedOnly(query),
       publish: async () => {},
     });
 
@@ -778,7 +793,7 @@ describe("resume after a continuous membership replay", () => {
           throw new Error("unused");
         },
       },
-      query,
+      query: savedOnly(query),
       publish: async () => {},
     });
     await model.recover();
@@ -839,7 +854,7 @@ describe("resume after a continuous membership replay", () => {
           throw new Error("unused");
         },
       },
-      query,
+      query: savedOnly(query),
       publish: async () => {},
     });
     await model.recover();
@@ -871,5 +886,452 @@ describe("resume after a continuous membership replay", () => {
     answer([wire("e1", 10, "pending")]);
     await read;
     expect(model.capability.snapshot().status).toBe("ready");
+  });
+});
+
+class NotSent extends Error {}
+const deletionOf = (
+  d: string,
+  createdAt: number,
+  tag: "a" | "e" = "a",
+  value = `30300:${viewer}:${d}`,
+): RelayEvent =>
+  ({
+    id: `del-${d}-${createdAt}`,
+    pubkey: viewer,
+    kind: 5,
+    created_at: createdAt,
+    tags: [
+      [tag, value],
+      ["k", "30300"],
+    ],
+    content: "",
+    sig: "",
+  }) as unknown as RelayEvent;
+
+function removalHarness(history: RelayEvent[]) {
+  const deletions: ReminderDeletionIntent[] = [];
+  const published: RelayEvent[] = [];
+  const failures: unknown[] = [];
+  const session = new AbortController();
+  let query = (_filters: ReadFilter[]) => Promise.resolve(history);
+  let signing: Promise<void> | undefined;
+  const model = createReminders({
+    viewer,
+    signal: session.signal,
+    host: {
+      decode: async (events) =>
+        events.map((e) => ({ eventId: e.id, content: JSON.parse(e.content) })),
+      sign: async () => {
+        throw new Error("unused");
+      },
+      signDeletion: async (intent) => {
+        deletions.push(intent);
+        await signing;
+        return deletionOf(intent.d, intent.createdAt);
+      },
+    },
+    query: (filters) => query(filters),
+    publish: async (event) => {
+      const failure = failures.shift();
+      if (failure) throw failure;
+      published.push(event);
+    },
+    isNotSent: (error) => error instanceof NotSent,
+  });
+  const visible = () =>
+    model.capability.snapshot().reminders.map((r) => [r.id, r.status]);
+  return {
+    model,
+    deletions,
+    published,
+    failNext: (...errors: unknown[]) => failures.push(...errors),
+    /** Holds every signing until the returned release is called. */
+    holdSigning() {
+      let release!: () => void;
+      signing = new Promise((resolve) => {
+        release = resolve;
+      });
+      return () => {
+        signing = undefined;
+        release();
+      };
+    },
+    setHistory(events: RelayEvent[]) {
+      query = () => Promise.resolve(events);
+    },
+    setQuery(next: (filters: ReadFilter[]) => Promise<RelayEvent[]>) {
+      query = next;
+    },
+    end: () => session.abort(),
+    visible,
+  };
+}
+
+describe("reminder removal", () => {
+  afterEach(() => vi.useRealTimers());
+  const history = () => [
+    wire("e1", 40, "done", "r1"),
+    wire("e2", 41, "cancelled", "r2"),
+    wire("e3", 42, "pending", "r3"),
+  ];
+
+  it("hides items at once, deletes them one at a time once the window ends", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const onCommit = vi.fn();
+    const removal = h.model.capability.scheduleRemoval(["r1", "r2", "r3"], {
+      onCommit,
+    });
+    // Pending items aren't removed; the closed ones leave on the same call.
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(h.deletions).toEqual([]);
+    expect(onCommit).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onCommit).toHaveBeenCalledOnce();
+    expect(h.deletions.map((i) => i.d)).toEqual(["r1"]);
+    // Paced: the next deletion waits its turn.
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(h.deletions.map((i) => i.d)).toEqual(["r1"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(removal.done).resolves.toEqual({
+      deleted: ["r1", "r2"],
+      failed: [],
+      kept: [],
+    });
+    // Dated at or after the head each removes, and published as signed.
+    expect(h.deletions).toEqual([
+      { d: "r1", createdAt: 115 },
+      { d: "r2", createdAt: 117 },
+    ]);
+    expect(h.published.map((e) => e.tags[0])).toEqual([
+      ["a", `30300:${viewer}:r1`],
+      ["a", `30300:${viewer}:r2`],
+    ]);
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    // A later complete read can't bring them back from local state.
+    h.setHistory(history().slice(2));
+    await h.model.capability.refresh();
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    expect(removal.undo()).toBe(false);
+  });
+
+  it("keeps pacing when the wall clock steps back", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const signed: string[] = [];
+    const model = createReminders({
+      viewer,
+      signal: new AbortController().signal,
+      host: {
+        decode: async (events) =>
+          events.map((e) => ({
+            eventId: e.id,
+            content: JSON.parse(e.content),
+          })),
+        sign: async () => {
+          throw new Error("unused");
+        },
+        signDeletion: async (intent) => {
+          // A clock correction after wake, while the first deletion is out.
+          if (!signed.length) vi.setSystemTime(Date.now() - 60_000);
+          signed.push(intent.d);
+          return deletionOf(intent.d, intent.createdAt);
+        },
+      },
+      query: () => Promise.resolve(history()),
+      publish: async () => {},
+    });
+    await model.capability.refresh();
+    const removal = model.capability.scheduleRemoval(["r1", "r2"], {
+      delayMs: 0,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(signed).toEqual(["r1", "r2"]);
+    await expect(removal.done).resolves.toMatchObject({
+      deleted: ["r1", "r2"],
+    });
+  });
+
+  it("brings everything back on undo, and never commits after it", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const onCommit = vi.fn();
+    const removal = h.model.capability.scheduleRemoval(["r1", "r2"], {
+      delayMs: 15_000,
+      onCommit,
+    });
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    expect(removal.undo()).toBe(true);
+    expect(removal.undo()).toBe(false);
+    removal.commitNow();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.visible()).toEqual([
+      ["r1", "done"],
+      ["r2", "cancelled"],
+      ["r3", "pending"],
+    ]);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(h.deletions).toEqual([]);
+    await expect(removal.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: [],
+    });
+  });
+
+  it("ends the window early once, and leaves out ids another removal holds", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const onCommit = vi.fn();
+    const first = h.model.capability.scheduleRemoval(["r1"], { onCommit });
+    const second = h.model.capability.scheduleRemoval(["r1", "r2", "gone"], {
+      delayMs: 0,
+    });
+    first.commitNow();
+    first.commitNow();
+    expect(onCommit).toHaveBeenCalledOnce();
+    expect(first.undo()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(first.done).resolves.toMatchObject({ deleted: ["r1"] });
+    await expect(second.done).resolves.toMatchObject({ deleted: ["r2"] });
+    expect(h.deletions.map((i) => i.d).sort()).toEqual(["r1", "r2"]);
+  });
+
+  it("keeps an item another device restored during the window, or while its deletion was signed", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    const removal = h.model.capability.scheduleRemoval(["r1"]);
+    h.model.receive([wire("e9", 105, "pending", "r1")]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await expect(removal.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: ["r1"],
+    });
+    expect(h.deletions).toEqual([]);
+    expect(h.visible()).toContainEqual(["r1", "pending"]);
+    // A restore dated before the deletion, landing while the host signs it.
+    const release = h.holdSigning();
+    const second = h.model.capability.scheduleRemoval(["r2"]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.deletions.map((intent) => intent.d)).toEqual(["r2"]);
+    h.model.receive([wire("e10", 120, "pending", "r2")]);
+    await vi.advanceTimersByTimeAsync(0);
+    release();
+    await expect(second.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: ["r2"],
+    });
+    expect(h.published).toEqual([]);
+    expect(h.visible()).toContainEqual(["r2", "pending"]);
+  });
+
+  it("waits out a paused lane, and shows an item the relay refused again", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    h.failNext(new NotSent("Relay requests paused; retry in 6s"));
+    const paused = h.model.capability.scheduleRemoval(["r1"], { delayMs: 0 });
+    await vi.advanceTimersByTimeAsync(6_999);
+    expect(h.published).toEqual([]);
+    expect(h.visible()).not.toContainEqual(["r1", "done"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(paused.done).resolves.toMatchObject({ deleted: ["r1"] });
+    expect(h.deletions.map((i) => i.d)).toEqual(["r1", "r1"]);
+
+    h.failNext(new Error("blocked: not allowed"));
+    const refused = h.model.capability.scheduleRemoval(["r2"], { delayMs: 0 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await expect(refused.done).resolves.toEqual({
+      deleted: [],
+      failed: ["r2"],
+      kept: [],
+    });
+    expect(h.visible()).toContainEqual(["r2", "cancelled"]);
+  });
+
+  it("settles at once when the session ends mid-backoff, and holds nothing after", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    h.failNext(new NotSent("Relay requests paused; retry in 50s"));
+    const cut = h.model.capability.scheduleRemoval(["r1"], { delayMs: 0 });
+    await vi.advanceTimersByTimeAsync(10);
+    h.end();
+    await expect(cut.done).resolves.toEqual({
+      deleted: [],
+      failed: ["r1"],
+      kept: [],
+    });
+    // A stale caller's retry ends at once, with nothing to undo.
+    const onCommit = vi.fn();
+    const retry = h.model.capability.scheduleRemoval(["r1", "r2"], {
+      onCommit,
+    });
+    expect(onCommit).toHaveBeenCalledOnce();
+    expect(retry.undo()).toBe(false);
+    await expect(retry.done).resolves.toEqual({
+      deleted: [],
+      failed: [],
+      kept: [],
+    });
+    expect(h.deletions).toHaveLength(1);
+    expect(h.visible()).toContainEqual(["r2", "cancelled"]);
+  });
+
+  it("fails every item when the host can't sign deletions", async () => {
+    vi.useFakeTimers({ now: 100_000 });
+    const model = createReminders({
+      viewer,
+      signal: new AbortController().signal,
+      host: {
+        decode: async (events) =>
+          events.map((e) => ({
+            eventId: e.id,
+            content: JSON.parse(e.content),
+          })),
+        sign: async () => {
+          throw new Error("unused");
+        },
+      },
+      query: () => Promise.resolve(history()),
+      publish: async () => {},
+    });
+    await model.capability.refresh();
+    const removal = model.capability.scheduleRemoval(["r1"], { delayMs: 0 });
+    await expect(removal.done).resolves.toEqual({
+      deleted: [],
+      failed: ["r1"],
+      kept: [],
+    });
+    expect(model.capability.snapshot().reminders.map((r) => r.id)).toContain(
+      "r1",
+    );
+  });
+
+  it("applies the viewer's own deletions from another device", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const t0 = 1_797_588_000;
+    vi.setSystemTime(t0 * 1000);
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    // Too old for the head it names, or someone else's: no effect.
+    h.model.receive([
+      deletionOf("r1", 39),
+      { ...deletionOf("r2", 99), pubkey: "someone" } as RelayEvent,
+    ]);
+    await settle();
+    expect(h.visible()).toHaveLength(3);
+    h.model.receive([deletionOf("r1", 40), deletionOf("x", 99, "e", "e2")]);
+    await settle();
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    // Asleep from a minute in, it misses one sent ten minutes in, behind more
+    // of the viewer's other deletions than a page holds.
+    const others = Array.from(
+      { length: 201 },
+      (_, i) =>
+        ({
+          ...deletionOf(`m${i}`, t0 + 3_000),
+          id: `del-m${String(i).padStart(3, "0")}`,
+          tags: [
+            ["e", `message-${i}`],
+            ["k", "1"],
+          ],
+        }) as RelayEvent,
+    );
+    const held = [...others, deletionOf("r3", t0 + 600)].sort(
+      (a, b) =>
+        b.created_at - a.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    );
+    const asked: ReadFilter[] = [];
+    h.setQuery(async ([filter]) => {
+      if (!filter?.kinds?.includes(5)) return history();
+      asked.push(filter);
+      // In the relay's order, from the cursor, up to the limit.
+      return held
+        .filter(
+          (e) =>
+            e.created_at >= (filter.since ?? 0) &&
+            (filter.until === undefined ||
+              e.created_at < filter.until ||
+              (e.created_at === filter.until &&
+                e.id > (filter.before_id ?? ""))),
+        )
+        .slice(0, filter.limit);
+    });
+    // It wakes two hours later, and only then notices the drop.
+    vi.setSystemTime((t0 + 7_200) * 1000);
+    h.model.stale();
+    await h.model.recover();
+    await settle();
+    expect(h.visible()).toEqual([]);
+    // From before the store started, by kind and author only, so a short page
+    // is the end.
+    expect(asked.map((filter) => (filter.since ?? 0) - t0)).toEqual([
+      -960, -960,
+    ]);
+    expect(asked.some((filter) => "#k" in filter)).toBe(false);
+    // A replay that resumed can stop short of them too; it reads from the
+    // last catch-up.
+    h.model.stale();
+    await h.model.resume();
+    await settle();
+    expect(asked.map((filter) => (filter.since ?? 0) - t0)).toEqual([
+      -960,
+      -960,
+      7_200 - 960,
+    ]);
+  });
+
+  it("keeps a deleted item gone when a read already under way returns it", async () => {
+    const h = removalHarness(history());
+    await h.model.capability.refresh();
+    let answer: (events: RelayEvent[]) => void = () => {};
+    h.setQuery(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const read = h.model.capability.refresh();
+    // r4 is new in this read, so its deletion by event ID lands before the
+    // store holds it.
+    h.model.receive([
+      deletionOf("r1", 40),
+      deletionOf("r2", 99),
+      deletionOf("x", 99, "e", "e4"),
+    ]);
+    answer([...history(), wire("e4", 43, "done", "r4")]);
+    await read;
+    expect(h.visible()).toEqual([["r3", "pending"]]);
+    // A version written after the deletion shows again.
+    h.model.receive([wire("e9", 50, "pending", "r1")]);
+    await settle();
+    expect(h.visible()).toEqual([
+      ["r3", "pending"],
+      ["r1", "pending"],
+    ]);
+  });
+
+  it("recognizes only k-tagged reminder deletions", () => {
+    expect(isReminderDeletion(deletionOf("r1", 1))).toBe(true);
+    expect(
+      isReminderDeletion({
+        kind: 5,
+        tags: [
+          ["e", "x"],
+          ["k", "9"],
+        ],
+      }),
+    ).toBe(false);
+    expect(isReminderDeletion({ kind: 30300, tags: [["k", "30300"]] })).toBe(
+      false,
+    );
   });
 });

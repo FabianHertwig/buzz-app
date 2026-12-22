@@ -66,6 +66,10 @@ export type ChannelSummary = Readonly<{
   archived?: true;
   /** Signed metadata cleanup interval in seconds; absent means ongoing or unknown. */
   ttlSeconds?: number;
+  /** Relay-signed archive deadline in Unix seconds, as of its last metadata
+   * write (creation, lifetime change, unarchive). Activity since moves the
+   * real deadline later without republishing this. */
+  ttlDeadline?: number;
   /** Exact members from the relay-signed roster; absent means unknown. */
   members?: readonly string[];
   /** Members the signed roster marks as owners. Offers lifecycle actions;
@@ -219,6 +223,9 @@ export type ChannelMessage = Readonly<{
   mentions: readonly string[];
   /** Signed two-field mention tags bind display only; never notification recipients. */
   mentionReferences?: readonly string[];
+  /** Saved teams the message was written to, with the members tagged at send
+   * time that it also tags. Display only: the body names each member. */
+  teamMentions?: readonly import("./team-mentions").TeamMention[];
   /** Frozen display labels inside a forwarded copy; never notification intent. */
   mentionLabels?: readonly {
     id: string;
@@ -502,6 +509,8 @@ export interface ChannelQueries {
     listener: () => void,
     options?: Readonly<{ traffic?: boolean }>,
   ): () => void;
+  /** Recent successful history reads in this session, sampled at the next open. */
+  windowLatencyMs?(): number | undefined;
   window(channelId: string): ChannelWindow;
   subscribeWindow(channelId: string, listener: () => void): () => void;
   ensureList(): void;
